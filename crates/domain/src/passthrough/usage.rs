@@ -105,6 +105,9 @@ pub struct Exchange<'a> {
     pub query: Option<&'a str>,
     pub request_headers: &'a [(String, String)],
     pub request_body: &'a [u8],
+    /// The request body was larger than the gateway keeps for parsing, so `request_body` is not
+    /// what was sent and no field may be read from it.
+    pub request_truncated: bool,
     pub status: u16,
 }
 
@@ -116,16 +119,26 @@ impl Exchange<'_> {
             .map(|(_, value)| value.as_str())
     }
 
-    pub fn query_param(&self, key: &str) -> Option<&str> {
-        self.query?
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(name, _)| *name == key)
-            .map(|(_, value)| value)
+    /// The one value of the query parameter `key`, percent-decoded. A name that occurs twice
+    /// (in any letter case), a value that is empty and a name that cannot be read are
+    /// ambiguous: the upstream may take another value than the one the gateway prices.
+    pub fn query_param(&self, key: &str) -> Result<Option<String>, Unparsed> {
+        let Some(query) = self.query else {
+            return Ok(None);
+        };
+        let mut found = url::form_urlencoded::parse(query.as_bytes())
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key));
+        let Some((_, value)) = found.next() else {
+            return Ok(None);
+        };
+        if found.next().is_some() || value.is_empty() {
+            return Err(Unparsed::AmbiguousQuery);
+        }
+        Ok(Some(value.into_owned()))
     }
 
     pub fn request_json(&self) -> Option<Value> {
-        (self.request_body.len() <= MAX_BODY_BYTES)
+        (!self.request_truncated && self.request_body.len() <= MAX_BODY_BYTES)
             .then(|| serde_json::from_slice(self.request_body).ok())
             .flatten()
     }
@@ -202,6 +215,10 @@ pub enum Unparsed {
     Incomplete,
     TooLarge,
     UpstreamFailed,
+    /// The usage depends on the request and the request was not kept or not readable.
+    RequestUnreadable,
+    /// A query parameter that prices the call is repeated or empty.
+    AmbiguousQuery,
 }
 
 persisted_names!(Unparsed, name, {
@@ -213,6 +230,8 @@ persisted_names!(Unparsed, name, {
     Incomplete => "incomplete_stream",
     TooLarge => "too_large",
     UpstreamFailed => "upstream_failed",
+    RequestUnreadable => "request_unreadable",
+    AmbiguousQuery => "ambiguous_query",
 });
 
 #[derive(Debug, Clone, PartialEq)]
@@ -256,6 +275,12 @@ pub trait UsageParser: Send + Sync {
             stream.frame(frame);
         }
         stream.finish()
+    }
+
+    /// Whether a request is the creation of a provider batch: a POST to the batch collection
+    /// itself. Known before the response, so the batch can be admitted before it is sent.
+    fn batch_request(&self, _method: HttpMethod, _path: &str) -> bool {
+        false
     }
 
     /// Whether the response to `ex` is the answer to the creation of a provider batch: a

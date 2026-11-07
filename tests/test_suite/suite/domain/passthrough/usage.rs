@@ -57,6 +57,7 @@ impl Fixture {
             query: self.query,
             request_headers: sent,
             request_body: self.request.as_bytes(),
+            request_truncated: false,
             status,
         }
     }
@@ -270,6 +271,7 @@ fn post<'a>(path: &'a str, request: &'a str, sent: &'a [(String, String)]) -> Ex
         query: None,
         request_headers: sent,
         request_body: request.as_bytes(),
+        request_truncated: false,
         status: 200,
     }
 }
@@ -424,6 +426,7 @@ fn usage_parser_azure_speech_extracts_tokens_or_units() {
         query: Some("api-version=2024-11-15"),
         request_headers: &sent,
         request_body: b"",
+        request_truncated: false,
         status: 200,
     };
     let body =
@@ -580,6 +583,7 @@ fn usage_parser_cursor_extracts_tokens_or_units() {
             query: None,
             request_headers: &sent,
             request_body: b"",
+            request_truncated: false,
             status: 200,
         };
         assert!(parser(Handler::Cursor).applies(&ex));
@@ -608,6 +612,7 @@ fn usage_parser_deepgram_listen_extracts_tokens_or_units() {
         query: Some("model=nova-3&channels=1"),
         request_headers: &sent,
         request_body: b"",
+        request_truncated: false,
         status: 101,
     };
     let frames = [
@@ -859,6 +864,7 @@ fn openai_billed_routes_are_the_creating_calls_only() {
             query: None,
             request_headers: &sent,
             request_body: b"",
+            request_truncated: false,
             status: 200,
         };
         assert!(openai.applies(&ex), "{path}");
@@ -870,6 +876,7 @@ fn openai_billed_routes_are_the_creating_calls_only() {
             query: None,
             request_headers: &sent,
             request_body: b"",
+            request_truncated: false,
             status: 200,
         };
         assert!(!openai.applies(&ex), "{path}");
@@ -1290,4 +1297,121 @@ fn an_event_too_large_to_keep_makes_the_stream_unparsed() {
         Unparsed::TooLarge,
         "the usage seen before an unreadable event is not trusted on its own"
     );
+}
+
+fn exchange_of<'a>(
+    path: &'a str,
+    query: Option<&'a str>,
+    request: &'a str,
+    truncated: bool,
+    sent: &'a [(String, String)],
+) -> Exchange<'a> {
+    Exchange {
+        method: Post,
+        path,
+        query,
+        request_headers: sent,
+        request_body: request.as_bytes(),
+        request_truncated: truncated,
+        status: 200,
+    }
+}
+
+#[test]
+fn request_derived_usage_is_unparsed_when_the_request_was_not_kept_or_not_numeric() {
+    let sent = headers(&[("x-amz-target", "ComprehendMedical_20181030.DetectPHI")]);
+    let fal = parser(Handler::FalAi);
+    let cases = [
+        (
+            r#"{"num_images":2}"#,
+            true,
+            Some(Unparsed::RequestUnreadable),
+        ),
+        (r#"{"num_images":"2"}"#, false, Some(Unparsed::UsageInvalid)),
+        (r#"{"num_images":1.5}"#, false, Some(Unparsed::UsageInvalid)),
+        (r#"{"num_images":-1}"#, false, Some(Unparsed::UsageInvalid)),
+        (
+            r#"{"num_images":null}"#,
+            false,
+            Some(Unparsed::UsageInvalid),
+        ),
+        ("not json", false, Some(Unparsed::RequestUnreadable)),
+        ("", false, Some(Unparsed::RequestUnreadable)),
+        (r#"{"prompt":"x"}"#, false, None),
+        (r#"{"num_images":3}"#, false, None),
+    ];
+    for (request, truncated, expected) in cases {
+        let ex = exchange_of("/fal-ai/flux/dev", None, request, truncated, &sent);
+        match (fal.parse(&ex, b"{}"), expected) {
+            (ParseResult::Unparseable(reason), Some(want)) => assert_eq!(reason, want, "{request}"),
+            (ParseResult::Derived(_), None) => {}
+            (other, want) => panic!("{request} truncated={truncated}: {other:?} vs {want:?}"),
+        }
+    }
+    let comprehend = exchange_of("/", None, r#"{"Text":"abc"}"#, true, &sent);
+    assert_eq!(
+        unparsed(parser(Handler::ComprehendMedical).parse(&comprehend, b"{}")),
+        Unparsed::RequestUnreadable
+    );
+    let images = exchange_of(
+        "/v1/images/generations",
+        None,
+        r#"{"size":"1024x1792","quality":"hd"}"#,
+        true,
+        &sent,
+    );
+    let body = br#"{"created":1,"data":[{"url":"https://x/1.png"}]}"#;
+    assert_eq!(
+        unparsed(parser(Handler::Openai).parse(&images, body)),
+        Unparsed::RequestUnreadable,
+        "a size and quality that were not kept are not defaulted"
+    );
+}
+
+#[test]
+fn pricing_query_parameters_that_are_repeated_empty_or_unreadable_are_unparsed() {
+    let sent = headers(&[]);
+    let deepgram = parser(Handler::DeepgramListen);
+    let body = br#"{"metadata":{"duration":2.0,"channels":1}}"#;
+    let ok = [
+        ("model=nova-2", "nova-2"),
+        ("MODEL=nova-2", "nova-2"),
+        ("mod%65l=nova-2", "nova-2"),
+        ("model=nova%2D3&smart_format=true", "nova-3"),
+    ];
+    for (query, model) in ok {
+        let ex = exchange_of("/v1/listen", Some(query), "", false, &sent);
+        let parsed = facts(deepgram.parse(&ex, body));
+        assert_eq!(parsed.model.as_deref(), Some(model), "{query}");
+    }
+    let ambiguous = [
+        "model=nova-2&model=nova-3",
+        "model=nova-2&Model=nova-3",
+        "model=nova-2&mod%65l=nova-3",
+        "model=nova-2&model=nova-2",
+        "model=",
+        "model",
+        "channels=2&channels=1&model=a",
+        "channels=&model=a",
+        "channels=two&model=a",
+    ];
+    for query in ambiguous {
+        let ex = exchange_of("/v1/listen", Some(query), "", false, &sent);
+        assert_eq!(
+            unparsed(deepgram.parse(&ex, body)),
+            Unparsed::AmbiguousQuery,
+            "{query}"
+        );
+        let streamed = deepgram.aggregate_stream(
+            &ex,
+            &[br#"{"type":"Metadata","duration":3.0,"channels":1}"#.as_slice()],
+        );
+        assert_eq!(
+            unparsed(streamed),
+            Unparsed::AmbiguousQuery,
+            "{query} (stream)"
+        );
+    }
+    let none = exchange_of("/v1/listen", None, "", false, &sent);
+    assert_eq!(facts(deepgram.parse(&none, body)).model, None);
 }

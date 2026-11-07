@@ -59,10 +59,11 @@ use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::inference::CallAdmission;
 use crate::jobs::async_jobs::{Adoption, AsyncJobService};
-use crate::jobs::batches::BatchesEndpoint;
+use crate::jobs::batches::{BatchesEndpoint, reserve_enqueued};
 use crate::resources::{IdRewriter, ManagedResourceService};
 use forward::{Charge, End, Forward, Ledger};
-use usage::{BATCH_WINDOW, Rater, Sent, Tap};
+use litellm_ports::billing::AdmitEffect;
+use usage::{BATCH_WINDOW, Rater, Sent, Tap, placement_of};
 
 pub use config::{ConfigError, PassthroughConfigService, validate};
 pub use litellm_ports::passthrough::EndpointAuth as Auth;
@@ -669,6 +670,7 @@ impl PassthroughService {
         target: &PassthroughTarget,
         key: OperationKey,
         version: PriceVersion,
+        effects: Vec<AdmitEffect>,
     ) -> CallPlan {
         let cost = &target.cost;
         let (amount, unboundable) = match (target.usage.declared(), cost.max_per_request) {
@@ -678,7 +680,7 @@ impl PassthroughService {
         };
         let request_meter = Meter::Input(InputUnit::Request);
         CallPlan {
-            admit_effects: Vec::new(),
+            admit_effects: effects,
             served_group: ModelGroupId::new(target.id.ulid()),
             deployment: None,
             provider: None,
@@ -719,6 +721,7 @@ impl PassthroughService {
         principal: &Principal,
         target: &PassthroughTarget,
         req: &PassthroughRequest,
+        effects: Vec<AdmitEffect>,
     ) -> Result<(Ledger, RateLimitHeaders), AppError> {
         let version = self.version()?;
         let key = OperationKey {
@@ -727,7 +730,7 @@ impl PassthroughService {
             part_index: 0,
             slot: Slot::PRIMARY,
         };
-        let plan = self.plan(target, key, version);
+        let plan = self.plan(target, key, version, effects);
         let mut ticket = self
             .p
             .admission
@@ -778,9 +781,18 @@ impl PassthroughService {
         }
         self.authorize(&caller, target).await?;
         let prepared = self.prepare(&caller, target, &req, suffix).await?;
+        let batch =
+            self.batch_intent(&caller, target, req.method, &prepared.url, &prepared.body)?;
         let (ledger, ratelimit) = match &caller {
             Caller::Keyed(principal) => {
-                let (ledger, headers) = self.admit(principal, target, &req).await?;
+                let (ledger, headers) = self
+                    .admit(
+                        principal,
+                        target,
+                        &req,
+                        reservation(principal, batch.as_ref()),
+                    )
+                    .await?;
                 (Some(ledger), Some(headers))
             }
             Caller::Anonymous(_) => (None, None),
@@ -821,6 +833,7 @@ impl PassthroughService {
                     rewriter,
                     flat,
                     sent: request_side,
+                    batch,
                 };
                 self.respond(&caller, response, target, served).await
             }
@@ -853,6 +866,7 @@ impl PassthroughService {
             rewriter,
             flat,
             sent,
+            batch,
         } = served;
         let UpstreamResponse {
             status,
@@ -900,6 +914,7 @@ impl PassthroughService {
                     parser,
                     context: &context,
                     rewriter: rewriter.as_ref(),
+                    intent: batch,
                 };
                 PassthroughBody::Complete(self.announce_batch(call, ledger, body).await?)
             }
@@ -975,6 +990,7 @@ impl PassthroughService {
             parser,
             context,
             rewriter,
+            intent,
         } = call;
         let limit = target.body_limit.min(MAX_BODY_BYTES);
         let raw = match collect(body, limit, status).await {
@@ -988,7 +1004,7 @@ impl PassthroughService {
             }
         };
         let created = parser.batch(&context.sent.exchange(status), &raw);
-        self.register_batch(caller, target, created, ledger, &context.rater)
+        self.register_batch(caller, target, created, intent, ledger, &context.rater)
             .await;
         match rewriter {
             Some(rewriter) => rewritten(raw, target, rewriter),
@@ -996,15 +1012,49 @@ impl PassthroughService {
         }
     }
 
+    /// A provider batch is admitted before it is sent: the caller must hold the deployment in
+    /// a model group, and the tokens it may queue are reserved like those of the batches
+    /// endpoint. A batch that could not be registered afterwards is refused here, not created.
+    fn batch_intent(
+        &self,
+        caller: &Caller<'_>,
+        target: &PassthroughTarget,
+        method: HttpMethod,
+        url: &Url,
+        body: &Bytes,
+    ) -> Result<Option<BatchIntent>, AppError> {
+        let UsageSpec::Provider(handler) = &target.usage else {
+            return Ok(None);
+        };
+        if !parser(*handler).batch_request(method, url.path()) {
+            return Ok(None);
+        }
+        let (Caller::Keyed(principal), Some(deployment), Some(_)) =
+            (caller, target.deployment, &self.p.jobs)
+        else {
+            return Err(invalid(
+                "a provider batch needs a keyed caller, a deployment and the job service",
+            ));
+        };
+        let placement = placement_of(&self.p.snapshot.load(), principal, deployment);
+        if placement.is_empty() {
+            return Err(AppError::ModelNotFound);
+        }
+        let tokens =
+            u64::try_from(body.len()).map_err(|_| invalid("the batch request is too large"))?;
+        Ok(Some(BatchIntent { placement, tokens }))
+    }
+
     async fn register_batch(
         &self,
         caller: &Caller<'_>,
         target: &PassthroughTarget,
         created: Option<BatchCreated>,
+        intent: Option<BatchIntent>,
         ledger: Ledger,
         rater: &Rater,
     ) {
-        let claim = match self.batch_claim(caller, target, created) {
+        let claim = match self.batch_claim(caller, target, created, intent) {
             Ok(claim) => claim,
             Err(reason) => {
                 tracing::warn!(event = "passthrough_batch_not_registered", endpoint = %target.id, reason);
@@ -1028,6 +1078,8 @@ impl PassthroughService {
                 "model": claim.model,
             }),
             window: BATCH_WINDOW,
+            placement: claim.placement,
+            tokens: claim.tokens,
         };
         match claim.jobs.adopt::<BatchesEndpoint>(adoption).await {
             Ok(job) => {
@@ -1044,8 +1096,10 @@ impl PassthroughService {
         caller: &'a Caller<'_>,
         target: &PassthroughTarget,
         created: Option<BatchCreated>,
+        intent: Option<BatchIntent>,
     ) -> Result<BatchClaim<'a>, &'static str> {
         let created = created.ok_or("response_without_batch")?;
+        let intent = intent.ok_or("batch_not_admitted")?;
         let jobs = self.p.jobs.as_deref().ok_or("jobs_unavailable")?;
         let Caller::Keyed(principal) = caller else {
             return Err("anonymous_caller");
@@ -1057,6 +1111,8 @@ impl PassthroughService {
             deployment,
             provider_ref: created.provider_ref,
             model: created.model,
+            placement: intent.placement,
+            tokens: intent.tokens,
         })
     }
 
@@ -1114,6 +1170,20 @@ struct Served {
     rewriter: Option<IdRewriter>,
     flat: Charge,
     sent: Option<Sent>,
+    batch: Option<BatchIntent>,
+}
+
+/// What a batch creation was admitted with.
+struct BatchIntent {
+    placement: Vec<ModelGroupId>,
+    tokens: u64,
+}
+
+fn reservation(principal: &Principal, batch: Option<&BatchIntent>) -> Vec<AdmitEffect> {
+    batch
+        .and_then(|batch| reserve_enqueued(&principal.facts, batch.tokens))
+        .into_iter()
+        .collect()
 }
 
 /// A response that is billed by what it says.
@@ -1155,6 +1225,7 @@ struct BatchCall<'a> {
     parser: &'static dyn UsageParser,
     context: &'a UsageContext,
     rewriter: Option<&'a IdRewriter>,
+    intent: Option<BatchIntent>,
 }
 
 struct BatchClaim<'a> {
@@ -1163,6 +1234,8 @@ struct BatchClaim<'a> {
     deployment: DeploymentId,
     provider_ref: String,
     model: Option<String>,
+    placement: Vec<ModelGroupId>,
+    tokens: u64,
 }
 
 async fn settle_now(ledger: Option<Ledger>, end: End, charge: Charge) {

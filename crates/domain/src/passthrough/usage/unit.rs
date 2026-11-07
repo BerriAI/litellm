@@ -143,7 +143,7 @@ pub(super) struct ComprehendMedical;
 
 fn comprehend_facts(ex: &Exchange<'_>) -> Result<Facts, Unparsed> {
     let operation = amz_operation(ex, "ComprehendMedical").ok_or(Unparsed::UnknownShape)?;
-    let request = ex.request_json().ok_or(Unparsed::UsageAbsent)?;
+    let request = ex.request_json().ok_or(Unparsed::RequestUnreadable)?;
     let chars = text(&request, "Text")
         .ok_or(Unparsed::UsageAbsent)?
         .chars()
@@ -244,8 +244,11 @@ impl UsageParser for Cursor {
 
 pub(super) struct DeepgramListen;
 
-fn deepgram_model(ex: &Exchange<'_>) -> Option<String> {
-    ex.query_param("model").map(str::to_owned)
+fn deepgram_channels(ex: &Exchange<'_>) -> Result<u64, Unparsed> {
+    match ex.query_param("channels")? {
+        None => Ok(1),
+        Some(count) => count.parse().map_err(|_| Unparsed::AmbiguousQuery),
+    }
 }
 
 fn deepgram_billed(seconds: Decimal, channels: u64) -> Result<Usage, Unparsed> {
@@ -256,7 +259,7 @@ fn deepgram_billed(seconds: Decimal, channels: u64) -> Result<Usage, Unparsed> {
 }
 
 struct DeepgramStream {
-    model: Option<String>,
+    model: Result<Option<String>, Unparsed>,
     metadata_seconds: Option<Decimal>,
     results_end: Decimal,
     channels: u64,
@@ -307,7 +310,9 @@ impl StreamUsage for DeepgramStream {
             channels,
         } = *self;
         let seconds = metadata_seconds.unwrap_or(results_end);
-        authoritative(deepgram_billed(seconds, channels).map(|usage| Facts::priced(model, usage)))
+        authoritative(model.and_then(|model| {
+            deepgram_billed(seconds, channels).map(|usage| Facts::priced(model, usage))
+        }))
     }
 
     fn partial(&self) -> Option<Usage> {
@@ -335,8 +340,9 @@ impl UsageParser for DeepgramListen {
                 .pointer("/metadata/channels")
                 .and_then(Value::as_u64)
                 .unwrap_or(1);
+            deepgram_channels(ex)?;
             Ok(Facts::priced(
-                deepgram_model(ex),
+                ex.query_param("model")?,
                 deepgram_billed(seconds, channels)?,
             ))
         });
@@ -345,13 +351,12 @@ impl UsageParser for DeepgramListen {
 
     fn stream(&self, ex: &Exchange<'_>) -> Box<dyn StreamUsage> {
         Box::new(DeepgramStream {
-            model: deepgram_model(ex),
+            model: ex
+                .query_param("model")
+                .and_then(|model| deepgram_channels(ex).map(|_| model)),
             metadata_seconds: None,
             results_end: Decimal::ZERO,
-            channels: ex
-                .query_param("channels")
-                .and_then(|c| c.parse().ok())
-                .unwrap_or(1),
+            channels: deepgram_channels(ex).unwrap_or(1),
         })
     }
 }
@@ -368,10 +373,16 @@ impl UsageParser for FalAi {
     }
 
     fn parse(&self, ex: &Exchange<'_>, _body: &[u8]) -> ParseResult {
-        let images = ex
-            .request_json()
-            .and_then(|request| request.get("num_images").and_then(Value::as_u64))
-            .unwrap_or(1);
+        let Some(request) = ex.request_json() else {
+            return ParseResult::Unparseable(Unparsed::RequestUnreadable);
+        };
+        let images = match request.get("num_images") {
+            None => 1,
+            Some(count) => match count.as_u64() {
+                Some(count) => count,
+                None => return ParseResult::Unparseable(Unparsed::UsageInvalid),
+            },
+        };
         if images == 0 || images > MAX_REQUESTED_IMAGES {
             return ParseResult::Unparseable(Unparsed::UsageInvalid);
         }

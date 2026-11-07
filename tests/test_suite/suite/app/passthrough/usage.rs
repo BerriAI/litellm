@@ -25,9 +25,13 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{Reply, World, draft, principal_of, read_all, request, world};
+use super::{Reply, World, draft, principal_of, read_all, request, world, world_with};
+use crate::app::admission::e2e::{Setup, policy};
 use crate::app::inference::rig::{STUB_RESPONSES, closed_base};
 use crate::support::bounded;
+use litellm_app::admission::AdmissionFailure;
+use litellm_app::error::AppError;
+use litellm_domain::limits::{RateLimits, ScopeKind};
 use litellm_test_suite::tenant::GroupPolicy;
 
 fn settled(w: &World) -> Vec<SettleItem> {
@@ -571,7 +575,11 @@ struct BatchWorld {
 }
 
 async fn batch_world(case: &str, with_deployment: bool) -> BatchWorld {
-    let mut w = world(case).await;
+    batch_world_with(case, with_deployment, Setup::default()).await
+}
+
+async fn batch_world_with(case: &str, with_deployment: bool, setup: Setup) -> BatchWorld {
+    let mut w = world_with(case, setup, 1000).await;
     let group = w
         .rig
         .group("pt-batch", ModelGroupKind::Exact, GroupPolicy::default())
@@ -745,34 +753,9 @@ async fn batch_ids_on_other_routes_are_never_registered() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn batch_that_cannot_be_registered_is_billed_at_the_declared_bound() {
+async fn batch_response_without_a_batch_is_billed_at_the_declared_bound() {
     bounded(async {
-        let BatchWorld { w, target, .. } = batch_world("pt_batch_unregistered", false).await;
-        w.capture.reply_with(Reply {
-            body: BATCH.as_bytes().to_vec(),
-            ..Reply::default()
-        });
-        send(
-            &w,
-            &target,
-            Post,
-            "/pt/anth/v1/messages/batches",
-            &json!({"requests": []}),
-        )
-        .await;
-        assert!(jobs(&w).await.is_empty());
-        let item = last(&w);
-        assert_eq!(
-            item.event,
-            BillingEvent::Settle {
-                basis: SettlementBasis::ContractEstimated
-            }
-        );
-        assert_eq!(item.cost.total.amount(), dec("3"));
-        let note = evidence(&item);
-        assert_eq!(note["usage_parse"], json!("batch_not_registered"));
-        assert_eq!(note["reason"], json!("endpoint_without_deployment"));
-
+        let BatchWorld { w, target, .. } = batch_world("pt_batch_unregistered", true).await;
         w.capture.reply_with(Reply {
             body: br#"{"type":"message_batch"}"#.to_vec(),
             ..Reply::default()
@@ -785,11 +768,218 @@ async fn batch_that_cannot_be_registered_is_billed_at_the_declared_bound() {
             &json!({"requests": []}),
         )
         .await;
+        let item = last(&w);
         assert_eq!(
-            evidence(&last(&w))["reason"],
-            json!("response_without_batch")
+            item.event,
+            BillingEvent::Settle {
+                basis: SettlementBasis::ContractEstimated
+            }
         );
+        assert_eq!(item.cost.total.amount(), dec("3"));
+        let note = evidence(&item);
+        assert_eq!(note["usage_parse"], json!("batch_not_registered"));
+        assert_eq!(note["reason"], json!("response_without_batch"));
         assert!(jobs(&w).await.is_empty());
+        w.close().await;
+    })
+    .await;
+}
+
+async fn open_reservations(w: &World) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT COUNT(*) AS "n!" FROM enqueued_token_reservations WHERE released_at IS NULL"#
+    )
+    .fetch_one(&w.rig.stack.fx.h.pool)
+    .await
+    .unwrap()
+}
+
+fn enqueued_cap(cap: u64) -> Setup {
+    Setup {
+        team_policy: Some(policy(
+            None,
+            Some(RateLimits {
+                enqueued_tokens: Some(cap),
+                ..RateLimits::default()
+            }),
+        )),
+        ..Setup::default()
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn batch_is_admitted_like_the_batches_endpoint_before_it_is_sent() {
+    bounded(async {
+        let BatchWorld { w, target, .. } =
+            batch_world_with("pt_batch_admission", true, enqueued_cap(400)).await;
+        let create = |padding: usize| json!({"requests": [], "pad": "x".repeat(padding)});
+        w.capture.reply_with(Reply {
+            body: BATCH.as_bytes().to_vec(),
+            ..Reply::default()
+        });
+        send(
+            &w,
+            &target,
+            Post,
+            "/pt/anth/v1/messages/batches",
+            &create(100),
+        )
+        .await;
+        assert_eq!(jobs(&w).await.len(), 1, "within the quota");
+        assert_eq!(open_reservations(&w).await, 1, "the team holds the tokens");
+
+        let sent_before = w.capture.seen().len();
+        let refused = w
+            .service
+            .call(
+                Caller::Keyed(&w.principal),
+                &target,
+                request(
+                    Post,
+                    "/pt/anth/v1/messages/batches",
+                    create(500).to_string().as_bytes(),
+                ),
+            )
+            .await
+            .err()
+            .unwrap();
+        let AppError::Admission(AdmissionFailure::RateLimited(rejection)) = refused else {
+            panic!("expected a rate limit, got {refused:?}");
+        };
+        assert_eq!(
+            rejection.scope.kind,
+            ScopeKind::EnqueuedTokens,
+            "the same refusal as the batches endpoint gives"
+        );
+        assert_eq!(w.capture.seen().len(), sent_before, "nothing was sent");
+        assert_eq!(jobs(&w).await.len(), 1);
+        assert_eq!(
+            open_reservations(&w).await,
+            1,
+            "the refused batch holds nothing"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn batch_that_cannot_be_registered_is_refused_before_it_is_sent() {
+    bounded(async {
+        let BatchWorld { w, target, .. } = batch_world("pt_batch_refused", false).await;
+        let mut ungranted = (*target).clone();
+        let group = w.rig.ungranted_group("pt-ungranted").await;
+        ungranted.deployment = Some(
+            w.rig
+                .deployment(group, STUB_RESPONSES, closed_base(), "gpt-4o")
+                .await,
+        );
+        for (target, expected) in [(&*target, "invalid"), (&ungranted, "not_found")] {
+            let error = w
+                .service
+                .call(
+                    Caller::Keyed(&w.principal),
+                    target,
+                    request(Post, "/pt/anth/v1/messages/batches", b"{}"),
+                )
+                .await
+                .err()
+                .unwrap();
+            let kind = match error {
+                AppError::InvalidRequest { .. } => "invalid",
+                AppError::ModelNotFound | AppError::NotFound => "not_found",
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(kind, expected);
+        }
+        assert!(w.capture.seen().is_empty(), "no batch was created upstream");
+        assert!(jobs(&w).await.is_empty());
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn request_derived_usage_of_an_unkept_or_malformed_request_is_billed_at_the_bound() {
+    bounded(async {
+        let w = world("pt_request_derived").await;
+        let target = target_with(&w, "/pt/fal", Some("5"), |t| {
+            t.usage = UsageSpec::Provider(Handler::FalAi);
+        })
+        .await;
+        w.capture
+            .reply_with(json_reply(200, &json!({"request_id": "r1"})));
+        let oversized = json!({"num_images": 2, "pad": "x".repeat(9 * 1024 * 1024)});
+        let cases = [
+            (oversized, "request_unreadable", dec("5")),
+            (json!({"num_images": "two"}), "usage_invalid", dec("5")),
+        ];
+        for (body, reason, total) in cases {
+            send(&w, &target, Post, "/pt/fal/fal-ai/flux/dev", &body).await;
+            let item = last(&w);
+            assert_eq!(item.cost.total.amount(), total, "{reason}");
+            assert_eq!(evidence(&item)["reason"], json!(reason));
+        }
+        send(
+            &w,
+            &target,
+            Post,
+            "/pt/fal/fal-ai/flux/dev",
+            &json!({"prompt": "x"}),
+        )
+        .await;
+        let note = evidence(&last(&w));
+        assert_ne!(
+            note["reason"],
+            json!("request_unreadable"),
+            "a missing field is one image"
+        );
+        assert_ne!(note["reason"], json!("usage_invalid"));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn batch_token_estimate_is_the_request_body_size_in_bytes() {
+    bounded(async {
+        let body = json!({"requests": [], "pad": "x".repeat(200)}).to_string();
+        let exact = u64::try_from(body.len()).unwrap();
+        let BatchWorld { w, target, .. } =
+            batch_world_with("pt_batch_estimate", true, enqueued_cap(exact)).await;
+        w.capture.reply_with(Reply {
+            body: BATCH.as_bytes().to_vec(),
+            ..Reply::default()
+        });
+        let call = |text: String| {
+            w.service.call(
+                Caller::Keyed(&w.principal),
+                &target,
+                request(Post, "/pt/anth/v1/messages/batches", text.as_bytes()),
+            )
+        };
+        let longer = format!("{body} ");
+        let refused = call(longer).await.err().unwrap();
+        assert!(
+            matches!(
+                refused,
+                AppError::Admission(AdmissionFailure::RateLimited(_))
+            ),
+            "one byte more than the quota is refused: {refused:?}"
+        );
+        assert!(w.capture.seen().is_empty());
+        let admitted = call(body).await.unwrap();
+        read_all(admitted).await;
+        assert_eq!(
+            jobs(&w).await.len(),
+            1,
+            "a body of exactly the quota is admitted"
+        );
+        assert_eq!(open_reservations(&w).await, 1);
         w.close().await;
     })
     .await;

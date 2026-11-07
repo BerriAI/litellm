@@ -140,8 +140,12 @@ impl UsageParser for Anthropic {
         Box::new(AnthropicStream::default())
     }
 
+    fn batch_request(&self, method: HttpMethod, path: &str) -> bool {
+        method == HttpMethod::Post && ends(path, "/v1/messages/batches")
+    }
+
     fn batch_route(&self, ex: &Exchange<'_>) -> bool {
-        is_post(ex) && ends(ex.path, "/v1/messages/batches") && ex.succeeded()
+        self.batch_request(ex.method, ex.path) && ex.succeeded()
     }
 
     fn batch(&self, ex: &Exchange<'_>, body: &[u8]) -> Option<BatchCreated> {
@@ -230,6 +234,9 @@ fn openai_usage(route: OpenaiRoute, usage: Option<&Value>) -> Result<Usage, Unpa
 }
 
 fn counted_images(ex: &Exchange<'_>, doc: &Value) -> Result<Usage, Unparsed> {
+    if ex.request_truncated {
+        return Err(Unparsed::RequestUnreadable);
+    }
     let count = doc
         .get("data")
         .and_then(Value::as_array)
@@ -780,8 +787,12 @@ impl UsageParser for Vertex {
         google_stream(ex, true)
     }
 
+    fn batch_request(&self, method: HttpMethod, path: &str) -> bool {
+        method == HttpMethod::Post && ends(path, "/batchPredictionJobs")
+    }
+
     fn batch_route(&self, ex: &Exchange<'_>) -> bool {
-        is_post(ex) && ends(ex.path, "/batchPredictionJobs") && ex.succeeded()
+        self.batch_request(ex.method, ex.path) && ex.succeeded()
     }
 
     fn batch(&self, ex: &Exchange<'_>, body: &[u8]) -> Option<BatchCreated> {
