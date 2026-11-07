@@ -938,6 +938,24 @@ async fn request_derived_usage_of_an_unkept_or_malformed_request_is_billed_at_th
             "a missing field is one image"
         );
         assert_ne!(note["reason"], json!("usage_invalid"));
+
+        let images = target_with(&w, "/pt/oai", Some("5"), |t| {
+            t.usage = UsageSpec::Provider(Handler::Openai);
+        })
+        .await;
+        w.capture.reply_with(json_reply(
+            200,
+            &json!({"created": 1, "data": [{"url": "https://x/1.png"}]}),
+        ));
+        let big = json!({"size": "1024x1792", "quality": "hd", "pad": "x".repeat(9 * 1024 * 1024)});
+        send(&w, &images, Post, "/pt/oai/v1/images/generations", &big).await;
+        let item = last(&w);
+        assert_eq!(item.cost.total.amount(), dec("5"));
+        assert_eq!(
+            evidence(&item)["reason"],
+            json!("request_unreadable"),
+            "a size that was not kept is not defaulted"
+        );
         w.close().await;
     })
     .await;
