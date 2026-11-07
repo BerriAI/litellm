@@ -22,27 +22,62 @@ use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{AdmittedOp, EventMeta, SettleItem};
 use litellm_ports::passthrough::UpstreamFault;
+use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
+use super::usage::Tap;
 use crate::admission::Ticket;
 use crate::inference::{CallAdmission, settle_with_retries};
 
 const PROVIDER_LABEL: &str = "passthrough";
 
+/// What the response said the call used, priced.
+#[derive(Debug, Clone)]
+pub(super) struct Metered {
+    pub(super) amount: Money,
+    pub(super) usage: Usage,
+    /// The catalog breakdown when `amount` is exactly its total.
+    pub(super) breakdown: Option<CostBreakdown>,
+    /// The upstream reported the usage itself, the gateway did not derive it.
+    pub(super) upstream: bool,
+    pub(super) note: Value,
+}
+
+/// A call whose usage is not known: the endpoint's declared upper bound.
+#[derive(Debug, Clone)]
+pub(super) struct Declared {
+    pub(super) amount: Money,
+    pub(super) evidence: Value,
+}
+
 /// What a call that was served is charged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) enum Charge {
     /// The endpoint's `cost_per_request`.
     Flat(Money),
     /// What the upstream reported for the request.
     Reported(Money),
+    /// What the response's usage costs.
+    Metered(Metered),
+    /// The declared upper bound, because the response could not be read.
+    Declared(Declared),
 }
 
 impl Charge {
-    fn amount(self) -> Money {
+    fn amount(&self) -> Money {
         match self {
-            Charge::Flat(amount) | Charge::Reported(amount) => amount,
+            Charge::Flat(amount) | Charge::Reported(amount) => *amount,
+            Charge::Metered(metered) => metered.amount,
+            Charge::Declared(declared) => declared.amount,
+        }
+    }
+
+    fn evidence(&self) -> Option<Value> {
+        match self {
+            Charge::Flat(_) | Charge::Reported(_) => None,
+            Charge::Metered(metered) => Some(metered.note.clone()),
+            Charge::Declared(declared) => Some(declared.evidence.clone()),
         }
     }
 }
@@ -101,78 +136,111 @@ fn cost_of(version: PriceVersion, amount: Money) -> CostBreakdown {
     }
 }
 
+struct Outcome {
+    event: BillingEvent,
+    usage: Usage,
+    amount: Money,
+    breakdown: Option<CostBreakdown>,
+    evidence: Option<Value>,
+}
+
+impl Outcome {
+    fn plain(event: BillingEvent, usage: Usage, amount: Money) -> Outcome {
+        Outcome {
+            event,
+            usage,
+            amount,
+            breakdown: None,
+            evidence: None,
+        }
+    }
+}
+
+fn settle_basis(basis: SettlementBasis) -> BillingEvent {
+    BillingEvent::Settle { basis }
+}
+
+fn outcome(end: End, charge: Charge) -> Outcome {
+    match (end, charge) {
+        (End::NotInvoked, _) => Outcome::plain(
+            BillingEvent::SettleNotInvoked,
+            usage(UsageSource::Estimated, 0),
+            Money::ZERO,
+        ),
+        (End::Completed | End::UpstreamError, Charge::Reported(amount)) => Outcome::plain(
+            settle_basis(SettlementBasis::Authoritative),
+            usage(UsageSource::Upstream, 1),
+            amount,
+        ),
+        (End::UpstreamError, _) => Outcome::plain(
+            settle_basis(SettlementBasis::ProvenZero),
+            usage(UsageSource::Estimated, 0),
+            Money::ZERO,
+        ),
+        (End::Completed, Charge::Flat(amount)) => Outcome::plain(
+            settle_basis(SettlementBasis::ContractEstimated),
+            usage(UsageSource::Estimated, 1),
+            amount,
+        ),
+        (End::Completed, Charge::Metered(metered)) => Outcome {
+            event: settle_basis(if metered.upstream {
+                SettlementBasis::Authoritative
+            } else {
+                SettlementBasis::ContractEstimated
+            }),
+            usage: metered.usage,
+            amount: metered.amount,
+            breakdown: metered.breakdown,
+            evidence: Some(metered.note),
+        },
+        (End::Completed, Charge::Declared(declared)) => Outcome {
+            evidence: Some(declared.evidence),
+            ..Outcome::plain(
+                settle_basis(SettlementBasis::ContractEstimated),
+                usage(UsageSource::Estimated, 1),
+                declared.amount,
+            )
+        },
+        (End::Unknown, charge) => Outcome {
+            evidence: charge.evidence(),
+            ..Outcome::plain(
+                settle_basis(SettlementBasis::Unknown),
+                usage(UsageSource::Estimated, 1),
+                charge.amount(),
+            )
+        },
+        (End::Cut(reason, forwarded), charge) => Outcome {
+            evidence: Some(serde_json::json!({
+                "forwarded_bytes": forwarded,
+                "reason": reason,
+                "usage": charge.evidence(),
+            })),
+            ..Outcome::plain(
+                settle_basis(SettlementBasis::PartialEvidence),
+                usage(UsageSource::Estimated, 1),
+                charge.amount(),
+            )
+        },
+    }
+}
+
 impl Ledger {
     fn item(&self, end: End, charge: Charge) -> SettleItem {
-        let (event, source, requests, amount, evidence) = match (end, charge) {
-            (End::Completed, Charge::Flat(amount)) => (
-                BillingEvent::Settle {
-                    basis: SettlementBasis::ContractEstimated,
-                },
-                UsageSource::Estimated,
-                1,
-                amount,
-                None,
-            ),
-            (End::Completed | End::UpstreamError, Charge::Reported(amount)) => (
-                BillingEvent::Settle {
-                    basis: SettlementBasis::Authoritative,
-                },
-                UsageSource::Upstream,
-                1,
-                amount,
-                None,
-            ),
-            (End::UpstreamError, Charge::Flat(_)) => (
-                BillingEvent::Settle {
-                    basis: SettlementBasis::ProvenZero,
-                },
-                UsageSource::Estimated,
-                0,
-                Money::ZERO,
-                None,
-            ),
-            (End::NotInvoked, _) => (
-                BillingEvent::SettleNotInvoked,
-                UsageSource::Estimated,
-                0,
-                Money::ZERO,
-                None,
-            ),
-            (End::Unknown, charge) => (
-                BillingEvent::Settle {
-                    basis: SettlementBasis::Unknown,
-                },
-                UsageSource::Estimated,
-                1,
-                charge.amount(),
-                None,
-            ),
-            (End::Cut(reason, forwarded), charge) => (
-                BillingEvent::Settle {
-                    basis: SettlementBasis::PartialEvidence,
-                },
-                UsageSource::Estimated,
-                1,
-                charge.amount(),
-                serde_json::to_value(serde_json::json!({
-                    "forwarded_bytes": forwarded,
-                    "reason": reason,
-                }))
-                .ok(),
-            ),
-        };
+        let outcome = outcome(end, charge);
         SettleItem {
             op: self.op.id,
-            event,
+            event: outcome.event,
             usage_detail: UsageDetail::Service {
                 family: EndpointFamily::Passthrough,
                 target: TargetRef::Passthrough(self.endpoint),
                 deployment: None,
                 provider: PROVIDER_LABEL.to_owned(),
-                usage: usage(source, requests),
+                usage: outcome.usage,
             },
-            cost: cost_of(self.version, amount),
-            evidence,
+            cost: outcome
+                .breakdown
+                .unwrap_or_else(|| cost_of(self.version, outcome.amount)),
+            evidence: outcome.evidence,
             meta: EventMeta::default(),
         }
     }
@@ -197,6 +265,7 @@ pub(super) struct Forward {
     settling: Option<JoinHandle<()>>,
     ledger: Option<Ledger>,
     charge: Charge,
+    tap: Option<Tap>,
     error_status: bool,
     forwarded: u64,
     failure: Option<io::Error>,
@@ -208,6 +277,7 @@ impl Forward {
         body: BoxStream<'static, Result<Bytes, UpstreamFault>>,
         ledger: Option<Ledger>,
         charge: Charge,
+        tap: Option<Tap>,
         error_status: bool,
         tasks: TaskTracker,
     ) -> Forward {
@@ -216,6 +286,7 @@ impl Forward {
             settling: None,
             ledger,
             charge,
+            tap,
             error_status,
             forwarded: 0,
             failure: None,
@@ -231,10 +302,19 @@ impl Forward {
         }
     }
 
+    fn charge_of(&mut self, end: &End) -> Charge {
+        match (self.tap.take(), end) {
+            (Some(tap), End::Completed) => tap.finish(),
+            (Some(tap), End::Cut(..)) => tap.cut(),
+            (_, _) => self.charge.clone(),
+        }
+    }
+
     fn finish(&mut self, end: End) {
         self.body = None;
         if let Some(ledger) = self.ledger.take() {
-            self.settling = Some(self.tasks.spawn(ledger.settle(end, self.charge)));
+            let charge = self.charge_of(&end);
+            self.settling = Some(self.tasks.spawn(ledger.settle(end, charge)));
         }
     }
 }
@@ -256,6 +336,9 @@ impl Stream for Forward {
             match ready!(body.poll_next_unpin(cx)) {
                 Some(Ok(chunk)) => {
                     this.forwarded = this.forwarded.saturating_add(chunk.len() as u64);
+                    if let Some(tap) = this.tap.as_mut() {
+                        tap.push(&chunk);
+                    }
                     return Poll::Ready(Some(Ok(chunk)));
                 }
                 Some(Err(fault)) => {
@@ -283,7 +366,7 @@ impl Drop for Forward {
             return;
         };
         let end = self.cut(PartialReason::ClientCancelled);
-        let charge = self.charge;
+        let charge = self.charge_of(&end);
         if tokio::runtime::Handle::try_current().is_ok() {
             self.tasks.spawn(ledger.settle(end, charge));
         }

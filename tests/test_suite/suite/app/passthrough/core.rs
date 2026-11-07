@@ -422,8 +422,8 @@ async fn cost_per_request_default_zero_prefers_upstream_reported_usage() {
                 "/pt/flat/x",
                 Some("not-a-number"),
                 200,
-                SettlementBasis::Authoritative,
-                Decimal::ZERO,
+                SettlementBasis::ContractEstimated,
+                dec("1"),
             ),
             (
                 "/pt/flat/x",
