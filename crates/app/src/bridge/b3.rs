@@ -693,7 +693,7 @@ fn messages_usage(tokens: &Tokens, rec: &mut Recorder) -> Result<messages::Usage
         output_tokens: Some(tokens.output),
         cache_creation_input_tokens: count(tokens.cache_write),
         cache_read_input_tokens: count(tokens.cache_read),
-        extra: extra,
+        extra,
     })
 }
 

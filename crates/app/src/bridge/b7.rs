@@ -1252,8 +1252,6 @@ impl Tier {
         }
     }
 
-    /// The name chat and Responses use; they have no batch tier.
-    /// The name messages uses; it has no flex tier.
     pub(super) fn anthropic_name(self) -> Option<&'static str> {
         match self {
             Tier::Standard => Some("standard"),
