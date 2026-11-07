@@ -28,3 +28,5 @@ futures-util.workspace = true
 http-body-util.workspace = true
 tokio-util.workspace = true
 serde.workspace = true
+url.workspace = true
+tungstenite.workspace = true

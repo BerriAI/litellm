@@ -3,6 +3,7 @@
 //! PostgreSQL adapters: schema verification, identifier and timestamp conversions.
 
 pub mod async_jobs;
+pub mod audit;
 pub mod auth;
 pub mod billing;
 pub mod catalog;

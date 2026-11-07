@@ -1,0 +1,544 @@
+//! The HTTP helpers of the realtime API (design §8.18.3, B table): `client_secrets` and
+//! `transcription_sessions` count one request and bill nothing, and `calls` (the WebRTC SDP
+//! exchange) is admitted once per call on the deployment's declared longest call and settled on
+//! that bound, because the media never passes the gateway.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use litellm_domain::admission::end_user::RequestIdentities;
+use litellm_domain::admission::headers::RateLimitHeaders;
+use litellm_domain::admission::models::{Resolution, ResolvedModel};
+use litellm_domain::billing::{
+    CallEnd, ChargePolicy, OperationRole, SafetyFactor, SettlementContract, Slot, UsageOrigin,
+};
+use litellm_domain::cost::apply::PricingContext;
+use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::ids::RequestId;
+use litellm_domain::ratelimit::InputTokens;
+use litellm_domain::resource::ResourceRef;
+use litellm_domain::router::timeouts::RequestBudget;
+use litellm_domain::session::turn_bound::{TurnCtx, bound};
+use litellm_domain::usage::Usage;
+use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
+use litellm_ports::billing::OperationKey;
+use litellm_ports::config::DeploymentRow;
+use litellm_ports::provider::{DeploymentView, Protocol, ProviderId, upstream_model_of};
+use litellm_ports::session::{HelperReply, HelperRequest, RealtimeHelper};
+use rust_decimal::prelude::ToPrimitive;
+use serde_json::Value;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::admission::{AdmissionShape, CallPlan, PlannedOp};
+use crate::auth::{Credentials, Principal, RequestContext, resolve_requested_model};
+use crate::billing::{Pricing, settle_item_for_end};
+use crate::catalog::lookup;
+use crate::error::AppError;
+use crate::identity::api_auth::ApiAuthentication;
+use crate::inference::count_tokens::counted_in_rate;
+use crate::inference::{
+    PipelineServices, deployment_url, price_version, settle_with_retries, unique_keys, zero_bound,
+};
+use crate::router::{
+    AttemptFailure, AttemptOutcome, DeploymentNeeds, RouteDecision, RouteRequest, RoutingControls,
+    group_row,
+};
+
+/// The longest SDP offer or helper body the gateway forwards.
+pub const MAX_HELPER_BODY_BYTES: usize = 65_536;
+
+/// Settings of the helpers.
+#[derive(Debug, Clone, Copy)]
+pub struct HelperConfig {
+    /// The most audio tokens one second of a call amounts to (§8.18.5.3).
+    pub audio_tokens_per_second: u64,
+    /// A call is settled on its bound times this factor (§8.18.3).
+    pub safety_factor: SafetyFactor,
+    /// How long routing and the upstream exchange may take.
+    pub budget: Duration,
+}
+
+impl Default for HelperConfig {
+    fn default() -> HelperConfig {
+        HelperConfig {
+            audio_tokens_per_second: 20,
+            safety_factor: SafetyFactor::DEFAULT,
+            budget: Duration::from_secs(30),
+        }
+    }
+}
+
+/// What the edge hands a helper: the client's credentials, the helper asked for, its query and
+/// body.
+pub struct HelperInbound {
+    pub creds: Option<Credentials>,
+    pub ctx: RequestContext,
+    pub request_id: RequestId,
+    pub cancel: CancellationToken,
+    pub helper: RealtimeHelper,
+    pub content_type: String,
+    pub query: Vec<(String, String)>,
+    pub body: Bytes,
+}
+
+pub struct HelperOutcome {
+    pub reply: HelperReply,
+    pub ratelimit: RateLimitHeaders,
+}
+
+pub struct RealtimeHelpers<A: ApiAuthentication> {
+    svc: Arc<PipelineServices<A>>,
+    cfg: HelperConfig,
+}
+
+/// The pointers into a JSON helper body that name the model, in the order they are read.
+const MODEL_POINTERS: [&str; 3] = [
+    "/session/model",
+    "/model",
+    "/input_audio_transcription/model",
+];
+
+impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
+    pub fn new(svc: Arc<PipelineServices<A>>, cfg: HelperConfig) -> RealtimeHelpers<A> {
+        RealtimeHelpers { svc, cfg }
+    }
+
+    pub async fn run(&self, inbound: HelperInbound) -> Result<HelperOutcome, AppError> {
+        let svc = &*self.svc;
+        let principal = svc
+            .auth
+            .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
+            .await?;
+        let shape = match inbound.helper {
+            RealtimeHelper::Call => AdmissionShape::WEBRTC_CALL,
+            RealtimeHelper::ClientSecret | RealtimeHelper::TranscriptionSession => {
+                AdmissionShape::COUNT_TOKENS
+            }
+        };
+        svc.admission.gate(&principal, shape).await?;
+        let (name, body) = self.named(&inbound)?;
+        let requested = self.resolve(&principal, &name)?;
+        match inbound.helper {
+            RealtimeHelper::Call => self.call(&principal, &inbound, requested, body).await,
+            RealtimeHelper::ClientSecret | RealtimeHelper::TranscriptionSession => {
+                let group = requested.group;
+                let (reply, ratelimit) = counted_in_rate(
+                    svc,
+                    &principal,
+                    shape,
+                    group,
+                    self.exchange(&principal, &inbound, requested, body, None),
+                )
+                .await?;
+                Ok(HelperOutcome { reply, ratelimit })
+            }
+        }
+    }
+
+    /// The model the request names and the body to forward. A JSON body is judged and forwarded
+    /// as one document: a repeated key is refused, so that the model the gateway authorizes is
+    /// the one the upstream reads.
+    fn named(&self, inbound: &HelperInbound) -> Result<(String, Bytes), AppError> {
+        if inbound.body.len() > MAX_HELPER_BODY_BYTES {
+            return Err(AppError::PayloadTooLarge {
+                limit_bytes: MAX_HELPER_BODY_BYTES,
+            });
+        }
+        let query = inbound
+            .query
+            .iter()
+            .find(|(name, _)| name == "model")
+            .map(|(_, value)| value.clone());
+        if inbound.helper == RealtimeHelper::Call {
+            return query
+                .map(|name| (name, inbound.body.clone()))
+                .ok_or_else(|| AppError::InvalidRequest {
+                    reason: "the call needs a model".to_owned(),
+                });
+        }
+        let invalid = |reason: &str| AppError::InvalidRequest {
+            reason: reason.to_owned(),
+        };
+        if !inbound.body.is_empty() {
+            unique_keys(&inbound.body).map_err(|reason| AppError::InvalidRequest { reason })?;
+        }
+        let document: Value = if inbound.body.is_empty() {
+            Value::Object(serde_json::Map::new())
+        } else {
+            serde_json::from_slice(&inbound.body).map_err(|_| invalid("the body is not JSON"))?
+        };
+        if !document.is_object() {
+            return Err(invalid("the body must be a JSON object"));
+        }
+        let name = MODEL_POINTERS
+            .iter()
+            .find_map(|pointer| document.pointer(pointer).and_then(Value::as_str))
+            .map(str::to_owned)
+            .or(query)
+            .ok_or_else(|| invalid("the request needs a model"))?;
+        Ok((name, inbound.body.clone()))
+    }
+
+    fn resolve(&self, principal: &Principal, name: &str) -> Result<ResolvedModel, AppError> {
+        let snapshot = self.svc.snapshot.load();
+        let requested = match resolve_requested_model(&snapshot, principal, name) {
+            Resolution::Resolved(resolved) => resolved,
+            Resolution::Unavailable(group) => return Err(AppError::ModelUnavailable { group }),
+            Resolution::NotFound => return Err(AppError::ModelNotFound),
+        };
+        group_row(&snapshot, principal, requested.group)
+            .and_then(|row| row.settings.as_ref())
+            .ok_or(AppError::ModelNotFound)?;
+        Ok(requested)
+    }
+
+    async fn route(
+        &self,
+        principal: &Principal,
+        requested: &ResolvedModel,
+    ) -> Result<RouteDecision, AppError> {
+        let svc = &*self.svc;
+        let now_ms = u64::try_from(svc.clock.now().as_millisecond()).unwrap_or(0);
+        let budget_ms = u64::try_from(self.cfg.budget.as_millis()).unwrap_or(u64::MAX);
+        let controls = RoutingControls {
+            deployment_id: None,
+            needs: DeploymentNeeds {
+                family: Some(EndpointFamily::Realtime),
+                webrtc: true,
+                ..DeploymentNeeds::default()
+            },
+        };
+        let excluded = BTreeSet::new();
+        let resources = crate::resources::ResourceRefSet::default();
+        let request = RouteRequest {
+            principal,
+            group: requested.clone(),
+            protocol: Protocol::Chat,
+            controls: &controls,
+            continuity: None,
+            affinity: None,
+            estimated_tokens: 0,
+            budget: RequestBudget {
+                deadline_ms: now_ms.saturating_add(budget_ms),
+            },
+            tags: Vec::new(),
+            region: None,
+            excluded: &excluded,
+            resources: &resources,
+        };
+        Ok(svc.router.route(&request).await?)
+    }
+
+    /// One exchange with the upstream of the routed deployment. The model the client named is
+    /// replaced by the deployment's own model before the body leaves; nothing else of the
+    /// client's request is forwarded.
+    async fn exchange(
+        &self,
+        principal: &Principal,
+        inbound: &HelperInbound,
+        requested: ResolvedModel,
+        body: Bytes,
+        routed: Option<RouteDecision>,
+    ) -> Result<HelperReply, AppError> {
+        let svc = &*self.svc;
+        let decision = match routed {
+            Some(decision) => decision,
+            None => self.route(principal, &requested).await?,
+        };
+        let started = Instant::now();
+        let outcome = self
+            .forward(inbound, &decision.deployment, &requested, body)
+            .await;
+        svc.router.observe(
+            decision.in_flight,
+            AttemptOutcome {
+                group: requested.group,
+                captured: requested.captured.clone(),
+                org: principal.org,
+                probe: decision.probe,
+                latency: started.elapsed(),
+                tokens: 0,
+                failure: outcome.as_ref().err().and_then(|error| match error {
+                    AppError::Upstream(failure) => Some(AttemptFailure {
+                        status: failure.status,
+                        class: failure.class,
+                    }),
+                    _ => None,
+                }),
+            },
+        );
+        outcome
+    }
+
+    async fn forward(
+        &self,
+        inbound: &HelperInbound,
+        deployment: &DeploymentRow,
+        requested: &ResolvedModel,
+        body: Bytes,
+    ) -> Result<HelperReply, AppError> {
+        let svc = &*self.svc;
+        let ports = svc
+            .providers
+            .get(&ProviderId(deployment.provider.clone()))
+            .ok_or(AppError::Internal(
+                "the realtime provider is not registered",
+            ))?;
+        let provider = ports
+            .families
+            .realtime
+            .clone()
+            .ok_or(AppError::Internal("the deployment has no realtime port"))?;
+        let base = deployment_url(deployment)
+            .ok_or(AppError::Internal("the deployment has no base url"))?;
+        let credentials = svc.credentials.resolve(deployment, None).await?;
+        let view = DeploymentView {
+            row: deployment,
+            captured_model: requested.captured.as_deref(),
+            base_url: &base,
+            provider_params: &deployment.params.provider,
+        };
+        let upstream_model = upstream_model_of(deployment, requested.captured.as_deref());
+        let request = HelperRequest {
+            helper: inbound.helper,
+            content_type: inbound.content_type.clone(),
+            body: with_upstream_model(inbound.helper, body, &upstream_model)?,
+            query: inbound
+                .query
+                .iter()
+                .filter(|(name, _)| name == "model")
+                .map(|(name, _)| (name.clone(), upstream_model.to_string()))
+                .collect(),
+        };
+        tokio::select! {
+            biased;
+            () = inbound.cancel.cancelled() => Err(AppError::Cancelled),
+            reply = provider.helper(&view, &credentials, request) => reply.map_err(AppError::Upstream),
+        }
+    }
+
+    /// One WebRTC call: admitted on its longest length, exchanged, and settled on that bound.
+    async fn call(
+        &self,
+        principal: &Principal,
+        inbound: &HelperInbound,
+        requested: ResolvedModel,
+        body: Bytes,
+    ) -> Result<HelperOutcome, AppError> {
+        let svc = &*self.svc;
+        let decision = self.route(principal, &requested).await?;
+        let deployment = decision.deployment.clone();
+        let snapshot = svc.snapshot.load();
+        let price = price_version(&snapshot)?;
+        let entry = snapshot.catalog.as_deref().and_then(|catalog| {
+            lookup(
+                catalog,
+                &deployment.provider,
+                &upstream_model_of(&deployment, requested.captured.as_deref()),
+            )
+        });
+        let prices = entry.map(|e| e.lowered.prices.clone()).unwrap_or_default();
+        let adjustments = entry
+            .map(|e| e.lowered.adjustments.clone())
+            .unwrap_or_default();
+        let seconds = deployment
+            .params
+            .max_call_seconds
+            .map(|s| u64::from(s.get()));
+        let (call_bound, unboundable) = match seconds {
+            None => (
+                zero_bound(price),
+                Some(Unboundable {
+                    unit: "audio_seconds",
+                    reason: "call_not_capped",
+                }),
+            ),
+            Some(secs) => {
+                let ctx = TurnCtx {
+                    prices: &prices,
+                    adjustments: &adjustments,
+                    at: svc.clock.now(),
+                    context_tokens: Some(0),
+                    max_turn_window: Duration::from_secs(secs),
+                    audio_tokens_per_second: self.cfg.audio_tokens_per_second,
+                    max_output_tokens: deployment
+                        .params
+                        .max_response_output_tokens
+                        .map(|cap| u64::from(cap.get())),
+                    transcription: false,
+                };
+                match bound(&ctx, &price) {
+                    Ok(bound) => (bound, None),
+                    Err(reason) => (zero_bound(price), Some(reason)),
+                }
+            }
+        };
+        let key = OperationKey {
+            request_id: inbound.request_id,
+            attempt_index: 0,
+            part_index: 0,
+            slot: Slot::PRIMARY,
+        };
+        let plan = call_plan(&requested, &deployment, key, call_bound, unboundable);
+        let mut ticket = match svc
+            .admission
+            .admit(principal, AdmissionShape::WEBRTC_CALL, plan)
+            .await
+        {
+            Ok(ticket) => ticket,
+            Err(failure) => return Err(failure.into()),
+        };
+        let ratelimit = ticket.headers().clone();
+        if let Err(failure) = svc.admission.dispatch(&mut ticket, &[key]).await {
+            svc.admission.abandon(ticket).await;
+            return Err(failure.into());
+        }
+        let outcome = self
+            .exchange(principal, inbound, requested.clone(), body, Some(decision))
+            .await;
+        let end = match &outcome {
+            Ok(_) => CallEnd::CompletedEstimated,
+            Err(AppError::Upstream(failure)) if !failure.sent => CallEnd::NotInvoked,
+            Err(_) => CallEnd::NoEvidence,
+        };
+        let usage = match (end, seconds) {
+            (CallEnd::CompletedEstimated, Some(secs)) => self.call_usage(secs, &deployment),
+            _ => Usage::estimated(),
+        };
+        let item = ticket.operations().first().and_then(|admitted| {
+            let pricing = Pricing {
+                prices: &prices,
+                adjustments: &adjustments,
+                ctx: PricingContext {
+                    at: admitted.event_at,
+                    explicit_cache: false,
+                    price_version: price,
+                },
+            };
+            let detail = UsageDetail::Llm {
+                requested_group: requested.group,
+                served_group: requested.group,
+                deployment: deployment.id,
+                provider: deployment.provider.clone(),
+                captured_model: requested.captured.clone(),
+                usage,
+                cache_hit: false,
+            };
+            match settle_item_for_end(admitted.id, end, detail, &pricing) {
+                Ok(mut item) => {
+                    item.evidence = Some(serde_json::json!({
+                        "webrtc_call": {
+                            "max_call_seconds": seconds,
+                            "safety_factor": rust_decimal::Decimal::from(self.cfg.safety_factor).to_string(),
+                        },
+                    }));
+                    Some(item)
+                }
+                Err(error) => {
+                    tracing::error!(event = "webrtc_call_unpriceable", %error);
+                    None
+                }
+            }
+        });
+        if let Err(error) = settle_with_retries(
+            &*svc.admission,
+            svc.cfg.settle_retries,
+            ticket,
+            item.into_iter().collect(),
+            0,
+        )
+        .await
+        {
+            tracing::error!(event = "webrtc_call_settlement_failed", %error);
+        }
+        outcome.map(|reply| HelperOutcome { reply, ratelimit })
+    }
+
+    /// The usage a call is settled on: its longest length of audio and the capped output, each
+    /// times the safety factor.
+    fn call_usage(&self, secs: u64, deployment: &DeploymentRow) -> Usage {
+        let factor = rust_decimal::Decimal::from(self.cfg.safety_factor);
+        let scaled = |tokens: u64| {
+            (rust_decimal::Decimal::from(tokens) * factor)
+                .ceil()
+                .to_u64()
+                .unwrap_or(u64::MAX)
+        };
+        let mut usage = Usage::estimated();
+        usage.audio_in = scaled(secs.saturating_mul(self.cfg.audio_tokens_per_second));
+        usage.audio_out = deployment
+            .params
+            .max_response_output_tokens
+            .map_or(0, |cap| scaled(u64::from(cap.get())));
+        usage
+    }
+}
+
+fn call_plan(
+    requested: &ResolvedModel,
+    deployment: &DeploymentRow,
+    key: OperationKey,
+    bound: UpperBound,
+    unboundable: Option<Unboundable>,
+) -> CallPlan {
+    CallPlan {
+        served_group: requested.group,
+        deployment: Some(deployment.id),
+        provider: Some(deployment.provider.clone()),
+        tags: Vec::new(),
+        requested_class: None,
+        end_user: RequestIdentities {
+            header: None,
+            body_user: None,
+            anthropic_user_id: None,
+            safety_identifier: None,
+        },
+        input: InputTokens {
+            uncached: 0,
+            cache_read: 0,
+        },
+        max_output: 0,
+        unboundable,
+        n: 1,
+        ops: vec![PlannedOp {
+            key,
+            role: OperationRole::Primary,
+            parent: None,
+            origin: UsageOrigin::User,
+            resource: ResourceRef::ModelGroup(requested.group),
+            contract: SettlementContract::Metered,
+            charge: ChargePolicy::Billable,
+            bound,
+        }],
+        admit_effects: Vec::new(),
+    }
+}
+
+/// The body with the model the client named replaced by the deployment's own. An SDP offer has
+/// no model in it and goes as it is.
+fn with_upstream_model(
+    helper: RealtimeHelper,
+    body: Bytes,
+    upstream_model: &str,
+) -> Result<Bytes, AppError> {
+    if helper == RealtimeHelper::Call || body.is_empty() {
+        return Ok(body);
+    }
+    let mut document: Value =
+        serde_json::from_slice(&body).map_err(|_| AppError::InvalidRequest {
+            reason: "the body is not JSON".to_owned(),
+        })?;
+    if let Some(pointer) = MODEL_POINTERS
+        .iter()
+        .find(|pointer| document.pointer(pointer).is_some_and(Value::is_string))
+        && let Some(slot) = document.pointer_mut(pointer)
+    {
+        *slot = Value::String(upstream_model.to_owned());
+    }
+    serde_json::to_vec(&document)
+        .map(Bytes::from)
+        .map_err(|_| AppError::Internal("request encoding"))
+}

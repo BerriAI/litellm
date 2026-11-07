@@ -445,7 +445,7 @@ pub(crate) struct Rig {
     pub(in crate::app) stub_count: Arc<StubCount>,
     pub(crate) stub_gemini: Arc<super::gemini_native::StubGemini>,
     pub(in crate::app) stub_responses: Arc<StubResp>,
-    pub(in crate::app) stub_realtime: Arc<crate::app::session::StubRealtimeProvider>,
+    pub(crate) stub_realtime: Arc<crate::app::session::StubRealtimeProvider>,
     pub(in crate::app) responses_repo: PgResponseRepo,
     pub(in crate::app) resources_repo: Arc<litellm_infra_postgres::resources::PgResourceRepo>,
     pub(in crate::app) jobs_repo: Arc<litellm_infra_postgres::async_jobs::PgAsyncJobRepo>,
@@ -865,7 +865,7 @@ impl Rig {
         .await
     }
 
-    pub(in crate::app) async fn deployment_with(
+    pub(crate) async fn deployment_with(
         &self,
         group: ModelGroupId,
         provider: &str,
@@ -935,7 +935,7 @@ impl Rig {
         }
     }
 
-    pub(in crate::app) fn pg(&self) -> &sqlx::PgPool {
+    pub(crate) fn pg(&self) -> &sqlx::PgPool {
         &self.stack.fx.h.pool
     }
 

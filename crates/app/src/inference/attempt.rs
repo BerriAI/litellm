@@ -37,7 +37,7 @@ use super::settle::{
 };
 use super::stream::{LiveAttempt, StreamSuccess, UpstreamStream};
 use super::{CallEndpoint, CallResponse, ResponseBody, Terminal};
-use crate::admission::{AdmissionShape, Ticket};
+use crate::admission::Ticket;
 use crate::billing::settle_item_for_end;
 use crate::cache::{CacheProvenance, CachedResponse};
 use crate::catalog::lookup;
@@ -534,7 +534,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         };
         let plan = self.with_parts(f, target, Some(deployment), plan).await?;
         svc.admission
-            .admit(&f.principal, AdmissionShape::CALL, plan)
+            .admit(&f.principal, self.shape, plan)
             .await
             .map_err(AppError::from)
     }

@@ -44,6 +44,7 @@ use crate::auth::credentials;
 use crate::client_ip::{TrustedProxies, request_context};
 use crate::error::{ErrorProtocol, ratelimit_headers, render};
 use crate::ops::{DrainState, InFlightGuard, inference_health, json_response};
+use crate::realtime::{Realtime, RealtimeEdge};
 
 /// The body `event_logging` accepts, 1 MiB (design §8.23.13).
 pub const EVENT_LOGGING_MAX_BYTES: usize = 1_048_576;
@@ -94,6 +95,8 @@ pub struct Edge {
     /// The parent of every call's cancellation token: cancelled when the drain ran out of time, so
     /// the calls still running settle as cancelled instead of being left to lease recovery.
     pub shutdown: CancellationToken,
+    /// The WebSocket routes and realtime helpers (§8.18.3).
+    pub realtime: RealtimeEdge,
 }
 
 pub(crate) struct Http<A: ApiAuthentication> {
@@ -143,6 +146,7 @@ pub fn router<A: ApiAuthentication + 'static>(
     services: Arc<PipelineServices<A>>,
     edge: Edge,
 ) -> Router {
+    let realtime = Arc::new(Realtime::new(&services, &edge.realtime));
     let http = Arc::new(Http {
         svc: services,
         edge,
@@ -229,6 +233,7 @@ pub fn router<A: ApiAuthentication + 'static>(
         .merge(crate::files::routes::<A>())
         .merge(crate::jobs::routes::<A>())
         .merge(crate::resources::routes::<A>())
+        .merge(crate::realtime::routes::<A>(realtime))
         .merge(inference_health::<A>())
         .with_state(Arc::clone(&http))
         .layer(axum::middleware::from_fn_with_state(
@@ -300,7 +305,7 @@ fn alias_route<E: CallEndpoint, A: ApiAuthentication + 'static>(
 
 /// The ids a client may send: its own request id (kept as a correlation field only) and the
 /// W3C trace context. A value that is not valid is ignored, never an error.
-pub(crate) struct ClientIds {
+struct ClientIds {
     client_request_id: Option<String>,
     traceparent: Option<String>,
     tracestate: Option<String>,
@@ -383,6 +388,10 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    pub(crate) fn request_id(&self) -> RequestId {
+        self.request_id
+    }
+
     fn begin<A: ApiAuthentication>(http: &Http<A>, headers: &HeaderMap) -> Entry {
         Entry {
             request_id: RequestId::from_ulid(http.svc.ids.ulid()),

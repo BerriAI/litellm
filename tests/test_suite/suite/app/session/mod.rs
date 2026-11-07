@@ -5,6 +5,7 @@
 mod limits;
 mod realtime;
 mod stub;
+mod ws_responses;
 
 use std::sync::Arc;
 use std::time::Duration;
