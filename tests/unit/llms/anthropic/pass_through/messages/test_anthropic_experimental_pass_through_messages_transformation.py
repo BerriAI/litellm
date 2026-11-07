@@ -292,3 +292,17 @@ def test_anthropic_and_foundry_api_bases_gate_sampling_params_under_anthropic_ve
         _request_with_sampling_params(
             AnthropicMessagesConfig(), "claude-sonnet-4-6", "2026-10-21", drop_params=False, api_base=api_base
         )
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("claude-sonnet-5", {"type": "disabled"}),
+        ("claude-haiku-4-5", None),
+        ("claude-sonnet-5-5", None),
+    ],
+)
+def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None) -> None:
+    params: Final[dict[str, object]] = {"reasoning_effort": "none", "output_config": {"effort": "high"}}
+    AnthropicMessagesConfig._translate_reasoning_effort_to_anthropic(model, params, 1024, "anthropic")
+    assert params == ({"thinking": expected} if expected is not None else {})
