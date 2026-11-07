@@ -63,11 +63,17 @@ struct Call<S> {
 }
 
 /// A response that ends a request early.
-struct Fault(Response);
+struct Fault(Box<Response>);
+
+impl Fault {
+    fn new(response: Response) -> Fault {
+        Fault(Box::new(response))
+    }
+}
 
 impl From<AdminError> for Fault {
     fn from(error: AdminError) -> Self {
-        Fault(admin_error(&error))
+        Fault::new(admin_error(&error))
     }
 }
 
@@ -82,7 +88,7 @@ fn error_body(status: StatusCode, code: &str, message: &str, field: Option<&str>
 }
 
 fn bad_request() -> Fault {
-    Fault(error_body(
+    Fault::new(error_body(
         StatusCode::BAD_REQUEST,
         "invalid_request",
         "the request is malformed",
@@ -91,7 +97,7 @@ fn bad_request() -> Fault {
 }
 
 fn not_found() -> Fault {
-    Fault(admin_error(&AdminError::NotFound))
+    Fault::new(admin_error(&AdminError::NotFound))
 }
 
 fn admin_error(error: &AdminError) -> Response {
@@ -168,7 +174,7 @@ where
     let (parts, body) = req.into_parts();
     let actor = match authenticate(api, &parts, route).await {
         Ok(actor) => actor,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let call = Call {
         admin: Arc::clone(&api.admin),
@@ -177,7 +183,8 @@ where
         body,
     };
     match work(call).await {
-        Ok(response) | Err(Fault(response)) => response,
+        Ok(response) => response,
+        Err(Fault(response)) => *response,
     }
 }
 
@@ -185,11 +192,11 @@ async fn authenticate<A, S>(
     api: &IntegrationsApi<A, S>,
     parts: &Parts,
     route: &str,
-) -> Result<Actor, Response>
+) -> Result<Actor, Box<Response>>
 where
     A: ApiAuthentication + 'static,
 {
-    let refused = |error: AppError| fail(&error, ErrorProtocol::OpenAi);
+    let refused = |error: AppError| Box::new(fail(&error, ErrorProtocol::OpenAi));
     let creds = credentials(&parts.headers).map_err(|e| refused(e.into()))?;
     let peer = parts
         .extensions
@@ -211,7 +218,7 @@ where
 
 async fn read_json<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Fault> {
     let bytes = to_bytes(body, MAX_BODY_BYTES).await.map_err(|_| {
-        Fault(error_body(
+        Fault::new(error_body(
             StatusCode::PAYLOAD_TOO_LARGE,
             "body_too_large",
             "the request body is too large",
