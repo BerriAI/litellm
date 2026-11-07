@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT j.job_id, j.internal_id, j.kind, j.operation_id, j.team_id, t.org_id,\n                          j.owner_user_id, j.owner_service_account_id, r.key_id, j.deployment_id,\n                          r.state AS resource_state, j.state, j.provider_status, j.provider_job_ref, j.poll_generation,\n                          j.last_error,\n                          (extract(epoch from j.next_poll_at) * 1000000)::bigint AS \"next_poll_us\",\n                          (extract(epoch from j.deadline_at) * 1000000)::bigint AS \"deadline_us!\",\n                          (extract(epoch from j.cancel_requested_at) * 1000000)::bigint\n                              AS \"cancel_requested_us\",\n                          (extract(epoch from j.created_at) * 1000000)::bigint AS \"created_us!\",\n                          (extract(epoch from j.finalized_at) * 1000000)::bigint AS \"finalized_us\"\n                     FROM async_jobs j\n                     JOIN teams t ON t.id = j.team_id\n                     JOIN managed_resources r ON r.id = j.job_id\n                    WHERE j.job_id = $1",
+  "query": "SELECT j.job_id, j.internal_id, j.kind, j.operation_id, j.team_id, t.org_id,\n                          j.owner_user_id, j.owner_service_account_id, r.key_id, j.deployment_id,\n                          r.state AS resource_state, r.metadata, j.state, j.provider_status, j.provider_job_ref, j.poll_generation,\n                          j.last_error,\n                          (extract(epoch from j.next_poll_at) * 1000000)::bigint AS \"next_poll_us\",\n                          (extract(epoch from j.deadline_at) * 1000000)::bigint AS \"deadline_us!\",\n                          (extract(epoch from j.cancel_requested_at) * 1000000)::bigint\n                              AS \"cancel_requested_us\",\n                          (extract(epoch from j.created_at) * 1000000)::bigint AS \"created_us!\",\n                          (extract(epoch from j.finalized_at) * 1000000)::bigint AS \"finalized_us\"\n                     FROM async_jobs j\n                     JOIN teams t ON t.id = j.team_id\n                     JOIN managed_resources r ON r.id = j.job_id\n                    WHERE j.job_id = $1",
   "describe": {
     "columns": [
       {
@@ -60,51 +60,56 @@
       },
       {
         "ordinal": 11,
+        "name": "metadata",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 12,
         "name": "state",
         "type_info": "Text"
       },
       {
-        "ordinal": 12,
+        "ordinal": 13,
         "name": "provider_status",
         "type_info": "Text"
       },
       {
-        "ordinal": 13,
+        "ordinal": 14,
         "name": "provider_job_ref",
         "type_info": "Bytea"
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "poll_generation",
         "type_info": "Int8"
       },
       {
-        "ordinal": 15,
+        "ordinal": 16,
         "name": "last_error",
         "type_info": "Text"
       },
       {
-        "ordinal": 16,
+        "ordinal": 17,
         "name": "next_poll_us",
         "type_info": "Int8"
       },
       {
-        "ordinal": 17,
+        "ordinal": 18,
         "name": "deadline_us!",
         "type_info": "Int8"
       },
       {
-        "ordinal": 18,
+        "ordinal": 19,
         "name": "cancel_requested_us",
         "type_info": "Int8"
       },
       {
-        "ordinal": 19,
+        "ordinal": 20,
         "name": "created_us!",
         "type_info": "Int8"
       },
       {
-        "ordinal": 20,
+        "ordinal": 21,
         "name": "finalized_us",
         "type_info": "Int8"
       }
@@ -127,6 +132,7 @@
       false,
       false,
       false,
+      false,
       true,
       true,
       false,
@@ -138,5 +144,5 @@
       null
     ]
   },
-  "hash": "da1960e51adbcde80983646b36b203183e8cf659765673b250cf8d2d56008ce9"
+  "hash": "0cc8e849590cceb3b1f0f12b4b1b72f6807821ce512c63276b5ff01fbbf0b8d7"
 }

@@ -81,6 +81,8 @@ pub struct AsyncJobRow {
     /// The state of the managed resource that carries the job's id: a deleted job is gone for
     /// clients whatever its provider says.
     pub resource_state: ResourceState,
+    /// What the creation recorded of the job (the facts its settlement is judged by).
+    pub metadata: Value,
     pub state: AsyncJobState,
     pub provider_status: Option<String>,
     pub provider_job_ref: Option<SealedBytes>,

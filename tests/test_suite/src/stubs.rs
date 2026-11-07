@@ -22,8 +22,8 @@ use litellm_ports::provider::{
     ImageStreamEvent, ImagesProvider, InteractionsProvider, JobPoll, ModerationsProvider,
     OcrProvider, Outcome, ParamMatrix, ProtocolSet, Provider, ProviderFuture, ProviderId,
     ProviderJobRef, ProviderResourceRef, RerankProvider, ResolvedCredentials, ResponsesProvider,
-    SkillsProvider, UnaryResult, Upload, UpstreamError, VectorStoresProvider, VideoProvider,
-    VideoRequest,
+    SkillsProvider, TrainingReport, UnaryResult, Upload, UpstreamError, VectorStoresProvider,
+    VideoProvider, VideoRequest,
 };
 use litellm_ports::session::{
     ClientFrameBytes, RealtimeProvider, SessionOpen, UpstreamEvent, UpstreamSession,
@@ -545,7 +545,7 @@ impl FineTuningProvider for StubRefusing {
         _: &'a ResolvedCredentials,
         _: &'a ProviderJobRef,
         _: &'a fine_tuning::FineTuningJob,
-    ) -> ProviderFuture<'a, Usage> {
+    ) -> ProviderFuture<'a, TrainingReport> {
         refuse!()
     }
 }
