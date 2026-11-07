@@ -80,7 +80,7 @@ enum Turn {
 
 enum TurnEvent {
     Started {
-        result: Result<CallResponse<ResponsesEndpoint>, AppError>,
+        result: Box<Result<CallResponse<ResponsesEndpoint>, AppError>>,
         frame: u32,
         request: RequestId,
     },
@@ -340,7 +340,9 @@ impl<A: ApiAuthentication + 'static> WsResponsesEndpoint<A> {
             }
             (None, Some(named)) => {
                 if let Err(error) = self.fix_model(live, &named).await {
-                    return self.reject(live.who(), client, (frame, request), error).await;
+                    return self
+                        .reject(live.who(), client, (frame, request), error)
+                        .await;
                 }
                 named
             }
@@ -353,7 +355,9 @@ impl<A: ApiAuthentication + 'static> WsResponsesEndpoint<A> {
         body.insert("stream".to_owned(), Value::Bool(true));
         let Ok(encoded) = serde_json::to_vec(&Value::Object(body)) else {
             let error = AppError::Internal("frame encoding");
-            return self.reject(live.who(), client, (frame, request), error).await;
+            return self
+                .reject(live.who(), client, (frame, request), error)
+                .await;
         };
         let inbound = Inbound {
             creds: live.creds.clone(),
@@ -390,7 +394,7 @@ impl<A: ApiAuthentication + 'static> WsResponsesEndpoint<A> {
                 request,
             } => {
                 live.turn = Turn::Idle;
-                match result {
+                match *result {
                     Ok(CallResponse {
                         body: ResponseBody::Stream(stream),
                         ..
@@ -406,7 +410,10 @@ impl<A: ApiAuthentication + 'static> WsResponsesEndpoint<A> {
                         let event = json!({"type": "response.completed", "response": response});
                         tell(client, Bytes::from(event.to_string())).await
                     }
-                    Err(error) => self.reject(live.who(), client, (frame, request), error).await,
+                    Err(error) => {
+                        self.reject(live.who(), client, (frame, request), error)
+                            .await
+                    }
                 }
             }
             TurnEvent::Item(Some(frame)) => match event_data(&frame) {
@@ -496,7 +503,7 @@ async fn advance(turn: &mut Turn) -> TurnEvent {
                 .await
                 .unwrap_or(Err(AppError::Internal("the call task failed")));
             TurnEvent::Started {
-                result,
+                result: Box::new(result),
                 frame: *frame,
                 request: *request,
             }
