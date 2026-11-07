@@ -1,0 +1,87 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.integration_id, r.status, r.row_count,\n                      (extract(epoch FROM r.window_start) * 1000000)::bigint AS \"start_micros!\",\n                      (extract(epoch FROM r.window_end) * 1000000)::bigint AS \"end_micros!\",\n                      (extract(epoch FROM r.started_at) * 1000000)::bigint AS \"began_micros!\",\n                      (extract(epoch FROM r.finished_at) * 1000000)::bigint AS finished_micros,\n                      i.scope, i.org_id, i.team_id, i.key_id\n                 FROM export_runs r\n                 JOIN integrations i ON i.id = r.integration_id\n                WHERE ($1::boolean OR i.org_id = ANY($2) OR i.team_id = ANY($3))\n                  AND ($4::bigint IS NULL\n                       OR (r.window_start, r.integration_id)\n                          < (timestamptz 'epoch' + $4::bigint * interval '1 microsecond', $5::uuid))\n                ORDER BY r.window_start DESC, r.integration_id DESC\n                LIMIT $6",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "integration_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "row_count",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "start_micros!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "end_micros!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "began_micros!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "finished_micros",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "scope",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 9,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 10,
+        "name": "key_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "UuidArray",
+        "Int8",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "7c1c08d88b2e0bc553f46ef4d9f8a7bf3ba7f7ec5fac98a885c99657f4ba98b7"
+}

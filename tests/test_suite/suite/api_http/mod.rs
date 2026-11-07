@@ -41,6 +41,7 @@ mod admission_http;
 mod error;
 mod guardrail_errors;
 mod inference;
+mod integrations;
 mod ops;
 
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
