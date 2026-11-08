@@ -68,6 +68,11 @@ fn undriven(text: &str) -> String {
         .replace("driver = \"s3::S3Driver\"\n", "")
         .replace("driver = \"sqs::SqsDriver\"\n", "")
         .replace("driver = \"dynamodb::DynamoDbDriver\"\n", "")
+        .replace("driver = \"langsmith::LangsmithDriver\"\n", "")
+        .replace("driver = \"opik::OpikDriver\"\n", "")
+        .replace("driver = \"braintrust::BraintrustDriver\"\n", "")
+        .replace("driver = \"posthog::PosthogDriver\"\n", "")
+        .replace("driver = \"argilla::ArgillaDriver\"\n", "")
 }
 
 fn rejection(src: &str) -> String {

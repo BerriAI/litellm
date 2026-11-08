@@ -2683,12 +2683,14 @@ dependencies = [
  "litellm-util",
  "opentelemetry-proto",
  "prost",
+ "rust_decimal",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "url",
+ "uuid",
 ]
 
 [[package]]

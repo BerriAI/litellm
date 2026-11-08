@@ -3,7 +3,7 @@
 
 use litellm_domain::integrations::IntegrationKind;
 
-pub(crate) const SCHEMAS: [(IntegrationKind, &str); 8] = [
+pub(crate) const SCHEMAS: [(IntegrationKind, &str); 13] = [
     (
         IntegrationKind::GenericApi,
         include_str!("../schemas/generic_api.schema.json"),
@@ -35,5 +35,25 @@ pub(crate) const SCHEMAS: [(IntegrationKind, &str); 8] = [
     (
         IntegrationKind::Dynamodb,
         include_str!("../schemas/dynamodb.schema.json"),
+    ),
+    (
+        IntegrationKind::Langsmith,
+        include_str!("../schemas/langsmith.schema.json"),
+    ),
+    (
+        IntegrationKind::Opik,
+        include_str!("../schemas/opik.schema.json"),
+    ),
+    (
+        IntegrationKind::Braintrust,
+        include_str!("../schemas/braintrust.schema.json"),
+    ),
+    (
+        IntegrationKind::Posthog,
+        include_str!("../schemas/posthog.schema.json"),
+    ),
+    (
+        IntegrationKind::Argilla,
+        include_str!("../schemas/argilla.schema.json"),
     ),
 ];

@@ -268,3 +268,157 @@ type = "string"
 
 [integration.schema.properties.table_name]
 type = "string"
+
+[[integration]]
+id = "langsmith"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "langsmith::LangsmithDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "LangsmithConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["langsmith"]
+legacy_source = "litellm/integrations/langsmith.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.project]
+type = "string"
+
+[integration.schema.properties.tenant_id]
+type = "string"
+
+[integration.schema.properties.sampling_rate]
+type = "number"
+
+[[integration]]
+id = "opik"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "opik::OpikDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "OpikConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["opik"]
+legacy_source = "litellm/integrations/opik/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.project]
+type = "string"
+
+[integration.schema.properties.workspace]
+type = "string"
+
+[[integration]]
+id = "braintrust"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "braintrust::BraintrustDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "BraintrustConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["braintrust"]
+legacy_source = "litellm/integrations/braintrust_logging.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.project_id]
+type = "string"
+
+[integration.schema.properties.project]
+type = "string"
+
+[[integration]]
+id = "posthog"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "posthog::PosthogDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PosthogConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["posthog"]
+legacy_source = "litellm/integrations/posthog.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.identify_end_users]
+type = "boolean"
+
+[[integration]]
+id = "argilla"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "argilla::ArgillaDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "ArgillaConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["argilla"]
+legacy_source = "litellm/integrations/argilla.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.dataset]
+type = "string"
+
+[integration.schema.properties.fields]
+type = "object"
+additionalProperties = { type = "string", enum = ["messages", "response", "model", "provider", "prompt_tokens", "completion_tokens", "total_tokens", "cost", "status"] }
+
+[integration.schema.properties.sampling_rate]
+type = "number"

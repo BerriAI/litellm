@@ -4,3 +4,6 @@
 //! (design §8.19.2 A, §8.19.7). Every send goes through the egress the framework hands in.
 
 pub mod otlp;
+pub mod rest;
+
+pub use rest::{argilla, braintrust, langsmith, opik, posthog};

@@ -35,7 +35,7 @@ use url::Url;
 use crate::support::bounded;
 
 #[path = "../../../../crates/server/src/registry_gen.rs"]
-mod registry_gen;
+pub(super) mod registry_gen;
 
 const SIGNATURE: &str = "x-litellm-signature";
 const FORMATS: [&str; 3] = ["json_array", "ndjson", "single"];
@@ -1260,20 +1260,21 @@ fn the_generated_registry_builds_every_registered_driver() {
             .kind(),
         IntegrationKind::Otel
     );
+    let manifest = std::fs::read_to_string(
+        workspace_root().join("crates/infra-integrations-core/manifest.toml"),
+    )
+    .unwrap();
+    let manifest = ::xtask::gen_integrations::parse_integration_manifest(&manifest).unwrap();
     for kind in IntegrationKind::ALL {
         let built = registry_gen::build_driver(kind, &deps);
-        assert_eq!(
-            built.is_some(),
-            matches!(
-                kind,
-                IntegrationKind::GenericApi
-                    | IntegrationKind::Otel
-                    | IntegrationKind::S3V2
-                    | IntegrationKind::AwsSqs
-                    | IntegrationKind::Dynamodb
-            ),
-            "{kind:?}"
-        );
+        let driven = manifest
+            .integration
+            .iter()
+            .any(|entry| entry.id == kind.id() && entry.driver.is_some());
+        assert_eq!(built.is_some(), driven, "{kind:?}");
+        if let Some(driver) = built {
+            assert_eq!(driver.kind(), kind, "{kind:?}");
+        }
         assert!(
             registry_gen::build_export_driver(kind, &deps).is_none(),
             "{kind:?}"
