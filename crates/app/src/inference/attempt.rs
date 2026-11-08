@@ -557,6 +557,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             None => self.output_cap_for(f, target)?,
         };
         let plan = self.with_parts(f, target, Some(deployment), plan).await?;
+        let plan = self.with_attached(f, plan, attempt);
         svc.admission
             .admit(&f.principal, self.shape, plan)
             .await
@@ -641,7 +642,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(error);
             }
         };
-        if let Err(error) = svc.admission.dispatch(&mut ticket, &[key]).await {
+        if let Err(error) = self.dispatch_attempt(f, &mut ticket, &[key], attempt).await {
             svc.admission.abandon(ticket).await;
             return Err(error.into());
         }

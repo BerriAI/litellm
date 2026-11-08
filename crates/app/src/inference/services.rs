@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::controls::rules::Capability;
+use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::ids::ModelGroupId;
 use litellm_domain::managed::ManagedId;
 use litellm_ports::async_jobs::NewAsyncJob;
@@ -27,6 +28,7 @@ use litellm_util::secret::SecretValue;
 use tokio_util::task::TaskTracker;
 
 use super::InferenceConfig;
+use super::attached::AttachedRuntime;
 use crate::admission::{
     AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, NotArmed, SettleError, Ticket,
 };
@@ -97,6 +99,14 @@ pub trait CallAdmission: Send + Sync {
         items: Vec<SettleItem>,
         actual_tokens: u64,
     ) -> BoxFuture<'_, Result<Settled, SettleError>>;
+
+    fn rebound<'a>(
+        &'a self,
+        p: &'a Principal,
+        t: &'a Ticket,
+        key: &'a OperationKey,
+        new_bound: UpperBound,
+    ) -> BoxFuture<'a, Result<(), AdmissionFailure>>;
 
     fn accept_async<'a>(
         &'a self,
@@ -176,6 +186,16 @@ where
         actual_tokens: u64,
     ) -> BoxFuture<'_, Result<Settled, SettleError>> {
         Box::pin(AdmissionService::settle(self, t, items, actual_tokens))
+    }
+
+    fn rebound<'a>(
+        &'a self,
+        p: &'a Principal,
+        t: &'a Ticket,
+        key: &'a OperationKey,
+        new_bound: UpperBound,
+    ) -> BoxFuture<'a, Result<(), AdmissionFailure>> {
+        Box::pin(AdmissionService::rebound(self, p, t, key, new_bound))
     }
 
     fn accept_async<'a>(
@@ -281,6 +301,9 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub router: Arc<Router>,
     pub cache: Arc<dyn CallCache>,
     pub plugins: Arc<[PluginBinding]>,
+    /// The attached operations of a call (§8.18.8): what step 2 freezes and what runs before the
+    /// upstream call.
+    pub attached: Arc<dyn AttachedRuntime>,
     pub providers: Arc<ProviderRegistry>,
     pub snapshot: SnapshotHandle,
     pub tokenizers: Arc<Tokenizers>,

@@ -361,6 +361,16 @@ impl CallAdmission for Admission {
         self.inner.settle(t, items, actual_tokens)
     }
 
+    fn rebound<'a>(
+        &'a self,
+        p: &'a Principal,
+        t: &'a Ticket,
+        key: &'a OperationKey,
+        new_bound: litellm_domain::cost::bound::UpperBound,
+    ) -> BoxFuture<'a, Result<(), AdmissionFailure>> {
+        self.inner.rebound(p, t, key, new_bound)
+    }
+
     fn accept_async<'a>(
         &'a self,
         t: Ticket,
@@ -441,6 +451,7 @@ pub(crate) struct Rig {
     pub(crate) stack: Stack,
     pub(in crate::app) pipe: Pipe,
     pub(in crate::app) svc: Arc<PipelineServices<Api>>,
+    pub(in crate::app) attached: Arc<super::attached::ScriptedAttached>,
     pub(crate) stub: Arc<StubChat>,
     pub(in crate::app) stub_messages: Arc<StubMessages>,
     pub(in crate::app) stub_embed: Arc<StubEmbeddings>,
@@ -612,6 +623,7 @@ impl Rig {
             Arc::new(Zero),
         ));
         let metrics = Arc::new(MetricsRegistry::new(BTreeSet::new()).unwrap());
+        let attached = Arc::new(super::attached::ScriptedAttached::default());
         let plans = Arc::new(Mutex::new(Vec::new()));
         let admit_delay = Arc::new(AtomicU64::new(0));
         let admit_window = Window::default();
@@ -748,6 +760,7 @@ impl Rig {
                 reuse: Arc::clone(&cache_reuse),
             }),
             plugins: Arc::from(plugins),
+            attached: Arc::clone(&attached) as Arc<dyn litellm_app::inference::AttachedRuntime>,
             providers,
             snapshot: handle,
             tokenizers: Arc::new(tokenizers),
@@ -767,6 +780,7 @@ impl Rig {
         let svc = Arc::new(svc);
         Rig {
             pipe: CallPipeline::new(Arc::clone(&svc)),
+            attached,
             svc,
             sealer,
             responses_repo,
@@ -1133,6 +1147,8 @@ pub(crate) struct StubChat {
     pub(in crate::app) stream_options: AtomicBool,
     /// The deployment's adapter declares no assistant prefill (the catalog may still list it).
     pub(in crate::app) no_prefill: AtomicBool,
+    /// What each input token adds to the cost bound the stub reports (zero: a fixed bound).
+    pub(in crate::app) bound_per_input_token: Mutex<rust_decimal::Decimal>,
 }
 
 /// One step of a scripted upstream stream.
@@ -1214,6 +1230,7 @@ impl Default for StubChat {
             dropped: Arc::new(AtomicUsize::new(0)),
             stream_options: AtomicBool::new(true),
             no_prefill: AtomicBool::new(false),
+            bound_per_input_token: Mutex::new(rust_decimal::Decimal::ZERO),
         }
     }
 }
@@ -1284,8 +1301,15 @@ impl litellm_ports::provider::CostBoundProvider for StubChat {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(frozen.raw.clone());
+        let per_token = *self
+            .bound_per_input_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let tokens = rust_decimal::Decimal::from(frozen.input_tokens.unwrap_or(0));
         Ok(litellm_domain::cost::bound::UpperBound {
-            amount: litellm_domain::money::Money::new(rust_decimal::Decimal::new(1, 2)),
+            amount: litellm_domain::money::Money::new(
+                rust_decimal::Decimal::new(1, 2) + per_token * tokens,
+            ),
             units: BTreeMap::new(),
             price_version: *price,
         })

@@ -1,3 +1,4 @@
+mod attached;
 mod audio;
 mod continuation;
 mod controls;
