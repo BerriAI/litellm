@@ -16,6 +16,7 @@ mod policy;
 pub mod record;
 mod resolver;
 mod stream;
+pub mod ws;
 
 pub use client::{
     ClientIdentity, ClientTimeouts, Egress, HttpClients, HttpConfig, OrgHostnameTargets,

@@ -8,10 +8,14 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::sink::Sink;
 use futures_util::stream::BoxStream;
+use litellm_domain::passthrough::headers::UpstreamHeaders;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_protocol::realtime;
+use litellm_util::secret::SecretValue;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
+use crate::passthrough::{UpstreamFault, UpstreamScope, UpstreamSocket};
 use crate::provider::{DeploymentView, Provider, ResolvedCredentials, UpstreamError};
 
 /// How the client asked for the session and what the gateway forces on the upstream one.
@@ -130,4 +134,31 @@ pub trait RealtimeProvider: Provider {
             sent: false,
         })))
     }
+}
+
+/// The handshake of an upstream WebSocket. The URL is the checked target with the scheme `ws` or
+/// `wss`; `credential_query` is a credential the target takes in its query string.
+pub struct DialRequest {
+    pub url: Url,
+    pub headers: UpstreamHeaders,
+    pub credential_query: Option<(String, SecretValue)>,
+    pub scope: UpstreamScope,
+    /// The largest message either side may send; a larger one ends the connection.
+    pub max_message_bytes: usize,
+}
+
+impl std::fmt::Debug for DialRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DialRequest")
+            .field("host", &self.url.host_str())
+            .field("headers", &self.headers)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Opens an upstream WebSocket: applies the URL policy and the address rules of the scope,
+/// connects without following a redirect, and returns the open connection.
+pub trait SocketDialer: Send + Sync {
+    fn dial(&self, request: DialRequest) -> BoxFuture<'_, Result<UpstreamSocket, UpstreamFault>>;
 }

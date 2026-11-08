@@ -11,6 +11,10 @@ workspace = true
 
 [dependencies]
 bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+tracing.workspace = true
 futures-util.workspace = true
 http.workspace = true
 jiff.workspace = true
@@ -19,4 +23,5 @@ tokio-util.workspace = true
 litellm-domain.workspace = true
 litellm-infra-http.workspace = true
 litellm-ports.workspace = true
+litellm-protocol.workspace = true
 litellm-util.workspace = true
