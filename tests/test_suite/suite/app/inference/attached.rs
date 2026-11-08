@@ -775,8 +775,7 @@ fn zero_run(rig: &Rig, role: AttachedRole) {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn rewrite_growing_bound_triggers_rebound_and_402_when_budget_insufficient_keeps_executed_attached_settled()
- {
+async fn rewrite_growing_bound_triggers_rebound() {
     bounded(async {
         let setup = Setup {
             key_policy: Some(policy(Some(monthly("0.50")), None)),
@@ -807,8 +806,32 @@ async fn rewrite_growing_bound_triggers_rebound_and_402_when_budget_insufficient
         );
         let sent = rig.stub.seen.lock().unwrap()[0].messages[0].clone();
         assert!(serde_json::to_string(&sent).unwrap().contains("word word"));
+        rig.close().await;
+    })
+    .await;
+}
 
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn rewrite_refused_by_budget_is_402_and_keeps_executed_attached_settled() {
+    bounded(async {
+        let setup = Setup {
+            key_policy: Some(policy(Some(monthly("0.50")), None)),
+            ..Setup::default()
+        };
+        let mut rig = Rig::open("att_refused", setup).await;
+        chat_group(&mut rig, "main").await;
+        rig.publish().await;
+        let price = rig.stack.price;
         *rig.stub.bound_per_input_token.lock().unwrap() = dec("0.001");
+        rig.attached.mount(vec![draft(
+            AttachedRole::GuardrailPre,
+            guardrail(),
+            Phase::Pre,
+            price,
+            "0.001",
+        )]);
+        zero_run(&rig, AttachedRole::GuardrailPre);
         let calls = rig.stub.calls.load(Ordering::SeqCst);
         let (refused, outcome) = call(&rig, chat("main")).await;
         assert!(
