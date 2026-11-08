@@ -17,6 +17,8 @@ pub mod azure;
 pub mod cache;
 mod error;
 pub mod gcp;
+pub mod identity;
 pub mod rds;
 
 pub use error::CloudAuthError;
+pub use identity::CloudIdentities;

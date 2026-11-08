@@ -10,9 +10,11 @@ use litellm_app::config::SnapshotHandle;
 use litellm_app::error::AppError;
 use litellm_app::inference::CredentialResolver;
 use litellm_app::secrets::CredentialService;
-use litellm_domain::credential::CredentialPayload;
+use litellm_domain::credential::{AwsPayload, AzureClientSecretPayload, CredentialPayload};
 use litellm_domain::ids::CredentialId;
 use litellm_domain::secret_ref::SecretField;
+use litellm_infra_cloud_auth::CloudIdentities;
+use litellm_infra_cloud_auth::aws::AwsAuthConfig;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_providers_anthropic::{
     AnthropicAdapter, AnthropicDeps, BetaPolicy, PROVIDER_ID as ANTHROPIC_ID,
@@ -27,13 +29,16 @@ use litellm_infra_providers_google::vertex::{self, VertexAdapter};
 use litellm_infra_providers_native::cohere::{self, CohereAdapter, CohereDeps};
 use litellm_infra_providers_native::ollama::{self, OllamaAdapter, OllamaDeps};
 use litellm_infra_providers_openai::{
-    AZURE_ID, AzureOpenAiAdapter, BuildError, OPENAI_ID, OpenAiAdapter,
+    AZURE_ID, AzureOpenAiAdapter, BuildError, OPENAI_ID, OpenAiAdapter, azure,
 };
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::provider::{ProviderRegistry, RegistryError, ResolvedCredentials};
 use litellm_ports::secrets::SecretResolver;
 use litellm_util::secret::SecretValue;
+
+const AWS_REGION_PARAM: &str = "region";
+const DEFAULT_AWS_REGION: &str = "us-east-1";
 
 /// Why the provider registry cannot be assembled.
 #[derive(Debug, thiserror::Error)]
@@ -160,6 +165,7 @@ impl Providers {
             snapshot,
             service,
             secrets,
+            identities: CloudIdentities::new(),
             adapters: self.adapters,
             ollama: self.ollama,
             anthropic: self.anthropic,
@@ -181,6 +187,7 @@ pub(crate) struct ProductionCredentials {
     snapshot: SnapshotHandle,
     service: Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
     secrets: Arc<Resolver>,
+    identities: CloudIdentities,
     adapters: BTreeMap<String, CompatAdapter>,
     ollama: OllamaAdapter,
     anthropic: AnthropicAdapter,
@@ -250,21 +257,28 @@ impl ProductionCredentials {
         rows.iter().find(|row| row.id == id).cloned()
     }
 
-    async fn key_of(&self, row: &CredentialRow) -> Result<SecretValue, AppError> {
-        let payload = self.service.open(row).await.map_err(|error| {
+    async fn open(&self, row: &CredentialRow) -> Result<CredentialPayload, AppError> {
+        self.service.open(row).await.map_err(|error| {
             tracing::error!(credential = %row.id, %error, "a stored credential cannot be opened");
             AppError::Internal("a stored credential cannot be opened")
-        })?;
-        let (CredentialPayload::ApiKey(api_key) | CredentialPayload::AzureApiKey(api_key)) =
-            payload
-        else {
-            tracing::error!(credential = %row.id, kind = row.kind.name(), "the credential kind is not served by this provider");
-            return Err(AppError::Internal(
-                "the credential kind is not served by this provider",
-            ));
-        };
-        match api_key.api_key {
+        })
+    }
+
+    /// The value of a payload field. An organization's credential is self-contained: a reference
+    /// would read a secret the platform holds, so it is refused even if one was stored.
+    async fn secret_of(
+        &self,
+        row: &CredentialRow,
+        field: SecretField,
+    ) -> Result<SecretValue, AppError> {
+        match field {
             SecretField::Inline(value) => Ok(value),
+            SecretField::Reference(_) if row.owner_org.is_some() => {
+                tracing::error!(credential = %row.id, "an organization's credential holds a secret reference");
+                Err(AppError::Internal(
+                    "an organization's credential cannot reference a platform secret",
+                ))
+            }
             SecretField::Reference(reference) => {
                 self.secrets.resolve(&reference).await.map_err(|error| {
                     tracing::error!(credential = %row.id, %error, "a credential reference cannot be resolved");
@@ -272,6 +286,84 @@ impl ProductionCredentials {
                 })
             }
         }
+    }
+
+    fn kind_refused(row: &CredentialRow) -> AppError {
+        tracing::error!(credential = %row.id, kind = row.kind.name(), "the credential kind is not served by this provider");
+        AppError::Internal("the credential kind is not served by this provider")
+    }
+
+    async fn key_of(
+        &self,
+        row: &CredentialRow,
+        payload: CredentialPayload,
+    ) -> Result<SecretValue, AppError> {
+        let (CredentialPayload::ApiKey(api_key) | CredentialPayload::AzureApiKey(api_key)) =
+            payload
+        else {
+            return Err(Self::kind_refused(row));
+        };
+        self.secret_of(row, api_key.api_key).await
+    }
+
+    /// Bedrock: every request is signed with the credential's own AWS identity. An
+    /// organization's credential must carry its own access keys; the host chain is for
+    /// gateway-wide credentials only.
+    async fn resolve_aws(
+        &self,
+        deployment: &DeploymentRow,
+        row: &CredentialRow,
+        payload: AwsPayload,
+    ) -> Result<ResolvedCredentials, AppError> {
+        let static_keys = match (payload.access_key_id, payload.secret_access_key) {
+            (Some(access_key), Some(secret)) => {
+                let secret = self.secret_of(row, secret).await?;
+                let token = match payload.session_token {
+                    Some(field) => Some(self.secret_of(row, field).await?),
+                    None => None,
+                };
+                Some((access_key, secret, token))
+            }
+            _ => None,
+        };
+        let region = deployment
+            .params
+            .provider
+            .get(AWS_REGION_PARAM)
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_AWS_REGION.to_owned());
+        let config = AwsAuthConfig {
+            region,
+            static_keys,
+            role_arn: payload.role_arn,
+            external_id: payload.external_id,
+        };
+        let auth = self
+            .identities
+            .aws(deployment.owner_org.is_some(), config)
+            .map_err(|error| {
+                tracing::error!(credential = %row.id, %error, "an aws identity cannot be configured");
+                AppError::Internal("an aws identity cannot be configured")
+            })?;
+        Ok(BedrockAdapter::sigv4_credentials(auth))
+    }
+
+    /// Azure OpenAI and Azure AI: an Azure AD token of the credential's service principal.
+    async fn resolve_azure_ad(
+        &self,
+        row: &CredentialRow,
+        payload: AzureClientSecretPayload,
+    ) -> Result<ResolvedCredentials, AppError> {
+        let secret = self.secret_of(row, payload.client_secret).await?;
+        let failed = |error: litellm_infra_cloud_auth::CloudAuthError| {
+            tracing::error!(credential = %row.id, %error, "an azure ad token cannot be obtained");
+            AppError::Internal("an azure ad token cannot be obtained")
+        };
+        let auth = self
+            .identities
+            .azure_client_secret(&payload.tenant_id, &payload.client_id, &secret)
+            .map_err(failed)?;
+        azure::ad_credentials(&auth).await.map_err(failed)
     }
 
     /// The host's own cloud identity, for a gateway-wide deployment only: an organization's
@@ -306,25 +398,13 @@ impl ProductionCredentials {
         let row = self.row(deployment, id).ok_or(AppError::Internal(
             "the deployment's credential is not in the configuration",
         ))?;
-        let payload = self.service.open(&row).await.map_err(|error| {
-            tracing::error!(credential = %row.id, %error, "a stored credential cannot be opened");
-            AppError::Internal("a stored credential cannot be opened")
-        })?;
+        let payload = self.open(&row).await?;
         let CredentialPayload::GcpServiceAccount(account) = payload else {
-            tracing::error!(credential = %row.id, kind = row.kind.name(), "the credential kind is not served by this provider");
-            return Err(AppError::Internal(
-                "the credential kind is not served by this provider",
-            ));
+            return Err(Self::kind_refused(&row));
         };
         let json = match account.service_account_json {
             None => return self.host_credentials(deployment).await.map_err(failed),
-            Some(SecretField::Inline(value)) => value,
-            Some(SecretField::Reference(reference)) => {
-                self.secrets.resolve(&reference).await.map_err(|error| {
-                    tracing::error!(credential = %row.id, %error, "a credential reference cannot be resolved");
-                    AppError::Internal("a credential reference cannot be resolved")
-                })?
-            }
+            Some(field) => self.secret_of(&row, field).await?,
         };
         self.vertex
             .service_account_credentials(&json)
@@ -363,7 +443,18 @@ impl ProductionCredentials {
                 let row = self.row(deployment, id).ok_or(AppError::Internal(
                     "the deployment's credential is not in the configuration",
                 ))?;
-                self.key_of(&row).await?
+                match self.open(&row).await? {
+                    CredentialPayload::Aws(aws) if deployment.provider == BEDROCK_ID => {
+                        return self.resolve_aws(deployment, &row, aws).await;
+                    }
+                    CredentialPayload::AzureClientSecret(principal)
+                        if deployment.provider == AZURE_ID
+                            || deployment.provider == AZURE_AI_ID =>
+                    {
+                        return self.resolve_azure_ad(&row, principal).await;
+                    }
+                    payload => self.key_of(&row, payload).await?,
+                }
             }
         };
         self.format(&deployment.provider, &key)
