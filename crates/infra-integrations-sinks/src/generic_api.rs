@@ -8,11 +8,12 @@ use http::{HeaderValue, Method, Request, header::CONTENT_TYPE};
 use jiff::Timestamp;
 use litellm_domain::ids::EventId;
 use litellm_domain::integrations::{BatchPolicy, DeliveryError, IntegrationEvent, IntegrationKind};
+use litellm_infra_integrations_core::destination::{config_failure, render_failure};
 use litellm_infra_integrations_core::{DriverDeps, classify, sink};
 use litellm_ports::egress::{EgressError, EgressResponse};
 use litellm_ports::integration::{ConfigError, DeliveryCx, IntegrationDriver};
 
-use crate::config::{GenericApiConfig, LogFormat, RenderError};
+use crate::config::{GenericApiConfig, LogFormat};
 
 const JSON: &str = "application/json";
 const NDJSON: &str = "application/x-ndjson";
@@ -98,23 +99,6 @@ fn outcome(answer: &EgressResponse, now: Timestamp) -> Result<(), DeliveryError>
     ))
 }
 
-fn config_error(error: &ConfigError) -> DeliveryError {
-    match error {
-        ConfigError::UrlRefused => permanent("endpoint_refused"),
-        ConfigError::MissingSecret { .. } => permanent("missing_secret"),
-        ConfigError::InvalidField { .. } | ConfigError::UnsupportedTransport => {
-            permanent("config_invalid")
-        }
-    }
-}
-
-fn render_error(error: &RenderError) -> DeliveryError {
-    match error {
-        RenderError::MissingSecret(_) => permanent("missing_secret"),
-        RenderError::IllegalValue => permanent("header_value_invalid"),
-    }
-}
-
 fn request(
     config: &GenericApiConfig,
     headers: &[(http::HeaderName, HeaderValue)],
@@ -157,10 +141,10 @@ fn request(
 
 async fn deliver(cx: &DeliveryCx<'_>, batch: &[IntegrationEvent]) -> Result<(), DeliveryError> {
     let config = GenericApiConfig::parse(&cx.cfg.config, &cx.cfg.scope)
-        .map_err(|error| config_error(&error))?;
+        .map_err(|error| config_failure(&error))?;
     let headers = config
         .rendered_headers(&cx.cfg.secrets)
-        .map_err(|error| render_error(&error))?;
+        .map_err(|error| render_failure(&error))?;
     let selected: Vec<(usize, &IntegrationEvent)> = batch
         .iter()
         .enumerate()

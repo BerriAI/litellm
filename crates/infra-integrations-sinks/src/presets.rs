@@ -8,11 +8,12 @@ use std::sync::LazyLock;
 
 use http::HeaderName;
 use litellm_domain::integrations::{EventKind, Template, is_secret_name};
+use litellm_infra_integrations_core::destination::header;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::config::{LogFormat, header, kinds_of};
+use crate::config::{LogFormat, kinds_of};
 
 const SOURCE: &str = include_str!("../presets.toml");
 

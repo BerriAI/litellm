@@ -2664,6 +2664,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-integrations-tracing"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "jiff",
+ "litellm-domain",
+ "litellm-infra-integrations-core",
+ "litellm-ports",
+ "litellm-util",
+ "opentelemetry-proto",
+ "prost",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "litellm-infra-license"
 version = "0.1.0"
 dependencies = [
@@ -2989,6 +3011,7 @@ dependencies = [
  "litellm-infra-http",
  "litellm-infra-integrations-core",
  "litellm-infra-integrations-sinks",
+ "litellm-infra-integrations-tracing",
  "litellm-infra-license",
  "litellm-infra-postgres",
  "litellm-infra-providers-compat",

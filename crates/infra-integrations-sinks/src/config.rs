@@ -5,9 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use http::{HeaderName, HeaderValue};
-use litellm_domain::integrations::{
-    EventKind, IntegrationScope, Template, TemplateError, is_secret_name,
-};
+use litellm_domain::integrations::{EventKind, IntegrationScope, Template, is_secret_name};
+use litellm_infra_integrations_core::destination::{self, RenderError, header, render_headers};
 use litellm_ports::integration::ConfigError;
 use litellm_util::secret::SecretValue;
 use serde::Deserialize;
@@ -15,23 +14,6 @@ use serde_json::Value;
 use url::Url;
 
 use crate::presets::{self, Preset, PresetName};
-
-const RESERVED_HEADERS: [&str; 12] = [
-    "host",
-    "content-length",
-    "content-type",
-    "content-encoding",
-    "transfer-encoding",
-    "connection",
-    "keep-alive",
-    "te",
-    "trailer",
-    "upgrade",
-    "expect",
-    "idempotency-key",
-];
-
-const RESERVED_PREFIXES: [&str; 2] = ["x-litellm-", "proxy-"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,21 +75,6 @@ fn invalid(path: &str) -> ConfigError {
     }
 }
 
-fn reserved(name: &HeaderName) -> bool {
-    let name = name.as_str();
-    RESERVED_HEADERS.contains(&name) || RESERVED_PREFIXES.iter().any(|p| name.starts_with(p))
-}
-
-/// A header a tenant may set: a valid name outside the framework's own set and a value that
-/// only substitutes `{{secrets.NAME}}`.
-pub(crate) fn header(name: &str, value: &str) -> Result<(HeaderName, Template), TemplateError> {
-    let parsed = HeaderName::from_str(name)
-        .ok()
-        .filter(|parsed| !reserved(parsed))
-        .ok_or(TemplateError::BadName)?;
-    Ok((parsed, Template::parse(value)?))
-}
-
 pub const CONSUMED: [EventKind; 2] = [EventKind::Usage, EventKind::UsageFailed];
 
 /// The kinds named, `None` when one is unknown or is not a kind this driver consumes.
@@ -117,20 +84,6 @@ pub(crate) fn kinds_of(names: &[String]) -> Option<BTreeSet<EventKind>> {
         .map(|name| EventKind::from_str(name).ok())
         .map(|kind| kind.filter(|kind| CONSUMED.contains(kind)))
         .collect()
-}
-
-fn endpoint_of(text: &str, scope: &IntegrationScope) -> Result<Url, ConfigError> {
-    let url = Url::parse(text).map_err(|_| invalid("endpoint"))?;
-    let allowed = match url.scheme() {
-        "https" => true,
-        "http" => matches!(scope, IntegrationScope::Global),
-        _ => false,
-    };
-    if allowed {
-        Ok(url)
-    } else {
-        Err(ConfigError::UrlRefused)
-    }
 }
 
 fn signing_of(wire: Option<SigningWire>) -> Result<Option<SigningConfig>, ConfigError> {
@@ -199,7 +152,7 @@ impl GenericApiConfig {
             (None, None) => None,
         };
         Ok(GenericApiConfig {
-            endpoint: endpoint_of(endpoint, scope)?,
+            endpoint: destination::endpoint(endpoint, scope)?,
             log_format: wire
                 .log_format
                 .or_else(|| preset.and_then(|preset| preset.log_format()))
@@ -237,29 +190,11 @@ impl GenericApiConfig {
             .map(str::to_owned)
     }
 
-    /// The tenant's headers with their secrets substituted. Values are marked sensitive so no
-    /// `Debug` output shows them. `None` when a value is not a legal header value.
+    /// The tenant's headers with their secrets substituted.
     pub fn rendered_headers(
         &self,
         secrets: &BTreeMap<String, SecretValue>,
     ) -> Result<Vec<(HeaderName, HeaderValue)>, RenderError> {
-        self.headers
-            .iter()
-            .map(|(name, template)| {
-                let text = template
-                    .render(|key| secrets.get(key).map(SecretValue::expose))
-                    .map_err(RenderError::MissingSecret)?;
-                let mut value =
-                    HeaderValue::from_str(&text).map_err(|_| RenderError::IllegalValue)?;
-                value.set_sensitive(true);
-                Ok((name.clone(), value))
-            })
-            .collect()
+        render_headers(&self.headers, secrets)
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RenderError {
-    MissingSecret(String),
-    IllegalValue,
 }

@@ -12,7 +12,7 @@ names = [
   "agentops", "argilla", "arize", "arize_phoenix", "athina", "braintrust",
   "datadog_llm_observability", "deepeval", "galileo", "greenscale", "helicone", "langfuse",
   "langfuse_otel", "langsmith", "langtrace", "levo", "literalai", "logfire", "lunary", "mlflow",
-  "newrelic", "opentelemetry", "opik", "otel", "posthog",
+  "newrelic", "opik", "posthog",
   "promptlayer", "signoz", "traceloop", "wandb", "weave_otel",
 ]
 

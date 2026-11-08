@@ -1250,15 +1250,25 @@ fn the_manifest_schema_and_the_driver_agree() {
 }
 
 #[test]
-fn the_generated_registry_builds_the_generic_api_driver() {
+fn the_generated_registry_builds_every_registered_driver() {
     let deps = DriverDeps::default();
     let driver = registry_gen::build_driver(IntegrationKind::GenericApi, &deps).unwrap();
     assert_eq!(driver.kind(), IntegrationKind::GenericApi);
+    assert_eq!(
+        registry_gen::build_driver(IntegrationKind::Otel, &deps)
+            .unwrap()
+            .kind(),
+        IntegrationKind::Otel
+    );
     for kind in IntegrationKind::ALL {
         let built = registry_gen::build_driver(kind, &deps);
         assert_eq!(
             built.is_some(),
-            kind == IntegrationKind::GenericApi,
+            matches!(
+                kind,
+                IntegrationKind::GenericApi
+                    | IntegrationKind::Otel
+            ),
             "{kind:?}"
         );
         assert!(

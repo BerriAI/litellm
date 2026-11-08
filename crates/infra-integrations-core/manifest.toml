@@ -110,3 +110,42 @@ additionalProperties = false
 
 [integration.schema.properties.endpoint]
 type = "string"
+
+[[integration]]
+id = "otel"
+aliases = ["opentelemetry"]
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::OtlpDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "OtlpConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["otel", "opentelemetry"]
+legacy_source = "litellm/integrations/opentelemetry.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.mapper]
+type = "string"
+enum = ["genai", "openinference", "langfuse", "weave", "langtrace", "legacy"]
+
+[integration.schema.properties.legacy_span_names]
+type = "boolean"
