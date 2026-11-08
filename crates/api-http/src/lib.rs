@@ -11,3 +11,4 @@ pub mod inference;
 pub mod integrations;
 pub mod metrics;
 pub mod ops;
+mod session_summary;

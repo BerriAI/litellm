@@ -999,6 +999,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             tokens,
         )
         .await?;
+        self.note_session(f, served_group, &row.name, Decimal::ZERO);
         seen.tokens_in = entry.usage.input_uncached;
         seen.tokens_out = entry.usage.output_text;
         seen.labels = Some(labels);
@@ -1058,6 +1059,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             0,
         )
         .await?;
+        self.note_session(&f, f.requested.group, &row.name, Decimal::ZERO);
         seen.labels = Some(self.labels(row, &deployment.provider));
         Ok(CallResponse {
             status: 200,
@@ -1108,6 +1110,23 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .map_err(plugin_error)?;
         serde_json::from_value(out.body)
             .map_err(|_| AppError::Internal("a plugin produced an invalid response"))
+    }
+
+    /// Adds a served call to its session's summary (§8.26.3): the served group's name, or the
+    /// requested one's when the served group is not in the snapshot.
+    pub(super) fn note_session(
+        &self,
+        f: &Frozen<E>,
+        served: ModelGroupId,
+        requested_name: &str,
+        cost: Decimal,
+    ) {
+        let snapshot = self.svc.snapshot.load();
+        let name = group_row(&snapshot, &f.principal, served)
+            .map_or(requested_name, |row| row.name.as_str());
+        self.svc
+            .sessions
+            .note(&f.principal, f.controls.session_id.as_deref(), name, cost);
     }
 
     /// The headers of a response (§4.3).

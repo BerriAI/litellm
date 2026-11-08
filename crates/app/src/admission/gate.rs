@@ -24,6 +24,25 @@ where
     /// nothing written), so a caller already over its limits is refused before the expensive
     /// steps. Snapshot freshness and `authorize(Inference)` are checked first.
     pub async fn gate(&self, p: &Principal, shape: AdmissionShape) -> Result<(), AdmissionFailure> {
+        self.judge(p, shape, true).await
+    }
+
+    /// The request-rate count of a call that names no model group: the key's and the team's rpm
+    /// are judged and the request is written into their windows. For shapes that take no permit.
+    pub async fn count_request(
+        &self,
+        p: &Principal,
+        shape: AdmissionShape,
+    ) -> Result<(), AdmissionFailure> {
+        self.judge(p, shape, false).await
+    }
+
+    async fn judge(
+        &self,
+        p: &Principal,
+        shape: AdmissionShape,
+        precheck_only: bool,
+    ) -> Result<(), AdmissionFailure> {
         self.ready(p)?;
         let scopes: Vec<ScopeRequest> = p
             .facts
@@ -52,7 +71,7 @@ where
         let request = AdmitRequest {
             request_token: self.ids.ulid().to_string(),
             scopes,
-            precheck_only: true,
+            precheck_only,
             upstream_pressure: false,
         };
         self.limit(&request).await.map(drop)

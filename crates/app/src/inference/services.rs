@@ -38,6 +38,7 @@ use crate::identity::api_auth::ApiAuthentication;
 use crate::integrations::CallContent;
 use crate::plugins::PluginBinding;
 use crate::router::Router;
+use crate::session_summary::SessionSummaries;
 
 /// Public tokenizers by `Capabilities::tokenizer` name.
 pub type Tokenizers = BTreeMap<&'static str, Arc<dyn Tokenizer>>;
@@ -69,6 +70,12 @@ pub trait CallAdmission: Send + Sync {
     ) -> Result<u64, AdmissionFailure>;
 
     fn gate<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+    ) -> BoxFuture<'a, Result<(), AdmissionFailure>>;
+
+    fn count_request<'a>(
         &'a self,
         p: &'a Principal,
         shape: AdmissionShape,
@@ -121,6 +128,14 @@ where
         shape: AdmissionShape,
     ) -> BoxFuture<'a, Result<(), AdmissionFailure>> {
         Box::pin(AdmissionService::gate(self, p, shape))
+    }
+
+    fn count_request<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+    ) -> BoxFuture<'a, Result<(), AdmissionFailure>> {
+        Box::pin(AdmissionService::count_request(self, p, shape))
     }
 
     fn admit<'a>(
@@ -223,6 +238,7 @@ pub struct PipelineServices<A: ApiAuthentication> {
     /// Where the tasks that outlive a request run (the settlement of a stream, a call whose client
     /// left), so that shutdown can wait for them.
     pub tasks: TaskTracker,
+    pub sessions: Arc<SessionSummaries>,
 }
 
 /// A cache whose lookup ends after `lookup_timeout`: a slow store is a miss (`StoreUnavailable`),

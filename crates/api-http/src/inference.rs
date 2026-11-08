@@ -212,6 +212,7 @@ pub fn router<A: ApiAuthentication + 'static>(
         .route("/v1/models/{*id}", get(get_model::<A>))
         .route(EVENT_LOGGING_PATH, post(event_logging::<A>))
         .merge(inference_health::<A>())
+        .merge(crate::session_summary::routes::<A>())
         .with_state(http)
 }
 

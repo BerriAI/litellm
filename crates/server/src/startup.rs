@@ -56,6 +56,7 @@ use litellm_app::router::deployment_metrics::{DeploymentCapacitySource, Deployme
 use litellm_app::router::health::HealthView;
 use litellm_app::secrets::kek::KekRewrapJob;
 use litellm_app::secrets::{CredentialService, PlaintextCache, TeamSealer};
+use litellm_app::session_summary::SessionSummaries;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::cost::catalog::IntegrityLimits;
 use litellm_domain::ids::{InstanceId, OrgId};
@@ -92,7 +93,8 @@ use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_redis::{
-    KeySpace, RedisCache, RedisClient, RedisHealthStore, RedisLimiter, RedisMode, RedisStatus,
+    KeySpace, RedisCache, RedisClient, RedisHealthStore, RedisLimiter, RedisMode,
+    RedisSessionSummaries, RedisStatus,
 };
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
@@ -116,6 +118,7 @@ use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Rol
 use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
+use litellm_ports::session_summary::NoSessionFallback;
 use litellm_ports::telemetry::{PlatformMetrics, PlatformStats, ServiceMetrics};
 use litellm_ports::tokenizer::Tokenizer;
 use litellm_util::secret::SecretValue;
@@ -871,6 +874,13 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         ),
         Arc::clone(&clock),
     ));
+    let tasks = TaskTracker::new();
+    let sessions = Arc::new(SessionSummaries::new(
+        Arc::new(RedisSessionSummaries::new(redis.clone(), keys.clone())),
+        Arc::new(NoSessionFallback),
+        Arc::clone(&service_metrics),
+        tasks.clone(),
+    ));
     let services = Arc::new(PipelineServices {
         auth: ApiAuthenticator::new(auth),
         admission: Arc::new(admission),
@@ -892,7 +902,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         cfg: cfg
             .inference
             .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION),
-        tasks: TaskTracker::new(),
+        tasks,
+        sessions,
     });
     let drain = DrainState::new();
     let event_log: Arc<dyn EventLogGate> = Arc::new(EventLogThrottle::new(

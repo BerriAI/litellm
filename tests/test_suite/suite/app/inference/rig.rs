@@ -29,6 +29,7 @@ use litellm_app::inference::{
 use litellm_app::plugins::PluginBinding;
 use litellm_app::router::Router;
 use litellm_app::router::health::HealthView;
+use litellm_app::session_summary::SessionSummaries;
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::controls::rules::Capability;
@@ -43,7 +44,7 @@ use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_native::ollama::{self, OllamaAdapter, OllamaDeps};
-use litellm_infra_redis::{KeySpace, RedisHealthStore, RedisLimiter};
+use litellm_infra_redis::{KeySpace, RedisHealthStore, RedisLimiter, RedisSessionSummaries};
 use litellm_infra_secrets::KeyRing;
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_telemetry::mapping::PrometheusConfig;
@@ -58,6 +59,10 @@ use litellm_ports::health::{
 };
 use litellm_ports::provider::{ProviderRegistry, ResolvedCredentials};
 use litellm_ports::secrets::KekId;
+use litellm_ports::session_summary::{
+    SessionDelta, SessionKey, SessionSummary, SessionSummaryError, SessionSummaryFallback,
+    SessionSummaryStore,
+};
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::tenant::{GroupPolicy, ModelFixture};
 use litellm_util::secret::SecretValue;
@@ -271,6 +276,14 @@ impl CallAdmission for Admission {
         self.inner.gate(p, shape)
     }
 
+    fn count_request<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+    ) -> BoxFuture<'a, Result<(), AdmissionFailure>> {
+        self.inner.count_request(p, shape)
+    }
+
     fn admit<'a>(
         &'a self,
         p: &'a Principal,
@@ -333,6 +346,61 @@ impl CallAdmission for Admission {
 
     fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()> {
         self.inner.abandon(t)
+    }
+}
+
+/// The fallback port with an answer the test chooses; it counts how often it is asked.
+#[derive(Default)]
+pub(crate) struct ScriptedFallback {
+    answer: Mutex<Option<SessionSummary>>,
+    pub(crate) asked: AtomicUsize,
+}
+
+impl ScriptedFallback {
+    pub(crate) fn answer_with(&self, answer: Option<SessionSummary>) {
+        *self.answer.lock().unwrap() = answer;
+    }
+}
+
+impl SessionSummaryFallback for ScriptedFallback {
+    fn rebuild<'a>(
+        &'a self,
+        _k: &'a SessionKey,
+    ) -> futures_util::future::BoxFuture<'a, Option<SessionSummary>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(self.answer.lock().unwrap().clone()))
+    }
+}
+
+/// The real session summary store, which can be made to fail.
+pub(in crate::app) struct FlakySessions {
+    inner: RedisSessionSummaries,
+    pub(in crate::app) down: AtomicBool,
+    pub(in crate::app) writes: AtomicU64,
+}
+
+impl SessionSummaryStore for FlakySessions {
+    fn record<'a>(
+        &'a self,
+        k: &'a SessionKey,
+        d: &'a SessionDelta,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), SessionSummaryError>> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            return Box::pin(std::future::ready(Err(SessionSummaryError::Unavailable)));
+        }
+        self.inner.record(k, d)
+    }
+
+    fn get<'a>(
+        &'a self,
+        k: &'a SessionKey,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<SessionSummary>, SessionSummaryError>>
+    {
+        if self.down.load(Ordering::SeqCst) {
+            return Box::pin(std::future::ready(Err(SessionSummaryError::Unavailable)));
+        }
+        self.inner.get(k)
     }
 }
 
@@ -423,6 +491,8 @@ pub(crate) struct Rig {
     pub(in crate::app) admit_window: Window,
     pub(in crate::app) affinity_delay: Arc<AtomicU64>,
     pub(in crate::app) affinity_window: Window,
+    pub(in crate::app) sessions_store: Arc<FlakySessions>,
+    pub(crate) session_fallback: Arc<ScriptedFallback>,
     pub(in crate::app) _health: TestRedis,
 }
 
@@ -531,6 +601,16 @@ impl Rig {
         let handle = stack.running.handle.clone();
         let health_redis = TestRedis::new(&format!("{case}-health")).unwrap();
         let affinity_delay = Arc::new(AtomicU64::new(0));
+        let sessions_store = Arc::new(FlakySessions {
+            inner: RedisSessionSummaries::new(
+                connect(&health_redis).await,
+                KeySpace::new(health_redis.prefix()),
+            ),
+            down: AtomicBool::new(false),
+            writes: AtomicU64::new(0),
+        });
+        let session_fallback = Arc::new(ScriptedFallback::default());
+        let tasks = tokio_util::task::TaskTracker::new();
         let affinity_window = Window::default();
         let store = Arc::new(Store {
             inner: RedisHealthStore::new(
@@ -655,7 +735,13 @@ impl Rig {
             )),
             content: Arc::new(litellm_app::integrations::NoContent),
             cfg,
-            tasks: tokio_util::task::TaskTracker::new(),
+            sessions: Arc::new(SessionSummaries::new(
+                Arc::clone(&sessions_store) as Arc<_>,
+                Arc::clone(&session_fallback) as Arc<_>,
+                metrics.clone(),
+                tasks.clone(),
+            )),
+            tasks,
         };
         let svc = Arc::new(svc);
         Rig {
@@ -681,6 +767,8 @@ impl Rig {
             admit_window,
             affinity_delay,
             affinity_window,
+            sessions_store,
+            session_fallback,
             _health: health_redis,
         }
     }
@@ -1995,5 +2083,66 @@ impl litellm_ports::provider::CountTokensProvider for StubCount {
                 extra: Default::default(),
             }),
         }))
+    }
+}
+
+/// Who holds a key issued next to the rig's own, relative to the rig's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Holder {
+    SameOwnerSecondKey,
+    TeamMate,
+    ServiceAccount,
+    OtherOrg,
+}
+
+impl Rig {
+    /// The secret of a new active key held by `holder`; the snapshot has caught up with it.
+    pub(crate) async fn key_of(&mut self, holder: Holder, idem: &str) -> SecretValue {
+        use litellm_app::admin::keys::OwnerRef;
+        use litellm_domain::authz::Role;
+        use litellm_ports::tenancy::NewServiceAccount;
+
+        use crate::app::keys::{body, request};
+
+        let fx = &self.stack.fx;
+        let issued = match holder {
+            Holder::SameOwnerSecondKey => {
+                let owner = request(fx.team, OwnerRef::User(fx.owner));
+                fx.keys.create(&fx.member, owner, idem, &body(idem)).await
+            }
+            Holder::TeamMate => {
+                let user = fx.h.user(&format!("{idem}@example.test"), None).await;
+                let actor = fx.h.member(user, fx.org, Some(fx.team), Role::Member).await;
+                let owner = request(fx.team, OwnerRef::User(user));
+                fx.keys.create(&actor, owner, idem, &body(idem)).await
+            }
+            Holder::ServiceAccount => {
+                let account =
+                    fx.h.tenancy
+                        .create_service_account(
+                            &fx.admin,
+                            NewServiceAccount {
+                                team: fx.team,
+                                name: idem.to_owned(),
+                                role: Role::Member,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                let owner = request(fx.team, OwnerRef::ServiceAccount(account));
+                fx.keys.create(&fx.admin, owner, idem, &body(idem)).await
+            }
+            Holder::OtherOrg => {
+                let org = fx.h.org(&format!("org-{idem}")).await;
+                let team = fx.h.team(org, "core").await;
+                let user = fx.h.user(&format!("{idem}@example.test"), None).await;
+                let actor = fx.h.member(user, org, Some(team), Role::Member).await;
+                let owner = request(team, OwnerRef::User(user));
+                fx.keys.create(&actor, owner, idem, &body(idem)).await
+            }
+        }
+        .unwrap();
+        self.publish().await;
+        issued.secret
     }
 }

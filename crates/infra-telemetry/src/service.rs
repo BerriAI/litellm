@@ -158,6 +158,7 @@ pub(crate) struct ServiceFamilies {
     images_generated: CounterVec,
     video_seconds: CounterVec,
     series_folded: CounterVec,
+    session_summary_write_failures: Counter,
 }
 
 impl ServiceFamilies {
@@ -277,6 +278,11 @@ impl ServiceFamilies {
                 "litellm_metric_series_folded_total",
                 "Label sets counted under other because the series cap of a metric was reached.",
                 &["metric"],
+            )?,
+            session_summary_write_failures: plain_counter(
+                registry,
+                "litellm_session_summary_write_failures_total",
+                "Session summary writes that failed or were dropped; the request itself was served.",
             )?,
         })
     }
@@ -460,5 +466,9 @@ impl ServiceMetrics for MetricsRegistry {
             .series_folded
             .with_label_values(&[metric])
             .inc();
+    }
+
+    fn session_summary_write_failed(&self) {
+        self.service.session_summary_write_failures.inc();
     }
 }

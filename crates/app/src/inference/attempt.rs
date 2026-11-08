@@ -1088,6 +1088,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             commit,
         )
         .await?;
+        self.note_session(
+            &f,
+            served,
+            &row.name,
+            cost.map(|cost| cost.amount()).unwrap_or_default(),
+        );
         self.served_metrics(
             &f,
             &deployment,
