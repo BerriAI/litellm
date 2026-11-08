@@ -13,6 +13,7 @@ pub mod live;
 pub mod outbox_injector;
 pub mod pg;
 pub mod process;
+pub mod recording_server;
 pub mod redis;
 pub mod replay;
 pub mod sdk;

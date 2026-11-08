@@ -2567,7 +2567,15 @@ dependencies = [
 name = "litellm-infra-providers-anthropic"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http",
+ "litellm-domain",
+ "litellm-infra-http",
  "litellm-infra-providers-core",
+ "litellm-ports",
+ "litellm-protocol",
+ "serde",
+ "url",
 ]
 
 [[package]]
@@ -2619,16 +2627,32 @@ dependencies = [
  "litellm-domain",
  "litellm-infra-http",
  "litellm-ports",
+ "litellm-protocol",
  "litellm-util",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-util",
+ "tracing",
+ "url",
 ]
 
 [[package]]
 name = "litellm-infra-providers-google"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "litellm-domain",
+ "litellm-infra-http",
  "litellm-infra-providers-core",
+ "litellm-ports",
+ "litellm-protocol",
+ "litellm-util",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -2656,7 +2680,21 @@ dependencies = [
 name = "litellm-infra-providers-openai"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "litellm-domain",
+ "litellm-infra-http",
  "litellm-infra-providers-core",
+ "litellm-ports",
+ "litellm-protocol",
+ "litellm-util",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -2831,9 +2869,12 @@ dependencies = [
  "litellm-infra-http",
  "litellm-infra-license",
  "litellm-infra-postgres",
+ "litellm-infra-providers-anthropic",
  "litellm-infra-providers-compat",
  "litellm-infra-providers-core",
+ "litellm-infra-providers-google",
  "litellm-infra-providers-native",
+ "litellm-infra-providers-openai",
  "litellm-infra-redis",
  "litellm-infra-secrets",
  "litellm-infra-telemetry",
