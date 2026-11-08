@@ -2,7 +2,9 @@
 //! handshake it asks the dialer for, how the upstream's frames become session events, and the
 //! HTTP helpers below `/realtime`. Responses stay with the compat adapter (SSOT), so this file
 //! holds no Responses case. The upstream is a scripted socket or a recording server whose
-//! answers the tests write; real provider bytes are `e2e::p4_openai_live`.
+//! answers the tests write; the server events follow the documented shape
+//! (https://platform.openai.com/docs/api-reference/realtime-server-events, checked 2026-11-08,
+//! doc example, not recorded). Real provider bytes are `e2e::p4_realtime_live`.
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
