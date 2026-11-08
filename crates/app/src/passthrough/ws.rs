@@ -432,7 +432,7 @@ impl Close {
 }
 
 enum Boundary {
-    Turn(ParseResult),
+    Turn(Box<ParseResult>),
     Timer,
     Close { close: Close, closed_here: bool },
 }
@@ -856,7 +856,8 @@ impl Driver {
         match turn {
             Some(result) => {
                 self.live.window.in_flight = false;
-                self.boundary(Boundary::Turn(result), Some(message)).await
+                self.boundary(Boundary::Turn(Box::new(result)), Some(message))
+                    .await
             }
             None => {
                 if self.send_client(message).await {
@@ -931,7 +932,7 @@ impl Driver {
         let part = ledger.op.key.part_index;
         let flat = Charge::Flat(Money::new(target.cost.per_request));
         match boundary {
-            Boundary::Turn(result) => (End::Completed, rater.charge(result)),
+            Boundary::Turn(result) => (End::Completed, rater.charge(*result)),
             Boundary::Timer => {
                 let charge = match self.live.meter.protocol {
                     Protocol::Listen => rater.charge(self.live.meter.take_seconds()),

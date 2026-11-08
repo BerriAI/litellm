@@ -1213,6 +1213,19 @@ async fn ws_passthrough_redirect_and_private_targets_are_never_followed() {
             .err()
             .expect("a private address is not reachable");
         assert!(matches!(refused, AppError::Upstream(_)), "{refused:?}");
+
+        let own = h
+            .endpoint("/pt/org-loopback", Some("1"), |t| {
+                t.org = Some(h.w.rig.org());
+            })
+            .await;
+        let before = h.ws.connections();
+        let refused = try_start(&h, &sockets, &own, "/pt/org-loopback/s", None, &[])
+            .await
+            .err()
+            .expect("an organization endpoint never reaches an allowed network");
+        assert!(matches!(refused, AppError::Upstream(_)), "{refused:?}");
+        assert_eq!(h.ws.connections(), before);
         h.close().await;
     })
     .await;
