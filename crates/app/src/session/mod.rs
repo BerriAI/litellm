@@ -26,6 +26,7 @@ use crate::auth::{Credentials, RequestContext};
 
 pub use engine::{SESSION_LIMIT_CODE, SessionConfig, SessionPipeline};
 pub use helpers::{HelperConfig, HelperInbound, HelperOutcome, MAX_HELPER_BODY_BYTES, RealtimeHelpers};
+pub(crate) use realtime::realtime_usage;
 pub use realtime::{
     AllowAll, GeminiLiveEndpoint, LiveWire, RealtimeEndpoint, TranscriptionCheck, live_wire,
 };
