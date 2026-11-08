@@ -4,8 +4,12 @@
 //! on the OpenAI wire.
 
 mod adapter;
+mod batches;
+mod files;
+mod fine_tuning;
 mod realtime;
 mod status;
 mod usage;
+mod vector_stores;
 
 pub use adapter::{AZURE, Flavor, OPENAI, OpenAiAdapter, OpenAiDeps};
