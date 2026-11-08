@@ -61,6 +61,7 @@ pub use embeddings::{
 };
 pub use gemini_native::GenerateContentEndpoint;
 pub use messages::MessagesEndpoint;
+pub use fanout::{BatchLinePort, FrozenLine, LineEnd, LineFacts, LineOp, LineResult};
 pub use pipeline::CallPipeline;
 pub use responses::{
     ConversationUse, Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget,

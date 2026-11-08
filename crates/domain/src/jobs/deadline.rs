@@ -13,7 +13,7 @@ const BATCH_GRACE: Duration = Duration::from_secs(24 * HOUR);
 /// window and matters to batches only.
 pub fn max_duration(kind: JobKind, completion_window: Duration) -> Duration {
     match kind {
-        JobKind::Batch => completion_window.saturating_add(BATCH_GRACE),
+        JobKind::Batch | JobKind::GatewayBatch => completion_window.saturating_add(BATCH_GRACE),
         JobKind::FineTune => Duration::from_secs(7 * 24 * HOUR),
         JobKind::Video => Duration::from_secs(6 * HOUR),
         JobKind::EvalRun | JobKind::Interaction => Duration::from_secs(24 * HOUR),

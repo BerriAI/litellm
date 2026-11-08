@@ -24,7 +24,6 @@ use litellm_domain::jobs::bounds::{BatchEndpoint, GroupBound};
 use litellm_domain::limits::{Budget, BudgetPeriod, RateLimits, ScopeKind};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::router::Timeouts;
-use litellm_domain::state::managed_resource::{BindingState, MinBindings, ResourceState};
 use litellm_domain::usage::Usage;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::async_jobs::{AsyncJobRepo, JobMetrics};
@@ -33,8 +32,7 @@ use litellm_ports::provider::{
     ParamMatrix, ProtocolSet, Provider, ProviderFuture, ProviderId, ProviderJobRef, ProviderPorts,
     ProviderRegistry, ResolvedCredentials, UpstreamError,
 };
-use litellm_ports::resources::{Finish, NewBinding, NewResource, ResourceRepo};
-use litellm_ports::responses::SealedBytes;
+use litellm_ports::resources::ResourceRepo;
 use litellm_protocol::{Nullable, batches};
 use litellm_test_suite::stubs::StubBound;
 use litellm_test_suite::tenant::GroupPolicy;
@@ -257,67 +255,7 @@ fn bound(group: ModelGroupId, input: u64, output: u64) -> GroupBound {
 
 impl Batches {
     async fn file(&self, owner: &Principal, purpose: &str, bounds: Vec<GroupBound>) -> ManagedId {
-        let repo = &self.w.rig.resources_repo;
-        let id = ManagedId::generate("file", Ulid::new()).unwrap();
-        repo.insert(NewResource {
-            id: id.clone(),
-            internal_id: Ulid::new(),
-            kind: "file".to_owned(),
-            parent: None,
-            owner: litellm_domain::responses::Owner {
-                org: owner.org,
-                team: owner.team,
-                user: owner.user,
-                service_account: owner.service_account,
-            },
-            key: owner.key.unwrap(),
-            placement: vec![self.w.group],
-            min: MinBindings::All,
-            required: 1,
-            purpose: Some(purpose.to_owned()),
-            metadata: serde_json::json!({}),
-            bytes: Some(10_000),
-            expires_at: None,
-        })
-        .await
-        .unwrap();
-        let provider_id = format!("prov-{id}");
-        let sealed = self
-            .w
-            .rig
-            .bindings_sealer
-            .seal(
-                owner.team,
-                format!("{id}:{}", self.w.deployment).as_bytes(),
-                provider_id.as_bytes(),
-            )
-            .await
-            .unwrap();
-        repo.put_binding(NewBinding {
-            resource: id.clone(),
-            deployment: self.w.deployment,
-            provider_ref: SealedBytes::new(sealed),
-            state: BindingState::Active,
-            last_error: None,
-        })
-        .await
-        .unwrap();
-        let row = repo.get(&id).await.unwrap().unwrap();
-        let moved = repo
-            .transition_finished(
-                &id,
-                ResourceState::Creating,
-                ResourceState::Active,
-                row.version,
-                &Finish {
-                    bytes: 10_000,
-                    bounds,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(moved);
-        id
+        self.w.batch_file(owner, purpose, bounds).await
     }
 
     fn request(&self, file: &ManagedId) -> batches::CreateRequest {

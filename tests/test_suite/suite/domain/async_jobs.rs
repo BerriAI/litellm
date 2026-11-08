@@ -32,6 +32,7 @@ fn backoff_caps_per_kind() {
     }
     for (kind, cap) in [
         (JobKind::Batch, 600),
+        (JobKind::GatewayBatch, 600),
         (JobKind::FineTune, 600),
         (JobKind::Video, 120),
         (JobKind::EvalRun, 120),
@@ -50,6 +51,7 @@ fn deadline_per_kind_table() {
     let window = secs(24 * hour);
     for (kind, expected) in [
         (JobKind::Batch, 48 * hour),
+        (JobKind::GatewayBatch, 48 * hour),
         (JobKind::FineTune, 7 * 24 * hour),
         (JobKind::Video, 6 * hour),
         (JobKind::EvalRun, 24 * hour),

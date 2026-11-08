@@ -2,7 +2,8 @@
 //! reads, cancels and deletes jobs, and the access to a job's provider side that the service and
 //! the poller share.
 //!
-//! A job is a managed resource whose id the client holds. Who may see it is judged on the row
+//! A job is a managed resource whose id the client holds. Who may see it is judged on the         authorize_deployment(&self.snapshot.load(), principal, group, deployment.id)?;
+
 //! read from the database, never on the request, and every refusal is one `NotFound`. A provider
 //! error that reaches a client-visible field goes through `AppError::client_message` first.
 
@@ -22,7 +23,7 @@ use litellm_domain::billing::{
 use litellm_domain::cost::apply::{CostBreakdown, PricingContext};
 use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::{ModelGroupId, OperationId, OrgId, RequestId};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, OperationId, OrgId, RequestId};
 use litellm_domain::jobs::{JobKind, JobTerminal, deadline};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::managed::ownership::{client_visible, visible};
@@ -381,7 +382,7 @@ pub(crate) fn job_aad(job: &ManagedId) -> Vec<u8> {
 /// The endpoint family a kind of job is metered under.
 pub(crate) fn family_of(kind: JobKind) -> EndpointFamily {
     match kind {
-        JobKind::Batch => EndpointFamily::Batches,
+        JobKind::Batch | JobKind::GatewayBatch => EndpointFamily::Batches,
         JobKind::FineTune => EndpointFamily::FineTuning,
         JobKind::Video => EndpointFamily::Video,
         JobKind::EvalRun => EndpointFamily::EvalRuns,
@@ -427,6 +428,24 @@ pub(crate) fn resolve_group(
         Resolution::Unavailable(group) => Err(AppError::ModelUnavailable { group }),
         Resolution::NotFound => Err(AppError::ModelNotFound),
     }
+}
+
+/// Whether `principal` may use `deployment` of `group` now: the group is one it is authorized for
+/// and the deployment is still enabled in it. A job created on a deployment, or built on a job that
+/// ran there, is judged by this at creation, whatever was true when the earlier job was made.
+pub(crate) fn authorize_deployment(
+    snapshot: &Snapshot,
+    principal: &Principal,
+    group: ModelGroupId,
+    deployment: DeploymentId,
+) -> Result<(), AppError> {
+    if group_deployments(snapshot, principal, group)
+        .iter()
+        .any(|row| row.id == deployment)
+    {
+        return Ok(());
+    }
+    Err(AppError::ModelNotFound)
 }
 
 /// The price version a job created now is admitted under.

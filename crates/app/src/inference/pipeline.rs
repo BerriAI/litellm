@@ -252,7 +252,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let provenance = unwrap_request(&*svc.sealer, principal.team, &mut body);
         let (frozen, row) = self
             .freeze(
-                &inbound,
+                (inbound.request_id, &inbound.cancel),
                 started,
                 principal,
                 body,
@@ -301,9 +301,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
 
     /// Steps 2: resolve the model, judge the controls, run the `pre_call` plugins and freeze the
     /// request and its bound (§4.2, §8.4).
-    async fn freeze(
+    pub(super) async fn freeze(
         &self,
-        inbound: &Inbound,
+        origin: (RequestId, &CancellationToken),
         started: Instant,
         principal: Arc<Principal>,
         body: Value,
@@ -374,7 +374,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let frozen = Frozen {
             spent: Arc::default(),
             meta,
-            request_id: inbound.request_id,
+            request_id: origin.0,
             identities: identities::<E>(&req, &controls),
             routing: RoutingControls {
                 deployment_id: controls.deployment_id,
@@ -386,7 +386,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 uncached: input,
                 cache_read: 0,
             },
-            cancel: inbound.cancel.clone(),
+            cancel: origin.1.clone(),
             started,
             streaming: E::stream(&req),
             client_usage: E::requested_usage(&req),

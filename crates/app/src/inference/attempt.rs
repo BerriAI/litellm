@@ -140,6 +140,21 @@ pub(super) struct DriveState {
     bridged: Option<litellm_ports::provider::Protocol>,
 }
 
+impl DriveState {
+    /// The state of a call that only routes: no ticket was admitted before it.
+    pub(super) fn routing_only(group: ModelGroupId) -> DriveState {
+        DriveState {
+            pre: None,
+            next_attempt: 0,
+            affinity: None,
+            path: vec![group],
+            last: None,
+            last_route: None,
+            bridged: None,
+        }
+    }
+}
+
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// Steps 4–10 for a call whose cache lookup missed.
     pub(super) async fn serve_upstream(
@@ -701,7 +716,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// The deployment row the adapter sees (the client's `drop_params` applied), its URL and
     /// credentials, and the request of this attempt (the opaque state a stripped continuity
     /// constraint left behind removed, §8.3).
-    async fn prepare(
+    pub(super) async fn prepare(
         &self,
         f: &Frozen<E>,
         target: &ResolvedModel,

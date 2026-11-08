@@ -10,6 +10,7 @@ pub mod deadline;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum JobKind {
     Batch,
+    GatewayBatch,
     FineTune,
     Video,
     EvalRun,
@@ -19,6 +20,7 @@ pub enum JobKind {
 
 persisted_names!(JobKind, name, {
     Batch => "batch",
+    GatewayBatch => "gateway_batch",
     FineTune => "fine_tune",
     Video => "video",
     EvalRun => "eval_run",
@@ -27,14 +29,23 @@ persisted_names!(JobKind, name, {
 });
 
 impl JobKind {
-    pub const ALL: [JobKind; 6] = [
+    pub const ALL: [JobKind; 7] = [
         JobKind::Batch,
+        JobKind::GatewayBatch,
         JobKind::FineTune,
         JobKind::Video,
         JobKind::EvalRun,
         JobKind::AssistantsRun,
         JobKind::Interaction,
     ];
+
+    /// The kind of the managed resource that carries the id of a job of this kind.
+    pub fn resource_kind(self) -> &'static str {
+        match self {
+            JobKind::GatewayBatch => JobKind::Batch.name(),
+            other => other.name(),
+        }
+    }
 }
 
 /// How an upstream job ended.
