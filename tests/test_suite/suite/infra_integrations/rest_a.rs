@@ -758,4 +758,14 @@ async fn argilla_maps_fields_and_upserts_by_event_id() {
         item["fields"],
         json!({ "model": "gpt-4o-mini", "tokens": 165 })
     );
+
+    for source in ["messages", "response"] {
+        let only = |base: &str| json!({ "endpoint": base, "dataset": "ds-1", "fields": { "text": source } });
+        let (result, received) = send(&spec, &only, &SECRETS, &usage_batch(2), None).await;
+        assert_eq!(result, Ok(()), "{source}");
+        assert!(
+            received.is_empty(),
+            "{source}: a field that has nothing to fill it sends no record"
+        );
+    }
 }
