@@ -15,7 +15,7 @@ pub const TIMED_OUT_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 fn cap(kind: JobKind) -> Duration {
     match kind {
-        JobKind::Batch | JobKind::FineTune => LONG_CAP,
+        JobKind::Batch | JobKind::GatewayBatch | JobKind::FineTune => LONG_CAP,
         JobKind::Video | JobKind::EvalRun | JobKind::AssistantsRun | JobKind::Interaction => {
             SHORT_CAP
         }

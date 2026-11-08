@@ -40,6 +40,7 @@ use litellm_protocol::{Extra, Nullable, batches};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::executed_batch::{ExecutedBatchRunner, ExecutedCreate, recorded_counts};
 use super::async_jobs::{
     AsyncJobService, DerivedSpec, Finalized, JobAdmission, JobCreate, JobEndpoint, JobTarget,
     sanitize_status,
@@ -49,14 +50,14 @@ use crate::catalog::lookup;
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::resources::files::{base_url, gateway_fault, view_of};
-use crate::resources::{ManagedResourceService, store_error};
+use crate::resources::{ManagedResourceService, ResourceRefSet, store_error};
 use crate::router::group_deployments;
 use litellm_domain::router::UpstreamErrorClass;
 
 const COMPLETION_WINDOW: &str = "24h";
 const MIN_LINE_BYTES: u64 = 64;
-const OUTPUT_ROLE: &str = "output";
-const ERROR_ROLE: &str = "error";
+pub(crate) const OUTPUT_ROLE: &str = "output";
+pub(crate) const ERROR_ROLE: &str = "error";
 const LIST_MAX: u32 = 100;
 
 /// The batch request after the gateway checked it, as the provider is to see it.
@@ -100,7 +101,7 @@ impl BatchesEndpoint {
     }
 }
 
-fn file_spec(id: &str, role: &'static str) -> DerivedSpec {
+pub(crate) fn file_spec(id: &str, role: &'static str) -> DerivedSpec {
     DerivedSpec {
         kind: "file",
         prefix: "file",
@@ -277,6 +278,7 @@ pub struct BatchesService {
     snapshot: SnapshotHandle,
     clock: Arc<dyn Clock>,
     cfg: BatchesConfig,
+    executed: Option<Arc<ExecutedBatchRunner>>,
 }
 
 fn invalid(reason: &str) -> AppError {
@@ -317,6 +319,15 @@ impl BatchesService {
             snapshot,
             clock,
             cfg,
+            executed: None,
+        }
+    }
+
+    /// Lets the gateway run the batches that no deployment holding the input file runs itself.
+    pub fn with_executed(self, executed: Arc<ExecutedBatchRunner>) -> BatchesService {
+        BatchesService {
+            executed: Some(executed),
+            ..self
         }
     }
 
@@ -366,11 +377,15 @@ impl BatchesService {
             }
             candidates.extend(rows);
         }
-        let deployment = candidates
+        let Some(deployment) = candidates
             .iter()
             .find(|d| refs.allows(d.id) && self.endpoint.port(d).is_some())
             .cloned()
-            .ok_or_else(|| invalid("no deployment holds the input file for batches"))?;
+        else {
+            return self
+                .create_executed(principal, request_id, &req, endpoint, &row, &refs)
+                .await;
+        };
         let provider_file = refs
             .rewriter_for(deployment.id)
             .to_provider(&req.input_file_id)
@@ -429,6 +444,41 @@ impl BatchesService {
                     admission,
                 },
             )
+            .await?;
+        self.view(principal, &job, None).await
+    }
+
+    /// A batch no deployment runs: the gateway calls the model for each line, on behalf of the
+    /// caller, and stores the results on the deployment that holds the input file.
+    async fn create_executed(
+        &self,
+        principal: &Principal,
+        request_id: RequestId,
+        req: &batches::CreateRequest,
+        endpoint: BatchEndpoint,
+        file: &ResourceRow,
+        refs: &ResourceRefSet,
+    ) -> Result<batches::Batch, AppError> {
+        let refused = || invalid("no deployment holds the input file for batches");
+        let runner = self.executed.as_ref().ok_or_else(refused)?;
+        let snapshot = self.snapshot.load();
+        let deployment = file
+            .placement
+            .iter()
+            .flat_map(|group| group_deployments(&snapshot, principal, *group))
+            .find(|d| refs.allows(d.id) && runner.serves(d))
+            .ok_or_else(refused)?;
+        let caller = Arc::new(principal.clone());
+        let job = runner
+            .create(ExecutedCreate {
+                principal: &caller,
+                request_id,
+                group: deployment.model_group_id,
+                deployment: &deployment,
+                endpoint,
+                input_file: &req.input_file_id,
+                metadata: req.metadata.clone(),
+            })
             .await?;
         self.view(principal, &job, None).await
     }
@@ -581,7 +631,13 @@ impl BatchesService {
 
     /// One batch (`GET /v1/batches/{id}`).
     pub async fn get(&self, principal: &Principal, raw: &str) -> Result<batches::Batch, AppError> {
-        let found = self.jobs.get(&*self.endpoint, raw, principal).await?;
+        let found = match self.jobs.get(&*self.endpoint, raw, principal).await {
+            Err(AppError::NotFound) => match &self.executed {
+                Some(runner) => self.jobs.get(&*runner.endpoint(), raw, principal).await?,
+                None => return Err(AppError::NotFound),
+            },
+            other => other?,
+        };
         self.view(principal, &found.row, found.live.as_ref()).await
     }
 
@@ -630,7 +686,14 @@ impl BatchesService {
         principal: &Principal,
         raw: &str,
     ) -> Result<batches::Batch, AppError> {
-        let row = self.jobs.cancel(JobKind::Batch, raw, principal).await?;
+        let row = match self.jobs.cancel(JobKind::Batch, raw, principal).await {
+            Err(AppError::NotFound) if self.executed.is_some() => {
+                self.jobs
+                    .cancel(JobKind::GatewayBatch, raw, principal)
+                    .await?
+            }
+            other => other?,
+        };
         self.view(principal, &row, None).await
     }
 
@@ -687,7 +750,9 @@ impl BatchesService {
             completion_window: text("completion_window"),
             output_file_id: file_of(OUTPUT_ROLE),
             error_file_id: file_of(ERROR_ROLE),
-            request_counts: live.and_then(|b| b.request_counts.clone()),
+            request_counts: live
+                .and_then(|b| b.request_counts.clone())
+                .or_else(|| recorded_counts(&resource.metadata)),
             extra,
         })
     }

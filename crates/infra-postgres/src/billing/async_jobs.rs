@@ -140,7 +140,7 @@ fn resource_of(job: &NewAsyncJob) -> NewResource {
     NewResource {
         id: job.job.clone(),
         internal_id: job.internal_id,
-        kind: job.kind.name().to_owned(),
+        kind: job.kind.resource_kind().to_owned(),
         parent: None,
         owner: job.owner,
         key: job.key,

@@ -6,6 +6,7 @@
 //! hand-off, the poller, fencing, settlement, sealing and ownership run for real.
 
 mod batches;
+mod executed_batch;
 mod fine_tuning;
 mod poller;
 mod service;
@@ -373,6 +374,78 @@ impl World {
                 },
             )
             .await
+    }
+
+    /// A file of `owner` uploaded for `purpose`, placed on the world's group with its one active
+    /// binding on the world's deployment and the bounds the upload would have stored.
+    pub(super) async fn batch_file(
+        &self,
+        owner: &Principal,
+        purpose: &str,
+        bounds: Vec<litellm_domain::jobs::bounds::GroupBound>,
+    ) -> ManagedId {
+        use litellm_domain::state::managed_resource::{BindingState, MinBindings, ResourceState};
+        use litellm_ports::resources::{Finish, NewBinding, NewResource, ResourceRepo};
+        let repo = &self.rig.resources_repo;
+        let id = ManagedId::generate("file", Ulid::new()).unwrap();
+        repo.insert(NewResource {
+            id: id.clone(),
+            internal_id: Ulid::new(),
+            kind: "file".to_owned(),
+            parent: None,
+            owner: litellm_domain::responses::Owner {
+                org: owner.org,
+                team: owner.team,
+                user: owner.user,
+                service_account: owner.service_account,
+            },
+            key: owner.key.unwrap(),
+            placement: vec![self.group],
+            min: MinBindings::All,
+            required: 1,
+            purpose: Some(purpose.to_owned()),
+            metadata: json!({}),
+            bytes: Some(10_000),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+        let provider_id = format!("prov-{id}");
+        let sealed = self
+            .rig
+            .bindings_sealer
+            .seal(
+                owner.team,
+                format!("{id}:{}", self.deployment).as_bytes(),
+                provider_id.as_bytes(),
+            )
+            .await
+            .unwrap();
+        repo.put_binding(NewBinding {
+            resource: id.clone(),
+            deployment: self.deployment,
+            provider_ref: litellm_ports::responses::SealedBytes::new(sealed),
+            state: BindingState::Active,
+            last_error: None,
+        })
+        .await
+        .unwrap();
+        let row = repo.get(&id).await.unwrap().unwrap();
+        let moved = repo
+            .transition_finished(
+                &id,
+                ResourceState::Creating,
+                ResourceState::Active,
+                row.version,
+                &Finish {
+                    bytes: 10_000,
+                    bounds,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(moved);
+        id
     }
 
     pub(super) async fn row(&self, id: &ManagedId) -> AsyncJobRow {

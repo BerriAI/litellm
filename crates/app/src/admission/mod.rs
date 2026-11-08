@@ -114,6 +114,16 @@ impl AdmissionShape {
         billable: false,
         checks_model_access: true,
     };
+    /// A shard of the lines of a gateway-executed batch (§8.18.3 D): its tokens count against
+    /// tpm and tpd and its operations are billable. The batch itself took the request and the
+    /// permit when its job was created, and a permit held for the whole run would block the key.
+    pub const BATCH_LINES: AdmissionShape = AdmissionShape {
+        counts_rpm: false,
+        counts_tpm: true,
+        counts_concurrency: false,
+        billable: true,
+        checks_model_access: true,
+    };
     /// A model call (§4.2): every limit, a concurrency permit and its billing operations.
     pub const CALL: AdmissionShape = AdmissionShape {
         counts_rpm: true,

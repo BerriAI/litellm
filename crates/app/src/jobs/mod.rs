@@ -2,6 +2,7 @@
 
 pub mod async_jobs;
 pub mod batches;
+pub mod executed_batch;
 pub mod fine_tuning;
 pub mod poll;
 mod scheduler;
