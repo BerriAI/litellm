@@ -45,6 +45,7 @@ const MODEL_KIND: &str = "fine_tuned_model";
 const SUFFIX_MAX: usize = 64;
 const LIST_MAX: u32 = 100;
 const SUPPORTED_METHODS: [&str; 2] = ["supervised", "dpo"];
+const HYPERPARAMETERS: [&str; 4] = ["batch_size", "learning_rate_multiplier", "n_epochs", "beta"];
 
 /// The provider calls of fine-tuning jobs.
 pub struct FineTuningEndpoint {
@@ -299,6 +300,47 @@ fn epochs_of(value: Option<&Value>, max: u64) -> Result<Option<u64>, AppError> {
     }
 }
 
+fn hyper_epochs(hyper: &Value, max: u64) -> Result<Option<u64>, AppError> {
+    let map = hyper
+        .as_object()
+        .ok_or_else(|| invalid("hyperparameters must be an object"))?;
+    if map
+        .keys()
+        .any(|key| !HYPERPARAMETERS.contains(&key.as_str()))
+    {
+        return Err(invalid("a hyperparameter is not allowed"));
+    }
+    epochs_of(map.get("n_epochs"), max)
+}
+
+fn method_epochs(method: &Value, max: u64) -> Result<Option<u64>, AppError> {
+    let map = method
+        .as_object()
+        .ok_or_else(|| invalid("method must be an object"))?;
+    let kind = map
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("method.type is required"))?;
+    if !SUPPORTED_METHODS.contains(&kind) {
+        return Err(invalid("this fine-tuning method is not supported"));
+    }
+    if map.keys().any(|key| key != "type" && key != kind) {
+        return Err(invalid("method has a field that is not allowed"));
+    }
+    let Some(inner) = map.get(kind) else {
+        return Ok(None);
+    };
+    let inner = inner
+        .as_object()
+        .ok_or_else(|| invalid("method settings must be an object"))?;
+    if inner.keys().any(|key| key != "hyperparameters") {
+        return Err(invalid("method settings have a field that is not allowed"));
+    }
+    inner
+        .get("hyperparameters")
+        .map_or(Ok(None), |hyper| hyper_epochs(hyper, max))
+}
+
 impl FineTuningService {
     pub fn new(
         jobs: Arc<AsyncJobService>,
@@ -340,33 +382,13 @@ impl FineTuningService {
             return Err(invalid("metadata must be an object"));
         }
         let max = self.cfg.max_epochs;
-        let legacy = req
-            .hyperparameters
-            .as_ref()
-            .map(|h| h.get("n_epochs"))
-            .map(|v| epochs_of(v, max))
-            .transpose()?
-            .flatten();
-        let mut from_method = None;
-        if let Some(method) = &req.method {
-            let kind = method
-                .get("type")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("method.type is required"))?;
-            if !SUPPORTED_METHODS.contains(&kind) {
-                return Err(invalid("this fine-tuning method is not supported"));
-            }
-            from_method = epochs_of(
-                method
-                    .get(kind)
-                    .and_then(|m| m.get("hyperparameters"))
-                    .and_then(|h| h.get("n_epochs")),
-                max,
-            )?;
-        }
-        match (legacy, from_method) {
-            (Some(a), Some(b)) if a != b => Err(invalid("n_epochs is given twice and differs")),
-            (a, b) => Ok(a.or(b).unwrap_or(max)),
+        match (&req.hyperparameters, &req.method) {
+            (Some(_), Some(_)) => Err(invalid(
+                "hyperparameters and method cannot be given together",
+            )),
+            (Some(hyper), None) => Ok(hyper_epochs(hyper, max)?.unwrap_or(max)),
+            (None, Some(method)) => Ok(method_epochs(method, max)?.unwrap_or(max)),
+            (None, None) => Ok(max),
         }
     }
 

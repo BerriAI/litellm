@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::async_jobs::{
     AsyncJobService, Finalized, JobAdmission, JobCreate, JobEndpoint, JobTarget,
-    current_price_version, resolve_group, sanitize_status, service_bound,
+    authorize_deployment, current_price_version, resolve_group, sanitize_status, service_bound,
 };
 use crate::auth::Principal;
 use crate::catalog::lookup;
@@ -551,6 +551,7 @@ impl VideoService {
             .first()
             .copied()
             .ok_or(AppError::NotFound)?;
+        authorize_deployment(&self.snapshot.load(), principal, group, open.deployment.id)?;
         let facts = &open.metadata;
         let model = facts
             .get("model")
