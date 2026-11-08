@@ -610,6 +610,40 @@ async fn galileo_tokens_are_never_shared_between_credentials() {
 }
 
 #[tokio::test]
+async fn galileo_tokens_are_keyed_by_the_password_as_well_as_the_username() {
+    let spec = spec_of(IntegrationKind::Galileo);
+    let dest = FakeDestination::start().await.unwrap();
+    dest.set(Behavior::Script(vec![
+        login_reply("tok-first"),
+        Behavior::Ok,
+        login_reply("tok-second"),
+        Behavior::Ok,
+    ]));
+    let config = galileo_config(&dest.url(""));
+    let site = site(&spec, &config);
+    for password in ["first-password", "second-password"] {
+        site.deliver(
+            &config,
+            IntegrationScope::Global,
+            &[("username", "alice"), ("password", password)],
+            &usage_batch(1),
+        )
+        .await
+        .unwrap();
+    }
+    let received = dest.received();
+    let bearers: Vec<Option<&str>> = received
+        .iter()
+        .filter(|r| path_of(r).ends_with("/traces"))
+        .map(|r| header(r, "authorization"))
+        .collect();
+    assert_eq!(
+        bearers,
+        [Some("Bearer tok-first"), Some("Bearer tok-second")]
+    );
+}
+
+#[tokio::test]
 async fn galileo_login_failures_stop_before_any_trace_is_sent() {
     let spec = spec_of(IntegrationKind::Galileo);
     let cases = [
@@ -759,6 +793,11 @@ async fn literalai_graphql_errors_array_is_classified_not_ignored() {
             &three,
             r#"{"data":{"step0":{"ok":true},"step2":{"ok":false,"message":"bad"}}}"#,
             Err(DeliveryError::PermanentEvent { index: Some(2) }),
+        ),
+        (
+            &three,
+            r#"{"data":{"step2":{"ok":false},"step1":{"ok":false},"step0":{"ok":true}}}"#,
+            Err(DeliveryError::PermanentEvent { index: Some(1) }),
         ),
         (
             &shifted,
