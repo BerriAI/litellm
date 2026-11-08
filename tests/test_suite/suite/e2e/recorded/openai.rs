@@ -175,6 +175,7 @@ async fn service_tier_flex_priced() {
             span: &span,
             attempt_index: 0,
             session_id: None,
+            client_headers: litellm_ports::provider::ClientHeaders::default(),
         })
         .await
         .unwrap();

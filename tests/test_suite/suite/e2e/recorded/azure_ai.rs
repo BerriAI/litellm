@@ -223,6 +223,7 @@ async fn produce(
                 span: &span,
                 attempt_index: 0,
                 session_id: None,
+                client_headers: litellm_ports::provider::ClientHeaders::default(),
             }
         };
     }
@@ -408,6 +409,7 @@ async fn live_claude_messages_and_count_tokens() {
         span: &span,
         attempt_index: 0,
         session_id: None,
+        client_headers: litellm_ports::provider::ClientHeaders::default(),
     };
     let litellm_ports::provider::Outcome::Complete(_, usage) =
         adapter.messages(messages_call).await.unwrap()
@@ -428,6 +430,7 @@ async fn live_claude_messages_and_count_tokens() {
         span: &span,
         attempt_index: 0,
         session_id: None,
+        client_headers: litellm_ports::provider::ClientHeaders::default(),
     };
     let counted = adapter.count_tokens(count_call).await.unwrap();
     assert!(counted.input_tokens > 0);

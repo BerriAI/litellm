@@ -829,6 +829,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             span: &span,
             attempt_index: attempt,
             session_id: f.controls.session_id.as_deref(),
+            client_headers: f.client_headers.clone(),
         };
         let invoked = svc
             .providers

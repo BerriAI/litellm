@@ -175,6 +175,7 @@ fn call<'a, R>(
         span,
         attempt_index: 0,
         session_id: None,
+        client_headers: litellm_ports::provider::ClientHeaders::default(),
     }
 }
 
@@ -1329,4 +1330,71 @@ async fn client_media_is_limited_to_https_data_and_unowned_file_ids_are_refused(
     )
     .await;
     assert_eq!(err.class, UpstreamErrorClass::BadRequest);
+}
+
+async fn azure_chat_asking_for(
+    version: Option<&str>,
+    allowed: &[&str],
+) -> (Result<(), UpstreamError>, Vec<Sent>) {
+    let adapter = azure();
+    let key = adapter.credentials_for(&SecretValue::new(KEY)).unwrap();
+    let proxy = FaultProxy::start(unused_target(), Fault::CaptureThenReset)
+        .await
+        .unwrap();
+    let params = DeploymentParams {
+        client_api_versions: allowed.iter().map(|v| (*v).to_owned()).collect(),
+        ..DeploymentParams::default()
+    };
+    let row = deployment_row(
+        "azure",
+        &format!("http://{}", proxy.addr()),
+        "my-gpt4o",
+        params,
+    );
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let span = tracing::Span::none();
+    let request = serde_json::from_value(json!({
+        "model": "client-name",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 20
+    }))
+    .unwrap();
+    let result = adapter
+        .chat(Call {
+            client_headers: litellm_ports::provider::ClientHeaders {
+                api_version: version.map(str::to_owned),
+                anthropic_beta: None,
+            },
+            ..call(request, &view, &key, &span)
+        })
+        .await
+        .map(|_| ());
+    (
+        result,
+        proxy.captured_requests().iter().map(parsed).collect(),
+    )
+}
+
+#[tokio::test]
+async fn a_clients_api_version_is_used_only_when_the_deployment_lists_it() {
+    let (_, sent) = azure_chat_asking_for(Some("2024-10-21"), &["2024-10-21"]).await;
+    assert_eq!(
+        sent[0].path(),
+        "/openai/deployments/my-gpt4o/chat/completions?api-version=2024-10-21"
+    );
+
+    let (result, sent) = azure_chat_asking_for(Some("2023-05-15"), &["2024-10-21"]).await;
+    assert!(sent.is_empty(), "nothing may reach the upstream");
+    let error = result.unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, false)
+    );
+
+    let (_, sent) = azure_chat_asking_for(None, &["2024-10-21"]).await;
+    assert_eq!(
+        sent[0].path(),
+        "/openai/deployments/my-gpt4o/chat/completions?api-version=2025-02-01-preview"
+    );
 }

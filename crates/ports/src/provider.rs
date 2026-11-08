@@ -362,6 +362,15 @@ pub enum Outcome<R, C> {
     Stream(BoxStream<'static, Result<StreamItem<C>, UpstreamError>>),
 }
 
+/// The few values a client chooses that a deployment may let through to its upstream: the Azure
+/// `api-version` and the `anthropic-beta` header, and nothing else. Empty by default, and an
+/// adapter still checks each value against the deployment's own allowlist.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientHeaders {
+    pub api_version: Option<String>,
+    pub anthropic_beta: Option<String>,
+}
+
 /// One attempt against one deployment.
 pub struct Call<'a, Req> {
     pub request: Req,
@@ -375,6 +384,7 @@ pub struct Call<'a, Req> {
     pub attempt_index: u16,
     /// The caller's session id (never a generated one): it picks the pod of a K8s Service endpoint.
     pub session_id: Option<&'a str>,
+    pub client_headers: ClientHeaders,
 }
 
 pub type CallResult<'a, R, C> = BoxFuture<'a, Result<Outcome<R, C>, UpstreamError>>;

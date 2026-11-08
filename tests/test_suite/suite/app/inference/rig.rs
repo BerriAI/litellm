@@ -824,6 +824,7 @@ impl Rig {
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect(),
+            api_version: None,
             body: Bytes::from(body.to_string()),
             request_id: RequestId::from_ulid(Ulid::new()),
             cancel: tokio_util::sync::CancellationToken::new(),
@@ -998,6 +999,8 @@ pub(crate) struct StubChat {
     pub(in crate::app) seen: Mutex<Vec<litellm_protocol::chat::Request>>,
     /// The frozen request bytes the cost bound was asked about.
     pub(in crate::app) raws: Mutex<Vec<bytes::Bytes>>,
+    /// The client headers each call carried.
+    pub(crate) client_headers: Mutex<Vec<litellm_ports::provider::ClientHeaders>>,
     /// Return a usage whose prompt total overflows (the call then cannot be priced).
     pub(in crate::app) overflow: AtomicBool,
     /// Hold the next call until `release` (after announcing itself on `entered`).
@@ -1087,6 +1090,7 @@ impl Default for StubChat {
             fail: Mutex::new(None),
             seen: Mutex::new(Vec::new()),
             raws: Mutex::new(Vec::new()),
+            client_headers: Mutex::new(Vec::new()),
             overflow: AtomicBool::new(false),
             pause: AtomicBool::new(false),
             entered: tokio::sync::Notify::new(),
@@ -1280,6 +1284,10 @@ impl litellm_ports::provider::ChatProvider for StubChat {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(call.request.clone());
+        self.client_headers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(call.client_headers.clone());
         let failure = self
             .fail
             .lock()

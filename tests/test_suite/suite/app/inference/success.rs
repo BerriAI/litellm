@@ -741,3 +741,41 @@ async fn a_wildcard_deployment_event_records_the_model_it_served() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_clients_api_version_and_betas_reach_the_provider_call() {
+    bounded(async {
+        let mut rig = Rig::open("inf_client_headers", Setup::default()).await;
+        stubbed(&mut rig, "stubbed").await;
+        let mut inbound = rig.inbound(
+            chat("stubbed"),
+            &[
+                ("anthropic-beta", "a-1"),
+                ("Anthropic-Beta", "b-2"),
+                ("x-unrelated", "ignored"),
+            ],
+        );
+        inbound.api_version = Some("2024-10-21".to_owned());
+        rig.pipe.run(inbound).await.unwrap();
+        rig.call(chat("stubbed"), &[]).await.unwrap();
+        let seen = rig
+            .stub
+            .client_headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            seen,
+            vec![
+                litellm_ports::provider::ClientHeaders {
+                    api_version: Some("2024-10-21".to_owned()),
+                    anthropic_beta: Some("a-1,b-2".to_owned()),
+                },
+                litellm_ports::provider::ClientHeaders::default(),
+            ]
+        );
+        rig.close().await;
+    })
+    .await;
+}

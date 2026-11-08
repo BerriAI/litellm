@@ -24,7 +24,9 @@ use litellm_domain::usage::Usage;
 use litellm_ports::billing::OperationKey;
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::plugin::{CallContextView, PrincipalSummary, ResponseView};
-use litellm_ports::provider::{DeploymentView, FrozenRequest, ProviderId, upstream_model_of};
+use litellm_ports::provider::{
+    ClientHeaders, DeploymentView, FrozenRequest, ProviderId, upstream_model_of,
+};
 use litellm_ports::telemetry::{RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -66,6 +68,7 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) principal: Arc<Principal>,
     pub(super) request_id: RequestId,
     pub(super) controls: RequestControls,
+    pub(super) client_headers: ClientHeaders,
     pub(super) policy: CallPolicy,
     pub(super) requested: ResolvedModel,
     pub(super) requested_name: String,
@@ -355,6 +358,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let frozen = Frozen {
             spent: Arc::default(),
             meta,
+            client_headers: inbound.client_headers(),
             request_id: inbound.request_id,
             identities: identities::<E>(&req, &controls),
             routing: RoutingControls {
