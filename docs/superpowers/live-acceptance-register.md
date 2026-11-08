@@ -159,6 +159,8 @@
 | P3 Task 44 与 P2 Task 9 | 正式 G3 测量，非 skip 用例，是人工运行的协议 | G14 | 2 项测量 |
 | P6 Task 21、23、28、30 | SAML 的 Keycloak 用例、JWT 与 introspection、`oidc_and_saml_full_browser_flows`、`l1_core_capabilities_survive_every_license_state` 的平台 OIDC 部分 | G9 | 待核实，任务尚未完成 |
 | P6 Task 21 入口条件 | musl 与 aarch64 构建检查、xmlsec1 交叉对比、ADFS SHA-384/512 样本、公开真实样本 | 本机工具与公开样本 | 不是环境变量，是欠账登记中明确要补做的项 |
+| P8 Task 22 | AgentOps 联调：`POST {auth_endpoint}` 以 `{"api_key"}` 换取 JWT（应答字段 `token`、`exp` 声明）、JWT 带 `Authorization: Bearer` 投递 OTLP、默认主机与 `auth_endpoint` 的真实值。换 token 的端点现按裁定只允许与 `endpoint` 同源，真实厂商若用不同主机则需改裁定。`live::agentops::roundtrip` 按 E-LIVE-1 skip | AgentOps 账号与 api key | 1 个 live 用例 + 厂商文档核对 |
+| P8 Task 22、23、24 | 其余 OTLP 预设与 REST 驱动的请求形态取自旧实现与厂商公开文档，未经真实厂商接收验证：arize、arize_phoenix、langfuse、langtrace、logfire、weave_otel、levo、signoz、newrelic、mlflow、traceloop，langsmith、opik、braintrust、posthog、argilla，datadog_llm_observability、galileo、literalai、deepeval | 各厂商测试项目与 key | 每个驱动 1 个接收用例，待核实 |
 
 ## 3. 阻塞关系
 
