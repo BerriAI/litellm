@@ -138,6 +138,7 @@ impl CredentialResolver for Keys {
             STUB_COUNT,
             super::gemini_native::STUB_GEMINI,
             super::images::STUB_MEDIA,
+            crate::app::async_jobs::stub_runs::STUB_RUNS,
             ollama::PROVIDER_ID,
         ]
         .contains(&deployment.provider.as_str())
@@ -445,6 +446,7 @@ pub(crate) struct Rig {
     pub(in crate::app) stub_embed: Arc<StubEmbeddings>,
     pub(in crate::app) stub_count: Arc<StubCount>,
     pub(crate) stub_gemini: Arc<super::gemini_native::StubGemini>,
+    pub(crate) stub_runs: Arc<crate::app::async_jobs::stub_runs::StubRuns>,
     pub(crate) stub_media: Arc<super::images::StubMedia>,
     pub(in crate::app) stub_responses: Arc<StubResp>,
     pub(crate) stub_realtime: Arc<crate::app::session::StubRealtimeProvider>,
@@ -576,6 +578,7 @@ impl Rig {
         let stub_embed = Arc::new(StubEmbeddings::default());
         let stub_count = Arc::new(StubCount::default());
         let stub_gemini = Arc::new(super::gemini_native::StubGemini::default());
+        let stub_runs = Arc::new(crate::app::async_jobs::stub_runs::StubRuns::default());
         let stub_media = Arc::new(super::images::StubMedia::default());
         let stub_responses = Arc::new(StubResp::default());
         let stub_realtime = Arc::new(crate::app::session::StubRealtimeProvider::default());
@@ -589,6 +592,7 @@ impl Rig {
                         stub_embed.ports(),
                         stub_count.ports(),
                         stub_gemini.ports(),
+                        stub_runs.ports(),
                         stub_media.ports(),
                         stub_responses.ports(),
                         stub_realtime.ports(),
@@ -777,6 +781,7 @@ impl Rig {
             stub_embed,
             stub_count,
             stub_gemini,
+            stub_runs,
             stub_media,
             cache_slot,
             cache_reuse,

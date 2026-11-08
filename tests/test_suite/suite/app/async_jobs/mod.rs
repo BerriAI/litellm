@@ -9,7 +9,9 @@ mod batches;
 mod executed_batch;
 mod fine_tuning;
 mod poller;
+mod runs;
 mod service;
+pub(in crate::app) mod stub_runs;
 mod video;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -350,6 +352,8 @@ impl World {
             completion_window: Duration::from_secs(24 * 3600),
             metadata: json!({}),
             effects: Vec::new(),
+            part_index: 0,
+            child_of: None,
         }
     }
 

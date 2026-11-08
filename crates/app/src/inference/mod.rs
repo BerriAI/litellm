@@ -16,6 +16,7 @@ mod fanout;
 mod gemini_native;
 mod hedge;
 pub mod images;
+mod interactions;
 pub mod media;
 mod media_gate;
 mod messages;
@@ -71,6 +72,7 @@ pub use embeddings::{
 pub use fanout::{BatchLinePort, FrozenLine, LineEnd, LineFacts, LineOp, LineResult};
 pub use gemini_native::GenerateContentEndpoint;
 pub use images::{ImageEditEndpoint, ImageGenerationEndpoint, ImageVariationEndpoint};
+pub use interactions::InteractionsEndpoint;
 pub use media::MediaUploads;
 pub use messages::MessagesEndpoint;
 pub use moderations::ModerationsEndpoint;
@@ -90,6 +92,7 @@ pub use stream::{
     post_commit_error_frames, strip_usage_chunk,
 };
 
+pub(crate) use interactions::reject_foreign_pointers as reject_interaction_pointers;
 pub(crate) use media_gate::unique_keys;
 pub(crate) use pipeline::{deployment_url, price_version, zero_bound};
 pub(crate) use settle::{OwnedPricing, completed, failed, settle_with_retries};

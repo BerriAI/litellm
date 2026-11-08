@@ -398,6 +398,15 @@ impl AssistantsProvider for Misc {
         ready(Ok(DeleteOutcome::Deleted))
     }
 
+    fn submit_tool_outputs<'a>(
+        &'a self,
+        _: &'a ProviderResourceRef,
+        _: &'a ProviderJobRef,
+        _: litellm_ports::provider::Call<'a, assistants::SubmitToolOutputsRequest>,
+    ) -> ProviderFuture<'a, ProviderJobRef> {
+        refuse()
+    }
+
     fn submit_run<'a>(
         &'a self,
         _: &'a ProviderResourceRef,

@@ -584,7 +584,7 @@ pub fn references<T: Referencing + Clone>(body: &T) -> Result<Vec<String>, WalkE
     Ok(found)
 }
 
-fn rewritten<T: Referencing + Clone>(
+pub(crate) fn rewritten<T: Referencing + Clone>(
     body: &T,
     refs: &ResourceRefSet,
     deployment: DeploymentId,
@@ -600,7 +600,7 @@ fn rewritten<T: Referencing + Clone>(
     Ok(copy)
 }
 
-fn pair(parent: &ProviderResourceRef, child: &ProviderResourceRef) -> ProviderResourceRef {
+pub(crate) fn pair(parent: &ProviderResourceRef, child: &ProviderResourceRef) -> ProviderResourceRef {
     ProviderResourceRef::new(format!(
         "{}{PAIR_SEPARATOR}{}",
         parent.expose(),

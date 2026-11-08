@@ -537,6 +537,8 @@ impl JobAdmission {
             completion_window: Duration::ZERO,
             metadata,
             effects: Vec::new(),
+            part_index: 0,
+            child_of: None,
         }
     }
 }
@@ -671,6 +673,17 @@ pub struct JobAdmission {
     /// Writes the admission transaction makes with the job's operation (a batch's checks of its
     /// input and its queued-token reservation).
     pub effects: Vec<AdmitEffect>,
+    /// The part of its request the job's operation is: 0, or the phase of a run that continues one.
+    pub part_index: u32,
+    /// The resource the job is a child of, when it is one.
+    pub child_of: Option<ChildOf>,
+}
+
+/// The parent of a job that is a child resource, with the parent's own id on the deployment.
+#[derive(Debug, Clone)]
+pub struct ChildOf {
+    pub parent: ManagedId,
+    pub parent_provider: ProviderResourceRef,
 }
 
 /// A request to create a job of kind `E`.
@@ -710,6 +723,7 @@ struct HandOff<'a> {
     metadata: Value,
     window: Duration,
     tokens: u64,
+    child_of: Option<ChildOf>,
 }
 
 /// A job with what its provider currently says of it.
@@ -778,7 +792,7 @@ impl AsyncJobService {
         let op_key = OperationKey {
             request_id,
             attempt_index: 0,
-            part_index: 0,
+            part_index: admission.part_index,
             slot: Slot(0),
         };
         let price = admission.bound.price_version;
@@ -879,6 +893,7 @@ impl AsyncJobService {
                 metadata: admission.metadata,
                 window: admission.completion_window,
                 tokens,
+                child_of: admission.child_of,
             })
             .await?;
         self.repo
@@ -909,6 +924,7 @@ impl AsyncJobService {
             metadata: a.metadata,
             window: a.window,
             tokens: a.tokens,
+            child_of: None,
         })
         .await
     }
@@ -923,6 +939,26 @@ impl AsyncJobService {
                 return Err(error);
             }
         };
+        let (parent, binding) = match &h.child_of {
+            None => (None, None),
+            Some(child) => {
+                let paired = crate::resources::misc::pair(
+                    &child.parent_provider,
+                    &ProviderResourceRef::new(h.reference.expose()),
+                );
+                match self
+                    .access
+                    .seal_derived(h.owner.team, &job, h.deployment, &paired)
+                    .await
+                {
+                    Ok(sealed) => (Some(child.parent.clone()), Some(sealed)),
+                    Err(error) => {
+                        self.admission.abandon(h.ticket).await;
+                        return Err(error);
+                    }
+                }
+            }
+        };
         let now = self.clock.now();
         let new = NewAsyncJob {
             job,
@@ -934,6 +970,8 @@ impl AsyncJobService {
             placement: h.placement,
             metadata: h.metadata,
             provider_job_ref: sealed,
+            parent,
+            binding,
             deadline_at: deadline::at(E::KIND, now, h.window),
             first_poll_in: self.cfg.first_poll_in,
         };

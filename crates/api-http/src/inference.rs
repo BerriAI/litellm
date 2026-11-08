@@ -234,6 +234,7 @@ pub fn router<A: ApiAuthentication + 'static>(
         .merge(crate::media::routes::<A>())
         .merge(crate::jobs::routes::<A>())
         .merge(crate::jobs::service_routes::<A>())
+        .merge(crate::jobs::run_routes::<A>())
         .merge(crate::resources::routes::<A>())
         .merge(crate::realtime::routes::<A>(realtime))
         .merge(inference_health::<A>())

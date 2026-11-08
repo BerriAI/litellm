@@ -161,6 +161,33 @@ pub struct RunUsage {
     pub extra: Extra,
 }
 
+/// What a run status means to the gateway. A literal outside the list is `Unknown`, never read
+/// as a finished run: settlement waits for a status it recognises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunStage {
+    Active,
+    RequiresAction,
+    Completed,
+    Failed,
+    Cancelled,
+    Expired,
+    Unknown,
+}
+
+impl Run {
+    pub fn stage(&self) -> RunStage {
+        match self.status.as_str() {
+            "queued" | "in_progress" | "cancelling" => RunStage::Active,
+            "requires_action" => RunStage::RequiresAction,
+            "completed" | "incomplete" => RunStage::Completed,
+            "failed" => RunStage::Failed,
+            "cancelled" | "canceled" => RunStage::Cancelled,
+            "expired" => RunStage::Expired,
+            _ => RunStage::Unknown,
+        }
+    }
+}
+
 /// `POST /v1/threads/{id}/runs/{run}/submit_tool_outputs`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubmitToolOutputsRequest {

@@ -122,6 +122,21 @@ async fn accept_in(
     insert_in(&mut **tx, &resource_of(job), ResourceState::Active)
         .await
         .map_err(store)?;
+    if let Some(sealed) = &job.binding {
+        n.sent();
+        put_binding_in(
+            &mut **tx,
+            &NewBinding {
+                resource: job.job.clone(),
+                deployment: job.deployment,
+                provider_ref: sealed.clone(),
+                state: BindingState::Active,
+                last_error: None,
+            },
+        )
+        .await
+        .map_err(store)?;
+    }
     n.sent();
     insert_job(tx, op, job).await?;
     n.sent();
@@ -141,7 +156,7 @@ fn resource_of(job: &NewAsyncJob) -> NewResource {
         id: job.job.clone(),
         internal_id: job.internal_id,
         kind: job.kind.resource_kind().to_owned(),
-        parent: None,
+        parent: job.parent.clone(),
         owner: job.owner,
         key: job.key,
         placement: job.placement.clone(),
