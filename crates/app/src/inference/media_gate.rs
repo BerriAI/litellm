@@ -73,8 +73,20 @@ fn source_not_inline(map: &serde_json::Map<String, Value>) -> bool {
         })
 }
 
-/// Why `value` may not go upstream, or `Ok` when it names nothing outside itself.
-pub(crate) fn pointer_free(value: &Value) -> Result<(), String> {
+/// What the walk lets through besides a plain value.
+#[derive(Clone, Copy)]
+struct Mode {
+    /// Skip the subtrees of the keys the upstream does not interpret as references.
+    skip_opaque: bool,
+    /// A `url` whose value is an inline `data:` URL names nothing outside itself.
+    data_urls: bool,
+}
+
+fn is_data_url(text: &str) -> bool {
+    text.trim_start().to_ascii_lowercase().starts_with("data:")
+}
+
+fn walk(value: &Value, mode: Mode) -> Result<(), String> {
     match value {
         Value::Object(map) => {
             if source_not_inline(map) {
@@ -83,23 +95,64 @@ pub(crate) fn pointer_free(value: &Value) -> Result<(), String> {
             for (key, child) in map {
                 let key = normalized(key);
                 if POINTER_KEYS.contains(&key.as_str()) {
+                    let inline =
+                        mode.data_urls && key == "url" && child.as_str().is_some_and(is_data_url);
+                    if inline {
+                        continue;
+                    }
                     return Err(format!(
                         "`{key}` is not accepted: send the content inline instead of by reference"
                     ));
                 }
                 let prose = child.is_string() && PROSE.contains(&key.as_str());
-                if !OPAQUE.contains(&key.as_str()) && !prose {
-                    pointer_free(child)?;
+                let opaque = mode.skip_opaque && OPAQUE.contains(&key.as_str());
+                if !opaque && !prose {
+                    walk(child, mode)?;
                 }
             }
             Ok(())
         }
-        Value::Array(items) => items.iter().try_for_each(pointer_free),
+        Value::Array(items) => items.iter().try_for_each(|item| walk(item, mode)),
         Value::String(text) if points(text) => {
             Err("a reference to a remote resource is not accepted".to_owned())
         }
         _ => Ok(()),
     }
+}
+
+/// Why `value` may not go upstream, or `Ok` when it names nothing outside itself.
+pub(crate) fn pointer_free(value: &Value) -> Result<(), String> {
+    walk(
+        value,
+        Mode {
+            skip_opaque: true,
+            data_urls: false,
+        },
+    )
+}
+
+/// [`pointer_free`] for a body that has no field the upstream leaves alone: every value of it is
+/// looked at, whatever its key.
+pub(crate) fn pointer_free_strict(value: &Value) -> Result<(), String> {
+    walk(
+        value,
+        Mode {
+            skip_opaque: false,
+            data_urls: false,
+        },
+    )
+}
+
+/// [`pointer_free_strict`] for a body whose references may be inline `data:` URLs (a moderated
+/// image, an OCR document).
+pub(crate) fn pointer_free_inline(value: &Value) -> Result<(), String> {
+    walk(
+        value,
+        Mode {
+            skip_opaque: false,
+            data_urls: true,
+        },
+    )
 }
 
 /// A JSON document read only to find a key that an object repeats at any depth.

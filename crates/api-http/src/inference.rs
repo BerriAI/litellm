@@ -231,6 +231,7 @@ pub fn router<A: ApiAuthentication + 'static>(
         .route(EVENT_LOGGING_PATH, post(event_logging::<A>))
         .merge(crate::responses::routes::<A>())
         .merge(crate::files::routes::<A>())
+        .merge(crate::media::routes::<A>())
         .merge(crate::jobs::routes::<A>())
         .merge(crate::jobs::service_routes::<A>())
         .merge(crate::resources::routes::<A>())
@@ -252,7 +253,7 @@ struct Route {
 
 /// How the frames of a streamed answer go to the client.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum StreamForm {
+pub(crate) enum StreamForm {
     /// Server-sent events, as the pipeline frames them.
     Sse,
     /// One JSON array whose elements are the events (Gemini's `streamGenerateContent` without
@@ -280,7 +281,7 @@ pub(crate) fn call_route<E: CallEndpoint, A: ApiAuthentication + 'static>(
     })
 }
 
-fn alias_route<E: CallEndpoint, A: ApiAuthentication + 'static>(
+pub(crate) fn alias_route<E: CallEndpoint, A: ApiAuthentication + 'static>(
     protocol: ErrorProtocol,
     pattern: &'static str,
 ) -> MethodRouter<Arc<Http<A>>> {
@@ -409,6 +410,11 @@ impl Entry {
             traceparent = self.ids.traceparent.as_deref(),
             tracestate = self.ids.tracestate.as_deref(),
         )
+    }
+
+    /// The headers a pipeline receives for a request that arrived with `headers`.
+    pub(crate) fn forwarded_headers(&self, headers: &HeaderMap) -> Vec<(String, String)> {
+        forwarded(headers, &self.ids)
     }
 
     fn stamp(&self, mut response: Response) -> Response {
@@ -738,6 +744,24 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
         }
         Ok((Err(error), _)) | Err(error) => fail(&error, route.protocol),
     }
+}
+
+/// Serves a call whose body a route already read to decide where it goes, under the entry that
+/// route opened.
+pub(crate) async fn serve_call<E: CallEndpoint, A: ApiAuthentication + 'static>(
+    http: &Arc<Http<A>>,
+    entry: Arc<Entry>,
+    protocol: ErrorProtocol,
+    pattern: &'static str,
+    parts: &Parts,
+    body: Body,
+) -> Response {
+    let route = Route {
+        pattern,
+        protocol,
+        form: StreamForm::Sse,
+    };
+    call::<E, A>(http, entry, route, None, parts, body).await
 }
 
 /// What a counting route counts.
@@ -1125,7 +1149,7 @@ fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
 /// The response of a served call. A stream carries `in_flight` with it, so the instance counts
 /// the call as in flight until the client has the last frame or goes away. The handler does not
 /// cancel the call's token on return: the stream's settlement runs behind the response.
-fn success<E: CallEndpoint>(
+pub(crate) fn success<E: CallEndpoint>(
     response: CallResponse<E>,
     protocol: ErrorProtocol,
     form: StreamForm,
@@ -1139,15 +1163,24 @@ fn success<E: CallEndpoint>(
     };
     let mut headers = gateway_headers(&response.headers);
     let body = match response.body {
-        ResponseBody::Complete(complete) => match serde_json::to_vec(&complete) {
-            Ok(bytes) => {
-                headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
+        ResponseBody::Complete(complete) => match E::raw_body(&complete) {
+            Some((content_type, bytes)) => {
+                let Ok(content_type) = HeaderValue::from_str(&content_type) else {
+                    return fail(&AppError::Internal("response encoding"), protocol);
+                };
+                headers.insert(header::CONTENT_TYPE, content_type);
                 Body::from(bytes)
             }
-            Err(_) => return fail(&AppError::Internal("response encoding"), protocol),
+            None => match serde_json::to_vec(&complete) {
+                Ok(bytes) => {
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    Body::from(bytes)
+                }
+                Err(_) => return fail(&AppError::Internal("response encoding"), protocol),
+            },
         },
         ResponseBody::Stream(frames) => {
             let (content_type, frames) = match form {

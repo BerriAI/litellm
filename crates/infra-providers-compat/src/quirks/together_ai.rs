@@ -60,7 +60,8 @@ impl CompatQuirks for TogetherAi {
             FrozenBody::Embeddings(_)
             | FrozenBody::Messages(_)
             | FrozenBody::Responses(_)
-            | FrozenBody::GenerateContent(_) => {
+            | FrozenBody::GenerateContent(_)
+            | FrozenBody::Media(_) => {
                 return Ok(report);
             }
         };

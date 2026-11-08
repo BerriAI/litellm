@@ -9,6 +9,7 @@ pub mod files;
 pub mod inbound;
 pub mod inference;
 pub mod jobs;
+pub mod media;
 pub mod ops;
 pub mod passthrough;
 pub mod realtime;

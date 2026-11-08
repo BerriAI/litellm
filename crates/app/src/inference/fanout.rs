@@ -31,7 +31,7 @@ use super::CallEndpoint;
 use super::attempt::{AttemptEnd, DriveState, Opened, Prepared, Served, Stop, Success};
 use super::continuity::unwrap_request;
 use super::embeddings::malformed;
-use super::pipeline::{CallPipeline, Frozen, deployment_url, frozen_request, plugin_error};
+use super::pipeline::{CallPipeline, Frozen, Source, deployment_url, frozen_request, plugin_error};
 use super::settle::{Admitted, failed, settle_with_retries, tokens_of};
 use crate::admission::{CallPlan, PlannedOp};
 use crate::auth::Principal;
@@ -722,7 +722,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 (request_id, &CancellationToken::new()),
                 Instant::now(),
                 principal,
-                body,
+                Source::Json(body),
                 RequestControls::default(),
                 provenance.domain,
             )

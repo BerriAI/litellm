@@ -42,6 +42,7 @@ mod error;
 mod files_routes;
 mod gemini_routes;
 mod inference;
+mod media_routes;
 mod ops;
 mod passthrough_routes;
 mod passthrough_ws_routes;

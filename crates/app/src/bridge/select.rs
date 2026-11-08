@@ -29,6 +29,15 @@ fn preferences(source: Protocol) -> &'static [Protocol] {
         Protocol::GenerateContent => &[Chat, Messages, Responses],
         Protocol::Interactions => &[Responses, Messages, Chat],
         Protocol::A2a => &[Chat, Messages, Responses],
-        Protocol::Embeddings => &[],
+        Protocol::Embeddings
+        | Protocol::ImageGeneration
+        | Protocol::ImageEdit
+        | Protocol::ImageVariation
+        | Protocol::Transcription
+        | Protocol::Translation
+        | Protocol::Speech
+        | Protocol::Moderations
+        | Protocol::Rerank
+        | Protocol::Ocr => &[],
     }
 }

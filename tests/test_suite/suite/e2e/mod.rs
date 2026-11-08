@@ -3,6 +3,7 @@
 mod ollama;
 mod p4_batches_live;
 mod p4_jobs_live;
+mod p4_media_live;
 mod p4_passthrough_usage_live;
 mod p4_passthrough_ws_live;
 mod p4_realtime_live;

@@ -313,3 +313,16 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | `e2e::p4_passthrough_ws_live::openai_realtime_turn_usage` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_REALTIME_MODEL` | OpenAI Realtime `response.created` 与 `response.done` 真实字节对 WebSocket passthrough 每窗口结算的验收。单元夹具是凭记忆写出的官方文档形状（doc example from memory, not verified against source, not recorded），待与第 11 节清单一并核对。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 27 未接线（内置 provider 路由、凭证装配）而失败，验收行保持"实现中" |
 | `e2e::p4_passthrough_ws_live::deepgram_listen_window_billing` | `LITELLM_TEST_DEEPGRAM_API_KEY`、`LITELLM_TEST_DEEPGRAM_AUDIO_FILE` | Deepgram live `Results` 与 `Metadata` 真实字节对按窗口音频秒数结算的验收（Metadata 的 `duration` 与逐窗口 `Results` 累计秒数是否一致）。缺变量时 skip；变量齐备时因 Task 27 未接线而失败 |
 | `e2e::p4_passthrough_ws_live::wss_egress_checks_the_certificate` | `LITELLM_TEST_WSS_ECHO_URL` | 出口经 TLS 与平台根证书连接公网 wss 端点的验收（本机用例只覆盖 `ws` 与地址策略，没有可信的本地 TLS 服务端）。缺变量时 skip；变量齐备时因 Task 27 未接线而失败 |
+
+## 14. P4 Task 21 登记
+
+| 用例 | 变量 | 状态 |
+|---|---|---|
+| `e2e::p4_media_live::image_generation_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_IMAGE_MODEL` | images 生成（含 `partial_images` 流）对真实 OpenAI 用量字节的验收：`size=auto` 上界、按张数与 token 两种计价。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 21d、Task 27 未接线而失败，验收行保持"实现中" |
+| `e2e::p4_media_live::transcription_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_TRANSCRIPTION_MODEL`、`LITELLM_TEST_OPENAI_AUDIO_FILE` | 转写按容器头时长的上界与 `transcript.text.done` 的真实 usage 字节验收。缺变量时 skip；变量齐备时因 Task 21d、Task 27 未接线而失败 |
+| `e2e::p4_media_live::speech_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_SPEECH_MODEL` | speech 二进制响应与 `stream_format=sse` 的 `speech.audio.done` 真实 usage 字节验收，含按字符数的上界。缺变量时 skip；变量齐备时因 Task 21d、Task 27 未接线而失败 |
+| `e2e::p4_media_live::moderations_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_MODERATION_MODEL` | moderations 零价 token 仍生成 operation 的真实响应验收。缺变量时 skip；变量齐备时因 Task 21d、Task 27 未接线而失败 |
+| `e2e::p4_media_live::rerank_cohere` | `LITELLM_TEST_COHERE_API_KEY`、`LITELLM_TEST_COHERE_RERANK_MODEL` | `meta.billed_units.search_units` 真实字节与 `ceil(documents / 100)` 上界的对照。缺变量时 skip；变量齐备时因 Task 27 未接线而失败 |
+| `e2e::p4_media_live::ocr_mistral` | `LITELLM_TEST_MISTRAL_API_KEY`、`LITELLM_TEST_MISTRAL_OCR_MODEL` | OCR 的 `usage_info.pages_processed` 真实字节，与内联 PDF 页数上界的对照；URL 文档经网关抓取后内联发送。缺变量时 skip；变量齐备时因 Task 27 未接线而失败 |
+
+P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请求与响应样例，单元夹具是由字段清单与官方文档构造的形状（doc example, not recorded），待上述录制核对。

@@ -3,6 +3,7 @@
 //! [`PipelineServices`]. The endpoint families differ only in their [`CallEndpoint`].
 
 mod attempt;
+pub mod audio;
 mod chat;
 mod compact;
 mod completions;
@@ -14,11 +15,16 @@ mod embeddings;
 mod fanout;
 mod gemini_native;
 mod hedge;
+pub mod images;
+pub mod media;
 mod media_gate;
 mod messages;
 mod mock_stream;
 pub mod models;
+pub mod moderations;
+pub mod ocr;
 mod pipeline;
+pub mod rerank;
 mod responses;
 mod services;
 mod settle;
@@ -32,6 +38,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
+use litellm_domain::billing::PartialEvidence;
 use litellm_domain::controls::MockControls;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::money::Money;
@@ -39,6 +46,7 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::commit::EventKind;
 use litellm_domain::router::continuation::DeltaFacts;
 use litellm_domain::router::policy::DeploymentParams;
+use litellm_domain::usage::Usage;
 use litellm_ports::billing::{AdmitEffect, SettleEffect};
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, FrozenBody, Protocol, ProviderPorts,
@@ -51,6 +59,7 @@ use crate::auth::{Credentials, Principal, RequestContext};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 
+pub use audio::{SpeechAudio, SpeechEndpoint, TranscriptionEndpoint, TranslationEndpoint};
 pub use chat::ChatEndpoint;
 pub use compact::CompactEndpoint;
 pub use completions::CompletionsEndpoint;
@@ -59,10 +68,15 @@ pub use embeddings::{
     EmbeddingsEndpoint, Never, convert_encoding, effective_batch, merge as merge_embeddings,
     split as split_embeddings,
 };
-pub use gemini_native::GenerateContentEndpoint;
-pub use messages::MessagesEndpoint;
 pub use fanout::{BatchLinePort, FrozenLine, LineEnd, LineFacts, LineOp, LineResult};
+pub use gemini_native::GenerateContentEndpoint;
+pub use images::{ImageEditEndpoint, ImageGenerationEndpoint, ImageVariationEndpoint};
+pub use media::MediaUploads;
+pub use messages::MessagesEndpoint;
+pub use moderations::ModerationsEndpoint;
+pub use ocr::{OcrDocuments, OcrEndpoint};
 pub use pipeline::CallPipeline;
+pub use rerank::RerankEndpoint;
 pub use responses::{
     ConversationUse, Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget,
     Terminal,
@@ -130,6 +144,9 @@ pub trait CallEndpoint: Send + Sync + 'static {
     /// Whether a body that repeats an object key is refused (the media gate must see the one
     /// document the upstream acts on).
     const STRICT_BODY: bool = false;
+    /// Whether a cut stream is measured in the endpoint's own units instead of tokens of
+    /// generated text.
+    const UNIT_BILLED: bool = false;
 
     fn model(req: &Self::Req) -> &str;
     fn max_tokens(req: &Self::Req) -> Option<u64>;
@@ -308,6 +325,30 @@ pub trait CallEndpoint: Send + Sync + 'static {
 
     /// A chunk carrying `text` into the stream, for text a finished continuation still held.
     fn text_chunk(_identity: Option<&Identity>, _text: &str) -> Option<Self::Chunk> {
+        None
+    }
+
+    /// How much of its own unit (delivered images) a chunk takes out of the stream, for an
+    /// endpoint that does not bill by tokens of generated text; the sum is the evidence of a cut
+    /// stream.
+    fn forwarded_units(_chunk: &Self::Chunk) -> u64 {
+        0
+    }
+
+    /// What a cut stream settles on, for an endpoint whose units are not tokens. The evidence
+    /// carries the sum of [`CallEndpoint::forwarded_units`] when the endpoint is `UNIT_BILLED`,
+    /// the tokens of the forwarded text otherwise. `None` leaves the token rule of §8.7.1.
+    fn partial_usage(
+        _req: &Self::Req,
+        _evidence: &PartialEvidence,
+        _admitted_prompt: u64,
+    ) -> Option<Usage> {
+        None
+    }
+
+    /// The response as raw bytes with their media type, for an endpoint whose answer is not a
+    /// JSON document (speech).
+    fn raw_body(_resp: &Self::Resp) -> Option<(String, Bytes)> {
         None
     }
 
