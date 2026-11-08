@@ -326,3 +326,20 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | `e2e::p4_media_live::ocr_mistral` | `LITELLM_TEST_MISTRAL_API_KEY`、`LITELLM_TEST_MISTRAL_OCR_MODEL` | OCR 的 `usage_info.pages_processed` 真实字节，与内联 PDF 页数上界的对照；URL 文档经网关抓取后内联发送。缺变量时 skip；变量齐备时因 Task 27 未接线而失败 |
 
 P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请求与响应样例，单元夹具是由字段清单与官方文档构造的形状（doc example, not recorded），待上述录制核对。
+
+## 15. P4 Task 21b 到 21e 登记
+
+适配器单元用例只验证请求构造、状态字面量映射与用量求和，响应字节与计费真实性依赖下列用例。其中 realtime、media、batches、fine-tuning 与 video 沿用第 11 到 14 节已登记的用例，这里只登记新增。
+
+| 用例 | 变量 | 状态 |
+|---|---|---|
+| `e2e::p4_openai_live::files_and_vector_store_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY` | files 多段上传、内容下载、删除，以及 vector store 创建、挂文件、搜索、删除对真实 OpenAI 字节的验收。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 27 未接线而失败 |
+| `e2e::p4_openai_live::assistants_run_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_ASSISTANT_MODEL` | assistants、thread、message 与非流式 run 的轮询、`requires_action` 与 `usage` 对真实字节的验收 |
+| `e2e::p4_openai_live::containers_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY` | containers 与 container files 创建、上传、删除的真实字节验收 |
+| `e2e::p4_openai_live::evals_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_EVAL_MODEL` | evals 与 eval run 的轮询状态字面量（含 `canceled`）与 `per_model_usage` 对真实字节的验收，含多 model 用量求和是否与计价一致 |
+| `e2e::p4_openai_live::azure_files_roundtrip` | `LITELLM_TEST_AZURE_OPENAI_ENDPOINT`、`LITELLM_TEST_AZURE_OPENAI_API_KEY` | Azure OpenAI v1 面（`/openai/v1/...`）下 files 的真实字节验收，含 `api-key` 头与可选 `api-version` |
+| `e2e::p4_native_live::gemini_generate_content_stream` | `LITELLM_TEST_GEMINI_API_KEY`、`LITELLM_TEST_GEMINI_MODEL` | `generateContent` 与 `streamGenerateContent?alt=sse` 的真实 `usageMetadata` 字节，含 `thoughtsTokenCount` 与 `cachedContentTokenCount` 的归类 |
+| `e2e::p4_native_live::gemini_live_session` | `LITELLM_TEST_GEMINI_API_KEY`、`LITELLM_TEST_GEMINI_LIVE_MODEL` | Live API 握手（`x-goog-api-key` 头、`setup.model` 改写）与 JSON 二进制帧的真实字节验收 |
+| `e2e::p4_native_live::anthropic_skill_roundtrip` | `LITELLM_TEST_ANTHROPIC_API_KEY` | skills 多文件上传（`files[]`）、读取、删除的真实字节验收，含 `anthropic-version` 默认值 `2023-06-01` 是否被接受 |
+
+已知的真实性缺口（单元用例无法证明）：OpenAI 握手被拒时（401、429）WebSocket 拒绝状态在 `UpstreamFault` 里丢失，当前归为 `Server` 类；token 计价的图片、转写与 TTS 模型没有每单位价格，成本上界按 fail closed 拒绝；视频无取消接口，`cancel` 恒返回 501 类 `BadRequest`；Azure 一律走 v1 面（`/openai/v1`），不支持旧的 `deployments/{name}` 路径与 `api-version` 必填形态。
