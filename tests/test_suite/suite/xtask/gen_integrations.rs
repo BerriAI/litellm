@@ -73,6 +73,10 @@ fn undriven(text: &str) -> String {
         .replace("driver = \"braintrust::BraintrustDriver\"\n", "")
         .replace("driver = \"posthog::PosthogDriver\"\n", "")
         .replace("driver = \"argilla::ArgillaDriver\"\n", "")
+        .replace("driver = \"datadog_llm_obs::DatadogLlmObsDriver\"\n", "")
+        .replace("driver = \"galileo::GalileoDriver\"\n", "")
+        .replace("driver = \"literalai::LiteralAiDriver\"\n", "")
+        .replace("driver = \"deepeval::DeepevalDriver\"\n", "")
 }
 
 fn rejection(src: &str) -> String {

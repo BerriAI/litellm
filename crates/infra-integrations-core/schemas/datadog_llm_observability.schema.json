@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "endpoint": {
+      "type": "string"
+    },
+    "ml_app": {
+      "type": "string"
+    },
+    "mode": {
+      "enum": [
+        "api",
+        "agent"
+      ],
+      "type": "string"
+    }
+  },
+  "title": "DatadogLlmObsConfig",
+  "type": "object"
+}

@@ -2675,6 +2675,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "hex",
  "http",
  "jiff",
  "litellm-domain",

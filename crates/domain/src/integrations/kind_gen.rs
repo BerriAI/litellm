@@ -18,6 +18,10 @@ pub enum IntegrationKind {
     Braintrust,
     Posthog,
     Argilla,
+    DatadogLlmObservability,
+    Galileo,
+    Literalai,
+    Deepeval,
 }
 
 persisted_names!(IntegrationKind, id, {
@@ -34,6 +38,10 @@ persisted_names!(IntegrationKind, id, {
     Braintrust => "braintrust",
     Posthog => "posthog",
     Argilla => "argilla",
+    DatadogLlmObservability => "datadog_llm_observability",
+    Galileo => "galileo",
+    Literalai => "literalai",
+    Deepeval => "deepeval",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -61,7 +69,7 @@ pub enum LegacyTarget {
 }
 
 impl IntegrationKind {
-    pub const ALL: [IntegrationKind; 13] = [
+    pub const ALL: [IntegrationKind; 17] = [
         IntegrationKind::GenericApi,
         IntegrationKind::GcsBucket,
         IntegrationKind::AzureBlob,
@@ -75,6 +83,10 @@ impl IntegrationKind {
         IntegrationKind::Braintrust,
         IntegrationKind::Posthog,
         IntegrationKind::Argilla,
+        IntegrationKind::DatadogLlmObservability,
+        IntegrationKind::Galileo,
+        IntegrationKind::Literalai,
+        IntegrationKind::Deepeval,
     ];
 
     /// The kinds a license feature controls.
@@ -99,6 +111,10 @@ impl IntegrationKind {
             IntegrationKind::Braintrust => &[],
             IntegrationKind::Posthog => &[],
             IntegrationKind::Argilla => &[],
+            IntegrationKind::DatadogLlmObservability => &[],
+            IntegrationKind::Galileo => &[],
+            IntegrationKind::Literalai => &[],
+            IntegrationKind::Deepeval => &[],
         }
     }
 
@@ -117,6 +133,10 @@ impl IntegrationKind {
             IntegrationKind::Braintrust => IntegrationFamily::Tracing,
             IntegrationKind::Posthog => IntegrationFamily::Tracing,
             IntegrationKind::Argilla => IntegrationFamily::Tracing,
+            IntegrationKind::DatadogLlmObservability => IntegrationFamily::Tracing,
+            IntegrationKind::Galileo => IntegrationFamily::Tracing,
+            IntegrationKind::Literalai => IntegrationFamily::Tracing,
+            IntegrationKind::Deepeval => IntegrationFamily::Tracing,
         }
     }
 
@@ -137,6 +157,10 @@ impl IntegrationKind {
             IntegrationKind::Braintrust => None,
             IntegrationKind::Posthog => None,
             IntegrationKind::Argilla => None,
+            IntegrationKind::DatadogLlmObservability => None,
+            IntegrationKind::Galileo => None,
+            IntegrationKind::Literalai => None,
+            IntegrationKind::Deepeval => None,
         }
     }
 
@@ -155,6 +179,10 @@ impl IntegrationKind {
             IntegrationKind::Braintrust => DeliveryMode::Event,
             IntegrationKind::Posthog => DeliveryMode::Event,
             IntegrationKind::Argilla => DeliveryMode::Event,
+            IntegrationKind::DatadogLlmObservability => DeliveryMode::Event,
+            IntegrationKind::Galileo => DeliveryMode::Event,
+            IntegrationKind::Literalai => DeliveryMode::Event,
+            IntegrationKind::Deepeval => DeliveryMode::Event,
         }
     }
 
@@ -174,6 +202,10 @@ impl IntegrationKind {
             "braintrust" => Some(IntegrationKind::Braintrust),
             "posthog" => Some(IntegrationKind::Posthog),
             "argilla" => Some(IntegrationKind::Argilla),
+            "datadog_llm_observability" => Some(IntegrationKind::DatadogLlmObservability),
+            "galileo" => Some(IntegrationKind::Galileo),
+            "literalai" => Some(IntegrationKind::Literalai),
+            "deepeval" => Some(IntegrationKind::Deepeval),
             _ => None,
         }
     }
@@ -201,29 +233,17 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         "braintrust" => Some(LegacyTarget::Driver(IntegrationKind::Braintrust)),
         "posthog" => Some(LegacyTarget::Driver(IntegrationKind::Posthog)),
         "argilla" => Some(LegacyTarget::Driver(IntegrationKind::Argilla)),
-        "agentops"
-        | "arize"
-        | "arize_phoenix"
-        | "athina"
-        | "datadog_llm_observability"
-        | "deepeval"
-        | "galileo"
-        | "greenscale"
-        | "helicone"
-        | "langfuse"
-        | "langfuse_otel"
-        | "langtrace"
-        | "levo"
-        | "literalai"
-        | "logfire"
-        | "lunary"
-        | "mlflow"
-        | "newrelic"
-        | "promptlayer"
-        | "signoz"
-        | "traceloop"
-        | "wandb"
-        | "weave_otel" => Some(LegacyTarget::Elsewhere("infra-integrations-tracing")),
+        "datadog_llm_observability" => Some(LegacyTarget::Driver(
+            IntegrationKind::DatadogLlmObservability,
+        )),
+        "galileo" => Some(LegacyTarget::Driver(IntegrationKind::Galileo)),
+        "literalai" => Some(LegacyTarget::Driver(IntegrationKind::Literalai)),
+        "deepeval" => Some(LegacyTarget::Driver(IntegrationKind::Deepeval)),
+        "agentops" | "arize" | "arize_phoenix" | "athina" | "greenscale" | "helicone"
+        | "langfuse" | "langfuse_otel" | "langtrace" | "levo" | "logfire" | "lunary" | "mlflow"
+        | "newrelic" | "promptlayer" | "signoz" | "traceloop" | "wandb" | "weave_otel" => {
+            Some(LegacyTarget::Elsewhere("infra-integrations-tracing"))
+        }
         "azure_sentinel" | "clickhouse" | "datadog" | "datadog_metrics" | "pointfive"
         | "supabase" | "zerobus" => Some(LegacyTarget::Elsewhere("infra-integrations-sinks")),
         "cloudzero"

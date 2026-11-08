@@ -42,6 +42,18 @@ pub fn build_driver(
         IntegrationKind::Argilla => Some(Arc::new(
             litellm_infra_integrations_tracing::argilla::ArgillaDriver::new(deps),
         )),
+        IntegrationKind::DatadogLlmObservability => Some(Arc::new(
+            litellm_infra_integrations_tracing::datadog_llm_obs::DatadogLlmObsDriver::new(deps),
+        )),
+        IntegrationKind::Galileo => Some(Arc::new(
+            litellm_infra_integrations_tracing::galileo::GalileoDriver::new(deps),
+        )),
+        IntegrationKind::Literalai => Some(Arc::new(
+            litellm_infra_integrations_tracing::literalai::LiteralAiDriver::new(deps),
+        )),
+        IntegrationKind::Deepeval => Some(Arc::new(
+            litellm_infra_integrations_tracing::deepeval::DeepevalDriver::new(deps),
+        )),
         _ => None,
     }
 }

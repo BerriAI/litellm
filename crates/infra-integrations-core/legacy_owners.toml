@@ -10,8 +10,8 @@ kind = "elsewhere"
 to = "infra-integrations-tracing"
 names = [
   "agentops", "arize", "arize_phoenix", "athina",
-  "datadog_llm_observability", "deepeval", "galileo", "greenscale", "helicone", "langfuse",
-  "langfuse_otel", "langtrace", "levo", "literalai", "logfire", "lunary", "mlflow",
+  "greenscale", "helicone", "langfuse",
+  "langfuse_otel", "langtrace", "levo", "logfire", "lunary", "mlflow",
   "newrelic",
   "promptlayer", "signoz", "traceloop", "wandb", "weave_otel",
 ]

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "endpoint": {
+      "type": "string"
+    },
+    "environment": {
+      "enum": [
+        "production",
+        "development",
+        "staging"
+      ],
+      "type": "string"
+    }
+  },
+  "title": "DeepevalConfig",
+  "type": "object"
+}

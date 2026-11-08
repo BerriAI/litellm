@@ -9,7 +9,7 @@ use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::event::UsageEvent;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use serde_json::{Number, Value};
+use serde_json::{Number, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::{Builder, Variant, Version};
 
@@ -131,11 +131,7 @@ impl Run {
     /// prefix is the event's own.
     pub fn uuid7(&self, purpose: &str) -> String {
         let ulid = self.event_id.ulid().to_bytes();
-        let digest = Sha256::new()
-            .chain_update(purpose.as_bytes())
-            .chain_update([0])
-            .chain_update(ulid)
-            .finalize();
+        let digest = self.digest(purpose);
         let mut bytes = [0u8; 16];
         for (slot, byte) in bytes
             .iter_mut()
@@ -148,6 +144,85 @@ impl Run {
             .with_variant(Variant::RFC4122)
             .into_uuid()
             .to_string()
+    }
+
+    /// The trace id as the 32 lower-case hex digits Datadog reads.
+    pub fn hex128(&self, purpose: &str) -> String {
+        self.uuid7(purpose).replace('-', "")
+    }
+
+    /// A non-zero 64-bit id that depends only on the event and `purpose`.
+    pub fn id64(&self, purpose: &str) -> u64 {
+        self.digest(purpose)
+            .first_chunk::<8>()
+            .map_or(1, |head| u64::from_be_bytes(*head))
+            .max(1)
+    }
+
+    pub fn start_nanos(&self) -> i64 {
+        i64::try_from(self.start.as_nanosecond()).unwrap_or(i64::MAX)
+    }
+
+    pub fn duration_nanos(&self) -> i64 {
+        i64::try_from(self.end.duration_since(self.start).as_nanos())
+            .unwrap_or(0)
+            .max(0)
+    }
+
+    pub fn start_iso(&self) -> String {
+        iso_millis(self.start)
+    }
+
+    pub fn end_iso(&self) -> String {
+        iso_millis(self.end)
+    }
+
+    /// The request's chat messages as `{role, content}` pairs with text content, none when the
+    /// event carries no content.
+    pub fn input_messages(&self) -> Vec<Value> {
+        self.messages.as_ref().map_or_else(Vec::new, chat_messages)
+    }
+
+    /// The assistant messages of the response, none when the event carries no content.
+    pub fn output_messages(&self) -> Vec<Value> {
+        let chosen: Vec<Value> = self
+            .response
+            .as_ref()
+            .and_then(|response| response.get("choices")?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|choice| choice.get("message").cloned())
+            .collect();
+        chat_messages(&Value::Array(chosen))
+    }
+
+    /// The text of the first answer: the response itself when it is a string, otherwise the
+    /// content of its first choice.
+    pub fn reply_text(&self) -> Option<String> {
+        match self.response.as_ref()? {
+            Value::String(text) => Some(text.clone()),
+            other => other
+                .pointer("/choices/0/message/content")?
+                .as_str()
+                .map(str::to_owned),
+        }
+    }
+
+    pub fn last_user_text(&self) -> Option<String> {
+        self.input_messages()
+            .iter()
+            .rev()
+            .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            .and_then(|message| message.get("content")?.as_str().map(str::to_owned))
+    }
+
+    fn digest(&self, purpose: &str) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(purpose.as_bytes())
+            .chain_update([0])
+            .chain_update(self.event_id.ulid().to_bytes())
+            .finalize()
+            .into()
     }
 }
 
@@ -180,5 +255,38 @@ pub fn compact_micros(at: Timestamp) -> String {
         datetime.minute(),
         datetime.second(),
         datetime.subsec_nanosecond() / 1000,
+    )
+}
+
+/// `{role, content}` pairs of the messages with a role, content that is not text kept as its json
+/// text.
+fn chat_messages(value: &Value) -> Vec<Value> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| {
+            let role = message.get("role")?.as_str()?;
+            let content = match message.get("content")? {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            Some(json!({ "role": role, "content": content }))
+        })
+        .collect()
+}
+
+/// `2026-11-01T00:00:00.200Z`, the millisecond form Confident AI reads.
+pub fn iso_millis(at: Timestamp) -> String {
+    let datetime = at.to_zoned(jiff::tz::TimeZone::UTC).datetime();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        datetime.year(),
+        datetime.month(),
+        datetime.day(),
+        datetime.hour(),
+        datetime.minute(),
+        datetime.second(),
+        datetime.subsec_nanosecond() / 1_000_000,
     )
 }

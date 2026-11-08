@@ -422,3 +422,119 @@ additionalProperties = { type = "string", enum = ["messages", "response", "model
 
 [integration.schema.properties.sampling_rate]
 type = "number"
+
+[[integration]]
+id = "datadog_llm_observability"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "datadog_llm_obs::DatadogLlmObsDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "DatadogLlmObsConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["datadog_llm_observability"]
+legacy_source = "litellm/integrations/datadog/datadog_llm_obs.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.mode]
+type = "string"
+enum = ["api", "agent"]
+
+[integration.schema.properties.ml_app]
+type = "string"
+
+[[integration]]
+id = "galileo"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "galileo::GalileoDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "GalileoConfig"
+secrets = ["api_key", "username", "password"]
+batch = { max_events = 1, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["galileo"]
+legacy_source = "litellm/integrations/galileo.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.project_id]
+type = "string"
+
+[integration.schema.properties.log_stream_id]
+type = "string"
+
+[[integration]]
+id = "literalai"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "literalai::LiteralAiDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "LiteralAiConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["literalai"]
+legacy_source = "litellm/integrations/literal_ai.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.environment]
+type = "string"
+
+[[integration]]
+id = "deepeval"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "deepeval::DeepevalDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "DeepevalConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["deepeval"]
+legacy_source = "litellm/integrations/deepeval/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.environment]
+type = "string"
+enum = ["production", "development", "staging"]
