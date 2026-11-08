@@ -883,3 +883,131 @@ async fn a_multipart_create_takes_text_fields_and_refuses_a_reference_file() {
     })
     .await;
 }
+
+async fn derive_all(
+    c: &Clips,
+    p: &Principal,
+    id: &str,
+) -> Vec<(&'static str, Result<video::Video, AppError>)> {
+    let request = || RequestId::from_ulid(Ulid::new());
+    vec![
+        ("remix", remix_of(c, p, id).await),
+        (
+            "edit",
+            c.service
+                .edit(
+                    p,
+                    request(),
+                    serde_json::from_value(json!({"prompt": "x", "video": {"id": id}})).unwrap(),
+                )
+                .await,
+        ),
+        (
+            "extension",
+            c.service
+                .extend(
+                    p,
+                    request(),
+                    serde_json::from_value(json!({"prompt": "x", "video": {"id": id}})).unwrap(),
+                )
+                .await,
+        ),
+    ]
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_derived_job_is_judged_against_what_the_caller_may_use_now() {
+    bounded(async {
+        let c = clips_world("video_reauthorize", Some(FailedJobBilling::Charged)).await;
+        let owner = c.w.owner().await;
+        let id = c.made(&owner).await;
+        c.end(&id, JobTerminal::Completed).await;
+        let pool = c.w.rig.stack.fx.h.pool.clone();
+        let (group, deployment) = (to_uuid(c.w.group.ulid()), to_uuid(c.w.deployment.ulid()));
+        let other =
+            c.w.rig
+                .group("other-video", ModelGroupKind::Exact, GroupPolicy::default())
+                .await;
+        let mut c = c;
+        for (entry, result) in derive_all(&c, &owner, &id).await {
+            assert!(result.is_ok(), "still valid: {entry}: {:?}", result.err());
+        }
+        let expected = c.submits();
+        assert_eq!(expected, 4);
+
+        sqlx::query!(
+            "UPDATE deployments SET admin_state = 'disabled' WHERE id = $1",
+            deployment
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        c.w.rig.publish().await;
+        for (entry, result) in derive_all(&c, &owner, &id).await {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, AppError::ModelNotFound),
+                "disabled {entry}: {error:?}"
+            );
+        }
+        sqlx::query!(
+            "UPDATE deployments SET admin_state = 'enabled' WHERE id = $1",
+            deployment
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query!(
+            "UPDATE deployments SET model_group_id = $2 WHERE id = $1",
+            deployment,
+            to_uuid(other.ulid())
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        c.w.rig.publish().await;
+        for (entry, result) in derive_all(&c, &owner, &id).await {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, AppError::ModelNotFound),
+                "moved {entry}: {error:?}"
+            );
+        }
+        sqlx::query!(
+            "UPDATE deployments SET model_group_id = $2 WHERE id = $1",
+            deployment,
+            group
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        c.w.rig.publish().await;
+        for (entry, result) in derive_all(&c, &owner, &id).await {
+            assert!(result.is_ok(), "restored {entry}: {:?}", result.err());
+        }
+        let before = c.submits();
+
+        sqlx::query!("DELETE FROM grants WHERE model_group_id = $1", group)
+            .execute(&pool)
+            .await
+            .unwrap();
+        c.w.rig.publish().await;
+        for (entry, result) in derive_all(&c, &owner, &id).await {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, AppError::ModelNotFound),
+                "revoked {entry}: {error:?}"
+            );
+        }
+        assert_eq!(c.submits(), before, "no refused job reached the provider");
+        assert_eq!(
+            expected + 3,
+            before,
+            "the refusals before the restore sent nothing"
+        );
+        c.w.close().await;
+    })
+    .await;
+}

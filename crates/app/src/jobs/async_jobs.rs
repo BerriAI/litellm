@@ -382,7 +382,7 @@ pub(crate) fn job_aad(job: &ManagedId) -> Vec<u8> {
 /// The endpoint family a kind of job is metered under.
 pub(crate) fn family_of(kind: JobKind) -> EndpointFamily {
     match kind {
-        JobKind::Batch | JobKind::GatewayBatch => EndpointFamily::Batches,
+        JobKind::Batch => EndpointFamily::Batches,
         JobKind::FineTune => EndpointFamily::FineTuning,
         JobKind::Video => EndpointFamily::Video,
         JobKind::EvalRun => EndpointFamily::EvalRuns,

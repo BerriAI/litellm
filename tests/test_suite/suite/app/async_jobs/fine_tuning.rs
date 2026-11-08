@@ -761,3 +761,91 @@ fn a_job_body_that_repeats_a_key_is_refused_before_anything_reads_it() {
     );
     assert!(batch.is_ok());
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn fine_tune_epochs_are_priced_at_the_most_the_provider_may_run_for_every_spelling() {
+    bounded(async {
+        let t = tune_world("ft_epochs_table", true).await;
+        let owner = t.w.owner().await;
+        let file = t.file(&owner, "fine-tune", 10_000).await;
+        let method = |n: Option<Value>| {
+            let mut supervised = json!({});
+            if let Some(n) = n {
+                supervised["hyperparameters"] = json!({"n_epochs": n});
+            }
+            json!({"type": "supervised", "supervised": supervised})
+        };
+        let accepted = [
+            ("legacy 3", Some(json!({"n_epochs": 3})), None, 3u64),
+            ("legacy auto", Some(json!({"n_epochs": "auto"})), None, 10),
+            ("legacy without n_epochs", Some(json!({"batch_size": 4})), None, 10),
+            ("neither", None, None, 10),
+            ("method 3", None, Some(method(Some(json!(3)))), 3),
+            ("method auto", None, Some(method(Some(json!("auto")))), 10),
+            ("method without n_epochs", None, Some(method(None)), 10),
+            ("method without settings", None, Some(json!({"type": "dpo"})), 10),
+        ];
+        for (name, hyper, method, epochs) in accepted {
+            let mut body = json!({"model": super::MODEL, "training_file": file.to_string()});
+            if let Some(hyper) = hyper {
+                body["hyperparameters"] = hyper;
+            }
+            if let Some(method) = method {
+                body["method"] = method;
+            }
+            let req: fine_tuning::CreateRequest = serde_json::from_value(body).unwrap();
+            let made = t.create(&owner, req).await.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(
+                t.reserved(&made.id).await,
+                dec("0.1") * Decimal::from(epochs),
+                "{name}"
+            );
+        }
+        let refused = [
+            (
+                "both spellings, same number",
+                json!({"hyperparameters": {"n_epochs": 3}, "method": method(Some(json!(3)))}),
+            ),
+            (
+                "both spellings, auto and a number",
+                json!({"hyperparameters": {"n_epochs": "auto"}, "method": method(Some(json!(2)))}),
+            ),
+            (
+                "both spellings, number and auto",
+                json!({"hyperparameters": {"n_epochs": 2}, "method": method(Some(json!("auto")))}),
+            ),
+            (
+                "an unknown hyperparameter",
+                json!({"hyperparameters": {"epochs": 1}}),
+            ),
+            (
+                "an unknown method field",
+                json!({"method": {"type": "supervised", "epochs": 1}}),
+            ),
+            (
+                "an unknown method setting",
+                json!({"method": {"type": "supervised", "supervised": {"epochs": 1}}}),
+            ),
+            (
+                "method hyperparameters of the other kind",
+                json!({"method": {"type": "dpo", "supervised": {"hyperparameters": {"n_epochs": 1}}}}),
+            ),
+            ("method that is not an object", json!({"method": "supervised"})),
+            ("hyperparameters that are not an object", json!({"hyperparameters": 3})),
+        ];
+        let before = t.submits();
+        for (name, extra) in refused {
+            let mut body = json!({"model": super::MODEL, "training_file": file.to_string()});
+            for (key, value) in extra.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            let req: fine_tuning::CreateRequest = serde_json::from_value(body).unwrap();
+            let error = t.create(&owner, req).await.unwrap_err();
+            assert!(matches!(error, AppError::InvalidRequest { .. }), "{name}: {error:?}");
+        }
+        assert_eq!(t.submits(), before, "no refused request reached the provider");
+        t.w.close().await;
+    })
+    .await;
+}
