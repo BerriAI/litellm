@@ -1578,6 +1578,7 @@ impl OllamaAdapter {
             FrozenBody::Messages(_)
             | FrozenBody::Responses(_)
             | FrozenBody::GenerateContent(_)
+            | FrozenBody::Interactions(_)
             | FrozenBody::Media(_) => {
                 return Err(fail("output_text", "protocol_not_served"));
             }
