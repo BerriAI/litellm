@@ -6,4 +6,6 @@
 pub mod otlp;
 pub mod rest;
 
-pub use rest::{argilla, braintrust, langsmith, opik, posthog};
+pub use rest::{
+    argilla, braintrust, datadog_llm_obs, deepeval, galileo, langsmith, literalai, opik, posthog,
+};

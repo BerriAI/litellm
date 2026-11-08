@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 bytes.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 http.workspace = true
 jiff.workspace = true
 opentelemetry-proto.workspace = true

@@ -20,7 +20,11 @@ use url::Url;
 
 pub mod argilla;
 pub mod braintrust;
+pub mod datadog_llm_obs;
+pub mod deepeval;
+pub mod galileo;
 pub mod langsmith;
+pub mod literalai;
 pub mod opik;
 pub mod posthog;
 pub mod run;
