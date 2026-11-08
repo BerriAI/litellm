@@ -305,3 +305,11 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 |---|---|---|
 | `e2e::p4_jobs_live::video_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_VIDEO_MODEL` | 视频创建、remix、轮询、内容下载与 `failed_job_billing` 两种取值对真实 OpenAI 字节和计费条款的验收。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 21e、Task 27 未接线而失败，验收行保持"实现中" |
 | `e2e::p4_jobs_live::fine_tune_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_FINE_TUNE_MODEL` | fine-tuning 创建、轮询、取消与 `trained_tokens` 结算对真实 OpenAI 字节的验收。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 21c、Task 27 未接线而失败，验收行保持"实现中" |
+
+## 13. P4 Task 26 登记
+
+| 用例 | 变量 | 状态 |
+|---|---|---|
+| `e2e::p4_passthrough_ws_live::openai_realtime_turn_usage` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_REALTIME_MODEL` | OpenAI Realtime `response.created` 与 `response.done` 真实字节对 WebSocket passthrough 每窗口结算的验收。单元夹具是凭记忆写出的官方文档形状（doc example from memory, not verified against source, not recorded），待与第 11 节清单一并核对。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 27 未接线（内置 provider 路由、凭证装配）而失败，验收行保持"实现中" |
+| `e2e::p4_passthrough_ws_live::deepgram_listen_window_billing` | `LITELLM_TEST_DEEPGRAM_API_KEY`、`LITELLM_TEST_DEEPGRAM_AUDIO_FILE` | Deepgram live `Results` 与 `Metadata` 真实字节对按窗口音频秒数结算的验收（Metadata 的 `duration` 与逐窗口 `Results` 累计秒数是否一致）。缺变量时 skip；变量齐备时因 Task 27 未接线而失败 |
+| `e2e::p4_passthrough_ws_live::wss_egress_checks_the_certificate` | `LITELLM_TEST_WSS_ECHO_URL` | 出口经 TLS 与平台根证书连接公网 wss 端点的验收（本机用例只覆盖 `ws` 与地址策略，没有可信的本地 TLS 服务端）。缺变量时 skip；变量齐备时因 Task 27 未接线而失败 |

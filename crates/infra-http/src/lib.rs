@@ -10,6 +10,7 @@ mod error;
 pub mod k8s;
 pub mod multipart;
 pub mod passthrough;
+pub mod passthrough_socket;
 mod policy;
 pub mod record;
 mod resolver;

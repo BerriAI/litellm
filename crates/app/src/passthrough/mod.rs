@@ -7,6 +7,7 @@ mod config;
 mod forward;
 mod routes;
 mod usage;
+mod ws;
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -67,8 +68,13 @@ use usage::{BATCH_WINDOW, Rater, Sent, Tap, placement_of};
 
 pub use config::{ConfigError, PassthroughConfigService, validate};
 pub use litellm_ports::passthrough::EndpointAuth as Auth;
+pub use litellm_ports::passthrough::SocketMessage;
 pub use routes::{Audience, Hit, RouteTable};
 pub use usage::UsageSpec;
+pub use ws::{
+    OpenSocket, PassthroughSockets, SocketCaller, SocketClient, SocketConfig, SocketEnd,
+    SocketParts, SocketSummary, SocketUpgrade,
+};
 
 const GATEWAY_ID_MARK: &[u8] = b"-lgw_";
 const ULID_LEN: usize = 26;

@@ -58,7 +58,7 @@ fn token(value: Option<u64>) -> u64 {
     value.unwrap_or(0)
 }
 
-fn realtime_usage(u: &realtime::Usage) -> Usage {
+pub(crate) fn realtime_usage(u: &realtime::Usage) -> Usage {
     let mut usage = Usage {
         usage_source: UsageSource::Upstream,
         ..Usage::default()

@@ -9,6 +9,7 @@
 mod config;
 mod core;
 mod usage;
+mod ws;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -44,6 +45,8 @@ use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
+
+pub(crate) use ws::{WsUpstream, sockets_for};
 
 use super::admission::e2e::Setup;
 use super::inference::rig::Rig;

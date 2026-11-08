@@ -188,7 +188,7 @@ fn helper_route<A: ApiAuthentication + 'static>(
     })
 }
 
-fn header_bytes(headers: &HeaderMap) -> usize {
+pub(crate) fn header_bytes(headers: &HeaderMap) -> usize {
     headers
         .iter()
         .map(|(name, value)| name.as_str().len() + value.len())
@@ -340,13 +340,13 @@ fn start<A: ApiAuthentication + 'static>(
 
 /// How the client's side of the socket ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReadEnd {
+pub(crate) enum ReadEnd {
     Closed,
     TooLarge,
     Failed,
 }
 
-fn is_capacity(error: axum::Error) -> bool {
+pub(crate) fn is_capacity(error: axum::Error) -> bool {
     error
         .into_inner()
         .downcast::<tungstenite::Error>()
