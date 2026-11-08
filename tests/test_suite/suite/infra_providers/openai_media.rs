@@ -383,6 +383,12 @@ async fn audio_translate_posts_to_translations() {
     assert_eq!(response.text, "bonjour");
     assert_eq!(usage.requests, 1);
     assert_eq!(rig.server.requests()[0].path, "/v1/audio/translations");
+    assert!(
+        rig.server.requests()[0]
+            .text()
+            .contains("name=\"model\"\r\n\r\nwhisper-1\r\n"),
+        "the upstream model is the deployment's, not the client's"
+    );
 }
 
 fn speech(extra: Value) -> audio::SpeechRequest {
