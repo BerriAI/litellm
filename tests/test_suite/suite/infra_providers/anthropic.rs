@@ -335,7 +335,9 @@ async fn upstream(replies: Vec<Reply>) -> Upstream {
         .fallback(answer)
         .with_state(Arc::clone(&shared));
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        if let Err(error) = axum::serve(listener, app).await {
+            eprintln!("fake anthropic stopped: {error}");
+        }
     });
     Upstream {
         base: Url::parse(&format!("http://{addr}")).unwrap(),
@@ -1400,13 +1402,14 @@ async fn stream_chat_thinking_chunks_keep_the_signature() {
 
 #[tokio::test]
 async fn error_statuses_are_classified() {
-    let cases: [(
+    type StatusCase = (
         u16,
         String,
         Vec<(&'static str, &'static str)>,
         UpstreamErrorClass,
-        Option<&str>,
-    ); 8] = [
+        Option<&'static str>,
+    );
+    let cases: [StatusCase; 8] = [
         (
             401,
             error_body("authentication_error", "invalid x-api-key"),

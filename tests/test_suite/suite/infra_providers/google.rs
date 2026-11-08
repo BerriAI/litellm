@@ -130,11 +130,13 @@ fn price() -> PriceVersion {
 }
 
 fn row(provider: &str, base: &str, model: &str, params: &[(&str, &str)]) -> DeploymentRow {
-    let mut deployment = DeploymentParams::default();
-    deployment.provider = params
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-        .collect();
+    let deployment = DeploymentParams {
+        provider: params
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        ..DeploymentParams::default()
+    };
     DeploymentRow {
         id: DeploymentId::new(Ulid::new()),
         model_group_id: ModelGroupId::new(Ulid::new()),
@@ -2027,7 +2029,7 @@ fn the_vertex_claude_bound_counts_input_with_the_margin_and_caps_output() {
             .units
             .iter()
             .find(|(meter, _)| matches!(meter, Meter::Input(_) | Meter::CacheWrite { .. }))
-            .map(|(_, quantity)| quantity.clone())
+            .map(|(_, quantity)| *quantity)
     };
     let counted = bound(&request(Some(1000), false)).unwrap();
     let input = any_input(&counted);
@@ -2035,7 +2037,7 @@ fn the_vertex_claude_bound_counts_input_with_the_margin_and_caps_output() {
         .units
         .iter()
         .find(|(meter, _)| matches!(meter, Meter::Output(_)))
-        .map(|(_, quantity)| quantity.clone());
+        .map(|(_, quantity)| *quantity);
     assert_eq!(
         input,
         Some(Quantity::from_u64(1100)),

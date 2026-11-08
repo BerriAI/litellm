@@ -55,12 +55,12 @@ fn key() -> ResolvedCredentials {
 }
 
 enum Body {
-    Chat(chat::Request),
+    Chat(Box<chat::Request>),
     Embeddings(embeddings::Request),
 }
 
 fn chat_req(body: Value) -> Body {
-    Body::Chat(serde_json::from_value(body).unwrap())
+    Body::Chat(Box::new(serde_json::from_value(body).unwrap()))
 }
 
 fn embed_req(body: Value) -> Body {
@@ -78,7 +78,7 @@ async fn send(
     let adapter = adapter();
     match body {
         Body::Chat(req) => adapter
-            .chat(call(req, &view, credentials, &span))
+            .chat(call(*req, &view, credentials, &span))
             .await
             .map(|_| ()),
         Body::Embeddings(req) => adapter
@@ -703,7 +703,7 @@ async fn a_tool_call_response_keeps_the_plan_and_the_calls() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].id, "get_weather_nsz5zm3w56q3");
     assert_eq!(calls[0].function.arguments, "{\"location\":\"Toronto\"}");
-    assert!(choice.message.extra.get("annotations").is_none());
+    assert!(!choice.message.extra.contains_key("annotations"));
     assert_eq!((usage.input_uncached, usage.output_text), (80, 20));
 }
 
