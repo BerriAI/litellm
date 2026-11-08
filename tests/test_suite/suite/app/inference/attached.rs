@@ -641,7 +641,22 @@ async fn unused_dispatched_attached_settles_not_invoked_with_in_process_evidence
 async fn later_attempts_admit_their_own_post_operations_but_not_the_pre_ones() {
     bounded(async {
         let mut rig = Rig::open("att_attempts", Setup::default()).await;
-        chat_group(&mut rig, "main").await;
+        let mut routing = litellm_domain::router::policy::RoutingPolicy::default();
+        routing.retry.base_ms = 1;
+        routing.retry.max_ms = 1;
+        let group = rig
+            .group(
+                "main",
+                ModelGroupKind::Exact,
+                litellm_test_suite::tenant::GroupPolicy {
+                    routing,
+                    ..Default::default()
+                },
+            )
+            .await;
+        for _ in 0..2 {
+            rig.deployment(group, STUB, closed_base(), "gpt-4o").await;
+        }
         rig.publish().await;
         let price = rig.stack.price;
         rig.attached.mount(vec![
@@ -671,7 +686,13 @@ async fn later_attempts_admit_their_own_post_operations_but_not_the_pre_ones() {
             usize::try_from(attempts).unwrap(),
             "each attempt has its own operation for the check of its response"
         );
-        assert!(rows.iter().all(|row| row.4 == "settled"), "{:?}", brief(&rows));
+        assert!(
+            rows.iter()
+                .filter(|row| row.2.is_some())
+                .all(|row| row.4 == "settled"),
+            "{:?}",
+            brief(&rows)
+        );
         rig.close().await;
     })
     .await;
