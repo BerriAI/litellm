@@ -27,7 +27,7 @@ pub mod backlog;
 pub mod degrade;
 mod gate;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,7 +42,7 @@ use litellm_domain::admission::priority::{
 };
 use litellm_domain::admission::scopes::{
     AllowedModels, EffectiveScope, EntityFacts, PrincipalFacts, ScopeRejection, admission_scopes,
-    owned_resource_scopes,
+    owned_resource_scopes, resource_budget_scopes,
 };
 use litellm_domain::admission::tags::{TagCheck, check_request_tags};
 use litellm_domain::authz::{Action, Decision, Target, authorize};
@@ -711,6 +711,9 @@ pub struct Ticket {
     /// The writes the settlement transaction makes with the items; they stay with the ticket, so
     /// a settlement retried with the returned ticket keeps them.
     effects: Vec<SettleEffect>,
+    /// The settlement of each attached operation whose outcome is already known (§8.18.8); the
+    /// settlement and the abandonment write them together with the call's own items.
+    recorded: BTreeMap<OperationId, SettleItem>,
     dispatched: BTreeSet<OperationId>,
     lease: Option<Lease>,
     keeper: Option<LeaseKeeperHandle>,
@@ -753,6 +756,12 @@ impl Ticket {
         self.effects.push(effect);
     }
 
+    /// Records how the dispatched attached operation of `item` ends (§8.18.8); a later record for
+    /// the same operation replaces the earlier one.
+    pub fn record(&mut self, item: SettleItem) {
+        self.recorded.insert(item.op, item);
+    }
+
     /// The rate-limit headers of the success response (D-H1).
     pub fn headers(&self) -> &RateLimitHeaders {
         &self.headers
@@ -766,6 +775,21 @@ impl Ticket {
     /// Whether the lease keeper found the lease lost (E-T11-1).
     pub fn lease_lost(&self) -> bool {
         self.keeper.as_ref().is_some_and(|k| *k.lost().borrow())
+    }
+
+    /// `items` and the recorded settlements of the attached operations they do not name.
+    fn with_recorded(&self, items: &[SettleItem]) -> Vec<SettleItem> {
+        let named: BTreeSet<OperationId> = items.iter().map(|item| item.op).collect();
+        items
+            .iter()
+            .cloned()
+            .chain(
+                self.recorded
+                    .values()
+                    .filter(|item| !named.contains(&item.op))
+                    .cloned(),
+            )
+            .collect()
     }
 
     /// The admitted operations neither dispatched nor settled by `items`: their reservations are
@@ -1090,13 +1114,14 @@ where
             renewal: self.renewal(&limited, &token),
         };
         let usages: Vec<ScopeUsage> = limited.grants.iter().map(|g| g.usage.clone()).collect();
+        let budgets = [scopes, attached_budget_scopes(&facts, &plan)].concat();
         Ok(Pending {
             token,
             shape,
             headers: render(&usages, self.cfg.per_scope_headers),
             limited,
             armed,
-            batch: to_port_batch(p, end_user, tags, &scopes, ops, plan.admit_effects),
+            batch: to_port_batch(p, end_user, tags, &budgets, ops, plan.admit_effects),
             team_scope,
         })
     }
@@ -1117,6 +1142,7 @@ where
             ops,
             admit_effects,
             effects: Vec::new(),
+            recorded: BTreeMap::new(),
             dispatched: BTreeSet::new(),
             lease: None,
             keeper: None,
@@ -1264,6 +1290,26 @@ where
         Ok(())
     }
 
+    /// Raises the bound of the operation of `key` to `new_bound` after a `pre_call` step changed
+    /// the request (§8.18.8): only the increase is reserved, and a budget that cannot hold it
+    /// refuses the call with nothing changed.
+    pub async fn rebound(
+        &self,
+        p: &Principal,
+        t: &Ticket,
+        key: &OperationKey,
+        new_bound: UpperBound,
+    ) -> Result<(), AdmissionFailure> {
+        let op = t.operation(key).ok_or_else(|| {
+            AdmissionFailure::InvalidPlan(format!("operation {key:?} was not admitted"))
+        })?;
+        let lease = t.lease.filter(|_| t.dispatched.contains(&op));
+        self.repo
+            .rebound(op, new_bound, lease)
+            .await
+            .map_err(|error| AdmissionFailure::from_admit(error, &p.facts.team.scope))
+    }
+
     /// The hand-off of an asynchronous job (§8.18.6.2), step 8 of the AsyncJob shape: the
     /// dispatched operation of `key` becomes `async_pending` together with the job, in one ledger
     /// transaction, and only then are the token reservation settled to `actual_tokens` and the
@@ -1329,14 +1375,15 @@ where
         items: Vec<SettleItem>,
         actual_tokens: u64,
     ) -> Result<Settled, SettleError> {
-        let release = t.unsettled_reserved(&items);
-        let outcome = if items.is_empty() && release.is_empty() && t.effects.is_empty() {
+        let written = t.with_recorded(&items);
+        let release = t.unsettled_reserved(&written);
+        let outcome = if written.is_empty() && release.is_empty() && t.effects.is_empty() {
             Ok(Settled { items: Vec::new() })
         } else {
             self.repo
                 .settle(SettlementBatch {
                     lease: t.lease,
-                    items: items.clone(),
+                    items: written.clone(),
                     release: release.clone(),
                     effects: t.effects.clone(),
                 })
@@ -1346,7 +1393,7 @@ where
             Ok(settled) => Ok((settled, Vec::new())),
             Err(BillingError::StaleGeneration { .. } | BillingError::LeaseLost) => {
                 tracing::warn!(event = "settlement_after_lease_lost", token = %t.token);
-                self.settle_after_lease_lost(t.lease, &items, &release, &t.effects)
+                self.settle_after_lease_lost(t.lease, &written, &release, &t.effects)
                     .await
             }
             Err(error) => Err(error),
@@ -1480,7 +1527,18 @@ where
             .map(|op| op.id)
             .filter(|id| !t.dispatched.contains(id))
             .collect();
-        if !reserved.is_empty()
+        let recorded: Vec<SettleItem> = t.recorded.values().cloned().collect();
+        if !recorded.is_empty() {
+            let batch = SettlementBatch {
+                lease: t.lease,
+                items: recorded,
+                release: reserved.clone(),
+                effects: Vec::new(),
+            };
+            if let Err(error) = self.repo.settle(batch).await {
+                tracing::warn!(event = "attached_settlement_failed", %error, operations = t.recorded.len());
+            }
+        } else if !reserved.is_empty()
             && let Err(error) = self.repo.abort_before_dispatch(&reserved).await
         {
             tracing::warn!(event = "admission_abort_failed", %error, operations = reserved.len());
@@ -1692,6 +1750,23 @@ fn spec(op: &PlannedOp, plan: &CallPlan) -> OperationSpec {
         charge: op.charge,
         bound: op.bound.clone(),
     }
+}
+
+/// The budgets that apply to the resources of the plan's attached operations (§8.18.8): an
+/// embedding or a guardrail call counts against its own resource, never against the served
+/// group's. Rates stay with the served group, so only budgets are taken.
+fn attached_budget_scopes(facts: &PrincipalFacts, plan: &CallPlan) -> Vec<EffectiveScope> {
+    let served = ResourceRef::ModelGroup(plan.served_group);
+    let resources: BTreeSet<ResourceRef> = plan
+        .ops
+        .iter()
+        .filter(|op| matches!(op.role, OperationRole::Attached(_)) && op.resource != served)
+        .map(|op| op.resource)
+        .collect();
+    resources
+        .into_iter()
+        .flat_map(|resource| resource_budget_scopes(facts, resource))
+        .collect()
 }
 
 /// 400 `request_exceeds_ptu_share`: the call's token estimate against the team's share of the

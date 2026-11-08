@@ -396,7 +396,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .chain(part_keys.iter().copied())
             .collect();
         let mut routed = routed;
-        if let Err(error) = self.svc.admission.dispatch(&mut routed.ticket, &keys).await {
+        if let Err(error) = self
+            .dispatch_attempt(f, &mut routed.ticket, &keys, routed.attempt)
+            .await
+        {
             self.svc.admission.abandon(routed.ticket).await;
             return Err(error.into());
         }

@@ -31,6 +31,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use super::attached::AttachedPlan;
 use super::attempt::Produced;
 use super::continuity::unwrap_request;
 use super::controls::{
@@ -96,6 +97,8 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) dropped: Vec<String>,
     pub(super) bound: UpperBound,
     pub(super) unboundable: Option<Unboundable>,
+    /// The attached operations the request triggers (§8.18.8).
+    pub(super) attached: AttachedPlan,
     /// The `Capability` controls the request used, for the usage event (§8.4.1.4).
     pub(super) controls_used: Vec<String>,
     pub(super) cancel: CancellationToken,
@@ -406,7 +409,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         );
         let policy = call_policy(&settings, &controls);
         let deadline = started + Duration::from_millis(policy.budget_ms);
+        let attached = self
+            .freeze_attached(&principal, requested.group, &value)
+            .await?;
         let frozen = Frozen {
+            attached,
             spent: Arc::default(),
             meta,
             request_id: origin.0,
@@ -556,7 +563,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
 
     /// The input tokens of the request, counted with the configured public tokenizer (an upper
     /// bound for any deployment's own count); the request's byte length without one.
-    async fn estimate_input(&self, req: &E::Req) -> u64 {
+    pub(super) async fn estimate_input(&self, req: &E::Req) -> u64 {
         self.count_text(E::estimate_text(req)).await
     }
 
@@ -845,6 +852,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             (f.bound.clone(), f.unboundable),
         );
         let plan = self.with_parts(&f, &f.requested, None, plan).await?;
+        let plan = self.with_attached(&f, plan, 0);
         let excluded = BTreeSet::new();
         let route_request = self.route_request(&f, &f.requested, &excluded);
         let (ticket, affinity) = tokio::join!(
@@ -853,7 +861,19 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 .instrument(tracing::info_span!("admission")),
             svc.router.affinity_lookup(&route_request)
         );
-        let ticket = ticket?;
+        let (f, ticket) = self.run_pre_phase(f, ticket?).await?;
+        self.serve_admitted(f, row, ticket, affinity, seen).await
+    }
+
+    /// Steps 5b to 10 of a call whose operations are admitted and whose pre-call operations ran.
+    async fn serve_admitted(
+        &self,
+        f: Frozen<E>,
+        row: &ModelGroupRow,
+        ticket: Ticket,
+        affinity: Option<DeploymentId>,
+        seen: &mut Observed,
+    ) -> Result<CallResponse<E>, AppError> {
         if f.meta
             .as_ref()
             .is_some_and(|meta| meta.background.is_some())

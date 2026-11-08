@@ -36,7 +36,8 @@ use litellm_app::end_users::EndUserCache;
 use litellm_app::identity::api_auth::ApiAuthenticator;
 use litellm_app::inference::models::Models;
 use litellm_app::inference::{
-    BoundedCache, CredentialResolver, PipelineServices, PlatformCapabilities, Tokenizers,
+    BoundedCache, CredentialResolver, NoAttached, PipelineServices, PlatformCapabilities,
+    Tokenizers,
 };
 use litellm_app::jobs::{
     ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup,
@@ -766,6 +767,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         router,
         cache: Arc::new(cache),
         plugins: Arc::from(Vec::new()),
+        attached: Arc::new(NoAttached),
         providers: registry,
         snapshot: snapshot.clone(),
         tokenizers: Arc::new(tokenizers()?),

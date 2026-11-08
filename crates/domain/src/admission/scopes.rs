@@ -97,6 +97,24 @@ pub fn owned_resource_scopes(
     Ok(expand_scopes(p, served))
 }
 
+/// The budgets the chain keeps on `resource` itself (§8.18.8: an attached operation counts
+/// against its own resource): the per-resource scopes only, without rates and without the
+/// entities' own scopes.
+pub fn resource_budget_scopes(p: &PrincipalFacts, resource: ResourceRef) -> Vec<EffectiveScope> {
+    p.entities()
+        .filter_map(|entity| {
+            let policy = entity.policy.as_ref()?;
+            let budget = policy.resource_budgets.get(&resource).copied()?;
+            Some(EffectiveScope {
+                scope: entity.scope.clone().with_resource(resource),
+                budget: Some(budget),
+                rate: None,
+                policy_version: entity.policy_version,
+            })
+        })
+        .collect()
+}
+
 fn ensure_entities_usable(p: &PrincipalFacts) -> Result<(), ScopeRejection> {
     for entity in p.entities() {
         if entity.blocked {

@@ -2,6 +2,7 @@
 //! non-streaming call from authentication to the settled response, over the services of
 //! [`PipelineServices`]. The endpoint families differ only in their [`CallEndpoint`].
 
+mod attached;
 mod attempt;
 pub mod audio;
 mod chat;
@@ -60,6 +61,10 @@ use crate::auth::{Credentials, Principal, RequestContext};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 
+pub use attached::{
+    AttachedCall, AttachedDraft, AttachedError, AttachedItem, AttachedPlan, AttachedRun,
+    AttachedRuntime, NoAttached, Phase, PricedAs, expand,
+};
 pub use audio::{SpeechAudio, SpeechEndpoint, TranscriptionEndpoint, TranslationEndpoint};
 pub use chat::ChatEndpoint;
 pub use compact::CompactEndpoint;
