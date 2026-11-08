@@ -70,8 +70,10 @@ fn le16(data: &[u8], at: usize) -> Option<u32> {
 }
 
 fn le24(data: &[u8], at: usize) -> Option<u32> {
-    let bytes = data.get(at..at.checked_add(3)?)?;
-    Some(u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16))
+    let &[low, mid, high] = data.get(at..at.checked_add(3)?)? else {
+        return None;
+    };
+    Some(u32::from(low) | (u32::from(mid) << 8) | (u32::from(high) << 16))
 }
 
 fn png(data: &[u8]) -> Option<(u32, u32)> {
