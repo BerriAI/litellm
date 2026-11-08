@@ -658,10 +658,20 @@ fn partial(rejected: i64) -> Vec<u8> {
 
 #[tokio::test]
 async fn partial_success_response_is_classified_not_ignored() {
-    let cases: [(&str, Vec<u8>, Result<(), DeliveryError>); 9] = [
+    let cases: [(&str, Vec<u8>, Result<(), DeliveryError>); 11] = [
         (
             "http/protobuf",
             partial(2),
+            Err(DeliveryError::PermanentEvent { index: None }),
+        ),
+        (
+            "http/protobuf",
+            partial(1),
+            Err(DeliveryError::PermanentEvent { index: None }),
+        ),
+        (
+            "http/json",
+            br#"{"partialSuccess":{"rejectedSpans":"1"}}"#.to_vec(),
             Err(DeliveryError::PermanentEvent { index: None }),
         ),
         ("http/protobuf", partial(0), Ok(())),
