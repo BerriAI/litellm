@@ -37,8 +37,10 @@ fn nanos(at: Timestamp) -> u64 {
 }
 
 fn non_zero<const N: usize>(mut id: [u8; N]) -> [u8; N] {
-    if id.iter().all(|byte| *byte == 0) {
-        id[N - 1] = 1;
+    if id.iter().all(|byte| *byte == 0)
+        && let Some(last) = id.last_mut()
+    {
+        *last = 1;
     }
     id
 }
