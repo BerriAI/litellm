@@ -21,12 +21,14 @@ use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, PROVIDER_ID as BE
 use litellm_infra_providers_azure_ai::{AzureAiAdapter, PROVIDER_ID as AZURE_AI_ID};
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::validate::SpecSet;
+use litellm_infra_providers_google::GoogleDeps;
 use litellm_infra_providers_google::gemini::{self, GeminiAdapter};
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
-use litellm_infra_providers_google::GoogleDeps;
 use litellm_infra_providers_native::cohere::{self, CohereAdapter, CohereDeps};
 use litellm_infra_providers_native::ollama::{self, OllamaAdapter, OllamaDeps};
-use litellm_infra_providers_openai::{AZURE_ID, AzureOpenAiAdapter, BuildError, OPENAI_ID, OpenAiAdapter};
+use litellm_infra_providers_openai::{
+    AZURE_ID, AzureOpenAiAdapter, BuildError, OPENAI_ID, OpenAiAdapter,
+};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::provider::{ProviderRegistry, RegistryError, ResolvedCredentials};
@@ -253,7 +255,9 @@ impl ProductionCredentials {
             tracing::error!(credential = %row.id, %error, "a stored credential cannot be opened");
             AppError::Internal("a stored credential cannot be opened")
         })?;
-        let (CredentialPayload::ApiKey(api_key) | CredentialPayload::AzureApiKey(api_key)) = payload else {
+        let (CredentialPayload::ApiKey(api_key) | CredentialPayload::AzureApiKey(api_key)) =
+            payload
+        else {
             tracing::error!(credential = %row.id, kind = row.kind.name(), "the credential kind is not served by this provider");
             return Err(AppError::Internal(
                 "the credential kind is not served by this provider",

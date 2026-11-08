@@ -376,9 +376,13 @@ async fn produce(
                         Err(error) => Produced::Failed(error),
                     }
                 }
-                Family::Msg | Family::Ct => {
-                    unreachable!("the gemini adapter serves chat and embeddings")
-                }
+                Family::Msg | Family::Ct => Produced::Failed(UpstreamError {
+                    class: litellm_domain::router::error_class::UpstreamErrorClass::BadRequest,
+                    status: None,
+                    provider_code: Some("family_not_served_by_the_gemini_adapter".to_owned()),
+                    retry_after: None,
+                    sent: false,
+                }),
             }
         }
     }

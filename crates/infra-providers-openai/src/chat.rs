@@ -113,4 +113,3 @@ fn system_to_user(body: &mut chat::Request) -> Vec<&'static str> {
         Vec::new()
     }
 }
-

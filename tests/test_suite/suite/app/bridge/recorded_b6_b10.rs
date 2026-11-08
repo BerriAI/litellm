@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 
 use super::{cx, has, json as to_json, parse};
 
+type UsageCase = (&'static str, (u64, u64), Box<dyn Fn() -> Value>);
+
 const CREATED: u64 = 1_700_000_000;
 
 fn with_cx<T>(
@@ -656,7 +658,7 @@ fn usage_totals_are_preserved_across_protocols() {
         body["usage"] = extra;
         parse(body)
     };
-    let cases: Vec<(&str, (u64, u64), Box<dyn Fn() -> Value>)> = vec![
+    let cases: Vec<UsageCase> = vec![
         (
             "chat",
             (100, 50),
