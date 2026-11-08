@@ -6,6 +6,7 @@
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use litellm_app::session::{RealtimeEndpoint, SessionEndpoint};
 use litellm_domain::ids::OrgId;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::DeploymentParams;
@@ -379,5 +380,68 @@ async fn only_statuses_rejected_before_any_work_are_declared_unbilled() {
         for status in [500, 502, 503, 504] {
             assert!(!zero.contains(&status), "{status}");
         }
+    }
+}
+
+fn session_update_of(provider: &str, query: &[(&str, &str)]) -> Option<serde_json::Value> {
+    let target = Target::new(provider, "https://api.openai.com/v1", "gpt-realtime");
+    let query: Vec<(String, String)> = query
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    let overrides = RealtimeEndpoint::session_overrides(&target.row, &query);
+    RealtimeEndpoint::session_setup(&overrides).map(|frame| serde_json::from_slice(&frame).unwrap())
+}
+
+#[test]
+fn realtime_session_update_disables_auto_reply_when_asked() {
+    let manual = json!({"type": "server_vad", "create_response": false});
+    for provider in ["openai", "azure"] {
+        let update = session_update_of(provider, &[]).unwrap();
+        assert_eq!(update["type"], "session.update");
+        assert_eq!(update["session"]["turn_detection"], manual, "{provider}");
+    }
+    assert!(session_update_of("openai", &[("intent", "transcription")]).is_none());
+    assert!(session_update_of("some-other-provider", &[]).is_none());
+}
+
+#[tokio::test]
+async fn realtime_auth_header_is_not_logged() {
+    let target = Target::new("openai", "https://api.openai.com/v1", "gpt-realtime");
+    let adapter = openai_adapter(
+        Flavor::OpenAi,
+        ScriptedDialer::with(Err(UpstreamFault {
+            kind: FaultKind::Policy,
+            sent: false,
+        })),
+    );
+    let (view, creds) = (target.view(), bearer());
+    let failed = adapter
+        .connect(&view, &creds, open(&[]))
+        .await
+        .err()
+        .unwrap();
+    assert!(!format!("{failed:?}").contains(SECRET));
+    assert!(!failed.to_string().contains(SECRET));
+
+    for credentials in [
+        bearer(),
+        ResolvedCredentials::Query {
+            name: "key".to_owned(),
+            value: litellm_util::secret::SecretValue::new(SECRET),
+        },
+    ] {
+        let (socket, _) = socket(Vec::new());
+        let dialer = ScriptedDialer::with(Ok(socket));
+        let adapter = openai_adapter(Flavor::OpenAi, dialer.clone());
+        adapter
+            .connect(&view, &credentials, open(&[]))
+            .await
+            .unwrap();
+        let dialed = dialer.dialed();
+        assert!(
+            !dialed[0].url.as_str().contains(SECRET),
+            "the credential travels beside the URL, never in it"
+        );
     }
 }
