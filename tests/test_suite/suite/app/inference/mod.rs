@@ -8,6 +8,7 @@ mod mock_stream;
 mod p8_events;
 mod pipeline;
 mod services;
+mod session_summary;
 
 pub(crate) mod rig;
 mod spans;

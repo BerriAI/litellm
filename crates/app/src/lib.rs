@@ -22,6 +22,7 @@ pub mod plugins;
 pub mod pricing;
 pub mod router;
 pub mod secrets;
+pub mod session_summary;
 
 use litellm_ports::clock::{Clock, IdGen, RandomDraw, SecretRng};
 use rand::RngCore;

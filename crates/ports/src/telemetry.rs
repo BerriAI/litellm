@@ -236,6 +236,9 @@ pub trait ServiceMetrics: Send + Sync {
     fn oversize_input(&self, driver: &'static str);
 
     fn metric_series_folded(&self, metric: &'static str);
+
+    /// A session summary write that failed or was dropped (§8.26.3); the call it followed is not affected.
+    fn session_summary_write_failed(&self);
 }
 
 /// Discards every sample: the [`ServiceMetrics`] of a process whose registry does not yet
@@ -294,6 +297,8 @@ impl ServiceMetrics for NoopServiceMetrics {
     fn oversize_input(&self, _driver: &'static str) {}
 
     fn metric_series_folded(&self, _metric: &'static str) {}
+
+    fn session_summary_write_failed(&self) {}
 }
 
 /// The platform-wide counts behind `litellm_active_users`, `litellm_total_users`,

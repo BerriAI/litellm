@@ -43,6 +43,7 @@ mod guardrail_errors;
 mod inference;
 mod integrations;
 mod ops;
+mod session_summary;
 
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
 

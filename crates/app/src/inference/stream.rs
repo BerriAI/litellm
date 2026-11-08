@@ -1160,6 +1160,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             cost,
             carried: run.carried,
         };
+        if completed && spent.billed.is_ok() {
+            self.note_session(&run.f, run.target.group, &run.labels.model_group, cost);
+        }
         self.end_stream(&run.f, &run.tx, &run.labels, ended, spent.billed)
             .await;
         None

@@ -12,6 +12,7 @@ pub mod health;
 pub mod keys;
 pub mod limiter;
 pub mod script;
+pub mod session_summary;
 
 pub use cache::RedisCache;
 pub use client::{RedisClient, RedisStatus};
@@ -21,3 +22,4 @@ pub use health::RedisHealthStore;
 pub use keys::KeySpace;
 pub use limiter::RedisLimiter;
 pub use script::Script;
+pub use session_summary::RedisSessionSummaries;
