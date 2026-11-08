@@ -45,7 +45,7 @@ fn non_zero<const N: usize>(mut id: [u8; N]) -> [u8; N] {
     id
 }
 
-fn error_class(error: &ErrorClass) -> &'static str {
+pub(crate) fn error_class(error: &ErrorClass) -> &'static str {
     match error {
         ErrorClass::Upstream(class) => class.name(),
         ErrorClass::Cancelled => "cancelled",

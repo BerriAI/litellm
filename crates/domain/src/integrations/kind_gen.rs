@@ -13,6 +13,11 @@ pub enum IntegrationKind {
     S3V2,
     AwsSqs,
     Dynamodb,
+    Langsmith,
+    Opik,
+    Braintrust,
+    Posthog,
+    Argilla,
 }
 
 persisted_names!(IntegrationKind, id, {
@@ -24,6 +29,11 @@ persisted_names!(IntegrationKind, id, {
     S3V2 => "s3_v2",
     AwsSqs => "aws_sqs",
     Dynamodb => "dynamodb",
+    Langsmith => "langsmith",
+    Opik => "opik",
+    Braintrust => "braintrust",
+    Posthog => "posthog",
+    Argilla => "argilla",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -51,7 +61,7 @@ pub enum LegacyTarget {
 }
 
 impl IntegrationKind {
-    pub const ALL: [IntegrationKind; 8] = [
+    pub const ALL: [IntegrationKind; 13] = [
         IntegrationKind::GenericApi,
         IntegrationKind::GcsBucket,
         IntegrationKind::AzureBlob,
@@ -60,6 +70,11 @@ impl IntegrationKind {
         IntegrationKind::S3V2,
         IntegrationKind::AwsSqs,
         IntegrationKind::Dynamodb,
+        IntegrationKind::Langsmith,
+        IntegrationKind::Opik,
+        IntegrationKind::Braintrust,
+        IntegrationKind::Posthog,
+        IntegrationKind::Argilla,
     ];
 
     /// The kinds a license feature controls.
@@ -79,6 +94,11 @@ impl IntegrationKind {
             IntegrationKind::S3V2 => &["s3"],
             IntegrationKind::AwsSqs => &["sqs"],
             IntegrationKind::Dynamodb => &[],
+            IntegrationKind::Langsmith => &[],
+            IntegrationKind::Opik => &[],
+            IntegrationKind::Braintrust => &[],
+            IntegrationKind::Posthog => &[],
+            IntegrationKind::Argilla => &[],
         }
     }
 
@@ -92,6 +112,11 @@ impl IntegrationKind {
             IntegrationKind::S3V2 => IntegrationFamily::Sinks,
             IntegrationKind::AwsSqs => IntegrationFamily::Sinks,
             IntegrationKind::Dynamodb => IntegrationFamily::Sinks,
+            IntegrationKind::Langsmith => IntegrationFamily::Tracing,
+            IntegrationKind::Opik => IntegrationFamily::Tracing,
+            IntegrationKind::Braintrust => IntegrationFamily::Tracing,
+            IntegrationKind::Posthog => IntegrationFamily::Tracing,
+            IntegrationKind::Argilla => IntegrationFamily::Tracing,
         }
     }
 
@@ -107,6 +132,11 @@ impl IntegrationKind {
             IntegrationKind::S3V2 => None,
             IntegrationKind::AwsSqs => None,
             IntegrationKind::Dynamodb => None,
+            IntegrationKind::Langsmith => None,
+            IntegrationKind::Opik => None,
+            IntegrationKind::Braintrust => None,
+            IntegrationKind::Posthog => None,
+            IntegrationKind::Argilla => None,
         }
     }
 
@@ -120,6 +150,11 @@ impl IntegrationKind {
             IntegrationKind::S3V2 => DeliveryMode::Event,
             IntegrationKind::AwsSqs => DeliveryMode::Event,
             IntegrationKind::Dynamodb => DeliveryMode::Event,
+            IntegrationKind::Langsmith => DeliveryMode::Event,
+            IntegrationKind::Opik => DeliveryMode::Event,
+            IntegrationKind::Braintrust => DeliveryMode::Event,
+            IntegrationKind::Posthog => DeliveryMode::Event,
+            IntegrationKind::Argilla => DeliveryMode::Event,
         }
     }
 
@@ -134,6 +169,11 @@ impl IntegrationKind {
             "s3_v2" | "s3" => Some(IntegrationKind::S3V2),
             "aws_sqs" | "sqs" => Some(IntegrationKind::AwsSqs),
             "dynamodb" => Some(IntegrationKind::Dynamodb),
+            "langsmith" => Some(IntegrationKind::Langsmith),
+            "opik" => Some(IntegrationKind::Opik),
+            "braintrust" => Some(IntegrationKind::Braintrust),
+            "posthog" => Some(IntegrationKind::Posthog),
+            "argilla" => Some(IntegrationKind::Argilla),
             _ => None,
         }
     }
@@ -156,12 +196,15 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         "s3" | "s3_v2" => Some(LegacyTarget::Driver(IntegrationKind::S3V2)),
         "aws_sqs" | "sqs" => Some(LegacyTarget::Driver(IntegrationKind::AwsSqs)),
         "dynamodb" => Some(LegacyTarget::Driver(IntegrationKind::Dynamodb)),
+        "langsmith" => Some(LegacyTarget::Driver(IntegrationKind::Langsmith)),
+        "opik" => Some(LegacyTarget::Driver(IntegrationKind::Opik)),
+        "braintrust" => Some(LegacyTarget::Driver(IntegrationKind::Braintrust)),
+        "posthog" => Some(LegacyTarget::Driver(IntegrationKind::Posthog)),
+        "argilla" => Some(LegacyTarget::Driver(IntegrationKind::Argilla)),
         "agentops"
-        | "argilla"
         | "arize"
         | "arize_phoenix"
         | "athina"
-        | "braintrust"
         | "datadog_llm_observability"
         | "deepeval"
         | "galileo"
@@ -169,7 +212,6 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         | "helicone"
         | "langfuse"
         | "langfuse_otel"
-        | "langsmith"
         | "langtrace"
         | "levo"
         | "literalai"
@@ -177,8 +219,6 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         | "lunary"
         | "mlflow"
         | "newrelic"
-        | "opik"
-        | "posthog"
         | "promptlayer"
         | "signoz"
         | "traceloop"

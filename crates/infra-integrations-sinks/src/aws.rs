@@ -9,7 +9,6 @@ use std::time::SystemTime;
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderName};
 use http::{Method, Request};
-use litellm_domain::integrations::scope::delivers_to;
 use litellm_domain::integrations::{DeliveryError, IntegrationEvent, IntegrationScope};
 use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig, is_valid_region};
 use litellm_infra_integrations_core::classify;
@@ -63,22 +62,7 @@ pub(crate) fn region_of(region: &str) -> Result<String, ConfigError> {
     }
 }
 
-/// The destination url with the scheme rule of its scope. A host is required and nothing but
-/// scheme, host, port and path may be present, so no credential, query or fragment can ride
-/// along to the signer or the egress.
-pub(crate) fn endpoint(text: &str, scope: &IntegrationScope) -> Result<Url, ConfigError> {
-    let url = destination::endpoint(text, scope)?;
-    let clean = url.host_str().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none();
-    if clean {
-        Ok(url)
-    } else {
-        Err(ConfigError::UrlRefused)
-    }
-}
+pub(crate) use destination::{clean_endpoint as endpoint, ensure_scope};
 
 /// An endpoint that names a service host only, no path.
 pub(crate) fn service_endpoint(text: &str, scope: &IntegrationScope) -> Result<Url, ConfigError> {
@@ -124,22 +108,6 @@ pub(crate) fn signer(
         external_id: None,
     })
     .map_err(|_| permanent("signing_failed"))
-}
-
-/// Refuses a batch holding an event the destination's scope is not entitled to, so one tenant's
-/// events can never reach another tenant's bucket, queue or table.
-pub(crate) fn ensure_scope(
-    scope: &IntegrationScope,
-    batch: &[IntegrationEvent],
-) -> Result<(), DeliveryError> {
-    if batch
-        .iter()
-        .all(|event| delivers_to(scope, event, &|_| true))
-    {
-        Ok(())
-    } else {
-        Err(permanent("scope_mismatch"))
-    }
 }
 
 pub(crate) struct Signing<'a> {

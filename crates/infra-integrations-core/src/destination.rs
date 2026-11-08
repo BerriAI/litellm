@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use http::{HeaderName, HeaderValue};
-use litellm_domain::integrations::{DeliveryError, IntegrationScope, Template, TemplateError};
+use litellm_domain::integrations::scope::delivers_to;
+use litellm_domain::integrations::{
+    DeliveryError, IntegrationEvent, IntegrationScope, Template, TemplateError,
+};
 use litellm_ports::integration::ConfigError;
 use litellm_util::secret::SecretValue;
 use url::Url;
@@ -83,6 +86,38 @@ pub fn endpoint(text: &str, scope: &IntegrationScope) -> Result<Url, ConfigError
         Ok(url)
     } else {
         Err(ConfigError::UrlRefused)
+    }
+}
+
+/// [`endpoint`] for a url that names a service: a host is required and nothing but scheme, host,
+/// port and path may be present, so no credential, query or fragment can ride along.
+pub fn clean_endpoint(text: &str, scope: &IntegrationScope) -> Result<Url, ConfigError> {
+    let url = endpoint(text, scope)?;
+    let clean = url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    if clean {
+        Ok(url)
+    } else {
+        Err(ConfigError::UrlRefused)
+    }
+}
+
+/// Refuses a batch holding an event the destination's scope is not entitled to, so one tenant's
+/// events can never reach another tenant's destination.
+pub fn ensure_scope(
+    scope: &IntegrationScope,
+    batch: &[IntegrationEvent],
+) -> Result<(), DeliveryError> {
+    if batch
+        .iter()
+        .all(|event| delivers_to(scope, event, &|_| true))
+    {
+        Ok(())
+    } else {
+        Err(permanent("scope_mismatch"))
     }
 }
 

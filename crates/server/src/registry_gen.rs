@@ -27,6 +27,21 @@ pub fn build_driver(
         IntegrationKind::Dynamodb => Some(Arc::new(
             litellm_infra_integrations_sinks::dynamodb::DynamoDbDriver::new(deps),
         )),
+        IntegrationKind::Langsmith => Some(Arc::new(
+            litellm_infra_integrations_tracing::langsmith::LangsmithDriver::new(deps),
+        )),
+        IntegrationKind::Opik => Some(Arc::new(
+            litellm_infra_integrations_tracing::opik::OpikDriver::new(deps),
+        )),
+        IntegrationKind::Braintrust => Some(Arc::new(
+            litellm_infra_integrations_tracing::braintrust::BraintrustDriver::new(deps),
+        )),
+        IntegrationKind::Posthog => Some(Arc::new(
+            litellm_infra_integrations_tracing::posthog::PosthogDriver::new(deps),
+        )),
+        IntegrationKind::Argilla => Some(Arc::new(
+            litellm_infra_integrations_tracing::argilla::ArgillaDriver::new(deps),
+        )),
         _ => None,
     }
 }
