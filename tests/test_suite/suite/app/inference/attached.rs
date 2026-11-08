@@ -191,10 +191,22 @@ fn slots_are_deterministic_across_replays() {
     let embedder = ResourceRef::ModelGroup(ModelGroupId::new(Ulid::new()));
     let mounted = vec![
         draft(AttachedRole::GuardrailPost, g2, Phase::Post, price, "0.001"),
-        draft(AttachedRole::CacheEmbedding, embedder, Phase::Pre, price, "0.001"),
+        draft(
+            AttachedRole::CacheEmbedding,
+            embedder,
+            Phase::Pre,
+            price,
+            "0.001",
+        ),
         draft(AttachedRole::GuardrailPre, g1, Phase::Pre, price, "0.001"),
         draft(AttachedRole::GuardrailPre, g3, Phase::Pre, price, "0.001"),
-        draft(AttachedRole::RouterEmbedding, embedder, Phase::Pre, price, "0.001"),
+        draft(
+            AttachedRole::RouterEmbedding,
+            embedder,
+            Phase::Pre,
+            price,
+            "0.001",
+        ),
     ];
     let plan = AttachedPlan::freeze(mounted.clone()).unwrap();
     let slots: Vec<(AttachedRole, ResourceRef, u16)> = plan
@@ -213,7 +225,11 @@ fn slots_are_deterministic_across_replays() {
         ],
         "the roles in their fixed order, the mounts of one role in the order they were mounted"
     );
-    assert_eq!(AttachedPlan::freeze(mounted.clone()).unwrap(), plan, "a replay");
+    assert_eq!(
+        AttachedPlan::freeze(mounted.clone()).unwrap(),
+        plan,
+        "a replay"
+    );
     let reversed_roles: Vec<AttachedDraft> = [4, 3, 2, 1, 0]
         .into_iter()
         .map(|index| mounted[index].clone())
@@ -250,15 +266,32 @@ fn a_role_runs_only_in_its_own_phase_and_the_slot_space_is_bounded() {
     )];
     assert_eq!(
         AttachedPlan::freeze(mismatched),
-        Err(AttachedError::PhaseMismatch(AttachedRole::GuardrailPre, Phase::Post))
+        Err(AttachedError::PhaseMismatch(
+            AttachedRole::GuardrailPre,
+            Phase::Post
+        ))
     );
     let many = |count: usize| {
         (0..count)
-            .map(|_| draft(AttachedRole::GuardrailPre, guardrail(), Phase::Pre, price, "0"))
+            .map(|_| {
+                draft(
+                    AttachedRole::GuardrailPre,
+                    guardrail(),
+                    Phase::Pre,
+                    price,
+                    "0",
+                )
+            })
             .collect::<Vec<_>>()
     };
-    assert_eq!(AttachedPlan::freeze(many(65_535)).unwrap().items().len(), 65_535);
-    assert_eq!(AttachedPlan::freeze(many(65_536)), Err(AttachedError::TooMany));
+    assert_eq!(
+        AttachedPlan::freeze(many(65_535)).unwrap().items().len(),
+        65_535
+    );
+    assert_eq!(
+        AttachedPlan::freeze(many(65_536)),
+        Err(AttachedError::TooMany)
+    );
 }
 
 #[test]
@@ -266,7 +299,13 @@ fn attached_items_expand_into_plan_ops_with_attached_role() {
     let price = some_price();
     let g = guardrail();
     let embedder = ResourceRef::ModelGroup(ModelGroupId::new(Ulid::new()));
-    let mut metered = draft(AttachedRole::RouterEmbedding, embedder, Phase::Pre, price, "0.002");
+    let mut metered = draft(
+        AttachedRole::RouterEmbedding,
+        embedder,
+        Phase::Pre,
+        price,
+        "0.002",
+    );
     metered.charge = ChargePolicy::MeteredOnly;
     let plan = AttachedPlan::freeze(vec![
         metered,
@@ -289,7 +328,11 @@ fn attached_items_expand_into_plan_ops_with_attached_role() {
         assert_eq!(op.key.attempt_index, main.key.attempt_index);
         assert_eq!(op.key.part_index, 0);
         assert_eq!(op.parent, Some(main.key), "a child of the main operation");
-        assert_ne!(op.origin, UsageOrigin::User, "only the main call counts as a request");
+        assert_ne!(
+            op.origin,
+            UsageOrigin::User,
+            "only the main call counts as a request"
+        );
     }
     assert_eq!(ops[0].resource, g);
     assert_eq!(ops[1].resource, embedder);
@@ -316,23 +359,54 @@ type OpRow = (
     uuid::Uuid,
 );
 
-fn brief(rows: &[OpRow]) -> Vec<(i32, i32, Option<&str>, &str, Option<&str>)> {
+type Brief<'a> = (i32, i32, Option<&'a str>, &'a str, Option<&'a str>);
+
+fn brief(rows: &[OpRow]) -> Vec<Brief<'_>> {
     rows.iter()
-        .map(|row| (row.0, row.3, row.2.as_deref(), row.4.as_str(), row.5.as_deref()))
+        .map(|row| {
+            (
+                row.0,
+                row.3,
+                row.2.as_deref(),
+                row.4.as_str(),
+                row.5.as_deref(),
+            )
+        })
         .collect()
 }
 
 async fn ops(rig: &Rig, request: RequestId) -> Vec<OpRow> {
-    sqlx::query_as::<_, OpRow>(
+    sqlx::query!(
         "SELECT slot, role, attached_role, attempt_index, state, settlement_basis, charge_policy,
                 origin, resource_kind, resource_id, settled_amount, upper_bound, evidence,
                 parent_operation_id, id
            FROM billing_operations WHERE request_id = $1 ORDER BY attempt_index, part_index, slot",
+        to_uuid(request.ulid())
     )
-    .bind(to_uuid(request.ulid()))
     .fetch_all(rig.pg())
     .await
     .unwrap()
+    .into_iter()
+    .map(|row| {
+        (
+            row.slot,
+            row.role,
+            row.attached_role,
+            row.attempt_index,
+            row.state,
+            row.settlement_basis,
+            row.charge_policy,
+            row.origin,
+            row.resource_kind,
+            row.resource_id,
+            row.settled_amount,
+            row.upper_bound,
+            row.evidence,
+            row.parent_operation_id,
+            row.id,
+        )
+    })
+    .collect()
 }
 
 type EventRow = (
@@ -349,25 +423,42 @@ type EventRow = (
 );
 
 async fn events(rig: &Rig, request: RequestId) -> Vec<EventRow> {
-    sqlx::query_as::<_, EventRow>(
+    sqlx::query!(
         "SELECT slot, role, attached_role, origin, charge_policy, settlement_basis, cost,
                 resource_kind, resource_id, cache_hit
            FROM spend_events WHERE request_id = $1 ORDER BY slot",
+        to_uuid(request.ulid())
     )
-    .bind(to_uuid(request.ulid()))
     .fetch_all(rig.pg())
     .await
     .unwrap()
+    .into_iter()
+    .map(|row| {
+        (
+            row.slot,
+            row.role,
+            row.attached_role,
+            row.origin,
+            row.charge_policy,
+            row.settlement_basis,
+            row.cost,
+            row.resource_kind,
+            row.resource_id,
+            row.cache_hit,
+        )
+    })
+    .collect()
 }
 
 async fn key_account(rig: &Rig) -> (Decimal, Decimal) {
-    sqlx::query_as::<_, (Decimal, Decimal)>(
-        "SELECT coalesce(sum(settled), 0), coalesce(sum(reserved), 0)
-           FROM budget_accounts WHERE scope_kind = 'key' AND resource_kind IS NULL",
+    let row = sqlx::query!(
+        r#"SELECT coalesce(sum(settled), 0) AS "settled!", coalesce(sum(reserved), 0) AS "reserved!"
+           FROM budget_accounts WHERE scope_kind = 'key' AND resource_kind IS NULL"#
     )
     .fetch_one(rig.pg())
     .await
-    .unwrap()
+    .unwrap();
+    (row.settled, row.reserved)
 }
 
 async fn call(
@@ -426,7 +517,12 @@ fn embedding_run(group: ModelGroupId, deployment: DeploymentId, tokens: u64) -> 
 
 fn embedding_cost(rig: &Rig, tokens: u64) -> Money {
     let snapshot = rig.stack.running.handle.load();
-    let entry = snapshot.catalog.as_deref().unwrap().entry(EMBED_MODEL).unwrap();
+    let entry = snapshot
+        .catalog
+        .as_deref()
+        .unwrap()
+        .entry(EMBED_MODEL)
+        .unwrap();
     apply(
         &entry.lowered.prices,
         &entry.lowered.adjustments,
@@ -473,7 +569,13 @@ async fn primary_and_attached_admitted_in_one_transaction() {
         let price = rig.stack.price;
         let (pre, post) = (guardrail(), guardrail());
         rig.attached.mount(vec![
-            draft(AttachedRole::GuardrailPost, post, Phase::Post, price, "0.001"),
+            draft(
+                AttachedRole::GuardrailPost,
+                post,
+                Phase::Post,
+                price,
+                "0.001",
+            ),
             draft(
                 AttachedRole::CacheEmbedding,
                 ResourceRef::ModelGroup(embedder_group),
@@ -486,7 +588,11 @@ async fn primary_and_attached_admitted_in_one_transaction() {
         let cap = SpanCapture::install();
         let (request, outcome) = call(&rig, chat("main")).await;
         outcome.unwrap();
-        assert_eq!(txns(&cap).0, 1, "one admission transaction for all four operations");
+        assert_eq!(
+            txns(&cap).0,
+            1,
+            "one admission transaction for all four operations"
+        );
         let plans = rig.plans.lock().unwrap().clone();
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].ops.len(), 4);
@@ -507,7 +613,11 @@ async fn primary_and_attached_admitted_in_one_transaction() {
             ],
             "slots follow the fixed role order and every attached operation names its parent"
         );
-        assert!(rows.iter().all(|row| row.4 == "settled"), "{:?}", brief(&rows));
+        assert!(
+            rows.iter().all(|row| row.4 == "settled"),
+            "{:?}",
+            brief(&rows)
+        );
         rig.close().await;
     })
     .await;
@@ -540,8 +650,20 @@ async fn pre_phase_dispatch_adds_exactly_one_commit() {
         rig.publish().await;
         let price = rig.stack.price;
         rig.attached.mount(vec![
-            draft(AttachedRole::GuardrailPre, guardrail(), Phase::Pre, price, "0.001"),
-            draft(AttachedRole::RouterClassifier, guardrail(), Phase::Pre, price, "0.001"),
+            draft(
+                AttachedRole::GuardrailPre,
+                guardrail(),
+                Phase::Pre,
+                price,
+                "0.001",
+            ),
+            draft(
+                AttachedRole::RouterClassifier,
+                guardrail(),
+                Phase::Pre,
+                price,
+                "0.001",
+            ),
         ]);
         let cap = SpanCapture::install();
         let (_, outcome) = call(&rig, chat("main")).await;
@@ -551,7 +673,12 @@ async fn pre_phase_dispatch_adds_exactly_one_commit() {
             (1, 2, 1),
             "the pre-call operations are dispatched in one transaction of their own, however many"
         );
-        let ran: Vec<AttachedRole> = rig.attached.ran().into_iter().map(|(role, _)| role).collect();
+        let ran: Vec<AttachedRole> = rig
+            .attached
+            .ran()
+            .into_iter()
+            .map(|(role, _)| role)
+            .collect();
         assert_eq!(
             ran,
             vec![AttachedRole::GuardrailPre, AttachedRole::RouterClassifier],
@@ -571,20 +698,40 @@ async fn during_and_post_dispatch_with_primary_in_same_transaction() {
         rig.publish().await;
         let price = rig.stack.price;
         rig.attached.mount(vec![
-            draft(AttachedRole::GuardrailDuring, guardrail(), Phase::During, price, "0.001"),
-            draft(AttachedRole::GuardrailPost, guardrail(), Phase::Post, price, "0.001"),
+            draft(
+                AttachedRole::GuardrailDuring,
+                guardrail(),
+                Phase::During,
+                price,
+                "0.001",
+            ),
+            draft(
+                AttachedRole::GuardrailPost,
+                guardrail(),
+                Phase::Post,
+                price,
+                "0.001",
+            ),
         ]);
         let cap = SpanCapture::install();
         let (request, outcome) = call(&rig, chat("main")).await;
         outcome.unwrap();
-        assert_eq!(txns(&cap), (1, 1, 1), "no dispatch transaction of their own");
-        assert!(rig.attached.ran().is_empty(), "nothing before the upstream call to run");
+        assert_eq!(
+            txns(&cap),
+            (1, 1, 1),
+            "no dispatch transaction of their own"
+        );
+        assert!(
+            rig.attached.ran().is_empty(),
+            "nothing before the upstream call to run"
+        );
         let rows = ops(&rig, request).await;
         assert!(
             rows[1..]
                 .iter()
                 .all(|row| row.4 == "settled" && row.5.as_deref() == Some("proven_zero")),
-            "dispatched with the main call, so settled rather than cancelled: {:?}", brief(&rows)
+            "dispatched with the main call, so settled rather than cancelled: {:?}",
+            brief(&rows)
         );
         rig.close().await;
     })
@@ -600,8 +747,20 @@ async fn unused_dispatched_attached_settles_not_invoked_with_in_process_evidence
         rig.publish().await;
         let price = rig.stack.price;
         rig.attached.mount(vec![
-            draft(AttachedRole::GuardrailPre, guardrail(), Phase::Pre, price, "0.001"),
-            draft(AttachedRole::GuardrailPost, guardrail(), Phase::Post, price, "0.001"),
+            draft(
+                AttachedRole::GuardrailPre,
+                guardrail(),
+                Phase::Pre,
+                price,
+                "0.001",
+            ),
+            draft(
+                AttachedRole::GuardrailPost,
+                guardrail(),
+                Phase::Post,
+                price,
+                "0.001",
+            ),
         ]);
         *rig.stub.fail.lock().unwrap() = Some(UpstreamError {
             class: litellm_domain::router::UpstreamErrorClass::BadRequest,
@@ -630,7 +789,10 @@ async fn unused_dispatched_attached_settles_not_invoked_with_in_process_evidence
             .iter()
             .find(|row| row.2.as_deref() == Some("guardrail_pre"))
             .unwrap();
-        assert_eq!(pre.4, "settled", "the pre-call operation ran and is settled too");
+        assert_eq!(
+            pre.4, "settled",
+            "the pre-call operation ran and is settled too"
+        );
         rig.close().await;
     })
     .await;
@@ -660,8 +822,20 @@ async fn later_attempts_admit_their_own_post_operations_but_not_the_pre_ones() {
         rig.publish().await;
         let price = rig.stack.price;
         rig.attached.mount(vec![
-            draft(AttachedRole::GuardrailPre, guardrail(), Phase::Pre, price, "0.001"),
-            draft(AttachedRole::GuardrailPost, guardrail(), Phase::Post, price, "0.001"),
+            draft(
+                AttachedRole::GuardrailPre,
+                guardrail(),
+                Phase::Pre,
+                price,
+                "0.001",
+            ),
+            draft(
+                AttachedRole::GuardrailPost,
+                guardrail(),
+                Phase::Post,
+                price,
+                "0.001",
+            ),
         ]);
         *rig.stub.fail.lock().unwrap() = Some(UpstreamError {
             class: litellm_domain::router::UpstreamErrorClass::Server,
@@ -680,7 +854,11 @@ async fn later_attempts_admit_their_own_post_operations_but_not_the_pre_ones() {
                 .filter(|row| row.2.as_deref() == Some(role))
                 .count()
         };
-        assert_eq!(count("guardrail_pre"), 1, "what ran before the first call runs once");
+        assert_eq!(
+            count("guardrail_pre"),
+            1,
+            "what ran before the first call runs once"
+        );
         assert_eq!(
             count("guardrail_post"),
             usize::try_from(attempts).unwrap(),
@@ -712,8 +890,20 @@ async fn crash_leaves_attached_and_primary_uncertain_together() {
         rig.publish().await;
         let price = rig.stack.price;
         rig.attached.mount(vec![
-            draft(AttachedRole::GuardrailDuring, guardrail(), Phase::During, price, "0.001"),
-            draft(AttachedRole::GuardrailPost, guardrail(), Phase::Post, price, "0.001"),
+            draft(
+                AttachedRole::GuardrailDuring,
+                guardrail(),
+                Phase::During,
+                price,
+                "0.001",
+            ),
+            draft(
+                AttachedRole::GuardrailPost,
+                guardrail(),
+                Phase::Post,
+                price,
+                "0.001",
+            ),
         ]);
         rig.stub.pause.store(true, Ordering::SeqCst);
         let inbound = rig.inbound(chat("main"), &[]);
@@ -722,7 +912,7 @@ async fn crash_leaves_attached_and_primary_uncertain_together() {
         let task = tokio::spawn(async move { pipeline.run(inbound).await.map(|_| ()) });
         rig.stub.entered.notified().await;
         task.abort();
-        let _ = task.await;
+        assert!(task.await.unwrap_err().is_cancelled());
         let (_feed, health) = PgHealthFeed::channel();
         let stop = CancellationToken::new();
         let recovery = tokio::spawn(RecoveryLoop::run(
@@ -745,7 +935,8 @@ async fn crash_leaves_attached_and_primary_uncertain_together() {
             }
             assert!(
                 started.elapsed() < Duration::from_secs(15),
-                "the three operations did not become uncertain together: {:?}", brief(&rows)
+                "the three operations did not become uncertain together: {:?}",
+                brief(&rows)
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -841,12 +1032,26 @@ async fn rewrite_refused_by_budget_is_402_and_keeps_executed_attached_settled() 
             ),
             "{outcome:?}"
         );
-        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), calls, "nothing was sent");
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            calls,
+            "nothing was sent"
+        );
         let rows = ops(&rig, refused).await;
-        let pre = rows.iter().find(|row| row.2.as_deref() == Some("guardrail_pre")).unwrap();
-        assert_eq!((pre.4.as_str(), pre.5.as_deref()), ("settled", Some("proven_zero")));
+        let pre = rows
+            .iter()
+            .find(|row| row.2.as_deref() == Some("guardrail_pre"))
+            .unwrap();
+        assert_eq!(
+            (pre.4.as_str(), pre.5.as_deref()),
+            ("settled", Some("proven_zero"))
+        );
         assert_eq!(rows[0].4, "cancelled", "the main operation never ran");
-        assert_eq!(key_account(&rig).await.1, Decimal::ZERO, "nothing stays reserved");
+        assert_eq!(
+            key_account(&rig).await.1,
+            Decimal::ZERO,
+            "nothing stays reserved"
+        );
         rig.close().await;
     })
     .await;
@@ -874,8 +1079,11 @@ async fn metered_only_attached_is_recorded_but_not_added_to_budget_account() {
         );
         metered.charge = ChargePolicy::MeteredOnly;
         rig.attached.mount(vec![metered]);
-        rig.attached
-            .script(AttachedRole::RouterEmbedding, embedding_run(group, deployment, 500), None);
+        rig.attached.script(
+            AttachedRole::RouterEmbedding,
+            embedding_run(group, deployment, 500),
+            None,
+        );
         let (request, outcome) = call(&rig, chat("main")).await;
         outcome.unwrap();
         let primary = expected_cost(&rig);
@@ -915,34 +1123,48 @@ async fn attached_embedding_bills_to_embedding_group_not_primary_group() {
             price,
             "0.01",
         )]);
-        rig.attached
-            .script(AttachedRole::CacheEmbedding, embedding_run(group, deployment, 500), None);
+        rig.attached.script(
+            AttachedRole::CacheEmbedding,
+            embedding_run(group, deployment, 500),
+            None,
+        );
         let (request, outcome) = call(&rig, chat("main")).await;
         outcome.unwrap();
         let recorded = events(&rig, request).await;
         let by_resource: BTreeMap<uuid::Uuid, Decimal> =
             recorded.iter().map(|row| (row.8, row.6)).collect();
-        assert_eq!(by_resource[&to_uuid(main.ulid())], expected_cost(&rig).amount());
-        assert_eq!(by_resource[&to_uuid(group.ulid())], embedding_cost(&rig, 500).amount());
+        assert_eq!(
+            by_resource[&to_uuid(main.ulid())],
+            expected_cost(&rig).amount()
+        );
+        assert_eq!(
+            by_resource[&to_uuid(group.ulid())],
+            embedding_cost(&rig, 500).amount()
+        );
 
         let limited = LimitPolicy {
             budget: Some(monthly("100.00")),
             resource_budgets: BTreeMap::from([(ResourceRef::ModelGroup(group), monthly("0.0005"))]),
             ..LimitPolicy::default()
         };
-        sqlx::query("UPDATE api_keys SET limit_policy = $2 WHERE id = $1")
-            .bind(to_uuid(rig.stack.key.key.ulid()))
-            .bind(serde_json::to_value(&limited).unwrap())
-            .execute(rig.pg())
-            .await
-            .unwrap();
+        sqlx::query!(
+            "UPDATE api_keys SET limit_policy = $2 WHERE id = $1",
+            to_uuid(rig.stack.key.key.ulid()),
+            serde_json::to_value(&limited).unwrap()
+        )
+        .execute(rig.pg())
+        .await
+        .unwrap();
         rig.publish().await;
         let (refused, outcome) = call(&rig, chat("main")).await;
         let Err(AppError::Admission(AdmissionFailure::BudgetExceeded { scope })) = outcome else {
             panic!("the embedding group's own budget applies to its attached operation");
         };
         assert_eq!(scope.resource, Some(ResourceRef::ModelGroup(group)));
-        assert!(ops(&rig, refused).await.is_empty(), "the whole admission rolled back");
+        assert!(
+            ops(&rig, refused).await.is_empty(),
+            "the whole admission rolled back"
+        );
         rig.close().await;
     })
     .await;
@@ -967,22 +1189,48 @@ async fn cache_hit_settles_primary_zero_but_cache_embedding_attached_still_settl
                 price,
                 "0.01",
             ),
-            draft(AttachedRole::GuardrailPost, guardrail(), Phase::Post, price, "0.001"),
+            draft(
+                AttachedRole::GuardrailPost,
+                guardrail(),
+                Phase::Post,
+                price,
+                "0.001",
+            ),
         ]);
-        rig.attached
-            .script(AttachedRole::CacheEmbedding, embedding_run(group, deployment, 300), None);
+        rig.attached.script(
+            AttachedRole::CacheEmbedding,
+            embedding_run(group, deployment, 300),
+            None,
+        );
         rig.cache_reuse.store(true, Ordering::SeqCst);
         let (request, hit) = call(&rig, chat("main")).await;
         hit.unwrap();
-        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1, "served from the cache");
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            1,
+            "served from the cache"
+        );
         let recorded = events(&rig, request).await;
-        assert_eq!(recorded.len(), 2, "the main call and the embedding: {recorded:?}");
-        assert_eq!((recorded[0].1.as_str(), recorded[0].6, recorded[0].9), ("primary", Decimal::ZERO, true));
+        assert_eq!(
+            recorded.len(),
+            2,
+            "the main call and the embedding: {recorded:?}"
+        );
+        assert_eq!(
+            (recorded[0].1.as_str(), recorded[0].6, recorded[0].9),
+            ("primary", Decimal::ZERO, true)
+        );
         assert_eq!(recorded[1].2.as_deref(), Some("cache_embedding"));
         assert_eq!(recorded[1].6, embedding_cost(&rig, 300).amount());
         let rows = ops(&rig, request).await;
-        let post = rows.iter().find(|row| row.2.as_deref() == Some("guardrail_post")).unwrap();
-        assert_eq!(post.4, "cancelled", "never dispatched, so its reservation is released");
+        let post = rows
+            .iter()
+            .find(|row| row.2.as_deref() == Some("guardrail_post"))
+            .unwrap();
+        assert_eq!(
+            post.4, "cancelled",
+            "never dispatched, so its reservation is released"
+        );
         rig.close().await;
     })
     .await;
@@ -1013,17 +1261,21 @@ async fn request_level_aggregate_total_equals_sum_of_events() {
                 "0.01",
             ),
         ]);
-        rig.attached
-            .script(AttachedRole::RouterEmbedding, embedding_run(group, deployment, 200), None);
-        rig.attached
-            .script(AttachedRole::CacheEmbedding, embedding_run(group, deployment, 300), None);
+        rig.attached.script(
+            AttachedRole::RouterEmbedding,
+            embedding_run(group, deployment, 200),
+            None,
+        );
+        rig.attached.script(
+            AttachedRole::CacheEmbedding,
+            embedding_run(group, deployment, 300),
+            None,
+        );
         let (request, outcome) = call(&rig, chat("main")).await;
         outcome.unwrap();
         let recorded = events(&rig, request).await;
         assert_eq!(recorded.len(), 3);
-        let total = recorded
-            .iter()
-            .fold(Decimal::ZERO, |sum, row| sum + row.6);
+        let total = recorded.iter().fold(Decimal::ZERO, |sum, row| sum + row.6);
         let expected = expected_cost(&rig)
             .checked_add(embedding_cost(&rig, 200))
             .unwrap()
@@ -1038,4 +1290,67 @@ async fn request_level_aggregate_total_equals_sum_of_events() {
         rig.close().await;
     })
     .await;
+}
+
+#[test]
+fn no_attached_role_counts_as_a_user_request_and_dedicated_origins_are_kept() {
+    let price = some_price();
+    let phase_of = |role: AttachedRole| match role {
+        AttachedRole::GuardrailDuring => Phase::During,
+        AttachedRole::GuardrailPost | AttachedRole::GuardrailLogging => Phase::Post,
+        _ => Phase::Pre,
+    };
+    let roles = [
+        AttachedRole::GuardrailPre,
+        AttachedRole::GuardrailDuring,
+        AttachedRole::GuardrailPost,
+        AttachedRole::GuardrailLogging,
+        AttachedRole::RouterClassifier,
+        AttachedRole::RouterEmbedding,
+        AttachedRole::CacheEmbedding,
+        AttachedRole::ToolFilterEmbedding,
+        AttachedRole::Compaction,
+        AttachedRole::RagEmbedding,
+        AttachedRole::RagRerank,
+        AttachedRole::RagVectorSearch,
+    ];
+    let drafts = roles
+        .iter()
+        .map(|role| draft(*role, guardrail(), phase_of(*role), price, "0"))
+        .collect();
+    let plan = AttachedPlan::freeze(drafts).unwrap();
+    let ops = expand(&plan, &main_op(price));
+    assert_eq!(ops.len(), roles.len());
+    for op in &ops {
+        assert_ne!(
+            op.origin,
+            UsageOrigin::User,
+            "{:?} must not count as a request",
+            op.role
+        );
+    }
+    let origin_of = |role: AttachedRole| {
+        ops.iter()
+            .find(|op| op.role == OperationRole::Attached(role))
+            .map(|op| op.origin)
+    };
+    assert_eq!(
+        origin_of(AttachedRole::RouterClassifier),
+        Some(UsageOrigin::RouterClassifier)
+    );
+    assert_eq!(
+        origin_of(AttachedRole::RouterEmbedding),
+        Some(UsageOrigin::RouterEmbedding)
+    );
+    assert_eq!(
+        origin_of(AttachedRole::Compaction),
+        Some(UsageOrigin::Compaction)
+    );
+    for role in [
+        AttachedRole::RagEmbedding,
+        AttachedRole::RagRerank,
+        AttachedRole::RagVectorSearch,
+    ] {
+        assert_eq!(origin_of(role), Some(UsageOrigin::RagSubcall));
+    }
 }
