@@ -47,6 +47,8 @@ pub enum Behavior {
         ids: Vec<String>,
         delay: Duration,
     },
+    /// The status with an AWS JSON-protocol `x-amzn-errortype` header.
+    AwsError(u16, String),
     /// Answers 200, then cuts the connection before the body is complete.
     Disconnect,
     /// A 3xx answer pointing at `Location`.
@@ -301,6 +303,13 @@ async fn respond(behavior: Behavior, request: &Received) -> Response {
             } else {
                 answer(200, None, String::new())
             }
+        }
+        Behavior::AwsError(status, kind) => {
+            let mut response = answer(status, None, String::new());
+            if let Ok(value) = HeaderValue::from_str(&kind) {
+                response.headers_mut().insert("x-amzn-errortype", value);
+            }
+            response
         }
         Behavior::Disconnect => cut_connection(),
         Behavior::Redirect(status, location) => redirect(status, &location),

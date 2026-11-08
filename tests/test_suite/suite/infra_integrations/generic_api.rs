@@ -1268,6 +1268,9 @@ fn the_generated_registry_builds_every_registered_driver() {
                 kind,
                 IntegrationKind::GenericApi
                     | IntegrationKind::Otel
+                    | IntegrationKind::S3V2
+                    | IntegrationKind::AwsSqs
+                    | IntegrationKind::Dynamodb
             ),
             "{kind:?}"
         );

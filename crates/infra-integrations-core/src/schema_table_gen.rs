@@ -3,7 +3,7 @@
 
 use litellm_domain::integrations::IntegrationKind;
 
-pub(crate) const SCHEMAS: [(IntegrationKind, &str); 5] = [
+pub(crate) const SCHEMAS: [(IntegrationKind, &str); 8] = [
     (
         IntegrationKind::GenericApi,
         include_str!("../schemas/generic_api.schema.json"),
@@ -23,5 +23,17 @@ pub(crate) const SCHEMAS: [(IntegrationKind, &str); 5] = [
     (
         IntegrationKind::Otel,
         include_str!("../schemas/otel.schema.json"),
+    ),
+    (
+        IntegrationKind::S3V2,
+        include_str!("../schemas/s3_v2.schema.json"),
+    ),
+    (
+        IntegrationKind::AwsSqs,
+        include_str!("../schemas/aws_sqs.schema.json"),
+    ),
+    (
+        IntegrationKind::Dynamodb,
+        include_str!("../schemas/dynamodb.schema.json"),
     ),
 ];

@@ -65,6 +65,9 @@ fn undriven(text: &str) -> String {
         .replace("driver = \"generic_api::GenericApiDriver\"\n", "")
         .replace("crate = \"infra-integrations-tracing\"\n", "")
         .replace("driver = \"otlp::OtlpDriver\"\n", "")
+        .replace("driver = \"s3::S3Driver\"\n", "")
+        .replace("driver = \"sqs::SqsDriver\"\n", "")
+        .replace("driver = \"dynamodb::DynamoDbDriver\"\n", "")
 }
 
 fn rejection(src: &str) -> String {

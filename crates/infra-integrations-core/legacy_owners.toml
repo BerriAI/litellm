@@ -20,8 +20,8 @@ names = [
 kind = "elsewhere"
 to = "infra-integrations-sinks"
 names = [
-  "aws_sqs", "azure_sentinel", "clickhouse", "datadog", "datadog_metrics", "dynamodb",
-  "pointfive", "s3", "s3_v2", "sqs", "supabase", "zerobus",
+  "azure_sentinel", "clickhouse", "datadog", "datadog_metrics",
+  "pointfive", "supabase", "zerobus",
 ]
 
 [[owner]]
