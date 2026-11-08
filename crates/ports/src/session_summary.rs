@@ -74,7 +74,7 @@ impl SessionKey {
             hasher.update(part);
         }
         let digest = hasher.finalize();
-        hex::encode(&digest[..DIGEST_BYTES])
+        hex::encode(digest.iter().copied().take(DIGEST_BYTES).collect::<Vec<u8>>())
     }
 }
 
