@@ -13,8 +13,8 @@ use litellm_infra_providers_openai::{Flavor, OpenAiAdapter};
 use litellm_ports::passthrough::{FaultKind, UpstreamFault};
 use litellm_ports::provider::{
     BatchesProvider, CancelAck, DeleteOutcome, FilesProvider, FineTuningProvider, JobPoll,
-    JobTerminal, ProviderJobRef, ProviderResourceRef, ResolvedCredentials, TrainingReport, Upload,
-    VectorStoresProvider,
+    JobTerminal, Provider, ProviderJobRef, ProviderResourceRef, ResolvedCredentials,
+    TrainingReport, Upload, VectorStoresProvider,
 };
 use litellm_protocol::{batches, files, fine_tuning, vector_stores};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
@@ -661,4 +661,21 @@ async fn vector_store_files_are_addressed_below_their_store() {
     assert_eq!(requests[0].path, "/v1/vector_stores/vs_1/files");
     assert_eq!(requests[1].path, "/v1/vector_stores/vs_1/files/file-1");
     assert_eq!(requests[1].method, "DELETE");
+}
+
+#[tokio::test]
+async fn proven_zero_statuses_declared_per_family() {
+    for (flavor, provider, prefix) in [
+        (Flavor::OpenAi, "openai", "/v1"),
+        (Flavor::Azure, "azure", ""),
+    ] {
+        let rig = Rig::flavored(flavor, provider, prefix, DeploymentParams::default()).await;
+        let zero = Provider::proven_zero_statuses(&rig.adapter, &rig.target.view());
+        for status in [400, 401, 403, 404, 409, 422, 429] {
+            assert!(zero.contains(&status), "{provider} {status}");
+        }
+        for status in [408, 500, 502, 503, 504, 529] {
+            assert!(!zero.contains(&status), "{provider} {status}");
+        }
+    }
 }
