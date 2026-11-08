@@ -56,6 +56,13 @@ use crate::router::{RoutingControls, group_deployments, group_row};
 use litellm_domain::responses::background::is_generating;
 use litellm_ports::billing::EventMeta;
 
+/// Where a call's request comes from: the JSON the client sent, or a request the edge built
+/// itself (a multipart upload).
+pub(super) enum Source<R> {
+    Json(Value),
+    Typed(R),
+}
+
 /// The request-level fallback lists, resolved to group ids.
 #[derive(Debug, Clone, Default)]
 pub(super) struct RequestFallbacks {
@@ -184,11 +191,29 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// upstream call starts abandons it; once dispatched, the call is carried to its settlement
     /// whatever the client does (§8.4: the upstream bills the full generation).
     pub async fn run(&self, inbound: Inbound) -> Result<CallResponse<E>, AppError> {
+        self.run_source(inbound, None).await
+    }
+
+    /// [`CallPipeline::run`] for a request the edge already holds as a typed value (a multipart
+    /// upload, whose bytes have no JSON form). The inbound body carries only the controls.
+    pub async fn run_staged(
+        &self,
+        inbound: Inbound,
+        request: E::Req,
+    ) -> Result<CallResponse<E>, AppError> {
+        self.run_source(inbound, Some(request)).await
+    }
+
+    async fn run_source(
+        &self,
+        inbound: Inbound,
+        staged: Option<E::Req>,
+    ) -> Result<CallResponse<E>, AppError> {
         let started = Instant::now();
         let span = tracing::info_span!("request", request_id = %inbound.request_id);
         let mut seen = Observed::default();
         let result = self
-            .execute(inbound, started, &mut seen)
+            .execute(inbound, staged, started, &mut seen)
             .instrument(span)
             .await;
         self.record(&seen, &result, started);
@@ -239,6 +264,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     async fn execute(
         &self,
         inbound: Inbound,
+        staged: Option<E::Req>,
         started: Instant,
         seen: &mut Observed,
     ) -> Result<CallResponse<E>, AppError> {
@@ -249,20 +275,26 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .await?;
         let (mut body, controls) = self.parse_body(&inbound)?;
         svc.admission.gate(&principal, self.shape).await?;
-        let provenance = unwrap_request(&*svc.sealer, principal.team, &mut body);
+        let (source, domain, invalid_values) = match staged {
+            Some(request) => (Source::Typed(request), None, 0),
+            None => {
+                let provenance = unwrap_request(&*svc.sealer, principal.team, &mut body);
+                (Source::Json(body), provenance.domain, provenance.invalid)
+            }
+        };
         let (frozen, row) = self
             .freeze(
                 (inbound.request_id, &inbound.cancel),
                 started,
                 principal,
-                body,
+                source,
                 controls,
-                provenance.domain,
+                domain,
             )
             .await?;
         seen.labels = Some(self.labels(&row, "none"));
         seen.spent = Arc::clone(&frozen.spent);
-        (0..provenance.invalid).for_each(|_| {
+        (0..invalid_values).for_each(|_| {
             svc.metrics
                 .routing(&self.labels(&row, "none"), RoutingEvent::ProvenanceInvalid);
         });
@@ -306,14 +338,17 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         origin: (RequestId, &CancellationToken),
         started: Instant,
         principal: Arc<Principal>,
-        body: Value,
+        source: Source<E::Req>,
         controls: RequestControls,
         continuity: Option<ContinuityDomain>,
     ) -> Result<(Frozen<E>, ModelGroupRow), AppError> {
         let svc = &*self.svc;
         let snapshot = svc.snapshot.load();
-        let mut req: E::Req = serde_json::from_value(body)
-            .map_err(|_| invalid("the request does not match the endpoint's schema"))?;
+        let mut req: E::Req = match source {
+            Source::Json(body) => serde_json::from_value(body)
+                .map_err(|_| invalid("the request does not match the endpoint's schema"))?,
+            Source::Typed(request) => request,
+        };
         E::check(&req, &svc.cfg).map_err(|reason| AppError::InvalidRequest { reason })?;
         let requested = match resolve_requested_model(&snapshot, &principal, E::model(&req)) {
             Resolution::Resolved(resolved) => resolved,

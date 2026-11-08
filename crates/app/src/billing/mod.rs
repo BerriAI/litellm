@@ -237,6 +237,18 @@ pub fn settle_item_partial(
 ) -> Result<SettleItem, BillingError> {
     let usage = partial_usage(&e, admitted_prompt)
         .map_err(|_| BillingError::InvalidBatch("the partial evidence overflows"))?;
+    settle_item_partial_usage(op, e, usage, detail, pricing)
+}
+
+/// [`settle_item_partial`] for an endpoint whose cut call settles on units of its own (delivered
+/// images, the characters of a text): `usage` is what the endpoint derived from the evidence.
+pub fn settle_item_partial_usage(
+    op: OperationId,
+    e: PartialEvidence,
+    usage: Usage,
+    detail: UsageDetail,
+    pricing: &Pricing<'_>,
+) -> Result<SettleItem, BillingError> {
     let detail = with_usage(detail, usage)?;
     let cost = price(&detail, pricing)?;
     let evidence =

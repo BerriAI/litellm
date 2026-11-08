@@ -37,7 +37,7 @@ use super::pipeline::{CallPipeline, Frozen, Observed, plugin_error};
 use super::settle::{Admitted, failed_item, llm_detail, settle_with_retries, tokens_of};
 use super::{CallEndpoint, CallResponse, ResponseBody};
 use crate::admission::Ticket;
-use crate::billing::{settle_item_mock, settle_item_partial};
+use crate::billing::{settle_item_mock, settle_item_partial_usage};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::plugins::PluginChain;
@@ -227,7 +227,16 @@ pub fn post_commit_error_frames(protocol: Protocol, e: &AppError) -> Vec<Bytes> 
         | Protocol::TextCompletion
         | Protocol::Interactions
         | Protocol::A2a
-        | Protocol::Embeddings => (
+        | Protocol::Embeddings
+        | Protocol::ImageGeneration
+        | Protocol::ImageEdit
+        | Protocol::ImageVariation
+        | Protocol::Transcription
+        | Protocol::Translation
+        | Protocol::Speech
+        | Protocol::Moderations
+        | Protocol::Rerank
+        | Protocol::Ocr => (
             None,
             json!({
                 "error": {
@@ -364,6 +373,7 @@ pub(super) struct Feed<E: CallEndpoint> {
     client_usage: bool,
     pub(super) usage: Option<Usage>,
     pub(super) text: String,
+    pub(super) units: u64,
     pub(super) observed_input: Option<u64>,
     ended: bool,
 }
@@ -387,6 +397,7 @@ impl<E: CallEndpoint> Feed<E> {
             client_usage,
             usage: None,
             text: String::new(),
+            units: 0,
             observed_input: None,
             ended: false,
         }
@@ -446,9 +457,10 @@ impl<E: CallEndpoint> Feed<E> {
     }
 
     fn account(&mut self, chunks: &[E::Chunk]) {
-        chunks
-            .iter()
-            .for_each(|chunk| E::generated_text(chunk, &mut self.text));
+        chunks.iter().for_each(|chunk| {
+            E::generated_text(chunk, &mut self.text);
+            self.units = self.units.saturating_add(E::forwarded_units(chunk));
+        });
     }
 
     /// Reads the upstream up to the commit point: the chunks that open the client's stream, or
@@ -1085,7 +1097,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }
             End::Cut(cut) => cut,
         };
-        let forwarded = self.count_text(std::mem::take(&mut run.feed.text)).await;
+        let forwarded = if E::UNIT_BILLED {
+            run.feed.units
+        } else {
+            self.count_text(std::mem::take(&mut run.feed.text)).await
+        };
         let evidence = |reason| run.feed.evidence(forwarded, reason);
         match cut {
             Cut::Failed(error) => StreamOutcome::UpstreamFailedAfterCommit {
@@ -1459,12 +1475,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 usage.clone(),
             ),
             Ending::Partial(evidence) => {
-                let usage = partial_usage(evidence, f.input.uncached)
-                    .map_err(|_| AppError::Internal("the partial evidence overflows"))?;
-                let item = settle_item_partial(
+                let usage = match E::partial_usage(&f.req, evidence, f.input.uncached) {
+                    Some(usage) => usage,
+                    None => partial_usage(evidence, f.input.uncached)
+                        .map_err(|_| AppError::Internal("the partial evidence overflows"))?,
+                };
+                let item = settle_item_partial_usage(
                     admitted.op,
                     *evidence,
-                    f.input.uncached,
+                    usage.clone(),
                     detail(usage.clone()),
                     &pricing.view(),
                 )

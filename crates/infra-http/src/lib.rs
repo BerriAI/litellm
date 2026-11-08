@@ -6,6 +6,7 @@
 //! every address the host resolves to, and the connection is made only to the checked addresses.
 
 mod client;
+mod documents;
 mod error;
 pub mod k8s;
 pub mod multipart;
@@ -20,6 +21,7 @@ pub use client::{
     ClientIdentity, ClientTimeouts, Egress, HttpClients, HttpConfig, OrgHostnameTargets,
     OutboundClient, OutboundResponse, PoolKey, TlsProfile,
 };
+pub use documents::HttpDocumentFetcher;
 pub use error::{HttpError, PolicyViolation};
 pub use policy::UrlPolicy;
 pub use resolver::{Lookup, NameResolver, SystemResolver};

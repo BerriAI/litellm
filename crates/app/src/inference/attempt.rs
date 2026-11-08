@@ -64,6 +64,15 @@ fn gen_ai_operation(protocol: Protocol) -> &'static str {
         Protocol::GenerateContent => "generate_content",
         Protocol::A2a => "invoke_agent",
         Protocol::Embeddings => "embeddings",
+        Protocol::ImageGeneration => "image_generation",
+        Protocol::ImageEdit => "image_edit",
+        Protocol::ImageVariation => "image_variation",
+        Protocol::Transcription => "transcription",
+        Protocol::Translation => "translation",
+        Protocol::Speech => "speech",
+        Protocol::Moderations => "moderations",
+        Protocol::Rerank => "rerank",
+        Protocol::Ocr => "ocr",
     }
 }
 

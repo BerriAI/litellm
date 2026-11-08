@@ -19,6 +19,7 @@ pub mod jobs;
 pub mod keys;
 pub mod license;
 pub mod limits;
+pub mod media;
 pub mod models;
 pub mod ops;
 pub mod partitions;

@@ -1575,7 +1575,10 @@ impl OllamaAdapter {
             FrozenBody::Embeddings(_) => return Ok(0),
             FrozenBody::Chat(body) => smaller(body.max_completion_tokens, body.max_tokens),
             FrozenBody::Completions(body) => body.max_tokens,
-            FrozenBody::Messages(_) | FrozenBody::Responses(_) | FrozenBody::GenerateContent(_) => {
+            FrozenBody::Messages(_)
+            | FrozenBody::Responses(_)
+            | FrozenBody::GenerateContent(_)
+            | FrozenBody::Media(_) => {
                 return Err(fail("output_text", "protocol_not_served"));
             }
         };

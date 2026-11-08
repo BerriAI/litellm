@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::config::DeploymentRow;
+use crate::media::MediaBody;
 use crate::session::RealtimeProvider;
 
 /// An API surface a provider can serve natively.
@@ -44,10 +45,19 @@ pub enum Protocol {
     Interactions,
     A2a,
     Embeddings,
+    ImageGeneration,
+    ImageEdit,
+    ImageVariation,
+    Transcription,
+    Translation,
+    Speech,
+    Moderations,
+    Rerank,
+    Ocr,
 }
 
 impl Protocol {
-    pub const ALL: [Protocol; 8] = [
+    pub const ALL: [Protocol; 17] = [
         Protocol::Chat,
         Protocol::Messages,
         Protocol::Responses,
@@ -56,21 +66,30 @@ impl Protocol {
         Protocol::Interactions,
         Protocol::A2a,
         Protocol::Embeddings,
+        Protocol::ImageGeneration,
+        Protocol::ImageEdit,
+        Protocol::ImageVariation,
+        Protocol::Transcription,
+        Protocol::Translation,
+        Protocol::Speech,
+        Protocol::Moderations,
+        Protocol::Rerank,
+        Protocol::Ocr,
     ];
 
-    fn bit(self) -> u8 {
-        1 << (self as u8)
+    fn bit(self) -> u32 {
+        1 << (self as u32)
     }
 }
 
 const _: () = assert!(
-    Protocol::ALL.len() <= u8::BITS as usize,
+    Protocol::ALL.len() <= u32::BITS as usize,
     "ProtocolSet is one bit per protocol"
 );
 
 /// A set of protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct ProtocolSet(u8);
+pub struct ProtocolSet(u32);
 
 impl ProtocolSet {
     pub const EMPTY: ProtocolSet = ProtocolSet(0);
@@ -222,6 +241,7 @@ pub enum FrozenBody {
     Embeddings(embeddings::Request),
     Responses(responses::Request),
     GenerateContent(generate_content::Invocation),
+    Media(MediaBody),
 }
 
 impl FrozenBody {
@@ -233,6 +253,7 @@ impl FrozenBody {
             FrozenBody::Embeddings(_) => Protocol::Embeddings,
             FrozenBody::Responses(_) => Protocol::Responses,
             FrozenBody::GenerateContent(_) => Protocol::GenerateContent,
+            FrozenBody::Media(body) => body.protocol(),
         }
     }
 }
@@ -555,7 +576,8 @@ pub struct Upload<T> {
 }
 
 /// A content event of an image stream.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(untagged)]
 pub enum ImageStreamEvent {
     Partial(images::PartialImageEvent),
     Completed(images::CompletedEvent),
