@@ -307,7 +307,7 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | `e2e::recorded::bedrock::claude_thinking_continues_on_bedrock` | 样本 `replay/bedrock/chat/non_stream/claude_thinking_*`，含 `request-2.json` 与两次 exchange | 与 Task 41 共用，thinking 签名原样回传 |
 | 响应与流解析 | 现用 AWS 官方文档字段清单构造的夹具（2026-11-06 核对，doc example, not recorded） | 录制到位后替换或确认 |
 | 凭证 | G16 的 bedrock 项：AWS 访问密钥或 Bedrock API key，及一个可调用 Claude 与 Nova 的区域 | 录制期使用专用凭证 |
-| 生产 SigV4 凭证装配 | server 的 `ProductionCredentials` 目前只接 Bedrock API key（bearer）。`Aws` 载荷（静态密钥、assume role）到 `AwsAuth` 的装配与缓存未接 | 适配器已提供 `BedrockAdapter::sigv4_credentials(Arc<AwsAuth>)`，装配留给 server 接线任务 |
+| 生产 SigV4 凭证装配 | 已在 Task 36b 接线，见第 15 节 | `ProductionCredentials` 把 `Aws` 载荷装配为 `AwsAuth`（缓存于 `CloudIdentities`） |
 
 ## 11. P3 Task 39 登记（compat 样板组响应方向）
 
@@ -337,7 +337,7 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | `e2e::recorded::cohere::cohere_embeddings_split_at_96` | 样本 `replay/cohere/emb/non_stream/` | 录制的每次调用不超过 96 条文本，适配器 `max_batch = 96` |
 | `e2e::recorded::cohere::{live_chat_citations_and_billed_units,live_embeddings_at_the_limit}` | `LITELLM_TEST_COHERE_API_KEY`、`LITELLM_TEST_COHERE_MODEL`、`LITELLM_TEST_COHERE_EMBED_MODEL` | 真实 cohere v2，核对 annotations、billed_units 与 96 条上限 |
 | 响应与流解析 | 官方文档字段清单构造的夹具（2026-11-06 核对，doc example, not recorded） | cohere 的 message-end 是否带 usage、message-start 与 content-start 的载荷，文档未写，待录制确认 |
-| Azure AD 的服务端凭证装配 | azure_ai 的"无凭证平台级 deployment"走宿主默认链（`AzureAiAdapter::host_credentials`），组织私有 deployment 缺凭证时拒绝 | `AzureClientSecret` 载荷到 `AzureAuth` 的装配留给 Task 36b |
+| Azure AD 的服务端凭证装配 | 已在 Task 36b 接线，见第 15 节 | `AzureClientSecret` 载荷装配为 `AzureAuth` 并取 Cognitive Services 令牌 |
 | cohere 错误 498 与 gpt-5 类 Foundry 模型的 `max_completion_tokens` | 录制批次 | 498 现按 BadRequest，gpt-5 类现统一改名为 `max_tokens`，待录制核实 |
 
 ## 13. P3 Task 40b 登记（桥接器 b6 到 b10 的响应与流方向）
@@ -369,3 +369,14 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | 响应与流解析 | 官方文档字段清单构造的夹具（2026-11-07 核对，doc example, not recorded） | 录制到位后替换或确认 |
 | `thinking_blocks.signature` 回传 | 需 Anthropic 与 Bedrock 录制 | B1 返回给 chat 客户端的 signature 由连续性包装层封装，同族回放需 Task 41 |
 | B2 `reasoning_items` 扩展字段 | OpenAI 加密 reasoning 录制 | 扩展字段名为网关约定，客户端回传后由 B2 请求方向还原为 reasoning item |
+
+## 15. P3 Task 36b 登记（云凭证生产装配：AWS SigV4 与 assume role、Azure AD）
+
+代码与用例已写全。缺凭证时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| `infra_cloud_auth::identity::an_assumed_role_identity_signs_sts_get_caller_identity` | `LITELLM_TEST_AWS_REGION`、`LITELLM_TEST_AWS_ACCESS_KEY_ID`、`LITELLM_TEST_AWS_SECRET_ACCESS_KEY`、`LITELLM_TEST_AWS_ROLE_ARN` | 静态密钥加 assume role，真实 STS 接受签名且调用身份为 `assumed-role`，本地用例只能证明身份的构造与缓存键 |
+| `infra_cloud_auth::identity::an_azure_principal_identity_fetches_a_cognitive_services_token` | `LITELLM_TEST_AZURE_TENANT_ID`、`..._CLIENT_ID`、`..._CLIENT_SECRET` | 真实 Entra ID 对服务主体签发 Cognitive Services 令牌 |
+| 真实 bedrock 调用中 `Aws` 载荷签名被接受 | G16 的 bedrock 项 | 回环上游只证明签名使用了哪一组密钥，不证明 Bedrock 接受 |
+| 真实 Azure OpenAI 与 Azure AI 经 `AzureClientSecret` 令牌调用 | G16 的 azure 项 | 令牌主机白名单由适配器用例覆盖，真实资源接受令牌无替代 |

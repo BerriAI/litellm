@@ -31,6 +31,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use ulid::Ulid;
 
+mod cloud_credentials;
+
 use super::config::check_config;
 use super::{Fixture, STARTUP, is_step, set, str_field};
 
@@ -332,6 +334,18 @@ impl Gateway {
         policy: Option<LimitPolicy>,
         tune: fn(&mut toml::Table),
     ) -> Gateway {
+        let seed = seed_text(upstream_base, upstream_model);
+        Gateway::open_seeded(case, &seed, policy, tune).await
+    }
+
+    /// Starts a server over a fresh database seeded with `seed`, which must define the group
+    /// `chat-main`.
+    pub(crate) async fn open_seeded(
+        case: &str,
+        seed_text: &str,
+        policy: Option<LimitPolicy>,
+        tune: fn(&mut toml::Table),
+    ) -> Gateway {
         let fx = Fixture::new(case);
         let pool = fx.db.pool().await.unwrap();
         let key = test_key();
@@ -349,7 +363,7 @@ impl Gateway {
             .unwrap();
         }
         let seed = dist_dir(&format!("{case}_seed")).unwrap().join("seed.toml");
-        std::fs::write(&seed, seed_text(upstream_base, upstream_model)).unwrap();
+        std::fs::write(&seed, seed_text).unwrap();
         let mut config = fx.config();
         set(&mut config, "seed.path", text(seed.to_str().unwrap()));
         set(
