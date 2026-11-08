@@ -4,9 +4,12 @@
 //! on the OpenAI wire.
 
 mod adapter;
+mod assistants;
 mod audio;
 mod batches;
 mod bound;
+mod containers;
+mod evals;
 mod files;
 mod fine_tuning;
 mod images;
