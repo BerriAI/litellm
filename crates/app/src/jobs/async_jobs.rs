@@ -774,12 +774,7 @@ impl AsyncJobService {
             admission,
         } = c;
         let (owner, key) = owner_of(principal)?;
-        let allowed = group_deployments(&self.snapshot.load(), principal, group)
-            .iter()
-            .any(|row| row.id == deployment.id);
-        if !allowed {
-            return Err(AppError::ModelNotFound);
-        }
+        authorize_deployment(&self.snapshot.load(), principal, group, deployment.id)?;
         let op_key = OperationKey {
             request_id,
             attempt_index: 0,
