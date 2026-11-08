@@ -15,6 +15,9 @@ pub fn build_driver(
         IntegrationKind::GenericApi => Some(Arc::new(
             litellm_infra_integrations_sinks::generic_api::GenericApiDriver::new(deps),
         )),
+        IntegrationKind::Otel => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::OtlpDriver::new(deps),
+        )),
         _ => None,
     }
 }

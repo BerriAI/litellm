@@ -3,7 +3,7 @@
 
 use litellm_domain::integrations::IntegrationKind;
 
-pub(crate) const SCHEMAS: [(IntegrationKind, &str); 4] = [
+pub(crate) const SCHEMAS: [(IntegrationKind, &str); 5] = [
     (
         IntegrationKind::GenericApi,
         include_str!("../schemas/generic_api.schema.json"),
@@ -19,5 +19,9 @@ pub(crate) const SCHEMAS: [(IntegrationKind, &str); 4] = [
     (
         IntegrationKind::GcsPubsub,
         include_str!("../schemas/gcs_pubsub.schema.json"),
+    ),
+    (
+        IntegrationKind::Otel,
+        include_str!("../schemas/otel.schema.json"),
     ),
 ];

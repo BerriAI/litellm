@@ -63,6 +63,8 @@ fn with_block(extra: &str) -> String {
 fn undriven(text: &str) -> String {
     text.replace("crate = \"infra-integrations-sinks\"\n", "")
         .replace("driver = \"generic_api::GenericApiDriver\"\n", "")
+        .replace("crate = \"infra-integrations-tracing\"\n", "")
+        .replace("driver = \"otlp::OtlpDriver\"\n", "")
 }
 
 fn rejection(src: &str) -> String {

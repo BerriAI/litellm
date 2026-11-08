@@ -5,6 +5,7 @@
 //! request signing. Driver families depend on this crate and never on each other.
 
 pub mod classify;
+pub mod destination;
 pub mod egress;
 pub mod schema;
 pub mod sink;

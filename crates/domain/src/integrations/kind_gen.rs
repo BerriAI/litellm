@@ -9,6 +9,7 @@ pub enum IntegrationKind {
     GcsBucket,
     AzureBlob,
     GcsPubsub,
+    Otel,
 }
 
 persisted_names!(IntegrationKind, id, {
@@ -16,6 +17,7 @@ persisted_names!(IntegrationKind, id, {
     GcsBucket => "gcs_bucket",
     AzureBlob => "azure_blob",
     GcsPubsub => "gcs_pubsub",
+    Otel => "otel",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -43,11 +45,12 @@ pub enum LegacyTarget {
 }
 
 impl IntegrationKind {
-    pub const ALL: [IntegrationKind; 4] = [
+    pub const ALL: [IntegrationKind; 5] = [
         IntegrationKind::GenericApi,
         IntegrationKind::GcsBucket,
         IntegrationKind::AzureBlob,
         IntegrationKind::GcsPubsub,
+        IntegrationKind::Otel,
     ];
 
     /// The kinds a license feature controls.
@@ -63,6 +66,7 @@ impl IntegrationKind {
             IntegrationKind::GcsBucket => &[],
             IntegrationKind::AzureBlob => &[],
             IntegrationKind::GcsPubsub => &[],
+            IntegrationKind::Otel => &["opentelemetry"],
         }
     }
 
@@ -72,6 +76,7 @@ impl IntegrationKind {
             IntegrationKind::GcsBucket => IntegrationFamily::Sinks,
             IntegrationKind::AzureBlob => IntegrationFamily::Sinks,
             IntegrationKind::GcsPubsub => IntegrationFamily::Sinks,
+            IntegrationKind::Otel => IntegrationFamily::Tracing,
         }
     }
 
@@ -83,6 +88,7 @@ impl IntegrationKind {
             IntegrationKind::GcsBucket => Some(FeatureId::CallbackGcsBucket),
             IntegrationKind::AzureBlob => Some(FeatureId::CallbackAzureBlob),
             IntegrationKind::GcsPubsub => Some(FeatureId::CallbackGcsPubsub),
+            IntegrationKind::Otel => None,
         }
     }
 
@@ -92,6 +98,7 @@ impl IntegrationKind {
             IntegrationKind::GcsBucket => DeliveryMode::Event,
             IntegrationKind::AzureBlob => DeliveryMode::Event,
             IntegrationKind::GcsPubsub => DeliveryMode::Event,
+            IntegrationKind::Otel => DeliveryMode::Event,
         }
     }
 
@@ -102,6 +109,7 @@ impl IntegrationKind {
             "gcs_bucket" => Some(IntegrationKind::GcsBucket),
             "azure_blob" => Some(IntegrationKind::AzureBlob),
             "gcs_pubsub" => Some(IntegrationKind::GcsPubsub),
+            "otel" | "opentelemetry" => Some(IntegrationKind::Otel),
             _ => None,
         }
     }
@@ -120,6 +128,7 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         "gcs_bucket" => Some(LegacyTarget::Driver(IntegrationKind::GcsBucket)),
         "azure_blob" | "azure_storage" => Some(LegacyTarget::Driver(IntegrationKind::AzureBlob)),
         "gcs_pubsub" => Some(LegacyTarget::Driver(IntegrationKind::GcsPubsub)),
+        "opentelemetry" | "otel" => Some(LegacyTarget::Driver(IntegrationKind::Otel)),
         "agentops"
         | "argilla"
         | "arize"
@@ -141,9 +150,7 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         | "lunary"
         | "mlflow"
         | "newrelic"
-        | "opentelemetry"
         | "opik"
-        | "otel"
         | "posthog"
         | "promptlayer"
         | "signoz"
