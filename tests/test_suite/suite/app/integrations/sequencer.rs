@@ -328,6 +328,8 @@ impl ServiceMetrics for DepthRecorder {
     fn oversize_input(&self, _driver: &'static str) {}
 
     fn metric_series_folded(&self, _metric: &'static str) {}
+
+    fn session_summary_write_failed(&self) {}
 }
 
 /// One simulated gateway instance: its own pools, lock session and running scheduler.

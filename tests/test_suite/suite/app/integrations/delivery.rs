@@ -202,6 +202,8 @@ impl ServiceMetrics for Recorder {
     fn oversize_input(&self, _driver: &'static str) {}
 
     fn metric_series_folded(&self, _metric: &'static str) {}
+
+    fn session_summary_write_failed(&self) {}
 }
 
 pub(super) struct NoSecrets;
