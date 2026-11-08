@@ -421,6 +421,22 @@ async fn eval_run_canceled_and_cancelled_literals_both_settle_authoritative() {
         }
         assert_eq!(amounts[0], amounts[1], "both spellings settle the same");
 
+        for literal in ["canceled", "cancelled"] {
+            let silent = r.eval_run(&owner, &eval, inline_source(1)).await.unwrap();
+            locked(&r.stub.eval_polls).push_back(eval_run(literal, None));
+            r.drive(&silent.id).await;
+            assert_eq!(
+                r.row(&silent.id).await.state,
+                AsyncJobState::Finalizing,
+                "{literal}"
+            );
+            assert_eq!(
+                r.settled(&silent.id).await,
+                None,
+                "{literal} without usage is not proven zero"
+            );
+        }
+
         let unknown = r.eval_run(&owner, &eval, inline_source(1)).await.unwrap();
         locked(&r.stub.eval_polls).push_back(eval_run("mystery", Some((1000, 500))));
         r.drive(&unknown.id).await;
