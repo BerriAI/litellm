@@ -907,7 +907,7 @@ async fn a_failed_run_shows_no_provider_text_and_settles_on_its_usage() {
         assert_eq!(shown.status, "failed");
         no_provider_id(&shown);
         assert!(
-            shown.extra.get("last_error").is_some(),
+            shown.extra.contains_key("last_error"),
             "the failure is still reported"
         );
 

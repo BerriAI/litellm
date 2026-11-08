@@ -98,14 +98,16 @@ pub(crate) fn overloaded<C>() -> Step<C> {
     }))
 }
 
+type StagedBodies = Vec<(String, Vec<u8>)>;
+
 /// What the stub was asked, per family.
 #[derive(Default)]
 pub(crate) struct Seen {
     pub(crate) images: Vec<GenerateRequest>,
-    pub(crate) edits: Vec<(EditRequest, Vec<(String, Vec<u8>)>)>,
-    pub(crate) variations: Vec<(VariationRequest, Vec<(String, Vec<u8>)>)>,
-    pub(crate) transcriptions: Vec<(audio::TranscriptionRequest, Vec<(String, Vec<u8>)>)>,
-    pub(crate) translations: Vec<(audio::TranslationRequest, Vec<(String, Vec<u8>)>)>,
+    pub(crate) edits: Vec<(EditRequest, StagedBodies)>,
+    pub(crate) variations: Vec<(VariationRequest, StagedBodies)>,
+    pub(crate) transcriptions: Vec<(audio::TranscriptionRequest, StagedBodies)>,
+    pub(crate) translations: Vec<(audio::TranslationRequest, StagedBodies)>,
     pub(crate) speech: Vec<audio::SpeechRequest>,
     pub(crate) moderations: Vec<moderations::Request>,
     pub(crate) reranks: Vec<rerank::Request>,

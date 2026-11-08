@@ -38,7 +38,9 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Callback, ErrorResponse, Request, Response,
+};
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
@@ -85,12 +87,12 @@ pub(crate) struct WsUpstream {
     task: JoinHandle<()>,
 }
 
-async fn serve_one(state: Arc<WsState>, stream: TcpStream) {
-    state.connections.fetch_add(1, Ordering::SeqCst);
-    state.closed.store(false, Ordering::SeqCst);
-    let capture = Arc::clone(&state);
-    let callback =
-        move |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
+struct Capture(Arc<WsState>);
+
+impl Callback for Capture {
+    fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
+        let capture = self.0;
+        {
             capture
                 .handshakes
                 .lock()
@@ -123,7 +125,14 @@ async fn serve_one(state: Arc<WsState>, stream: TcpStream) {
                 }
                 None => Ok(response),
             }
-        };
+        }
+    }
+}
+
+async fn serve_one(state: Arc<WsState>, stream: TcpStream) {
+    state.connections.fetch_add(1, Ordering::SeqCst);
+    state.closed.store(false, Ordering::SeqCst);
+    let callback = Capture(Arc::clone(&state));
     let Ok(mut socket) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
         return;
     };
