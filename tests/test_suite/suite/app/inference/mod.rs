@@ -6,6 +6,7 @@ mod embeddings;
 pub(crate) mod gemini_native;
 mod hedge;
 pub(crate) mod images;
+mod interactions;
 mod metrics;
 mod mock_stream;
 mod moderations;

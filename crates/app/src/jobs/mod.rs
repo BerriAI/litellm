@@ -5,6 +5,7 @@ pub mod batches;
 pub mod executed_batch;
 pub mod fine_tuning;
 pub mod poll;
+pub mod runs;
 mod scheduler;
 pub mod video;
 

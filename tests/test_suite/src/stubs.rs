@@ -704,6 +704,15 @@ impl AssistantsProvider for StubRefusing {
         refuse!()
     }
 
+    fn submit_tool_outputs<'a>(
+        &'a self,
+        _: &'a ProviderResourceRef,
+        _: &'a ProviderJobRef,
+        _: Call<'a, assistants::SubmitToolOutputsRequest>,
+    ) -> ProviderFuture<'a, ProviderJobRef> {
+        refuse!()
+    }
+
     fn submit_run<'a>(
         &'a self,
         _: &'a ProviderResourceRef,

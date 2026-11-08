@@ -24,7 +24,7 @@ use serde_json::Value;
 use crate::error::{ErrorProtocol, ratelimit_headers};
 use crate::inference::{Http, detached, fail, read_managed_body, traced};
 
-const PREFIXES: [&str; 3] = ["/v1", "", "/openai/v1"];
+pub(crate) const PREFIXES: [&str; 3] = ["/v1", "", "/openai/v1"];
 const MODEL_HEADER: &str = "x-litellm-model";
 const MAX_SCHEMA_REASON: usize = 200;
 
@@ -89,7 +89,7 @@ pub(crate) fn routes<A: ApiAuthentication + 'static>() -> Router<Arc<Http<A>>> {
     })
 }
 
-fn leaked(prefix: &str, path: &str) -> &'static str {
+pub(crate) fn leaked(prefix: &str, path: &str) -> &'static str {
     Box::leak(format!("{prefix}{path}").into_boxed_str())
 }
 

@@ -241,6 +241,7 @@ pub enum FrozenBody {
     Embeddings(embeddings::Request),
     Responses(responses::Request),
     GenerateContent(generate_content::Invocation),
+    Interactions(interactions::CreateRequest),
     Media(MediaBody),
 }
 
@@ -253,6 +254,7 @@ impl FrozenBody {
             FrozenBody::Embeddings(_) => Protocol::Embeddings,
             FrozenBody::Responses(_) => Protocol::Responses,
             FrozenBody::GenerateContent(_) => Protocol::GenerateContent,
+            FrozenBody::Interactions(_) => Protocol::Interactions,
             FrozenBody::Media(body) => body.protocol(),
         }
     }
@@ -934,6 +936,15 @@ pub trait AssistantsProvider: Provider {
         &'a self,
         thread: &'a ProviderResourceRef,
         call: Call<'a, assistants::CreateRunRequest>,
+    ) -> ProviderFuture<'a, ProviderJobRef>;
+
+    /// Answers the tool calls a run stopped for (`requires_action`) and lets it continue; the
+    /// reference returned polls the continued run.
+    fn submit_tool_outputs<'a>(
+        &'a self,
+        thread: &'a ProviderResourceRef,
+        run: &'a ProviderJobRef,
+        call: Call<'a, assistants::SubmitToolOutputsRequest>,
     ) -> ProviderFuture<'a, ProviderJobRef>;
 
     fn poll_run<'a>(

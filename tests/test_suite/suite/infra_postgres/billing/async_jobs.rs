@@ -60,6 +60,8 @@ fn new_job(l: &Ledger, deployment: DeploymentId) -> NewAsyncJob {
         placement: vec![l.group],
         metadata: json!({}),
         provider_job_ref: SealedBytes::new(PROVIDER_REF.to_vec()),
+        parent: None,
+        binding: None,
         deadline_at: later(48),
         first_poll_in: Duration::ZERO,
     }

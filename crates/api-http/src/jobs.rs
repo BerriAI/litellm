@@ -16,18 +16,21 @@ use http::{HeaderMap, HeaderValue, StatusCode, header};
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::inference::InteractionsEndpoint;
 use litellm_app::jobs::async_jobs::decode_body;
 use litellm_app::jobs::batches::BatchesService;
 use litellm_app::jobs::fine_tuning::FineTuningService;
+use litellm_app::jobs::runs::{AssistantsRunsService, EvalRunsService, InteractionsService};
 use litellm_app::jobs::video::VideoService;
 use litellm_app::uploads::{BodyError, BodyStream};
 use litellm_domain::ids::RequestId;
-use litellm_protocol::batches;
+use litellm_protocol::{assistants, batches, interactions};
 use serde::Serialize;
 
 use crate::error::ErrorProtocol;
-use crate::inference::{Http, detached, fail, read_managed_body, traced};
+use crate::inference::{Http, detached, fail, read_managed_body, serve_call, traced};
 use crate::ops::json_response;
+use crate::resources::{PREFIXES, leaked};
 
 const BARE: [&str; 2] = ["/v1/batches", "/batches"];
 
@@ -185,6 +188,7 @@ pub fn attach_services(
     router.layer(Extension(fine_tuning)).layer(Extension(video))
 }
 
+#[derive(Clone, Copy)]
 enum Want {
     Nothing,
     Json,
@@ -497,4 +501,264 @@ fn video_content<A: ApiAuthentication + 'static>(
             serve(http, req, route, Want::Nothing, work)
         },
     )
+}
+
+/// Makes the eval run, assistants run and interactions services available to their routes of
+/// `router`.
+pub fn attach_runs(
+    router: Router,
+    evals: Arc<EvalRunsService>,
+    assistants: Arc<AssistantsRunsService>,
+    interactions: Arc<InteractionsService>,
+) -> Router {
+    router
+        .layer(Extension(evals))
+        .layer(Extension(assistants))
+        .layer(Extension(interactions))
+}
+
+type RunFn<S> = fn(
+    Arc<S>,
+    Arc<Principal>,
+    RequestId,
+    Vec<String>,
+    Input,
+) -> BoxFuture<'static, Result<Answer, AppError>>;
+
+fn on_item<A: ApiAuthentication + 'static, S: Send + Sync + 'static>(
+    route: &'static str,
+    want: Want,
+    run: RunFn<S>,
+) -> impl Fn(
+    State<Arc<Http<A>>>,
+    Extension<Arc<S>>,
+    Path<Vec<String>>,
+    Request,
+) -> BoxFuture<'static, Response>
++ Clone
++ Send
++ 'static {
+    move |State(http), Extension(svc), Path(params), req| {
+        let work: Work =
+            Box::new(move |principal, id, input| run(svc, principal, id, params, input));
+        Box::pin(serve(http, req, route, want, work))
+    }
+}
+
+const INTERACTIONS: &str = "/v1beta/interactions";
+const INTERACTION_ITEM: &str = "/v1beta/interactions/{id}";
+const INTERACTION_CANCEL: &str = "/v1beta/interactions/{id}/cancel";
+
+pub(crate) fn run_routes<A: ApiAuthentication + 'static>() -> Router<Arc<Http<A>>> {
+    let prefixed = PREFIXES.into_iter().fold(Router::new(), |router, prefix| {
+        router
+            .merge(eval_run_routes::<A>(prefix))
+            .merge(thread_run_routes::<A>(prefix))
+    });
+    prefixed
+        .route(INTERACTIONS, post(interactions_create::<A>))
+        .route(
+            INTERACTION_ITEM,
+            get(on_item::<A, InteractionsService>(
+                INTERACTION_ITEM,
+                Want::Nothing,
+                |svc, p, _, ids, _| {
+                    Box::pin(async move { answer(&svc.get(&p, first(&ids)?).await?) })
+                },
+            ))
+            .delete(on_item::<A, InteractionsService>(
+                INTERACTION_ITEM,
+                Want::Nothing,
+                |svc, p, _, ids, _| {
+                    Box::pin(async move {
+                        let id = first(&ids)?;
+                        svc.delete(&p, id).await?;
+                        answer(&serde_json::json!({
+                            "id": id, "object": "interaction.deleted", "deleted": true
+                        }))
+                    })
+                },
+            )),
+        )
+        .route(
+            INTERACTION_CANCEL,
+            post(on_item::<A, InteractionsService>(
+                INTERACTION_CANCEL,
+                Want::Nothing,
+                |svc, p, _, ids, _| {
+                    Box::pin(async move { answer(&svc.cancel(&p, first(&ids)?).await?) })
+                },
+            )),
+        )
+}
+
+fn first(ids: &[String]) -> Result<&str, AppError> {
+    ids.first()
+        .map(String::as_str)
+        .ok_or(AppError::Internal("a route lost its path parameter"))
+}
+
+fn second(ids: &[String]) -> Result<&str, AppError> {
+    ids.get(1)
+        .map(String::as_str)
+        .ok_or(AppError::Internal("a route lost its path parameter"))
+}
+
+fn eval_run_routes<A: ApiAuthentication + 'static>(prefix: &str) -> Router<Arc<Http<A>>> {
+    let runs = leaked(prefix, "/evals/{id}/runs");
+    let run = leaked(prefix, "/evals/{id}/runs/{run}");
+    Router::new()
+        .route(
+            runs,
+            post(on_item::<A, EvalRunsService>(
+                runs,
+                Want::Json,
+                |svc, p, request_id, ids, input| {
+                    Box::pin(async move {
+                        let body = decode_body(&json_input(input)?)?;
+                        answer(&svc.create(&p, request_id, first(&ids)?, body).await?)
+                    })
+                },
+            )),
+        )
+        .route(
+            run,
+            post(on_item::<A, EvalRunsService>(
+                run,
+                Want::Nothing,
+                |svc, p, _, ids, _| {
+                    Box::pin(
+                        async move { answer(&svc.cancel(&p, first(&ids)?, second(&ids)?).await?) },
+                    )
+                },
+            )),
+        )
+}
+
+fn thread_run_routes<A: ApiAuthentication + 'static>(prefix: &str) -> Router<Arc<Http<A>>> {
+    let runs = leaked(prefix, "/threads/{id}/runs");
+    let run = leaked(prefix, "/threads/{id}/runs/{run}");
+    let cancel = leaked(prefix, "/threads/{id}/runs/{run}/cancel");
+    let outputs = leaked(prefix, "/threads/{id}/runs/{run}/submit_tool_outputs");
+    Router::new()
+        .route(
+            runs,
+            post(on_item::<A, AssistantsRunsService>(
+                runs,
+                Want::Json,
+                |svc, p, request_id, ids, input| {
+                    Box::pin(async move {
+                        let body: assistants::CreateRunRequest = decode_body(&json_input(input)?)?;
+                        answer(&svc.create(&p, request_id, first(&ids)?, body).await?)
+                    })
+                },
+            )),
+        )
+        .route(
+            run,
+            get(on_item::<A, AssistantsRunsService>(
+                run,
+                Want::Nothing,
+                |svc, p, _, ids, _| {
+                    Box::pin(
+                        async move { answer(&svc.get(&p, first(&ids)?, second(&ids)?).await?) },
+                    )
+                },
+            )),
+        )
+        .route(
+            cancel,
+            post(on_item::<A, AssistantsRunsService>(
+                cancel,
+                Want::Nothing,
+                |svc, p, _, ids, _| {
+                    Box::pin(
+                        async move { answer(&svc.cancel(&p, first(&ids)?, second(&ids)?).await?) },
+                    )
+                },
+            )),
+        )
+        .route(
+            outputs,
+            post(on_item::<A, AssistantsRunsService>(
+                outputs,
+                Want::Json,
+                |svc, p, request_id, ids, input| {
+                    Box::pin(async move {
+                        let body: assistants::SubmitToolOutputsRequest =
+                            decode_body(&json_input(input)?)?;
+                        answer(
+                            &svc.submit_tool_outputs(
+                                &p,
+                                request_id,
+                                first(&ids)?,
+                                second(&ids)?,
+                                body,
+                            )
+                            .await?,
+                        )
+                    })
+                },
+            )),
+        )
+}
+
+#[derive(serde::Deserialize)]
+struct Peek {
+    background: Option<bool>,
+}
+
+async fn interactions_create<A: ApiAuthentication + 'static>(
+    State(http): State<Arc<Http<A>>>,
+    Extension(svc): Extension<Arc<InteractionsService>>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    traced(&http, &parts.headers, INTERACTIONS, |entry| async {
+        let Some(in_flight) = http.edge.drain.enter() else {
+            return fail(&AppError::ShuttingDown, ErrorProtocol::Google);
+        };
+        let principal = match http.authenticate(&parts, INTERACTIONS).await {
+            Ok(principal) => principal,
+            Err(error) => return fail(&error, ErrorProtocol::Google),
+        };
+        let raw = match read_managed_body(&http, &parts.headers, body).await {
+            Ok(bytes) => bytes,
+            Err(error) => return fail(&error, ErrorProtocol::Google),
+        };
+        let background = match decode_body::<Peek>(&raw) {
+            Ok(peek) => peek.background == Some(true),
+            Err(error) => return fail(&error, ErrorProtocol::Google),
+        };
+        if !background {
+            drop(in_flight);
+            return serve_call::<InteractionsEndpoint, A>(
+                &http,
+                entry,
+                ErrorProtocol::Google,
+                INTERACTIONS,
+                &parts,
+                Body::from(raw),
+            )
+            .await;
+        }
+        let request_id = entry.request_id();
+        let drain = Arc::clone(&http.edge.drain);
+        let finished = detached(&http.svc.tasks, async move {
+            let result = async {
+                let request: interactions::CreateRequest = decode_body(&raw)?;
+                json(&svc.create(&principal, request_id, request).await?)
+            }
+            .await;
+            drain.tally(result.as_ref().err());
+            let _in_flight = in_flight;
+            result
+        })
+        .await;
+        match finished {
+            Ok(Ok(value)) => json_response(StatusCode::OK, &value),
+            Ok(Err(error)) | Err(error) => fail(&error, ErrorProtocol::Google),
+        }
+    })
+    .await
 }

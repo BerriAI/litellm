@@ -46,6 +46,11 @@ pub struct NewAsyncJob {
     pub placement: Vec<ModelGroupId>,
     pub metadata: Value,
     pub provider_job_ref: SealedBytes,
+    /// The resource the job is a child of (an eval run under its eval), and the sealed provider
+    /// reference of the job's binding on `deployment` that makes the resource readable like
+    /// any other child.
+    pub parent: Option<ManagedId>,
+    pub binding: Option<SealedBytes>,
     pub deadline_at: Timestamp,
     /// The wait, from the database clock, before the first poll.
     pub first_poll_in: Duration,
