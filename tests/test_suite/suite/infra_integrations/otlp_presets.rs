@@ -690,6 +690,7 @@ async fn validate_rejects_bad_config_with_field_path() {
                 rows.push((missing, (*key).to_owned()));
             }
             for bad in [
+                json!(" padded"),
                 json!(""),
                 json!(7),
                 json!("line\nbreak"),
@@ -1334,6 +1335,70 @@ async fn agentops_exchanges_token_once_and_refreshes_before_expiry() {
         .collect();
     assert_ne!(used[0], used[1]);
     assert_eq!(used[1], used[2]);
+}
+
+#[tokio::test]
+async fn agentops_keeps_a_token_that_carries_no_expiry_until_the_collector_refuses_it() {
+    let (case, dest) = fresh(9).await;
+    let driver = case.driver();
+    let cfg = case.resolved(IntegrationScope::Global, &dest.url("/"), case.secrets);
+    let egress = egress_to(&dest);
+    dest.set(Behavior::Script(vec![
+        Behavior::Reply(200, br#"{"token":"opaque-token"}"#.to_vec()),
+        Behavior::Ok,
+    ]));
+    for _ in 0..3 {
+        send(
+            &driver,
+            egress.as_ref(),
+            &cfg,
+            &usage_batch(1),
+            Timestamp::now(),
+        )
+        .await
+        .unwrap();
+    }
+    let received = dest.received();
+    assert_eq!(at_path(&received, "/v3/auth/token").len(), 1);
+    assert_eq!(at_path(&received, "/v1/traces").len(), 3);
+}
+
+#[tokio::test]
+async fn agentops_tokens_are_never_shared_between_api_keys() {
+    let (case, dest) = fresh(9).await;
+    let driver = case.driver();
+    let egress = egress_to(&dest);
+    let now = Timestamp::now();
+    let far = now.as_second() + 86_400;
+    dest.set(Behavior::Script(vec![
+        Behavior::Reply(200, token_reply(far)),
+        Behavior::Ok,
+        Behavior::Reply(200, token_reply(far + 1)),
+        Behavior::Ok,
+    ]));
+    for key in ["first-key", "second-key"] {
+        let cfg = case.resolved(
+            IntegrationScope::Global,
+            &dest.url("/"),
+            &[("api_key", key)],
+        );
+        send(&driver, egress.as_ref(), &cfg, &usage_batch(1), now)
+            .await
+            .unwrap();
+    }
+    let received = dest.received();
+    let exchanged: Vec<Value> = at_path(&received, "/v3/auth/token")
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(
+        exchanged,
+        [
+            json!({ "api_key": "first-key" }),
+            json!({ "api_key": "second-key" })
+        ],
+        "each api key is exchanged for its own token"
+    );
 }
 
 #[tokio::test]
