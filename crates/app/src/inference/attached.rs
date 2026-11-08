@@ -133,7 +133,10 @@ impl AttachedPlan {
     /// Numbers the drafts, given in mount order, from slot 1 (slot 0 is the main call): by the
     /// fixed role order, then by mount order.
     pub fn freeze(drafts: Vec<AttachedDraft>) -> Result<AttachedPlan, AttachedError> {
-        if let Some(draft) = drafts.iter().find(|draft| draft.phase != phase_of(draft.role)) {
+        if let Some(draft) = drafts
+            .iter()
+            .find(|draft| draft.phase != phase_of(draft.role))
+        {
             return Err(AttachedError::PhaseMismatch(draft.role, draft.phase));
         }
         let mut mounted: Vec<(usize, AttachedDraft)> = drafts.into_iter().enumerate().collect();
@@ -345,7 +348,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .collect();
         self.svc.admission.dispatch(ticket, &all).await?;
         for (key, item) in attached {
-            match self.attached_item(f, ticket, key, item, AttachedRun::not_invoked(item.resource)) {
+            match self.attached_item(
+                f,
+                ticket,
+                key,
+                item,
+                AttachedRun::not_invoked(item.resource),
+            ) {
                 Ok(settle) => ticket.record(settle),
                 Err(error) => {
                     tracing::error!(event = "attached_default_unbuilt", slot = key.slot.0, %error);
@@ -372,11 +381,17 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 .and_then(|catalog| lookup(catalog, &priced.provider, &priced.model))
         });
         let pricing = OwnedPricing::new(entry, admitted.event_at, f.price);
-        let mut settle = settle_item_for_end(admitted.op, run.end, run.detail.clone(), &pricing.view())
-            .or_else(|_| {
-                settle_item_for_end(admitted.op, CallEnd::NoEvidence, run.detail, &pricing.view())
-            })
-            .map_err(|_| AppError::Internal("the attached operation cannot be settled"))?;
+        let mut settle =
+            settle_item_for_end(admitted.op, run.end, run.detail.clone(), &pricing.view())
+                .or_else(|_| {
+                    settle_item_for_end(
+                        admitted.op,
+                        CallEnd::NoEvidence,
+                        run.detail,
+                        &pricing.view(),
+                    )
+                })
+                .map_err(|_| AppError::Internal("the attached operation cannot be settled"))?;
         if run.end == CallEnd::NotInvoked {
             settle.evidence = Some(serde_json::json!({
                 "source": "in_process_confirmation",
@@ -485,7 +500,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(error);
             }
         };
-        if before.len() != after.len() || before.iter().zip(&after).any(|(old, new)| old.key != new.key) {
+        if before.len() != after.len()
+            || before
+                .iter()
+                .zip(&after)
+                .any(|(old, new)| old.key != new.key)
+        {
             svc.admission.abandon(ticket).await;
             return Err(AppError::Internal(
                 "an attached operation changed how the request divides",
@@ -520,8 +540,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
         E::check(&req, &svc.cfg).map_err(|reason| AppError::InvalidRequest { reason })?;
         let input = self.estimate_input(&req).await;
-        let value = serde_json::to_value(&req)
-            .map_err(|_| AppError::Internal("request encoding"))?;
+        let value =
+            serde_json::to_value(&req).map_err(|_| AppError::Internal("request encoding"))?;
         let frozen = super::pipeline::frozen_request::<E>(&req, &value, input);
         let rows = crate::router::group_deployments(&f.snapshot, &f.principal, f.requested.group);
         let super::pipeline::Bound { bound, unboundable } = self.bound_over(

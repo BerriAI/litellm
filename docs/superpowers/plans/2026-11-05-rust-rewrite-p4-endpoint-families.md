@@ -790,6 +790,8 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 - **E-T3-2**：新增 `images::CompletedEvent`（最终流事件携带权威 `usage`）、`interactions::Usage.total_thought_tokens`、`common.rs` 的 `literal_enum!`、`Page<T>` 与 `ListParams`。
 - **E-T4-1**：`ProviderPorts` 用嵌套的 `FamilyPorts`（实现 `Default`）分组所有族端口，不是每个端口一个字段，已有的 `ProviderPorts` 字面量只需加一行。`create_on` 与 `submit` 接 `Call` 入参并返回 `Created { reference, view }`，省去一次 GET。族级候选过滤留给后续端点任务，因为 `ProtocolSet` 的 8 位已满，路由仍按 `Protocol` 与 `Capabilities.native` 过滤。
 - **E-T4-2**：protocol 缺类型导致端口缺口，端口不先于类型。Task 11 补 realtime `client_secrets`、`calls`、`transcription_sessions`。Task 14 补 vector store search 与 `SearchProvider`。Task 15 补 assistants 与 evals 的 update。Task 19 补 video `edits`、`extensions`、`characters`。各任务先补 protocol 类型，再扩对应端口。
+- **E-T23-1**：计划用例 `pre_phase_dispatch_adds_exactly_one_commit` 与 `empty_attached_plan_leaves_p3_transaction_counts_unchanged` 写的是 `pg_stat_database.xact_commit` 差值。改为用 `billing.admit_txn`、`billing.dispatch_txn`、`billing.settle_txn` 三种 span 的关闭数计账本事务数，原因是 `xact_commit` 统计刷新滞后，且会被同库后台连接的提交干扰，差值不稳定。语义不变：空计划与 P3 的事务数相同，存在 Pre 附属时只多一次 dispatch 事务。
+- **E-T23-2**：Task 23 只交付框架。During 与 Post 附属的运行时执行与流式场景的接线留给 P8（guardrail）与 P9（智能路由、语义缓存）。在此之前它们由 `dispatch_attempt` 默认记录为 `NotInvoked` 结算，运行时实现用 `Ticket::record` 覆盖该默认项。`x-litellm-response-cost` 头保持只含主调用费用，请求级总额以 `spend_events` 按 `request_id` 汇总（待用户确认，见 task-23-report.md）。
 
 ## 设计 ↔ 计划对照表
 
