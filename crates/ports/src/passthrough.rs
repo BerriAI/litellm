@@ -218,3 +218,81 @@ pub trait PassthroughUpstream: Send + Sync {
         request: UpstreamRequest,
     ) -> BoxFuture<'_, Result<UpstreamResponse, UpstreamFault>>;
 }
+
+/// One WebSocket message. Text and binary stay apart: a provider's protocol reads them
+/// differently, and audio that happens to be valid UTF-8 is still binary.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SocketMessage {
+    Text(String),
+    Binary(Bytes),
+}
+
+impl SocketMessage {
+    pub fn len(&self) -> usize {
+        match self {
+            SocketMessage::Text(text) => text.len(),
+            SocketMessage::Binary(bytes) => bytes.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+// Manual: frames carry user content, which never reaches a log.
+impl fmt::Debug for SocketMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            SocketMessage::Text(_) => "Text",
+            SocketMessage::Binary(_) => "Binary",
+        };
+        f.debug_struct(kind)
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The handshake with an upstream WebSocket. The URL is the checked target of an endpoint with
+/// the caller's path and query appended below it, with the scheme `ws` or `wss`.
+pub struct SocketRequest {
+    pub url: Url,
+    pub headers: UpstreamHeaders,
+    pub credential_query: Option<(String, SecretValue)>,
+    pub scope: UpstreamScope,
+    pub endpoint: PassthroughEndpointId,
+    /// The largest message either side may send; a larger one ends the connection.
+    pub max_message_bytes: usize,
+}
+
+impl fmt::Debug for SocketRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SocketRequest")
+            .field("host", &self.url.host_str())
+            .field("headers", &self.headers)
+            .field("scope", &self.scope)
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+pub type SocketSink =
+    std::pin::Pin<Box<dyn futures_util::Sink<SocketMessage, Error = UpstreamFault> + Send>>;
+
+pub type SocketEvents = BoxStream<'static, Result<SocketMessage, UpstreamFault>>;
+
+/// An open upstream WebSocket. `events` ends when the upstream closes; closing `sink` ends the
+/// connection from the gateway side.
+pub struct UpstreamSocket {
+    pub sink: SocketSink,
+    pub events: SocketEvents,
+}
+
+/// The egress of the WebSocket passthrough: connects without following a redirect, applies the
+/// same address rules as [`PassthroughUpstream`], and returns the open connection.
+pub trait PassthroughSocketUpstream: Send + Sync {
+    fn connect(
+        &self,
+        request: SocketRequest,
+    ) -> BoxFuture<'_, Result<UpstreamSocket, UpstreamFault>>;
+}

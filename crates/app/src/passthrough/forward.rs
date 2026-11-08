@@ -225,7 +225,7 @@ fn outcome(end: End, charge: Charge) -> Outcome {
 }
 
 impl Ledger {
-    fn item(&self, end: End, charge: Charge) -> SettleItem {
+    pub(super) fn item(&self, end: End, charge: Charge) -> SettleItem {
         let outcome = outcome(end, charge);
         SettleItem {
             op: self.op.id,
