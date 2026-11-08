@@ -42,6 +42,45 @@ pub fn build_driver(
         IntegrationKind::Argilla => Some(Arc::new(
             litellm_infra_integrations_tracing::argilla::ArgillaDriver::new(deps),
         )),
+        IntegrationKind::Arize => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::Arize::new(deps),
+        )),
+        IntegrationKind::ArizePhoenix => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::ArizePhoenix::new(deps),
+        )),
+        IntegrationKind::Langfuse => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::Langfuse::new(deps),
+        )),
+        IntegrationKind::LangfuseOtel => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::LangfuseOtel::new(deps),
+        )),
+        IntegrationKind::Langtrace => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::Langtrace::new(deps),
+        )),
+        IntegrationKind::Logfire => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::Logfire::new(deps),
+        )),
+        IntegrationKind::WeaveOtel => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::WeaveOtel::new(deps),
+        )),
+        IntegrationKind::Levo => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::Levo::new(deps),
+        )),
+        IntegrationKind::Signoz => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::Signoz::new(deps),
+        )),
+        IntegrationKind::Agentops => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::Agentops::new(deps),
+        )),
+        IntegrationKind::Newrelic => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::Newrelic::new(deps),
+        )),
+        IntegrationKind::Mlflow => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::Mlflow::new(deps),
+        )),
+        IntegrationKind::Traceloop => Some(Arc::new(
+            litellm_infra_integrations_tracing::otlp::Traceloop::new(deps),
+        )),
         IntegrationKind::DatadogLlmObservability => Some(Arc::new(
             litellm_infra_integrations_tracing::datadog_llm_obs::DatadogLlmObsDriver::new(deps),
         )),

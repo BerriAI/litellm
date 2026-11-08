@@ -3,7 +3,7 @@
 
 use litellm_domain::integrations::IntegrationKind;
 
-pub(crate) const SCHEMAS: [(IntegrationKind, &str); 17] = [
+pub(crate) const SCHEMAS: [(IntegrationKind, &str); 30] = [
     (
         IntegrationKind::GenericApi,
         include_str!("../schemas/generic_api.schema.json"),
@@ -55,6 +55,58 @@ pub(crate) const SCHEMAS: [(IntegrationKind, &str); 17] = [
     (
         IntegrationKind::Argilla,
         include_str!("../schemas/argilla.schema.json"),
+    ),
+    (
+        IntegrationKind::Arize,
+        include_str!("../schemas/arize.schema.json"),
+    ),
+    (
+        IntegrationKind::ArizePhoenix,
+        include_str!("../schemas/arize_phoenix.schema.json"),
+    ),
+    (
+        IntegrationKind::Langfuse,
+        include_str!("../schemas/langfuse.schema.json"),
+    ),
+    (
+        IntegrationKind::LangfuseOtel,
+        include_str!("../schemas/langfuse_otel.schema.json"),
+    ),
+    (
+        IntegrationKind::Langtrace,
+        include_str!("../schemas/langtrace.schema.json"),
+    ),
+    (
+        IntegrationKind::Logfire,
+        include_str!("../schemas/logfire.schema.json"),
+    ),
+    (
+        IntegrationKind::WeaveOtel,
+        include_str!("../schemas/weave_otel.schema.json"),
+    ),
+    (
+        IntegrationKind::Levo,
+        include_str!("../schemas/levo.schema.json"),
+    ),
+    (
+        IntegrationKind::Signoz,
+        include_str!("../schemas/signoz.schema.json"),
+    ),
+    (
+        IntegrationKind::Agentops,
+        include_str!("../schemas/agentops.schema.json"),
+    ),
+    (
+        IntegrationKind::Newrelic,
+        include_str!("../schemas/newrelic.schema.json"),
+    ),
+    (
+        IntegrationKind::Mlflow,
+        include_str!("../schemas/mlflow.schema.json"),
+    ),
+    (
+        IntegrationKind::Traceloop,
+        include_str!("../schemas/traceloop.schema.json"),
     ),
     (
         IntegrationKind::DatadogLlmObservability,

@@ -73,13 +73,13 @@ pub struct OtlpConfig {
     pub legacy_span_names: bool,
 }
 
-fn invalid(path: &str) -> ConfigError {
+pub(super) fn invalid(path: &str) -> ConfigError {
     ConfigError::InvalidField {
         path: path.to_owned(),
     }
 }
 
-fn protocol_of(text: Option<&str>) -> Result<OtlpProtocol, ConfigError> {
+pub(super) fn protocol_of(text: Option<&str>) -> Result<OtlpProtocol, ConfigError> {
     match text {
         None | Some("http/protobuf") => Ok(OtlpProtocol::HttpProtobuf),
         Some("http/json") => Ok(OtlpProtocol::HttpJson),
@@ -88,7 +88,7 @@ fn protocol_of(text: Option<&str>) -> Result<OtlpProtocol, ConfigError> {
     }
 }
 
-fn headers_of(
+pub(super) fn headers_of(
     explicit: &BTreeMap<String, String>,
 ) -> Result<Vec<(HeaderName, Template)>, ConfigError> {
     let mut headers: Vec<(HeaderName, Template)> = Vec::new();

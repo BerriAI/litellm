@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "endpoint": {
+      "description": "Phoenix collector base url, the path /v1/traces is added when missing. Phoenix cloud (https://app.phoenix.arize.com) is used as written and needs api_key",
+      "type": "string"
+    },
+    "headers": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "project_name": {
+      "type": "string"
+    },
+    "protocol": {
+      "enum": [
+        "http/protobuf",
+        "http/json"
+      ],
+      "type": "string"
+    }
+  },
+  "title": "PresetConfig",
+  "type": "object"
+}
