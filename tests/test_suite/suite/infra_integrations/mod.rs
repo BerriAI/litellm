@@ -1,3 +1,4 @@
+mod aws_sinks;
 mod config_schema;
 mod egress;
 mod fake_destination;

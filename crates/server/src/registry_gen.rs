@@ -18,6 +18,15 @@ pub fn build_driver(
         IntegrationKind::Otel => Some(Arc::new(
             litellm_infra_integrations_tracing::otlp::OtlpDriver::new(deps),
         )),
+        IntegrationKind::S3V2 => Some(Arc::new(
+            litellm_infra_integrations_sinks::s3::S3Driver::new(deps),
+        )),
+        IntegrationKind::AwsSqs => Some(Arc::new(
+            litellm_infra_integrations_sinks::sqs::SqsDriver::new(deps),
+        )),
+        IntegrationKind::Dynamodb => Some(Arc::new(
+            litellm_infra_integrations_sinks::dynamodb::DynamoDbDriver::new(deps),
+        )),
         _ => None,
     }
 }

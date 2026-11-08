@@ -10,6 +10,9 @@ pub enum IntegrationKind {
     AzureBlob,
     GcsPubsub,
     Otel,
+    S3V2,
+    AwsSqs,
+    Dynamodb,
 }
 
 persisted_names!(IntegrationKind, id, {
@@ -18,6 +21,9 @@ persisted_names!(IntegrationKind, id, {
     AzureBlob => "azure_blob",
     GcsPubsub => "gcs_pubsub",
     Otel => "otel",
+    S3V2 => "s3_v2",
+    AwsSqs => "aws_sqs",
+    Dynamodb => "dynamodb",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -45,12 +51,15 @@ pub enum LegacyTarget {
 }
 
 impl IntegrationKind {
-    pub const ALL: [IntegrationKind; 5] = [
+    pub const ALL: [IntegrationKind; 8] = [
         IntegrationKind::GenericApi,
         IntegrationKind::GcsBucket,
         IntegrationKind::AzureBlob,
         IntegrationKind::GcsPubsub,
         IntegrationKind::Otel,
+        IntegrationKind::S3V2,
+        IntegrationKind::AwsSqs,
+        IntegrationKind::Dynamodb,
     ];
 
     /// The kinds a license feature controls.
@@ -67,6 +76,9 @@ impl IntegrationKind {
             IntegrationKind::AzureBlob => &[],
             IntegrationKind::GcsPubsub => &[],
             IntegrationKind::Otel => &["opentelemetry"],
+            IntegrationKind::S3V2 => &["s3"],
+            IntegrationKind::AwsSqs => &["sqs"],
+            IntegrationKind::Dynamodb => &[],
         }
     }
 
@@ -77,6 +89,9 @@ impl IntegrationKind {
             IntegrationKind::AzureBlob => IntegrationFamily::Sinks,
             IntegrationKind::GcsPubsub => IntegrationFamily::Sinks,
             IntegrationKind::Otel => IntegrationFamily::Tracing,
+            IntegrationKind::S3V2 => IntegrationFamily::Sinks,
+            IntegrationKind::AwsSqs => IntegrationFamily::Sinks,
+            IntegrationKind::Dynamodb => IntegrationFamily::Sinks,
         }
     }
 
@@ -89,6 +104,9 @@ impl IntegrationKind {
             IntegrationKind::AzureBlob => Some(FeatureId::CallbackAzureBlob),
             IntegrationKind::GcsPubsub => Some(FeatureId::CallbackGcsPubsub),
             IntegrationKind::Otel => None,
+            IntegrationKind::S3V2 => None,
+            IntegrationKind::AwsSqs => None,
+            IntegrationKind::Dynamodb => None,
         }
     }
 
@@ -99,6 +117,9 @@ impl IntegrationKind {
             IntegrationKind::AzureBlob => DeliveryMode::Event,
             IntegrationKind::GcsPubsub => DeliveryMode::Event,
             IntegrationKind::Otel => DeliveryMode::Event,
+            IntegrationKind::S3V2 => DeliveryMode::Event,
+            IntegrationKind::AwsSqs => DeliveryMode::Event,
+            IntegrationKind::Dynamodb => DeliveryMode::Event,
         }
     }
 
@@ -110,6 +131,9 @@ impl IntegrationKind {
             "azure_blob" => Some(IntegrationKind::AzureBlob),
             "gcs_pubsub" => Some(IntegrationKind::GcsPubsub),
             "otel" | "opentelemetry" => Some(IntegrationKind::Otel),
+            "s3_v2" | "s3" => Some(IntegrationKind::S3V2),
+            "aws_sqs" | "sqs" => Some(IntegrationKind::AwsSqs),
+            "dynamodb" => Some(IntegrationKind::Dynamodb),
             _ => None,
         }
     }
@@ -129,6 +153,9 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         "azure_blob" | "azure_storage" => Some(LegacyTarget::Driver(IntegrationKind::AzureBlob)),
         "gcs_pubsub" => Some(LegacyTarget::Driver(IntegrationKind::GcsPubsub)),
         "opentelemetry" | "otel" => Some(LegacyTarget::Driver(IntegrationKind::Otel)),
+        "s3" | "s3_v2" => Some(LegacyTarget::Driver(IntegrationKind::S3V2)),
+        "aws_sqs" | "sqs" => Some(LegacyTarget::Driver(IntegrationKind::AwsSqs)),
+        "dynamodb" => Some(LegacyTarget::Driver(IntegrationKind::Dynamodb)),
         "agentops"
         | "argilla"
         | "arize"
@@ -157,10 +184,8 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         | "traceloop"
         | "wandb"
         | "weave_otel" => Some(LegacyTarget::Elsewhere("infra-integrations-tracing")),
-        "aws_sqs" | "azure_sentinel" | "clickhouse" | "datadog" | "datadog_metrics"
-        | "dynamodb" | "pointfive" | "s3" | "s3_v2" | "sqs" | "supabase" | "zerobus" => {
-            Some(LegacyTarget::Elsewhere("infra-integrations-sinks"))
-        }
+        "azure_sentinel" | "clickhouse" | "datadog" | "datadog_metrics" | "pointfive"
+        | "supabase" | "zerobus" => Some(LegacyTarget::Elsewhere("infra-integrations-sinks")),
         "cloudzero"
         | "datadog_cost_management"
         | "focus"

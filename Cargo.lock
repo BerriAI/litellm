@@ -2647,20 +2647,26 @@ dependencies = [
 name = "litellm-infra-integrations-sinks"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
+ "hex",
  "http",
  "jiff",
  "litellm-domain",
+ "litellm-infra-cloud-auth",
  "litellm-infra-integrations-core",
  "litellm-ports",
  "litellm-util",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "toml",
  "url",
+ "zeroize",
 ]
 
 [[package]]

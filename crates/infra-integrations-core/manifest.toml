@@ -149,3 +149,122 @@ enum = ["genai", "openinference", "langfuse", "weave", "langtrace", "legacy"]
 
 [integration.schema.properties.legacy_span_names]
 type = "boolean"
+
+[[integration]]
+id = "s3_v2"
+aliases = ["s3"]
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "s3::S3Driver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "S3Config"
+secrets = ["access_key_id", "secret_access_key", "session_token"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["s3_v2", "s3"]
+legacy_source = "litellm/integrations/s3_v2.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.region]
+type = "string"
+
+[integration.schema.properties.bucket]
+type = "string"
+
+[integration.schema.properties.path]
+type = "string"
+
+[integration.schema.properties.object_format]
+type = "string"
+enum = ["json", "ndjson"]
+
+[integration.schema.properties.team_partition]
+type = "boolean"
+
+[integration.schema.properties.key_partition]
+type = "boolean"
+
+[integration.schema.properties.hour_partition]
+type = "boolean"
+
+[integration.schema.properties.put_concurrency]
+type = "integer"
+
+[integration.schema.properties.sse]
+type = "string"
+enum = ["aes256", "aws_kms"]
+
+[integration.schema.properties.kms_key_id]
+type = "string"
+
+[[integration]]
+id = "aws_sqs"
+aliases = ["sqs"]
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "sqs::SqsDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "SqsConfig"
+secrets = ["access_key_id", "secret_access_key", "session_token"]
+batch = { max_events = 64, max_bytes = "2MiB", max_linger = "5s" }
+legacy_names = ["aws_sqs", "sqs"]
+legacy_source = "litellm/integrations/sqs.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.region]
+type = "string"
+
+[integration.schema.properties.encryption_key_ref]
+type = "string"
+
+[integration.schema.properties.aad]
+type = "string"
+
+[[integration]]
+id = "dynamodb"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "dynamodb::DynamoDbDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "DynamoDbConfig"
+secrets = ["access_key_id", "secret_access_key", "session_token"]
+batch = { max_events = 64, max_bytes = "2MiB", max_linger = "5s" }
+legacy_names = ["dynamodb"]
+legacy_source = "litellm/integrations/dynamodb.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.region]
+type = "string"
+
+[integration.schema.properties.table_name]
+type = "string"
