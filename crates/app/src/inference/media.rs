@@ -330,19 +330,15 @@ async fn read_whole(
 }
 
 /// What the header of a file declares: its duration (audio) or its pixel size (image).
-type Facts = fn(&str, &[u8]) -> Result<(Option<Decimal>, Option<(u32, u32)>), AppError>;
+type HeaderFacts = (Option<Decimal>, Option<(u32, u32)>);
 
-fn audio_facts(
-    extension: &str,
-    data: &[u8],
-) -> Result<(Option<Decimal>, Option<(u32, u32)>), AppError> {
+type Facts = fn(&str, &[u8]) -> Result<HeaderFacts, AppError>;
+
+fn audio_facts(extension: &str, data: &[u8]) -> Result<HeaderFacts, AppError> {
     Ok((super::audio::container_duration(extension, data), None))
 }
 
-fn image_facts(
-    extension: &str,
-    data: &[u8],
-) -> Result<(Option<Decimal>, Option<(u32, u32)>), AppError> {
+fn image_facts(extension: &str, data: &[u8]) -> Result<HeaderFacts, AppError> {
     let dimensions = super::images::dimensions(extension, data)
         .ok_or_else(|| invalid("an image header cannot be read"))?;
     Ok((None, Some(dimensions)))
