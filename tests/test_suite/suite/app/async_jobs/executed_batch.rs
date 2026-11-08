@@ -913,13 +913,7 @@ async fn a_refused_shard_leaves_no_enqueued_tokens_behind() {
             enqueued_tokens: Some(10_000_000),
             ..RateLimits::default()
         };
-        let probe = exec(
-            "exec_enq_probe",
-            hard(WIDE),
-            Some(rate.clone()),
-            config(2, 1),
-        )
-        .await;
+        let probe = exec("exec_enq_probe", hard(WIDE), Some(rate), config(2, 1)).await;
         let owner = probe.w.owner().await;
         let (made, _) = probe.submit(&owner, &numbered(LINE_MODEL, 1)).await;
         made.unwrap();
