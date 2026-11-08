@@ -131,12 +131,10 @@ async fn open(
         }
         targets.push(Arc::new(target));
     }
-    for requested in ["/pt/open/s"] {
-        let Hit::Endpoint(target) = wiring.table.lookup(Get, requested, Audience::Global) else {
-            panic!("{requested} is registered");
-        };
-        targets.push(target);
-    }
+    let Hit::Endpoint(open) = wiring.table.lookup(Get, "/pt/open/s", Audience::Global) else {
+        panic!("/pt/open/s is registered");
+    };
+    targets.push(open);
     let Hit::Endpoint(theirs) = wiring
         .table
         .lookup(Get, "/pt/theirs/s", Audience::Org(other_org))

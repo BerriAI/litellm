@@ -525,16 +525,15 @@ type RunFn<S> = fn(
     Input,
 ) -> BoxFuture<'static, Result<Answer, AppError>>;
 
+type ItemState<A> = State<Arc<Http<A>>>;
+type ItemService<S> = Extension<Arc<S>>;
+type ItemParams = Path<Vec<String>>;
+
 fn on_item<A: ApiAuthentication + 'static, S: Send + Sync + 'static>(
     route: &'static str,
     want: Want,
     run: RunFn<S>,
-) -> impl Fn(
-    State<Arc<Http<A>>>,
-    Extension<Arc<S>>,
-    Path<Vec<String>>,
-    Request,
-) -> BoxFuture<'static, Response>
+) -> impl Fn(ItemState<A>, ItemService<S>, ItemParams, Request) -> BoxFuture<'static, Response>
 + Clone
 + Send
 + 'static {
