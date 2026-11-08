@@ -424,6 +424,453 @@ additionalProperties = { type = "string", enum = ["messages", "response", "model
 type = "number"
 
 [[integration]]
+id = "arize"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Arize"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["space_id", "api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["arize"]
+legacy_source = "litellm/integrations/arize/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Collector base url, the path /v1/traces is added when missing. Arize cloud: https://otlp.arize.com/v1"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "arize_phoenix"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::ArizePhoenix"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["arize_phoenix"]
+legacy_source = "litellm/integrations/arize/arize_phoenix.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Phoenix collector base url, the path /v1/traces is added when missing. Phoenix cloud (https://app.phoenix.arize.com) is used as written and needs api_key"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.project_name]
+type = "string"
+
+[[integration]]
+id = "langfuse"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Langfuse"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["public_key", "secret_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["langfuse"]
+legacy_source = "litellm/integrations/langfuse/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Langfuse host, the path /api/public/otel/v1/traces is added when missing"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "langfuse_otel"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::LangfuseOtel"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["public_key", "secret_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["langfuse_otel"]
+legacy_source = "litellm/integrations/langfuse/langfuse_otel.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Langfuse host, the path /api/public/otel/v1/traces is added when missing"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "langtrace"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Langtrace"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["langtrace"]
+legacy_source = "litellm/integrations/langtrace.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Langtrace host, the path /api/trace is added when missing. Langtrace cloud: https://app.langtrace.ai"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "logfire"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Logfire"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["token"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["logfire"]
+legacy_source = "litellm/litellm_core_utils/litellm_logging.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Logfire base url, the path /v1/traces is added when missing. Logfire cloud: https://logfire-api.pydantic.dev"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "weave_otel"
+aliases = ["wandb"]
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::WeaveOtel"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["weave_otel", "wandb"]
+legacy_source = "litellm/integrations/weave/weave_otel.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Weave host, the path /otel/v1/traces is added when missing. Weave cloud: https://trace.wandb.ai"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.project_id]
+type = "string"
+
+[[integration]]
+id = "levo"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Levo"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["levo"]
+legacy_source = "litellm/integrations/levo/levo.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Levo collector url, used as written"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.org_id]
+type = "string"
+
+[integration.schema.properties.workspace_id]
+type = "string"
+
+[[integration]]
+id = "signoz"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Signoz"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["ingestion_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["signoz"]
+legacy_source = "litellm/integrations/otel/presets/signoz.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "SigNoz ingestion base url, the path /v1/traces is added when missing"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "agentops"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Agentops"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["agentops"]
+legacy_source = "litellm/integrations/agentops/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "AgentOps collector base url, the path /v1/traces is added when missing"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.auth_endpoint]
+type = "string"
+
+[[integration]]
+id = "newrelic"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Newrelic"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["license_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["newrelic"]
+legacy_source = "litellm/integrations/otel/presets/newrelic.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "New Relic OTLP base url of the account region, the path /v1/traces is added when missing. US: https://otlp.nr-data.net, EU: https://otlp.eu01.nr-data.net"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "mlflow"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Mlflow"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["username", "password"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["mlflow"]
+legacy_source = "litellm/integrations/mlflow.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "MLflow tracking server base url, the path /v1/traces is added when missing"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.experiment_id]
+type = "string"
+
+[[integration]]
+id = "traceloop"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Traceloop"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["traceloop"]
+legacy_source = "litellm/integrations/traceloop.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Traceloop base url, the path /v1/traces is added when missing. Traceloop cloud: https://api.traceloop.com"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
 id = "datadog_llm_observability"
 aliases = []
 family = "tracing"

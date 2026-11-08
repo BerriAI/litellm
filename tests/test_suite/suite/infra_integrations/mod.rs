@@ -4,6 +4,7 @@ mod egress;
 mod fake_destination;
 mod generic_api;
 mod otlp;
+mod otlp_presets;
 mod rest_a;
 mod rest_b;
 mod rest_support;

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "endpoint": {
+      "description": "Langtrace host, the path /api/trace is added when missing. Langtrace cloud: https://app.langtrace.ai",
+      "type": "string"
+    },
+    "headers": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "protocol": {
+      "enum": [
+        "http/protobuf",
+        "http/json"
+      ],
+      "type": "string"
+    }
+  },
+  "title": "PresetConfig",
+  "type": "object"
+}

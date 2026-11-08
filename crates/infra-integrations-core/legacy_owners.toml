@@ -9,11 +9,9 @@ reason = "an arbitrary dotted path to a Python CustomLogger subclass is never im
 kind = "elsewhere"
 to = "infra-integrations-tracing"
 names = [
-  "agentops", "arize", "arize_phoenix", "athina",
-  "greenscale", "helicone", "langfuse",
-  "langfuse_otel", "langtrace", "levo", "logfire", "lunary", "mlflow",
-  "newrelic",
-  "promptlayer", "signoz", "traceloop", "wandb", "weave_otel",
+  "athina",
+  "greenscale", "helicone", "lunary",
+  "promptlayer",
 ]
 
 [[owner]]

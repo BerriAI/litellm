@@ -64,7 +64,7 @@ fn u(n: u64) -> Ulid {
     Ulid::from_parts(n, u128::from(n))
 }
 
-fn usage(n: u64) -> UsageEvent {
+pub(super) fn usage(n: u64) -> UsageEvent {
     UsageEvent {
         event_id: EventId::new(u(n)),
         operation_id: OperationId::new(u(n + 1000)),
@@ -112,7 +112,7 @@ fn usage(n: u64) -> UsageEvent {
     }
 }
 
-fn wrap(kind: EventKind, usage: UsageEvent, seq: u64) -> IntegrationEvent {
+pub(super) fn wrap(kind: EventKind, usage: UsageEvent, seq: u64) -> IntegrationEvent {
     IntegrationEvent {
         schema_version: 1,
         seq,
@@ -126,7 +126,7 @@ fn wrap(kind: EventKind, usage: UsageEvent, seq: u64) -> IntegrationEvent {
     }
 }
 
-fn usage_batch(count: u64) -> Vec<IntegrationEvent> {
+pub(super) fn usage_batch(count: u64) -> Vec<IntegrationEvent> {
     (1..=count)
         .map(|n| wrap(EventKind::Usage, usage(n), n))
         .collect()
@@ -163,7 +163,7 @@ fn tenant_scopes() -> [(&'static str, IntegrationScope); 3] {
     ]
 }
 
-fn factory() -> EgressFactory {
+pub(super) fn factory() -> EgressFactory {
     EgressFactory::new(
         Arc::new(
             HttpClients::with_resolver(HttpConfig::default(), Arc::new(StaticResolver::default()))
@@ -271,14 +271,14 @@ fn config_of(dest: &FakeDestination, protocol: &str) -> Value {
     json!({ "endpoint": dest.endpoint(), "protocol": protocol })
 }
 
-fn header<'a>(request: &'a Received, name: &str) -> Option<&'a str> {
+pub(super) fn header<'a>(request: &'a Received, name: &str) -> Option<&'a str> {
     request
         .headers
         .get(name)
         .and_then(|value| value.to_str().ok())
 }
 
-fn decode(request: &Received) -> ExportTraceServiceRequest {
+pub(super) fn decode(request: &Received) -> ExportTraceServiceRequest {
     match header(request, "content-type") {
         Some("application/x-protobuf") => {
             ExportTraceServiceRequest::decode(request.body.as_ref()).unwrap()
@@ -288,7 +288,7 @@ fn decode(request: &Received) -> ExportTraceServiceRequest {
     }
 }
 
-fn wire_spans(request: &ExportTraceServiceRequest) -> Vec<&WireSpan> {
+pub(super) fn wire_spans(request: &ExportTraceServiceRequest) -> Vec<&WireSpan> {
     request
         .resource_spans
         .iter()
@@ -297,7 +297,7 @@ fn wire_spans(request: &ExportTraceServiceRequest) -> Vec<&WireSpan> {
         .collect()
 }
 
-fn attribute<'a>(span: &'a WireSpan, key: &str) -> Option<&'a any_value::Value> {
+pub(super) fn attribute<'a>(span: &'a WireSpan, key: &str) -> Option<&'a any_value::Value> {
     span.attributes
         .iter()
         .find(|pair| pair.key == key)
