@@ -564,7 +564,7 @@ impl EvalRunsService {
 pub enum RunCreate {
     Start {
         thread: ProviderResourceRef,
-        body: assistants::CreateRunRequest,
+        body: Box<assistants::CreateRunRequest>,
     },
     Continue {
         thread: ProviderResourceRef,
@@ -636,7 +636,7 @@ impl JobEndpoint for AssistantsRunsEndpoint {
                 tracing::info_span!("provider.assistants.run", deployment = %target.deployment.id);
             match req {
                 RunCreate::Start { thread, body } => {
-                    let call = self.up.call(body.clone(), target, &view, &span);
+                    let call = self.up.call(body.as_ref().clone(), target, &view, &span);
                     port.submit_run(thread, call).await
                 }
                 RunCreate::Continue { thread, run, body } => {
@@ -910,7 +910,7 @@ impl AssistantsRunsService {
         let admission = token_admission(bound, version, metadata, input, output);
         let created = RunCreate::Start {
             thread: provider_thread,
-            body: provider_body,
+            body: Box::new(provider_body),
         };
         let row = self
             .jobs
