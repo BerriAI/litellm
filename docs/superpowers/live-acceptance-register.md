@@ -380,3 +380,13 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | `infra_cloud_auth::identity::an_azure_principal_identity_fetches_a_cognitive_services_token` | `LITELLM_TEST_AZURE_TENANT_ID`、`..._CLIENT_ID`、`..._CLIENT_SECRET` | 真实 Entra ID 对服务主体签发 Cognitive Services 令牌 |
 | 真实 bedrock 调用中 `Aws` 载荷签名被接受 | G16 的 bedrock 项 | 回环上游只证明签名使用了哪一组密钥，不证明 Bedrock 接受 |
 | 真实 Azure OpenAI 与 Azure AI 经 `AzureClientSecret` 令牌调用 | G16 的 azure 项 | 令牌主机白名单由适配器用例覆盖，真实资源接受令牌无替代 |
+
+## 16. P3 Task 36c 登记（类型化 ClientHeaders）
+
+代码与用例已写全，本地用例证明客户端的 `api-version` 查询参数与 `anthropic-beta` 头只经 `Call.client_headers` 到达适配器，并由 deployment 自己的白名单决定是否放行。
+
+| 用例 | 变量或样本 | 说明 |
+|---|---|---|
+| 真实 Azure OpenAI 接受白名单内的客户端 `api-version` | G16 的 azure 项 | 本地用例只证明 URL 上的版本取自客户端且在 `client_api_versions` 内 |
+| 真实 Anthropic 接受合并后的 `anthropic-beta` | G16 的 anthropic 项 | 本地用例只证明头值为 deployment 配置与客户端请求的并集再经引导白名单过滤 |
+| Azure SDK 默认附带的 `api-version` 不在白名单时的处理 | 无 | A.3.13.4 的两句话互相矛盾（"否则 400"与"按 deployment 版本处理并写 trace"），现按已实现并测试的 `resolve_api_version` 返回 400，待设计方裁定 |

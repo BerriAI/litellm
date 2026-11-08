@@ -129,6 +129,7 @@ async fn live_chat_citations_and_billed_units() {
             span: &span,
             attempt_index: 0,
             session_id: None,
+            client_headers: litellm_ports::provider::ClientHeaders::default(),
         })
         .await
         .unwrap();
@@ -180,6 +181,7 @@ async fn live_embeddings_at_the_limit() {
             span: &span,
             attempt_index: 0,
             session_id: None,
+            client_headers: litellm_ports::provider::ClientHeaders::default(),
         })
         .await
         .unwrap();

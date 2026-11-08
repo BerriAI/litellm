@@ -184,6 +184,7 @@ macro_rules! retarget {
             span,
             attempt_index,
             session_id,
+            client_headers,
         } = $call;
         let base = $base;
         let view = DeploymentView {
@@ -202,6 +203,7 @@ macro_rules! retarget {
                 span,
                 attempt_index,
                 session_id,
+                client_headers,
             })
             .await
     }};

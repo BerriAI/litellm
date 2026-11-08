@@ -1085,3 +1085,50 @@ async fn the_shutdown_token_cancels_a_stream_in_flight() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_api_version_query_and_the_beta_header_reach_the_provider_call() {
+    bounded(async {
+        let mut site = Site::open("http_client_headers", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        let key = site.key();
+        let messages = json!([{"role": "user", "content": "hi"}]);
+
+        let versioned = with_headers(
+            post_json(
+                "/openai/deployments/alpha/chat/completions?x=1&api-version=2024-10-21",
+                Some(key),
+                &json!({"messages": messages}),
+            ),
+            &[("anthropic-beta", "a-1")],
+        );
+        assert_eq!(send(&site.app, versioned).await.0, StatusCode::OK);
+        let plain = post_json(
+            "/openai/deployments/alpha/chat/completions",
+            Some(key),
+            &json!({"messages": messages}),
+        );
+        assert_eq!(send(&site.app, plain).await.0, StatusCode::OK);
+
+        let seen = site
+            .rig
+            .stub
+            .client_headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            seen,
+            vec![
+                litellm_ports::provider::ClientHeaders {
+                    api_version: Some("2024-10-21".to_owned()),
+                    anthropic_beta: Some("a-1".to_owned()),
+                },
+                litellm_ports::provider::ClientHeaders::default(),
+            ]
+        );
+        site.close().await;
+    })
+    .await;
+}

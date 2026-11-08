@@ -129,6 +129,7 @@ macro_rules! with_call {
             span: &span,
             attempt_index: 0,
             session_id: None,
+            client_headers: litellm_ports::provider::ClientHeaders::default(),
         };
         $run.await.map(|_| ())
     }};

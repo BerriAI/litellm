@@ -457,6 +457,7 @@ struct Target {
     row: DeploymentRow,
     base: Url,
     credentials: ResolvedCredentials,
+    client_headers: litellm_ports::provider::ClientHeaders,
 }
 
 impl Target {
@@ -474,6 +475,7 @@ impl Target {
             row: row(&up.base, params),
             base: up.base.clone(),
             credentials,
+            client_headers: litellm_ports::provider::ClientHeaders::default(),
         }
     }
 
@@ -493,12 +495,15 @@ impl Target {
         let view = self.view();
         let span = tracing::Span::none();
         self.adapter
-            .chat(call(
-                serde_json::from_value(body).unwrap(),
-                &view,
-                &self.credentials,
-                &span,
-            ))
+            .chat(Call {
+                client_headers: self.client_headers.clone(),
+                ..call(
+                    serde_json::from_value(body).unwrap(),
+                    &view,
+                    &self.credentials,
+                    &span,
+                )
+            })
             .await
     }
 
@@ -509,12 +514,15 @@ impl Target {
         let view = self.view();
         let span = tracing::Span::none();
         self.adapter
-            .messages(call(
-                serde_json::from_value(body).unwrap(),
-                &view,
-                &self.credentials,
-                &span,
-            ))
+            .messages(Call {
+                client_headers: self.client_headers.clone(),
+                ..call(
+                    serde_json::from_value(body).unwrap(),
+                    &view,
+                    &self.credentials,
+                    &span,
+                )
+            })
             .await
     }
 }
@@ -535,6 +543,7 @@ fn call<'a, R>(
         span,
         attempt_index: 0,
         session_id: None,
+        client_headers: litellm_ports::provider::ClientHeaders::default(),
     }
 }
 
@@ -1621,4 +1630,50 @@ async fn cost_bound_refuses_what_it_cannot_price() {
         &frozen_messages(json!({"speed": "standard"}), Some(100)),
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn a_clients_betas_pass_only_when_the_deployment_forwards_the_header_and_the_policy_allows() {
+    let client_headers = litellm_ports::provider::ClientHeaders {
+        api_version: None,
+        anthropic_beta: Some("web-search-2025-03-05, evil-beta".to_owned()),
+    };
+    let body = || json!({"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]});
+
+    let forwarding = DeploymentParams {
+        forward_headers: ["anthropic-beta".to_owned()].into(),
+        ..params(
+            &[(PARAM_ANTHROPIC_BETA, "context-management-2025-06-27")],
+            UnsupportedPolicy::Reject,
+        )
+    };
+    let up = upstream(vec![ok_message()]).await;
+    let mut target = Target::with(&up, forwarding);
+    target.client_headers = client_headers.clone();
+    complete(target.messages(body()).await);
+    assert_eq!(
+        up.only().headers.get("anthropic-beta").map(String::as_str),
+        Some("context-management-2025-06-27,web-search-2025-03-05"),
+        "the client's allowed beta joins the deployment's, the unlisted one is dropped"
+    );
+
+    let silent = upstream(vec![ok_message()]).await;
+    let mut target = Target::with(
+        &silent,
+        params(
+            &[(PARAM_ANTHROPIC_BETA, "context-management-2025-06-27")],
+            UnsupportedPolicy::Reject,
+        ),
+    );
+    target.client_headers = client_headers;
+    complete(target.messages(body()).await);
+    assert_eq!(
+        silent
+            .only()
+            .headers
+            .get("anthropic-beta")
+            .map(String::as_str),
+        Some("context-management-2025-06-27"),
+        "a deployment that does not forward the header ignores the client's betas"
+    );
 }

@@ -499,6 +499,12 @@ fn with_path_model(raw: Bytes, model: &str) -> Result<Bytes, AppError> {
     }
 }
 
+fn api_version(parts: &Parts) -> Option<String> {
+    url::form_urlencoded::parse(parts.uri.query()?.as_bytes())
+        .find(|(name, _)| name == "api-version")
+        .map(|(_, value)| value.into_owned())
+}
+
 fn forwarded(headers: &HeaderMap, ids: &ClientIds) -> Vec<(String, String)> {
     let trace = [
         (TRACEPARENT, ids.traceparent.as_ref()),
@@ -576,6 +582,7 @@ async fn arrive<A: ApiAuthentication + 'static>(
             creds: Some(creds),
             ctx,
             headers: forwarded(&parts.headers, &entry.ids),
+            api_version: api_version(parts),
             body: raw,
             request_id: entry.request_id,
             cancel,

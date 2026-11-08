@@ -72,6 +72,7 @@ pub(crate) fn base_url(
     d: &DeploymentView<'_>,
     target: Target,
     credentials: &ResolvedCredentials,
+    client_version: Option<&str>,
 ) -> Result<Url, UpstreamError> {
     if matches!(credentials, ResolvedCredentials::AzureAd(_)) && !ad_host_allowed(d.base_url) {
         tracing::error!(deployment = %d.row.id, "azure_ad_token_host_refused");
@@ -87,7 +88,7 @@ pub(crate) fn base_url(
             configured(VERSION_KEY).unwrap_or(DEFAULT_API_VERSION)
         }
     };
-    let version = resolve_api_version(default, None, &params.client_api_versions)
+    let version = resolve_api_version(default, client_version, &params.client_api_versions)
         .map_err(|_| refused(UpstreamErrorClass::BadRequest))?;
     let root = d.base_url.path().trim_end_matches('/').to_owned();
     let path = match target {

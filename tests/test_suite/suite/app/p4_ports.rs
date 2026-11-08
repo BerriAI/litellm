@@ -359,6 +359,7 @@ async fn stub_responses_answers_with_the_given_usage() {
         span: &span,
         attempt_index: 0,
         session_id: None,
+        client_headers: litellm_ports::provider::ClientHeaders::default(),
     };
     let (compacted, billed) = litellm_ports::provider::CompactProvider::compact(&stub, call)
         .await

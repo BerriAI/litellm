@@ -39,6 +39,7 @@ pub trait Scheme: Send + Sync + 'static {
         d: &DeploymentView<'_>,
         target: Target,
         credentials: &ResolvedCredentials,
+        client_version: Option<&str>,
     ) -> Result<Url, UpstreamError>;
 
     /// The credentials the compat adapter sends in place of `credentials`, when they differ.
@@ -54,6 +55,7 @@ impl Scheme for OpenAi {
         d: &DeploymentView<'_>,
         _target: Target,
         _credentials: &ResolvedCredentials,
+        _client_version: Option<&str>,
     ) -> Result<Url, UpstreamError> {
         Ok(d.base_url.clone())
     }
@@ -72,8 +74,9 @@ impl Scheme for Azure {
         d: &DeploymentView<'_>,
         target: Target,
         credentials: &ResolvedCredentials,
+        client_version: Option<&str>,
     ) -> Result<Url, UpstreamError> {
-        azure::base_url(d, target, credentials)
+        azure::base_url(d, target, credentials, client_version)
     }
 
     fn credentials(credentials: &ResolvedCredentials) -> Option<ResolvedCredentials> {
@@ -136,8 +139,14 @@ macro_rules! retarget {
             span,
             attempt_index,
             session_id,
+            client_headers,
         } = $call;
-        let base = S::base_url(deployment, $target, credentials)?;
+        let base = S::base_url(
+            deployment,
+            $target,
+            credentials,
+            client_headers.api_version.as_deref(),
+        )?;
         let view = DeploymentView {
             base_url: &base,
             ..*deployment
@@ -155,6 +164,7 @@ macro_rules! retarget {
                 span,
                 attempt_index,
                 session_id,
+                client_headers,
             })
             .await
     }};
@@ -342,7 +352,7 @@ impl<S: Scheme> ModelListingProvider for Adapter<S> {
         c: &'a ResolvedCredentials,
     ) -> BoxFuture<'a, Result<Vec<ListedModel>, UpstreamError>> {
         Box::pin(async move {
-            let base = S::base_url(d, Target::Resource, c)?;
+            let base = S::base_url(d, Target::Resource, c, None)?;
             let view = DeploymentView {
                 base_url: &base,
                 ..*d

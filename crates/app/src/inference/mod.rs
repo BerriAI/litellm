@@ -37,7 +37,7 @@ use litellm_domain::router::continuation::DeltaFacts;
 use litellm_domain::router::policy::DeploymentParams;
 use litellm_ports::billing::{AdmitEffect, SettleEffect};
 use litellm_ports::provider::{
-    Call, CallResult, Capabilities, FrozenBody, Protocol, ProviderPorts,
+    Call, CallResult, Capabilities, ClientHeaders, FrozenBody, Protocol, ProviderPorts,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -317,9 +317,28 @@ pub struct Inbound {
     pub creds: Option<Credentials>,
     pub ctx: RequestContext,
     pub headers: Vec<(String, String)>,
+    /// The `api-version` query parameter of an Azure style route.
+    pub api_version: Option<String>,
     pub body: Bytes,
     pub request_id: RequestId,
     pub cancel: CancellationToken,
+}
+
+impl Inbound {
+    /// The client-chosen values an adapter may let through; each is still checked against the
+    /// deployment's own allowlist.
+    pub(crate) fn client_headers(&self) -> ClientHeaders {
+        let betas: Vec<&str> = self
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        ClientHeaders {
+            api_version: self.api_version.clone(),
+            anthropic_beta: (!betas.is_empty()).then(|| betas.join(",")),
+        }
+    }
 }
 
 /// The gateway headers of a response (§4.3).

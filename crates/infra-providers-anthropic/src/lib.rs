@@ -218,6 +218,7 @@ pub(crate) struct Attempt<'a> {
     pub(crate) timeouts: Timeouts,
     pub(crate) request_budget: Instant,
     route: PodRoute<'a>,
+    client_beta: Option<String>,
 }
 
 impl<'a> Attempt<'a> {
@@ -228,6 +229,7 @@ impl<'a> Attempt<'a> {
             timeouts: call.timeouts,
             request_budget: call.request_budget,
             route: PodRoute::of(call),
+            client_beta: call.client_headers.anthropic_beta.clone(),
         }
     }
 }
@@ -273,6 +275,26 @@ struct ErrorDetail {
     kind: Option<String>,
 }
 
+/// The deployment's own betas, plus the client's when the deployment lists the header in
+/// `forward_headers`; the bootstrap allowlist still filters the union.
+fn requested_betas(attempt: &Attempt<'_>) -> String {
+    let own = attempt
+        .deployment
+        .provider_params
+        .get(PARAM_ANTHROPIC_BETA)
+        .map_or("", String::as_str);
+    let forwarded = attempt
+        .deployment
+        .row
+        .params
+        .forward_headers
+        .contains(BETA_HEADER);
+    match (&attempt.client_beta, forwarded) {
+        (Some(client), true) => format!("{own},{client}"),
+        _ => own.to_owned(),
+    }
+}
+
 impl AnthropicAdapter {
     pub(crate) fn post<B: Serialize>(
         &self,
@@ -290,12 +312,8 @@ impl AnthropicAdapter {
             HeaderName::from_static(VERSION_HEADER),
             HeaderValue::from_static(API_VERSION),
         );
-        let requested = attempt
-            .deployment
-            .provider_params
-            .get(PARAM_ANTHROPIC_BETA)
-            .map_or("", String::as_str);
-        if let Some(betas) = self.deps.betas.header(requested) {
+        let requested = requested_betas(attempt);
+        if let Some(betas) = self.deps.betas.header(&requested) {
             headers.insert(HeaderName::from_static(BETA_HEADER), betas);
         }
         authorize(&mut headers, attempt.credentials)?;

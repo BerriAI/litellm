@@ -155,6 +155,7 @@ async fn produce(
                 span: &span,
                 attempt_index: 0,
                 session_id: None,
+                client_headers: litellm_ports::provider::ClientHeaders::default(),
             }
         };
     }
