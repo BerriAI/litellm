@@ -4,6 +4,7 @@ pub mod apply;
 pub mod backfill;
 pub mod bound;
 pub mod catalog;
+pub mod free_quota;
 pub mod key;
 pub mod lower;
 pub mod meter;

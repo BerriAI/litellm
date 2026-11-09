@@ -13,6 +13,7 @@ use litellm_domain::billing::{
 };
 use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::cost::free_quota::FreeQuotaClaim;
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{
@@ -401,6 +402,9 @@ pub struct SettleItem {
     pub cost: CostBreakdown,
     pub evidence: Option<serde_json::Value>,
     pub meta: EventMeta,
+    /// The free request quota this settlement takes units from; the ledger counts them and
+    /// discounts `cost` in the settlement transaction.
+    pub free_quota: Option<FreeQuotaClaim>,
 }
 
 /// Operations settled in one transaction; `lease` is the dispatching worker's lease (`None`

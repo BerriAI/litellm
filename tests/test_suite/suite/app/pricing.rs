@@ -204,6 +204,7 @@ impl Rig {
             cost,
             evidence: None,
             meta: Default::default(),
+            free_quota: None,
         }
     }
 

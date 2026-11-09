@@ -577,6 +577,7 @@ impl Stack {
             },
             evidence: None,
             meta: Default::default(),
+            free_quota: None,
         }
     }
 
