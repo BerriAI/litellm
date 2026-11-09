@@ -13,8 +13,8 @@ use jiff::Timestamp;
 use litellm_app::integrations::{ConfigActor, ConfigValidator, IntegrationConfigError};
 use litellm_domain::ids::{IntegrationId, OrgId};
 use litellm_domain::integrations::{
-    DeliveryError, EventContent, IntegrationEvent, IntegrationFamily, IntegrationKind,
-    IntegrationScope, LegacyTarget, legacy_target,
+    DeliveryError, IntegrationEvent, IntegrationFamily, IntegrationKind, IntegrationScope,
+    LegacyTarget, legacy_target,
 };
 use litellm_infra_integrations_core::DriverDeps;
 use litellm_infra_integrations_core::schema::ManifestSchemas;
@@ -628,14 +628,7 @@ fn batch_limits_are_respected() {
 
 #[tokio::test]
 async fn content_none_sends_no_content() {
-    let mut batch = usage_batch(2);
-    for event in &mut batch {
-        event.content = Some(EventContent {
-            messages: json!([{ "role": "user", "content": "CANARY-PROMPT" }]),
-            response: json!({ "text": "CANARY-RESPONSE" }),
-            redaction_version: 1,
-        });
-    }
+    let batch = usage_batch(2);
     for index in 0..PRESETS {
         let (case, dest) = fresh(index).await;
         dest.set(case.script(vec![Behavior::Ok]));

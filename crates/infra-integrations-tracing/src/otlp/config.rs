@@ -61,6 +61,8 @@ struct Wire {
     mapper: Option<Mapper>,
     #[serde(default)]
     legacy_span_names: bool,
+    #[serde(default)]
+    metrics: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +73,16 @@ pub struct OtlpConfig {
     pub headers: Vec<(HeaderName, Template)>,
     pub mapper: Mapper,
     pub legacy_span_names: bool,
+    /// Where usage metrics go: the trace url with its last path segment `traces` replaced by
+    /// `metrics`, `None` when metrics are off.
+    pub metrics_endpoint: Option<Url>,
+}
+
+fn metrics_url(traces: &Url) -> Option<Url> {
+    let base = traces.path().strip_suffix("/traces")?;
+    let mut url = traces.clone();
+    url.set_path(&format!("{base}/metrics"));
+    Some(url)
 }
 
 pub(super) fn invalid(path: &str) -> ConfigError {
@@ -115,12 +127,19 @@ impl OtlpConfig {
             .endpoint
             .as_deref()
             .ok_or_else(|| invalid("endpoint"))?;
+        let endpoint = destination::endpoint(endpoint, scope)?;
+        let metrics_endpoint = if wire.metrics {
+            Some(metrics_url(&endpoint).ok_or_else(|| invalid("metrics"))?)
+        } else {
+            None
+        };
         Ok(OtlpConfig {
-            endpoint: destination::endpoint(endpoint, scope)?,
+            endpoint,
             protocol,
             headers: headers_of(&wire.headers)?,
             mapper: wire.mapper.unwrap_or(Mapper::GenAi),
             legacy_span_names: wire.legacy_span_names,
+            metrics_endpoint,
         })
     }
 

@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::config::OtlpProtocol;
-use super::encode::{spans_to_json, spans_to_protobuf};
+use super::encode::{metrics_to_json, metrics_to_protobuf, spans_to_json, spans_to_protobuf};
+use super::metrics_out::Point;
 use super::span::Span;
 
 const MAX_EXPORTERS: usize = 1024;
@@ -95,15 +96,44 @@ impl OtlpExporter {
                 spans_to_json(spans).map_err(|_| permanent("unencodable_batch"))?
             }
         };
+        let answer = self.post(egress, body, first, now).await?;
+        if rejected_spans(self.protocol, &answer) > 0 {
+            return Err(DeliveryError::PermanentEvent { index: None });
+        }
+        Ok(())
+    }
+
+    /// Posts `points` as delta sums. The answer is counted by status alone: a data point the
+    /// receiver rejects is not retried, since resending the accepted ones would count them twice.
+    pub async fn export_metrics(
+        &self,
+        egress: &dyn Egress,
+        points: &[Point],
+        first: EventId,
+        now: Timestamp,
+    ) -> Result<(), DeliveryError> {
+        let body = match self.protocol {
+            OtlpProtocol::HttpProtobuf => metrics_to_protobuf(points),
+            OtlpProtocol::HttpJson => {
+                metrics_to_json(points).map_err(|_| permanent("unencodable_batch"))?
+            }
+        };
+        self.post(egress, body, first, now).await.map(|_| ())
+    }
+
+    async fn post(
+        &self,
+        egress: &dyn Egress,
+        body: Vec<u8>,
+        first: EventId,
+        now: Timestamp,
+    ) -> Result<EgressResponse, DeliveryError> {
         let answer = egress
             .send(self.request(body, first)?)
             .await
             .map_err(EgressError::delivery_error)?;
         classify::outcome(&answer, now)?;
-        if rejected_spans(self.protocol, &answer) > 0 {
-            return Err(DeliveryError::PermanentEvent { index: None });
-        }
-        Ok(())
+        Ok(answer)
     }
 }
 

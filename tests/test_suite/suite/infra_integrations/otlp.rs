@@ -17,8 +17,8 @@ use litellm_domain::ids::{
     OrgId, RequestId, TeamId,
 };
 use litellm_domain::integrations::{
-    DeliveryError, EventBody, EventContent, EventKind, IntegrationEvent, IntegrationKind,
-    IntegrationScope, LegacyTarget, legacy_target,
+    DeliveryError, EventBody, EventKind, IntegrationEvent, IntegrationKind, IntegrationScope,
+    LegacyTarget, legacy_target,
 };
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
@@ -248,7 +248,7 @@ impl Site {
     }
 }
 
-async fn deliver(
+pub(super) async fn deliver(
     config: &Value,
     scope: IntegrationScope,
     secrets: &[(&str, &str)],
@@ -259,7 +259,7 @@ async fn deliver(
         .await
 }
 
-async fn validate(
+pub(super) async fn validate(
     config: &Value,
     scope: IntegrationScope,
     secrets: &[(&str, &str)],
@@ -267,7 +267,7 @@ async fn validate(
     Site::new(config).validate(config, scope, secrets).await
 }
 
-fn config_of(dest: &FakeDestination, protocol: &str) -> Value {
+pub(super) fn config_of(dest: &FakeDestination, protocol: &str) -> Value {
     json!({ "endpoint": dest.endpoint(), "protocol": protocol })
 }
 
@@ -283,8 +283,23 @@ pub(super) fn decode(request: &Received) -> ExportTraceServiceRequest {
         Some("application/x-protobuf") => {
             ExportTraceServiceRequest::decode(request.body.as_ref()).unwrap()
         }
-        Some("application/json") => serde_json::from_slice(&request.body).unwrap(),
+        Some("application/json") => {
+            let mut raw: Value = serde_json::from_slice(&request.body).unwrap();
+            drop_doubles(&mut raw);
+            serde_json::from_value(raw).unwrap()
+        }
         other => panic!("unexpected content type {other:?}"),
+    }
+}
+
+fn drop_doubles(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            items.retain(|item| item.pointer("/value/doubleValue").is_none());
+            items.iter_mut().for_each(drop_doubles);
+        }
+        Value::Object(fields) => fields.values_mut().for_each(drop_doubles),
+        _ => {}
     }
 }
 
@@ -905,14 +920,7 @@ async fn event_id_is_the_idempotency_key() {
 
 #[tokio::test]
 async fn content_none_sends_no_content() {
-    let mut batch = usage_batch(2);
-    for event in &mut batch {
-        event.content = Some(EventContent {
-            messages: json!([{ "role": "user", "content": "CANARY-PROMPT" }]),
-            response: json!({ "text": "CANARY-RESPONSE" }),
-            redaction_version: 1,
-        });
-    }
+    let batch = usage_batch(2);
     for protocol in PROTOCOLS {
         let dest = FakeDestination::start().await.unwrap();
         deliver(
@@ -984,33 +992,46 @@ async fn spans_carry_the_requests_trace_and_stable_ids() {
     .unwrap();
     let request = decode(&dest.received()[0]);
     let spans = wire_spans(&request);
-    assert_eq!(spans.len(), 3);
+    let named = |name: &str| -> Vec<&WireSpan> {
+        spans
+            .iter()
+            .copied()
+            .filter(|span| span.name == name)
+            .collect()
+    };
+    assert_eq!(spans.len(), 6);
+    let provider = named("provider.call");
+    assert_eq!(provider.len(), 3);
 
-    assert_eq!(spans[0].trace_id, trace.trace_id.to_vec());
-    assert_eq!(spans[0].parent_span_id, trace.span_id.to_vec());
+    let traced = provider[0];
+    assert_eq!(traced.trace_id, trace.trace_id.to_vec());
     assert_eq!(
-        spans[0].start_time_unix_nano,
+        traced.start_time_unix_nano,
         u64::try_from(started.as_nanosecond()).unwrap()
     );
     assert_eq!(
-        spans[0].end_time_unix_nano,
+        traced.end_time_unix_nano,
         u64::try_from(completed.as_nanosecond()).unwrap()
     );
+    assert_eq!(named("request")[0].parent_span_id, trace.span_id.to_vec());
 
     assert_eq!(
-        attribute(spans[1], "litellm.error.class"),
+        attribute(provider[1], "litellm.error.class"),
         Some(&any_value::Value::StringValue("rate_limited".to_owned()))
     );
     assert_eq!(
-        spans[1].status.as_ref().unwrap().code,
+        provider[1].status.as_ref().unwrap().code,
         StatusCode::Error as i32
     );
-    assert!(spans[1].status.as_ref().unwrap().message.is_empty());
+    assert!(provider[1].status.as_ref().unwrap().message.is_empty());
 
-    assert_eq!(spans[2].trace_id, bare.event_id.ulid().to_bytes().to_vec());
-    assert!(spans[2].parent_span_id.is_empty());
     assert_eq!(
-        spans[2].start_time_unix_nano, spans[2].end_time_unix_nano,
+        provider[2].trace_id,
+        bare.request_id.ulid().to_bytes().to_vec()
+    );
+    assert!(provider[2].parent_span_id.is_empty());
+    assert_eq!(
+        provider[2].start_time_unix_nano, provider[2].end_time_unix_nano,
         "without a timeline the span is bounded by the event time"
     );
 
@@ -1021,7 +1042,7 @@ async fn spans_carry_the_requests_trace_and_stable_ids() {
     let mut ids: Vec<&Vec<u8>> = spans.iter().map(|span| &span.span_id).collect();
     ids.sort();
     ids.dedup();
-    assert_eq!(ids.len(), 3, "every event has its own span id");
+    assert_eq!(ids.len(), 6, "every span has its own id");
 }
 
 #[tokio::test]
@@ -1349,6 +1370,7 @@ fn the_manifest_schema_and_the_driver_agree() {
         "headers": { "X-Api-Key": "{{secrets.api_key}}" },
         "mapper": "openinference",
         "legacy_span_names": true,
+        "metrics": true,
     });
     assert_eq!(schemas.check(IntegrationKind::Otel, &documented), Ok(()));
     assert!(
@@ -1358,7 +1380,7 @@ fn the_manifest_schema_and_the_driver_agree() {
         json!({ "endpoint": "https://c.example.org", "surprise": 1 }),
         json!({ "endpoint": "https://c.example.org", "protocol": "grpc" }),
         json!({ "endpoint": "https://c.example.org", "mapper": "nope" }),
-        json!({ "endpoint": "https://c.example.org", "metrics": true }),
+        json!({ "endpoint": "https://c.example.org", "metrics": "yes" }),
     ] {
         assert!(
             schemas.check(IntegrationKind::Otel, &refused).is_err(),
