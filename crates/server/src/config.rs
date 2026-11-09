@@ -2087,6 +2087,10 @@ pub(crate) struct PassthroughSection {
     builtin_routes_first: bool,
     /// Requests per minute and source address of an endpoint that needs no key.
     anonymous_per_minute: NonZeroU32,
+    /// How often the route table is read again from the registry, in seconds (1 to 3600): a
+    /// write by another instance reaches this one within it.
+    #[serde(deserialize_with = "de_route_reload_seconds")]
+    route_reload_seconds: u64,
 }
 
 impl Default for PassthroughSection {
@@ -2094,6 +2098,7 @@ impl Default for PassthroughSection {
         PassthroughSection {
             builtin_routes_first: false,
             anonymous_per_minute: NonZeroU32::new(60).unwrap_or(NonZeroU32::MIN),
+            route_reload_seconds: 30,
         }
     }
 }
@@ -2105,6 +2110,10 @@ impl PassthroughSection {
 
     pub(crate) fn anonymous_per_minute(&self) -> u64 {
         u64::from(self.anonymous_per_minute.get())
+    }
+
+    pub(crate) fn route_reload_interval(&self) -> Duration {
+        Duration::from_secs(self.route_reload_seconds)
     }
 
     pub(crate) fn acl_cache_ttl(&self) -> Duration {
@@ -2193,4 +2202,8 @@ impl UploadsSection {
         }
         Ok(limits)
     }
+}
+
+fn de_route_reload_seconds<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    bounded(d, 3600, "route_reload_seconds")
 }

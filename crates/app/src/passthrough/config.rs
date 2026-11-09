@@ -269,7 +269,7 @@ impl PassthroughConfigService {
     /// logged and left out: its route is not served.
     pub async fn reload(&self) -> Result<(), ConfigError> {
         let rows = self.repo.live().await?;
-        let targets = rows
+        let targets: Vec<Arc<PassthroughTarget>> = rows
             .iter()
             .filter_map(|row| match PassthroughTarget::from_row(row, self.default_body_limit) {
                 Ok(target) => Some(Arc::new(target)),
@@ -279,6 +279,11 @@ impl PassthroughConfigService {
                 }
             })
             .collect();
+        tracing::debug!(
+            event = "passthrough_routes_loaded",
+            stored = rows.len(),
+            served = targets.len()
+        );
         for warning in self.table.replace(targets) {
             tracing::warn!(event = "passthrough_route_ignored", ?warning);
         }

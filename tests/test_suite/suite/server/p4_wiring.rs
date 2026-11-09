@@ -424,3 +424,233 @@ async fn client_document_url_to_an_allowed_internal_network_is_refused() {
     );
     accepting.abort();
 }
+
+/// A local endpoint that records the headers and URI of every request it gets.
+struct Capture {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<(http::HeaderMap, String)>>>,
+    base: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Capture {
+    async fn start() -> Capture {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&seen);
+        let app = axum::Router::new().fallback(move |headers: http::HeaderMap, uri: http::Uri| {
+            let recorded = std::sync::Arc::clone(&recorded);
+            async move {
+                recorded
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((headers, uri.to_string()));
+                "ok"
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Capture { seen, base, task }
+    }
+
+    fn requests(&self) -> Vec<(http::HeaderMap, String)> {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn credential_id(live: &Live) -> uuid::Uuid {
+    sqlx::query_scalar!("SELECT id FROM credentials WHERE name = 'mistral-main'")
+        .fetch_one(&live.gateway.pool)
+        .await
+        .unwrap()
+}
+
+async fn configure_credential(live: &Live, provider: Option<&str>, origins: &[String]) {
+    sqlx::query!(
+        "UPDATE credentials SET allowed_provider = $1, allowed_origins = $2 \
+         WHERE name = 'mistral-main'",
+        provider,
+        origins
+    )
+    .execute(&live.gateway.pool)
+    .await
+    .unwrap();
+    let mut tx = live.gateway.pool.begin().await.unwrap();
+    litellm_infra_postgres::revision::bump(&mut tx, &litellm_ports::config::ConfigScope::Global)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+}
+
+async fn add_endpoint(live: &Live, path: &str, org: Option<ulid::Ulid>, target: &str) {
+    let credential = credential_id(live).await;
+    sqlx::query!(
+        "INSERT INTO passthrough_endpoints (id, org_id, path, target, inject_credential_id) \
+         VALUES ($1, $2, $3, $4, $5)",
+        litellm_infra_postgres::ids::to_uuid(ulid::Ulid::new()),
+        org.map(litellm_infra_postgres::ids::to_uuid),
+        path,
+        target,
+        credential
+    )
+    .execute(&live.gateway.pool)
+    .await
+    .unwrap();
+}
+
+/// Calls `path` with the gateway key until the route table serves it (it answers 404 before),
+/// and returns the answer.
+async fn call_when_served(
+    live: &Live,
+    path: &str,
+    extra: &[(&str, &str)],
+) -> super::p3_wiring::Reply {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let mut request = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer {}\r\n",
+            live.gateway.key()
+        );
+        for (name, value) in extra {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        let reply = send(live.server.port(), &request).await;
+        if reply.status != 404 || Instant::now() > deadline {
+            return reply;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+fn passthrough_live(case: &'static str) -> impl std::future::Future<Output = Live> {
+    Live::open(
+        case,
+        Setup {
+            tune: |config| {
+                set(config, "passthrough.route_reload_seconds", 1.into());
+                set(
+                    config,
+                    "log.level",
+                    text("info,litellm_app::passthrough=debug"),
+                );
+            },
+            ..Setup::default()
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn passthrough_injects_the_credential_in_its_providers_format_and_strips_the_callers() {
+    let live = passthrough_live("server_p4_pt_format").await;
+    let target = Capture::start().await;
+    let decoy = Capture::start().await;
+    configure_credential(&live, Some("anthropic"), &[]).await;
+    add_endpoint(&live, "/pt/anthropic", None, &target.base).await;
+    let reply = call_when_served(
+        &live,
+        &format!("/pt/anthropic?url={}", decoy.base),
+        &[("x-target-url", &decoy.base)],
+    )
+    .await;
+    let log: Vec<String> = live
+        .server
+        .output_text()
+        .lines()
+        .filter(|l| l.contains("passthrough_routes") || l.contains("WARN") || l.contains("ERROR"))
+        .take(10)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(reply.status, 200, "{} {log:?}", reply.body);
+    let seen = target.requests();
+    assert_eq!(seen.len(), 1);
+    let headers = &seen[0].0;
+    assert_eq!(
+        headers.get("x-api-key").map(|v| v.to_str().unwrap()),
+        Some(super::p3_wiring::UPSTREAM_KEY),
+        "the provider's own header carries the credential"
+    );
+    assert!(headers.get("authorization").is_none(), "{headers:?}");
+    assert!(
+        !format!("{headers:?}").contains(live.gateway.key()),
+        "the caller's key reached the upstream"
+    );
+    assert!(
+        decoy.requests().is_empty(),
+        "a URL the client named was contacted with the gateway's credential"
+    );
+
+    configure_credential(&live, None, &[]).await;
+    add_endpoint(&live, "/pt/bearer", None, &target.base).await;
+    let reply = call_when_served(&live, "/pt/bearer", &[]).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let seen = target.requests();
+    assert_eq!(
+        seen[1].0.get("authorization").map(|v| v.to_str().unwrap()),
+        Some(format!("Bearer {}", super::p3_wiring::UPSTREAM_KEY).as_str())
+    );
+    assert!(seen[1].0.get("x-api-key").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn passthrough_refuses_a_credential_outside_its_owner_or_origin() {
+    let live = passthrough_live("server_p4_pt_owner").await;
+    let target = Capture::start().await;
+
+    configure_credential(&live, None, &["https://other.example".to_owned()]).await;
+    add_endpoint(&live, "/pt/origin", None, &target.base).await;
+    let reply = call_when_served(&live, "/pt/origin", &[]).await;
+    assert!(![200, 404].contains(&reply.status), "{}", reply.body);
+    assert!(
+        target.requests().is_empty(),
+        "the credential left for an origin it is not for"
+    );
+    assert_eq!(
+        refusals(&live, "this origin"),
+        1,
+        "{}",
+        live.server.output_text()
+    );
+
+    configure_credential(&live, None, &[]).await;
+    add_endpoint(&live, "/pt/org", Some(live.gateway.ids.org), &target.base).await;
+    let reply = call_when_served(&live, "/pt/org", &[]).await;
+    assert!(![200, 404].contains(&reply.status), "{}", reply.body);
+    assert!(
+        target.requests().is_empty(),
+        "an organization's endpoint used a gateway-wide credential"
+    );
+    assert_eq!(
+        refusals(&live, "another owner"),
+        1,
+        "{}",
+        live.server.output_text()
+    );
+}
+
+/// How many credential refusals the server logged with `reason` in them.
+fn refusals(live: &Live, reason: &str) -> usize {
+    live.server
+        .log_lines()
+        .iter()
+        .filter(|line| line["fields"]["event"] == "passthrough_credential_refused")
+        .filter(|line| {
+            line["fields"]["refusal"]
+                .as_str()
+                .is_some_and(|r| r.contains(reason))
+        })
+        .count()
+}
