@@ -40,7 +40,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
-use crate::auth::credentials;
+use crate::auth::{credentials, is_websocket_upgrade, websocket_credentials};
 use crate::client_ip::{TrustedProxies, request_context};
 use crate::error::{ErrorProtocol, ratelimit_headers, render};
 use crate::ops::{DrainState, InFlightGuard, inference_health, json_response};
@@ -112,7 +112,11 @@ impl<A: ApiAuthentication + 'static> Http<A> {
         parts: &Parts,
         route: &str,
     ) -> Result<Arc<Principal>, AppError> {
-        let creds = credentials(&parts.headers)?;
+        let creds = if is_websocket_upgrade(&parts.headers) {
+            websocket_credentials(&parts.headers)?
+        } else {
+            credentials(&parts.headers)?
+        };
         let ctx = self.context(parts, route)?;
         Ok(self
             .svc

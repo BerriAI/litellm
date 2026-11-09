@@ -825,3 +825,148 @@ async fn key_helpers_without_a_declared_longest_call_fail_closed() {
     })
     .await;
 }
+
+async fn connect_with_protocols(
+    addr: SocketAddr,
+    path: &str,
+    header_key: Option<&str>,
+    protocols: &str,
+) -> Result<(Ws, http::HeaderMap), tungstenite::Error> {
+    let mut req = format!("ws://{addr}{path}").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("sec-websocket-protocol", protocols.parse().unwrap());
+    if let Some(key) = header_key {
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {key}").parse().unwrap(),
+        );
+    }
+    tokio_tungstenite::connect_async(req)
+        .await
+        .map(|(socket, response)| (socket, response.headers().clone()))
+}
+
+fn key_protocol(key: &str) -> String {
+    format!("realtime, openai-insecure-api-key.{key}, openai-beta.realtime-v1")
+}
+
+fn refused_connect(result: Result<(Ws, http::HeaderMap), tungstenite::Error>) -> StatusCode {
+    refused_with(result.map(|(socket, _)| socket))
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn websocket_accepts_the_key_in_the_sdk_subprotocol_on_every_route() {
+    bounded(async {
+        let (logs, _guard) = capture_logs();
+        let w = world("rt_subprotocol_key", false, |_| {}).await;
+        let key = w.site.key().to_owned();
+        for path in SOCKET_PATHS {
+            let (mut socket, response) =
+                connect_with_protocols(w.addr, path, None, &key_protocol(&key))
+                    .await
+                    .unwrap_or_else(|error| panic!("{path}: {error}"));
+            let chosen = response
+                .get("sec-websocket-protocol")
+                .map(|value| value.to_str().unwrap().to_owned());
+            assert_eq!(chosen.as_deref(), Some("realtime"), "{path}");
+            assert!(
+                !format!("{response:?}").contains(&key),
+                "{path}: the key came back in the handshake response"
+            );
+            socket.close(None).await.ok();
+
+            let bad =
+                connect_with_protocols(w.addr, path, None, &key_protocol("sk-not-a-real-key"))
+                    .await;
+            assert_eq!(refused_connect(bad), StatusCode::UNAUTHORIZED, "{path}");
+            let empty =
+                connect_with_protocols(w.addr, path, None, "realtime, openai-insecure-api-key.")
+                    .await;
+            assert_eq!(
+                refused_connect(empty),
+                StatusCode::UNAUTHORIZED,
+                "{path}: an empty key"
+            );
+            let other_tokens =
+                connect_with_protocols(w.addr, path, None, "realtime, openai-beta.realtime-v1")
+                    .await;
+            assert_eq!(
+                refused_connect(other_tokens),
+                StatusCode::UNAUTHORIZED,
+                "{path}: no key in any token"
+            );
+            let mismatch = connect_with_protocols(
+                w.addr,
+                path,
+                None,
+                &format!(
+                    "realtime, openai-insecure-api-key.{key}, openai-insecure-api-key.sk-other"
+                ),
+            )
+            .await;
+            assert_eq!(
+                refused_connect(mismatch),
+                StatusCode::UNAUTHORIZED,
+                "{path}: two different keys"
+            );
+        }
+        assert!(!logs.text().contains(&key), "the key reached a log line");
+        w.site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn websocket_header_key_wins_over_the_subprotocol_key() {
+    bounded(async {
+        let w = world("rt_header_wins", false, |_| {}).await;
+        let key = w.site.key().to_owned();
+        let path = SOCKET_PATHS[0];
+        let valid_header =
+            connect_with_protocols(w.addr, path, Some(&key), &key_protocol("sk-not-a-real-key"))
+                .await;
+        assert!(valid_header.is_ok(), "a valid header key is not overridden");
+        let bad_header =
+            connect_with_protocols(w.addr, path, Some("sk-not-a-real-key"), &key_protocol(&key))
+                .await;
+        assert_eq!(
+            refused_connect(bad_header),
+            StatusCode::UNAUTHORIZED,
+            "a bad header key is not rescued by the subprotocol"
+        );
+        let header_only = connect(w.addr, path, Some(&key)).await;
+        assert!(header_only.is_ok(), "header-only auth still works");
+        w.site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(pg_heavy)]
+async fn a_native_websocket_with_the_sdk_subprotocols_opens_with_its_key() {
+    bounded(async {
+        let test = "api_http::realtime_routes::a_native_websocket_with_the_sdk_subprotocols_opens_with_its_key";
+        if !litellm_test_suite::sdk::ensure_installed(test).unwrap() {
+            return;
+        }
+        let w = world("rt_sdk_native", false, |_| {}).await;
+        let base = url::Url::parse(&format!("http://{}", w.addr)).unwrap();
+        let key = litellm_util::secret::SecretValue::new(w.site.key());
+        let run = |args: Value| {
+            litellm_test_suite::sdk::run_case("realtime_open", &base, &key, &args).unwrap()
+        };
+        let opened = run(json!({"model": GROUP}));
+        assert_eq!(opened["opened"], true, "{opened}");
+        assert_eq!(
+            opened["protocol"], "realtime",
+            "the gateway selects the non-secret subprotocol: {opened}"
+        );
+        let wrong = run(json!({"model": GROUP, "use_wrong_key": true}));
+        assert_eq!(wrong["opened"], false, "{wrong}");
+        assert_eq!(w.site.rig.stub_realtime.connects.load(Ordering::SeqCst), 1);
+        w.site.close().await;
+    })
+    .await;
+}

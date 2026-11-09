@@ -15,7 +15,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use http::{HeaderName, HeaderValue, StatusCode};
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
@@ -29,6 +29,7 @@ use litellm_domain::passthrough::route::HttpMethod;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::auth::{is_websocket_upgrade, offered_subprotocols};
 use crate::error::{ErrorProtocol, ratelimit_headers};
 use crate::inference::{Http, detached, fail, read_limited_body, traced};
 use crate::realtime::{ReadEnd, header_bytes, is_capacity};
@@ -48,20 +49,19 @@ pub fn attach_sockets(router: Router, sockets: Arc<PassthroughSockets>) -> Route
     router.layer(Extension(sockets))
 }
 
-fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::UPGRADE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
-}
-
 fn headers_of(parts: &http::request::Parts) -> Vec<(String, String)> {
     parts
         .headers
         .iter()
+        .filter(|(name, _)| name.as_str() != "sec-websocket-protocol")
         .filter_map(|(name, value)| {
             Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
         })
+        .chain(
+            Some(offered_subprotocols(&parts.headers))
+                .filter(|tokens| !tokens.is_empty())
+                .map(|tokens| ("sec-websocket-protocol".to_owned(), tokens.join(", "))),
+        )
         .collect()
 }
 
@@ -246,6 +246,7 @@ async fn socket_upgrade<A: ApiAuthentication + 'static>(
         let limit = sockets.max_message_bytes();
         let tasks = http.svc.tasks.clone();
         upgrade
+            .protocols(offered_subprotocols(&parts.headers))
             .max_message_size(limit)
             .max_frame_size(limit)
             .on_upgrade(move |socket| async move {

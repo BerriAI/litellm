@@ -61,3 +61,53 @@ fn non_empty(token: &str) -> Result<SecretValue, AuthError> {
         token => Ok(SecretValue::new(token)),
     }
 }
+
+const SEC_WEBSOCKET_PROTOCOL: &str = "sec-websocket-protocol";
+/// The subprotocol token the official SDKs carry an API key in (a browser WebSocket cannot set
+/// headers): `openai-insecure-api-key.<key>`.
+const KEY_SUBPROTOCOL_PREFIX: &str = "openai-insecure-api-key.";
+
+fn subprotocol_tokens(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+}
+
+/// The credentials of a WebSocket upgrade: the key headers as for any request, and only when
+/// there are none, the key of an `openai-insecure-api-key.` subprotocol token. Other tokens are
+/// ignored, an empty key or two different keys are `Unauthenticated`, and a header key always
+/// wins.
+pub fn websocket_credentials(headers: &HeaderMap) -> Result<Option<Credentials>, AuthError> {
+    if let Some(from_headers) = credentials(headers)? {
+        return Ok(Some(from_headers));
+    }
+    let mut keys =
+        subprotocol_tokens(headers).filter_map(|token| token.strip_prefix(KEY_SUBPROTOCOL_PREFIX));
+    let Some(first) = keys.next() else {
+        return Ok(None);
+    };
+    if first.is_empty() || keys.any(|other| other != first) {
+        return Err(AuthError::Unauthenticated);
+    }
+    Ok(Some(Credentials::Bearer(SecretValue::new(first))))
+}
+
+/// Whether the request asks for a WebSocket upgrade.
+pub(crate) fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+/// The `Sec-WebSocket-Protocol` tokens a client offered, without the key-bearing one: what may
+/// be selected in the handshake and passed on to an upstream. The key never is.
+pub fn offered_subprotocols(headers: &HeaderMap) -> Vec<String> {
+    subprotocol_tokens(headers)
+        .filter(|token| !token.is_empty() && !token.starts_with(KEY_SUBPROTOCOL_PREFIX))
+        .map(str::to_owned)
+        .collect()
+}
