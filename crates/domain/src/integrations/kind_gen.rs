@@ -35,6 +35,11 @@ pub enum IntegrationKind {
     Galileo,
     Literalai,
     Deepeval,
+    Helicone,
+    Lunary,
+    Athina,
+    Promptlayer,
+    Greenscale,
 }
 
 persisted_names!(IntegrationKind, id, {
@@ -68,6 +73,11 @@ persisted_names!(IntegrationKind, id, {
     Galileo => "galileo",
     Literalai => "literalai",
     Deepeval => "deepeval",
+    Helicone => "helicone",
+    Lunary => "lunary",
+    Athina => "athina",
+    Promptlayer => "promptlayer",
+    Greenscale => "greenscale",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -95,7 +105,7 @@ pub enum LegacyTarget {
 }
 
 impl IntegrationKind {
-    pub const ALL: [IntegrationKind; 30] = [
+    pub const ALL: [IntegrationKind; 35] = [
         IntegrationKind::GenericApi,
         IntegrationKind::GcsBucket,
         IntegrationKind::AzureBlob,
@@ -126,6 +136,11 @@ impl IntegrationKind {
         IntegrationKind::Galileo,
         IntegrationKind::Literalai,
         IntegrationKind::Deepeval,
+        IntegrationKind::Helicone,
+        IntegrationKind::Lunary,
+        IntegrationKind::Athina,
+        IntegrationKind::Promptlayer,
+        IntegrationKind::Greenscale,
     ];
 
     /// The kinds a license feature controls.
@@ -167,6 +182,11 @@ impl IntegrationKind {
             IntegrationKind::Galileo => &[],
             IntegrationKind::Literalai => &[],
             IntegrationKind::Deepeval => &[],
+            IntegrationKind::Helicone => &[],
+            IntegrationKind::Lunary => &[],
+            IntegrationKind::Athina => &[],
+            IntegrationKind::Promptlayer => &[],
+            IntegrationKind::Greenscale => &[],
         }
     }
 
@@ -202,6 +222,11 @@ impl IntegrationKind {
             IntegrationKind::Galileo => IntegrationFamily::Tracing,
             IntegrationKind::Literalai => IntegrationFamily::Tracing,
             IntegrationKind::Deepeval => IntegrationFamily::Tracing,
+            IntegrationKind::Helicone => IntegrationFamily::Tracing,
+            IntegrationKind::Lunary => IntegrationFamily::Tracing,
+            IntegrationKind::Athina => IntegrationFamily::Tracing,
+            IntegrationKind::Promptlayer => IntegrationFamily::Tracing,
+            IntegrationKind::Greenscale => IntegrationFamily::Tracing,
         }
     }
 
@@ -239,6 +264,11 @@ impl IntegrationKind {
             IntegrationKind::Galileo => None,
             IntegrationKind::Literalai => None,
             IntegrationKind::Deepeval => None,
+            IntegrationKind::Helicone => None,
+            IntegrationKind::Lunary => None,
+            IntegrationKind::Athina => None,
+            IntegrationKind::Promptlayer => None,
+            IntegrationKind::Greenscale => None,
         }
     }
 
@@ -274,6 +304,11 @@ impl IntegrationKind {
             IntegrationKind::Galileo => DeliveryMode::Event,
             IntegrationKind::Literalai => DeliveryMode::Event,
             IntegrationKind::Deepeval => DeliveryMode::Event,
+            IntegrationKind::Helicone => DeliveryMode::Event,
+            IntegrationKind::Lunary => DeliveryMode::Event,
+            IntegrationKind::Athina => DeliveryMode::Event,
+            IntegrationKind::Promptlayer => DeliveryMode::Event,
+            IntegrationKind::Greenscale => DeliveryMode::Event,
         }
     }
 
@@ -310,6 +345,11 @@ impl IntegrationKind {
             "galileo" => Some(IntegrationKind::Galileo),
             "literalai" => Some(IntegrationKind::Literalai),
             "deepeval" => Some(IntegrationKind::Deepeval),
+            "helicone" => Some(IntegrationKind::Helicone),
+            "lunary" => Some(IntegrationKind::Lunary),
+            "athina" => Some(IntegrationKind::Athina),
+            "promptlayer" => Some(IntegrationKind::Promptlayer),
+            "greenscale" => Some(IntegrationKind::Greenscale),
             _ => None,
         }
     }
@@ -356,9 +396,11 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         "galileo" => Some(LegacyTarget::Driver(IntegrationKind::Galileo)),
         "literalai" => Some(LegacyTarget::Driver(IntegrationKind::Literalai)),
         "deepeval" => Some(LegacyTarget::Driver(IntegrationKind::Deepeval)),
-        "athina" | "greenscale" | "helicone" | "lunary" | "promptlayer" => {
-            Some(LegacyTarget::Elsewhere("infra-integrations-tracing"))
-        }
+        "helicone" => Some(LegacyTarget::Driver(IntegrationKind::Helicone)),
+        "lunary" => Some(LegacyTarget::Driver(IntegrationKind::Lunary)),
+        "athina" => Some(LegacyTarget::Driver(IntegrationKind::Athina)),
+        "promptlayer" => Some(LegacyTarget::Driver(IntegrationKind::Promptlayer)),
+        "greenscale" => Some(LegacyTarget::Driver(IntegrationKind::Greenscale)),
         "azure_sentinel" | "clickhouse" | "datadog" | "datadog_metrics" | "pointfive"
         | "supabase" | "zerobus" => Some(LegacyTarget::Elsewhere("infra-integrations-sinks")),
         "cloudzero"

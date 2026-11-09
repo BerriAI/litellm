@@ -8,4 +8,5 @@ mod otlp_presets;
 mod otlp_synth;
 mod rest_a;
 mod rest_b;
+mod rest_c;
 mod rest_support;
