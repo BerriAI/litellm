@@ -199,13 +199,17 @@ async fn p4_services_are_assembled_and_routes_respond() {
     )
     .await;
     assert_eq!(json_status, 413, "{json_answer}");
+    assert!(
+        json_answer.contains("length limit exceeded"),
+        "the inbound limit answers a JSON call: {json_answer}"
+    );
 
     let boundary = "p4boundary";
     let multipart = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nassistants\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\n{}\r\n--{boundary}--\r\n",
         "a".repeat(2 * 1_048_576)
     );
-    let (_, upload_answer) = send_large(
+    let (upload_status, upload_answer) = send_large(
         port,
         &format!(
             "POST /v1/files HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer {}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n\r\n{multipart}",
@@ -214,6 +218,7 @@ async fn p4_services_are_assembled_and_routes_respond() {
         ),
     )
     .await;
+    assert_ne!(upload_status, 413, "{upload_answer}");
     assert_ne!(
         upload_answer, "length limit exceeded",
         "an upload is bounded by its route, not by the inbound limit"
