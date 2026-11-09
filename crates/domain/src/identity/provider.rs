@@ -707,12 +707,11 @@ fn outbound_url(url: &Url, scope: ProviderScope, field: &'static str) -> Result<
 }
 
 fn loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(ip)) => IpAddr::V4(ip).is_loopback(),
-        Some(Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback(),
-        Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
-        None => false,
-    }
+    url.host().is_some_and(|host| match host {
+        Host::Ipv4(ip) => IpAddr::V4(ip).is_loopback(),
+        Host::Ipv6(ip) => IpAddr::V6(ip).is_loopback(),
+        Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+    })
 }
 
 fn https_url(url: &Url, field: &'static str) -> Result<(), ConfigError> {
