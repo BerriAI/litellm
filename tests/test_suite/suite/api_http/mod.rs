@@ -39,8 +39,16 @@ use crate::support::{LogBuf, bounded};
 
 mod admission_http;
 mod error;
+mod files_routes;
+mod gemini_routes;
 mod inference;
+mod media_routes;
 mod ops;
+mod passthrough_routes;
+mod passthrough_ws_routes;
+mod realtime_routes;
+mod resources_routes;
+mod responses_routes;
 
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
 
@@ -513,6 +521,7 @@ fn inbound_cfg(max_body_bytes: usize, max_concurrency: usize) -> InboundConfig {
         max_concurrency,
         data_plane_cors_origins: Vec::new(),
         admin_cors_origins: Vec::new(),
+        body_limit_exemption: litellm_api_http::inbound::BodyLimitExemption::none(),
     }
 }
 

@@ -17,6 +17,7 @@ use http::HeaderName;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::catalog::CatalogEntry;
 use litellm_domain::cost::version::PriceVersion;
+pub use litellm_domain::jobs::JobTerminal;
 use litellm_domain::router::policy::UnsupportedPolicy;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{Usage, UsageSource};
@@ -30,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::config::DeploymentRow;
+use crate::media::MediaBody;
 use crate::session::RealtimeProvider;
 
 /// An API surface a provider can serve natively.
@@ -43,10 +45,19 @@ pub enum Protocol {
     Interactions,
     A2a,
     Embeddings,
+    ImageGeneration,
+    ImageEdit,
+    ImageVariation,
+    Transcription,
+    Translation,
+    Speech,
+    Moderations,
+    Rerank,
+    Ocr,
 }
 
 impl Protocol {
-    pub const ALL: [Protocol; 8] = [
+    pub const ALL: [Protocol; 17] = [
         Protocol::Chat,
         Protocol::Messages,
         Protocol::Responses,
@@ -55,21 +66,30 @@ impl Protocol {
         Protocol::Interactions,
         Protocol::A2a,
         Protocol::Embeddings,
+        Protocol::ImageGeneration,
+        Protocol::ImageEdit,
+        Protocol::ImageVariation,
+        Protocol::Transcription,
+        Protocol::Translation,
+        Protocol::Speech,
+        Protocol::Moderations,
+        Protocol::Rerank,
+        Protocol::Ocr,
     ];
 
-    fn bit(self) -> u8 {
-        1 << (self as u8)
+    fn bit(self) -> u32 {
+        1 << (self as u32)
     }
 }
 
 const _: () = assert!(
-    Protocol::ALL.len() <= u8::BITS as usize,
+    Protocol::ALL.len() <= u32::BITS as usize,
     "ProtocolSet is one bit per protocol"
 );
 
 /// A set of protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct ProtocolSet(u8);
+pub struct ProtocolSet(u32);
 
 impl ProtocolSet {
     pub const EMPTY: ProtocolSet = ProtocolSet(0);
@@ -220,6 +240,9 @@ pub enum FrozenBody {
     Completions(completions::Request),
     Embeddings(embeddings::Request),
     Responses(responses::Request),
+    GenerateContent(generate_content::Invocation),
+    Interactions(interactions::CreateRequest),
+    Media(MediaBody),
 }
 
 impl FrozenBody {
@@ -230,6 +253,9 @@ impl FrozenBody {
             FrozenBody::Completions(_) => Protocol::TextCompletion,
             FrozenBody::Embeddings(_) => Protocol::Embeddings,
             FrozenBody::Responses(_) => Protocol::Responses,
+            FrozenBody::GenerateContent(_) => Protocol::GenerateContent,
+            FrozenBody::Interactions(_) => Protocol::Interactions,
+            FrozenBody::Media(body) => body.protocol(),
         }
     }
 }
@@ -529,15 +555,6 @@ pub enum JobPoll<S> {
     NotFound,
 }
 
-/// How an upstream job ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JobTerminal {
-    Completed,
-    Failed,
-    Cancelled,
-    Expired,
-}
-
 /// The upstream's answer to a cancel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelAck {
@@ -571,13 +588,15 @@ pub struct Upload<T> {
 }
 
 /// A content event of an image stream.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(untagged)]
 pub enum ImageStreamEvent {
     Partial(images::PartialImageEvent),
     Completed(images::CompletedEvent),
 }
 
-/// The request that creates a video job: a new clip, or a remix of an existing one.
+/// The request that creates a video job: a new clip, a remix, an edit or an extension of an
+/// existing one. `source` is the upstream's own id of that video, never one the client wrote.
 #[derive(Debug, Clone)]
 pub enum VideoRequest {
     Create(video::CreateRequest),
@@ -585,6 +604,30 @@ pub enum VideoRequest {
         source: ProviderResourceRef,
         request: video::RemixRequest,
     },
+    Edit {
+        source: ProviderResourceRef,
+        request: video::EditRequest,
+    },
+    Extend {
+        source: ProviderResourceRef,
+        request: video::ExtensionRequest,
+    },
+}
+
+/// What a fine-tuning job's provider can prove of the training it did. The gateway settles a
+/// job that was cut short only on one of the first three, and keeps one that is `Unreported`
+/// unsettled rather than bill it at a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrainingReport {
+    /// The tokens the provider reports it trained.
+    Tokens(u64),
+    /// No training took place.
+    NotStarted,
+    /// Whole epochs were trained but no token count is reported.
+    Epochs {
+        completed: u64,
+    },
+    Unreported,
 }
 
 pub trait ImagesProvider: Provider {
@@ -637,7 +680,7 @@ pub trait OcrProvider: Provider {
 pub trait GeminiGenerateProvider: Provider {
     fn generate<'a>(
         &'a self,
-        call: Call<'a, generate_content::Request>,
+        call: Call<'a, generate_content::Invocation>,
     ) -> CallResult<'a, generate_content::Response, generate_content::Chunk>;
 }
 
@@ -776,7 +819,7 @@ pub trait FineTuningProvider: Provider {
         c: &'a ResolvedCredentials,
         job: &'a ProviderJobRef,
         status: &'a fine_tuning::FineTuningJob,
-    ) -> ProviderFuture<'a, Usage>;
+    ) -> ProviderFuture<'a, TrainingReport>;
 }
 
 pub trait VideoProvider: Provider {
@@ -825,6 +868,14 @@ pub trait AssistantsProvider: Provider {
         assistant: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, assistants::Assistant>;
 
+    fn update_assistant_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        assistant: &'a ProviderResourceRef,
+        request: &'a assistants::UpdateAssistantRequest,
+    ) -> ProviderFuture<'a, assistants::Assistant>;
+
     fn delete_assistant_on<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,
@@ -842,6 +893,14 @@ pub trait AssistantsProvider: Provider {
         d: &'a DeploymentView<'a>,
         c: &'a ResolvedCredentials,
         thread: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, assistants::Thread>;
+
+    fn update_thread_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        thread: &'a ProviderResourceRef,
+        request: &'a assistants::UpdateThreadRequest,
     ) -> ProviderFuture<'a, assistants::Thread>;
 
     fn delete_thread_on<'a>(
@@ -865,11 +924,37 @@ pub trait AssistantsProvider: Provider {
         message: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, assistants::Message>;
 
+    fn update_message_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        thread: &'a ProviderResourceRef,
+        message: &'a ProviderResourceRef,
+        request: &'a assistants::UpdateMessageRequest,
+    ) -> ProviderFuture<'a, assistants::Message>;
+
+    fn delete_message_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        thread: &'a ProviderResourceRef,
+        message: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
+
     /// Starts a non-streaming run on `thread` (§8.18.3 D); a streamed run is a Call.
     fn submit_run<'a>(
         &'a self,
         thread: &'a ProviderResourceRef,
         call: Call<'a, assistants::CreateRunRequest>,
+    ) -> ProviderFuture<'a, ProviderJobRef>;
+
+    /// Answers the tool calls a run stopped for (`requires_action`) and lets it continue; the
+    /// reference returned polls the continued run.
+    fn submit_tool_outputs<'a>(
+        &'a self,
+        thread: &'a ProviderResourceRef,
+        run: &'a ProviderJobRef,
+        call: Call<'a, assistants::SubmitToolOutputsRequest>,
     ) -> ProviderFuture<'a, ProviderJobRef>;
 
     fn poll_run<'a>(
@@ -951,6 +1036,14 @@ pub trait EvalsProvider: Provider {
         eval: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, evals::Eval>;
 
+    fn update_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        eval: &'a ProviderResourceRef,
+        request: &'a evals::UpdateRequest,
+    ) -> ProviderFuture<'a, evals::Eval>;
+
     fn delete_on<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,
@@ -985,6 +1078,22 @@ pub trait EvalsProvider: Provider {
         job: &'a ProviderJobRef,
         status: &'a evals::EvalRun,
     ) -> ProviderFuture<'a, Usage>;
+
+    fn get_run_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        eval: &'a ProviderResourceRef,
+        run: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, evals::EvalRun>;
+
+    fn delete_run_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        eval: &'a ProviderResourceRef,
+        run: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
 }
 
 pub trait VectorStoresProvider: Provider {
@@ -1036,6 +1145,13 @@ pub trait VectorStoresProvider: Provider {
         store: &'a ProviderResourceRef,
         file: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, DeleteOutcome>;
+
+    /// The query travels in the request body; only the store reference is part of the path.
+    fn search_on<'a>(
+        &'a self,
+        store: &'a ProviderResourceRef,
+        call: Call<'a, vector_stores::SearchRequest>,
+    ) -> UnaryResult<'a, vector_stores::SearchResponse>;
 }
 
 pub trait SkillsProvider: Provider {
@@ -1145,6 +1261,114 @@ impl ProviderPorts {
         .into_iter()
         .flatten()
         .chain(self.families.port_ids())
+    }
+}
+
+/// One provider served by two adapters: the first holds the chat-shaped ports and their cost
+/// bound, the second the endpoint families. A protocol is bounded and described by the adapter
+/// that serves it.
+struct JoinedProvider {
+    base: Arc<dyn CostBoundProvider>,
+    families: Arc<dyn CostBoundProvider>,
+}
+
+impl JoinedProvider {
+    fn base_serves(body: &FrozenBody) -> bool {
+        matches!(
+            body,
+            FrozenBody::Chat(_)
+                | FrozenBody::Messages(_)
+                | FrozenBody::Completions(_)
+                | FrozenBody::Embeddings(_)
+                | FrozenBody::Responses(_)
+        )
+    }
+}
+
+impl Provider for JoinedProvider {
+    fn id(&self) -> ProviderId {
+        self.base.id()
+    }
+
+    fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
+        let mut caps = self.base.capabilities(d);
+        let extra = self.families.capabilities(d);
+        caps.native = extra
+            .native
+            .iter()
+            .fold(caps.native, |native, protocol| native.with(protocol));
+        for (protocol, source) in extra.usage_source {
+            caps.usage_source.entry(protocol).or_insert(source);
+        }
+        caps
+    }
+
+    fn proven_zero_statuses(&self, d: &DeploymentView<'_>) -> BTreeSet<u16> {
+        let mut statuses = self.base.proven_zero_statuses(d);
+        statuses.extend(self.families.proven_zero_statuses(d));
+        statuses
+    }
+}
+
+impl CostBoundProvider for JoinedProvider {
+    fn bound(
+        &self,
+        d: &DeploymentView<'_>,
+        req: &FrozenRequest,
+        price: &PriceVersion,
+    ) -> Result<UpperBound, Unboundable> {
+        if Self::base_serves(&req.body) {
+            self.base.bound(d, req, price)
+        } else {
+            self.families.bound(d, req, price)
+        }
+    }
+}
+
+impl FamilyPorts {
+    fn or(self, other: FamilyPorts) -> FamilyPorts {
+        FamilyPorts {
+            images: self.images.or(other.images),
+            audio: self.audio.or(other.audio),
+            moderations: self.moderations.or(other.moderations),
+            rerank: self.rerank.or(other.rerank),
+            ocr: self.ocr.or(other.ocr),
+            video: self.video.or(other.video),
+            realtime: self.realtime.or(other.realtime),
+            files: self.files.or(other.files),
+            batches: self.batches.or(other.batches),
+            fine_tuning: self.fine_tuning.or(other.fine_tuning),
+            assistants: self.assistants.or(other.assistants),
+            containers: self.containers.or(other.containers),
+            evals: self.evals.or(other.evals),
+            vector_stores: self.vector_stores.or(other.vector_stores),
+            skills: self.skills.or(other.skills),
+            interactions: self.interactions.or(other.interactions),
+            gemini_generate: self.gemini_generate.or(other.gemini_generate),
+            compact: self.compact.or(other.compact),
+        }
+    }
+}
+
+impl ProviderPorts {
+    /// This adapter's ports together with the endpoint families another adapter of the same
+    /// provider serves. A port both hold stays this adapter's.
+    pub fn join(self, families: ProviderPorts) -> ProviderPorts {
+        let bound: Arc<dyn CostBoundProvider> = Arc::new(JoinedProvider {
+            base: self.bound,
+            families: families.bound,
+        });
+        ProviderPorts {
+            chat: self.chat.or(families.chat),
+            messages: self.messages.or(families.messages),
+            responses: self.responses.or(families.responses),
+            completions: self.completions.or(families.completions),
+            embeddings: self.embeddings.or(families.embeddings),
+            count_tokens: self.count_tokens.or(families.count_tokens),
+            models: self.models.or(families.models),
+            families: self.families.or(families.families),
+            bound,
+        }
     }
 }
 

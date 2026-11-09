@@ -351,8 +351,13 @@ impl StreamEvent {
     /// Whether the event is an output delta (text, arguments, reasoning), the event that commits
     /// a stream (design §8.3).
     pub fn carries_content(&self) -> bool {
-        self.kind.starts_with("response.") && self.kind.ends_with(".delta")
+        is_content_kind(&self.kind)
     }
+}
+
+/// Whether a stream event of this `type` is an output delta (text, arguments, reasoning).
+pub fn is_content_kind(kind: &str) -> bool {
+    kind.starts_with("response.") && kind.ends_with(".delta")
 }
 
 impl StreamEvent {

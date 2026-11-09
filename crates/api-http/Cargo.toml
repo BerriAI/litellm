@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 litellm-app.workspace = true
 litellm-domain.workspace = true
+litellm-protocol.workspace = true
 litellm-util.workspace = true
 axum.workspace = true
 tower.workspace = true
@@ -30,3 +31,4 @@ serde.workspace = true
 url.workspace = true
 cookie.workspace = true
 jiff.workspace = true
+tungstenite.workspace = true

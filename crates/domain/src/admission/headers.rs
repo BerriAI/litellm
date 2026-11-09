@@ -58,6 +58,7 @@ pub fn v3_scope_name(kind: ScopeKind) -> &'static str {
         ScopeKind::AgentSession => "agent_session",
         ScopeKind::McpServer => "mcp_server",
         ScopeKind::ShadowEvalJob => "shadow_eval_job",
+        ScopeKind::EnqueuedTokens => "enqueued_tokens",
     }
 }
 

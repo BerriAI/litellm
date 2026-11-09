@@ -11,6 +11,9 @@
 mod chat;
 mod count_tokens;
 mod messages;
+mod skills;
+
+pub use skills::{SkillsAdapter, SkillsDeps};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

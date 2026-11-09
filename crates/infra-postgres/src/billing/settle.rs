@@ -50,7 +50,8 @@ pub(super) enum Payload {
     Resolution(Resolution),
     /// Nothing: an abort before dispatch.
     Bare,
-    /// A lease expiry applied by recovery: the effect follows from the operation row alone.
+    /// A lease expiry applied by recovery, or a job's timeout or loss: the effect follows from
+    /// the operation row alone.
     Expiry,
 }
 
@@ -195,22 +196,66 @@ pub(super) async fn settle(
     b: SettlementBatch,
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
+    let prepared = prepare(b)?;
+    transact(
+        pool,
+        idgen,
+        prepared.lease,
+        prepared.items,
+        &prepared.effects,
+        n,
+    )
+    .await
+}
+
+/// A settlement batch that passed its checks, ready to run inside a transaction.
+pub(super) struct Prepared {
+    lease: Option<Lease>,
+    items: Vec<Item>,
+    effects: Vec<SettleEffect>,
+}
+
+/// The checks of `settle` before any statement: only settlement events, effects naming
+/// operations of the batch, a job's end carrying its finish effect; the `release` operations
+/// become `AbortBeforeDispatch` items.
+pub(super) fn prepare(b: SettlementBatch) -> Result<Prepared, BillingError> {
     if b.effects.iter().any(|effect| match effect {
-        SettleEffect::SaveResponse { op, .. } => !b.items.iter().any(|item| item.op == *op),
+        SettleEffect::SaveResponse { op, .. }
+        | SettleEffect::ActivateResource { op, .. }
+        | SettleEffect::ReleaseEnqueued { op }
+        | SettleEffect::FinishAsyncJob { op, .. } => !b.items.iter().any(|item| item.op == *op),
+        SettleEffect::RecordConversation(_) => false,
+        SettleEffect::SuspendAsyncJob { .. } => true,
     }) {
         return Err(BillingError::InvalidBatch(
             "an effect names an operation outside the batch",
         ));
     }
+    let finished: BTreeSet<OperationId> = b
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            SettleEffect::FinishAsyncJob { op, .. } => Some(*op),
+            _ => None,
+        })
+        .collect();
     let mut items = Vec::with_capacity(b.items.len() + b.release.len());
     for item in b.items {
-        if !matches!(
-            item.event,
-            BillingEvent::CacheHitSettle
-                | BillingEvent::SettleNotInvoked
-                | BillingEvent::Settle { .. }
-        ) {
+        let settles_job = matches!(item.event, BillingEvent::AsyncJobFinished { .. });
+        let is_settlement = settles_job
+            || matches!(
+                item.event,
+                BillingEvent::CacheHitSettle
+                    | BillingEvent::SettleNotInvoked
+                    | BillingEvent::Settle { .. }
+            );
+        if !is_settlement {
             return Err(BillingError::InvalidBatch("the event is not a settlement"));
+        }
+        if settles_job != finished.contains(&item.op) {
+            return Err(BillingError::InvalidBatch(
+                "a job's end settles with async_job_finished and its finish effect",
+            ));
         }
         items.push(metered(item));
     }
@@ -219,7 +264,45 @@ pub(super) async fn settle(
         event: BillingEvent::AbortBeforeDispatch,
         payload: Payload::Bare,
     }));
-    transact(pool, idgen, b.lease, items, &b.effects, n).await
+    Ok(Prepared {
+        lease: b.lease,
+        items,
+        effects: b.effects,
+    })
+}
+
+/// The settlement of `prepared` inside the open transaction `tx`, the first half of a
+/// settle-and-arm; nothing to settle runs no statement.
+pub(super) async fn settle_in(
+    tx: &mut Transaction<'static, Postgres>,
+    idgen: &dyn IdGen,
+    prepared: Prepared,
+    n: &mut Statements,
+) -> Result<Settled, BillingError> {
+    if prepared.items.is_empty() {
+        return Ok(Settled { items: Vec::new() });
+    }
+    let ids = operation_ids(&prepared.items)?;
+    let presented = prepared.lease.map_or(0, |lease| lease.generation);
+    decide_and_write(
+        tx,
+        idgen,
+        presented,
+        prepared.items,
+        &ids,
+        &prepared.effects,
+        n,
+    )
+    .await
+}
+
+/// The operation ids of `items`, which must not repeat.
+fn operation_ids(items: &[Item]) -> Result<Vec<Uuid>, BillingError> {
+    let ids: Vec<Uuid> = items.iter().map(|item| to_uuid(item.op.ulid())).collect();
+    if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+        return Err(BillingError::InvalidBatch("operation listed twice"));
+    }
+    Ok(ids)
 }
 
 fn metered(item: SettleItem) -> Item {
@@ -248,10 +331,7 @@ pub(super) async fn transact(
     if items.is_empty() {
         return Ok(Settled { items: Vec::new() });
     }
-    let ids: Vec<Uuid> = items.iter().map(|item| to_uuid(item.op.ulid())).collect();
-    if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
-        return Err(BillingError::InvalidBatch("operation listed twice"));
-    }
+    let ids = operation_ids(&items)?;
     let presented = lease.map_or(0, |lease| lease.generation);
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
@@ -341,7 +421,7 @@ async fn expire_in(
         event: BillingEvent::LeaseExpired,
         payload: Payload::Expiry,
     };
-    let applied = match decide(row, item, generation)? {
+    let applied = match decide(row, item, generation, false)? {
         Decision::Apply(a) => *a,
         Decision::Existing(_) => {
             return Err(BillingError::InvalidTransition {
@@ -374,6 +454,15 @@ async fn decide_and_write(
     effects: &[SettleEffect],
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
+    let poll_fenced: BTreeSet<Uuid> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            SettleEffect::FinishAsyncJob { op, .. } | SettleEffect::SuspendAsyncJob { op, .. } => {
+                Some(to_uuid(op.ulid()))
+            }
+            _ => None,
+        })
+        .collect();
     n.sent();
     let mut rows: HashMap<Uuid, OpRow> = lock_operations(tx, ids)
         .await?
@@ -408,7 +497,8 @@ async fn decide_and_write(
         // The batch's lease is judged per operation (E-FR-1 ④); a take-over (`expire_in`)
         // presents the generation it just took instead.
         let state = parse_state(&row.state).map_err(persistence)?;
-        match decide(row, item, fenced_generation(state, presented))? {
+        let fenced = poll_fenced.contains(&id);
+        match decide(row, item, fenced_generation(state, presented), fenced)? {
             Decision::Existing(settled) => outcomes.push(settled),
             Decision::Apply(a) => {
                 outcomes.push(SettledItem {
@@ -483,7 +573,12 @@ enum Decision {
 /// transition must present the current lease generation (late evidence is fenced by the
 /// evidence instead). The effect must match what the item carries: usage for a settlement or an
 /// uncertain outcome, a resolution for a manual decision, nothing for an abort.
-fn decide(row: OpRow, item: Item, presented: u64) -> Result<Decision, BillingError> {
+fn decide(
+    row: OpRow,
+    item: Item,
+    presented: u64,
+    poll_fenced: bool,
+) -> Result<Decision, BillingError> {
     let from = parse_state(&row.state).map_err(persistence)?;
     let contract: SettlementContract = parse(
         &row.settlement_contract,
@@ -523,6 +618,7 @@ fn decide(row: OpRow, item: Item, presented: u64) -> Result<Decision, BillingErr
             return Err(BillingError::StaleGeneration { presented, current });
         }
         Fencing::LeaseGeneration | Fencing::None | Fencing::EvidenceOnly => {}
+        Fencing::PollGeneration if poll_fenced => {}
         Fencing::PollGeneration => return Err(invalid()),
     }
     let step = step?;

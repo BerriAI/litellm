@@ -179,8 +179,9 @@ fn scope_and_resource_kinds_parse() {
         ScopeKind::AgentSession,
         ScopeKind::McpServer,
         ScopeKind::ShadowEvalJob,
+        ScopeKind::EnqueuedTokens,
     ];
-    assert_eq!(scopes.len(), 11);
+    assert_eq!(scopes.len(), 12);
     for k in scopes {
         assert_eq!(k.as_str(), json_str(&k));
         assert_eq!(ScopeKind::from_str(k.as_str()), Ok(k));

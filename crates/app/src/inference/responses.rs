@@ -8,18 +8,23 @@ use jiff::Timestamp;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::controls::MockControls;
 use litellm_domain::ids::{
-    ApiKeyId, DeploymentId, ModelGroupId, OperationId, ResponseId, ServiceAccountId, TeamId, UserId,
+    ApiKeyId, CredentialId, DeploymentId, ModelGroupId, OperationId, ResponseId, ServiceAccountId,
+    TeamId, UserId,
 };
-use litellm_domain::responses::{ItemHash, ResponseProtocol, Viewer, effective_store, retention};
+use litellm_domain::responses::background::{GATEWAY_SHUTDOWN, admit_background};
+use litellm_domain::responses::{
+    Access, ItemHash, ResponseProtocol, Viewer, can_access, effective_store, retention,
+};
 use litellm_domain::router::commit::EventKind;
 use litellm_domain::state::response::ResponseState;
 use litellm_domain::usage::Usage;
 use litellm_ports::billing::{AdmitEffect, SettleEffect};
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
-use litellm_ports::responses::ResponseRecord;
+use litellm_ports::responses::{ConversationRecord, NewResponseRow, ResponseRecord};
 use litellm_protocol::Nullable;
 use litellm_protocol::responses::{Input, Item, Request, Response, Status, StreamEvent};
 use serde_json::{Number, Value, json};
+use std::sync::Arc;
 
 use super::mock_stream::pieces;
 use super::pipeline::count_texts;
@@ -28,10 +33,13 @@ use super::{CallEndpoint, MOCK_TEXT};
 use crate::auth::Principal;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
+use crate::resources::ResourceRefSet;
+use crate::responses::background::{BackgroundRun, Registration, ReserveError, SEQ_KEY, Stop};
 use crate::responses::expand::{
     expand_history, find_parent, history_hashes, input_items, viewer_of,
 };
 use crate::responses::store_error;
+use crate::router::{DeploymentNeeds, group_deployments};
 use litellm_domain::router::ContinuityDomain;
 
 pub struct ResponsesEndpoint;
@@ -43,6 +51,10 @@ pub struct Prepared<R> {
     pub req: R,
     pub meta: Option<PreparedMeta>,
     pub continuity: Option<ContinuityDomain>,
+    /// What the request needs of the deployment that serves it.
+    pub needs: DeploymentNeeds,
+    /// The managed resources the request references, resolved and authorized for the caller.
+    pub resources: ResourceRefSet,
 }
 
 impl<R> Prepared<R> {
@@ -52,6 +64,8 @@ impl<R> Prepared<R> {
             req,
             meta: None,
             continuity: None,
+            needs: DeploymentNeeds::default(),
+            resources: ResourceRefSet::default(),
         }
     }
 }
@@ -98,6 +112,28 @@ pub struct PreparedMeta {
     /// `Some` when the Response is kept: the effective `store`, and a caller the resource can be
     /// owned by.
     pub store: Option<StoreTarget>,
+    /// `Some` when the request runs against a conversation the provider stores (§8.18.4.6).
+    pub conversation: Option<ConversationUse>,
+    /// `Some` when the request runs in the background (§8.18.4.1).
+    pub background: Option<BackgroundRun>,
+}
+
+impl PreparedMeta {
+    /// Whether the settlement of the call writes state: a stored resource or a conversation record.
+    pub fn persists(&self) -> bool {
+        self.store.is_some() || self.conversation.is_some()
+    }
+}
+
+/// The provider-stored conversation a request names, and who used it.
+#[derive(Clone)]
+pub struct ConversationUse {
+    pub id: String,
+    /// The gateway has not seen the conversation yet: the settlement records its first use.
+    pub first_use: bool,
+    pub team: TeamId,
+    pub user: Option<UserId>,
+    pub service_account: Option<ServiceAccountId>,
 }
 
 /// How a call ended, as the stored Response records it.
@@ -134,13 +170,15 @@ fn team_policy(
 pub(super) async fn prepare_call<A: ApiAuthentication + 'static>(
     svc: &PipelineServices<A>,
     p: &Principal,
+    group: ModelGroupId,
     mut req: Request,
 ) -> Result<Prepared<Request>, AppError> {
-    if req.background == Some(true) {
-        return Err(invalid("background mode is not available yet"));
-    }
+    let background = req.background == Some(true);
     if req.conversation.is_some() {
-        return Err(invalid("conversation is not supported yet"));
+        if background {
+            return Err(invalid("background cannot be combined with conversation"));
+        }
+        return prepare_conversation(svc, p, group, req).await;
     }
     let now = svc.clock.now();
     let policy = team_policy(&svc.snapshot.load(), p);
@@ -148,6 +186,22 @@ pub(super) async fn prepare_call<A: ApiAuthentication + 'static>(
         .key
         .filter(|_| p.user.is_some() || p.service_account.is_some());
     let stores = effective_store(req.store, &policy) && key.is_some();
+    let response_id = ResponseId::from_ulid(svc.ids.ulid());
+    let registration = if background {
+        admit_background(req.store, &policy, key.is_some())
+            .map_err(|_| AppError::BackgroundRequiresStore)?;
+        Some(Arc::new(
+            svc.responses
+                .registry
+                .reserve(response_id)
+                .map_err(|error| match error {
+                    ReserveError::Capacity => AppError::BackgroundCapacity,
+                    ReserveError::Closing => AppError::ShuttingDown,
+                })?,
+        ))
+    } else {
+        None
+    };
     let echo = Echo {
         store: stores,
         metadata: req.metadata.clone(),
@@ -181,6 +235,10 @@ pub(super) async fn prepare_call<A: ApiAuthentication + 'static>(
         }
     };
     req.store = Some(false);
+    if background {
+        req.background = None;
+        req.stream = Some(true);
+    }
     let created_at = now;
     let store = key
         .filter(|_| stores)
@@ -201,24 +259,134 @@ pub(super) async fn prepare_call<A: ApiAuthentication + 'static>(
             })
         })
         .transpose()?;
-    let meta = PreparedMeta {
-        response_id: ResponseId::from_ulid(svc.ids.ulid()),
+    let mut meta = PreparedMeta {
+        response_id,
         created_at,
         parent,
         echo,
         store,
+        conversation: None,
+        background: None,
+    };
+    if let Some(registration) = registration {
+        meta.background = Some(queue(svc, &req, &meta, group, registration).await?);
+    }
+    Ok(Prepared {
+        req,
+        meta: Some(meta),
+        continuity,
+        needs: DeploymentNeeds::default(),
+        resources: ResourceRefSet::default(),
+    })
+}
+
+const MAX_CONVERSATION_ID_BYTES: usize = 256;
+
+/// The conversation id of the `conversation` field: a string, or an object with an `id`.
+fn conversation_id(raw: &Value) -> Result<String, AppError> {
+    let id = match raw {
+        Value::String(id) => id.as_str(),
+        Value::Object(object) => object.get("id").and_then(Value::as_str).unwrap_or_default(),
+        _ => "",
+    };
+    if id.is_empty() || id.len() > MAX_CONVERSATION_ID_BYTES {
+        return Err(invalid(
+            "conversation must be an id or an object with an id",
+        ));
+    }
+    Ok(id.to_owned())
+}
+
+/// Step 2 of a call against a conversation the provider stores (§8.18.4.6): the upstream keeps
+/// the history, so the gateway stores no resource and sends the request as it is. It only goes to
+/// deployments that declare conversation storage, and once the gateway has seen the conversation
+/// only to deployments of the credential that first served it.
+async fn prepare_conversation<A: ApiAuthentication + 'static>(
+    svc: &PipelineServices<A>,
+    p: &Principal,
+    group: ModelGroupId,
+    req: Request,
+) -> Result<Prepared<Request>, AppError> {
+    if req.previous_response_id.is_some() {
+        return Err(invalid(
+            "conversation and previous_response_id cannot be used together",
+        ));
+    }
+    let id = req
+        .conversation
+        .as_ref()
+        .map(conversation_id)
+        .transpose()?
+        .ok_or(AppError::Internal("a conversation request names none"))?;
+    let snapshot = svc.snapshot.load();
+    let declared = group_deployments(&snapshot, p, group)
+        .iter()
+        .any(|row| row.params.conversation_store);
+    if !declared || !effective_store(Some(true), &team_policy(&snapshot, p)) {
+        return Err(AppError::ConversationNotSupported);
+    }
+    let known = svc
+        .responses
+        .store
+        .conversation(&id)
+        .await
+        .map_err(store_error)?;
+    let continuity = match &known {
+        None => None,
+        Some(row) => {
+            if can_access(&viewer_of(p), &row.owner, ResponseState::Completed) == Access::NotFound {
+                return Err(AppError::NotFound);
+            }
+            Some(ContinuityDomain::Credential(row.credential))
+        }
+    };
+    let now = svc.clock.now();
+    let meta = PreparedMeta {
+        response_id: ResponseId::from_ulid(svc.ids.ulid()),
+        created_at: now,
+        parent: None,
+        echo: Echo {
+            store: req.store.unwrap_or(true),
+            metadata: req.metadata.clone(),
+            previous_response_id: None,
+        },
+        background: None,
+        store: None,
+        conversation: Some(ConversationUse {
+            id,
+            first_use: known.is_none(),
+            team: p.team,
+            user: p.user,
+            service_account: p.service_account,
+        }),
     };
     Ok(Prepared {
         req,
         meta: Some(meta),
         continuity,
+        needs: DeploymentNeeds {
+            conversation_store: true,
+            ..DeploymentNeeds::default()
+        },
+        resources: ResourceRefSet::default(),
     })
+}
+
+/// The credential of deployment `id`, wherever the snapshot holds it.
+fn credential_of(snapshot: &crate::config::Snapshot, id: DeploymentId) -> Option<CredentialId> {
+    snapshot
+        .global
+        .deployments
+        .iter()
+        .chain(snapshot.orgs.values().flat_map(|org| &org.deployments))
+        .find(|row| row.id == id)
+        .and_then(|row| row.credential_id)
 }
 
 /// Checks the expanded history against the size limits and unwraps the opaque values it replays
 /// (the stored items are the ones the client saw, §8.15): the continuity those values impose
 /// constrains the routing like the ones a client sends itself.
-async fn check_history<A: ApiAuthentication + 'static>(
+pub(super) async fn check_history<A: ApiAuthentication + 'static>(
     svc: &PipelineServices<A>,
     p: &Principal,
     items: &mut Vec<Item>,
@@ -251,6 +419,7 @@ fn stored_state(status: Option<&Status>) -> ResponseState {
     match status {
         None | Some(Status::Completed) => ResponseState::Completed,
         Some(Status::Failed) => ResponseState::Failed,
+        Some(Status::Cancelled) => ResponseState::Cancelled,
         Some(_) => ResponseState::Incomplete,
     }
 }
@@ -263,9 +432,43 @@ pub(super) async fn save_effects<A: ApiAuthentication + 'static>(
     meta: &PreparedMeta,
     terminal: Terminal<'_, Response>,
 ) -> Result<Vec<SettleEffect>, AppError> {
-    let Some(target) = &meta.store else {
-        return Ok(Vec::new());
-    };
+    let mut effects = Vec::new();
+    if let Some(target) = &meta.store {
+        effects.push(stored_effect(svc, meta, target, &terminal).await?);
+    }
+    effects.extend(conversation_effect(svc, meta, &terminal));
+    Ok(effects)
+}
+
+/// The record of a conversation the gateway sees for the first time, when the deployment that
+/// served it has a credential to pin later requests to.
+fn conversation_effect<A: ApiAuthentication + 'static>(
+    svc: &PipelineServices<A>,
+    meta: &PreparedMeta,
+    terminal: &Terminal<'_, Response>,
+) -> Option<SettleEffect> {
+    let used = meta.conversation.as_ref().filter(|used| used.first_use)?;
+    if used.user.is_none() && used.service_account.is_none() {
+        return None;
+    }
+    let credential = credential_of(&svc.snapshot.load(), terminal.deployment?)?;
+    Some(SettleEffect::RecordConversation(Box::new(
+        ConversationRecord {
+            id: used.id.clone(),
+            team: used.team,
+            user: used.user,
+            service_account: used.service_account,
+            credential,
+        },
+    )))
+}
+
+async fn stored_effect<A: ApiAuthentication + 'static>(
+    svc: &PipelineServices<A>,
+    meta: &PreparedMeta,
+    target: &StoreTarget,
+    terminal: &Terminal<'_, Response>,
+) -> Result<SettleEffect, AppError> {
     let store = &*svc.responses.store;
     let mut items = target.fresh.clone();
     items.extend(terminal.resp.output.iter().cloned());
@@ -280,6 +483,9 @@ pub(super) async fn save_effects<A: ApiAuthentication + 'static>(
         .map_err(|_| AppError::Internal("the response cannot be encoded"))?;
     if let Some(object) = envelope.as_object_mut() {
         object.remove("output");
+        if let Some(run) = &meta.background {
+            object.insert(SEQ_KEY.to_owned(), json!(run.seq.table()));
+        }
     }
     let envelope = store
         .seal_envelope(target.team, &meta.response_id, &envelope)
@@ -296,7 +502,7 @@ pub(super) async fn save_effects<A: ApiAuthentication + 'static>(
         previous_response: target.previous,
         depth: target.depth,
         protocol: ResponseProtocol::Responses,
-        background: false,
+        background: meta.background.is_some(),
         status: stored_state(terminal.resp.status.as_ref()),
         input_snapshot: target.history.iter().chain(input).copied().collect(),
         output_items: output.to_vec(),
@@ -305,14 +511,14 @@ pub(super) async fn save_effects<A: ApiAuthentication + 'static>(
         created_at: meta.created_at,
         expires_at: target.expires_at,
     };
-    Ok(vec![SettleEffect::SaveResponse {
+    Ok(SettleEffect::SaveResponse {
         op: terminal.op,
         record: Box::new(record),
-    }])
+    })
 }
 
-fn echo_fields(meta: &PreparedMeta) -> [(&'static str, Value); 4] {
-    [
+fn echo_fields(meta: &PreparedMeta) -> Vec<(&'static str, Value)> {
+    let mut fields = vec![
         ("store", json!(meta.echo.store)),
         (
             "metadata",
@@ -323,7 +529,77 @@ fn echo_fields(meta: &PreparedMeta) -> [(&'static str, Value); 4] {
             json!(meta.echo.previous_response_id),
         ),
         ("created_at", json!(meta.created_at.as_second())),
-    ]
+    ];
+    if meta.background.is_some() {
+        fields.push(("background", json!(true)));
+    }
+    fields
+}
+
+/// The resource as a poll sees it while it waits for its executor: what the request echoes and no
+/// output yet.
+fn queued_body(req: &Request, meta: &PreparedMeta) -> Value {
+    let mut body = skeleton(
+        &req.model,
+        &meta.response_id.to_string(),
+        u64::try_from(meta.created_at.as_second()).unwrap_or_default(),
+        "queued",
+        Vec::new(),
+    );
+    if let Some(object) = body.as_object_mut() {
+        object.insert("usage".to_owned(), Value::Null);
+        object.extend(
+            echo_fields(meta)
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value)),
+        );
+    }
+    body
+}
+
+/// Step 2 of a request that runs in the background: its input is stored now (the `queued` row
+/// needs the snapshot), and the row the admission transaction writes is sealed with the body a
+/// poll answers with.
+async fn queue<A: ApiAuthentication + 'static>(
+    svc: &PipelineServices<A>,
+    req: &Request,
+    meta: &PreparedMeta,
+    group: ModelGroupId,
+    registration: Arc<Registration>,
+) -> Result<BackgroundRun, AppError> {
+    let target = meta
+        .store
+        .as_ref()
+        .ok_or(AppError::Internal("a background call keeps its response"))?;
+    let store = &*svc.responses.store;
+    let input = store
+        .put_items(target.team, &target.fresh)
+        .await
+        .map_err(store_error)?;
+    let envelope = store
+        .seal_envelope(target.team, &meta.response_id, &queued_body(req, meta))
+        .await
+        .map_err(store_error)?;
+    let row = NewResponseRow {
+        id: meta.response_id,
+        team: target.team,
+        user: target.user,
+        service_account: target.service_account,
+        key: target.key,
+        model_group: group,
+        previous_response: target.previous,
+        depth: target.depth,
+        protocol: ResponseProtocol::Responses,
+        input_snapshot: target.history.iter().chain(&input).copied().collect(),
+        envelope,
+        created_at: meta.created_at,
+        expires_at: target.expires_at,
+    };
+    Ok(BackgroundRun {
+        registration,
+        seq: Arc::default(),
+        queued: Arc::new(row),
+    })
 }
 
 fn restamp_response(resp: &mut Response, meta: &PreparedMeta) {
@@ -473,19 +749,31 @@ impl CallEndpoint for ResponsesEndpoint {
     fn prepare<'a, A: ApiAuthentication + 'static>(
         svc: &'a PipelineServices<A>,
         p: &'a Principal,
+        group: ModelGroupId,
         req: Request,
     ) -> futures_util::future::BoxFuture<'a, Result<Prepared<Request>, AppError>> {
-        Box::pin(prepare_call(svc, p, req))
+        Box::pin(prepare_call(svc, p, group, req))
     }
 
-    fn admit_effects(meta: &PreparedMeta) -> Vec<AdmitEffect> {
-        meta.parent
+    fn admit_effects(meta: &PreparedMeta, attempt: u16) -> Vec<AdmitEffect> {
+        let bind = meta.store.iter().map(|_| AdmitEffect::BindResponse {
+            id: meta.response_id,
+        });
+        if attempt > 0 {
+            return bind.collect();
+        }
+        let lock = meta
+            .parent
             .iter()
             .map(|parent| AdmitEffect::LockParentResponse {
                 id: parent.id,
                 viewer: parent.viewer.clone(),
-            })
-            .collect()
+            });
+        let queued = meta
+            .background
+            .iter()
+            .map(|run| AdmitEffect::InsertQueuedResponse(Box::new((*run.queued).clone())));
+        bind.chain(lock).chain(queued).collect()
     }
 
     fn settle_effects<'a, A: ApiAuthentication + 'static>(
@@ -502,6 +790,16 @@ impl CallEndpoint for ResponsesEndpoint {
 
     fn restamp_chunk(chunk: &mut StreamEvent, meta: &PreparedMeta) {
         restamp_event(chunk, meta);
+        if let Some(run) = &meta.background {
+            let seq = run.seq.stamp(&chunk.kind);
+            chunk.data.insert("sequence_number".to_owned(), json!(seq));
+        }
+    }
+
+    fn queued(req: &Request, meta: &PreparedMeta) -> Option<Response> {
+        meta.background
+            .as_ref()
+            .and_then(|_| serde_json::from_value(queued_body(req, meta)).ok())
     }
 
     fn terminal_response(chunk: &StreamEvent) -> Option<Response> {
@@ -532,16 +830,36 @@ impl CallEndpoint for ResponsesEndpoint {
             .into_iter()
             .filter_map(|item| serde_json::from_value::<Item>(item).ok())
             .collect();
+        let stop = meta
+            .background
+            .as_ref()
+            .and_then(|run| run.registration.execution().stop());
+        let (status, error, incomplete_details) = match stop {
+            Some(Stop::Cancelled) => (Status::Cancelled, Nullable::Absent, Nullable::Absent),
+            Some(Stop::Shutdown) => (
+                Status::Failed,
+                Nullable::Value(json!({
+                    "code": GATEWAY_SHUTDOWN,
+                    "message": "the gateway shut down before this response was complete",
+                })),
+                Nullable::Absent,
+            ),
+            None => (
+                Status::Incomplete,
+                Nullable::Absent,
+                Nullable::Value(json!({ "reason": reason })),
+            ),
+        };
         let mut resp = Response {
             id: meta.response_id.to_string(),
             model: req.model.clone(),
             output,
             object: Some("response".to_owned()),
             created_at: Some(Number::from(meta.created_at.as_second())),
-            status: Some(Status::Incomplete),
+            status: Some(status),
             usage: Nullable::Absent,
-            error: Nullable::Absent,
-            incomplete_details: Nullable::Value(json!({ "reason": reason })),
+            error,
+            incomplete_details,
             extra: Default::default(),
         };
         restamp_response(&mut resp, meta);

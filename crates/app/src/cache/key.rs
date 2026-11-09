@@ -27,6 +27,15 @@ fn protocol_tag(protocol: Protocol) -> &'static str {
         Protocol::Interactions => "interactions",
         Protocol::A2a => "a2a",
         Protocol::Embeddings => "embeddings",
+        Protocol::ImageGeneration => "image_generation",
+        Protocol::ImageEdit => "image_edit",
+        Protocol::ImageVariation => "image_variation",
+        Protocol::Transcription => "transcription",
+        Protocol::Translation => "translation",
+        Protocol::Speech => "speech",
+        Protocol::Moderations => "moderations",
+        Protocol::Rerank => "rerank",
+        Protocol::Ocr => "ocr",
     }
 }
 

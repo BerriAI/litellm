@@ -41,9 +41,11 @@ use ulid::Ulid;
 use super::bounded;
 
 mod admit;
+mod async_jobs;
 mod concurrency;
 mod effects;
 mod schema;
+mod settle_and_arm;
 mod transitions;
 
 /// Lease length granted by the test repositories.

@@ -21,13 +21,15 @@ use litellm_domain::ids::{
 };
 use litellm_domain::limits::account::AccountKey;
 use litellm_domain::limits::{Budget, LimitScope};
+use litellm_domain::managed::ManagedId;
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::responses::Viewer;
 use litellm_domain::usage::detail::UsageDetail;
 
+use crate::async_jobs::{NewAsyncJob, NewDerivedResource};
 use crate::jobs::{JobError, LeaderLease};
-use crate::responses::{NewResponseRow, ResponseRecord};
+use crate::responses::{ConversationRecord, NewResponseRow, ResponseRecord, SealedBytes};
 
 /// The idempotency key of one operation: `(request_id, attempt_index, part_index, slot)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -99,6 +101,28 @@ pub enum AdmitEffect {
     LockParentResponse { id: ResponseId, viewer: Viewer },
     /// Writes the `queued` row of a background response, idempotent on its id.
     InsertQueuedResponse(Box<NewResponseRow>),
+    /// Records on every operation of the batch the response the call generates, so that the
+    /// resource is identified while it is still being produced (design §8.15) and recovery finds
+    /// the row of an operation whose executor was lost (§8.18.4.1). Idempotent.
+    BindResponse { id: ResponseId },
+    /// Checks that the stored input bounds of the batch file `file` still are the ones the batch
+    /// was priced from (`expected`, `bounds_digest`), so that a file replaced between the read
+    /// and the admission cannot be run on a bound it does not have (design §8.18.6.4).
+    VerifyBatchBounds { file: ManagedId, expected: String },
+    /// Reserves `tokens` of the batch operation against each quota in the same transaction: the
+    /// open reservations of a scope, with this one, must stay within its cap. A replayed admission
+    /// finds its reservation and takes no second one.
+    ReserveEnqueued {
+        quotas: Vec<EnqueuedQuota>,
+        tokens: u64,
+    },
+}
+
+/// A scope (a key or a team) and the tokens it may have queued in batches at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnqueuedQuota {
+    pub scope: LimitScope,
+    pub cap: u64,
 }
 
 /// The parent response as the admission transaction found it under its lock.
@@ -116,17 +140,26 @@ pub enum AdmitEffectResult {
     QueuedInserted {
         inserted: bool,
     },
+    Bound,
+    BoundsVerified,
+    EnqueuedReserved,
 }
 
 /// Why an [`AdmitEffect`] refused the admission. Every cause of `ParentNotFound` reads the same
 /// to the caller (missing, foreign, deleted, expired): the existence of a response never leaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EffectError {
     #[error("previous response not found")]
     ParentNotFound,
     /// The viewer may address the parent, but it is not a completed response.
     #[error("previous response is not completed")]
     ParentNotCompleted,
+    /// The stored bounds of the batch file are not the ones the batch was priced from.
+    #[error("the batch input changed")]
+    BatchInputChanged,
+    /// The batch would take `scope` over its cap of queued tokens.
+    #[error("enqueued token limit exceeded for {scope}")]
+    EnqueuedExceeded { scope: LimitScope, cap: u64 },
 }
 
 /// A write the settlement transaction makes together with the operations' transitions (design
@@ -141,6 +174,58 @@ pub enum SettleEffect {
         op: OperationId,
         record: Box<ResponseRecord>,
     },
+    /// Records which credential first served a provider-stored conversation; idempotent, an
+    /// existing record is never changed.
+    RecordConversation(Box<ConversationRecord>),
+    /// Moves the `creating` managed resource `resource` to `active` when `op` settles, for a
+    /// creation that has a price. A cancelled or missing operation, or a resource that no longer
+    /// is `creating` with enough active bindings, changes nothing, so a creation that was not
+    /// paid for never becomes usable.
+    ActivateResource {
+        op: OperationId,
+        resource: ManagedId,
+    },
+    /// Moves the job `job` from finalizing to finished and registers what it produced, when its
+    /// poll generation still is `poll_generation`: the item of `op` settles the operation with
+    /// `AsyncJobFinished`. A superseded poller finds another generation and the whole
+    /// transaction rolls back (`StaleGeneration`).
+    FinishAsyncJob {
+        op: OperationId,
+        job: ManagedId,
+        poll_generation: u64,
+        provider_status: String,
+        derived: Vec<NewDerivedResource>,
+    },
+    /// Moves the job to `timed_out` or `lost` with its operation made uncertain; carried by
+    /// `BillingRepo::suspend_async_job` only.
+    SuspendAsyncJob {
+        op: OperationId,
+        job: ManagedId,
+        poll_generation: u64,
+        cause: Suspension,
+    },
+    /// Releases the tokens `op` reserved against the queued-token quotas. Idempotent: an operation
+    /// without a reservation, or one already released, changes nothing.
+    ReleaseEnqueued { op: OperationId },
+}
+
+/// Why a job that was still being polled stops settling by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suspension {
+    /// The deadline of its kind passed (`async_job_timeout`).
+    DeadlinePassed,
+    /// The provider no longer knows the job (`async_job_lost`).
+    ProviderLost,
+}
+
+impl Suspension {
+    /// The text kept as the job's last error, fixed because a client may read it.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Suspension::DeadlinePassed => "the job did not finish within its time limit",
+            Suspension::ProviderLost => "the provider no longer has the job",
+        }
+    }
 }
 
 /// All operations of one request admitted in one transaction (§8.18.1).
@@ -268,6 +353,8 @@ pub struct ExpiredOp {
     pub lease_owner: Option<InstanceId>,
     pub org: OrgId,
     pub deployment: Option<DeploymentId>,
+    /// The response the operation generates, when it was admitted with one (`BindResponse`).
+    pub response: Option<ResponseId>,
 }
 
 /// What recovery did with an expired operation (§8.7.1 `LeaseExpired`).
@@ -356,6 +443,15 @@ pub struct Settled {
     pub items: Vec<SettledItem>,
 }
 
+/// The result of one turn boundary of a realtime session: the settlement of the turn that ended
+/// (nothing for the first turn), and the next turn admitted and dispatched under one lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmedTurn {
+    pub settled: Settled,
+    pub admitted: Admitted,
+    pub dispatched: Dispatched,
+}
+
 /// A charge accrued without admission (storage accrual, §8.7.1 `Accrue`): the operation is
 /// created settled as `ContractEstimated`, idempotent on `spec.key`; the budget accounts take
 /// the amount without a hard-budget check.
@@ -425,6 +521,18 @@ pub trait BillingRepo: Send + Sync {
         b: SettlementBatch,
     ) -> impl Future<Output = Result<Settled, BillingError>> + Send;
 
+    /// One transaction: settles `settlement` (turn N; an empty batch for the first turn), admits
+    /// `next` and dispatches its operations under one new lease of `owner`. Any step failing rolls
+    /// all of them back, so a turn is never settled without its successor armed (§8.18.5.2). A
+    /// settlement failure is `AdmitError::Billing` (or `Persistence`), a refused admission its own
+    /// `AdmitError`.
+    fn settle_and_arm(
+        &self,
+        settlement: SettlementBatch,
+        next: AdmissionBatch,
+        owner: InstanceId,
+    ) -> impl Future<Output = Result<ArmedTurn, AdmitError>> + Send;
+
     /// Raises a reserved or dispatched operation's bound to `new_bound` (same price version),
     /// reserving only the increase on the accounts already holding it; when an account cannot
     /// hold the increase nothing changes (`BudgetExceeded`).
@@ -443,6 +551,38 @@ pub trait BillingRepo: Send + Sync {
     fn apply_effects(
         &self,
         effects: Vec<SettleEffect>,
+    ) -> impl Future<Output = Result<(), BillingError>> + Send;
+
+    /// One transaction: the dispatched operation `op` becomes `async_pending` and the job (with
+    /// the managed resource carrying its id) is inserted, so a client is told of the job only
+    /// once both are committed (§8.18.6.2). Fenced by the dispatch lease. A repeat for an
+    /// operation that already handed off returns the existing job.
+    fn accept_async(
+        &self,
+        op: OperationId,
+        job: NewAsyncJob,
+        lease: Lease,
+    ) -> impl Future<Output = Result<ManagedId, BillingError>> + Send;
+
+    /// Keeps the sealed provider job reference with a dispatched operation whose hand-off could
+    /// not be committed, so the reference is on record when recovery makes the operation
+    /// uncertain (§8.18.6.2). Fenced by the dispatch lease.
+    fn record_provider_job(
+        &self,
+        op: OperationId,
+        lease: Lease,
+        sealed: SealedBytes,
+    ) -> impl Future<Output = Result<(), BillingError>> + Send;
+
+    /// One transaction: the `async_pending` operation becomes uncertain (`async_job_timeout` or
+    /// `async_job_lost`) and its job moves to `timed_out` or `lost`, when the job's poll
+    /// generation still is `poll_generation`.
+    fn suspend_async_job(
+        &self,
+        op: OperationId,
+        job: ManagedId,
+        poll_generation: u64,
+        cause: Suspension,
     ) -> impl Future<Output = Result<(), BillingError>> + Send;
 
     /// Cancels reserved operations that were never dispatched and releases their reservations.

@@ -59,6 +59,12 @@ pub fn can_access(viewer: &Viewer, owner: &Owner, state: ResponseState) -> Acces
     if matches!(state, ResponseState::Deleted | ResponseState::Expired) {
         return Access::NotFound;
     }
+    owns_or_administers(viewer, owner)
+}
+
+/// The ownership rule alone, shared by every stored resource: same team, and the creator or an
+/// admin of that team, its organization or the platform.
+pub fn owns_or_administers(viewer: &Viewer, owner: &Owner) -> Access {
     if viewer.team != owner.team || viewer.org != owner.org {
         return Access::NotFound;
     }

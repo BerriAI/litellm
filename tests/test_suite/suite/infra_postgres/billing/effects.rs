@@ -17,6 +17,7 @@ use litellm_ports::billing::{
     AdmissionBatch, AdmitEffect, AdmitEffectResult, AdmitError, BillingRepo, EffectError, Lease,
     ParentSnapshot, SettleEffect, SettlementBatch,
 };
+use litellm_ports::jobs::{JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::responses::{
     DeleteOutcome, NewResponseRow, ResponseRecord, ResponseRepo, SealedBytes,
 };
@@ -43,6 +44,16 @@ fn later(hours: i64) -> Timestamp {
 
 fn new_id() -> ResponseId {
     ResponseId::from_ulid(Ulid::new())
+}
+
+/// A lease for a job that was never elected, so its epoch is the 0 the fence expects.
+fn leader() -> LeaderLease {
+    LeaderLease {
+        job: JobName("responses_cleanup"),
+        epoch: LeaderEpoch(0),
+        instance: InstanceId::new(Ulid::new()),
+        last_started: None,
+    }
 }
 
 fn viewer(t: FixtureIds) -> Viewer {
@@ -102,6 +113,7 @@ fn queued_row(l: &Ledger) -> NewResponseRow {
         depth: 0,
         protocol: ResponseProtocol::Responses,
         input_snapshot: vec![ItemHash::of(b"queued input")],
+        envelope: litellm_ports::responses::SealedBytes::new(b"queued".to_vec()),
         created_at: now(),
         expires_at: later(24),
     }
@@ -527,7 +539,7 @@ async fn late_settlement_does_not_resurrect_deleted_response() {
             repo.soft_delete(&saved.id, &v, now()).await.unwrap(),
             DeleteOutcome::Deleted
         );
-        assert_eq!(repo.sweep_expired(10, now()).await.unwrap(), 1);
+        assert_eq!(repo.sweep_expired(&leader(), 10, now()).await.unwrap(), 1);
         assert_eq!(response(&l, &saved.id).await, None);
 
         l.repo.apply_effects(vec![save(op, &saved)]).await.unwrap();
@@ -732,6 +744,122 @@ async fn effects_run_before_the_account_lock() {
             vec![counted(8, 2)],
             "three more statements, none of them after the account lock"
         );
+        l.close().await;
+    })
+    .await;
+}
+
+async fn credential(l: &Ledger, name: &str) -> litellm_domain::ids::CredentialId {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO credentials (id, name, credential_kind, ciphertext, wrapped_dek, kek_id) \
+         VALUES ($1, $2, 'api_key', $3, $3, 'test-kek')",
+        to_uuid(id),
+        name,
+        &[0u8][..]
+    )
+    .execute(&l.pool)
+    .await
+    .unwrap();
+    litellm_domain::ids::CredentialId::new(id)
+}
+
+fn conversation(
+    l: &Ledger,
+    id: &str,
+    credential: litellm_domain::ids::CredentialId,
+) -> SettleEffect {
+    SettleEffect::RecordConversation(Box::new(litellm_ports::responses::ConversationRecord {
+        id: id.to_owned(),
+        team: TeamId::new(l.tenant.team),
+        user: Some(UserId::new(l.tenant.user)),
+        service_account: None,
+        credential,
+    }))
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn first_use_of_a_conversation_is_recorded_and_never_rewritten() {
+    bounded(async {
+        let (l, repo) = open("effects_conversation").await;
+        assert_eq!(repo.get_conversation("conv_1").await.unwrap(), None);
+        let first = credential(&l, "first").await;
+        let second = credential(&l, "second").await;
+
+        l.repo
+            .apply_effects(vec![conversation(&l, "conv_1", first)])
+            .await
+            .unwrap();
+        l.repo
+            .apply_effects(vec![conversation(&l, "conv_1", second)])
+            .await
+            .unwrap();
+
+        let row = repo.get_conversation("conv_1").await.unwrap().unwrap();
+        assert_eq!(row.credential, first, "a later use rewrote the pin");
+        assert_eq!(row.owner.team, TeamId::new(l.tenant.team));
+        assert_eq!(row.owner.user, Some(UserId::new(l.tenant.user)));
+        assert_eq!(repo.get_conversation("conv_2").await.unwrap(), None);
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn conversation_record_commits_with_the_settlement() {
+    bounded(async {
+        let (l, repo) = open("effects_conversation_tx").await;
+        let (op, lease) = dispatched(&l).await;
+        let credential = credential(&l, "pinned").await;
+        l.repo
+            .settle(SettlementBatch {
+                lease: Some(lease),
+                items: vec![settlement(
+                    &l,
+                    op,
+                    Money::ZERO,
+                    SettlementBasis::Authoritative,
+                )],
+                release: Vec::new(),
+                effects: vec![conversation(&l, "conv_tx", credential)],
+            })
+            .await
+            .unwrap();
+        assert!(repo.get_conversation("conv_tx").await.unwrap().is_some());
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn bind_response_marks_the_operations_and_identifies_the_in_flight_resource() {
+    bounded(async {
+        let (l, repo) = open("effects_bind_response").await;
+        let id = new_id();
+        let admitted = l
+            .repo
+            .admit(with_effects(
+                l.batch(vec![l.budget(ScopeKind::Team, monthly("10.00"))], "0.05"),
+                vec![AdmitEffect::BindResponse { id }],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(admitted.effects, vec![AdmitEffectResult::Bound]);
+        let bound = sqlx::query_scalar!(
+            r#"SELECT response_id AS "response_id!" FROM billing_operations WHERE id = $1"#,
+            litellm_infra_postgres::ids::to_uuid(admitted.ops[0].id.ulid())
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(bound, id.to_string());
+        let owner = repo.in_flight_owner(&id).await.unwrap().unwrap();
+        assert_eq!(owner.team, TeamId::new(l.tenant.team));
+        assert_eq!(owner.user, Some(UserId::new(l.tenant.user)));
+        assert!(repo.in_flight_owner(&new_id()).await.unwrap().is_none());
         l.close().await;
     })
     .await;

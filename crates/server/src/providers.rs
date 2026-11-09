@@ -1,38 +1,43 @@
 //! The providers the gateway serves with and the plaintext credentials of a call (plan Task 26,
 //! design §7.3, §8.13). Part A registers the adapters of the built-in OpenAI-compatible specs;
-//! the native adapters of Part B are added to [`build`] as their tasks land (ollama, Task 32).
+//! the native adapters (ollama, Task 32) and the endpoint family adapters of P4 (OpenAI and Azure
+//! OpenAI, Gemini, Anthropic skills; Task 27) are added to [`build`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use http::HeaderName;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::error::AppError;
 use litellm_app::inference::CredentialResolver;
 use litellm_app::secrets::CredentialService;
 use litellm_domain::credential::{AwsPayload, AzureClientSecretPayload, CredentialPayload};
-use litellm_domain::ids::CredentialId;
+use litellm_domain::ids::{CredentialId, OrgId};
 use litellm_domain::secret_ref::SecretField;
 use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_cloud_auth::aws::AwsAuthConfig;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_providers_anthropic::{
-    AnthropicAdapter, AnthropicDeps, BetaPolicy, PROVIDER_ID as ANTHROPIC_ID,
+    AnthropicAdapter, AnthropicDeps, BetaPolicy, PROVIDER_ID as ANTHROPIC_ID, SkillsAdapter,
+    SkillsDeps,
 };
 use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, PROVIDER_ID as BEDROCK_ID};
 use litellm_infra_providers_azure_ai::{AzureAiAdapter, PROVIDER_ID as AZURE_AI_ID};
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::validate::SpecSet;
-use litellm_infra_providers_google::GoogleDeps;
 use litellm_infra_providers_google::gemini::{self, GeminiAdapter};
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
+use litellm_infra_providers_google::{GoogleAdapter, GoogleDeps, GoogleNativeDeps};
 use litellm_infra_providers_native::cohere::{self, CohereAdapter, CohereDeps};
 use litellm_infra_providers_native::ollama::{self, OllamaAdapter, OllamaDeps};
 use litellm_infra_providers_openai::{
-    AZURE_ID, AzureOpenAiAdapter, BuildError, OPENAI_ID, OpenAiAdapter, azure,
+    AZURE_ID, AzureOpenAiAdapter, BuildError, Flavor, OPENAI_ID, OpenAiAdapter, OpenAiDeps,
+    OpenAiFamilies, azure,
 };
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
+use litellm_ports::passthrough::{CredentialRefusal, PassthroughCredentials};
 use litellm_ports::provider::{ProviderRegistry, RegistryError, ResolvedCredentials};
 use litellm_ports::secrets::SecretResolver;
 use litellm_util::secret::SecretValue;
@@ -49,6 +54,28 @@ pub(crate) enum ProvidersError {
     Registry(#[from] RegistryError),
     #[error(transparent)]
     OpenAi(#[from] BuildError),
+}
+
+/// Providers whose adapter is not built from a spec, with the credential format each one takes:
+/// the ids the registry and the credential resolver both serve.
+const NATIVE_PROVIDERS: [&str; 9] = [
+    ollama::PROVIDER_ID,
+    ANTHROPIC_ID,
+    OPENAI_ID,
+    AZURE_ID,
+    gemini::PROVIDER_ID,
+    vertex::PROVIDER_ID,
+    BEDROCK_ID,
+    AZURE_AI_ID,
+    cohere::PROVIDER_ID,
+];
+
+/// What the native and family adapters are built from.
+pub(crate) struct NativeDeps {
+    pub(crate) ollama: OllamaDeps,
+    pub(crate) openai: OpenAiDeps,
+    pub(crate) google: GoogleNativeDeps,
+    pub(crate) anthropic: SkillsDeps,
 }
 
 /// The registry of the providers calls are routed to, and the adapters that format their
@@ -114,17 +141,31 @@ fn anthropic_deps(deps: &CompatDeps, betas: &BTreeSet<String>) -> AnthropicDeps 
 pub(crate) fn build(
     specs: &SpecSet,
     deps: &CompatDeps,
-    ollama: OllamaDeps,
+    native: NativeDeps,
     anthropic_betas: BTreeSet<String>,
 ) -> Result<Providers, ProvidersError> {
+    let NativeDeps {
+        ollama,
+        openai,
+        google: google_native,
+        anthropic: skills,
+    } = native;
     let google = google_deps(deps, &ollama);
     let bedrock = bedrock_deps(deps, &ollama);
     let mut ports = vec![
         OllamaAdapter::new(ollama.clone()).ports(),
-        AnthropicAdapter::new(anthropic_deps(deps, &anthropic_betas)).ports(),
-        OpenAiAdapter::openai(deps)?.ports(),
-        AzureOpenAiAdapter::azure(deps)?.ports(),
-        GeminiAdapter::new(google.clone()).ports(),
+        AnthropicAdapter::new(anthropic_deps(deps, &anthropic_betas))
+            .ports()
+            .join(SkillsAdapter::new(skills).ports()),
+        OpenAiAdapter::openai(deps)?
+            .ports()
+            .join(OpenAiFamilies::new(Flavor::OpenAi, openai.clone()).ports()),
+        AzureOpenAiAdapter::azure(deps)?
+            .ports()
+            .join(OpenAiFamilies::new(Flavor::Azure, openai).ports()),
+        GeminiAdapter::new(google.clone())
+            .ports()
+            .join(GoogleAdapter::new(google_native).ports()),
         VertexAdapter::new(google.clone()).ports(),
         BedrockAdapter::new(bedrock.clone()).ports(),
         AzureAiAdapter::new(deps)?.ports(),
@@ -203,7 +244,7 @@ pub(crate) struct ProductionCredentials {
 impl ProductionCredentials {
     /// How many providers this resolver formats credentials for.
     pub(crate) fn provider_count(&self) -> usize {
-        self.adapters.len().saturating_add(9)
+        self.adapters.len().saturating_add(NATIVE_PROVIDERS.len())
     }
 
     /// `key` as the provider's adapter sends it.
@@ -236,16 +277,7 @@ impl ProductionCredentials {
     }
 
     fn serves(&self, provider: &str) -> bool {
-        provider == ollama::PROVIDER_ID
-            || provider == ANTHROPIC_ID
-            || provider == OPENAI_ID
-            || provider == AZURE_ID
-            || provider == gemini::PROVIDER_ID
-            || provider == vertex::PROVIDER_ID
-            || provider == BEDROCK_ID
-            || provider == AZURE_AI_ID
-            || provider == cohere::PROVIDER_ID
-            || self.adapters.contains_key(provider)
+        NATIVE_PROVIDERS.contains(&provider) || self.adapters.contains_key(provider)
     }
 
     fn row(&self, deployment: &DeploymentRow, id: CredentialId) -> Option<CredentialRow> {
@@ -468,5 +500,61 @@ impl CredentialResolver for ProductionCredentials {
         request_key: Option<&'a SecretValue>,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
         Box::pin(self.resolve_call(deployment, request_key))
+    }
+}
+
+impl PassthroughCredentials for ProductionCredentials {
+    /// The key of `credential` as the provider the credential is restricted to sends it, else as
+    /// a bearer token. A credential is found only among those of `owner` (the gateway-wide ones
+    /// for `None`), never among another owner's or a user's own.
+    fn resolve<'a>(
+        &'a self,
+        owner: Option<OrgId>,
+        credential: CredentialId,
+        origin: &'a str,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, CredentialRefusal>> {
+        Box::pin(async move {
+            let row = {
+                let snapshot = self.snapshot.load();
+                let rows = match owner {
+                    None => &snapshot.global.credentials,
+                    Some(org) => {
+                        &snapshot
+                            .orgs
+                            .get(&org)
+                            .ok_or(CredentialRefusal::NotOwned)?
+                            .credentials
+                    }
+                };
+                rows.iter()
+                    .find(|row| row.id == credential && row.owner_user_id.is_none())
+                    .cloned()
+                    .ok_or(CredentialRefusal::NotOwned)?
+            };
+            if !row.allowed_origins.is_empty() && !row.allowed_origins.iter().any(|o| o == origin) {
+                return Err(CredentialRefusal::OriginNotAllowed);
+            }
+            let payload = self
+                .open(&row)
+                .await
+                .map_err(|_| CredentialRefusal::Unusable)?;
+            let key = self
+                .key_of(&row, payload)
+                .await
+                .map_err(|_| CredentialRefusal::Unusable)?;
+            match row
+                .allowed_provider
+                .as_deref()
+                .filter(|provider| self.serves(provider))
+            {
+                Some(provider) => self
+                    .format(provider, &key)
+                    .map_err(|_| CredentialRefusal::Unusable),
+                None => Ok(ResolvedCredentials::Header {
+                    name: HeaderName::from_static("authorization"),
+                    value: SecretValue::new(format!("Bearer {}", key.expose())),
+                }),
+            }
+        })
     }
 }

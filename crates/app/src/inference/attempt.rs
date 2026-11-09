@@ -37,7 +37,7 @@ use super::settle::{
 };
 use super::stream::{LiveAttempt, StreamSuccess, UpstreamStream};
 use super::{CallEndpoint, CallResponse, ResponseBody, Terminal};
-use crate::admission::{AdmissionShape, Ticket};
+use crate::admission::Ticket;
 use crate::billing::settle_item_for_end;
 use crate::cache::{CacheProvenance, CachedResponse};
 use crate::catalog::lookup;
@@ -64,6 +64,15 @@ fn gen_ai_operation(protocol: Protocol) -> &'static str {
         Protocol::GenerateContent => "generate_content",
         Protocol::A2a => "invoke_agent",
         Protocol::Embeddings => "embeddings",
+        Protocol::ImageGeneration => "image_generation",
+        Protocol::ImageEdit => "image_edit",
+        Protocol::ImageVariation => "image_variation",
+        Protocol::Transcription => "transcription",
+        Protocol::Translation => "translation",
+        Protocol::Speech => "speech",
+        Protocol::Moderations => "moderations",
+        Protocol::Rerank => "rerank",
+        Protocol::Ocr => "ocr",
     }
 }
 
@@ -138,6 +147,21 @@ pub(super) struct DriveState {
     last_route: Option<RouterError>,
     /// The protocol of the last deployment left out because it needs a bridge response direction.
     bridged: Option<litellm_ports::provider::Protocol>,
+}
+
+impl DriveState {
+    /// The state of a call that only routes: no ticket was admitted before it.
+    pub(super) fn routing_only(group: ModelGroupId) -> DriveState {
+        DriveState {
+            pre: None,
+            next_attempt: 0,
+            affinity: None,
+            path: vec![group],
+            last: None,
+            last_route: None,
+            bridged: None,
+        }
+    }
 }
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
@@ -406,6 +430,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             tags: f.controls.tags.clone(),
             region: f.controls.region.clone(),
             excluded,
+            resources: &f.resources,
         }
     }
 
@@ -532,8 +557,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             None => self.output_cap_for(f, target)?,
         };
         let plan = self.with_parts(f, target, Some(deployment), plan).await?;
+        let plan = self.with_attached(f, plan, attempt);
         svc.admission
-            .admit(&f.principal, AdmissionShape::CALL, plan)
+            .admit(&f.principal, self.shape, plan)
             .await
             .map_err(AppError::from)
     }
@@ -616,7 +642,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(error);
             }
         };
-        if let Err(error) = svc.admission.dispatch(&mut ticket, &[key]).await {
+        if let Err(error) = self.dispatch_attempt(f, &mut ticket, &[key], attempt).await {
             svc.admission.abandon(ticket).await;
             return Err(error.into());
         }
@@ -700,7 +726,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// The deployment row the adapter sees (the client's `drop_params` applied), its URL and
     /// credentials, and the request of this attempt (the opaque state a stripped continuity
     /// constraint left behind removed, §8.3).
-    async fn prepare(
+    pub(super) async fn prepare(
         &self,
         f: &Frozen<E>,
         target: &ResolvedModel,

@@ -420,3 +420,44 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 仍未覆盖且保留的项。`gate.rs` `alert_once` 的并发去重竞争分支只在两个线程同时插入同一键时进入，没有确定性的触发方式，也不能删，外层 `contains_key` 快路径避免了每次决策分配键。`jobs.rs` 的两个日志字段行已有断言日志内容的用例，llvm-cov 仍把宏参数行记为未执行。`bearer.rs` 与 `api_auth.rs`、`login.rs`、`sso.rs`、`scim.rs` 中 `let ProviderConfig::X(cfg) = &provider.config else` 的防御分支不可达，但要在类型上消除需要让目录按种类返回带类型配置，是跨 13 处的改动，留作后续。`IdentityRepo` 的故障注入（`local.rs` 改密码路径、`onboarding.rs`、`scim.rs`）没有包装器，`LoginRepo` 与 `DomainRepo` 已有。JWT 签名检查的内省客户端密钥缺失分支需要换一个返回空密钥的 `TokenAuth` 装配，未做。`NoExternalAuth`、`NoBearerAuth` 之外的 `ScimToken` 拒绝原因与 `Caller::Session` 的管理员范围判断仍无用例。HIBP 命中与失败仍按 E-LIVE-1 留在 live 组。
 
 依赖审计：cargo-deny 升到 0.20.2（下载包的 SHA-256 与官方 `.sha256` 侧文件一致后使用），`cargo deny check advisories` 现在能跑完并失败，真实结果为 `hickory-proto 0.25.2` 的 RUSTSEC-2026-0118（NSEC3 无界循环，只在启用 dnssec 特性并做 DNSSEC 验证时可达，本工作区以 `default-features = false` 使用 hickory-resolver）与 RUSTSEC-2026-0119（编码时 O(n²) 名字压缩，修复版本 hickory-proto 0.26.1），`im 15.1.0` 的 RUSTSEC-2023-0126（`OrdSet` 别名违规）与 RUSTSEC-2026-0248（未维护），`bitmaps 2.1.0` RUSTSEC-2026-0247 与 `sized-chunks 0.6.5` RUSTSEC-2026-0251（均未维护，无升级路径，经 `litellm-app` 引入的 `im`）。`cargo outdated` 仍无法运行，改用 `cargo update --dry-run --verbose`：`hickory-resolver` 0.25.2 落后于 0.26.3，另有 25 个同主版本内可升级的包，以及 aes-gcm、argon2、reqwest 0.13、sqlx 0.9、rsa 0.10、p256 0.14 等主版本落后。以上均未改动 `Cargo.toml`、`Cargo.lock` 与 `deny.toml`，待用户决定是升级 hickory-resolver 到 0.26、替换 `im`，还是在 `deny.toml` 登记带理由的忽略。
+| `e2e::p4_responses_live::background_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_RESPONSES_MODEL` | background 创建、轮询、`starting_after` 续传与 cancel 对真实 OpenAI 流字节的验收（P4 Task 9）。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 21b、Task 27 未接线而失败，验收行保持"实现中" |
+## 18. P4 Task 17 登记
+| 用例 | 变量 | 状态 |
+| `e2e::p4_batches_live::openai_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_BATCH_MODEL` | 上传 batch 输入文件、创建、轮询、读取 output file 与结算对真实 OpenAI 字节的验收。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 21c、Task 27 未接线而失败，验收行保持"实现中" |
+## 19. P4 Task 10 登记
+| 用例 | 变量 | 状态 |
+| `e2e::p4_realtime_live::openai_turn_billing` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_REALTIME_MODEL` | 回合 `response.done` 真实字节对每回合结算的验收。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 11、Task 27 未接线而失败，验收行保持"实现中" |
+| `e2e::p4_realtime_live::gemini_live_turn_billing` | `LITELLM_TEST_GEMINI_API_KEY`、`LITELLM_TEST_GEMINI_LIVE_MODEL` | Gemini Live `usageMetadata` 真实字节验收。Gemini 事件夹具来自 https://ai.google.dev/api/live 的文档示例形状（核对日期 2026-11-07，doc example, not recorded）。缺变量时 skip；变量齐备时因 Task 21e、Task 27 未接线而失败 |
+## 20. P4 Task 25 登记
+| 用例 | 变量 | 状态 |
+| `e2e::p4_passthrough_usage_live::recorded_exchanges_parse_for_every_handler` | `LITELLM_TEST_PASSTHROUGH_RECORDINGS`（目录，布局 `<handler>/<case>.json`，见用例文件头） | 14 个用量解析器（anthropic、assembly、azure_speech、cohere、comprehend_medical、cursor、deepgram_listen、fal_ai、gemini、openai、tinyfish、transcribe、vertex_ai_live、vertex）对真实录制字节的验收。单元夹具是凭记忆写出的官方文档形状（doc example from memory, not verified against source, not recorded），来源页面写在 `suite/domain/passthrough/usage.rs` 的夹具里，尚未对照原文核对，列入待核对清单：14 个夹具的字段名、Gemini Live `responseTokenCount` 与 `responseTokensDetails` 的命名、Anthropic 与 Vertex 批次创建响应的 id 形态。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时缺任一处理器的录制即失败，验收行保持"实现中" |
+## 21. P4 Task 19 登记
+| 用例 | 变量 | 状态 |
+| `e2e::p4_jobs_live::video_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_VIDEO_MODEL` | 视频创建、remix、轮询、内容下载与 `failed_job_billing` 两种取值对真实 OpenAI 字节和计费条款的验收。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 21e、Task 27 未接线而失败，验收行保持"实现中" |
+| `e2e::p4_jobs_live::fine_tune_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_FINE_TUNE_MODEL` | fine-tuning 创建、轮询、取消与 `trained_tokens` 结算对真实 OpenAI 字节的验收。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 21c、Task 27 未接线而失败，验收行保持"实现中" |
+## 22. P4 Task 26 登记
+| 用例 | 变量 | 状态 |
+| `e2e::p4_passthrough_ws_live::openai_realtime_turn_usage` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_REALTIME_MODEL` | OpenAI Realtime `response.created` 与 `response.done` 真实字节对 WebSocket passthrough 每窗口结算的验收。单元夹具是凭记忆写出的官方文档形状（doc example from memory, not verified against source, not recorded），待与第 20 节清单一并核对。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 27 未接线（内置 provider 路由、凭证装配）而失败，验收行保持"实现中" |
+| `e2e::p4_passthrough_ws_live::deepgram_listen_window_billing` | `LITELLM_TEST_DEEPGRAM_API_KEY`、`LITELLM_TEST_DEEPGRAM_AUDIO_FILE` | Deepgram live `Results` 与 `Metadata` 真实字节对按窗口音频秒数结算的验收（Metadata 的 `duration` 与逐窗口 `Results` 累计秒数是否一致）。缺变量时 skip；变量齐备时因 Task 27 未接线而失败 |
+| `e2e::p4_passthrough_ws_live::wss_egress_checks_the_certificate` | `LITELLM_TEST_WSS_ECHO_URL` | 出口经 TLS 与平台根证书连接公网 wss 端点的验收（本机用例只覆盖 `ws` 与地址策略，没有可信的本地 TLS 服务端）。缺变量时 skip；变量齐备时因 Task 27 未接线而失败 |
+## 23. P4 Task 21 登记
+| 用例 | 变量 | 状态 |
+| `e2e::p4_media_live::image_generation_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_IMAGE_MODEL` | images 生成（含 `partial_images` 流）对真实 OpenAI 用量字节的验收：`size=auto` 上界、按张数与 token 两种计价。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 21d、Task 27 未接线而失败，验收行保持"实现中" |
+| `e2e::p4_media_live::transcription_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_TRANSCRIPTION_MODEL`、`LITELLM_TEST_OPENAI_AUDIO_FILE` | 转写按容器头时长的上界与 `transcript.text.done` 的真实 usage 字节验收。缺变量时 skip；变量齐备时因 Task 21d、Task 27 未接线而失败 |
+| `e2e::p4_media_live::speech_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_SPEECH_MODEL` | speech 二进制响应与 `stream_format=sse` 的 `speech.audio.done` 真实 usage 字节验收，含按字符数的上界。缺变量时 skip；变量齐备时因 Task 21d、Task 27 未接线而失败 |
+| `e2e::p4_media_live::moderations_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_MODERATION_MODEL` | moderations 零价 token 仍生成 operation 的真实响应验收。缺变量时 skip；变量齐备时因 Task 21d、Task 27 未接线而失败 |
+| `e2e::p4_media_live::rerank_cohere` | `LITELLM_TEST_COHERE_API_KEY`、`LITELLM_TEST_COHERE_RERANK_MODEL` | `meta.billed_units.search_units` 真实字节与 `ceil(documents / 100)` 上界的对照。缺变量时 skip；变量齐备时因 Task 27 未接线而失败 |
+| `e2e::p4_media_live::ocr_mistral` | `LITELLM_TEST_MISTRAL_API_KEY`、`LITELLM_TEST_MISTRAL_OCR_MODEL` | OCR 的 `usage_info.pages_processed` 真实字节，与内联 PDF 页数上界的对照；URL 文档经网关抓取后内联发送。缺变量时 skip；变量齐备时因 Task 27 未接线而失败 |
+P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请求与响应样例，单元夹具是由字段清单与官方文档构造的形状（doc example, not recorded），待上述录制核对。
+## 24. P4 Task 21b 到 21e 登记
+适配器单元用例只验证请求构造、状态字面量映射与用量求和，响应字节与计费真实性依赖下列用例。其中 realtime、media、batches、fine-tuning 与 video 沿用第 11 到 14 节已登记的用例，这里只登记新增。
+| 用例 | 变量 | 状态 |
+| `e2e::p4_openai_live::files_and_vector_store_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY` | files 多段上传、内容下载、删除，以及 vector store 创建、挂文件、搜索、删除对真实 OpenAI 字节的验收。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 27 未接线而失败 |
+| `e2e::p4_openai_live::assistants_run_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_ASSISTANT_MODEL` | assistants、thread、message 与非流式 run 的轮询、`requires_action` 与 `usage` 对真实字节的验收 |
+| `e2e::p4_openai_live::containers_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY` | containers 与 container files 创建、上传、删除的真实字节验收 |
+| `e2e::p4_openai_live::evals_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_EVAL_MODEL` | evals 与 eval run 的轮询状态字面量（含 `canceled`）与 `per_model_usage` 对真实字节的验收，含多 model 用量求和是否与计价一致 |
+| `e2e::p4_openai_live::azure_files_roundtrip` | `LITELLM_TEST_AZURE_OPENAI_ENDPOINT`、`LITELLM_TEST_AZURE_OPENAI_API_KEY` | Azure OpenAI v1 面（`/openai/v1/...`）下 files 的真实字节验收，含 `api-key` 头与可选 `api-version` |
+| `e2e::p4_native_live::gemini_generate_content_stream` | `LITELLM_TEST_GEMINI_API_KEY`、`LITELLM_TEST_GEMINI_MODEL` | `generateContent` 与 `streamGenerateContent?alt=sse` 的真实 `usageMetadata` 字节，含 `thoughtsTokenCount` 与 `cachedContentTokenCount` 的归类 |
+| `e2e::p4_native_live::gemini_live_session` | `LITELLM_TEST_GEMINI_API_KEY`、`LITELLM_TEST_GEMINI_LIVE_MODEL` | Live API 握手（`x-goog-api-key` 头、`setup.model` 改写）与 JSON 二进制帧的真实字节验收 |
+| `e2e::p4_native_live::anthropic_skill_roundtrip` | `LITELLM_TEST_ANTHROPIC_API_KEY` | skills 多文件上传（`files[]`）、读取、删除的真实字节验收，含 `anthropic-version` 默认值 `2023-06-01` 是否被接受 |
+已知的真实性缺口（单元用例无法证明）：OpenAI 握手被拒时（401、429）WebSocket 拒绝状态在 `UpstreamFault` 里丢失，当前归为 `Server` 类；token 计价的图片、转写与 TTS 模型没有每单位价格，成本上界按 fail closed 拒绝；视频无取消接口，`cancel` 恒返回 501 类 `BadRequest`；Azure 一律走 v1 面（`/openai/v1`），不支持旧的 `deployments/{name}` 路径与 `api-version` 必填形态。

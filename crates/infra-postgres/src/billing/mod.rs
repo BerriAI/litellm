@@ -13,7 +13,10 @@
 
 mod admit;
 mod archive;
+mod arm;
+mod async_jobs;
 mod effects;
+mod enqueued;
 mod lease;
 mod ptu;
 mod settle;
@@ -32,15 +35,18 @@ use litellm_domain::ids::{
 };
 use litellm_domain::limits::ScopeKind;
 use litellm_domain::limits::account::{AccountKey, account_id};
+use litellm_domain::managed::ManagedId;
 use litellm_domain::money::Money;
 use litellm_domain::usage::detail::UsageDetail;
+use litellm_ports::async_jobs::NewAsyncJob;
 use litellm_ports::billing::{
-    Accrual, AdmissionAlert, AdmissionBatch, AdmitError, Admitted, BacklogSnapshot, BillingError,
-    BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope, SettleEffect,
-    SettleOutcome, Settled, SettlementBatch,
+    Accrual, AdmissionAlert, AdmissionBatch, AdmitError, Admitted, ArmedTurn, BacklogSnapshot,
+    BillingError, BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope,
+    SettleEffect, SettleOutcome, Settled, SettlementBatch, Suspension,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::jobs::LeaderLease;
+use litellm_ports::responses::SealedBytes;
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use sqlx::PgPool;
 use tracing::Instrument;
@@ -54,6 +60,7 @@ use crate::pools::PgPools;
 use crate::tenancy::{Audited, write_audit, write_audit_details};
 
 pub use admit::{LimitCopy, refresh_limit_copies};
+pub(crate) use async_jobs::register_derived;
 pub(crate) use settle::{RollupKey, RollupSource, rollup_keys};
 
 /// `budget_adjustments.reason` length bound (DDL CHECK).
@@ -186,6 +193,23 @@ impl BillingRepo for PgBillingRepo {
         result
     }
 
+    async fn settle_and_arm(
+        &self,
+        settlement: SettlementBatch,
+        next: AdmissionBatch,
+        owner: InstanceId,
+    ) -> Result<ArmedTurn, AdmitError> {
+        let span = txn_span!("billing.settle_and_arm_txn");
+        let mut n = Statements::default();
+        let result = arm::settle_and_arm(
+            &self.pool, &*self.ids, self.cfg, settlement, &next, owner, &mut n,
+        )
+        .instrument(span.clone())
+        .await;
+        n.record(&span);
+        result
+    }
+
     async fn settle(&self, b: SettlementBatch) -> Result<Settled, BillingError> {
         let span = txn_span!("billing.settle_txn");
         let mut n = Statements::default();
@@ -217,6 +241,71 @@ impl BillingRepo for PgBillingRepo {
         let result = effects::apply(&self.jobs, &effects, &mut n)
             .instrument(span.clone())
             .await;
+        n.record(&span);
+        result
+    }
+
+    async fn accept_async(
+        &self,
+        op: OperationId,
+        job: NewAsyncJob,
+        lease: Lease,
+    ) -> Result<ManagedId, BillingError> {
+        let span = txn_span!("billing.accept_async_txn");
+        let mut n = Statements::default();
+        let result = async_jobs::accept_async(&self.pool, op, job, lease, &mut n)
+            .instrument(span.clone())
+            .await;
+        n.record(&span);
+        result
+    }
+
+    async fn record_provider_job(
+        &self,
+        op: OperationId,
+        lease: Lease,
+        sealed: SealedBytes,
+    ) -> Result<(), BillingError> {
+        let span = txn_span!("billing.record_job_txn");
+        let mut n = Statements::default();
+        let result = async_jobs::record_provider_job(&self.pool, op, lease, &sealed, &mut n)
+            .instrument(span.clone())
+            .await;
+        n.record(&span);
+        result
+    }
+
+    async fn suspend_async_job(
+        &self,
+        op: OperationId,
+        job: ManagedId,
+        poll_generation: u64,
+        cause: Suspension,
+    ) -> Result<(), BillingError> {
+        let event = match cause {
+            Suspension::DeadlinePassed => BillingEvent::AsyncJobTimeout,
+            Suspension::ProviderLost => BillingEvent::AsyncJobLost,
+        };
+        let item = Item {
+            op,
+            event,
+            payload: Payload::Expiry,
+        };
+        let effects = [
+            SettleEffect::SuspendAsyncJob {
+                op,
+                job,
+                poll_generation,
+                cause,
+            },
+            SettleEffect::ReleaseEnqueued { op },
+        ];
+        let span = txn_span!("billing.suspend_job_txn");
+        let mut n = Statements::default();
+        let result = settle::transact(&self.jobs, &*self.ids, None, vec![item], &effects, &mut n)
+            .instrument(span.clone())
+            .await
+            .map(drop);
         n.record(&span);
         result
     }
@@ -602,10 +691,30 @@ async fn dispatch(
     owner: InstanceId,
     n: &mut Statements,
 ) -> Result<Dispatched, BillingError> {
-    let ids: Vec<Uuid> = ops.iter().map(|op| to_uuid(op.ulid())).collect();
     let ttl_us = duration_to_micros(cfg.lease_ttl).map_err(persistence)?;
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
+    match dispatch_in(&mut tx, ttl_us, ops, owner, n).await {
+        Ok(dispatched) => {
+            tx.commit().await.map_err(persistence)?;
+            Ok(dispatched)
+        }
+        Err(e) => {
+            tx.rollback().await.map_err(persistence)?;
+            Err(e)
+        }
+    }
+}
+
+/// The dispatch statement inside the open transaction `tx`; the caller commits or rolls back.
+async fn dispatch_in(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    ttl_us: i64,
+    ops: &[OperationId],
+    owner: InstanceId,
+    n: &mut Statements,
+) -> Result<Dispatched, BillingError> {
+    let ids: Vec<Uuid> = ops.iter().map(|op| to_uuid(op.ulid())).collect();
     n.sent();
     let rows = sqlx::query!(
         r#"WITH locked AS (SELECT id, state, lease_generation FROM billing_operations
@@ -630,25 +739,22 @@ async fn dispatch(
         to_uuid(owner.ulid()),
         ttl_us
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await
     .map_err(persistence)?;
     let mut granted = None;
     for row in &rows {
         let (Some(generation), Some(until)) = (row.generation, row.lease_until_us) else {
-            tx.rollback().await.map_err(persistence)?;
             return Err(not_dispatchable(row.id, row.state.as_deref()));
         };
         granted = Some((generation, until));
     }
     let Some((generation, until)) = granted else {
-        tx.rollback().await.map_err(persistence)?;
         return Err(BillingError::InvalidTransition {
             from: "none",
             event: "dispatch",
         });
     };
-    tx.commit().await.map_err(persistence)?;
     Ok(Dispatched {
         lease: Lease {
             owner,
@@ -859,7 +965,8 @@ fn owner_entity_id(account: &AccountKey) -> Result<Option<Uuid>, BillingError> {
         | ScopeKind::ModelGroup
         | ScopeKind::AgentSession
         | ScopeKind::McpServer
-        | ScopeKind::ShadowEvalJob => Ok(None),
+        | ScopeKind::ShadowEvalJob
+        | ScopeKind::EnqueuedTokens => Ok(None),
     }
 }
 

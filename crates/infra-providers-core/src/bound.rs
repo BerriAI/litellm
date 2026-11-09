@@ -125,6 +125,9 @@ impl SpecCostBound {
             FrozenBody::Chat(body) => self.requested_cap(body),
             FrozenBody::Completions(body) => self.requested_cap(body),
             FrozenBody::Responses(body) => self.requested_cap(body),
+            FrozenBody::GenerateContent(_) | FrozenBody::Interactions(_) | FrozenBody::Media(_) => {
+                return Err(fail("output_text", "protocol_not_served"));
+            }
         };
         let unenforced = SpecProtocol::of(req.body.protocol())
             .is_some_and(|p| cb.output_cap_unenforced.contains(&p));
@@ -184,7 +187,12 @@ impl Exposure {
         let choices = match body {
             FrozenBody::Chat(r) => r.n.unwrap_or(1),
             FrozenBody::Completions(r) => r.n.unwrap_or(1).max(r.best_of.unwrap_or(1)),
-            FrozenBody::Messages(_) | FrozenBody::Responses(_) | FrozenBody::Embeddings(_) => 1,
+            FrozenBody::Messages(_)
+            | FrozenBody::Responses(_)
+            | FrozenBody::Embeddings(_)
+            | FrozenBody::GenerateContent(_)
+            | FrozenBody::Interactions(_)
+            | FrozenBody::Media(_) => 1,
         };
         Exposure {
             choices,
@@ -235,7 +243,11 @@ fn reasoning_on(body: &FrozenBody) -> bool {
             .thinking
             .as_ref()
             .is_some_and(|thinking| thinking.kind != "disabled"),
-        FrozenBody::Completions(_) | FrozenBody::Embeddings(_) => false,
+        FrozenBody::Completions(_)
+        | FrozenBody::Embeddings(_)
+        | FrozenBody::GenerateContent(_)
+        | FrozenBody::Interactions(_)
+        | FrozenBody::Media(_) => false,
     }
 }
 
@@ -250,7 +262,10 @@ fn stored_content(body: &FrozenBody) -> bool {
         FrozenBody::Chat(_)
         | FrozenBody::Messages(_)
         | FrozenBody::Completions(_)
-        | FrozenBody::Embeddings(_) => false,
+        | FrozenBody::Embeddings(_)
+        | FrozenBody::GenerateContent(_)
+        | FrozenBody::Interactions(_)
+        | FrozenBody::Media(_) => false,
     }
 }
 
@@ -269,7 +284,11 @@ fn server_tool(body: &FrozenBody) -> bool {
         FrozenBody::Messages(r) => {
             r.mcp_servers.is_some() || r.tools.iter().flatten().any(|tool| !tool.is_custom())
         }
-        FrozenBody::Completions(_) | FrozenBody::Embeddings(_) => false,
+        FrozenBody::Completions(_)
+        | FrozenBody::Embeddings(_)
+        | FrozenBody::GenerateContent(_)
+        | FrozenBody::Interactions(_)
+        | FrozenBody::Media(_) => false,
     }
 }
 
@@ -339,7 +358,11 @@ fn has_files(body: &FrozenBody) -> Result<bool, Unboundable> {
             Some(responses::Input::Items(items)) => any_file(items.iter().filter_map(item_content)),
             Some(responses::Input::Text(_)) | None => Ok(false),
         },
-        FrozenBody::Completions(_) | FrozenBody::Embeddings(_) => Ok(false),
+        FrozenBody::Completions(_)
+        | FrozenBody::Embeddings(_)
+        | FrozenBody::GenerateContent(_)
+        | FrozenBody::Interactions(_)
+        | FrozenBody::Media(_) => Ok(false),
     };
     found.map_err(|_| UNREADABLE)
 }

@@ -3403,6 +3403,7 @@ fn queued_response(s: &Stack) -> NewResponseRow {
         depth: 0,
         protocol: ResponseProtocol::Responses,
         input_snapshot: Vec::new(),
+        envelope: litellm_ports::responses::SealedBytes::new(b"queued".to_vec()),
         created_at: now,
         expires_at: now + jiff::SignedDuration::from_hours(24),
     }

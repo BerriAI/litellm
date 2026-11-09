@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 hex.workspace = true
+futures-util.workspace = true
 sqlx.workspace = true
 uuid.workspace = true
 ulid.workspace = true

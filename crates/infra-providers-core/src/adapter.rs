@@ -1289,9 +1289,12 @@ impl Wire for responses::Request {
     fn streaming(&self) -> bool {
         self.stream == Some(true)
     }
-    /// The gateway never lets the upstream store a response (§8.15, `store = force_false`).
+    /// The gateway never lets the upstream store a response (§8.15, `store = force_false`),
+    /// except in a conversation the provider itself stores (§8.18.4.6).
     fn gateway_fields(&mut self, _protocols: &ProtocolsSpec) {
-        self.store = Some(false);
+        if self.conversation.is_none() {
+            self.store = Some(false);
+        }
     }
     fn wrap_response(resp: responses::Response) -> UpstreamResponse {
         UpstreamResponse::Responses(resp)

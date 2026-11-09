@@ -7,11 +7,13 @@
 //! renew and settle first.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
 use litellm_domain::ids::InstanceId;
-use litellm_ports::billing::{BillingError, BillingRepo, ExpiredOp};
+use litellm_ports::billing::{BillingError, BillingRepo, ExpireOutcome, ExpiredOp};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -31,6 +33,23 @@ pub struct RecoveryConfig {
     pub lease_ttl: Duration,
 }
 
+/// A hook could not apply what an expired operation implies for the state it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct RecoveryHookError(pub String);
+
+/// What recovery does besides moving an expired operation: the state that hangs on the operation
+/// (a background Response whose executor was lost) is brought to the end the operation reached.
+pub trait ExpiredOpHook: Send + Sync {
+    /// Called after `op` was moved by recovery to `outcome`; the operation does not come back, so a
+    /// hook must leave state that already ended as it is.
+    fn on_expired<'a>(
+        &'a self,
+        op: &'a ExpiredOp,
+        outcome: ExpireOutcome,
+    ) -> BoxFuture<'a, Result<(), RecoveryHookError>>;
+}
+
 /// The per-instance recovery loop.
 #[derive(Debug, Clone, Copy)]
 pub struct RecoveryLoop;
@@ -41,12 +60,13 @@ impl RecoveryLoop {
     /// short or nothing in it could be moved. Losing a race to the lease holder or another
     /// instance is normal (DEBUG); any other failure is logged and the row is retried once
     /// `cfg.interval` has passed since its claim, while the rows behind it are claimed meanwhile
-    /// (E-FR-1 ⑥).
+    /// (E-FR-1 ⑥). Each operation it moves is then handed to `hooks`.
     pub async fn run<R: BillingRepo>(
         repo: R,
         instance: InstanceId,
         pg_health: PgHealthReceiver,
         cfg: RecoveryConfig,
+        hooks: Arc<[Arc<dyn ExpiredOpHook>]>,
         shutdown: CancellationToken,
     ) {
         let started = Instant::now();
@@ -65,7 +85,7 @@ impl RecoveryLoop {
                 tracing::info!(event = "billing_recovery_grace_started", %instance, lease_ttl = ?cfg.lease_ttl);
             }
             let grace = !pg_health.is_healthy() || in_grace(started, recovered, cfg.lease_ttl);
-            pass(&repo, instance, &cfg, grace).await;
+            pass(&repo, instance, &cfg, &hooks, grace).await;
         }
     }
 }
@@ -77,7 +97,13 @@ fn in_grace(started: Instant, recovered: Option<Instant>, ttl: Duration) -> bool
     started.elapsed() < ttl || recovered.is_some_and(|at| at.elapsed() < ttl)
 }
 
-async fn pass<R: BillingRepo>(repo: &R, instance: InstanceId, cfg: &RecoveryConfig, grace: bool) {
+async fn pass<R: BillingRepo>(
+    repo: &R,
+    instance: InstanceId,
+    cfg: &RecoveryConfig,
+    hooks: &[Arc<dyn ExpiredOpHook>],
+    grace: bool,
+) {
     let batch = cfg.batch;
     loop {
         let claimed = match repo.claim_expired(batch, grace, cfg.interval).await {
@@ -89,7 +115,7 @@ async fn pass<R: BillingRepo>(repo: &R, instance: InstanceId, cfg: &RecoveryConf
         };
         let mut moved = 0usize;
         for op in &claimed {
-            if expire(repo, instance, op).await {
+            if expire(repo, instance, op, hooks).await {
                 moved += 1;
             }
         }
@@ -101,7 +127,12 @@ async fn pass<R: BillingRepo>(repo: &R, instance: InstanceId, cfg: &RecoveryConf
 }
 
 /// Expires one claimed operation; `true` when this call moved it.
-async fn expire<R: BillingRepo>(repo: &R, instance: InstanceId, op: &ExpiredOp) -> bool {
+async fn expire<R: BillingRepo>(
+    repo: &R,
+    instance: InstanceId,
+    op: &ExpiredOp,
+    hooks: &[Arc<dyn ExpiredOpHook>],
+) -> bool {
     match repo.expire(op.id, op.generation, instance).await {
         Ok(outcome) => {
             tracing::info!(
@@ -113,6 +144,7 @@ async fn expire<R: BillingRepo>(repo: &R, instance: InstanceId, op: &ExpiredOp) 
                 org = %op.org,
                 deployment = ?op.deployment
             );
+            run_hooks(hooks, op, outcome).await;
             true
         }
         // The holder renewed or settled it, or another instance got there first.
@@ -127,6 +159,15 @@ async fn expire<R: BillingRepo>(repo: &R, instance: InstanceId, op: &ExpiredOp) 
         Err(error) => {
             tracing::error!(event = "billing_recovery_failed", operation = %op.id, %error);
             false
+        }
+    }
+}
+
+/// Hands a moved operation to every hook; a failing hook is logged and does not stop the others.
+async fn run_hooks(hooks: &[Arc<dyn ExpiredOpHook>], op: &ExpiredOp, outcome: ExpireOutcome) {
+    for hook in hooks {
+        if let Err(error) = hook.on_expired(op, outcome).await {
+            tracing::error!(event = "billing_recovery_hook_failed", operation = %op.id, %error);
         }
     }
 }

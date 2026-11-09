@@ -62,7 +62,12 @@ impl CompatQuirks for TogetherAi {
                 &mut body.extra
             }
             FrozenBody::Completions(body) => &mut body.extra,
-            FrozenBody::Embeddings(_) | FrozenBody::Messages(_) | FrozenBody::Responses(_) => {
+            FrozenBody::Embeddings(_)
+            | FrozenBody::Messages(_)
+            | FrozenBody::Responses(_)
+            | FrozenBody::GenerateContent(_)
+            | FrozenBody::Interactions(_)
+            | FrozenBody::Media(_) => {
                 return Ok(report);
             }
         };

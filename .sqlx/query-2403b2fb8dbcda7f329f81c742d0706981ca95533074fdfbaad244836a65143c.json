@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO managed_resource_bindings\n                (resource_id, deployment_id, provider_resource_id_enc, state, last_error)\n         VALUES ($1, $2, $3, $4, $5)\n         ON CONFLICT (resource_id, deployment_id) DO UPDATE\n            SET provider_resource_id_enc = EXCLUDED.provider_resource_id_enc,\n                state = EXCLUDED.state, last_error = EXCLUDED.last_error,\n                updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Bytea",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2403b2fb8dbcda7f329f81c742d0706981ca95533074fdfbaad244836a65143c"
+}

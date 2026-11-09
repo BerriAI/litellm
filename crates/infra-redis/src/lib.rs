@@ -4,6 +4,7 @@
 //! cluster-safe Lua script execution; shared deployment health (`health`); the per-scope rate
 //! limiter and concurrency permits (`limiter`).
 
+pub mod background_wake;
 pub mod cache;
 pub mod client;
 pub mod config;
@@ -16,6 +17,7 @@ pub mod login_throttle;
 pub mod script;
 pub mod sessions;
 
+pub use background_wake::RedisEventWake;
 pub use cache::RedisCache;
 pub use client::{RedisClient, RedisStatus};
 pub use config::{RedisConfig, RedisMode, check_url};
