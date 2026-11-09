@@ -49,5 +49,7 @@ mod protocol;
 
 mod sdk;
 
+mod sdk_p4;
+
 #[path = "../support/mod.rs"]
 mod support;

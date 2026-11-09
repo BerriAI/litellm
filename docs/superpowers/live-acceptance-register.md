@@ -343,3 +343,19 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | `e2e::p4_native_live::anthropic_skill_roundtrip` | `LITELLM_TEST_ANTHROPIC_API_KEY` | skills 多文件上传（`files[]`）、读取、删除的真实字节验收，含 `anthropic-version` 默认值 `2023-06-01` 是否被接受 |
 
 已知的真实性缺口（单元用例无法证明）：OpenAI 握手被拒时（401、429）WebSocket 拒绝状态在 `UpstreamFault` 里丢失，当前归为 `Server` 类；token 计价的图片、转写与 TTS 模型没有每单位价格，成本上界按 fail closed 拒绝；视频无取消接口，`cancel` 恒返回 501 类 `BadRequest`；Azure 一律走 v1 面（`/openai/v1`），不支持旧的 `deployments/{name}` 路径与 `api-version` 必填形态。
+
+## 16. P4 Task 28 登记
+
+本机有 `node` 26 与锁定的 SDK 包（`openai` 7.41.0、`@anthropic-ai/sdk` 1.1.0，`npm ci --ignore-scripts` 已装），`LITELLM_TEST_NETWORK=1` 时 SDK 契约用例在本机运行。下列用例需要真实上游或 G3 环境，缺变量时 skip 并写入 `skipped.tsv`，变量齐备时在写完之前故意失败。
+
+| 用例 | 变量 | 状态 |
+|---|---|---|
+| `e2e::p4_sdk_live::responses_lifecycle` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_RESPONSES_MODEL` | 官方 SDK 的 Responses create、retrieve、continue、delete、流式与 background 轮询。本机无可用上游：仅有 chat 的上游没有 Responses 响应方向（`bridge_unavailable`），为它写 Responses 字节桩违反 D2 |
+| `e2e::p4_sdk_live::files_batches_create_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_BATCH_MODEL` | SDK 上传文件、创建并轮询 batch |
+| `e2e::p4_sdk_live::realtime_session_turn` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_REALTIME_MODEL` | SDK Realtime 会话回合。SDK 的 WebSocket 把密钥放在子协议里，网关只认头部认证（Task 11 裁定 6），官方 SDK 浏览器形态的连接会被拒，这是需要用户确认的兼容缺口 |
+| `e2e::p4_exit::realtime_turn_billing_matrix` | 同上 | 回合计费矩阵对真实字节 |
+| `e2e::p4_exit::async_jobs_create_poll_cancel_deadline_and_stale_poller` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_BATCH_MODEL` | 作业创建、轮询、取消、时限与陈旧轮询者 |
+| `e2e::p4_exit::managed_files_three_deployments_partial_failure_and_delete` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_FILES_DEPLOYMENTS` | 三个 deployment 上的托管文件部分失败与删除 |
+| G3 完整混合负载（`xtask/bench/g3_hot_account.js`） | 本机 `k6`，adr_007 第 2 节环境，`P4_MODEL`、`REALTIME_MODEL`、`WS_URL` | 脚本已声明四个 P4 场景（Background Responses、资源、AsyncJob、并行 realtime，占混合负载 16.5%，每分钟速率保证份额精确），`bench_g3::g3_mix_scenarios_are_declared` 只检查声明。本机无 k6 且用户未提供 G3 环境，未运行，不出结论。运行方式：`k6 run xtask/bench/g3_hot_account.js`，环境变量见脚本头部，本机结果恒为 `non_conforming`，正式运行由用户在 adr_007 第 2 节环境执行 |
+
+计划 `p4_exit.rs` 的另六个名字未写：`responses_cache_returns_distinct_ids`、`responses_incomplete_and_failed_are_stored_and_readable`、`service_account_continues_after_rotation`、`non_creator_reads_same_team_response_404_team_admin_200`、`background_responses_poll_resume_cancel_and_kill_9`、`embeddings_2048_parts_use_two_plus_one_pg_transactions`。其中前五项需要 Responses 上游或多 key 夹具，已由应用层用例覆盖同名行为（`app::responses::read::legacy_response_id_is_404`、`service_account_continues_after_key_rotation` 等），进程级版本是验证欠账。
