@@ -18,6 +18,7 @@ use litellm_domain::cost::apply::{PricingContext, apply};
 use litellm_domain::cost::catalog::parse_document;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::CatalogVersionId;
+use litellm_domain::limits::{LimitPolicy, RateLimits};
 use litellm_domain::money::Money;
 use litellm_domain::router::policy::DeploymentParams;
 use litellm_domain::usage::Usage;
@@ -68,7 +69,16 @@ async fn world_with(
     deployment: DeploymentParams,
     tune: impl FnOnce(&mut RealtimeEdge),
 ) -> World {
-    let mut site = Site::open(case, Setup::default(), 100).await;
+    world_with_setup(case, Setup::default(), deployment, tune).await
+}
+
+async fn world_with_setup(
+    case: &str,
+    setup: Setup,
+    deployment: DeploymentParams,
+    tune: impl FnOnce(&mut RealtimeEdge),
+) -> World {
+    let mut site = Site::open(case, setup, 100).await;
     let realtime = site
         .rig
         .group(GROUP, ModelGroupKind::Exact, GroupPolicy::default())
@@ -412,6 +422,42 @@ async fn webrtc_calls_route_closed_unless_group_allows() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
+async fn webrtc_calls_count_requests_and_hold_no_permit() {
+    bounded(async {
+        let setup = Setup {
+            key_policy: Some(LimitPolicy {
+                rate: Some(RateLimits {
+                    max_concurrency: Some(0),
+                    ..RateLimits::default()
+                }),
+                ..LimitPolicy::default()
+            }),
+            ..Setup::default()
+        };
+        let w = world_with_setup("rt_calls_shape", setup, params(true), |_| {}).await;
+        let (status, _, body) = send(
+            &w.site.app,
+            post(
+                "/v1/realtime/calls?model=realtime",
+                Some(w.site.key()),
+                "application/sdp",
+                SDP,
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a call holds no concurrency permit: {}",
+            String::from_utf8_lossy(&body)
+        );
+        w.site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn webrtc_calls_requires_auth() {
     bounded(async {
         let w = world("rt_calls_auth", true, |_| {}).await;
@@ -567,6 +613,10 @@ async fn helper_bodies_are_judged_as_the_one_document_the_upstream_reads() {
             (
                 "/v1/realtime/client_secrets",
                 r#"{"session":{"type":"realtime"}}"#,
+            ),
+            (
+                "/v1/realtime/client_secrets",
+                r#"{"session":{"model":"realtime","tools":[{"model":"realtime"},{"model":"other"}]}}"#,
             ),
             ("/v1/realtime/transcription_sessions", "[1]"),
         ] {
