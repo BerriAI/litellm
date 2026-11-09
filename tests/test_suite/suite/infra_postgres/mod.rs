@@ -11,6 +11,7 @@ mod license;
 mod models;
 mod p4_schema;
 mod p5_free_quota;
+mod p5_rollup_org_team;
 mod p5_schema;
 mod partitions;
 mod passthrough;
