@@ -567,3 +567,20 @@ fn legacy_misspelled_names_are_not_aliases() {
     );
     assert_eq!(IntegrationKind::resolve("prompt_layer"), None);
 }
+
+#[tokio::test]
+async fn athina_log_carries_counts_latency_and_the_event_reference() {
+    let spec = spec_of(IntegrationKind::Athina);
+    let batch = [with_content(usage_event(1))];
+    let (result, received) = send(&spec, &spec.config, &SECRETS, &batch, None).await;
+    assert_eq!(result, Ok(()));
+    let body = json_body(&received[0]);
+    assert_eq!(body["language_model_id"], "gpt-4o-mini");
+    assert_eq!(body["prompt_tokens"], 120);
+    assert_eq!(body["completion_tokens"], 45);
+    assert_eq!(body["total_tokens"], 165);
+    assert_eq!(body["response_time"], 1800);
+    assert_eq!(body["session_id"], "session-1");
+    assert_eq!(body["prompt"][0]["content"], PROMPT);
+    assert_eq!(body["response"]["choices"][0]["message"]["content"], ANSWER);
+}
