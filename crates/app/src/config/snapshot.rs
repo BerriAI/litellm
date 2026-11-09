@@ -72,6 +72,7 @@ impl Shared {
                 active_catalog: None,
                 kek: None,
                 overrides_revision: 0,
+                price_overrides: None,
             }),
             orgs: im::HashMap::new(),
             catalog: None,

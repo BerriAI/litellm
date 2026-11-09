@@ -377,10 +377,12 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
         };
         if let (Some(old), Some(doc)) = (&prev.global.active_catalog, &prev.catalog)
             && old.id == meta.id
+            && prev.global.overrides_revision == global.overrides_revision
         {
             return Ok(Some(Arc::clone(doc)));
         }
-        Ok(Some(self.catalog.load_document(meta.id).await?))
+        let document = self.catalog.load_document(meta.id).await?;
+        Ok(Some(overlaid(document, global)))
     }
 
     fn mark_synced(&self) {
@@ -430,4 +432,37 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
 
 fn elapsed_ms(started: Instant) -> u128 {
     started.elapsed().as_millis()
+}
+
+/// The catalog with the price overrides of the snapshot's revision laid over it (§8.8), so that
+/// admission and settlement price under the same overrides as the backfill, with no read per
+/// request. An override document that cannot be read leaves the catalog as it is, which
+/// under-prices nothing: a price only an override gives is then missing, as before.
+fn overlaid(
+    document: Arc<litellm_domain::cost::catalog::CatalogDocument>,
+    global: &GlobalConfig,
+) -> Arc<litellm_domain::cost::catalog::CatalogDocument> {
+    let Some(content) = &global.price_overrides else {
+        return document;
+    };
+    let parsed = match litellm_domain::cost::backfill::parse_model_prices(content) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            tracing::error!(
+                revision = global.overrides_revision,
+                %error,
+                "price_override_document_unreadable"
+            );
+            return document;
+        }
+    };
+    for (model, error) in &parsed.rejected {
+        tracing::error!(
+            revision = global.overrides_revision,
+            model,
+            %error,
+            "price_override_rejected"
+        );
+    }
+    Arc::new(document.with_price_overrides(&parsed.prices))
 }

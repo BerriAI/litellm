@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use litellm_domain::cost::apply::apply;
 use litellm_domain::cost::backfill::parse_model_prices;
+use litellm_domain::cost::lower::{lower_entry, lower_override_entry};
 use litellm_domain::cost::meter::{Feature, Meter};
 use litellm_domain::money::Quantity;
 use litellm_domain::usage::{ServiceUnit, Usage};
@@ -35,6 +36,29 @@ fn override_content_with_training_cost_per_token_prices_training_tokens() {
     .unwrap();
     assert!(breakdown.is_complete(), "{:?}", breakdown.price_missing);
     assert_eq!(breakdown.total.amount(), dec("0.008"));
+}
+
+#[test]
+fn catalog_entry_with_training_cost_per_token_is_reported_unrecognised() {
+    let mut row = litellm_test_suite::read_json(&litellm_test_suite::catalog_path())
+        .unwrap()
+        .get(CATALOG_MODEL)
+        .and_then(serde_json::Value::as_object)
+        .unwrap()
+        .clone();
+    row.insert(FIELD.to_owned(), json!(0.000008));
+    let lowered = lower_entry(&row).unwrap();
+    assert!(lowered.report.unrecognized_pricing.contains(FIELD));
+    let breakdown = apply(
+        &lowered.prices,
+        &lowered.adjustments,
+        &training_usage(1000),
+        &ctx(AT_PEAK),
+    )
+    .unwrap();
+    assert!(breakdown.price_missing.contains(&TRAINING));
+    let accepted = lower_override_entry(&row).unwrap();
+    assert!(!accepted.report.unrecognized_pricing.contains(FIELD));
 }
 
 #[test]
