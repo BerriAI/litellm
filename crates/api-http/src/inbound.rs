@@ -100,9 +100,11 @@ pub fn apply(router: Router, health: Router, cfg: &InboundConfig, plane: Plane) 
         max_bytes: cfg.max_body_bytes,
         exemption: cfg.body_limit_exemption.clone(),
     });
-    let app = router
-        .layer(middleware::from_fn_with_state(slots, shed))
-        .merge(health.clone())
+    // `health` goes first: merging two routers that both have the default fallback keeps the
+    // second one, and the fallback of `router` carries the passthrough interception.
+    let app = health
+        .clone()
+        .merge(router.layer(middleware::from_fn_with_state(slots, shed)))
         // The tower-http layer is the one authoritative body limit, not axum's 2 MiB default.
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(limit, limit_body));

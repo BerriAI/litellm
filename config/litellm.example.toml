@@ -367,6 +367,8 @@ poll_lease_minutes = 2
 builtin_routes_first = false
 # Requests per minute and source address of an endpoint that needs no key.
 anonymous_per_minute = 60
+# How often the route table is read again from the registry, in seconds (1 to 3600).
+route_reload_seconds = 30
 
 [uploads]
 # How long an upload body may stay silent, and the longest it may take to arrive.

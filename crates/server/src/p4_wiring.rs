@@ -95,8 +95,6 @@ use crate::config::BootstrapConfig;
 
 /// The most a provider management call may take, retries included.
 const MANAGEMENT_BUDGET: Duration = Duration::from_secs(120);
-/// The staleness bound of the route table of an instance whose registry another instance wrote.
-const ROUTE_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
 /// The pause before a lost cancel subscription is opened again.
 const CANCEL_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
 /// Names the dedicated connection that listens for the cancellation of background Responses.
@@ -336,6 +334,7 @@ pub(crate) struct Surface {
     responses: Arc<dyn ResponseStore>,
     registry: Arc<BackgroundRegistry>,
     cfg: ShutdownCfg,
+    route_reload: Duration,
     listen_url: SecretValue,
     instance: InstanceId,
 }
@@ -614,6 +613,7 @@ where
         cfg: ShutdownCfg {
             background: cfg.responses.responses_config().background,
         },
+        route_reload: cfg.passthrough.route_reload_interval(),
         listen_url,
         instance,
     })
@@ -695,7 +695,11 @@ impl Surface {
             Arc::clone(&self.registry),
             stop.clone(),
         ));
-        set.spawn(reload_routes(Arc::clone(&self.routes), stop.clone()));
+        set.spawn(reload_routes(
+            Arc::clone(&self.routes),
+            self.route_reload,
+            stop.clone(),
+        ));
     }
 }
 
@@ -719,10 +723,14 @@ async fn follow_cancels(
     }
 }
 
-/// Rereads the passthrough registry every [`ROUTE_RELOAD_INTERVAL`]: a write by another instance
+/// Rereads the passthrough registry every `every`: a write by another instance
 /// reaches this one within it.
-async fn reload_routes(routes: Arc<PassthroughConfigService>, stop: CancellationToken) {
-    let mut ticker = tokio::time::interval(ROUTE_RELOAD_INTERVAL);
+async fn reload_routes(
+    routes: Arc<PassthroughConfigService>,
+    every: Duration,
+    stop: CancellationToken,
+) {
+    let mut ticker = tokio::time::interval(every);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
     loop {
