@@ -14,10 +14,15 @@ mod anthropic;
 mod azure;
 mod azure_ai;
 mod bedrock;
+mod cache;
 mod cohere;
 mod compat;
+#[path = "embeddings.rs"]
+mod embeddings_cases;
 mod gemini;
 mod openai;
+mod routing;
+mod streaming;
 mod vertex;
 
 use std::collections::BTreeMap;
@@ -184,6 +189,40 @@ pub(super) fn recorded(
     let mode = live::mode().unwrap();
     live::evaluate(mode, test, &[&missing], live::skip_log().unwrap()).unwrap();
     None
+}
+
+/// The gateway-level cases of plan Tasks 41 and 42 read recorded cells of several providers
+/// (`<provider>/<family>/<mode>`). `true` when every cell holds a sample; otherwise the case
+/// is skipped (`local`) or fails (`release`, `record`) naming the cells that are missing.
+pub(crate) fn cells_recorded(test: &str, cells: &[&str]) -> bool {
+    let root = workspace_root().join("tests/test_suite/fixtures/replay");
+    let missing: Vec<String> = cells
+        .iter()
+        .filter(|cell| {
+            std::fs::read_dir(root.join(cell))
+                .map(|entries| {
+                    !entries
+                        .filter_map(Result::ok)
+                        .any(|entry| entry.path().is_dir())
+                })
+                .unwrap_or(true)
+        })
+        .map(|cell| format!("recorded samples: replay/{cell}"))
+        .collect();
+    let names: Vec<&str> = missing.iter().map(String::as_str).collect();
+    live::evaluate(
+        live::mode().unwrap(),
+        test,
+        &names,
+        live::skip_log().unwrap(),
+    )
+    .unwrap()
+}
+
+/// A gateway-level case whose recordings exist: the replay driver that serves several recorded
+/// exchanges to a running gateway is not built yet, so the case fails instead of passing blind.
+pub(crate) fn driver_pending(test: &str) -> ! {
+    panic!("{test}: recordings are present but the gateway-level replay driver is not built")
 }
 
 /// Replays every sample of a recorded cell and compares it with its expectation.

@@ -461,3 +461,21 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | `e2e::p4_native_live::gemini_live_session` | `LITELLM_TEST_GEMINI_API_KEY`、`LITELLM_TEST_GEMINI_LIVE_MODEL` | Live API 握手（`x-goog-api-key` 头、`setup.model` 改写）与 JSON 二进制帧的真实字节验收 |
 | `e2e::p4_native_live::anthropic_skill_roundtrip` | `LITELLM_TEST_ANTHROPIC_API_KEY` | skills 多文件上传（`files[]`）、读取、删除的真实字节验收，含 `anthropic-version` 默认值 `2023-06-01` 是否被接受 |
 已知的真实性缺口（单元用例无法证明）：OpenAI 握手被拒时（401、429）WebSocket 拒绝状态在 `UpstreamFault` 里丢失，当前归为 `Server` 类；token 计价的图片、转写与 TTS 模型没有每单位价格，成本上界按 fail closed 拒绝；视频无取消接口，`cancel` 恒返回 501 类 `BadRequest`；Azure 一律走 v1 面（`/openai/v1`），不支持旧的 `deployments/{name}` 路径与 `api-version` 必填形态。
+
+## 25. P3 Task 41 至 43 登记（路由、流式、缓存、批次与 SDK 流式契约）
+
+代码与用例已写全。缺录制样本或 SDK 环境时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。录制样本放 `tests/test_suite/fixtures/replay/<provider>/<family>/<mode>/`，批次流程见该目录 README。录制到位后这些用例因网关级回放驱动（把多个录制交换喂给运行中的网关）尚未建成而失败，建成后才能验收。
+
+| 用例 | 变量或样本 | 说明 |
+|---|---|---|
+| `e2e::recorded::routing::codex_store_false_encrypted_reasoning_returns_to_origin` | 样本 `replay/openai/resp/non_stream`，凭证 G16 的 openai 项 | 原 deployment 熔断时按 `strip` 或 `fail` 执行，不出现 `invalid_encrypted_content` |
+| `e2e::recorded::routing::affinity_keeps_cache_read` | 样本 `replay/anthropic/msg/non_stream`，凭证 G16 的 anthropic 项 | 同会话命中同 deployment，第二轮 `cache_read_tokens` 大于 0 |
+| `e2e::recorded::routing::fallback_patterns_per_adr_010` | 样本 `replay/openai/chat/non_stream` 与 `replay/anthropic/msg/non_stream` | adr_010 的六种 fallback 各一，经两种客户端协议 |
+| `e2e::recorded::streaming::{pre_commit_overload_falls_back,pre_commit_cut_retries,post_commit_cut_ends_per_protocol,hedge_loser_settles_partial_recorded,stream_usage_not_requested_is_stripped_but_billed,stream_truncation_samples_partial_evidence}` | 样本 `replay/openai/chat/stream`、`replay/anthropic/msg/stream`、`replay/openai/resp/stream`、`replay/anthropic/msg/non_stream`（机会样本） | 提交点前后的截断与过载，截断样本由流录制派生 |
+| `e2e::recorded::streaming::{mid_stream_continuation_chat_is_seamless,mid_stream_continuation_messages_is_seamless,mid_stream_continuation_disabled_ends_with_error}` | 样本 `replay/anthropic/chat/stream`、`replay/anthropic/msg/stream`、`replay/openai/chat/stream`，各含以同一已写出文本作预填的续写交换 | 续写拼接、账本两个 operation 与 usage 之和 |
+| `e2e::recorded::cache::two_requests_same_cache_entry_settle_zero` | 样本 `replay/openai/chat/non_stream` | 命中缓存的第二个请求结算为零 |
+| `e2e::recorded::embeddings_cases::{embeddings_max_batch_1_is_2_plus_1_txns,embeddings_sub_batch_failure_fails_whole_and_bills_successes}` | 样本 `replay/openai/emb/non_stream`，需三个不同子批 | `embeddings_max_batch = 1` 时事务数为 2 加 1，子批失败整体失败并为成功部分计费 |
+| `sdk::{stream_openai_parses_chunks_and_usage,stream_post_commit_error_openai,cancel_mid_stream_settles_partial}` | `LITELLM_TEST_NETWORK=1`、`node` 与 `npm`（装官方 SDK） | 上游是 `FakeOllama`（D2 窄例外），不是录制。同名 `*_wire` 用例不需要 Node，已在本机运行。录制流到位后改用 Task 34、35 的流式样本作上游，才算验收 |
+| `sdk::{stream_anthropic_parses_events,stream_post_commit_error_anthropic}` | 样本 `replay/anthropic/msg/stream` | Messages 客户端经 Chat deployment（Ollama）现在返回 501 "bridge response direction that is not available yet"，桥接响应方向（Task 40a、40b）尚未接进流水线，所以不能用 FakeOllama 做上游。样本到位且回放驱动建成后验收 |
+| 发现 F-43-1：`include_usage` 的用量块 | 样本 `replay/openai/chat/stream` | 对 Ollama deployment，客户端请求 `stream_options.include_usage` 时网关流里没有用量块（账本有真实用量）。OpenAI 形上游的用量块靠上游 chunk 携带，需用录制核对；Ollama 适配器只发 `StreamItem::Usage`，流水线没有为它合成客户端用量块，待用户裁定是否合成 |
+| SDK 脚本 `sdk/cases/stream_{openai,anthropic}.mjs` | 同上 | 未在本机执行过（无网络与 Node），首次运行时核对 openai 与 anthropic SDK 对流内 `error` 帧的异常类型，以及 `stream.controller.abort()` 的用法 |
