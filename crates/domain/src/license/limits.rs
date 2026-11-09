@@ -21,16 +21,6 @@ impl Limits {
         Self::MAX_TEAMS,
         Self::MAX_IDP_USERS,
     ];
-
-    fn cap(&self, counter: &LimitCounter) -> Option<u64> {
-        match counter {
-            LimitCounter::Users => self.max_users,
-            LimitCounter::Orgs => self.max_orgs,
-            LimitCounter::Teams => self.max_teams,
-            LimitCounter::IdpUsers => self.max_idp_users,
-            LimitCounter::AutoRouter(_) => None,
-        }
-    }
 }
 
 /// A `license_usage` row.
@@ -157,7 +147,10 @@ pub fn counter_cap(
         LimitCounter::AutoRouter(_) => {
             (!auto_router_entitled).then_some(UNLICENSED_AUTO_ROUTER_CAP)
         }
-        _ => limits.and_then(|l| l.cap(counter)),
+        LimitCounter::Users => limits.and_then(|l| l.max_users),
+        LimitCounter::Orgs => limits.and_then(|l| l.max_orgs),
+        LimitCounter::Teams => limits.and_then(|l| l.max_teams),
+        LimitCounter::IdpUsers => limits.and_then(|l| l.max_idp_users),
     }
 }
 
