@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "charge_by": {
+      "enum": [
+        "end_user",
+        "team",
+        "user"
+      ],
+      "type": "string"
+    },
+    "endpoint": {
+      "type": "string"
+    },
+    "event_code": {
+      "type": "string"
+    }
+  },
+  "title": "LagoConfig",
+  "type": "object"
+}

@@ -2644,6 +2644,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-integrations-finops"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "jiff",
+ "litellm-domain",
+ "litellm-infra-integrations-core",
+ "litellm-ports",
+ "litellm-util",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "url",
+]
+
+[[package]]
 name = "litellm-infra-integrations-sinks"
 version = "0.1.0"
 dependencies = [
@@ -3023,6 +3041,7 @@ dependencies = [
  "litellm-infra-guardrails-core",
  "litellm-infra-http",
  "litellm-infra-integrations-core",
+ "litellm-infra-integrations-finops",
  "litellm-infra-integrations-sinks",
  "litellm-infra-integrations-tracing",
  "litellm-infra-license",

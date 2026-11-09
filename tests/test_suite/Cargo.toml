@@ -84,6 +84,7 @@ litellm-infra-license.workspace = true
 litellm-infra-integrations-core.workspace = true
 litellm-infra-integrations-sinks.workspace = true
 litellm-infra-integrations-tracing.workspace = true
+litellm-infra-integrations-finops.workspace = true
 litellm-infra-guardrails-core.workspace = true
 ed25519-dalek.workspace = true
 base64.workspace = true

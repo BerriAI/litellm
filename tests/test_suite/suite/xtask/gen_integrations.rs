@@ -80,6 +80,7 @@ fn undriven(text: &str) -> String {
     text.replace("crate = \"infra-integrations-sinks\"\n", "")
         .replace("driver = \"generic_api::GenericApiDriver\"\n", "")
         .replace("crate = \"infra-integrations-tracing\"\n", "")
+        .replace("crate = \"infra-integrations-finops\"\n", "")
         .replace("driver = \"otlp::OtlpDriver\"\n", "")
         .replace("driver = \"otlp::Arize\"\n", "")
         .replace("driver = \"otlp::ArizePhoenix\"\n", "")
@@ -121,6 +122,8 @@ fn undriven(text: &str) -> String {
         .replace("driver = \"zerobus::ZerobusDriver\"\n", "")
         .replace("driver = \"supabase::SupabaseDriver\"\n", "")
         .replace("driver = \"pointfive::PointfiveDriver\"\n", "")
+        .replace("driver = \"lago::LagoDriver\"\n", "")
+        .replace("driver = \"openmeter::OpenMeterDriver\"\n", "")
 }
 
 fn rejection(src: &str) -> String {
