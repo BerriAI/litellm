@@ -19,14 +19,19 @@ use serde_json::Value;
 use url::Url;
 
 pub mod argilla;
+pub mod athina;
 pub mod braintrust;
 pub mod datadog_llm_obs;
 pub mod deepeval;
 pub mod galileo;
+pub mod greenscale;
+pub mod helicone;
 pub mod langsmith;
 pub mod literalai;
+pub mod lunary;
 pub mod opik;
 pub mod posthog;
+pub mod promptlayer;
 pub mod run;
 
 use run::Run;
@@ -38,6 +43,16 @@ pub const BATCH_LINGER: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) fn permanent(reason: &'static str) -> DeliveryError {
     DeliveryError::PermanentBatch { reason }
+}
+
+/// A rejection that names no event, attributed to the event at `index` whose request it answered.
+pub(crate) fn named(error: DeliveryError, index: usize) -> DeliveryError {
+    match error {
+        DeliveryError::PermanentEvent { index: None } => {
+            DeliveryError::PermanentEvent { index: Some(index) }
+        }
+        other => other,
+    }
 }
 
 pub(crate) fn invalid(path: &str) -> ConfigError {

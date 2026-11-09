@@ -90,6 +90,11 @@ fn undriven(text: &str) -> String {
         .replace("driver = \"galileo::GalileoDriver\"\n", "")
         .replace("driver = \"literalai::LiteralAiDriver\"\n", "")
         .replace("driver = \"deepeval::DeepevalDriver\"\n", "")
+        .replace("driver = \"helicone::HeliconeDriver\"\n", "")
+        .replace("driver = \"lunary::LunaryDriver\"\n", "")
+        .replace("driver = \"athina::AthinaDriver\"\n", "")
+        .replace("driver = \"promptlayer::PromptlayerDriver\"\n", "")
+        .replace("driver = \"greenscale::GreenscaleDriver\"\n", "")
 }
 
 fn rejection(src: &str) -> String {

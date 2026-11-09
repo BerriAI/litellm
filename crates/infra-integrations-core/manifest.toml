@@ -988,3 +988,123 @@ type = "string"
 [integration.schema.properties.environment]
 type = "string"
 enum = ["production", "development", "staging"]
+
+[[integration]]
+id = "helicone"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "helicone::HeliconeDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "HeliconeConfig"
+secrets = ["api_key"]
+batch = { max_events = 1, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["helicone"]
+legacy_source = "litellm/integrations/helicone.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "lunary"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "lunary::LunaryDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "LunaryConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["lunary"]
+legacy_source = "litellm/integrations/lunary.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "athina"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "athina::AthinaDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "AthinaConfig"
+secrets = ["api_key"]
+batch = { max_events = 1, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["athina"]
+legacy_source = "litellm/integrations/athina.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "promptlayer"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "promptlayer::PromptlayerDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PromptlayerConfig"
+secrets = ["api_key"]
+batch = { max_events = 1, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["promptlayer"]
+legacy_source = "litellm/integrations/prompt_layer.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "greenscale"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "greenscale::GreenscaleDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "GreenscaleConfig"
+secrets = ["api_key"]
+batch = { max_events = 1, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["greenscale"]
+legacy_source = "litellm/integrations/greenscale.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"

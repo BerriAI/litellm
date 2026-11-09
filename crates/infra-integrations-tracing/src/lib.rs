@@ -7,5 +7,6 @@ pub mod otlp;
 pub mod rest;
 
 pub use rest::{
-    argilla, braintrust, datadog_llm_obs, deepeval, galileo, langsmith, literalai, opik, posthog,
+    argilla, athina, braintrust, datadog_llm_obs, deepeval, galileo, greenscale, helicone,
+    langsmith, literalai, lunary, opik, posthog, promptlayer,
 };

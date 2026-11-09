@@ -93,6 +93,21 @@ pub fn build_driver(
         IntegrationKind::Deepeval => Some(Arc::new(
             litellm_infra_integrations_tracing::deepeval::DeepevalDriver::new(deps),
         )),
+        IntegrationKind::Helicone => Some(Arc::new(
+            litellm_infra_integrations_tracing::helicone::HeliconeDriver::new(deps),
+        )),
+        IntegrationKind::Lunary => Some(Arc::new(
+            litellm_infra_integrations_tracing::lunary::LunaryDriver::new(deps),
+        )),
+        IntegrationKind::Athina => Some(Arc::new(
+            litellm_infra_integrations_tracing::athina::AthinaDriver::new(deps),
+        )),
+        IntegrationKind::Promptlayer => Some(Arc::new(
+            litellm_infra_integrations_tracing::promptlayer::PromptlayerDriver::new(deps),
+        )),
+        IntegrationKind::Greenscale => Some(Arc::new(
+            litellm_infra_integrations_tracing::greenscale::GreenscaleDriver::new(deps),
+        )),
         _ => None,
     }
 }
