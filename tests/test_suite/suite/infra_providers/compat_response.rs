@@ -23,7 +23,7 @@ use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{DeploymentId, ModelGroupId};
 use litellm_domain::router::policy::{DeploymentParams, Endpoint};
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
-use litellm_domain::usage::Usage;
+use litellm_domain::usage::{ServiceTier, Usage, UsageSource};
 use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_providers_compat::BUILTIN_SPECS;
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
@@ -1489,4 +1489,88 @@ async fn a_real_tool_call_survives_beside_a_response_format_tool_request() {
         json!("get_weather")
     );
     assert_eq!(out["choices"][0]["finish_reason"], json!("tool_calls"));
+}
+
+fn tier_of_completion(extra: Value, usage: Value) -> Value {
+    completion(
+        json!({"role": "assistant", "content": "hi"}),
+        json!("stop"),
+        usage,
+        extra,
+    )
+}
+
+async fn billed_json(body: Value) -> Usage {
+    let server = DocServer::start(200, "application/json", body.to_string()).await;
+    complete("mistral", &server, chat_request("m", json!({})))
+        .await
+        .1
+}
+
+#[tokio::test]
+async fn unknown_tier_in_a_billed_response_settles_estimated_at_the_highest_tier_not_malformed() {
+    let usage = billed_json(tier_of_completion(
+        json!({"service_tier": "scale"}),
+        plain_usage(),
+    ))
+    .await;
+    assert_eq!(usage.service_tier, ServiceTier::Priority);
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    assert_eq!((usage.input_uncached, usage.output_text), (10, 20));
+}
+
+#[tokio::test]
+async fn tier_is_read_from_the_response_top_level_not_usage() {
+    let mut inside = plain_usage();
+    inside["service_tier"] = json!("priority");
+    for (top, expected) in [
+        ("default", ServiceTier::Standard),
+        ("flex", ServiceTier::Flex),
+    ] {
+        let usage = billed_json(tier_of_completion(
+            json!({"service_tier": top}),
+            inside.clone(),
+        ))
+        .await;
+        assert_eq!(usage.service_tier, expected, "{top}");
+        assert_eq!(usage.usage_source, UsageSource::Upstream);
+    }
+}
+
+#[tokio::test]
+async fn stream_takes_the_first_non_null_chunk_tier() {
+    let frames = [
+        chunk_frame(
+            json!({"role": "assistant"}),
+            Value::Null,
+            json!({"service_tier": null}),
+        ),
+        chunk_frame(
+            json!({"content": "hi"}),
+            Value::Null,
+            json!({"service_tier": "flex"}),
+        ),
+        chunk_frame(
+            json!({}),
+            json!("stop"),
+            json!({"service_tier": "priority"}),
+        ),
+        json!({
+            "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1_793_084_842_u64,
+            "model": "m", "choices": [], "usage": plain_usage()
+        }),
+    ];
+    let mut body: String = frames
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .collect();
+    body.push_str("data: [DONE]\n\n");
+    let server = DocServer::start(200, "text/event-stream", body).await;
+    let (_, usage) = streamed(
+        "fireworks_ai",
+        &server,
+        chat_request("m", json!({"stream": true})),
+    )
+    .await;
+    assert_eq!(usage.unwrap().service_tier, ServiceTier::Flex);
 }

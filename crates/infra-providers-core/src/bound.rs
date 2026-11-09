@@ -10,7 +10,7 @@ use litellm_domain::cost::bound::{
 };
 use litellm_domain::cost::catalog::Capabilities as CatalogCapabilities;
 use litellm_domain::cost::version::PriceVersion;
-use litellm_domain::usage::Usage;
+use litellm_domain::usage::{ServiceTier, Usage};
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::{
     Capabilities, CostBoundProvider, DeploymentView, FrozenBody, FrozenRequest, PriceLookup,
@@ -376,6 +376,28 @@ fn item_content(item: &responses::Item) -> Option<&RawValue> {
     }
 }
 
+/// The tier a request is priced at in its upper bound: `priority`, `fast` and `auto` may resolve to
+/// the priority rate, `flex` and `batch` are their own, anything else is Standard. The response
+/// may name a lower tier but never a dearer one than the request allows.
+fn requested_tier(body: &FrozenBody) -> ServiceTier {
+    let raw = match body {
+        FrozenBody::Chat(r) => r.service_tier.as_deref(),
+        FrozenBody::Messages(r) => r.service_tier.as_deref(),
+        FrozenBody::Responses(r) => r.service_tier.as_deref(),
+        FrozenBody::Completions(_)
+        | FrozenBody::Embeddings(_)
+        | FrozenBody::GenerateContent(_)
+        | FrozenBody::Interactions(_)
+        | FrozenBody::Media(_) => None,
+    };
+    match raw {
+        Some("priority" | "fast" | "auto") => ServiceTier::Priority,
+        Some("flex") => ServiceTier::Flex,
+        Some("batch") => ServiceTier::Batch,
+        _ => ServiceTier::Standard,
+    }
+}
+
 impl Provider for SpecCostBound {
     fn id(&self) -> ProviderId {
         ProviderId(self.spec.spec().id.clone())
@@ -426,7 +448,11 @@ impl CostBoundProvider for SpecCostBound {
         };
         let prices = &entry.lowered.prices;
         let adjustments = &entry.lowered.adjustments;
-        let usage = token_bound_usage(prices, adjustments, &inputs, &Usage::estimated(), &ctx)?;
+        let call = Usage {
+            service_tier: requested_tier(&req.body),
+            ..Usage::estimated()
+        };
+        let usage = token_bound_usage(prices, adjustments, &inputs, &call, &ctx)?;
         price_upper_bound(prices, adjustments, &usage, &ctx)
     }
 }
