@@ -14,7 +14,8 @@ Status: Accepted **[设计方决定]**（P4 计划执行期裁定 E-T1-1 至 E-T
 4. **托管资源 1:N。** 网关 id 对应每个目标 deployment 上的一份 provider 副本，provider id 用 team 数据密钥封存。创建先写 `creating`，低于最小绑定数则补偿删除，超过重试预算转 `orphaned` 并告警。路由只选有 `active` 绑定的 deployment。
 5. **异步作业只有一个轮询者框架。** `AsyncJobPoller` 在每个接收请求的实例上本地运行，不选主，按 `poll_generation` 围栏，终态结算走唯一的 settle-or-abandon 出口。gateway 执行的 batch 经 `ExecutedBatchRunner` 分片准入。
 6. **多租户安全判据。** 私有 deployment 缺少自己的凭证时绝不回退到宿主身份或平台凭证。客户端给出的 URL 或文件指针不得原样透传给带网关凭证的上游，客户端文档 URL 只经 public-only 策略。识别类逻辑一律白名单加 fail closed。
-7. **配置键。** 新键按 `[responses]`、`[realtime]`、`[resources]`、`[jobs]`、`[passthrough]`、`[uploads]` 分节，未知键启动失败（退出码 2）。入站体积限制对 multipart 上传与 passthrough 命中请求豁免，其余不变。
+7. **WebSocket 认证。** 升级请求的密钥来自头部或 SDK 的 `openai-insecure-api-key.` 子协议 token，其余同头部密钥的查找与限流路径，握手只选无密钥的子协议。
+8. **配置键。** 新键按 `[responses]`、`[realtime]`、`[resources]`、`[jobs]`、`[passthrough]`、`[uploads]` 分节，未知键启动失败（退出码 2）。入站体积限制对 multipart 上传与 passthrough 命中请求豁免，其余不变。
 
 ## Alternatives Considered
 
@@ -38,5 +39,5 @@ Costs:
 ## 未决项（待用户裁定，未实现）
 
 - provider 内置 passthrough 通配路由（`/openai/{endpoint}` 等）没有目标解析实现
-- 官方 SDK 的 WebSocket 把密钥放在子协议里，网关只从头部认证（Task 11 裁定 6），SDK 的原生 WebSocket Realtime 形态连接会被拒
+- 已裁定（2026-11-09）：官方 SDK 的 WebSocket 把密钥放在子协议 `openai-insecure-api-key.<key>` 里，所有 WebSocket 路由除头部外也接受该形态（头部优先，精确前缀，空或不一致即 401，握手不回显密钥）。
 - DEK crypto-shred 的延迟任务没有持久化队列可消费
