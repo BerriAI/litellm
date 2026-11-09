@@ -22,10 +22,12 @@ use litellm_app::identity::diagnostics::ProviderDiagnostics;
 use litellm_app::identity::domains::{EmailDomains, IdentityLinks};
 use litellm_app::identity::providers::ProviderAdmin;
 use litellm_app::identity::scim::{Scim, ScimStores};
+use litellm_app::identity::sso::SsoError;
 use litellm_app::license::{Gate, GateCounters, LicenseApi};
 use litellm_app::{OsSecretRng, SystemClock, UlidGen};
 use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{ApiKeyId, UserId};
+use litellm_domain::identity::provider::ProviderKind;
+use litellm_domain::ids::{ApiKeyId, IdentityProviderId, UserId};
 use litellm_domain::keys::RotationPolicy;
 use litellm_infra_http::TxtResolver;
 use litellm_infra_identity::saml::BergshamraSamlVerifier;
@@ -45,7 +47,10 @@ use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_redis::RedisFlowStore;
 use litellm_infra_redis::{KeySpace, RedisLimiter};
-use litellm_ports::identity::{ClientCertificate, IdpError, ProviderRow, WebhookCredentials};
+use litellm_ports::identity::{
+    AuthWebhookClient, ClientCertificate, IdpError, ProviderRow, SsoWebhookClient,
+    WebhookCredentials,
+};
 use litellm_ports::identity::{LoginRepo, PasswordHasher};
 use litellm_ports::tenancy::{Actor, NewMembership, NewOrg, NewUser};
 use litellm_util::secret::SecretValue;
@@ -98,6 +103,30 @@ type Diagnostics = ProviderDiagnostics<
 >;
 
 fn diagnostics(base: &Base) -> Diagnostics {
+    diagnostics_with(
+        base,
+        HttpWebhookClient::with_policy(&base.http, loopback_policy(), NoWebhookSecrets),
+        &Url::parse(BASE_URL).unwrap(),
+    )
+    .unwrap()
+}
+
+pub(super) fn diagnostics_with<W: AuthWebhookClient + SsoWebhookClient>(
+    base: &Base,
+    webhook: W,
+    public_base_url: &Url,
+) -> Result<
+    ProviderDiagnostics<
+        PgIdentityRepo,
+        OpenIdClient,
+        JwtVerifier,
+        Secrets,
+        HttpIntrospector,
+        W,
+        RedisFlowStore,
+    >,
+    SsoError,
+> {
     let oidc = OidcSettings {
         platform_policy: loopback_policy(),
         jwks_refresh_cooldown: Duration::ZERO,
@@ -118,13 +147,12 @@ fn diagnostics(base: &Base) -> Diagnostics {
         JwtVerifier::with_settings(base.http.clone(), jwt),
         Secrets(Some(SecretValue::new("diagnostics-client-secret"))),
         HttpIntrospector::with_settings(base.http.clone(), introspection),
-        HttpWebhookClient::with_policy(&base.http, loopback_policy(), NoWebhookSecrets),
+        webhook,
         Arc::new(BergshamraSamlVerifier::new()),
         base.flows(),
         base.license.clone(),
-        &Url::parse(BASE_URL).unwrap(),
+        public_base_url,
     )
-    .unwrap()
 }
 
 /// A signed-in console user: the cookies of the session and the CSRF token to echo.
@@ -1198,6 +1226,145 @@ async fn a_read_only_role_cannot_update_an_org_identity_provider() {
         assert_eq!(by_platform_admin.status(), StatusCode::OK);
         let after = body_json(rig.key(Method::GET, &uri).send(&rig.app).await).await;
         assert_eq!(after["name"], json!("renamed-by-platform-admin"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn mappings_settings_policy_guard_domains_and_links_are_served_through_the_admin_api() {
+    bounded(async {
+        let rig = AdminRig::new("admin_api_surface").await;
+        rig.bootstrap().await;
+        let browser = rig.admin_browser().await;
+        let (org, team) = (rig.base.org, rig.base.team);
+
+        let created = browser
+            .write(Method::POST, "/admin/v1/identity-providers")
+            .header("idempotency-key", &idem())
+            .json(&oidc_body("surface"))
+            .send(&rig.app)
+            .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let provider = body_json(created).await["id"].as_str().unwrap().to_owned();
+
+        let mappings = format!("/admin/v1/identity-providers/{provider}/role-mappings");
+        let made = browser
+            .write(Method::POST, &mappings)
+            .header("idempotency-key", &idem())
+            .json(&json!({
+                "match": {"type": "group", "value": "admins"},
+                "target": {"scope": "team", "team_id": team.to_string(), "role": "member"},
+            }))
+            .send(&rig.app)
+            .await;
+        assert_eq!(made.status(), StatusCode::CREATED);
+        let mapping = body_json(made).await["id"].as_str().unwrap().to_owned();
+        let listed = body_json(browser.get(&mappings).send(&rig.app).await).await;
+        assert_eq!(listed["items"][0]["id"], json!(mapping));
+        let removed = browser
+            .write(Method::DELETE, &format!("{mappings}/{mapping}"))
+            .send(&rig.app)
+            .await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let listed = body_json(browser.get(&mappings).send(&rig.app).await).await;
+        assert_eq!(listed["items"], json!([]));
+
+        let settings = body_json(
+            browser
+                .get("/admin/v1/platform-settings/auth")
+                .send(&rig.app)
+                .await,
+        )
+        .await;
+        let patched = browser
+            .write(Method::PATCH, "/admin/v1/platform-settings/auth")
+            .header("if-match", &settings["version"].to_string())
+            .json(&settings["settings"])
+            .send(&rig.app)
+            .await;
+        assert_eq!(patched.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(patched).await["version"].as_u64(),
+            Some(settings["version"].as_u64().unwrap() + 1)
+        );
+
+        let policy_uri = format!("/admin/v1/organizations/{org}/auth-policy");
+        let policy = body_json(browser.get(&policy_uri).send(&rig.app).await).await;
+        let put = browser
+            .write(Method::PUT, &policy_uri)
+            .json(&json!({"sso_enforced": false, "allowed_providers": []}))
+            .send(&rig.app)
+            .await;
+        assert_eq!(put.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            body_json(browser.get(&policy_uri).send(&rig.app).await).await,
+            policy
+        );
+
+        let scim = IdentityProviderId::new(Ulid::new());
+        rig.base
+            .provider(scim, None, ProviderKind::Scim, json!({}))
+            .await;
+        let guard = format!("/admin/v1/identity-providers/{scim}/scim-guard");
+        assert_eq!(browser.get(&guard).send(&rig.app).await.status(), StatusCode::OK);
+        let reset = browser
+            .write(Method::POST, &format!("{guard}/reset"))
+            .send(&rig.app)
+            .await;
+        assert_eq!(reset.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            body_json(browser.get(&guard).send(&rig.app).await).await["tripped_at"],
+            Value::Null
+        );
+
+        let domains = "/admin/v1/org-email-domains";
+        let claimed = browser
+            .write(Method::POST, domains)
+            .json(&json!({"org_id": org.to_string(), "domain": "surface.example"}))
+            .send(&rig.app)
+            .await;
+        assert_eq!(claimed.status(), StatusCode::CREATED);
+        let claim = body_json(claimed).await["id"].as_str().unwrap().to_owned();
+        let listed = body_json(browser.get(domains).send(&rig.app).await).await;
+        assert_eq!(listed["items"][0]["status"], json!("pending"));
+        let verified = browser
+            .write(Method::POST, &format!("{domains}/{claim}/verify"))
+            .send(&rig.app)
+            .await;
+        assert_eq!(verified.status(), StatusCode::OK);
+        assert_eq!(body_json(verified).await["outcome"], json!("unverified"));
+        let approved = browser
+            .write(Method::POST, &format!("{domains}/{claim}/approve"))
+            .send(&rig.app)
+            .await;
+        assert_eq!(approved.status(), StatusCode::NO_CONTENT);
+        let listed = body_json(browser.get(domains).send(&rig.app).await).await;
+        assert_eq!(listed["items"][0]["status"], json!("verified"));
+        let revoked = browser
+            .write(Method::POST, &format!("{domains}/{claim}/revoke"))
+            .send(&rig.app)
+            .await;
+        assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+        let listed = body_json(browser.get(domains).send(&rig.app).await).await;
+        assert_eq!(listed["items"][0]["status"], json!("revoked"));
+
+        let links = body_json(browser.get("/admin/v1/user-identities").send(&rig.app).await).await;
+        assert_eq!(links["items"], json!([]));
+        let unlinked = browser
+            .write(
+                Method::DELETE,
+                &format!("/admin/v1/user-identities/{}", Ulid::new()),
+            )
+            .send(&rig.app)
+            .await;
+        assert_eq!(unlinked.status(), StatusCode::NOT_FOUND);
+        let merged = browser
+            .write(Method::POST, "/admin/v1/user-identities/merge")
+            .json(&json!({"from_user": Ulid::new().to_string(), "into_user": Ulid::new().to_string()}))
+            .send(&rig.app)
+            .await;
+        assert_eq!(merged.status(), StatusCode::NOT_FOUND);
     })
     .await;
 }

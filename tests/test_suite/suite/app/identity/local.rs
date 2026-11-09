@@ -34,6 +34,7 @@ use litellm_util::secret::SecretValue;
 use tracing_subscriber::fmt::format::FmtSpan;
 use ulid::Ulid;
 
+use super::faults::{FlakyLogin, LoginSwitches};
 use crate::app::auth::start;
 use crate::app::keys::{Fx, TestClock, fixture};
 use crate::infra_redis::limiter::connect;
@@ -1284,6 +1285,47 @@ async fn only_a_session_can_change_a_password() {
             .await;
 
         assert_eq!(refused.err(), Some(LoginError::InvalidCredentials));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_session_subject_read_failure_is_unavailable_and_keeps_the_session() {
+    bounded(async {
+        let rig = Rig::new("local_subject_outage").await;
+        let user = rig.user("alice@example.test", None, PASSWORD).await;
+        let switches = Arc::new(LoginSwitches::default());
+        let sessions = Sessions::new(
+            Arc::new(FlakyLogin::new(rig.logins.clone(), Arc::clone(&switches))),
+            RedisSessionStore::new(connect(&rig.redis).await, KeySpace::new(rig.redis.prefix())),
+            rig.directory.clone(),
+            rig.fx.clock.clone(),
+        );
+        let live = sessions.issue(user, None, &here()).await.unwrap();
+
+        LoginSwitches::set(&switches.session_subject, true);
+        assert_eq!(
+            sessions.issue(user, None, &here()).await.err(),
+            Some(LoginError::Unavailable)
+        );
+        assert_eq!(
+            sessions
+                .authenticate(&live.session_id, None, None, false, &here())
+                .await
+                .err(),
+            Some(AuthError::Unavailable),
+            "an unreadable user row never reads as an unknown session"
+        );
+
+        LoginSwitches::set(&switches.session_subject, false);
+        assert!(
+            sessions
+                .authenticate(&live.session_id, None, None, false, &here())
+                .await
+                .is_ok(),
+            "the session survived the outage"
+        );
     })
     .await;
 }

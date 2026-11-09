@@ -16,7 +16,7 @@ use litellm_app::admin::keys::OwnerRef;
 use litellm_app::admin::tenancy::Tenancy;
 use litellm_app::admission::{AdmissionFailure, AdmissionShape};
 use litellm_app::auth::AuthError;
-use litellm_app::config::{ReloadConfig, Reloader};
+use litellm_app::config::{InvalidationScope, ReloadConfig, Reloader};
 use litellm_app::error::AppError;
 use litellm_app::identity::providers::{
     IdentityError, JwtKeyMappingDraft, MappingDraft, MappingTargetSpec,
@@ -30,7 +30,7 @@ use litellm_app::license::{
 use litellm_app::ops::{PostgresHealth, Readiness, ReadinessConfig, RedisHealth};
 use litellm_app::secrets::{CredentialService, PlaintextCache};
 use litellm_app::{SystemClock, UlidGen};
-use litellm_domain::authz::{Role, RoleScope};
+use litellm_domain::authz::{Role, RoleGrant, RoleScope};
 use litellm_domain::credential::{CredentialKind, CredentialPayload};
 use litellm_domain::identity::mapping::MappingMatch;
 use litellm_domain::identity::provider::ProviderKind;
@@ -49,6 +49,7 @@ use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
 use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_infra_postgres::revision::bump;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_secrets::KeyRing;
@@ -2941,6 +2942,173 @@ async fn gated_configs_of_both_sources_are_listed_and_org_admins_see_only_their_
             api.gated_configs(&outsider, None).await,
             Err(LicenseError::Forbidden)
         );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_org_admin_who_also_holds_other_scopes_lists_only_their_own_org() {
+    bounded(async {
+        let env = setup("license_gated_mixed_scopes").await;
+        let (org_a, org_b) = (OrgId::new(Ulid::new()), OrgId::new(Ulid::new()));
+        let sources = (
+            FixedSource(vec![
+                gated_entry(None, "platform"),
+                gated_entry(Some(org_a), "a"),
+            ]),
+            FixedSource(vec![gated_entry(Some(org_b), "b")]),
+        );
+        let service = LicenseService::new(
+            env.repo.clone(),
+            Ed25519Verifier::new(env.keys.trusted().unwrap()),
+            env.handle.clone(),
+            Arc::new(GateCounters::default()),
+            UlidGen,
+        );
+        let api = LicenseApi::new(Arc::new(service), sources);
+        let mixed = session(
+            UserId::new(Ulid::new()),
+            vec![
+                RoleGrant {
+                    role: Role::BillingAdmin,
+                    scope: RoleScope::Platform,
+                },
+                RoleGrant {
+                    role: Role::Member,
+                    scope: RoleScope::Team(TeamId::new(Ulid::new())),
+                },
+                RoleGrant {
+                    role: Role::OrgAdmin,
+                    scope: RoleScope::Org(org_a),
+                },
+            ],
+        );
+
+        let listed: Vec<String> = api
+            .gated_configs(&mixed, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.object_id)
+            .collect();
+        assert!(listed.contains(&"a".to_owned()), "{listed:?}");
+        assert!(!listed.contains(&"b".to_owned()), "{listed:?}");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn recording_a_state_change_logs_both_states() {
+    bounded(async {
+        let (logs, _guard) = capture_logs();
+        let env = setup("license_job_state_log").await;
+        let spec = env.spec(env.pg_now().await + DAY * 100).await;
+        env.import(env.license(&spec)).await;
+        env.evaluator.evaluate_once().await.unwrap();
+        let leader = env.elect(STATE_JOB, 1).await;
+
+        env.state_job().run_once(&leader).await.unwrap();
+
+        let text = logs.text();
+        assert!(text.contains("license_state_recorded"), "{text}");
+        assert!(
+            text.contains("community") && text.contains("valid"),
+            "{text}"
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_a_global_invalidation_triggers_an_evaluation() {
+    bounded(async {
+        let env = setup("license_run_invalidation_scope").await;
+        let spec = env.spec(env.pg_now().await + DAY * 100).await;
+        env.import(env.license(&spec)).await;
+        let org = OrgId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO organizations (id, name) VALUES ($1, $2)",
+            to_uuid(org.ulid()),
+            "scope-org"
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let source = PgSnapshotSource::new(
+            &env.pools,
+            SecretValue::new(env.db.url()),
+            format!("litellm-test-license-scope-{}", Ulid::new()),
+        );
+        let (mut reloader, snapshot) = Reloader::new(
+            source,
+            PgCatalogStore::new(&env.pools, Arc::new(UlidGen)),
+            SystemClock,
+            ReloadConfig {
+                check_interval: Duration::from_secs(3600),
+                deadline: Duration::from_secs(120),
+            },
+        );
+        reloader.start().await.unwrap();
+        let shutdown = CancellationToken::new();
+        let reload = tokio::spawn(reloader.run(shutdown.clone()));
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let repo = ScriptedRepo {
+            inner: env.repo.clone(),
+            inputs: env.repo.load_inputs().await.unwrap(),
+            fail: Arc::new(AtomicBool::new(false)),
+            loads: Arc::clone(&loads),
+            fail_writes: Arc::new(AtomicBool::new(false)),
+        };
+        let (_handle, writer) = LicenseHandle::new();
+        let evaluator = Arc::new(LicenseEvaluator::new(
+            repo,
+            Ed25519Verifier::new(env.keys.trusted().unwrap()),
+            writer,
+        ));
+        let run = tokio::spawn({
+            let evaluator = Arc::clone(&evaluator);
+            let snapshot = snapshot.clone();
+            let shutdown = shutdown.clone();
+            async move { evaluator.run(snapshot, shutdown).await }
+        });
+        wait_for_loads(&loads, 1).await;
+        let mut invalidations = snapshot.subscribe_invalidations();
+        invalidations.mark_unchanged();
+
+        let mut tx = env.pool.begin().await.unwrap();
+        sqlx::query!(
+            "UPDATE organizations SET name = $2 WHERE id = $1",
+            to_uuid(org.ulid()),
+            "scope-org-renamed"
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        bump(&mut tx, &ConfigScope::Org(org)).await.unwrap();
+        tx.commit().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), invalidations.changed())
+            .await
+            .expect("the organization change was not published")
+            .unwrap();
+        assert!(matches!(
+            invalidations.borrow().scope,
+            InvalidationScope::Orgs(_)
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        let mut tx = env.pool.begin().await.unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        tx.commit().await.unwrap();
+        wait_for_loads(&loads, 2).await;
+
+        shutdown.cancel();
+        reload.await.unwrap();
+        run.await.unwrap();
         env.close().await;
     })
     .await;

@@ -13,8 +13,8 @@ use jiff::Timestamp;
 use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
 use litellm_domain::identity::login::VerifiedAssertion;
 use litellm_domain::identity::provider::{
-    AuthWebhookConfig, IntrospectionConfig, ProviderConfig, SamlConfig, SsoWebhookConfig,
-    validate_config,
+    AuthWebhookConfig, IntrospectionConfig, OidcConfig, ProviderConfig, SamlConfig,
+    SsoWebhookConfig, validate_config,
 };
 use litellm_domain::identity::webhook::AuthWebhookRequest;
 use litellm_domain::ids::IdentityProviderId;
@@ -408,15 +408,21 @@ where
     }
 
     /// The enabled, active OIDC provider `id`; an organization's provider also needs `org_idp`.
-    fn debuggable(&self, id: IdentityProviderId) -> Result<Arc<LoadedProvider>, Refusal> {
-        let known = self.directory.provider(id).ok_or(Refusal::Unknown)?;
-        if !matches!(known.config, ProviderConfig::Oidc(_)) {
+    fn debuggable(
+        &self,
+        id: IdentityProviderId,
+    ) -> Result<(Arc<LoadedProvider>, OidcConfig), Refusal> {
+        let Some(loaded) = self.directory.active_provider(id) else {
+            return Err(match self.directory.provider(id) {
+                None => Refusal::Unknown,
+                Some(known) if !matches!(known.config, ProviderConfig::Oidc(_)) => Refusal::NotOidc,
+                Some(_) => Refusal::Inactive,
+            });
+        };
+        let ProviderConfig::Oidc(cfg) = &loaded.config else {
             return Err(Refusal::NotOidc);
-        }
-        let loaded = self
-            .directory
-            .active_provider(id)
-            .ok_or(Refusal::Inactive)?;
+        };
+        let cfg = cfg.clone();
         if loaded.row.owner_org.is_some()
             && !matches!(
                 entitled(&self.license.load(), FeatureId::OrgIdp),
@@ -425,7 +431,7 @@ where
         {
             return Err(Refusal::LicenseRequired);
         }
-        Ok(loaded)
+        Ok((loaded, cfg))
     }
 
     /// Starts an OIDC login at `id` that ends in redacted claims instead of a session
@@ -436,13 +442,10 @@ where
         id: IdentityProviderId,
     ) -> Result<OidcStarted, IdentityError> {
         permit(actor, Action::DebugLogin, &Target::default())?;
-        let loaded = self.debuggable(id)?;
-        let ProviderConfig::Oidc(cfg) = &loaded.config else {
-            return Err(Refusal::NotOidc.into());
-        };
+        let (loaded, cfg) = self.debuggable(id)?;
         let begun = self
             .oidc
-            .begin(&loaded.row, cfg, &self.callback)
+            .begin(&loaded.row, &cfg, &self.callback)
             .await
             .map_err(|error| {
                 IdentityError::Validation(format!(
@@ -496,10 +499,7 @@ where
             .provider
             .parse::<IdentityProviderId>()
             .map_err(unavailable)?;
-        let loaded = self.debuggable(id)?;
-        let ProviderConfig::Oidc(cfg) = &loaded.config else {
-            return Err(SsoError::UnknownState);
-        };
+        let (loaded, cfg) = self.debuggable(id)?;
         let secret = self
             .credentials
             .client_secret(&loaded.row)
@@ -510,7 +510,7 @@ where
             .oidc
             .complete(
                 &loaded.row,
-                cfg,
+                &cfg,
                 secret.as_ref(),
                 OidcExchange {
                     code,

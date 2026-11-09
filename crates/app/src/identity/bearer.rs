@@ -128,21 +128,17 @@ where
     }
 
     async fn remember(&self, slot: &Slot, verdict: Verdict, ttl: Duration, now: Timestamp) {
-        if ttl.is_zero() {
-            return;
-        }
-        if let Ok(until) = now.checked_add(ttl) {
-            self.cache
-                .insert(
-                    slot.key,
-                    Cached {
-                        verdict,
-                        until,
-                        generation: slot.generation,
-                    },
-                )
-                .await;
-        }
+        let until = now.checked_add(ttl).unwrap_or(Timestamp::MAX);
+        self.cache
+            .insert(
+                slot.key,
+                Cached {
+                    verdict,
+                    until,
+                    generation: slot.generation,
+                },
+            )
+            .await;
     }
 
     async fn decided(&self, slot: &Slot, now: Timestamp) -> Option<Result<Selection, AuthError>> {

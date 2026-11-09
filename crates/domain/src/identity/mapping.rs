@@ -153,12 +153,7 @@ pub fn mapping_write_allowed(
     confirm: bool,
 ) -> Result<(), MappingError> {
     within_provider(target, provider_scope, provider_max_role, confirm)?;
-    max_role_allowed(provider_scope, provider_max_role, creator_grants)?;
-    if role_ceiling_allows(creator_grants, target.role(), &target.at()) {
-        Ok(())
-    } else {
-        Err(MappingError::AboveCreator)
-    }
+    max_role_allowed(provider_scope, provider_max_role, creator_grants)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

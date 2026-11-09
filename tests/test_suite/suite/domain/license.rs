@@ -650,14 +650,14 @@ fn envelope_with(edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Vec<
 #[test]
 fn envelope_rejects_malformed_inputs() {
     let ok = parse_envelope(&envelope_with(|_| {})).unwrap();
-    assert_eq!(ok.format, LICENSE_FORMAT);
+    assert_eq!(ok.purpose, KeyPurpose::License);
     assert_eq!(ok.key_id, "lic-test-a");
     assert_eq!(ok.payload, b"{\"k\":1}".to_vec());
     assert_eq!(ok.signature, [7u8; 64]);
     let srl = envelope_with(|m| {
         m.insert("format".into(), json!(SRL_FORMAT));
     });
-    assert_eq!(parse_envelope(&srl).unwrap().format, SRL_FORMAT);
+    assert_eq!(parse_envelope(&srl).unwrap().purpose, KeyPurpose::Srl);
 
     for field in ["format", "key_id", "payload", "signature"] {
         let missing = envelope_with(|m| {

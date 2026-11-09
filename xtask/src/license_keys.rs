@@ -298,8 +298,7 @@ pub fn verify(envelope: &Path, manifest: &Path) -> Result<Verified, LicenseKeysE
     let bytes = std::fs::read(envelope).map_err(io(envelope))?;
     let rejected = |e: DocError| LicenseKeysError::Rejected(e.to_string());
     let parsed = parse_envelope(&bytes).map_err(rejected)?;
-    let purpose =
-        KeyPurpose::from_format(&parsed.format).ok_or_else(|| rejected(DocError::Format))?;
+    let purpose = parsed.purpose;
     verifier
         .verify_document(&bytes, purpose)
         .map_err(|e| LicenseKeysError::Rejected(e.to_string()))?;

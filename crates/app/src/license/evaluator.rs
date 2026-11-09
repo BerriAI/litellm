@@ -146,19 +146,13 @@ impl<R: LicenseRepo, V: LicenseVerifier> LicenseEvaluator<R, V> {
     /// the previous evaluation stays published (L-1).
     pub async fn run(&self, snapshot: SnapshotHandle, shutdown: CancellationToken) {
         let mut invalidations = snapshot.subscribe_invalidations();
-        let mut listening = true;
         let mut tick = tokio::time::interval(EVALUATION_PERIOD);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
                 _ = tick.tick() => {}
-                changed = invalidations.changed(), if listening => {
-                    if changed.is_err() {
-                        tracing::warn!("the invalidation feed closed; license evaluation continues on its period");
-                        listening = false;
-                        continue;
-                    }
+                Ok(()) = invalidations.changed() => {
                     if invalidations.borrow_and_update().scope != InvalidationScope::All {
                         continue;
                     }
@@ -193,7 +187,7 @@ fn evaluate<V: LicenseVerifier>(
         warn_unknown(parsed);
     }
     let expires_at = effective.map(|p| p.expires_at);
-    let grace_until = effective.map(grace_until).transpose()?;
+    let grace_until = effective.map(grace_until);
     let evaluation = LicenseEvaluation {
         state,
         features: effective.map_or_else(FeatureSet::empty, |p| p.features),
@@ -260,10 +254,8 @@ fn warn_unknown(parsed: &ParsedLicense) {
     );
 }
 
-fn grace_until(parsed: &ParsedLicense) -> Result<Timestamp, LicenseError> {
-    grace_end(parsed.expires_at, parsed.grace_days).map_err(|_| LicenseError::GraceOverflow {
-        license: parsed.license_id,
-    })
+fn grace_until(parsed: &ParsedLicense) -> Timestamp {
+    grace_end(parsed.expires_at, parsed.grace_days)
 }
 
 fn summary(c: &Candidate, statuses: &BTreeMap<LicenseId, CandidateStatus>) -> LicenseSummary {

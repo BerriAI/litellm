@@ -17,7 +17,6 @@ pub use service::{
     ImportReport, ImportStatus, LicenseAdminFlows, LicenseApi, LicenseService, LicenseView,
 };
 
-use litellm_domain::ids::LicenseId;
 use litellm_domain::license::feature::FeatureId;
 use litellm_ports::license::{LicenseRejection, LicenseRepoError};
 
@@ -38,8 +37,6 @@ pub enum LicenseError {
     IdempotencyMismatch,
     #[error("license not found")]
     NotFound,
-    #[error("the grace period of license {license} ends beyond the time range")]
-    GraceOverflow { license: LicenseId },
     #[error("invalid input: {0}")]
     Validation(String),
     #[error("persistence failed: {0}")]
