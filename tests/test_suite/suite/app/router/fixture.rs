@@ -586,6 +586,7 @@ impl World {
                 active_catalog,
                 kek: self.kek.clone(),
                 overrides_revision: 0,
+                price_overrides: None,
             },
             orgs: BTreeMap::from([(self.org, org)]),
         };

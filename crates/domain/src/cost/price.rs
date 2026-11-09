@@ -361,6 +361,28 @@ impl Prices {
         self.rates.get(price).copied()
     }
 
+    /// These prices with `over` laid on them (§8.8): a rate `over` sets replaces the same rate
+    /// here, every other rate stays, and `over`'s off-peak window and free quota replace ours when
+    /// it has them. The billing rules stay ours: an override entry derives its own from the few
+    /// fields it lists.
+    pub fn overlaid(&self, over: &Prices) -> Prices {
+        let mut rates = self.rates.clone();
+        rates.extend(
+            over.rates
+                .iter()
+                .map(|(price, rate)| (price.clone(), *rate)),
+        );
+        Prices {
+            rates,
+            off_peak: over.off_peak.clone().or_else(|| self.off_peak.clone()),
+            billing: self.billing,
+            free_requests: over
+                .free_requests
+                .clone()
+                .or_else(|| self.free_requests.clone()),
+        }
+    }
+
     /// The rates at the base tier and band on the online channel.
     pub fn online_base_rates(&self) -> impl Iterator<Item = (&Meter, UnitPrice)> {
         self.rates

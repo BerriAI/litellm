@@ -174,15 +174,30 @@ fn online_price(field: &str, meter: Meter, value: &Value) -> Result<Sourced, Pri
     })
 }
 
-/// Lowers the pricing fields of a catalog entry; capabilities and other fields are not read.
+/// Lowers the pricing fields of a catalog entry; capabilities and other fields are not read. The
+/// catalog has no field for the training token price: one that appears is reported unrecognised.
 pub fn lower_entry(entry: &Map<String, Value>) -> Result<LoweredEntry, PriceError> {
+    lower(entry, false)
+}
+
+/// Lowers an override entry by the rules of [`lower_entry`], except that it may price what the
+/// catalog has no field for (the training token price).
+pub fn lower_override_entry(entry: &Map<String, Value>) -> Result<LoweredEntry, PriceError> {
+    lower(entry, true)
+}
+
+fn lower(entry: &Map<String, Value>, overrides: bool) -> Result<LoweredEntry, PriceError> {
     let mut sourced = Vec::new();
     let mut report = LoweringReport::default();
     for (key, value) in non_null(entry) {
-        if let Some(price_key) = PriceKey::parse(key) {
-            sourced.push(flat_price(key, &price_key, value)?);
-        } else if PRICING_MARKERS.iter().any(|marker| key.contains(marker))
-            && !CONSUMED_KEYS.contains(&key.as_str())
+        let parsed = PriceKey::parse(key);
+        if let Some(price_key) = parsed.as_ref().filter(|price_key| {
+            overrides || price_key.meter != Meter::Feature(Feature::TrainingToken)
+        }) {
+            sourced.push(flat_price(key, price_key, value)?);
+        } else if parsed.is_some()
+            || (PRICING_MARKERS.iter().any(|marker| key.contains(marker))
+                && !CONSUMED_KEYS.contains(&key.as_str()))
         {
             report.unrecognized_pricing.insert(key.clone());
         }
