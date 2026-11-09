@@ -33,7 +33,7 @@ use litellm_app::session::{
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::auth::credentials;
+use crate::auth::{credentials, websocket_credentials};
 use crate::error::{ErrorProtocol, ratelimit_headers};
 use crate::inference::{Entry, Http, detached, fail, read_limited_body, traced};
 
@@ -272,7 +272,8 @@ async fn handshake<A: ApiAuthentication + 'static>(
     parts: &Parts,
     pattern: &str,
 ) -> Result<SessionInbound, AppError> {
-    let creds = credentials(&parts.headers)?.ok_or(AppError::Auth(AuthError::Unauthenticated))?;
+    let creds =
+        websocket_credentials(&parts.headers)?.ok_or(AppError::Auth(AuthError::Unauthenticated))?;
     let ctx = http.context(parts, pattern)?;
     http.svc
         .auth

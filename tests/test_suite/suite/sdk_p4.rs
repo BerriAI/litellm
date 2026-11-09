@@ -105,7 +105,7 @@ async fn realtime_sdk_contract() {
     let socket = &report["websocket"];
     assert_eq!(
         socket["opened"], false,
-        "the SDK's key travels in a subprotocol, which the gateway does not authenticate: {report}"
+        "no group serves Realtime here, so the authenticated upgrade is refused: {report}"
     );
     assert_ne!(socket["state"], "timeout", "{report}");
 }

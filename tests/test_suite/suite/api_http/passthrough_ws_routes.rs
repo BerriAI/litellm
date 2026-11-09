@@ -323,3 +323,49 @@ async fn ws_passthrough_frame_limit_and_handshake_header_cap_hold() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn ws_passthrough_accepts_the_sdk_subprotocol_key_and_never_sends_it_upstream() {
+    bounded(async {
+        let f = open("pt_ws_subprotocol", 1000, |_| {}).await;
+        let key = f.site.key().to_owned();
+        let with_protocols = |protocols: String| {
+            let addr = f.addr;
+            async move {
+                let mut req = format!("ws://{addr}/pt/registry/stream")
+                    .into_client_request()
+                    .unwrap();
+                req.headers_mut()
+                    .insert("sec-websocket-protocol", protocols.parse().unwrap());
+                tokio_tungstenite::connect_async(req)
+                    .await
+                    .map(|(socket, _)| socket)
+            }
+        };
+        let mut socket = with_protocols(format!("chat, openai-insecure-api-key.{key}"))
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        socket.close(None).await.ok();
+        assert_eq!(
+            refused_with(
+                with_protocols("chat, openai-insecure-api-key.sk-not-a-real-key".to_owned()).await
+            ),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            refused_with(with_protocols("chat, openai-insecure-api-key.".to_owned()).await),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(f.ws.connections(), 1);
+        for handshake in f.ws.handshakes() {
+            assert!(
+                !format!("{:?}", handshake.headers).contains(&key),
+                "the key went upstream: {:?}",
+                handshake.headers
+            );
+        }
+        f.site.close().await;
+    })
+    .await;
+}
