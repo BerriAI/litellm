@@ -24,7 +24,7 @@ use litellm_domain::usage::Usage;
 use litellm_domain::usage::event::TraceRef;
 use litellm_ports::billing::OperationKey;
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
-use litellm_ports::plugin::{CallContextView, PrincipalSummary, ResponseView};
+use litellm_ports::plugin::{CallContextView, PrincipalSummary, RejectDetail, ResponseView};
 use litellm_ports::provider::{DeploymentView, FrozenRequest, ProviderId, upstream_model_of};
 use litellm_ports::telemetry::{
     RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface, TenantDims, TokenDirections,
@@ -160,6 +160,16 @@ pub(super) fn plugin_error(error: crate::plugins::PluginRejection) -> AppError {
         crate::plugins::PluginRejection::Rejected { ref code, .. } if code == "plugin_aborted" => {
             AppError::PluginAborted
         }
+        crate::plugins::PluginRejection::Rejected {
+            detail: Some(detail),
+            ..
+        } => match detail {
+            RejectDetail::GuardrailBlocked(blocked) => AppError::GuardrailBlocked(blocked),
+            RejectDetail::GuardrailUnavailable(unavailable) => AppError::GuardrailUnavailable {
+                cause: unavailable.cause,
+                retry_after: unavailable.retry_after,
+            },
+        },
         other => AppError::Plugin(other),
     }
 }

@@ -14,7 +14,7 @@ use std::time::Duration;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
 use litellm_ports::plugin::{
-    CallContextView, ChunkView, Plugin, PluginOutcome, PluginResult, ResponseView,
+    CallContextView, ChunkView, Plugin, PluginOutcome, PluginResult, RejectDetail, ResponseView,
 };
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -34,6 +34,15 @@ pub enum PluginMode {
     Blocking,
 }
 
+/// Whether a `during_call` check is started again by every attempt of a request or once for the
+/// whole request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DuringScope {
+    #[default]
+    PerAttempt,
+    PerRequest,
+}
+
 /// One configured plugin in the chain.
 #[derive(Clone)]
 pub struct PluginBinding {
@@ -43,6 +52,7 @@ pub struct PluginBinding {
     pub mode: PluginMode,
     pub requires_full_response: bool,
     pub full_buffer_limit: Option<u64>,
+    pub during: DuringScope,
 }
 
 /// What a successful `pre_call` did to the request.
@@ -53,7 +63,7 @@ pub enum PreCallEffect {
 }
 
 /// Why the chain stopped the call.
-#[derive(Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, PartialEq, thiserror::Error)]
 pub enum PluginRejection {
     #[error("plugin `{plugin_id}` rejected the call")]
     Rejected {
@@ -61,6 +71,7 @@ pub enum PluginRejection {
         status: u16,
         code: String,
         message: String,
+        detail: Option<RejectDetail>,
     },
     #[error("plugin `{plugin_id}` changed fields that require a new authorization")]
     RequiresReauthorization { plugin_id: String },
@@ -142,12 +153,14 @@ impl PluginBinding {
                 status,
                 code,
                 message,
+                detail,
             }))) if (400..=599).contains(&status) => {
                 return Err(PluginRejection::Rejected {
                     plugin_id: self.plugin.id().to_owned(),
                     status,
                     code,
                     message,
+                    detail,
                 });
             }
             Ok(Ok(Ok(PluginOutcome::Reject { .. }))) => Failure::InvalidStatus,
@@ -203,6 +216,7 @@ impl Failure {
             status,
             code: code.to_owned(),
             message: message.to_owned(),
+            detail: None,
         }
     }
 }
@@ -213,12 +227,14 @@ struct DuringRun {
     abort: AbortHandle,
     result: watch::Receiver<Option<DuringResult>>,
     blocking_plugins: Vec<String>,
+    upstream: Option<Arc<Mutex<CancellationToken>>>,
 }
 
 /// Ordered plugins for one call.
 pub struct PluginChain {
     bindings: Vec<PluginBinding>,
     during: Mutex<Option<DuringRun>>,
+    per_request: Mutex<Option<DuringRun>>,
 }
 
 impl PluginChain {
@@ -240,6 +256,7 @@ impl PluginChain {
         Ok(PluginChain {
             bindings,
             during: Mutex::new(None),
+            per_request: Mutex::new(None),
         })
     }
 
@@ -281,27 +298,32 @@ impl PluginChain {
     /// Starts every `during_call` check concurrently with the upstream request. A blocking
     /// plugin's rejection cancels `upstream`; monitoring verdicts are only logged. The tasks
     /// stop with the chain, and the returned handle can stop them earlier. Calling this again
-    /// aborts the checks started by the previous call.
+    /// aborts the checks started by the previous call, except those of a `PerRequest` binding:
+    /// they start once, keep their verdict across attempts, and a blocking rejection cancels the
+    /// upstream of the attempt running then and of every later attempt.
     pub fn during_call(
         &self,
         ctx: Arc<CallContextView>,
         upstream: CancellationToken,
     ) -> AbortHandle {
-        let bindings: Vec<PluginBinding> = self.subscribed(Hook::DuringCall).cloned().collect();
-        let blocking_plugins = bindings
-            .iter()
-            .filter(|b| b.mode == PluginMode::Blocking)
-            .map(|b| b.plugin.id().to_owned())
-            .collect();
+        let (per_request, per_attempt): (Vec<PluginBinding>, Vec<PluginBinding>) = self
+            .subscribed(Hook::DuringCall)
+            .cloned()
+            .partition(|b| b.during == DuringScope::PerRequest);
+        self.join_per_request(per_request, &ctx, &upstream);
+        let blocking_plugins = blocking_ids(&per_attempt);
         let (sender, result) = watch::channel(None);
+        let cancel = upstream.clone();
         let task = tokio::spawn(async move {
-            sender.send_replace(Some(run_during(bindings, ctx, upstream).await));
+            let verdict = run_during(per_attempt, ctx, move || cancel.cancel()).await;
+            sender.send_replace(Some(verdict));
         });
         let abort = task.abort_handle();
         let run = DuringRun {
             abort: abort.clone(),
             result,
             blocking_plugins,
+            upstream: None,
         };
         let previous = self
             .during
@@ -314,29 +336,70 @@ impl PluginChain {
         abort
     }
 
+    /// Starts the `PerRequest` checks on the first call. Later calls point the running checks at
+    /// the new attempt's upstream, and cancel it at once when the checks already rejected.
+    fn join_per_request(
+        &self,
+        bindings: Vec<PluginBinding>,
+        ctx: &Arc<CallContextView>,
+        upstream: &CancellationToken,
+    ) {
+        if bindings.is_empty() {
+            return;
+        }
+        let mut slot = self
+            .per_request
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(run) = slot.as_ref() {
+            if let Some(current) = &run.upstream {
+                *current.lock().unwrap_or_else(PoisonError::into_inner) = upstream.clone();
+            }
+            let settled = run.result.borrow().clone();
+            if matches!(settled, Some(Err(_))) {
+                upstream.cancel();
+            }
+            return;
+        }
+        let current = Arc::new(Mutex::new(upstream.clone()));
+        let blocking_plugins = blocking_ids(&bindings);
+        let (sender, result) = watch::channel(None);
+        let cancel_target = Arc::clone(&current);
+        let ctx = Arc::clone(ctx);
+        let task = tokio::spawn(async move {
+            let verdict = run_during(bindings, ctx, move || {
+                cancel_target
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .cancel();
+            })
+            .await;
+            sender.send_replace(Some(verdict));
+        });
+        *slot = Some(DuringRun {
+            abort: task.abort_handle(),
+            result,
+            blocking_plugins,
+            upstream: Some(current),
+        });
+    }
+
     /// Waits for the checks started by [`PluginChain::during_call`]; the first blocking
     /// rejection ends the wait. Without a started check it succeeds. Checks that were aborted
     /// before finishing reject with the blocking plugins' ids, since their verdict is unknown.
     pub async fn await_during(&self) -> Result<(), PluginRejection> {
-        let started = self
-            .during
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(|run| (run.result.clone(), run.blocking_plugins.clone()));
-        let Some((mut result, blocking_plugins)) = started else {
-            return Ok(());
+        let started = |slot: &Mutex<Option<DuringRun>>| {
+            slot.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(|run| (run.result.clone(), run.blocking_plugins.clone()))
         };
-        match result.wait_for(Option::is_some).await {
-            Ok(settled) => (*settled).clone().unwrap_or(Ok(())),
-            Err(_) if blocking_plugins.is_empty() => Ok(()),
-            Err(_) => Err(PluginRejection::Rejected {
-                plugin_id: blocking_plugins.join(","),
-                status: 500,
-                code: "plugin_aborted".to_owned(),
-                message: "plugin check did not complete".to_owned(),
-            }),
-        }
+        futures_util::future::try_join(
+            wait_run(started(&self.during)),
+            wait_run(started(&self.per_request)),
+        )
+        .await
+        .map(|((), ())| ())
     }
 
     /// Runs `post_call` on the complete response. The response is only returned when every
@@ -384,20 +447,46 @@ impl PluginChain {
 
 impl Drop for PluginChain {
     fn drop(&mut self) {
-        let slot = self
-            .during
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(run) = slot.as_ref() {
-            run.abort.abort();
+        for slot in [&mut self.during, &mut self.per_request] {
+            let slot = slot.get_mut().unwrap_or_else(PoisonError::into_inner);
+            if let Some(run) = slot.as_ref() {
+                run.abort.abort();
+            }
         }
+    }
+}
+
+fn blocking_ids(bindings: &[PluginBinding]) -> Vec<String> {
+    bindings
+        .iter()
+        .filter(|b| b.mode == PluginMode::Blocking)
+        .map(|b| b.plugin.id().to_owned())
+        .collect()
+}
+
+async fn wait_run(
+    started: Option<(watch::Receiver<Option<DuringResult>>, Vec<String>)>,
+) -> DuringResult {
+    let Some((mut result, blocking_plugins)) = started else {
+        return Ok(());
+    };
+    match result.wait_for(Option::is_some).await {
+        Ok(settled) => (*settled).clone().unwrap_or(Ok(())),
+        Err(_) if blocking_plugins.is_empty() => Ok(()),
+        Err(_) => Err(PluginRejection::Rejected {
+            plugin_id: blocking_plugins.join(","),
+            status: 500,
+            code: "plugin_aborted".to_owned(),
+            message: "plugin check did not complete".to_owned(),
+            detail: None,
+        }),
     }
 }
 
 async fn run_during(
     bindings: Vec<PluginBinding>,
     ctx: Arc<CallContextView>,
-    upstream: CancellationToken,
+    cancel_upstream: impl Fn() + Send + Sync,
 ) -> Result<(), PluginRejection> {
     let mut checks: FuturesUnordered<_> = bindings
         .iter()
@@ -407,7 +496,7 @@ async fn run_during(
                 .await;
             match (binding.mode, verdict) {
                 (PluginMode::Blocking, Err(rejection)) => {
-                    upstream.cancel();
+                    cancel_upstream();
                     Err(rejection)
                 }
                 (PluginMode::Monitoring, Err(_)) => {

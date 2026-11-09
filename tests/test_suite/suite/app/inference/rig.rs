@@ -981,6 +981,7 @@ impl litellm_ports::plugin::Plugin for Editor {
                     status: 451,
                     code: "during_blocked".to_owned(),
                     message: "no".to_owned(),
+                    detail: None,
                 }
             } else {
                 litellm_ports::plugin::PluginOutcome::Continue
@@ -999,6 +1000,7 @@ impl litellm_ports::plugin::Plugin for Editor {
                     status: 451,
                     code: "answer_blocked".to_owned(),
                     message: "no".to_owned(),
+                    detail: None,
                 },
             )));
         }
@@ -1030,6 +1032,7 @@ impl litellm_ports::plugin::Plugin for Editor {
                 status: 451,
                 code: "blocked_by_policy".to_owned(),
                 message: "no".to_owned(),
+                detail: None,
             },
         };
         Box::pin(std::future::ready(Ok(outcome)))
@@ -1044,6 +1047,7 @@ pub(in crate::app) fn binding(edit: Edit) -> PluginBinding {
         mode: litellm_app::plugins::PluginMode::Blocking,
         requires_full_response: false,
         full_buffer_limit: None,
+        during: Default::default(),
     }
 }
 
