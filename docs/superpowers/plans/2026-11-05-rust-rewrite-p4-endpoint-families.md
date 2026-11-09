@@ -921,6 +921,20 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 
 **writing-plans 自审**：（1）覆盖：对照表无空行。（2）步骤：每步一个可检查动作，签名与测试名已定，未写函数体。（3）类型一致：`Access`（Task 5）被 Task 12 复用，`SettleEffect` 在 Task 6 建立、Task 12 与 16 追加，`settle` 只有一个签名，`CallEndpoint` 钩子在 Task 7 定义、Task 9 与 12 消费。（4）Review Focus 五条均在所属任务 Step 1 有对应测试名。（5）比例：设计中 P4 直接范围约 600 行密集条文，本计划含两张对照表与开放决策，代码块只有目录树，无函数体。
 
+### 收尾核对（Task 29，2026-11-09）
+
+**核对范围**：正向表全部行对照实际提交与各任务报告，反向表 1 至 29 对照提交列表，裁定行 E-T1-1 至 E-T27-8 对照设计 §8.18.10 与 `adr_037`。
+
+**结论**：每条设计回写项都登记在设计 §8.18.10（裁定来源逐条在其中引用），无设计、计划、代码三者不一致的已知项，但有以下偏差显式记录：
+- 正向表"设计 ADR-011、022、033、034 写入"：这四个编号在设计正文里没有可引用的定义，ADR 以实际决定内容写成 `adr_037_p4_endpoint_families.md`，并在路线图覆盖行保留原写法。
+- 正向表"延迟 crypto-shred 前置检查"（路线图后台任务归属行）未做：没有持久化队列，列入待裁定。
+- 反向表 27：`ManagedResourceReconcile` 与 poller 为每实例本地循环，leader 任务只有 `responses_cleanup` 与 `storage_meter`。
+- 反向表 28：`p4_exit.rs` 计划名字中六个未写（验证欠账），三个 live 门控，一个（`legacy_response_id_is_404`）为进程级真实用例。
+- 附录 A.2 只改了不依赖真实字节的三条 `/utils/*` 行，其余保持"实现中"（E-LIVE-1）。`xtask parity` 与 `docs/parity/ledger.toml` 的工具层（P12 Task 5）未落地，Step 3b 写作"工具层落地后补做"，不阻塞阶段代码退出。
+- 待用户裁定（均未改行为）：provider 内置 passthrough 通配路由；官方 SDK WebSocket 子协议密钥认证缺口；`FileCopier`；`gemini_count_tokens_builds_request` 的删除。
+
+**阶段全量门禁**：见任务 29 报告（本阶段只跑了涉及 crate 的 fmt、clippy、deps、sqlx-prepare 检查与过滤测试批；全量 `cargo test` 与 llvm-cov 的结果在报告里如实说明）。
+
 ### 匹配性审查与修订记录（2026-11-05，设计 ↔ 计划审查后修订）
 
 审查结论为"需修订后启动"，本次修订逐条先对照真实代码再改，任务数由 29 变为 34（新增 Task 4b 与 Task 21b、21c、21d、21e，Task 21b–21e 合写在同一节、各自独立评审与提交）。对照表已同步更新：正向表新增 `§8.18.7.3 末段` 行并调整 §8.15 段 6、§8.18.1 provider 端口、§6.5 与 §8.18.2 错误映射（只归 Task 8 与 Task 11）、A.3.3.1 的 D-BT 行，反向表新增 4b、21b–21e 并改写 6、9、10、17、24、27、29 的追溯。修订后双向仍一一对应，无遗漏无超范围。

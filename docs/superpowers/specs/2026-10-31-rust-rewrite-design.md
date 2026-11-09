@@ -3639,6 +3639,45 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
   - **匹配优先级**（对等旧 `SafeRouteAdder` 与 `route_priority`，P0-R R1-c 已核实：`P/pass_through_endpoints/pass_through_endpoints.py:3271-3346,3370,3452,3457`，`P/route_priority.py:24-91`）：① 内置路由对同一 path 与任一重叠 method 已存在时，配置项不生效（启动与热更新时返回配置告警，不静默）；② 配置项 path 落在内置通配前缀（如 `/openai/{endpoint:path}`）之内时，配置项优先于该通配（旧 `LITELLM_BUILTIN_PASS_THROUGH_ROUTES_FIRST` 对应的引导配置项保留，默认 false）；③ `methods` 缺省 GET、POST、PUT、DELETE、PATCH；`include_subpath` 时同时匹配 `{path}` 与 `{path}/**`；热更新移除已不在注册表中的配置路由。
 - **资源作用域**：`(passthrough, endpoint_id)` 与可解析时的 `model_group`。
 
+#### 8.18.10 P4 实现期回写 **[设计方决定]**
+
+本节汇总 P4 计划"实现期裁定汇总"（E-T1-1 至 E-T27-8）与各任务报告中改变设计语义的裁定。ADR：`docs/adrs/adr_037_p4_endpoint_families.md`。
+
+**账本与管道（§8.18.1、§4.2）**
+- 计划与设计里的 `SessionEndpoint`、`ResourceEndpoint`、`JobEndpoint`、`SettleEffect`、`accept_async` 在 P3 不存在。实际形态：`CallEndpoint` 增加带默认实现的 `prepare` 与 `settle_effects`（`settle_effects` 为 async，共 9 个钩子，`AdmitEffect` 只在 attempt 0 生效，Responses 以包装版本存储）。`AdmissionService::settle` 签名非加法式改变，锁序 operations、responses、accounts。`PipelineServices` 的 `responses`、`resources`、`jobs` 由首个需要它们的任务添加，不含 `uploads` 与 passthrough：文件服务经 `files::attach` 作为 axum `Extension` 挂载，passthrough 经 `passthrough::attach` 与 `attach_sockets`。
+- passthrough 与 WebSocket passthrough 是专用服务（`PassthroughService`、`PassthroughSockets`），不是 `CallEndpoint`，用 `AdmissionShape`（rpm 加许可、可计费、不检查模型授权）。`PassthroughIp` 是新的限流作用域。
+- `SettleAndArmError` 用 `Box<NotArmed>`，realtime 回合 tpm 按 OD-14，D-BT1 的 `rate_limit_type` 改为 tokens 并新增 `RateLimits.enqueued_tokens`，D-BT2 的预留在终态结算事务内释放。
+
+**Responses（§8.15、§8.18.4）**
+- 前台与读侧：compact、conversation、input_items、input_tokens 的可见性规则与读取是同一条规则（统一 404）。后台：`background` 与 WebSocket `/v1/responses` 的回合各自独立 request id，被拒帧写一行 `audit_log`（`ws_frame_rejected`，金额 0）而不写账本，限额事件码 `session_limit_reached`。
+- 恢复钩子 `ExpiredOpHook` 在 `BackgroundRecovery` 与 `CancelSweeper` 落地，注册一次。清理任务 `responses_cleanup` 为 leader 任务（admin only），孤立 item 的宽限为 `item_sweep_grace_hours`。
+
+**Realtime 与 Session（§8.18.5）**
+- 每帧一个 request id，会话 id 与帧序号只写审计与日志。`/v1/live/sessions` 按组内 provider 选 wire，混合组拒绝。helper（client_secrets、transcription_sessions、calls）按 `WEBRTC_CALL` 形态准入，要求 deployment 声明 `webrtc_allowed` 与 `max_call_seconds`，按安全系数 1.2 以 `ContractEstimated` 结算，仅 `Authorization` 与 `x-api-key` 类头认证。`max_turns = 0` 表示不限，默认 1000。
+- **未决（待用户裁定，实现不改）：官方 Node SDK 的 WebSocket 把 API 密钥放在子协议 `openai-insecure-api-key.<key>` 里，而网关只从请求头认证 WebSocket 升级（Task 11 裁定 6），所以 SDK 的原生 WebSocket Realtime 形态即使密钥有效也无法连接。是否接受子协议密钥（以及它对日志与代理缓存的泄露面）需要用户决定。当前保持仅头部认证，行为不变。**
+
+**托管资源与作业（§8.18.6、§8.18.7）**
+- 所有权按数据库行判断。provider id 的响应字段中，不属于请求的 id 被置为 null 并告警（不原样返回，E-T12-2）。`visible` 对 `deleting` 资源只给所有者（引用得 409），读取与列表立即隐藏。资源缓存键 `(team, id)`，只缓存 `active`，跨实例失效没有通知通道，由 `cache_ttl_seconds` 界定。
+- 作业：`async_jobs.operation_id` 无外键，作业终态由唯一出口结算；gateway 执行的 batch 分片准入；微调 epoch 预算按 method 取值并对 `auto` 取上限；视频派生作业重新授权。`failed_job_billing` 可配置。eval run 与 assistants run：assistants run 的 `stream=true` 在创建前拒绝（E-T20-a，不新增流式端点）。
+- 存储计量：1 GB 取 2^30 字节，价格来源为 `[resources] vector_store_gb_day_price`，provider 报告的大小暂不读取（E-T27-4）。
+
+**Passthrough（§8.18.9）**
+- 凭证注入（E-T27-3）：只在端点所有者自己的凭证里找，`allowed_origins` 非空时 origin 精确命中，格式取凭证 `allowed_provider` 对应适配器的格式，未限定则 `Authorization: Bearer`。头策略默认拒绝，客户端凭证头与 `x-forwarded-*` 永不上行。2xx 上无法使用的 `x-litellm-response-cost` 按声明上界以 `ContractEstimated` 计，错误状态保持 `ProvenZero`。
+- 内置路由表只登记无参路径（E-T27-6），带参数的内置路由无法登记，其下的配置端点优先，`builtin_routes_first = true` 可整体反转。入站体积限制对命中路由表的请求豁免（E-T27-1）。
+- **未决（待用户裁定）：provider 内置通配路由（`/openai/{endpoint}`、`/anthropic/...` 等）没有目标解析实现，P4 只服务配置端点。**
+
+**配置键与装配（§8.12）**
+- 新分节 `[responses]`、`[realtime]`、`[resources]`、`[jobs]`、`[passthrough]`、`[uploads]`，键名与默认值见 `config/litellm.example.toml`。`[passthrough] anonymous_per_minute`、`route_reload_seconds`、`[resources] vector_store_gb_day_price`、`[uploads] idle_timeout`、`total_timeout`、`file_bytes.<route>` 是装配期新增。`billing.lease_ttl` 的 10 倍界不变，P4 没有新增派发前工作。
+- 私有 deployment 缺凭证绝不回退到宿主身份。客户端文档 URL（OCR）只经 public-only 的 `UrlPolicy`，不含配置的内部网络。入站路由先合并 health 再合并推理路由，否则 health 的默认 fallback 会取代 passthrough 拦截。
+
+**指标（§8.9）**
+- 只落地 `litellm_async_job_poll_total{kind,outcome}`，封闭集合，未知值折为 `other`。`endpoint_family`、`shape`、`state` 三个标签的序列在 P8 有生产者之前没有来源。
+
+**附录 A.2 状态**
+- 本阶段有 test_suite 用例 id 且不依赖真实上游字节的行改为"已验收"：`/utils/model_info`、`/utils/supported_openai_params`、`/utils/token_counter`。`/utils/transform_request` 保持"实现中"（只预览 chat 请求，`transform_debug` 能力未实现）。依赖录制或 live 的行（Responses、Realtime、Files、Batches、Fine-tuning、Videos、Vector stores、Assistants 族、Containers、Evals、Skills、Gemini 原生、Passthrough 各行）保持"实现中"，欠账见 `docs/superpowers/live-acceptance-register.md`。旧 `native_background_mode` 由 §8.18.4.1 取代。
+
+**未做且需裁定的项**：`gemini_count_tokens_builds_request`（建议删除，`CountTokensProvider` 是 Anthropic 形态，Gemini countTokens 在本地计数）、DEK crypto-shred 延迟任务（没有持久化队列）、`FileCopier`（`VectorStoreResources::over` 无注入点）、请求推导上界（Anthropic `max_tokens`）、OpenAI 流 `stream_options.include_usage` 注入。
+
 ### 8.19 callback 集成
 
 > 旧系统路径均相对 `litellm/`（`P/` = `litellm/proxy/`，`E/` = `enterprise/`）。`enterprise/` 下的能力只按行为规范重写，不复制代码（§2.4）。原需确认的端点、凭证与模式已于 P0-R（R1-b）对照参考源 `a713ed6bab` 与第三方 SDK 公开源码核实；参考源无法回答的项标 **[设计方决定]**。
@@ -7275,10 +7314,10 @@ P3 已写入的正式 ADR（实现期回写（P3），计划 Task 45）：`adr_0
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/utils/model_info` | `P/proxy_server.py` |  | 未开始 |
-| GET | `/utils/supported_openai_params` | `P/proxy_server.py` |  | 未开始 |
-| POST | `/utils/token_counter` | `P/proxy_server.py` |  | 未开始 |
-| POST | `/utils/transform_request` | `P/proxy_server.py` |  | 未开始 |
+| GET | `/utils/model_info` | `P/proxy_server.py` |  | 已验收 |
+| GET | `/utils/supported_openai_params` | `P/proxy_server.py` |  | 已验收 |
+| POST | `/utils/token_counter` | `P/proxy_server.py` |  | 已验收 |
+| POST | `/utils/transform_request` | `P/proxy_server.py` |  | 实现中 |
 
 #### Passthrough（内置 provider 透传与配置）（44 条，Rust 归属：app::passthrough）
 
@@ -8364,8 +8403,8 @@ aporia、bedrock、dynamoai、guardrails_ai、lakera、lakera_v2、presidio、hi
 | parallel_request_limiter_v3（默认） | 每描述符首次命中开窗的翻转窗口（默认 60s），Lua 原子，TPM 预占 + 结算差额，ZSET 并发许可，fail_closed 选项（`parallel_request_limiter_v3.py`） | §8.2 准入 | 同上 |
 | dynamic_rate_limiter（v1） | 模型剩余容量 ÷ 本分钟活跃 key 数 × 权重，仅可用量恰为 0 时拒绝；优先级来自 key metadata，需 license | §8.2 优先级配额 | 同上 |
 | dynamic_rate_limiter_v3 | 优先级池（team 优先于 key 的 `priority`，默认池权重 0.25），模型饱和度 ≥ 0.50 时才执行池限额，饱和度以下共享全部容量 | §8.2 优先级配额（对应 §8.24 `request_priority`） | 同上 |
-| batch_rate_limiter | `acreate_batch` 时读取 JSONL 输入文件，按批内请求数与 token 总量原子计入 RPM/TPM；有 `tpd_limit` 的作用域计入 24h `_tpd` 描述符；逐行检查模型权限与文件归属（`batch_rate_limiter.py`） | §8.2 + §8.18 batches | 批创建在准入时按文件解析结果一次性预占 rpm/tpm/tpd 与预算上界（§8.18 异步作业）；`tpd` 按 §8.2 的 UTC 日历日（**差异**：旧为首次命中起 24h 窗口）；逐行模型授权失败返回 403 |
-| batch_enqueued_tokens | 批级"已排队 token"额度，提交时预留、终态（completed/failed/expired/cancelled）时退还，Redis TTL 8 天 | §8.2 新作用域维度 `enqueued_tokens`（key、team） | 预留记录存 PG（与异步作业 operation 绑定，§8.18），不依赖 Redis TTL：作业进入终态的同一结算事务中释放，杜绝 8 天 TTL 过期导致的额度"自动恢复" |
+| batch_rate_limiter | `acreate_batch` 时读取 JSONL 输入文件，按批内请求数与 token 总量原子计入 RPM/TPM；有 `tpd_limit` 的作用域计入 24h `_tpd` 描述符；逐行检查模型权限与文件归属（`batch_rate_limiter.py`） | §8.2 + §8.18 batches | 批创建在准入时按文件解析结果一次性预占 rpm/tpm/tpd 与预算上界（§8.18 异步作业）；`tpd` 按 §8.2 的 UTC 日历日（**差异**：旧为首次命中起 24h 窗口）；逐行模型授权失败返回 403 **P4 用例**：app::async_jobs::batches（create_and_passthrough_batch_registration_admit_alike）。 |
+| batch_enqueued_tokens | 批级"已排队 token"额度，提交时预留、终态（completed/failed/expired/cancelled）时退还，Redis TTL 8 天 | §8.2 新作用域维度 `enqueued_tokens`（key、team） | 预留记录存 PG（与异步作业 operation 绑定，§8.18），不依赖 Redis TTL：作业进入终态的同一结算事务中释放，杜绝 8 天 TTL 过期导致的额度"自动恢复" **P4 用例**：app::async_jobs::batches、app::async_jobs::executed_batch。 |
 | batch_redis_get | 首个请求时 SCAN 预取该 key 的全部响应缓存到内存 | 不适用 | 新缓存（§8.5）每次查 L1/L2 并逐次授权，预取会绕过授权检查；矩阵记"不适用（附理由）" |
 | model_max_budget_limiter | 认证阶段检查 key/user/end_user/team/team_member 的按模型预算（必须有 `budget_duration`），超额 422 `budget_exceeded`；`budget_fallbacks` 可改写到预算内的模型；成功后把 `response_cost` 计入 Redis/DualCache | §8.2 硬预算 `resource_budgets`（kind=model_group）+ domain::limits | 准入事务中原子预占（不再"先检查后计费"，消除并发超支）；状态码只有 402（**差异**：旧 422，旧 `litellm.budget_exceeded_status_code` 开关不保留，§2.1 不兼容旧接口）；`budget_fallbacks` 作为 fallback 链的一种（预算类错误触发），目标重新授权与预占；周期按 §8.2 日历周期（**差异**：旧为首次花费起算的滚动窗口，见差异用例 D-B1） |
 | model_budget_shared_windows | 无 Redis 时用 `LiteLLM_BudgetWindowSpend` 让多副本共享窗口 | 不适用 | 预算账户本就在 PG（§8.7），天然共享 |
@@ -8373,7 +8412,7 @@ aporia、bedrock、dynamoai、guardrails_ai、lakera、lakera_v2、presidio、hi
 | max_iterations_limiter | 每个带 session_id 的请求计 1 次迭代（失败也计），超过 agent/key `max_iterations` 返回 429 `MAX_ITERATIONS`；计数键不分租户 | §8.2 新计数作用域 `agent_session_iterations` | Redis 计数键按 `{org}:{session}` 隔离（**[设计方决定]** 修正旧系统跨租户共享同一 session_id 计数的问题）；其余语义保持（失败也计、第 max+1 次被拒） |
 | prompt_injection_detection | 启发式（子串与 "ignore previous …" 短语相似度 > 0.7）+ 可选 LLM 检查；400 或 `reject_as_response` 时以文本作为回复 | §8.20 驱动 `prompt_injection_heuristic` | 启发式移植为本地驱动（pre）；LLM 检查并入 `llm_as_a_judge` 预设（dur）；`reject_as_response` = `presentation: ContentFilter` |
 | azure_content_safety | 输入与输出文本送 Azure Content Safety，任一类别超过阈值 400 | §8.20 驱动 `azure/text_moderations` | 旧 `azure_content_safety_params` 导入为该驱动实例 |
-| responses_id_security | 用加密把 user/team 编进 Responses id，续接时校验归属，403 | §8.15 Responses 存储 | 新系统网关自存 Responses，归属由 `responses` 表的 team 与 owner 校验，不需要加密 id；旧系统签发的 id 一律 404（§11），不存在"未托管 id"放行开关 |
+| responses_id_security | 用加密把 user/team 编进 Responses id，续接时校验归属，403 | §8.15 Responses 存储 | 新系统网关自存 Responses，归属由 `responses` 表的 team 与 owner 校验，不需要加密 id；旧系统签发的 id 一律 404（§11），不存在"未托管 id"放行开关 **P4 用例**：app::responses（visibility_matrix_is_uniform_404、continuation_requires_same_team_and_owner、get_delete_input_items_share_one_visibility_rule）。 |
 | sensitive_data_routing | guardrail 调用 `set_session_routing` 后，同 session 后续请求改写到固定模型；Redis 键按租户隔离，TTL 3600 | §8.20 `Route` 判决 + §8.3 亲和 | `Route` 判决在第 2 步冻结前生效并重新授权；会话钉选存 Redis `aff:{org}:{session}`，TTL 可配 |
 | cache_control_check | 请求 `cache` 字段中的每个控制项须在 key 的 `allowed_cache_controls` 中，否则 403 | §8.5 缓存 + §8.2 授权 | 同语义，403 `cache_control_forbidden` |
 | prompt_cache_prediction | 成功响应后记录 Anthropic prompt cache 前缀观测（指纹、cached_tokens、过期时间），供 `/cost/predict-cache` | §8.3 亲和（`prompt_prefix`）+ §8.23 成本优化 | 观测记录写 Redis（与亲和映射同 slot），由结算后的异步步骤写入，不在请求路径 |
@@ -8384,8 +8423,8 @@ aporia、bedrock、dynamoai、guardrails_ai、lakera、lakera_v2、presidio、hi
 | user_management_event_hooks | 用户创建后写审计、发邀请邮件 | 同上 | 同上 |
 | litellm_skills | pre_call 把 `litellm_skill_*` 展开为 tools + 代码执行工具；post_call 在 sandbox 执行并循环对话 | §8.23 skills + sandbox | 作为 pre_call/post_call 插件，sandbox 执行经 sandbox-runner（§8.10.13）；循环中的每次模型调用独立准入与计费 |
 | mcp_semantic_filter | 嵌入用户问题，按相似度保留 top-k MCP 工具，加响应头 | §8.10 语义工具过滤 | 同语义；embedding 调用作为附属 operation 计费（§8.18.8）；响应头保留 `x-litellm-semantic-filter(-tools)` |
-| managed_files [ENT] | 统一文件 id、归属校验、按 deployment 映射 provider 文件 id、Vertex base64 转换 | §8.18 托管资源 | `managed_resources`；核心（§8.17.2，不受控） |
-| managed_vector_stores [ENT] | 跨 `target_model_names` 的统一 vector store id | §8.18 托管资源 | 同上，核心（§8.17.2，不受控） |
+| managed_files [ENT] | 统一文件 id、归属校验、按 deployment 映射 provider 文件 id、Vertex base64 转换 | §8.18 托管资源 | `managed_resources`；核心（§8.17.2，不受控） **P4 用例**：app::resources::files、app::resources::service。 |
+| managed_vector_stores [ENT] | 跨 `target_model_names` 的统一 vector store id | §8.18 托管资源 | 同上，核心（§8.17.2，不受控） **P4 用例**：app::resources::vector_stores。 |
 
 ##### A.3.3.1 限流器统一（三代 → §8.2）
 
