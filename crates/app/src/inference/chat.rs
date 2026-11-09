@@ -9,6 +9,7 @@ use serde_json::json;
 use serde_json::value::RawValue;
 
 use litellm_domain::router::commit::EventKind;
+use litellm_domain::usage::Usage;
 
 use super::mock_stream::pieces;
 use super::stream::{inject_include_usage, strip_usage_chunk};
@@ -151,6 +152,33 @@ impl CallEndpoint for ChatEndpoint {
         strip_usage_chunk(chunk)
     }
 
+    fn carries_usage(chunk: &chat::Chunk) -> bool {
+        chunk.usage.value().is_some()
+    }
+
+    fn usage_chunk(identity: Option<&Identity>, usage: &Usage) -> Option<chat::Chunk> {
+        let prompt = usage.prompt_total().ok()?;
+        let completion = usage.output_text.checked_add(usage.output_reasoning)?;
+        let details = |count: u64| (count > 0).then_some(count);
+        serde_json::from_value(json!({
+            "id": identity.map(|identity| identity.id.as_str()),
+            "object": "chat.completion.chunk",
+            "created": identity.map(|identity| identity.created),
+            "model": identity.and_then(|identity| identity.model.as_deref()),
+            "choices": [],
+            "usage": {
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": prompt.checked_add(completion)?,
+                "prompt_tokens_details": details(usage.cache_read)
+                    .map(|cached| json!({ "cached_tokens": cached })),
+                "completion_tokens_details": details(usage.output_reasoning)
+                    .map(|reasoning| json!({ "reasoning_tokens": reasoning })),
+            },
+        }))
+        .ok()
+    }
+
     fn delta_facts(chunk: &chat::Chunk) -> DeltaFacts {
         chunk
             .choices
@@ -198,6 +226,7 @@ impl CallEndpoint for ChatEndpoint {
         Some(Identity {
             id: chunk.id.clone()?,
             created: chunk.created?,
+            model: chunk.model.clone(),
         })
     }
 
