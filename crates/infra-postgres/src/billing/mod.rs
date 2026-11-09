@@ -12,8 +12,8 @@
 //! one that locks and moves the operation rows.
 
 mod admit;
-mod arm;
 mod archive;
+mod arm;
 mod async_jobs;
 mod effects;
 mod enqueued;
@@ -41,9 +41,8 @@ use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::async_jobs::NewAsyncJob;
 use litellm_ports::billing::{
     Accrual, AdmissionAlert, AdmissionBatch, AdmitError, Admitted, ArmedTurn, BacklogSnapshot,
-    BillingError,
-    BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope, SettleEffect,
-    SettleOutcome, Settled, SettlementBatch, Suspension,
+    BillingError, BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope,
+    SettleEffect, SettleOutcome, Settled, SettlementBatch, Suspension,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::jobs::LeaderLease;
@@ -203,13 +202,7 @@ impl BillingRepo for PgBillingRepo {
         let span = txn_span!("billing.settle_and_arm_txn");
         let mut n = Statements::default();
         let result = arm::settle_and_arm(
-            &self.pool,
-            &*self.ids,
-            self.cfg,
-            settlement,
-            &next,
-            owner,
-            &mut n,
+            &self.pool, &*self.ids, self.cfg, settlement, &next, owner, &mut n,
         )
         .instrument(span.clone())
         .await;
