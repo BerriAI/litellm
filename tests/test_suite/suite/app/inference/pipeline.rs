@@ -692,13 +692,13 @@ async fn messages_and_completions_endpoints_reach_their_ports() {
             ))
             .await;
         assert!(
-            matches!(bridged, Err(AppError::BridgeUnavailable { .. })),
-            "{bridged:?}"
+            matches!(bridged, Err(AppError::Upstream(_))),
+            "a chat-only deployment serves Messages through a bridge: {bridged:?}"
         );
         assert_eq!(
             rig.stack.in_state("dispatched").await,
             0,
-            "the unusable attempt was abandoned"
+            "the failed attempt was settled"
         );
         rig.close().await;
     })

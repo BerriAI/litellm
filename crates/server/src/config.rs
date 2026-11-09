@@ -4,7 +4,7 @@
 //! secret resolver, which reads backend credentials from the environment (a failure there also
 //! exits 2). Errors name the key path and never echo a value.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -23,6 +23,7 @@ use litellm_app::auth::{AuthConfig, MASTER_KEY_MIN_CHARS};
 use litellm_app::billing::{
     ConfigError as LeaseConfigError, LeaseSettings, RecoveryConfig, validate as validate_lease,
 };
+use litellm_app::bridge::{EffortBudgets, EffortTable};
 use litellm_app::config::ReloadConfig;
 use litellm_app::config::seed::{parse_seed, validate};
 use litellm_app::identity::sso::same_origin_path;
@@ -245,6 +246,8 @@ pub(crate) struct BootstrapConfig {
     pub(crate) passthrough: PassthroughSection,
     #[serde(default)]
     pub(crate) uploads: UploadsSection,
+    #[serde(default)]
+    pub(crate) bridge: BridgeSection,
 }
 
 impl BootstrapConfig {
@@ -2375,4 +2378,42 @@ impl UploadsSection {
 
 fn de_route_reload_seconds<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     bounded(d, 3600, "route_reload_seconds")
+}
+
+/// `[bridge]` (design §7.1, §7.5): how reasoning effort tiers and thinking budgets convert when a
+/// call goes through a protocol bridge. `effort_budgets` are the thinking tokens of
+/// `[minimal, low, medium, high, xhigh]`, positive and non-decreasing; `models` overrides them
+/// per upstream model id. Without the section the reference gateway's tiers apply.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct BridgeSection {
+    #[serde(deserialize_with = "de_default_budgets")]
+    pub(crate) effort_budgets: Option<EffortBudgets>,
+    #[serde(deserialize_with = "de_model_budgets")]
+    pub(crate) models: BTreeMap<String, EffortBudgets>,
+}
+
+impl BridgeSection {
+    pub(crate) fn effort_table(&self) -> EffortTable {
+        EffortTable::new(self.effort_budgets.unwrap_or_default(), self.models.clone())
+    }
+}
+
+fn budgets_of<E: de::Error>(raw: [u32; 5]) -> Result<EffortBudgets, E> {
+    EffortBudgets::new(raw).map_err(E::custom)
+}
+
+fn de_default_budgets<'de, D: Deserializer<'de>>(d: D) -> Result<Option<EffortBudgets>, D::Error> {
+    Option::<[u32; 5]>::deserialize(d)?
+        .map(budgets_of)
+        .transpose()
+}
+
+fn de_model_budgets<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, EffortBudgets>, D::Error> {
+    BTreeMap::<String, [u32; 5]>::deserialize(d)?
+        .into_iter()
+        .map(|(model, raw)| Ok((model, budgets_of(raw)?)))
+        .collect()
 }

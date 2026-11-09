@@ -908,6 +908,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         rng,
         capabilities: Arc::new(capabilities),
         credentials,
+        effort: Arc::new(cfg.bridge.effort_table()),
         responses,
         resources,
         jobs,
