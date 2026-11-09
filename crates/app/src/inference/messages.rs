@@ -46,23 +46,6 @@ impl CallEndpoint for MessagesEndpoint {
         Some(b3::request(req, cx))
     }
 
-    fn tool_call_ids(req: &messages::Request) -> Vec<String> {
-        req.messages
-            .iter()
-            .filter_map(|message| message.parsed_content().ok())
-            .filter_map(|content| match content {
-                Content::Blocks(blocks) => Some(blocks),
-                Content::Text(_) => None,
-            })
-            .flatten()
-            .filter_map(|block| match block {
-                ContentBlock::ToolUse(call) => Some(call.id),
-                ContentBlock::ToolResult(result) => Some(result.tool_use_id),
-                _ => None,
-            })
-            .collect()
-    }
-
     fn from_chat_response(
         resp: chat::Response,
         cx: &ReplyCx<'_>,
