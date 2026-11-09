@@ -674,20 +674,6 @@ impl CallEndpoint for ResponsesEndpoint {
         Some(b5::request(req, cx))
     }
 
-    fn tool_call_ids(req: &Request) -> Vec<String> {
-        match &req.input {
-            Some(Input::Items(items)) => items
-                .iter()
-                .filter_map(|item| match item {
-                    Item::FunctionCall(call) => Some(call.call_id.clone()),
-                    Item::FunctionCallOutput(output) => Some(output.call_id.clone()),
-                    _ => None,
-                })
-                .collect(),
-            Some(Input::Text(_)) | None => Vec::new(),
-        }
-    }
-
     fn from_chat_response(
         resp: chat::Response,
         cx: &ReplyCx<'_>,

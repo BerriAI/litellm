@@ -782,13 +782,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .ok_or(AppError::Internal("the endpoint has no bridge to chat"))?;
         let (converted, report) = converted?;
         report.record(bridge, &*svc.metrics);
-        let ids = crate::bridge::b7::IdRestore::new(
-            E::tool_call_ids(request).iter().map(String::as_str),
-        )?;
         Ok(Some(ChatBridge {
             bridge,
             request: converted,
-            ids,
+            ids: crate::bridge::b7::IdRestore::default(),
             target_model: model,
             caps,
             unsupported: row.params.unsupported_params,

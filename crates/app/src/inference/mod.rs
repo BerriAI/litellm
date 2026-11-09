@@ -216,10 +216,6 @@ pub trait CallEndpoint: Send + Sync + 'static {
     ) -> Option<Result<(litellm_protocol::chat::Request, LossyReport), BridgeError>> {
         None
     }
-    /// The tool call ids of the request, which the response direction maps back.
-    fn tool_call_ids(_req: &Self::Req) -> Vec<String> {
-        Vec::new()
-    }
     /// A chat response as this endpoint's response.
     fn from_chat_response(
         _resp: litellm_protocol::chat::Response,

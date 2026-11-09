@@ -456,3 +456,56 @@ async fn a_deployment_that_needs_an_unserved_bridge_is_still_unavailable() {
     })
     .await;
 }
+
+fn tool_history() -> Value {
+    json!([
+        {"role": "user", "content": "weather?"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "call|1", "name": "weather", "input": {}}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "call|1", "content": "sunny"}
+        ]}
+    ])
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_tool_call_id_survives_a_bridged_round_trip_unchanged() {
+    bounded(async {
+        let rig = open("bridged_tool_ids").await;
+        let history = json!({"messages": tool_history()});
+        let first = messages(&rig, messages_body(true, history.clone()))
+            .await
+            .unwrap();
+        all_frames(stream_of(first.body)).await;
+        let sent = rig.stub.seen.lock().unwrap().clone();
+        let upstream_id =
+            serde_json::to_value(&sent[0].messages[1]).unwrap()["tool_calls"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        assert_eq!(
+            upstream_id, "call|1",
+            "the chat request keeps the client id"
+        );
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            delta(json!({"role": "assistant", "content": ""})),
+            delta(json!({"tool_calls": [{
+                "index": 0, "id": upstream_id, "type": "function",
+                "function": {"name": "weather", "arguments": "{}"}
+            }]})),
+            finish(),
+            Scripted::Usage(reported()),
+        ]);
+        let second = messages(&rig, messages_body(true, history)).await.unwrap();
+        let frames = all_frames(stream_of(second.body)).await;
+        let started = payloads(&frames)
+            .into_iter()
+            .find(|event| event["content_block"]["type"] == "tool_use")
+            .unwrap_or_else(|| panic!("no tool_use block: {frames:?}"));
+        assert_eq!(started["content_block"]["id"], "call|1", "{started}");
+        rig.close().await;
+    })
+    .await;
+}
