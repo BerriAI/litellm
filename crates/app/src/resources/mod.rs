@@ -6,13 +6,13 @@
 //! [`ResourceRefSet`] of a request that was authorized to use them.
 
 pub mod files;
-pub mod reconcile;
 pub mod misc;
+pub mod reconcile;
 mod rewrite;
 mod service;
 pub mod storage_meter;
-pub mod vector_stores;
 pub mod vector_store_api;
+pub mod vector_stores;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,8 +33,8 @@ use crate::error::AppError;
 use crate::secrets::{SealError, TeamSealer};
 pub use reconcile::{DeletionProgress, ManagedResourceReconcile, ReconcileReport};
 pub use rewrite::{IdRewriter, RewriteError};
-pub use service::{Activation, CreateSpec, ManagedResourceService, Provisioned};
 pub(crate) use service::owner_of;
+pub use service::{Activation, CreateSpec, ManagedResourceService, Provisioned};
 
 /// Settings of the managed-resource feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

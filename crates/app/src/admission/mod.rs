@@ -414,7 +414,9 @@ impl AdmissionFailure {
             AdmitError::Effect(EffectError::ParentNotCompleted) => {
                 AdmissionFailure::PreviousResponseNotCompleted
             }
-            AdmitError::Effect(EffectError::BatchInputChanged) => AdmissionFailure::BatchInputChanged,
+            AdmitError::Effect(EffectError::BatchInputChanged) => {
+                AdmissionFailure::BatchInputChanged
+            }
             AdmitError::Effect(EffectError::EnqueuedExceeded { scope, cap }) => {
                 AdmissionFailure::enqueued_exceeded(&scope, cap)
             }
@@ -1233,12 +1235,7 @@ where
 
     /// The ticket of a turn armed by the ledger: dispatched under its lease, which a keeper
     /// renews.
-    fn armed_ticket(
-        &self,
-        pending: Pending,
-        admitted: Admitted,
-        dispatched: Dispatched,
-    ) -> Ticket {
+    fn armed_ticket(&self, pending: Pending, admitted: Admitted, dispatched: Dispatched) -> Ticket {
         let mut ticket = self.ticket_from(pending, admitted.ops, admitted.effects);
         ticket.dispatched = ticket.ops.iter().map(|op| op.id).collect();
         ticket.lease = Some(dispatched.lease);

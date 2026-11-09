@@ -261,7 +261,10 @@ fn group_bound(group: ModelGroupId, input: u64) -> litellm_domain::jobs::bounds:
 #[test]
 fn bounds_digest_ignores_order_and_follows_every_quantity() {
     use litellm_domain::jobs::bounds::bounds_digest;
-    let (a, b) = (ModelGroupId::new(Ulid::new()), ModelGroupId::new(Ulid::new()));
+    let (a, b) = (
+        ModelGroupId::new(Ulid::new()),
+        ModelGroupId::new(Ulid::new()),
+    );
     let rows = [group_bound(a, 10), group_bound(b, 20)];
     let reversed = [group_bound(b, 20), group_bound(a, 10)];
     assert_eq!(bounds_digest(&rows), bounds_digest(&reversed));

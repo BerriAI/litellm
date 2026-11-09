@@ -600,7 +600,10 @@ pub(crate) fn rewritten<T: Referencing + Clone>(
     Ok(copy)
 }
 
-pub(crate) fn pair(parent: &ProviderResourceRef, child: &ProviderResourceRef) -> ProviderResourceRef {
+pub(crate) fn pair(
+    parent: &ProviderResourceRef,
+    child: &ProviderResourceRef,
+) -> ProviderResourceRef {
     ProviderResourceRef::new(format!(
         "{}{PAIR_SEPARATOR}{}",
         parent.expose(),
