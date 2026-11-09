@@ -157,6 +157,8 @@ CREATE TABLE credentials (
   ciphertext bytea NOT NULL, wrapped_dek bytea NOT NULL, kek_id text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  -- P5 Task 16：refresh token 轮换中途失败或 invalid_grant 之后失败关闭，直到重新授权
+  reauth_required boolean NOT NULL DEFAULT false,
   CHECK (owner_user_id IS NULL OR owner_org IS NOT NULL),
   CHECK (credential_kind <> 'workload_identity' OR owner_org IS NULL)
 );
@@ -236,6 +238,19 @@ CREATE TABLE catalog_provider_specs (
   catalog_version_id uuid NOT NULL REFERENCES catalog_versions (id), spec_id text NOT NULL,
   spec_hash text NOT NULL CHECK (spec_hash ~ '^[0-9a-f]{64}$'), content text NOT NULL,
   PRIMARY KEY (catalog_version_id, spec_id)
+);
+-- P5 Task 12：运行时追加 spec 的 attested 证明（§7.4.6），按 spec 内容 hash 一行
+CREATE TABLE provider_spec_attestations (
+  spec_id text NOT NULL, spec_hash bytea NOT NULL CHECK (octet_length(spec_hash) = 32),
+  attested_by uuid NOT NULL REFERENCES users (id), contract_evidence jsonb NOT NULL,
+  attested_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (spec_id, spec_hash)
+);
+-- P5 Task 4：免费额度计数（§6.4 search_free_requests、§8.23.9），只在结算事务内扣减
+CREATE TABLE free_quota_counters (
+  credential_id uuid NOT NULL REFERENCES credentials (id), shared_group text NOT NULL,
+  period_start timestamptz NOT NULL, used bigint NOT NULL CHECK (used >= 0),
+  PRIMARY KEY (credential_id, shared_group, period_start)
 );
 CREATE TABLE price_override_versions (
   revision bigint PRIMARY KEY CHECK (revision >= 0), content jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
@@ -391,6 +406,7 @@ CREATE TABLE spend_events (
   kind text NOT NULL DEFAULT 'usage' CHECK (kind IN ('usage','spend_adjustment')), adjusts_event_id uuid,
   requested_group_id uuid, served_group_id uuid, cache_hit boolean NOT NULL DEFAULT false,
   mock boolean NOT NULL DEFAULT false, routing_decision jsonb,
+  free_units bigint NOT NULL DEFAULT 0 CHECK (free_units >= 0),
   CHECK ((kind = 'spend_adjustment') = (adjusts_event_id IS NOT NULL)),
   PRIMARY KEY (event_at, event_id)
 ) PARTITION BY RANGE (event_at);
