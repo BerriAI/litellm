@@ -253,7 +253,7 @@
 
 ### Task 5c: Messages 与 Responses 经 Chat deployment 的桥接响应接线（用户裁定 2026-11-09，Finding 2）
 
-**状态**：待实现。
+**状态**：已实现（提交 5a5b9f3a9e、ff48b6f0c2）。`app::inference::bridged` 承载响应方向，`CallEndpoint` 增加 `serves_bridge`、`to_chat`、`from_chat_response`、`from_chat_stream`，`[bridge]` 配置段与 `PipelineServices.effort` 接入启动。设计已写回 §7.5.1。
 
 **问题**：P3 Task 40a、40b 只做了桥接器的响应与流方向，流水线仍对"Messages 请求落在 Chat deployment"返回 501（`serving Messages requests with a Chat deployment needs a bridge response direction that is not available yet`）。本任务把响应方向接进 `app::inference` 的非流式与流式路径，覆盖 Messages 经 Chat 与 Responses 经 Chat，非流式与流式，行为测试覆盖请求与响应两个方向。设计写回 §7.5 与 §8.4。
 
@@ -1084,7 +1084,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | §6.4 `search_free_requests` | 免费额度，PG 计数，结算内扣减，`free_units` | 1、4，OD-13、OD-14（方案 A） |
 | §8.7 与 §8.16 FOCUS 导出的团队列（用户裁定 2026-11-09） | `spend_rollups` 的 `org_team` 范围，`scope_id = <org_id>:<team_id>`，每个 operation 一行 | 4b |
 | §8.8 价格覆盖版本在准入时叠加（用户裁定 2026-11-09） | 叠加进快照的目录文档，Task 5 目录拒绝训练价键的收尾 | 5b |
-| §7.5 与 §8.4 桥接响应方向的接线（用户裁定 2026-11-09） | Messages 与 Responses 经 Chat deployment，非流式与流式 | 5c |
+| §7.5 与 §8.4 桥接响应方向的接线（用户裁定 2026-11-09） | Messages 与 Responses 经 Chat deployment，非流式与流式 | 5c（设计 §7.5.1 管道接线条目） |
 | §6.4 `training_cost_per_token` | 覆盖价 | 5（键解析），P4 Task 19（端点），S3、S5（azure、vertex 的 ft） |
 | §6.4 目录字段到计量单位映射（余项） | 价格目录价格键的覆盖 | 2、5 |
 | §7.3.1 盘点口径 | 215 个 provider 与 17 个非 provider | 7（台账 215 行）、附录 B、44 |
