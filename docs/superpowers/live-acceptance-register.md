@@ -164,6 +164,7 @@
 | P8 Task 21b | 合成 span 的六种属性映射器（genai、openinference、langfuse、weave、langtrace、legacy）的属性名取自旧 V2 mapper 源码与厂商公开文档，未经真实后端接收与显示验证（含 langfuse 的 `langfuse.observation.*`、weave 的 `weave.display_name`、langtrace 的 `llm.prompts`）。OTLP 指标（delta sum）未经真实后端接收验证，且 delta 指标在崩溃重投时可能重复计数 | 各后端测试项目 | 每个映射器 1 个接收用例，待核实 |
 | P8 Task 25 | helicone（路径按提供方族选择，key 只放 `Authorization` 头，旧实现还在 `meta` 里放 `Helicone-Auth`，厂商是否仍需要待核实，`Helicone-Request-Id` 作为幂等标识待核实）、lunary、athina（`external_reference_id` 作为事件引用）、promptlayer（key 在请求体，`track-request` 无幂等键）、greenscale（用 tags 携带事件 id）的请求形态取自旧实现，未经真实厂商接收验证 | 各厂商测试项目与 key | 每个驱动 1 个接收用例，待核实 |
 | P8 Task 27 | gcs_bucket、gcs_pubsub、azure_blob、azure_sentinel 的请求形态取自旧实现与厂商文档，未经真实 Google 或 Azure 服务接收验证；`SdkTokens` 对真实服务账号与 AAD 主体的取 token、Azure Storage 的 account key 认证（未实现，需 SharedKey 签名与厂商向量） | GCP 项目与服务账号，Azure 租户、存储账户、数据收集端点 | 每个驱动 1 个接收用例，待核实 |
+| P8 Task 28 | datadog、datadog_metrics、clickhouse、zerobus、supabase、pointfive 的请求形态取自旧实现与厂商文档，未经真实厂商接收验证（含 zerobus 的 OAuth resource 与 authorization_details、REST insert 路径，pointfive 的 upload-url 应答字段，clickhouse 的 insert_deduplication_token 在目标表引擎上的实际去重行为，supabase 的 request_logs 表需含 event_id 唯一列）；zerobus 目标表须与 COLUMNS 完全一致 | 各厂商测试项目，ClickHouse 实例与目标表，Databricks 工作区 | 每个驱动 1 个接收用例，待核实 |
 
 ## 3. 阻塞关系
 
