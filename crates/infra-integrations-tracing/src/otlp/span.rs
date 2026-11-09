@@ -12,6 +12,7 @@ pub enum AttrValue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpanKind {
     Internal,
+    Server,
     Client,
 }
 

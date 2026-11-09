@@ -23,6 +23,8 @@ use url::Url;
 pub mod config;
 pub mod encode;
 pub mod export;
+pub mod mapper;
+pub mod metrics_out;
 pub mod presets;
 pub mod span;
 pub mod span_synth;
@@ -30,6 +32,7 @@ pub mod token;
 
 use config::{OtlpConfig, OtlpProtocol};
 use export::ExporterPool;
+use metrics_out::{aggregate, points as metric_points};
 use presets::{Preset, PresetConfig};
 use span::Span;
 use span_synth::{SynthOptions, synthesize, usage_of};
@@ -83,6 +86,13 @@ impl Parsed {
                 mapper: config.preset().mapper,
                 legacy_span_names: false,
             },
+        }
+    }
+
+    fn metrics_endpoint(&self) -> Option<&Url> {
+        match self {
+            Parsed::Otel(config) => config.metrics_endpoint.as_ref(),
+            Parsed::Preset(_) => None,
         }
     }
 
@@ -270,16 +280,34 @@ impl OtlpDriver {
             .iter()
             .flat_map(|(_, event)| synthesize(event, &opts))
             .collect();
-        match parsed.exchange() {
-            None => {
-                self.post(cx.egress, &parsed, headers, &spans, head, cx.now)
-                    .await
-            }
-            Some(exchange) => {
-                self.post_with_token(cx, &parsed, &headers, &spans, head, exchange)
-                    .await
+        if !spans.is_empty() {
+            match parsed.exchange() {
+                None => {
+                    self.post(cx.egress, &parsed, headers.clone(), &spans, head, cx.now)
+                        .await?
+                }
+                Some(exchange) => {
+                    self.post_with_token(cx, &parsed, &headers, &spans, head, exchange)
+                        .await?
+                }
             }
         }
+        let Some(metrics_endpoint) = parsed.metrics_endpoint() else {
+            return Ok(());
+        };
+        let points = aggregate(
+            consumed
+                .iter()
+                .flat_map(|(_, event)| metric_points(event))
+                .collect(),
+        );
+        if points.is_empty() {
+            return Ok(());
+        }
+        self.pool
+            .exporter(metrics_endpoint, parsed.protocol(), headers)
+            .export_metrics(cx.egress, &points, head.event_id, cx.now)
+            .await
     }
 }
 

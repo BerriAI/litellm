@@ -25,6 +25,9 @@
       ],
       "type": "string"
     },
+    "metrics": {
+      "type": "boolean"
+    },
     "protocol": {
       "enum": [
         "http/protobuf",

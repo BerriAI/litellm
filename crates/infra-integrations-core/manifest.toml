@@ -150,6 +150,9 @@ enum = ["genai", "openinference", "langfuse", "weave", "langtrace", "legacy"]
 [integration.schema.properties.legacy_span_names]
 type = "boolean"
 
+[integration.schema.properties.metrics]
+type = "boolean"
+
 [[integration]]
 id = "s3_v2"
 aliases = ["s3"]
