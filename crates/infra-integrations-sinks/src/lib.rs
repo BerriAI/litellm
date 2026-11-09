@@ -5,16 +5,23 @@
 
 mod aws;
 pub mod azure_storage;
+pub mod clickhouse;
 mod cloud;
 pub mod config;
+pub mod datadog;
+pub mod datadog_metrics;
 pub mod dynamodb;
 pub mod gcs;
 pub mod generic_api;
+pub mod pointfive;
 pub mod presets;
 pub mod pubsub;
+mod rows;
 pub mod s3;
 pub mod sentinel;
 pub mod sqs;
+pub mod supabase;
 mod tokens;
+pub mod zerobus;
 
 pub use tokens::SdkTokens;

@@ -41,6 +41,12 @@ pub enum IntegrationKind {
     Promptlayer,
     Greenscale,
     AzureSentinel,
+    Datadog,
+    DatadogMetrics,
+    Clickhouse,
+    Zerobus,
+    Supabase,
+    Pointfive,
 }
 
 persisted_names!(IntegrationKind, id, {
@@ -80,6 +86,12 @@ persisted_names!(IntegrationKind, id, {
     Promptlayer => "promptlayer",
     Greenscale => "greenscale",
     AzureSentinel => "azure_sentinel",
+    Datadog => "datadog",
+    DatadogMetrics => "datadog_metrics",
+    Clickhouse => "clickhouse",
+    Zerobus => "zerobus",
+    Supabase => "supabase",
+    Pointfive => "pointfive",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -107,7 +119,7 @@ pub enum LegacyTarget {
 }
 
 impl IntegrationKind {
-    pub const ALL: [IntegrationKind; 36] = [
+    pub const ALL: [IntegrationKind; 42] = [
         IntegrationKind::GenericApi,
         IntegrationKind::GcsBucket,
         IntegrationKind::AzureBlob,
@@ -144,6 +156,12 @@ impl IntegrationKind {
         IntegrationKind::Promptlayer,
         IntegrationKind::Greenscale,
         IntegrationKind::AzureSentinel,
+        IntegrationKind::Datadog,
+        IntegrationKind::DatadogMetrics,
+        IntegrationKind::Clickhouse,
+        IntegrationKind::Zerobus,
+        IntegrationKind::Supabase,
+        IntegrationKind::Pointfive,
     ];
 
     /// The kinds a license feature controls.
@@ -191,6 +209,12 @@ impl IntegrationKind {
             IntegrationKind::Promptlayer => &[],
             IntegrationKind::Greenscale => &[],
             IntegrationKind::AzureSentinel => &[],
+            IntegrationKind::Datadog => &[],
+            IntegrationKind::DatadogMetrics => &[],
+            IntegrationKind::Clickhouse => &[],
+            IntegrationKind::Zerobus => &[],
+            IntegrationKind::Supabase => &[],
+            IntegrationKind::Pointfive => &[],
         }
     }
 
@@ -232,6 +256,12 @@ impl IntegrationKind {
             IntegrationKind::Promptlayer => IntegrationFamily::Tracing,
             IntegrationKind::Greenscale => IntegrationFamily::Tracing,
             IntegrationKind::AzureSentinel => IntegrationFamily::Sinks,
+            IntegrationKind::Datadog => IntegrationFamily::Sinks,
+            IntegrationKind::DatadogMetrics => IntegrationFamily::Sinks,
+            IntegrationKind::Clickhouse => IntegrationFamily::Sinks,
+            IntegrationKind::Zerobus => IntegrationFamily::Sinks,
+            IntegrationKind::Supabase => IntegrationFamily::Sinks,
+            IntegrationKind::Pointfive => IntegrationFamily::Sinks,
         }
     }
 
@@ -275,6 +305,12 @@ impl IntegrationKind {
             IntegrationKind::Promptlayer => None,
             IntegrationKind::Greenscale => None,
             IntegrationKind::AzureSentinel => None,
+            IntegrationKind::Datadog => None,
+            IntegrationKind::DatadogMetrics => None,
+            IntegrationKind::Clickhouse => None,
+            IntegrationKind::Zerobus => None,
+            IntegrationKind::Supabase => None,
+            IntegrationKind::Pointfive => None,
         }
     }
 
@@ -316,6 +352,12 @@ impl IntegrationKind {
             IntegrationKind::Promptlayer => DeliveryMode::Event,
             IntegrationKind::Greenscale => DeliveryMode::Event,
             IntegrationKind::AzureSentinel => DeliveryMode::Event,
+            IntegrationKind::Datadog => DeliveryMode::Event,
+            IntegrationKind::DatadogMetrics => DeliveryMode::Event,
+            IntegrationKind::Clickhouse => DeliveryMode::Event,
+            IntegrationKind::Zerobus => DeliveryMode::Event,
+            IntegrationKind::Supabase => DeliveryMode::Event,
+            IntegrationKind::Pointfive => DeliveryMode::Event,
         }
     }
 
@@ -358,6 +400,12 @@ impl IntegrationKind {
             "promptlayer" => Some(IntegrationKind::Promptlayer),
             "greenscale" => Some(IntegrationKind::Greenscale),
             "azure_sentinel" => Some(IntegrationKind::AzureSentinel),
+            "datadog" => Some(IntegrationKind::Datadog),
+            "datadog_metrics" => Some(IntegrationKind::DatadogMetrics),
+            "clickhouse" => Some(IntegrationKind::Clickhouse),
+            "zerobus" => Some(IntegrationKind::Zerobus),
+            "supabase" => Some(IntegrationKind::Supabase),
+            "pointfive" => Some(IntegrationKind::Pointfive),
             _ => None,
         }
     }
@@ -410,9 +458,12 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         "promptlayer" => Some(LegacyTarget::Driver(IntegrationKind::Promptlayer)),
         "greenscale" => Some(LegacyTarget::Driver(IntegrationKind::Greenscale)),
         "azure_sentinel" => Some(LegacyTarget::Driver(IntegrationKind::AzureSentinel)),
-        "clickhouse" | "datadog" | "datadog_metrics" | "pointfive" | "supabase" | "zerobus" => {
-            Some(LegacyTarget::Elsewhere("infra-integrations-sinks"))
-        }
+        "datadog" => Some(LegacyTarget::Driver(IntegrationKind::Datadog)),
+        "datadog_metrics" => Some(LegacyTarget::Driver(IntegrationKind::DatadogMetrics)),
+        "clickhouse" => Some(LegacyTarget::Driver(IntegrationKind::Clickhouse)),
+        "zerobus" => Some(LegacyTarget::Driver(IntegrationKind::Zerobus)),
+        "supabase" => Some(LegacyTarget::Driver(IntegrationKind::Supabase)),
+        "pointfive" => Some(LegacyTarget::Driver(IntegrationKind::Pointfive)),
         "cloudzero"
         | "datadog_cost_management"
         | "focus"

@@ -215,20 +215,20 @@ impl Rig {
     }
 }
 
-fn dated(text: &str, n: u64) -> IntegrationEvent {
+pub(super) fn dated(text: &str, n: u64) -> IntegrationEvent {
     let ms = u64::try_from(text.parse::<jiff::Timestamp>().unwrap().as_millisecond()).unwrap();
     let mut record = usage(n);
     record.event_id = EventId::new(Ulid::from_parts(ms + n, u128::from(n)));
     wrap(EventKind::Usage, record, n)
 }
 
-fn day_batch(count: u64) -> Vec<IntegrationEvent> {
+pub(super) fn day_batch(count: u64) -> Vec<IntegrationEvent> {
     (1..=count)
         .map(|n| dated("2026-11-03T10:00:00Z", n))
         .collect()
 }
 
-fn audit(n: u64) -> IntegrationEvent {
+pub(super) fn audit(n: u64) -> IntegrationEvent {
     let ms = u64::try_from(
         "2026-11-03T11:00:00Z"
             .parse::<jiff::Timestamp>()
@@ -249,14 +249,14 @@ fn audit(n: u64) -> IntegrationEvent {
     }
 }
 
-fn header<'a>(request: &'a Received, name: &str) -> Option<&'a str> {
+pub(super) fn header<'a>(request: &'a Received, name: &str) -> Option<&'a str> {
     request
         .headers
         .get(name)
         .and_then(|value| value.to_str().ok())
 }
 
-fn query_of(request: &Received) -> Vec<(String, String)> {
+pub(super) fn query_of(request: &Received) -> Vec<(String, String)> {
     url::Url::parse(&format!("http://h{}", request.uri))
         .unwrap()
         .query_pairs()
@@ -264,11 +264,11 @@ fn query_of(request: &Received) -> Vec<(String, String)> {
         .collect()
 }
 
-fn path_of(request: &Received) -> &str {
+pub(super) fn path_of(request: &Received) -> &str {
     request.uri.split('?').next().unwrap_or_default()
 }
 
-fn body(request: &Received) -> Value {
+pub(super) fn body(request: &Received) -> Value {
     serde_json::from_slice(&request.body).unwrap()
 }
 

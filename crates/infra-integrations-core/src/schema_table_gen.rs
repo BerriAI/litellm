@@ -3,7 +3,7 @@
 
 use litellm_domain::integrations::IntegrationKind;
 
-pub(crate) const SCHEMAS: [(IntegrationKind, &str); 36] = [
+pub(crate) const SCHEMAS: [(IntegrationKind, &str); 42] = [
     (
         IntegrationKind::GenericApi,
         include_str!("../schemas/generic_api.schema.json"),
@@ -147,5 +147,29 @@ pub(crate) const SCHEMAS: [(IntegrationKind, &str); 36] = [
     (
         IntegrationKind::AzureSentinel,
         include_str!("../schemas/azure_sentinel.schema.json"),
+    ),
+    (
+        IntegrationKind::Datadog,
+        include_str!("../schemas/datadog.schema.json"),
+    ),
+    (
+        IntegrationKind::DatadogMetrics,
+        include_str!("../schemas/datadog_metrics.schema.json"),
+    ),
+    (
+        IntegrationKind::Clickhouse,
+        include_str!("../schemas/clickhouse.schema.json"),
+    ),
+    (
+        IntegrationKind::Zerobus,
+        include_str!("../schemas/zerobus.schema.json"),
+    ),
+    (
+        IntegrationKind::Supabase,
+        include_str!("../schemas/supabase.schema.json"),
+    ),
+    (
+        IntegrationKind::Pointfive,
+        include_str!("../schemas/pointfive.schema.json"),
     ),
 ];

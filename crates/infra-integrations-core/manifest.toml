@@ -1183,3 +1183,175 @@ type = "string"
 
 [integration.schema.properties.client_id]
 type = "string"
+
+[[integration]]
+id = "datadog"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "datadog::DatadogDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "DatadogConfig"
+secrets = ["api_key"]
+batch = { max_events = 1000, max_bytes = "8MiB", max_linger = "5s" }
+legacy_names = ["datadog"]
+legacy_source = "litellm/integrations/datadog/datadog.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.mode]
+type = "string"
+enum = ["api", "agent"]
+
+[integration.schema.properties.service]
+type = "string"
+
+[[integration]]
+id = "datadog_metrics"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "datadog_metrics::DatadogMetricsDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "DatadogMetricsConfig"
+secrets = ["api_key", "app_key"]
+batch = { max_events = 300, max_bytes = "2MiB", max_linger = "10s" }
+legacy_names = ["datadog_metrics"]
+legacy_source = "litellm/integrations/datadog/datadog_metrics.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "clickhouse"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "clickhouse::ClickhouseDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "ClickhouseConfig"
+secrets = ["user", "password"]
+batch = { max_events = 10000, max_bytes = "16MiB", max_linger = "1s" }
+legacy_names = ["clickhouse"]
+legacy_source = "litellm/integrations/clickhouse/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.database]
+type = "string"
+
+[integration.schema.properties.table]
+type = "string"
+
+[[integration]]
+id = "zerobus"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "zerobus::ZerobusDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "ZerobusConfig"
+secrets = ["client_secret"]
+batch = { max_events = 500, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["zerobus"]
+legacy_source = "litellm/integrations/zerobus/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.workspace_url]
+type = "string"
+
+[integration.schema.properties.workspace_id]
+type = "string"
+
+[integration.schema.properties.table_name]
+type = "string"
+
+[integration.schema.properties.client_id]
+type = "string"
+
+[[integration]]
+id = "supabase"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "supabase::SupabaseDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "SupabaseConfig"
+secrets = ["api_key"]
+batch = { max_events = 100, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["supabase"]
+legacy_source = "litellm/integrations/supabase.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.table]
+type = "string"
+
+[[integration]]
+id = "pointfive"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "pointfive::PointfiveDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PointfiveConfig"
+secrets = ["api_key"]
+batch = { max_events = 1000, max_bytes = "16MiB", max_linger = "5m" }
+legacy_names = ["pointfive"]
+legacy_source = "litellm/integrations/pointfive/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"

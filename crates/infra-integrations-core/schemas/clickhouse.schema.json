@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "database": {
+      "type": "string"
+    },
+    "endpoint": {
+      "type": "string"
+    },
+    "table": {
+      "type": "string"
+    }
+  },
+  "title": "ClickhouseConfig",
+  "type": "object"
+}
