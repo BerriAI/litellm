@@ -9,6 +9,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::Timeouts;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_infra_http::{HttpClients, UrlPolicy};
@@ -17,9 +19,9 @@ use litellm_infra_providers_core::form::{Form, read_parts};
 use litellm_infra_providers_core::transport::{PodRoute, Transport};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{
-    Call, Capabilities, Created, DeleteOutcome, DeploymentView, ParamMatrix, ProtocolSet, Provider,
-    ProviderFuture, ProviderId, ProviderResourceRef, ResolvedCredentials, SkillsProvider, Upload,
-    UpstreamError,
+    Call, Capabilities, CostBoundProvider, Created, DeleteOutcome, DeploymentView, FamilyPorts,
+    FrozenRequest, ParamMatrix, ProtocolSet, Provider, ProviderFuture, ProviderId, ProviderPorts,
+    ProviderResourceRef, ResolvedCredentials, SkillsProvider, Upload, UpstreamError,
 };
 use litellm_protocol::skills;
 use url::Url;
@@ -50,6 +52,25 @@ pub struct SkillsAdapter {
 impl SkillsAdapter {
     pub fn new(deps: AnthropicDeps) -> SkillsAdapter {
         SkillsAdapter { deps }
+    }
+
+    /// The families this adapter serves: skills management.
+    pub fn ports(self) -> ProviderPorts {
+        let adapter = Arc::new(self);
+        ProviderPorts {
+            chat: None,
+            messages: None,
+            responses: None,
+            completions: None,
+            embeddings: None,
+            count_tokens: None,
+            models: None,
+            families: FamilyPorts {
+                skills: Some(Arc::clone(&adapter) as Arc<dyn SkillsProvider>),
+                ..FamilyPorts::default()
+            },
+            bound: adapter,
+        }
     }
 
     fn request(
@@ -171,6 +192,20 @@ impl Provider for SkillsAdapter {
 
     fn proven_zero_statuses(&self, _: &DeploymentView<'_>) -> BTreeSet<u16> {
         PROVEN_ZERO.into_iter().collect()
+    }
+}
+
+impl CostBoundProvider for SkillsAdapter {
+    fn bound(
+        &self,
+        _: &DeploymentView<'_>,
+        _: &FrozenRequest,
+        _: &PriceVersion,
+    ) -> Result<UpperBound, Unboundable> {
+        Err(Unboundable {
+            unit: "cost",
+            reason: "protocol_not_served",
+        })
     }
 }
 

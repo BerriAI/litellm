@@ -24,11 +24,14 @@ use litellm_infra_providers_core::form::{FilePart, Form};
 use litellm_infra_providers_core::transport::{PodRoute, Transport};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{
-    Call, CancelAck, Capabilities, Created, DeleteOutcome, DeploymentView, JobPoll, ParamMatrix,
-    PriceLookup, Protocol, ProtocolSet, Provider, ProviderId, ProviderJobRef, ProviderResourceRef,
-    ResolvedCredentials, StreamItem, UpstreamError,
+    AssistantsProvider, AudioProvider, BatchesProvider, Call, CancelAck, Capabilities,
+    ContainersProvider, Created, DeleteOutcome, DeploymentView, EvalsProvider, FamilyPorts,
+    FilesProvider, FineTuningProvider, ImagesProvider, JobPoll, ModerationsProvider, ParamMatrix,
+    PriceLookup, Protocol, ProtocolSet, Provider, ProviderId, ProviderJobRef, ProviderPorts,
+    ProviderResourceRef, ResolvedCredentials, StreamItem, UpstreamError, VectorStoresProvider,
+    VideoProvider,
 };
-use litellm_ports::session::SocketDialer;
+use litellm_ports::session::{RealtimeProvider, SocketDialer};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use url::Url;
@@ -87,6 +90,37 @@ impl OpenAiAdapter {
 
     pub(crate) fn boundary(&self) -> String {
         format!("litellm-{}", self.deps.ids.ulid())
+    }
+
+    /// Every family this adapter serves. Chat, messages, responses, completions and embeddings
+    /// are not served here: a call of those on a deployment of this provider is not routable.
+    pub fn ports(self) -> ProviderPorts {
+        let adapter = Arc::new(self);
+        ProviderPorts {
+            chat: None,
+            messages: None,
+            responses: None,
+            completions: None,
+            embeddings: None,
+            count_tokens: None,
+            models: None,
+            families: FamilyPorts {
+                images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
+                audio: Some(Arc::clone(&adapter) as Arc<dyn AudioProvider>),
+                moderations: Some(Arc::clone(&adapter) as Arc<dyn ModerationsProvider>),
+                video: Some(Arc::clone(&adapter) as Arc<dyn VideoProvider>),
+                realtime: Some(Arc::clone(&adapter) as Arc<dyn RealtimeProvider>),
+                files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),
+                batches: Some(Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
+                fine_tuning: Some(Arc::clone(&adapter) as Arc<dyn FineTuningProvider>),
+                assistants: Some(Arc::clone(&adapter) as Arc<dyn AssistantsProvider>),
+                containers: Some(Arc::clone(&adapter) as Arc<dyn ContainersProvider>),
+                evals: Some(Arc::clone(&adapter) as Arc<dyn EvalsProvider>),
+                vector_stores: Some(Arc::clone(&adapter) as Arc<dyn VectorStoresProvider>),
+                ..FamilyPorts::default()
+            },
+            bound: adapter,
+        }
     }
 }
 

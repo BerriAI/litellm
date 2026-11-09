@@ -521,6 +521,7 @@ fn inbound_cfg(max_body_bytes: usize, max_concurrency: usize) -> InboundConfig {
         max_concurrency,
         data_plane_cors_origins: Vec::new(),
         admin_cors_origins: Vec::new(),
+        body_limit_exemption: litellm_api_http::inbound::BodyLimitExemption::none(),
     }
 }
 

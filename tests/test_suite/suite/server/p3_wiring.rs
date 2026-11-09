@@ -61,12 +61,12 @@ pub(crate) fn test_key() -> String {
 
 struct Answering {
     seen: Mutex<Vec<HeaderMap>>,
-    delay: Duration,
+    pub(crate) delay: Duration,
 }
 
 /// A local OpenAI-compatible endpoint: it records the headers of every call, then answers after
 /// `delay`.
-struct Upstream {
+pub(crate) struct Upstream {
     base: String,
     answering: Arc<Answering>,
     task: JoinHandle<()>,
@@ -111,7 +111,7 @@ impl Upstream {
             .clone()
     }
 
-    async fn wait_for_calls(&self, calls: usize) {
+    pub(crate) async fn wait_for_calls(&self, calls: usize) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while self.headers().len() < calls {
             assert!(
@@ -244,14 +244,14 @@ pub(crate) struct Gateway {
     fx: Fixture,
     ids: FixtureIds,
     key: String,
-    server: ServerProcess,
+    pub(crate) server: ServerProcess,
     pool: PgPool,
 }
 
 /// A [`Gateway`] in front of a local [`Upstream`].
-struct Live {
-    gateway: Gateway,
-    upstream: Upstream,
+pub(crate) struct Live {
+    pub(crate) gateway: Gateway,
+    pub(crate) upstream: Upstream,
 }
 
 impl std::ops::Deref for Live {
@@ -269,10 +269,10 @@ impl std::ops::DerefMut for Live {
 }
 
 /// What differs between the tests of a [`Live`] server.
-struct Setup {
-    delay: Duration,
-    rpm: Option<u64>,
-    tune: fn(&mut toml::Table),
+pub(crate) struct Setup {
+    pub(crate) delay: Duration,
+    pub(crate) rpm: Option<u64>,
+    pub(crate) tune: fn(&mut toml::Table),
 }
 
 impl Default for Setup {
@@ -286,7 +286,7 @@ impl Default for Setup {
 }
 
 impl Live {
-    async fn open(case: &str, setup: Setup) -> Live {
+    pub(crate) async fn open(case: &str, setup: Setup) -> Live {
         let upstream = Upstream::start(setup.delay).await;
         let gateway = Gateway::open(case, &upstream.base, setup.rpm, setup.tune).await;
         Live { gateway, upstream }
@@ -431,7 +431,7 @@ impl Gateway {
         format!("Bearer {}", self.key)
     }
 
-    async fn chat(&self) -> Reply {
+    pub(crate) async fn chat(&self) -> Reply {
         send(
             self.server.port(),
             &post_request(CHAT, Some(&self.key), &[], REQUEST_BODY),
@@ -516,8 +516,8 @@ async fn inference_request_is_served_through_the_real_serve_path() {
     assert_eq!(ready["fields"]["capability_source"], true);
     assert_eq!(
         ready["fields"]["providers"],
-        litellm_infra_providers_compat::BUILTIN_SPECS.len() + 1,
-        "the built-in specs and the native ollama adapter"
+        litellm_infra_providers_compat::BUILTIN_SPECS.len() + 5,
+        "the built-in specs, ollama, openai, azure, gemini and the anthropic skills adapter"
     );
 }
 
