@@ -10,14 +10,14 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::block::{GuardrailBlocked, GuardrailRef};
-use litellm_domain::guardrails::failure::OnFail;
+use litellm_domain::guardrails::failure::{DriverFailure, GuardrailUnavailable, OnFail};
 use litellm_domain::guardrails::input::{Direction, ScanScope};
 use litellm_domain::guardrails::mounts::{FrozenGuardrailSet, FrozenMember};
 use litellm_domain::guardrails::verdict::{AppliedEdits, BlockPresentation, Verdict};
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
 use litellm_ports::plugin::{
-    CallContextView, HookSet, Plugin, PluginError, PluginOutcome, PluginResult, RejectDetail,
-    ResponseView, UnavailableDetail,
+    CallContextView, HookSet, Plugin, PluginOutcome, PluginResult, RejectDetail, ResponseView,
+    UnavailableDetail,
 };
 use litellm_ports::provider::Protocol;
 use std::sync::Arc;
@@ -57,15 +57,45 @@ pub struct GuardrailPlugin {
     route: Mutex<Option<ModelGroupId>>,
 }
 
+/// The refusal for a guardrail that cannot give a verdict. It is a verdict, not a plugin failure,
+/// so the binding's failure mode never turns it into a pass.
+fn unavailable(
+    guardrail: GuardrailId,
+    cause: GuardrailUnavailable,
+    retry_after: Option<Duration>,
+) -> PluginOutcome {
+    PluginOutcome::Reject {
+        status: 503,
+        code: UNAVAILABLE_CODE.to_owned(),
+        message: "a guardrail is unavailable".to_owned(),
+        detail: Some(RejectDetail::GuardrailUnavailable(Box::new(
+            UnavailableDetail {
+                guardrail,
+                cause,
+                retry_after,
+            },
+        ))),
+    }
+}
+
 impl GuardrailPlugin {
     pub fn new(
         runner: Arc<GuardrailRunner>,
         spec: GuardrailPluginSpec,
     ) -> Result<GuardrailPlugin, GuardrailProtocolUnsupported> {
         let view = require_view(spec.protocol)?;
+        Ok(GuardrailPlugin::with_view(runner, spec, view))
+    }
+
+    /// The plugin over a view the caller supplies.
+    pub fn with_view(
+        runner: Arc<GuardrailRunner>,
+        spec: GuardrailPluginSpec,
+        view: Box<dyn GuardrailView>,
+    ) -> GuardrailPlugin {
         let guardrail = spec.member.guardrail;
         let scan = spec.instance.scan.clone();
-        Ok(GuardrailPlugin {
+        GuardrailPlugin {
             id: format!("guardrail:{guardrail}"),
             name: spec.name,
             runner,
@@ -79,19 +109,20 @@ impl GuardrailPlugin {
             streaming: spec.streaming,
             results: Mutex::new(Vec::new()),
             route: Mutex::new(None),
-        })
+        }
     }
 
-    /// The binding the chain runs this plugin under: the instance's `on_unreachable` decides what
-    /// a failure of the plugin itself does, and the hook budget covers every driver attempt.
+    /// The binding the chain runs this plugin under: a failure of the plugin itself is fail-open
+    /// only when the instance is open for both `on_unreachable` and `on_error`, and the hook
+    /// budget covers every driver attempt.
     pub fn binding(self: &Arc<Self>, mode: PluginMode) -> PluginBinding {
         let (failure_mode, timeout) = self.instances.get(&self.guardrail).map_or(
             (FailureMode::FailClosed, BACKSTOP),
             |instance| {
                 let policy = &instance.failure;
-                let failure = match policy.on_unreachable() {
-                    OnFail::Closed => FailureMode::FailClosed,
-                    OnFail::Open => FailureMode::FailOpen,
+                let failure = match (policy.on_unreachable(), policy.on_error()) {
+                    (OnFail::Open, OnFail::Open) => FailureMode::FailOpen,
+                    _ => FailureMode::FailClosed,
                 };
                 let attempts = u32::from(policy.num_retries()) + 1;
                 (
@@ -147,18 +178,11 @@ impl GuardrailPlugin {
 
     fn verdict(&self, mode: Mode, outcome: &RunOutcome) -> Option<PluginOutcome> {
         match &outcome.verdict {
-            Err(refusal) => Some(PluginOutcome::Reject {
-                status: 503,
-                code: UNAVAILABLE_CODE.to_owned(),
-                message: "a guardrail is unavailable".to_owned(),
-                detail: Some(RejectDetail::GuardrailUnavailable(Box::new(
-                    UnavailableDetail {
-                        guardrail: refusal.guardrail,
-                        cause: refusal.error,
-                        retry_after: refusal.retry_after,
-                    },
-                ))),
-            }),
+            Err(refusal) => Some(unavailable(
+                refusal.guardrail,
+                refusal.error,
+                refusal.retry_after,
+            )),
             Ok(Verdict::Block(blocked)) => {
                 let status = match blocked.presentation {
                     BlockPresentation::Error { status } => status.code(),
@@ -195,10 +219,16 @@ impl GuardrailPlugin {
         let Some(edits) = edits else {
             return Ok(PluginOutcome::Continue);
         };
-        self.view.apply(body, edits).map_err(|error| {
-            tracing::error!(guardrail = %self.guardrail, %error, "guardrail edit could not be applied");
-            PluginError::Internal
-        })?;
+        if self.view.apply(body, edits).is_err() {
+            tracing::error!(guardrail = %self.guardrail, "guardrail edit could not be applied");
+            return Ok(unavailable(
+                self.guardrail,
+                GuardrailUnavailable {
+                    cause: DriverFailure::ForcedClosed,
+                },
+                None,
+            ));
+        }
         Ok(PluginOutcome::Modify)
     }
 }

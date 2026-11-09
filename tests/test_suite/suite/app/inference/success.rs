@@ -511,6 +511,29 @@ async fn a_guardrail_post_call_block_is_a_typed_error_still_settled_and_not_cach
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
+async fn a_fail_open_guardrail_whose_edit_cannot_be_applied_never_reaches_upstream() {
+    bounded(async {
+        let mut rig = Rig::open_full(
+            "inf_ok_guardrail_unapplied",
+            Setup::default(),
+            false,
+            vec![crate::app::guardrails::plugin::unapplicable_edit_binding()],
+        )
+        .await;
+        stubbed(&mut rig, "judged").await;
+        let outcome = rig.call(serde_json::json!({"model": "judged", "messages": [{"role": "user", "content": "my secret-token here"}]}), &[]).await;
+        assert!(matches!(outcome, Err(AppError::GuardrailUnavailable { .. })), "{outcome:?}");
+        assert!(
+            rig.stub.seen.lock().unwrap().is_empty(),
+            "the original body was not sent upstream"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn the_price_version_carries_the_snapshots_override_revision() {
     bounded(async {
         let mut rig = Rig::open("inf_overrides", Setup::default()).await;

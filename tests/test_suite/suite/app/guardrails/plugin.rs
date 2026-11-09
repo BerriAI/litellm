@@ -3,20 +3,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_app::guardrails::plugin::{BLOCKED_CODE, GuardrailPlugin, GuardrailPluginSpec};
 use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner};
+use litellm_app::guardrails::view::{ChunkText, GuardrailView, view_for};
 use litellm_app::plugins::{
     DuringScope, FailureMode, PluginBinding, PluginChain, PluginMode, PluginRejection,
     PreCallEffect,
 };
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{DriverFailure, FailurePolicy, OnFail};
-use litellm_domain::guardrails::input::ScanScope;
+use litellm_domain::guardrails::input::{Direction, GuardrailInput, ScanScope};
 use litellm_domain::guardrails::mounts::{FrozenMember, MountSource};
 use litellm_domain::guardrails::verdict::{
-    BlockPresentation, BlockStatus, Blocked, GuardrailEdits, TextEdit, Verdict,
+    AppliedEdits, BlockPresentation, BlockStatus, Blocked, EditError, GuardrailEdits, TextEdit,
+    Verdict,
 };
 use litellm_domain::ids::{ApiKeyId, GuardrailId, ModelGroupId, OrgId, TeamId};
 use litellm_domain::integrations::IntegrationScope;
@@ -486,12 +489,112 @@ fn a_protocol_without_a_view_is_refused_at_construction() {
     assert!(refused.is_err());
 }
 
+/// A chat view whose edits can never be written back.
+struct RefusingView;
+
+impl GuardrailView for RefusingView {
+    fn extract(
+        &self,
+        body: &Value,
+        dir: Direction,
+        scope: &ScanScope,
+        model: ModelGroupId,
+    ) -> GuardrailInput {
+        view_for(Protocol::Chat)
+            .unwrap()
+            .extract(body, dir, scope, model)
+    }
+
+    fn apply(&self, _body: &mut Value, _edits: &AppliedEdits) -> Result<(), EditError> {
+        Err(EditError::ModelChange)
+    }
+
+    fn chunk_text(&self, chunk: &Bytes) -> Option<ChunkText> {
+        view_for(Protocol::Chat).unwrap().chunk_text(chunk)
+    }
+
+    fn rewrite_chunk(&self, chunk: &Bytes, new_delta: &str) -> Result<Bytes, EditError> {
+        view_for(Protocol::Chat)
+            .unwrap()
+            .rewrite_chunk(chunk, new_delta)
+    }
+}
+
+fn build_unapplicable(modes: &[Mode]) -> Built {
+    let open = FailurePolicy::new(OnFail::Open, OnFail::Open, Duration::from_secs(2), 0).unwrap();
+    let (runner, calls) = runner(Behavior::Mask);
+    let plugin = GuardrailPlugin::with_view(
+        runner,
+        spec(modes, open, Protocol::Chat),
+        Box::new(RefusingView),
+    );
+    Built {
+        plugin: Arc::new(plugin),
+        calls,
+    }
+}
+
+#[tokio::test]
+async fn a_pre_call_edit_that_cannot_be_applied_rejects_even_when_the_guardrail_fails_open() {
+    let built = build_unapplicable(&[Mode::PreCall]);
+    let binding = built.plugin.binding(PluginMode::Blocking);
+    assert_eq!(binding.failure_mode, FailureMode::FailOpen);
+    let chain = PluginChain::new(vec![binding], false).unwrap();
+    let original = context();
+    let mut ctx = original.clone();
+    let (status, code, detail) = rejection(chain.pre_call(&mut ctx).await.map(|_| ()));
+    assert_eq!((status, code.as_str()), (503, "guardrail_unavailable"));
+    assert!(matches!(
+        detail,
+        Some(RejectDetail::GuardrailUnavailable(ref unavailable)) if unavailable.guardrail == gid(1)
+    ));
+    assert_eq!(
+        ctx, original,
+        "the unredacted body is not handed on as a result"
+    );
+    assert_eq!(built.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_post_call_edit_that_cannot_be_applied_refuses_the_response_even_when_fail_open() {
+    let built = build_unapplicable(&[Mode::PostCall]);
+    let chain = PluginChain::new(vec![built.plugin.binding(PluginMode::Blocking)], false).unwrap();
+    let (status, _, detail) = rejection(
+        chain
+            .post_call(&context(), answer(&format!("the {SECRET} is out")))
+            .await
+            .map(|_| ()),
+    );
+    assert_eq!(status, 503);
+    assert!(matches!(
+        detail,
+        Some(RejectDetail::GuardrailUnavailable(_))
+    ));
+}
+
+pub(in crate::app) fn unapplicable_edit_binding() -> PluginBinding {
+    build_unapplicable(&[Mode::PreCall])
+        .plugin
+        .binding(PluginMode::Blocking)
+}
+
 #[test]
 fn the_binding_budget_covers_every_driver_attempt_and_on_unreachable_picks_the_failure_mode() {
-    let open = FailurePolicy::new(OnFail::Open, OnFail::Closed, Duration::from_secs(3), 2).unwrap();
+    let open = FailurePolicy::new(OnFail::Open, OnFail::Open, Duration::from_secs(3), 2).unwrap();
     let built = build(Behavior::Allow, &[Mode::PreCall], open);
     let binding = built.plugin.binding(PluginMode::Blocking);
     assert_eq!(binding.failure_mode, FailureMode::FailOpen);
+    for (unreachable, error) in [
+        (OnFail::Open, OnFail::Closed),
+        (OnFail::Closed, OnFail::Open),
+    ] {
+        let mixed = FailurePolicy::new(unreachable, error, Duration::from_secs(3), 0).unwrap();
+        let built = build(Behavior::Allow, &[Mode::PreCall], mixed);
+        assert_eq!(
+            built.plugin.binding(PluginMode::Blocking).failure_mode,
+            FailureMode::FailClosed
+        );
+    }
     assert!(binding.timeout > Duration::from_secs(9));
     assert_eq!(binding.during, DuringScope::PerRequest);
     let closed = build(Behavior::Allow, &[Mode::PreCall], FailurePolicy::default());
