@@ -166,6 +166,7 @@
 | P8 Task 27 | gcs_bucket、gcs_pubsub、azure_blob、azure_sentinel 的请求形态取自旧实现与厂商文档，未经真实 Google 或 Azure 服务接收验证；`SdkTokens` 对真实服务账号与 AAD 主体的取 token、Azure Storage 的 account key 认证（未实现，需 SharedKey 签名与厂商向量） | GCP 项目与服务账号，Azure 租户、存储账户、数据收集端点 | 每个驱动 1 个接收用例，待核实 |
 | P8 Task 28 | datadog、datadog_metrics、clickhouse、zerobus、supabase、pointfive 的请求形态取自旧实现与厂商文档，未经真实厂商接收验证（含 zerobus 的 OAuth resource 与 authorization_details、REST insert 路径，pointfive 的 upload-url 应答字段，clickhouse 的 insert_deduplication_token 在目标表引擎上的实际去重行为，supabase 的 request_logs 表需含 event_id 唯一列）；zerobus 目标表须与 COLUMNS 完全一致 | 各厂商测试项目，ClickHouse 实例与目标表，Databricks 工作区 | 每个驱动 1 个接收用例，待核实 |
 | P8 Task 29 | lago 与 openmeter 的请求形态取自旧实现与厂商文档，未经真实厂商接收验证（含 Lago 对已存在 transaction_id 的 422 `value_already_exist` 应答，文档示例，openmeter 的 CloudEvent 去重与 subject 映射，事件携带的是内部 end_user id，目的地侧需按该 id 建客户） | Lago 与 OpenMeter 测试环境 | 每个驱动 1 个接收用例，待核实 |
+| P8 Task 30 | focus 导出的 FOCUS 列集合（25 列，来自对 FOCUS 1.x 必选列的记忆，未对照规范核实），EffectiveCost、ContractedCost、ListCost 取 BilledCost，S3 SigV4 PUT 与 GCS media 上传的请求形态取自厂商文档，未经真实桶接收验证，parquet 文件未用 DuckDB 或云厂商 FinOps 工具读过 | 真实 S3 与 GCS 桶，FOCUS 规范文本 | 每个存储 1 个上传用例，另需 1 个读取校验，待核实 |
 
 ## 3. 阻塞关系
 
