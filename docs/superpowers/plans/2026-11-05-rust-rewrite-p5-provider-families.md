@@ -233,7 +233,7 @@
 - 范围名 `org_team`，`scope_id = <org_id>:<team_id>`（两段 26 位 ULID，冒号分隔，与现有范围同为 ULID 文本）。每个 operation 在 `org_team` 范围恰好写一行（按日与按月各一行），与现有范围同事务、同一 `rollup_keys`，所以结算路径与补价调整（`pricing.rs` 经同一函数）都自动写入。
 - 无团队的请求：账本里 `billing_operations.team_id` 与 `spend_events.team_id` 都是 `NOT NULL`，team 又必属于一个 org，所以不存在无团队的请求，不需要空团队行。若今后放宽该列，规则是 `scope_id = <org_id>:-`，仍保证一个 operation 一行，org 总额等于各 org_team 行之和。
 - 不变量：一个组织的所有 `org_team` 行之和等于其 `org` 范围行（同周期、同资源、同 provider）。
-- **存量**：本任务不回填。上线前没有生产数据，不需要重建。若有存量，重建只能是 leader 任务按日分区从 `spend_events` 聚合并 `ON CONFLICT DO NOTHING`，需要先问用户（迁移不得改写行，AGENTS 的迁移规则）。
+- **存量（用户裁定 2026-11-09：不回填，不建重建任务）**：项目尚未上线。本变更之前已结算的日子没有 `org_team` 行，所以 FOCUS 导出的团队列对这些日子为空。
 - 消费者：B 轨 P8 Task 30 的 FOCUS 导出读该范围，按 `scope_id` 拆出 org 与 team。
 
 - [x] 测试：`org_team_rollups_add_up_to_the_org_rollup_and_each_equals_its_team`（真实 PG：两个团队三个请求，org_team 行之和等于 org 行，每个 org_team 行等于对应 team 行，月度请求数为 3）。变异 2 个（去掉范围、scope_id 用错）。

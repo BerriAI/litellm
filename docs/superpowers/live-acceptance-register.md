@@ -479,3 +479,9 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | `sdk::{stream_anthropic_parses_events,stream_post_commit_error_anthropic}` | 样本 `replay/anthropic/msg/stream` | Messages 客户端经 Chat deployment（Ollama）现在返回 501 "bridge response direction that is not available yet"，桥接响应方向（Task 40a、40b）尚未接进流水线，所以不能用 FakeOllama 做上游。样本到位且回放驱动建成后验收 |
 | 发现 F-43-1：`include_usage` 的用量块（已关闭） | 无 | 用户裁定在流水线合成一次：客户端要求 usage 而上游只在带外报告时，流水线在 finish 之后、`[DONE]` 之前发一个空 choices 的用量块，数字与账本同源，上游已带用量块时不重复。OpenAI 形上游的真实字节仍待录制核对 |
 | SDK 脚本 `sdk/cases/stream_{openai,anthropic}.mjs` | 同上 | 未在本机执行过（无网络与 Node），首次运行时核对 openai 与 anthropic SDK 对流内 `error` 帧的异常类型，以及 `stream.controller.abort()` 的用法 |
+
+## 26. P5 Task 4b 登记（org_team 汇总范围）
+
+| 事项 | 说明 |
+|---|---|
+| 存量日子无 org_team 行 | 用户裁定（2026-11-09）不回填，也不建重建任务。本变更之前已结算的日子在 `spend_rollups` 没有 `org_team` 行，所以 FOCUS 导出（P8 Task 30）的团队列对这些日子为空。项目未上线，没有受影响的生产数据 |
