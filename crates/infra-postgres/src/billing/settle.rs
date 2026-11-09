@@ -1256,9 +1256,18 @@ pub(crate) struct RollupSource<'a> {
 }
 
 /// The rollup rows of one operation (D22): its key, team, org, project, membership, end user and
-/// every tag, each by UTC day and month of the operation's `event_at`.
+/// every tag, each by UTC day and month of the operation's `event_at`, and its `org_team` row, the
+/// one row of the operation that carries both its organization and its team: its scope id is
+/// `<org_id>:<team_id>`, so the org_team rows of an organization add up to its org row.
 pub(crate) fn rollup_keys(source: &RollupSource<'_>) -> Vec<RollupKey> {
-    let mut scopes: Vec<(&'static str, Uuid)> = vec![("team", source.team), ("org", source.org)];
+    let mut scopes: Vec<(&'static str, String)> = vec![
+        ("team", from_uuid(source.team).to_string()),
+        ("org", from_uuid(source.org).to_string()),
+        (
+            "org_team",
+            format!("{}:{}", from_uuid(source.org), from_uuid(source.team)),
+        ),
+    ];
     for (kind, id) in [
         ("key", source.key),
         ("project", source.project),
@@ -1266,17 +1275,22 @@ pub(crate) fn rollup_keys(source: &RollupSource<'_>) -> Vec<RollupKey> {
         ("end_user", source.end_user),
     ] {
         if let Some(id) = id {
-            scopes.push((kind, id));
+            scopes.push((kind, from_uuid(id).to_string()));
         }
     }
-    scopes.extend(source.tags.iter().map(|id| ("tag", *id)));
+    scopes.extend(
+        source
+            .tags
+            .iter()
+            .map(|id| ("tag", from_uuid(*id).to_string())),
+    );
     scopes
         .into_iter()
         .flat_map(|(scope_type, scope_id)| {
             [("day", BudgetPeriod::Day), ("month", BudgetPeriod::Month)].map(
                 |(period_type, period)| RollupKey {
                     scope_type,
-                    scope_id: from_uuid(scope_id).to_string(),
+                    scope_id: scope_id.clone(),
                     period_type,
                     period_start: period_start(period, source.event_at).to_string(),
                     resource_kind: source.resource_kind.to_owned(),
