@@ -26,11 +26,18 @@ use litellm_protocol::responses::{Input, Item, Request, Response, Status, Stream
 use serde_json::{Number, Value, json};
 use std::sync::Arc;
 
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
+use litellm_protocol::chat;
+
 use super::mock_stream::pieces;
 use super::pipeline::count_texts;
 use super::services::PipelineServices;
 use super::{CallEndpoint, MOCK_TEXT};
 use crate::auth::Principal;
+use crate::bridge::b5;
+use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
+use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::resources::ResourceRefSet;
@@ -654,6 +661,45 @@ impl CallEndpoint for ResponsesEndpoint {
 
     fn model(req: &Request) -> &str {
         &req.model
+    }
+
+    fn serves_bridge(bridge: Bridge) -> bool {
+        bridge == Bridge::B5
+    }
+
+    fn to_chat(
+        req: &Request,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(chat::Request, LossyReport), BridgeError>> {
+        Some(b5::request(req, cx))
+    }
+
+    fn tool_call_ids(req: &Request) -> Vec<String> {
+        match &req.input {
+            Some(Input::Items(items)) => items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::FunctionCall(call) => Some(call.call_id.clone()),
+                    Item::FunctionCallOutput(output) => Some(output.call_id.clone()),
+                    _ => None,
+                })
+                .collect(),
+            Some(Input::Text(_)) | None => Vec::new(),
+        }
+    }
+
+    fn from_chat_response(
+        resp: chat::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Response, LossyReport), ResponseError>> {
+        Some(b5::response(resp, cx))
+    }
+
+    fn from_chat_stream(
+        stream: BoxStream<'static, Result<chat::Chunk, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<StreamEvent>, StreamFault>>> {
+        Some(b5::stream(stream, cx).boxed())
     }
 
     fn max_tokens(req: &Request) -> Option<u64> {

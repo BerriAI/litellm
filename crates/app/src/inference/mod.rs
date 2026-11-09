@@ -5,6 +5,7 @@
 mod attached;
 mod attempt;
 pub mod audio;
+mod bridged;
 mod chat;
 mod compact;
 mod completions;
@@ -38,6 +39,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use futures_util::stream::BoxStream;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::billing::PartialEvidence;
@@ -58,6 +60,8 @@ use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Credentials, Principal, RequestContext};
+use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
+use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 
@@ -197,6 +201,37 @@ pub trait CallEndpoint: Send + Sync + 'static {
     /// The closing chunk that reports `usage` to a client that asked for it, for an upstream that
     /// reported it out of band; `None` for a protocol without such a chunk.
     fn usage_chunk(_identity: Option<&Identity>, _usage: &Usage) -> Option<Self::Chunk> {
+        None
+    }
+
+    /// Whether the router's choice of `bridge` is one this endpoint serves: its request goes to a
+    /// chat deployment as a chat request and the chat response comes back as its own.
+    fn serves_bridge(_bridge: Bridge) -> bool {
+        false
+    }
+    /// The request as a chat request; `None` for an endpoint that has no such bridge.
+    fn to_chat(
+        _req: &Self::Req,
+        _cx: &BridgeCx<'_>,
+    ) -> Option<Result<(litellm_protocol::chat::Request, LossyReport), BridgeError>> {
+        None
+    }
+    /// The tool call ids of the request, which the response direction maps back.
+    fn tool_call_ids(_req: &Self::Req) -> Vec<String> {
+        Vec::new()
+    }
+    /// A chat response as this endpoint's response.
+    fn from_chat_response(
+        _resp: litellm_protocol::chat::Response,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Self::Resp, LossyReport), ResponseError>> {
+        None
+    }
+    /// A chat stream as this endpoint's events.
+    fn from_chat_stream(
+        _stream: BoxStream<'static, Result<litellm_protocol::chat::Chunk, StreamFault>>,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<Self::Chunk>, StreamFault>>> {
         None
     }
 

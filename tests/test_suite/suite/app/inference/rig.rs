@@ -777,6 +777,7 @@ impl Rig {
             rng: Arc::new(Zero),
             capabilities: caps.clone(),
             credentials,
+            effort: Arc::new(litellm_app::bridge::EffortTable::default()),
             responses,
             resources,
             jobs,

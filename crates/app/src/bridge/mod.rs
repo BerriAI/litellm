@@ -129,6 +129,27 @@ pub struct ModelCaps {
     pub web_search: bool,
 }
 
+impl ModelCaps {
+    /// The capabilities the catalog lists for a model (§8.8). A flag the catalog does not list
+    /// counts as not accepted, so a field that needs it is `Unsupported` or `Lossy` rather than
+    /// sent to a model that may refuse it.
+    pub fn of_catalog(caps: &litellm_domain::cost::catalog::Capabilities) -> ModelCaps {
+        let has = |flag: &str| caps.supports.contains(flag);
+        ModelCaps {
+            reasoning: has("reasoning"),
+            structured_output: has("response_schema"),
+            mid_conversation_system: has("system_messages"),
+            image_url_source: has("vision"),
+            logprobs: false,
+            cache_control: has("prompt_caching"),
+            top_k: false,
+            file_input: has("pdf_input"),
+            verbosity: false,
+            web_search: has("web_search"),
+        }
+    }
+}
+
 /// Everything a bridge reads besides the source request.
 #[derive(Debug, Clone, Copy)]
 pub struct BridgeCx<'a> {
