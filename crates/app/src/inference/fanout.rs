@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::ops::Range;
-use std::sync::{Arc, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
@@ -259,12 +259,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         admitted: Admitted,
         end: CallEnd,
     ) -> Result<SettleItem, AppError> {
-        let pricing = self.pricing(
-            f,
-            admitted.event_at,
-            deployment,
-            target.captured.as_deref(),
-        );
+        let pricing = self.pricing(f, admitted.event_at, deployment, target.captured.as_deref());
         let detail = super::settle::llm_detail(
             f.requested.group,
             target.group,
@@ -733,12 +728,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         if frozen.streaming {
             return Err(refused("a batch line cannot stream"));
         }
-        if frozen
-            .meta
-            .as_ref()
-            .is_some_and(|meta| meta.persists() || meta.parent.is_some() || meta.background.is_some())
-        {
-            return Err(refused("a batch line cannot keep or continue a stored response"));
+        if frozen.meta.as_ref().is_some_and(|meta| {
+            meta.persists() || meta.parent.is_some() || meta.background.is_some()
+        }) {
+            return Err(refused(
+                "a batch line cannot keep or continue a stored response",
+            ));
         }
         if !self.parts_for(&frozen, &frozen.requested).is_empty() {
             return Err(refused("a batch line has more inputs than one call takes"));
@@ -840,10 +835,19 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             status: error.status,
             class: error.class,
         });
-        self.report_attempt(&f, &target, Some(in_flight), probe, latency, tokens, failure);
+        self.report_attempt(
+            &f,
+            &target,
+            Some(in_flight),
+            probe,
+            latency,
+            tokens,
+            failure,
+        );
         match outcome {
             Ok(Opened::Complete(response, usage)) => {
-                let item = self.completion_item(&f, admitted, &deployment, target.group, &usage, false)?;
+                let item =
+                    self.completion_item(&f, admitted, &deployment, target.group, &usage, false)?;
                 let body = serde_json::to_value(&response)
                     .map_err(|_| AppError::Internal("a line's response cannot be encoded"))?;
                 Ok(LineEnd {
