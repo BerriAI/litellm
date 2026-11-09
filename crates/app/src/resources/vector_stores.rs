@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures_util::future::BoxFuture;
-use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId, VectorStoreId};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::managed::ownership::{client_visible, visible};
 use litellm_domain::responses::Access;
@@ -828,6 +828,20 @@ impl VectorStores {
             object: Some("vector_store.file.deleted".to_owned()),
             extra: Extra::new(),
         })
+    }
+
+    /// The store a search of `raw` is billed on and the deployment that serves it.
+    pub async fn search_target(
+        &self,
+        principal: &Principal,
+        raw: &str,
+    ) -> Result<(VectorStoreId, DeploymentRow), AppError> {
+        let row = self.store_row(principal, raw).await?;
+        let (_, deployment, _) = self.store_ref(principal, &row).await?;
+        let snapshot = self.resources.snapshot.load();
+        let served = deployment_row(&snapshot, row.owner.org, deployment)
+            .ok_or(AppError::Internal("a bound deployment is not configured"))?;
+        Ok((VectorStoreId::new(row.internal_id), served.clone()))
     }
 
     /// Searches the store. The query and filters go to the provider in the request body, and the

@@ -1,16 +1,33 @@
 //! The vector store use cases as the HTTP surface calls them: the answers as JSON, counted in the
-//! request rate of the caller's scopes (rpm only, nothing is reserved or billed here).
+//! request rate of the caller's scopes (rpm only, nothing is reserved or billed here), except a
+//! search.
 //!
-//! A search is a Call of the vector store, which has no model of its own. It is admitted and
-//! counted like the other managed reads; its query units are metered where the Call pipeline
-//! takes calls without a model (design §8.18.3 A, vector store search).
+//! A search is a Call of the vector store, which has no model of its own. It is admitted with an
+//! operation priced from the catalog entry of the deployment serving the store: one query per
+//! query string plus the query text bytes as the embedding input bound, settled on that estimate
+//! (design §8.18.3 A, vector store search).
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
+use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::models::Resolution;
-use litellm_domain::ids::ModelGroupId;
+use litellm_domain::billing::{
+    CallEnd, ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin,
+};
+use litellm_domain::cost::apply::PricingContext;
+use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
+use litellm_domain::ids::{ModelGroupId, RequestId, VectorStoreId};
+use litellm_domain::money::Quantity;
+use litellm_domain::ratelimit::InputTokens;
+use litellm_domain::resource::{ResourceRef, TargetRef};
 use litellm_domain::router::Timeouts;
+use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
+use litellm_domain::usage::{ServiceUnit, Usage};
+use litellm_ports::billing::OperationKey;
+use litellm_ports::config::DeploymentRow;
+use litellm_ports::provider::upstream_model_of;
 use litellm_protocol::vector_stores::{
     CreateFileRequest, CreateRequest, SearchRequest, UpdateRequest,
 };
@@ -22,12 +39,14 @@ use super::misc::ListQuery;
 use super::vector_stores::{
     VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores, VectorStoresEndpoint,
 };
-use crate::admission::AdmissionShape;
+use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Principal, resolve_requested_model};
+use crate::billing::{Pricing, settle_item_for_end};
+use crate::catalog::lookup;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
-use crate::inference::PipelineServices;
 use crate::inference::count_tokens::counted_in_rate;
+use crate::inference::{PipelineServices, price_version, settle_with_retries, zero_bound};
 use crate::responses::read::Read;
 
 const DEFAULT_LIMIT: u32 = 20;
@@ -65,6 +84,76 @@ fn limit_of(query: &ListQuery) -> u32 {
     query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
 }
 
+/// What a search is billed on: one query per query string, and the bytes of the query text as
+/// the upper bound of the embedding input tokens. `None` for a request whose cost cannot be
+/// bounded, a query that is not text or one the provider rewrites with a model of its own.
+fn search_usage(request: &SearchRequest) -> Option<Usage> {
+    if request.rewrite_query == Some(true) {
+        return None;
+    }
+    let texts: Vec<&str> = match &request.query {
+        Value::String(text) => vec![text.as_str()],
+        Value::Array(items) => items
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    let bytes = texts.iter().try_fold(0_u64, |sum, text| {
+        sum.checked_add(u64::try_from(text.len()).ok()?)
+    })?;
+    let queries = u64::try_from(texts.len()).ok()?.max(1);
+    Some(Usage {
+        input_uncached: bytes,
+        service: BTreeMap::from([(
+            ServiceUnit::SearchQueries { tier: None },
+            Quantity::from_u64(queries),
+        )]),
+        ..Usage::estimated()
+    })
+}
+
+fn search_plan(
+    group: ModelGroupId,
+    deployment: &DeploymentRow,
+    store: VectorStoreId,
+    key: OperationKey,
+    bound: UpperBound,
+    unboundable: Option<Unboundable>,
+) -> CallPlan {
+    CallPlan {
+        served_group: group,
+        deployment: Some(deployment.id),
+        provider: Some(deployment.provider.clone()),
+        tags: Vec::new(),
+        requested_class: None,
+        end_user: RequestIdentities {
+            header: None,
+            body_user: None,
+            anthropic_user_id: None,
+            safety_identifier: None,
+        },
+        input: InputTokens {
+            uncached: 0,
+            cache_read: 0,
+        },
+        max_output: 0,
+        unboundable,
+        n: 1,
+        ops: vec![PlannedOp {
+            key,
+            role: OperationRole::Primary,
+            parent: None,
+            origin: UsageOrigin::User,
+            resource: ResourceRef::VectorStore(store),
+            contract: SettlementContract::Metered,
+            charge: ChargePolicy::Billable,
+            bound,
+        }],
+        admit_effects: Vec::new(),
+    }
+}
+
 impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
     pub fn over(svc: Arc<PipelineServices<A>>) -> VectorStoreResources<A> {
         let upstream = upstream_of(&svc);
@@ -75,6 +164,13 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
             upstream,
             None,
         );
+        VectorStoreResources::with_stores(svc, stores)
+    }
+
+    pub fn with_stores(
+        svc: Arc<PipelineServices<A>>,
+        stores: VectorStores,
+    ) -> VectorStoreResources<A> {
         VectorStoreResources { svc, stores }
     }
 
@@ -166,10 +262,98 @@ impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
         id: &str,
         body: SearchRequest,
     ) -> Result<Read<Value>, AppError> {
-        self.on_store(p, id, async {
-            json(self.stores.search(p, id, body).await?.response)
-        })
+        let group = self.store_group(p, id).await?;
+        let (store, deployment) = self.stores.search_target(p, id).await?;
+        let usage = search_usage(&body).ok_or(AdmissionFailure::Unboundable(Unboundable {
+            unit: "search_queries",
+            reason: "query_not_boundable",
+        }))?;
+        let svc = &*self.svc;
+        let snapshot = svc.snapshot.load();
+        let price = price_version(&snapshot)?;
+        let entry = snapshot.catalog.as_deref().and_then(|catalog| {
+            lookup(
+                catalog,
+                &deployment.provider,
+                &upstream_model_of(&deployment, None),
+            )
+        });
+        let prices = entry.map(|e| e.lowered.prices.clone()).unwrap_or_default();
+        let adjustments = entry
+            .map(|e| e.lowered.adjustments.clone())
+            .unwrap_or_default();
+        let ctx = PricingContext {
+            at: svc.clock.now(),
+            explicit_cache: false,
+            price_version: price,
+        };
+        let (bound, unboundable) = match price_upper_bound(&prices, &adjustments, &usage, &ctx) {
+            Ok(bound) => (bound, None),
+            Err(reason) => (zero_bound(price), Some(reason)),
+        };
+        let key = OperationKey {
+            request_id: RequestId::from_ulid(svc.ids.ulid()),
+            attempt_index: 0,
+            part_index: 0,
+            slot: Slot::PRIMARY,
+        };
+        let plan = search_plan(group, &deployment, store, key, bound, unboundable);
+        let mut ticket = svc
+            .admission
+            .admit(p, AdmissionShape::VECTOR_STORE_SEARCH, plan)
+            .await?;
+        let ratelimit = ticket.headers().clone();
+        if let Err(failure) = svc.admission.dispatch(&mut ticket, &[key]).await {
+            svc.admission.abandon(ticket).await;
+            return Err(failure.into());
+        }
+        let outcome = self
+            .stores
+            .search(p, id, body)
+            .await
+            .and_then(|found| json(found.response));
+        let (end, usage) = match &outcome {
+            Ok(_) => (CallEnd::CompletedEstimated, usage),
+            Err(AppError::Upstream(failure)) if !failure.sent => {
+                (CallEnd::NotInvoked, Usage::estimated())
+            }
+            Err(_) => (CallEnd::NoEvidence, Usage::estimated()),
+        };
+        let item = ticket.operations().first().and_then(|admitted| {
+            let pricing = Pricing {
+                prices: &prices,
+                adjustments: &adjustments,
+                ctx: PricingContext {
+                    at: admitted.event_at,
+                    explicit_cache: false,
+                    price_version: price,
+                },
+            };
+            let detail = UsageDetail::Service {
+                family: EndpointFamily::VectorStoreSearch,
+                target: TargetRef::VectorStore(store),
+                deployment: Some(deployment.id),
+                provider: deployment.provider.clone(),
+                usage,
+            };
+            settle_item_for_end(admitted.id, end, detail, &pricing)
+                .map_err(|error| {
+                    tracing::error!(event = "vector_store_search_unpriceable", %error);
+                })
+                .ok()
+        });
+        if let Err(error) = settle_with_retries(
+            &*svc.admission,
+            svc.cfg.settle_retries,
+            ticket,
+            item.into_iter().collect(),
+            0,
+        )
         .await
+        {
+            tracing::error!(event = "vector_store_search_settlement_failed", %error);
+        }
+        outcome.map(|body| Read { body, ratelimit })
     }
 
     pub async fn attach(
