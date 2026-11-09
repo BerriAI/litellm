@@ -145,6 +145,7 @@
 - **入口（执行期回写，P3 计划 D1、P-16）**：P3 核心退出（Part A 全部通过）；依赖录制的 P4 验收另需 P3 退出（Part B 在 `LITELLM_TEST_MODE=release` 通过）；R1 中 §8.18.0 的核实结论。P4 中不依赖录制的任务在核心退出后即可开工，P3 的 Part A 已冻结 provider 与桥接接口，P4 依赖的是这些接口而不是 P3 适配器的验收状态。
 - **退出**：§11 表中 Responses（缓存不同 ID、incomplete/failed、旧 id 404、ServiceAccount 续接、非创建者 404）、realtime 回合、background Responses、异步作业、托管资源、embeddings fan-out 行通过；A.2 的 Responses/Realtime、Google 原生、Images/Audio/Video/OCR、Files/Batches/Fine-tuning、vector stores、Assistants/Containers/Evals、utils、Passthrough 能力域验收（provider 覆盖由 P5 补全）。
 - **依赖**：P3（核心退出后，不依赖录制的任务即可开工，见入口）。
+- **执行期回写（P4 核心退出，控制方，2026-11-09）** **[设计方决定]**：P4 代码任务 1 至 28 已提交，任务 29 收尾。**核心退出**成立的范围：四种管道形态、Responses 状态与读写、background 与恢复、托管资源、作业框架与各作业族、passthrough 与其 WebSocket、服务端装配与关停、官方 SDK 的网关侧错误契约、`/utils/*` 三行已验收。**P4 退出（原义）未成立**：依赖真实上游字节的行与用例按 E-LIVE-1 保持"实现中"，缺变量时 skip 并写入 `skipped.tsv`；G3 完整混合负载脚本已写、本机无 `k6` 与 G3 环境未运行，不出结论。欠账清单见 `docs/superpowers/live-acceptance-register.md` 第 8 至 16 节。未做并待用户裁定：provider 内置 passthrough 通配路由、官方 SDK WebSocket 的子协议密钥认证缺口、DEK crypto-shred 延迟任务、`FileCopier`、`gemini_count_tokens_builds_request` 的删除确认。设计回写见设计 §8.18.10，ADR 见 `adr_037_p4_endpoint_families.md`。
 
 - **P0-R 转来（P4）**：视频等异步作业失败时的计费由 deployment 配置 `failed_job_billing = charged|free`（默认 `charged`，§8.18.3 D 表）决定——把该字段加入 deployment 配置 schema（§7.4）并在异步作业 finalize 中按它结算，用例覆盖两种取值。
 
@@ -262,6 +263,7 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | Ollama + 模型 | P3 Task 32、33 起的 e2e 与真实流式用例（D39 对冲败者取消、部分用量结算、探活计费归属、模型发现） | 真实字节的成功路径与流式；`StubChat` 窄例外（E-T21-1）结论的真实回放复核 | 结算与流式控制流只被类型化桩验证 | 提供 Ollama 后跑 Task 32 全部 live 用例并把录制入库 |
 | provider 凭证 | P3 Task 34–44 | 15 个样板 provider 的录制与回放 | 同上 | 用户提供凭证后按 Task 33 流程录制（未在本次决定内，仍待用户提供） |
 | 真实 DNS 域名 | P6 Task 22 的两个 live 用例 | 真实 `TxtResolver` | 解析器超时与真实应答未测 | 提供可写 TXT 的测试域名与 `LITELLM_TEST_DNS_TXT_*` |
+| P4 的真实上游与 G3 | P4 Task 7、9、10、11、17、19、21、22、25、26、28 | Responses、Realtime、Files、Batches、微调、视频、媒体、assistants 族、Gemini 原生与 passthrough 对真实字节的验收；官方 SDK 的 Responses 全流程、文件与 batch 创建、Realtime 回合；G3 完整混合负载（`xtask/bench/g3_hot_account.js`，本机无 `k6`） | 适配器与计费只有单元与类型化桩验证，用量解析与线格式未对真实字节核对；`p4_exit.rs` 另有六个名字未写（验证欠账） | 提供各 provider 的凭证变量并在 `release` 模式通过 `e2e::p4_*_live`、`e2e::p4_sdk_live`、`e2e::p4_exit` 的 live 用例，用户在 adr_007 第 2 节环境运行 G3；清单见 live 登记第 8 至 16 节 |
 
 执行规则：① 依赖上述环境的任务正常实现，不得因环境缺失而停工或降低实现标准；② 其 live 用例必须真实编写（不得用模拟 IdP 或模拟上游替代，也不得删除），环境缺失时跳过；③ 每个这类任务的报告与评审必须列出被跳过的用例名；④ 评审对此类任务按"无 live 验证"加严：只靠静态推演与本地夹具的部分，必须有更多的负向用例与改坏验证；⑤ Task 45 / Task 32（P6）/ P12 回写时，把本表带入验收行（保持"实现中"）。
 
