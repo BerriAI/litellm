@@ -161,6 +161,33 @@ pub struct RunUsage {
     pub extra: Extra,
 }
 
+/// What a run status means to the gateway. A literal outside the list is `Unknown`, never read
+/// as a finished run: settlement waits for a status it recognises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunStage {
+    Active,
+    RequiresAction,
+    Completed,
+    Failed,
+    Cancelled,
+    Expired,
+    Unknown,
+}
+
+impl Run {
+    pub fn stage(&self) -> RunStage {
+        match self.status.as_str() {
+            "queued" | "in_progress" | "cancelling" => RunStage::Active,
+            "requires_action" => RunStage::RequiresAction,
+            "completed" | "incomplete" => RunStage::Completed,
+            "failed" => RunStage::Failed,
+            "cancelled" | "canceled" => RunStage::Cancelled,
+            "expired" => RunStage::Expired,
+            _ => RunStage::Unknown,
+        }
+    }
+}
+
 /// `POST /v1/threads/{id}/runs/{run}/submit_tool_outputs`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubmitToolOutputsRequest {
@@ -169,4 +196,48 @@ pub struct SubmitToolOutputsRequest {
     pub stream: Option<bool>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// `POST /v1/assistants/{id}`. The gateway forwards only these fields: an unknown one is
+/// refused, never passed on (`model` is fixed at creation, the assistant lives on one
+/// deployment).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateAssistantRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_resources: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<Value>,
+}
+
+/// `POST /v1/threads/{id}`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateThreadRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_resources: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+/// `POST /v1/threads/{id}/messages/{message}`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateMessageRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
 }

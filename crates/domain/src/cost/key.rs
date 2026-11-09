@@ -188,6 +188,7 @@ fn fixed_meter(base: &str) -> Option<Meter> {
         "computer_use_output_cost_per_1k_tokens" => Meter::Feature(Feature::ComputerUseTokenOut),
         "input_dbu_cost_per_token" => Meter::Feature(Feature::DbuTokenIn),
         "output_dbu_cost_per_token" => Meter::Feature(Feature::DbuTokenOut),
+        "training_cost_per_token" => Meter::Feature(Feature::TrainingToken),
         "file_search_cost_per_gb_per_day" => Meter::Storage(StorageKind::FileSearch),
         "vector_store_cost_per_gb_per_day" => Meter::Storage(StorageKind::VectorStore),
         _ => return None,

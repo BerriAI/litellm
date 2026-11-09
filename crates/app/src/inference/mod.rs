@@ -2,8 +2,11 @@
 //! non-streaming call from authentication to the settled response, over the services of
 //! [`PipelineServices`]. The endpoint families differ only in their [`CallEndpoint`].
 
+mod attached;
 mod attempt;
+pub mod audio;
 mod chat;
+mod compact;
 mod completions;
 mod continuation;
 mod continuity;
@@ -11,15 +14,24 @@ pub mod controls;
 pub mod count_tokens;
 mod embeddings;
 mod fanout;
+mod gemini_native;
 mod hedge;
+pub mod images;
+mod interactions;
+pub mod media;
+mod media_gate;
 mod messages;
 mod mock_stream;
 pub mod models;
+pub mod moderations;
+pub mod ocr;
 mod pipeline;
+pub mod rerank;
 mod responses;
 mod services;
 mod settle;
 mod stream;
+pub mod utils;
 
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -28,13 +40,15 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
+use litellm_domain::billing::PartialEvidence;
 use litellm_domain::controls::MockControls;
-use litellm_domain::ids::{DeploymentId, RequestId};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::money::Money;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::commit::EventKind;
 use litellm_domain::router::continuation::DeltaFacts;
 use litellm_domain::router::policy::DeploymentParams;
+use litellm_domain::usage::Usage;
 use litellm_ports::billing::{AdmitEffect, SettleEffect};
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, ClientHeaders, FrozenBody, Protocol, ProviderPorts,
@@ -47,17 +61,32 @@ use crate::auth::{Credentials, Principal, RequestContext};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 
+pub use attached::{
+    AttachedCall, AttachedDraft, AttachedError, AttachedItem, AttachedPlan, AttachedRun,
+    AttachedRuntime, NoAttached, Phase, PricedAs, expand,
+};
+pub use audio::{SpeechAudio, SpeechEndpoint, TranscriptionEndpoint, TranslationEndpoint};
 pub use chat::ChatEndpoint;
+pub use compact::CompactEndpoint;
 pub use completions::CompletionsEndpoint;
 pub use continuation::{Carried, Identity, Join, Seam, SeamOutput};
 pub use embeddings::{
     EmbeddingsEndpoint, Never, convert_encoding, effective_batch, merge as merge_embeddings,
     split as split_embeddings,
 };
+pub use fanout::{BatchLinePort, FrozenLine, LineEnd, LineFacts, LineOp, LineResult};
+pub use gemini_native::GenerateContentEndpoint;
+pub use images::{ImageEditEndpoint, ImageGenerationEndpoint, ImageVariationEndpoint};
+pub use interactions::InteractionsEndpoint;
+pub use media::MediaUploads;
 pub use messages::MessagesEndpoint;
+pub use moderations::ModerationsEndpoint;
+pub use ocr::{OcrDocuments, OcrEndpoint};
 pub use pipeline::CallPipeline;
+pub use rerank::RerankEndpoint;
 pub use responses::{
-    Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget, Terminal,
+    ConversationUse, Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget,
+    Terminal,
 };
 pub use services::{
     BoundedCache, CallAdmission, CallCache, CapabilitySource, CredentialResolver, PipelineServices,
@@ -68,7 +97,10 @@ pub use stream::{
     post_commit_error_frames, strip_usage_chunk,
 };
 
-pub(crate) use settle::{completed, failed};
+pub(crate) use interactions::reject_foreign_pointers as reject_interaction_pointers;
+pub(crate) use media_gate::unique_keys;
+pub(crate) use pipeline::{deployment_url, price_version, zero_bound};
+pub(crate) use settle::{OwnedPricing, completed, failed, settle_with_retries};
 
 /// Settings of the call pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +149,12 @@ pub trait CallEndpoint: Send + Sync + 'static {
     const BATCHED: bool = false;
     /// Whether a call generates output tokens, so that an output cap bounds it and is sent with it.
     const GENERATES: bool = true;
+    /// Whether a body that repeats an object key is refused (the media gate must see the one
+    /// document the upstream acts on).
+    const STRICT_BODY: bool = false;
+    /// Whether a cut stream is measured in the endpoint's own units instead of tokens of
+    /// generated text.
+    const UNIT_BILLED: bool = false;
 
     fn model(req: &Self::Req) -> &str;
     fn max_tokens(req: &Self::Req) -> Option<u64>;
@@ -159,15 +197,21 @@ pub trait CallEndpoint: Send + Sync + 'static {
     fn prepare<'a, A: ApiAuthentication + 'static>(
         _svc: &'a PipelineServices<A>,
         _p: &'a Principal,
+        _group: ModelGroupId,
         req: Self::Req,
     ) -> BoxFuture<'a, Result<Prepared<Self::Req>, AppError>> {
         Box::pin(std::future::ready(Ok(Prepared::unchanged(req))))
     }
 
-    /// The writes the admission transaction makes with the reservations (the lock of the parent a
-    /// call continues).
-    fn admit_effects(_meta: &PreparedMeta) -> Vec<AdmitEffect> {
+    /// The writes the admission transaction makes with the reservations of attempt `attempt` (the
+    /// lock of the parent a call continues, the binding of the response it generates).
+    fn admit_effects(_meta: &PreparedMeta, _attempt: u16) -> Vec<AdmitEffect> {
         Vec::new()
+    }
+
+    /// The response a request that runs in the background is answered with once it is admitted.
+    fn queued(_req: &Self::Req, _meta: &PreparedMeta) -> Option<Self::Resp> {
+        None
     }
 
     /// The writes the settlement transaction makes with the ledger items (saving the resource),
@@ -289,6 +333,30 @@ pub trait CallEndpoint: Send + Sync + 'static {
 
     /// A chunk carrying `text` into the stream, for text a finished continuation still held.
     fn text_chunk(_identity: Option<&Identity>, _text: &str) -> Option<Self::Chunk> {
+        None
+    }
+
+    /// How much of its own unit (delivered images) a chunk takes out of the stream, for an
+    /// endpoint that does not bill by tokens of generated text; the sum is the evidence of a cut
+    /// stream.
+    fn forwarded_units(_chunk: &Self::Chunk) -> u64 {
+        0
+    }
+
+    /// What a cut stream settles on, for an endpoint whose units are not tokens. The evidence
+    /// carries the sum of [`CallEndpoint::forwarded_units`] when the endpoint is `UNIT_BILLED`,
+    /// the tokens of the forwarded text otherwise. `None` leaves the token rule of §8.7.1.
+    fn partial_usage(
+        _req: &Self::Req,
+        _evidence: &PartialEvidence,
+        _admitted_prompt: u64,
+    ) -> Option<Usage> {
+        None
+    }
+
+    /// The response as raw bytes with their media type, for an endpoint whose answer is not a
+    /// JSON document (speech).
+    fn raw_body(_resp: &Self::Resp) -> Option<(String, Bytes)> {
         None
     }
 

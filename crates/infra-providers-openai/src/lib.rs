@@ -7,12 +7,30 @@ pub mod azure;
 pub mod chat;
 pub mod responses;
 
+mod assistants;
+mod audio;
+mod batches;
+mod bound;
+mod containers;
+mod evals;
+mod families;
+mod files;
+mod fine_tuning;
+mod images;
+mod moderations;
+mod realtime;
+mod status;
+mod usage;
+mod vector_stores;
+mod video;
+
 use litellm_infra_providers_core::quirks::{
     CompatQuirks, QuirkCx, QuirkError, QuirkRegistry, QuirkReport, UpstreamRequest,
 };
 use litellm_ports::provider::{Protocol, ProtocolSet};
 
 pub use adapter::{AzureOpenAiAdapter, BuildError, OpenAiAdapter};
+pub use families::{Flavor, OpenAiDeps, OpenAiFamilies};
 
 pub const OPENAI_ID: &str = "openai";
 pub const AZURE_ID: &str = "azure";

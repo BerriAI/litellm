@@ -7,10 +7,8 @@
 use http::header::AUTHORIZATION;
 use http::{HeaderMap, HeaderValue};
 use litellm_app::auth::{AuthError, Credentials};
+use litellm_domain::passthrough::headers::{X_API_KEY, X_GOOG_API_KEY, X_LITELLM_API_KEY};
 use litellm_util::secret::SecretValue;
-
-const X_API_KEY: &str = "x-api-key";
-const X_LITELLM_API_KEY: &str = "x-litellm-api-key";
 
 /// The presented credentials, `Authorization` first; `None` when no key header is sent.
 pub fn credentials(headers: &HeaderMap) -> Result<Option<Credentials>, AuthError> {
@@ -26,9 +24,14 @@ pub fn credentials(headers: &HeaderMap) -> Result<Option<Credentials>, AuthError
         .get_all(X_LITELLM_API_KEY)
         .iter()
         .map(|v| plain_token(v).map(Credentials::XLitellmApiKey));
+    let goog_key = headers
+        .get_all(X_GOOG_API_KEY)
+        .iter()
+        .map(|v| plain_token(v).map(Credentials::XGoogApiKey));
     let presented = bearer
         .chain(api_key)
         .chain(litellm_key)
+        .chain(goog_key)
         .collect::<Result<Vec<_>, _>>()?;
     let mut all = presented.into_iter();
     let Some(first) = all.next() else {

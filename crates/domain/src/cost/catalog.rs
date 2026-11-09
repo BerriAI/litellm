@@ -17,6 +17,8 @@ pub const MAX_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 pub struct Capabilities {
     pub provider: Option<String>,
     pub mode: Option<String>,
+    /// The endpoint paths the catalog lists for the model; empty when it lists none.
+    pub supported_endpoints: Vec<String>,
     pub max_input_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub supports: BTreeSet<String>,
@@ -118,6 +120,17 @@ fn capabilities(entry: &Map<String, Value>) -> (Capabilities, Vec<String>) {
     let capabilities = Capabilities {
         provider: text("litellm_provider"),
         mode: text("mode"),
+        supported_endpoints: entry
+            .get("supported_endpoints")
+            .and_then(Value::as_array)
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
         max_input_tokens,
         max_output_tokens,
         supports: entry

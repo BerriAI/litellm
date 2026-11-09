@@ -663,6 +663,7 @@ pub(crate) struct Ask {
     pub(crate) tags: Vec<String>,
     pub(crate) region: Option<String>,
     pub(crate) excluded: BTreeSet<DeploymentId>,
+    pub(crate) resources: litellm_app::resources::ResourceRefSet,
 }
 
 pub(crate) fn ask(group: ModelGroupId) -> Ask {
@@ -682,6 +683,7 @@ pub(crate) fn ask(group: ModelGroupId) -> Ask {
         tags: Vec::new(),
         region: None,
         excluded: BTreeSet::new(),
+        resources: litellm_app::resources::ResourceRefSet::default(),
     }
 }
 
@@ -703,6 +705,7 @@ impl Fx {
                 tags: ask.tags.clone(),
                 region: ask.region.clone(),
                 excluded: &ask.excluded,
+                resources: &ask.resources,
             })
             .await
     }

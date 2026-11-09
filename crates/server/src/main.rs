@@ -7,6 +7,7 @@ mod cli;
 mod config;
 mod hot_reload;
 mod identity_wiring;
+mod p4_wiring;
 mod providers;
 mod signals;
 mod startup;

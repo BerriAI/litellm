@@ -64,6 +64,7 @@ litellm-api-http.workspace = true
 tower.workspace = true
 tracing.workspace = true
 axum.workspace = true
+tokio-tungstenite.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 toml.workspace = true

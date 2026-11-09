@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 //! PostgreSQL adapters: schema verification, identifier and timestamp conversions.
 
+pub mod async_jobs;
+pub mod audit;
 pub mod auth;
 pub mod billing;
 pub mod catalog;
@@ -22,8 +24,10 @@ pub mod listener;
 pub mod logins;
 pub mod models;
 pub mod partitions;
+pub mod passthrough;
 pub mod pools;
 pub mod pricing;
+pub mod resources;
 pub mod responses;
 pub mod revision;
 pub mod schema;

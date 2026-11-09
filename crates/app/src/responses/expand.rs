@@ -30,34 +30,60 @@ pub fn viewer_of(p: &Principal) -> Viewer {
     }
 }
 
-/// The completed parent `viewer` may continue from. Every case the viewer must not tell apart
-/// (not an id of ours, missing, another team or owner, deleted, expired, another protocol) is the
-/// same `PreviousResponseNotFound`; only an authorized viewer of a response that is not completed
-/// learns that (`PreviousResponseNotCompleted`).
+/// What a viewer who may address an id finds there.
+pub(crate) enum Visible {
+    /// A resource row, with the state the viewer sees.
+    Row(Box<ResponseRow>, ResponseState),
+    /// A resource that a call of the viewer is still generating, before it has a row (§8.15).
+    InFlight,
+}
+
+/// The Responses resource `raw_id` names when `viewer` may address it. Every case the viewer must
+/// not tell apart (not an id of ours, missing, another team or owner, deleted, expired, another
+/// protocol) is the same `None`.
+pub(crate) async fn visible(
+    store: &dyn ResponseStore,
+    viewer: &Viewer,
+    raw_id: &str,
+    now: Timestamp,
+) -> Result<Option<Visible>, AppError> {
+    let Ok(id) = ResponseId::from_str(raw_id) else {
+        return Ok(None);
+    };
+    let Some(row) = store.get(&id).await.map_err(store_error)? else {
+        let owner = store.in_flight_owner(&id).await.map_err(store_error)?;
+        return Ok(owner
+            .filter(|owner| can_access(viewer, owner, ResponseState::InProgress) == Access::Granted)
+            .map(|_| Visible::InFlight));
+    };
+    if row.protocol != ResponseProtocol::Responses {
+        return Ok(None);
+    }
+    let state = effective_state(row.status, row.deleted_at, row.expires_at, now);
+    Ok((can_access(viewer, &row.owner, state) == Access::Granted)
+        .then(|| Visible::Row(Box::new(row), state)))
+}
+
+/// The completed parent `viewer` may continue from. Every case the viewer must not tell apart is
+/// the same `PreviousResponseNotFound`; only an authorized viewer of a response that is not
+/// completed learns that (`PreviousResponseNotCompleted`).
 pub async fn find_parent(
     store: &dyn ResponseStore,
     viewer: &Viewer,
     raw_id: &str,
     now: Timestamp,
 ) -> Result<ResponseRow, AppError> {
-    let not_found = || AppError::Admission(AdmissionFailure::PreviousResponseNotFound);
-    let id = ResponseId::from_str(raw_id).map_err(|_| not_found())?;
-    let row = store
-        .get(&id)
-        .await
-        .map_err(store_error)?
-        .filter(|row| row.protocol == ResponseProtocol::Responses)
-        .ok_or_else(not_found)?;
-    let state = effective_state(row.status, row.deleted_at, row.expires_at, now);
-    if can_access(viewer, &row.owner, state) == Access::NotFound {
-        return Err(not_found());
-    }
-    if state != ResponseState::Completed {
-        return Err(AppError::Admission(
+    let found = visible(store, viewer, raw_id, now)
+        .await?
+        .ok_or(AppError::Admission(
+            AdmissionFailure::PreviousResponseNotFound,
+        ))?;
+    match found {
+        Visible::Row(row, ResponseState::Completed) => Ok(*row),
+        Visible::Row(..) | Visible::InFlight => Err(AppError::Admission(
             AdmissionFailure::PreviousResponseNotCompleted,
-        ));
+        )),
     }
-    Ok(row)
 }
 
 /// The hashes of the history a continuation of `parent` replays: what the parent was given

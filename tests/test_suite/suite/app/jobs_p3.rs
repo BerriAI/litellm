@@ -1155,6 +1155,18 @@ impl BillingRepo for LedgerDown {
         self.inner.dispatch(ops, owner).await
     }
 
+    async fn settle_and_arm(
+        &self,
+        settlement: ledger::SettlementBatch,
+        next: ledger::AdmissionBatch,
+        owner: InstanceId,
+    ) -> Result<ledger::ArmedTurn, ledger::AdmitError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ledger::AdmitError::Persistence("injected".to_owned()));
+        }
+        self.inner.settle_and_arm(settlement, next, owner).await
+    }
+
     async fn settle(
         &self,
         b: ledger::SettlementBatch,
@@ -1172,6 +1184,36 @@ impl BillingRepo for LedgerDown {
         lease: Option<ledger::Lease>,
     ) -> Result<(), ledger::AdmitError> {
         self.inner.rebound(op, new_bound, lease).await
+    }
+
+    async fn accept_async(
+        &self,
+        op: OperationId,
+        job: litellm_ports::async_jobs::NewAsyncJob,
+        lease: ledger::Lease,
+    ) -> Result<litellm_domain::managed::ManagedId, ledger::BillingError> {
+        self.inner.accept_async(op, job, lease).await
+    }
+
+    async fn record_provider_job(
+        &self,
+        op: OperationId,
+        lease: ledger::Lease,
+        sealed: litellm_ports::responses::SealedBytes,
+    ) -> Result<(), ledger::BillingError> {
+        self.inner.record_provider_job(op, lease, sealed).await
+    }
+
+    async fn suspend_async_job(
+        &self,
+        op: OperationId,
+        job: litellm_domain::managed::ManagedId,
+        poll_generation: u64,
+        cause: ledger::Suspension,
+    ) -> Result<(), ledger::BillingError> {
+        self.inner
+            .suspend_async_job(op, job, poll_generation, cause)
+            .await
     }
 
     async fn apply_effects(

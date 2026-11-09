@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH prev AS (SELECT cancel_requested_at FROM async_jobs\n                                  WHERE job_id = $1 AND state IN ('running', 'cancelling')\n                                    FOR UPDATE)\n                   UPDATE async_jobs j\n                      SET cancel_requested_at = COALESCE(j.cancel_requested_at, clock_timestamp()),\n                          next_poll_at = clock_timestamp()\n                     FROM prev WHERE j.job_id = $1\n                RETURNING (prev.cancel_requested_at IS NOT NULL) AS \"already!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "already!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b21e4017337df1ce76fc432f2f9246fe17d2555e9e31c98a604899c588a0dc85"
+}

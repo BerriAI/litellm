@@ -8,7 +8,11 @@
 
 pub mod embeddings;
 pub mod gemini;
+mod live;
+mod native;
 pub mod vertex;
+
+pub use native::{GoogleAdapter, GoogleNativeDeps};
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -500,9 +504,11 @@ fn token_bounds(
                 .ok_or(fail("input_uncached", "overflow"))?;
             Ok((input, 0))
         }
-        FrozenBody::Completions(_) | FrozenBody::Responses(_) => {
-            Err(fail("output_text", "protocol_not_served"))
-        }
+        FrozenBody::Completions(_)
+        | FrozenBody::Responses(_)
+        | FrozenBody::GenerateContent(_)
+        | FrozenBody::Interactions(_)
+        | FrozenBody::Media(_) => Err(fail("output_text", "protocol_not_served")),
     }
 }
 

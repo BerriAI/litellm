@@ -1,6 +1,7 @@
 //! Gateway-level protocol bridges (design §7.5, ADR-002/016): the bridge matrix, target
 //! selection, and per bridge a pure request-direction conversion with its lossy-field report.
 
+pub mod audio_speech;
 pub mod b1;
 pub mod b10;
 pub mod b2;

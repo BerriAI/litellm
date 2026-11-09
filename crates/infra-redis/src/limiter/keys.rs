@@ -82,6 +82,7 @@ pub fn auth_failure_key(space: &KeySpace, scope: &AuthFailureScope) -> String {
         AuthFailureScope::EventLoggingIp(ip) => {
             space.scoped("eventlog", "ip", &ip.to_string(), &[])
         }
+        AuthFailureScope::PassthroughIp(ip) => space.scoped("ptanon", "ip", &ip.to_string(), &[]),
     }
 }
 

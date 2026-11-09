@@ -7,20 +7,25 @@
 
 use litellm_domain::billing::BillingOpState;
 use litellm_ports::billing::{
-    AdmitEffect, AdmitEffectResult, AdmitError, BillingError, EffectError, SettleEffect,
+    AdmitEffect, AdmitEffectResult, AdmitError, AdmittedOp, BillingError, EffectError, SettleEffect,
 };
 use litellm_ports::responses::ResponseRecord;
 use sqlx::{PgPool, Postgres, Transaction};
 
-use super::{Statements, persistence};
+use super::{Statements, async_jobs, enqueued, persistence};
 use crate::ids::to_uuid;
-use crate::responses::{ParentLock, insert_queued, lock_parent, persist_terminal_in};
+use crate::responses::{
+    ParentLock, insert_queued, lock_parent, persist_terminal_in, record_conversation_in,
+};
 use litellm_domain::ids::OperationId;
+use litellm_domain::managed::ManagedId;
 
-/// Runs the admission effects in order; the results are in the same order.
+/// Runs the admission effects in order; the results are in the same order. `admitted` are the
+/// operations of the batch, the ones a `BindResponse` marks.
 pub(super) async fn admit_effects(
     tx: &mut Transaction<'static, Postgres>,
     effects: &[AdmitEffect],
+    admitted: &[AdmittedOp],
     n: &mut Statements,
 ) -> Result<Vec<AdmitEffectResult>, AdmitError> {
     let mut results = Vec::with_capacity(effects.len());
@@ -45,6 +50,26 @@ pub(super) async fn admit_effects(
                     .map_err(|e| AdmitError::Persistence(e.to_string()))?;
                 AdmitEffectResult::QueuedInserted { inserted }
             }
+            AdmitEffect::BindResponse { id } => {
+                let ops: Vec<_> = admitted.iter().map(|op| to_uuid(op.id.ulid())).collect();
+                sqlx::query!(
+                    "UPDATE billing_operations SET response_id = $2 WHERE id = ANY($1)",
+                    &ops,
+                    id.to_string()
+                )
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| AdmitError::Persistence(e.to_string()))?;
+                AdmitEffectResult::Bound
+            }
+            AdmitEffect::VerifyBatchBounds { file, expected } => {
+                enqueued::verify_bounds(tx, file, expected, n).await?;
+                AdmitEffectResult::BoundsVerified
+            }
+            AdmitEffect::ReserveEnqueued { quotas, tokens } => {
+                enqueued::reserve(tx, admitted, quotas, *tokens, n).await?;
+                AdmitEffectResult::EnqueuedReserved
+            }
         };
         results.push(result);
     }
@@ -60,9 +85,63 @@ pub(super) async fn settle_effects(
     for effect in effects {
         match effect {
             SettleEffect::SaveResponse { op, record } => save_response(tx, *op, record, n).await?,
+            SettleEffect::RecordConversation(record) => {
+                n.sent();
+                record_conversation_in(tx, record)
+                    .await
+                    .map_err(persistence)?;
+            }
+            SettleEffect::ActivateResource { op, resource } => {
+                activate_resource(tx, *op, resource, n).await?;
+            }
+            SettleEffect::FinishAsyncJob {
+                op,
+                job,
+                poll_generation,
+                provider_status,
+                derived,
+            } => {
+                async_jobs::finish_job(tx, *op, job, *poll_generation, provider_status, derived, n)
+                    .await?;
+            }
+            SettleEffect::SuspendAsyncJob {
+                op,
+                job,
+                poll_generation,
+                cause,
+            } => {
+                async_jobs::suspend_job(tx, *op, job, *poll_generation, *cause, n).await?;
+            }
+            SettleEffect::ReleaseEnqueued { op } => enqueued::release(tx, *op, n).await?,
         }
     }
     Ok(())
+}
+
+/// Activates `resource` when `op` is a live operation (present and not cancelled) and the
+/// resource still is `creating` with at least `min_bindings` active bindings, all in the
+/// settlement transaction. The version check and the state check are the statement's own
+/// predicates, so a concurrent delete or timeout wins or loses atomically.
+async fn activate_resource(
+    tx: &mut Transaction<'static, Postgres>,
+    op: OperationId,
+    resource: &ManagedId,
+    n: &mut Statements,
+) -> Result<(), BillingError> {
+    n.sent();
+    sqlx::query!(
+        "UPDATE managed_resources r SET state = 'active', version = r.version + 1
+          WHERE r.id = $2 AND r.state = 'creating'
+            AND EXISTS (SELECT 1 FROM billing_operations o WHERE o.id = $1 AND o.state <> 'cancelled')
+            AND (SELECT count(*) FROM managed_resource_bindings b
+                  WHERE b.resource_id = r.id AND b.state = 'active') >= r.min_bindings",
+        to_uuid(op.ulid()),
+        resource.as_str()
+    )
+    .execute(&mut **tx)
+    .await
+    .map(drop)
+    .map_err(persistence)
 }
 
 /// One transaction applying `effects` with no operation transition (`BillingRepo::apply_effects`).
@@ -73,6 +152,16 @@ pub(super) async fn apply(
 ) -> Result<(), BillingError> {
     if effects.is_empty() {
         return Ok(());
+    }
+    if effects.iter().any(|effect| {
+        matches!(
+            effect,
+            SettleEffect::FinishAsyncJob { .. } | SettleEffect::SuspendAsyncJob { .. }
+        )
+    }) {
+        return Err(BillingError::InvalidBatch(
+            "a job effect needs the transition of its operation",
+        ));
     }
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;

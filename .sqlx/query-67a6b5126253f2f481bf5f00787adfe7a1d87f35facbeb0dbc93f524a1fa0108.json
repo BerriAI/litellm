@@ -1,0 +1,58 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT endpoint, model_group_id, line_count, input_token_bound,\n                        output_token_bound, image_units_bound, computed_with\n                   FROM batch_input_bounds WHERE file_id = $1\n                  ORDER BY endpoint, model_group_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "endpoint",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "model_group_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "line_count",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "input_token_bound",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "output_token_bound",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "image_units_bound",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "computed_with",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "67a6b5126253f2f481bf5f00787adfe7a1d87f35facbeb0dbc93f524a1fa0108"
+}

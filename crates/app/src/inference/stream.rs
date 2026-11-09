@@ -37,7 +37,7 @@ use super::pipeline::{CallPipeline, Frozen, Observed, plugin_error};
 use super::settle::{Admitted, failed_item, llm_detail, settle_with_retries, tokens_of};
 use super::{CallEndpoint, CallResponse, ResponseBody};
 use crate::admission::Ticket;
-use crate::billing::{settle_item_mock, settle_item_partial};
+use crate::billing::{settle_item_mock, settle_item_partial_usage};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::plugins::PluginChain;
@@ -216,12 +216,27 @@ pub fn post_commit_error_frames(protocol: Protocol, e: &AppError) -> Vec<Bytes> 
                 },
             }),
         ),
+        Protocol::GenerateContent => {
+            let (code, status) = google_status(fields.kind);
+            (
+                None,
+                json!({ "error": { "code": code, "message": fields.message, "status": status } }),
+            )
+        }
         Protocol::Chat
         | Protocol::TextCompletion
-        | Protocol::GenerateContent
         | Protocol::Interactions
         | Protocol::A2a
-        | Protocol::Embeddings => (
+        | Protocol::Embeddings
+        | Protocol::ImageGeneration
+        | Protocol::ImageEdit
+        | Protocol::ImageVariation
+        | Protocol::Transcription
+        | Protocol::Translation
+        | Protocol::Speech
+        | Protocol::Moderations
+        | Protocol::Rerank
+        | Protocol::Ocr => (
             None,
             json!({
                 "error": {
@@ -239,6 +254,18 @@ pub fn post_commit_error_frames(protocol: Protocol, e: &AppError) -> Vec<Bytes> 
     vec![frame]
 }
 
+/// The HTTP code and canonical status Google's error body carries for an OpenAI error type.
+fn google_status(kind: &str) -> (u16, &'static str) {
+    match kind {
+        "invalid_request_error" => (400, "INVALID_ARGUMENT"),
+        "authentication_error" => (401, "UNAUTHENTICATED"),
+        "permission_error" => (403, "PERMISSION_DENIED"),
+        "not_found_error" => (404, "NOT_FOUND"),
+        "rate_limit_error" => (429, "RESOURCE_EXHAUSTED"),
+        _ => (500, "INTERNAL"),
+    }
+}
+
 struct ErrorFields {
     kind: &'static str,
     messages_kind: &'static str,
@@ -249,7 +276,10 @@ struct ErrorFields {
 impl ErrorFields {
     fn of(e: &AppError) -> ErrorFields {
         match e {
-            AppError::Upstream(error) => ErrorFields::upstream(error),
+            AppError::Upstream(error) => ErrorFields {
+                message: e.client_message(),
+                ..ErrorFields::upstream(error)
+            },
             AppError::Plugin(rejection) => ErrorFields {
                 kind: "invalid_request_error",
                 messages_kind: "invalid_request_error",
@@ -273,6 +303,13 @@ impl ErrorFields {
             | AppError::InvalidRequest { .. }
             | AppError::Admission(_)
             | AppError::ModelNotFound
+            | AppError::NotFound
+            | AppError::ResourceNotReady
+            | AppError::JobNotCancellable
+            | AppError::BackgroundRequiresStore
+            | AppError::BackgroundCapacity
+            | AppError::UnsupportedMediaType
+            | AppError::ConversationNotSupported
             | AppError::ModelUnavailable { .. }
             | AppError::Routing(_)
             | AppError::Cancelled
@@ -336,6 +373,7 @@ pub(super) struct Feed<E: CallEndpoint> {
     client_usage: bool,
     pub(super) usage: Option<Usage>,
     pub(super) text: String,
+    pub(super) units: u64,
     pub(super) observed_input: Option<u64>,
     ended: bool,
 }
@@ -359,6 +397,7 @@ impl<E: CallEndpoint> Feed<E> {
             client_usage,
             usage: None,
             text: String::new(),
+            units: 0,
             observed_input: None,
             ended: false,
         }
@@ -418,9 +457,10 @@ impl<E: CallEndpoint> Feed<E> {
     }
 
     fn account(&mut self, chunks: &[E::Chunk]) {
-        chunks
-            .iter()
-            .for_each(|chunk| E::generated_text(chunk, &mut self.text));
+        chunks.iter().for_each(|chunk| {
+            E::generated_text(chunk, &mut self.text);
+            self.units = self.units.saturating_add(E::forwarded_units(chunk));
+        });
     }
 
     /// Reads the upstream up to the commit point: the chunks that open the client's stream, or
@@ -987,7 +1027,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// Keeps back the closing event of a stream whose Response is stored: it goes out after the
     /// resource has committed, with the settlement.
     fn withhold(run: &mut Run<E>, chunks: Vec<E::Chunk>) -> Vec<E::Chunk> {
-        if !run.f.meta.as_ref().is_some_and(|meta| meta.store.is_some()) {
+        if !run.f.meta.as_ref().is_some_and(|meta| meta.persists()) {
             return chunks;
         }
         let (closing, rest): (Vec<_>, Vec<_>) = chunks
@@ -1017,7 +1057,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 .f
                 .meta
                 .as_ref()
-                .filter(|meta| meta.store.is_some())
+                .filter(|meta| meta.persists())
                 .and_then(|_| E::output_item(&chunk));
             let name = E::event_name(&chunk);
             let data =
@@ -1057,7 +1097,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }
             End::Cut(cut) => cut,
         };
-        let forwarded = self.count_text(std::mem::take(&mut run.feed.text)).await;
+        let forwarded = if E::UNIT_BILLED {
+            run.feed.units
+        } else {
+            self.count_text(std::mem::take(&mut run.feed.text)).await
+        };
         let evidence = |reason| run.feed.evidence(forwarded, reason);
         match cut {
             Cut::Failed(error) => StreamOutcome::UpstreamFailedAfterCommit {
@@ -1201,7 +1245,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             frames: Vec::new(),
             error,
         };
-        let Some(meta) = run.f.meta.clone().filter(|meta| meta.store.is_some()) else {
+        let Some(meta) = run.f.meta.clone().filter(|meta| meta.persists()) else {
             return nothing(None);
         };
         let held = run.held.take();
@@ -1431,12 +1475,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 usage.clone(),
             ),
             Ending::Partial(evidence) => {
-                let usage = partial_usage(evidence, f.input.uncached)
-                    .map_err(|_| AppError::Internal("the partial evidence overflows"))?;
-                let item = settle_item_partial(
+                let usage = match E::partial_usage(&f.req, evidence, f.input.uncached) {
+                    Some(usage) => usage,
+                    None => partial_usage(evidence, f.input.uncached)
+                        .map_err(|_| AppError::Internal("the partial evidence overflows"))?,
+                };
+                let item = settle_item_partial_usage(
                     admitted.op,
                     *evidence,
-                    f.input.uncached,
+                    usage.clone(),
                     detail(usage.clone()),
                     &pricing.view(),
                 )

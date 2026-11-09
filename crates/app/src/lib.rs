@@ -17,11 +17,15 @@ pub mod inference;
 pub mod jobs;
 pub mod license;
 pub mod ops;
+pub mod passthrough;
 pub mod plugins;
 pub mod pricing;
+pub mod resources;
 pub mod responses;
 pub mod router;
 pub mod secrets;
+pub mod session;
+pub mod uploads;
 
 use litellm_ports::clock::{Clock, IdGen, RandomDraw, SecretRng};
 use rand::RngCore;

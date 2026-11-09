@@ -16,7 +16,7 @@ use http::HeaderValue;
 use ipnet::IpNet;
 use jiff::SignedDuration;
 use litellm_api_http::client_ip::TrustedProxies;
-use litellm_api_http::inbound::InboundConfig;
+use litellm_api_http::inbound::{BodyLimitExemption, InboundConfig};
 use litellm_api_http::session::CookieConfig;
 use litellm_app::admission::backlog::BacklogConfig;
 use litellm_app::auth::{AuthConfig, MASTER_KEY_MIN_CHARS};
@@ -27,14 +27,22 @@ use litellm_app::config::ReloadConfig;
 use litellm_app::config::seed::{parse_seed, validate};
 use litellm_app::identity::sso::same_origin_path;
 use litellm_app::inference::{InferenceConfig, LEASE_TTL_BOUND_MULTIPLE, pre_dispatch_bound};
+use litellm_app::jobs::async_jobs::JobsConfig;
 use litellm_app::jobs::{
     DEFAULT_MONTH_MARGIN, DEFAULT_PTU_LOOKBACK_DAYS, DEFAULT_RETENTION_MONTHS, PtuConfigError,
     check_lookback, fence_age,
 };
+use litellm_app::resources::ResourcesConfig;
+use litellm_app::responses::ResponsesConfig;
+use litellm_app::responses::background::BackgroundConfig;
+use litellm_app::session::WsResponsesConfig;
+use litellm_app::uploads::{BodyLimits, UploadRoute};
+use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::controls::rules::Capability;
 use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
 use litellm_domain::keys::RotationPolicy;
 use litellm_domain::secret_ref::{SecretField, SecretRef};
+use litellm_domain::session::limits::SessionLimits;
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
 use litellm_infra_http::{HttpClients, HttpConfig, OrgHostnameTargets, UrlPolicy};
 use litellm_infra_postgres::billing::BillingConfig;
@@ -50,6 +58,7 @@ use litellm_infra_telemetry::{LogConfig, build_subscriber};
 use litellm_ports::secrets::KekId;
 use litellm_util::error::value_free_de_message;
 use litellm_util::secret::SecretValue;
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 use sha2::{Digest, Sha256};
@@ -224,6 +233,18 @@ pub(crate) struct BootstrapConfig {
     pub(crate) identity: IdentitySection,
     #[serde(default)]
     pub(crate) providers: ProvidersSection,
+    #[serde(default)]
+    pub(crate) responses: ResponsesSection,
+    #[serde(default)]
+    pub(crate) realtime: RealtimeSection,
+    #[serde(default)]
+    pub(crate) resources: ResourcesSection,
+    #[serde(default)]
+    pub(crate) jobs: JobsSection,
+    #[serde(default)]
+    pub(crate) passthrough: PassthroughSection,
+    #[serde(default)]
+    pub(crate) uploads: UploadsSection,
 }
 
 impl BootstrapConfig {
@@ -302,6 +323,7 @@ impl BootstrapConfig {
         self.billing.check()?;
         self.session.check(self.server.public_base_url())?;
         self.license.check()?;
+        self.uploads.body_limits()?;
         if self.http.record.is_some() {
             return Err(invalid(
                 "http.record",
@@ -638,6 +660,7 @@ impl InboundSection {
             max_concurrency: self.max_concurrency.get(),
             data_plane_cors_origins: origins(&self.data_plane_cors_origins),
             admin_cors_origins: origins(&self.admin_cors_origins),
+            body_limit_exemption: BodyLimitExemption::uploads(),
         }
     }
 }
@@ -1610,6 +1633,31 @@ fn de_opt_http_url<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Url>, D::Er
 }
 
 impl HttpSection {
+    /// The connect timeout of the clients and of the WebSocket dialers.
+    pub(crate) fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+            .unwrap_or_else(|| HttpConfig::default().connect_timeout)
+    }
+
+    /// The URL policy of addresses a client names (OCR documents): public addresses only, never
+    /// the configured internal networks, whatever `[http.egress]` allows gateway-wide
+    /// deployments.
+    pub(crate) fn client_url_policy(&self) -> UrlPolicy {
+        UrlPolicy::public_only()
+    }
+
+    /// The whole-request timeout of the clients.
+    pub(crate) fn request_timeout(&self) -> Duration {
+        self.request_timeout
+            .unwrap_or_else(|| HttpConfig::default().request_timeout)
+    }
+
+    /// A WebSocket connects directly, so a configured proxy makes it refuse gateway-wide targets
+    /// instead of bypassing the proxy.
+    pub(crate) fn proxy_required(&self) -> bool {
+        self.proxy.is_some()
+    }
+
     /// The URL policy of gateway-wide deployments: public addresses plus the configured internal
     /// networks.
     pub(crate) fn global_url_policy(&self) -> UrlPolicy {
@@ -1949,5 +1997,369 @@ impl Default for CacheSection {
             l1_capacity_bytes: NonZeroU64::new(268_435_456).unwrap_or(NonZeroU64::MIN),
             lookup_timeout: Duration::from_millis(200),
         }
+    }
+}
+
+const MAX_BACKGROUND_EXECUTIONS: usize = 100_000;
+const MAX_RETENTION_DAYS: u32 = 3650;
+const MAX_ITEM_GRACE_HOURS: u32 = 24 * 365;
+const MAX_EVENT_BATCH_MS: u64 = 60_000;
+const MAX_EVENT_BATCH_SIZE: usize = 10_000;
+const MAX_SESSION_MINUTES: u64 = 24 * 60;
+const MAX_RESOURCE_CACHE_SECONDS: u64 = 3600;
+const MAX_RECONCILE_MINUTES: u64 = 24 * 60;
+const MAX_POLL_LEASE_MINUTES: u64 = 60;
+const ACL_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn bounded<'de, D, T>(d: D, max: T, name: &'static str) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + PartialOrd + Copy + fmt::Display + Default,
+{
+    let value = T::deserialize(d)?;
+    if value <= T::default() || value > max {
+        return Err(de::Error::custom(format!(
+            "{name} must be between 1 and {max}"
+        )));
+    }
+    Ok(value)
+}
+
+/// `[responses]` (plan Task 27): stored Responses, background execution and the WebSocket
+/// Responses session.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct ResponsesSection {
+    #[serde(deserialize_with = "de_background_executions")]
+    max_background_executions: usize,
+    #[serde(deserialize_with = "de_retention_days")]
+    retention_default_days: u32,
+    #[serde(deserialize_with = "de_item_grace_hours")]
+    item_sweep_grace_hours: u32,
+    #[serde(deserialize_with = "de_ws_session_limit")]
+    ws_session_limit_seconds: u64,
+    #[serde(deserialize_with = "de_event_batch_ms")]
+    background_event_batch_ms: u64,
+    #[serde(deserialize_with = "de_event_batch_size")]
+    background_event_batch_size: usize,
+}
+
+impl Default for ResponsesSection {
+    fn default() -> Self {
+        let defaults = ResponsesConfig::default();
+        ResponsesSection {
+            max_background_executions: defaults.background.max_executions,
+            retention_default_days: 30,
+            item_sweep_grace_hours: 24,
+            ws_session_limit_seconds: 3600,
+            background_event_batch_ms: 250,
+            background_event_batch_size: defaults.background.flush_batch,
+        }
+    }
+}
+
+fn de_background_executions<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    bounded(d, MAX_BACKGROUND_EXECUTIONS, "max_background_executions")
+}
+
+fn de_retention_days<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    bounded(d, MAX_RETENTION_DAYS, "retention_default_days")
+}
+
+fn de_item_grace_hours<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    bounded(d, MAX_ITEM_GRACE_HOURS, "item_sweep_grace_hours")
+}
+
+fn de_event_batch_ms<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    bounded(d, MAX_EVENT_BATCH_MS, "background_event_batch_ms")
+}
+
+fn de_event_batch_size<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    bounded(d, MAX_EVENT_BATCH_SIZE, "background_event_batch_size")
+}
+
+/// The seconds a WebSocket Responses session may last, 60 to 7200 (design §8.15).
+fn de_ws_session_limit<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let seconds = u64::deserialize(d)?;
+    WsResponsesConfig::new(Duration::from_secs(seconds), Duration::from_secs(1))
+        .map(|_| seconds)
+        .ok_or_else(|| de::Error::custom("ws_session_limit_seconds must be between 60 and 7200"))
+}
+
+impl ResponsesSection {
+    pub(crate) fn responses_config(&self) -> ResponsesConfig {
+        let defaults = ResponsesConfig::default();
+        ResponsesConfig {
+            default_retention: SignedDuration::from_hours(
+                i64::from(self.retention_default_days).saturating_mul(24),
+            ),
+            background: BackgroundConfig {
+                max_executions: self.max_background_executions,
+                flush_interval: Duration::from_millis(self.background_event_batch_ms),
+                flush_batch: self.background_event_batch_size,
+                ..defaults.background
+            },
+            ..defaults
+        }
+    }
+
+    /// The idle limit of the session stays at its default; only the total duration is a key.
+    pub(crate) fn ws_responses(&self) -> WsResponsesConfig {
+        WsResponsesConfig::new(
+            Duration::from_secs(self.ws_session_limit_seconds),
+            WS_RESPONSES_IDLE,
+        )
+        .unwrap_or_default()
+    }
+
+    pub(crate) fn item_grace(&self) -> Duration {
+        Duration::from_secs(u64::from(self.item_sweep_grace_hours).saturating_mul(3600))
+    }
+}
+
+const WS_RESPONSES_IDLE: Duration = Duration::from_secs(600);
+
+/// `[realtime]` (plan Task 27, OD-6): the limits of a realtime session. `max_turns = 0` means no
+/// limit.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RealtimeSection {
+    #[serde(deserialize_with = "de_session_minutes")]
+    max_session_minutes: u64,
+    #[serde(deserialize_with = "de_session_minutes")]
+    idle_minutes: u64,
+    #[serde(deserialize_with = "de_session_minutes")]
+    max_turn_window_minutes: u64,
+    max_turns: u32,
+}
+
+impl Default for RealtimeSection {
+    fn default() -> Self {
+        RealtimeSection {
+            max_session_minutes: 60,
+            idle_minutes: 10,
+            max_turn_window_minutes: 5,
+            max_turns: 1000,
+        }
+    }
+}
+
+fn de_session_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    bounded(d, MAX_SESSION_MINUTES, "minutes")
+}
+
+impl RealtimeSection {
+    pub(crate) fn session_limits(&self) -> SessionLimits {
+        let minutes = |m: u64| Duration::from_secs(m.saturating_mul(60));
+        SessionLimits {
+            max_total: minutes(self.max_session_minutes),
+            idle: minutes(self.idle_minutes),
+            max_turns: (self.max_turns != 0).then_some(self.max_turns),
+            max_turn_window: minutes(self.max_turn_window_minutes),
+        }
+    }
+}
+
+/// `[resources]` (plan Task 27): the managed resource cache and the compensation loop.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct ResourcesSection {
+    #[serde(deserialize_with = "de_resource_cache_seconds")]
+    cache_ttl_seconds: u64,
+    #[serde(deserialize_with = "de_reconcile_minutes")]
+    reconcile_interval_minutes: u64,
+    /// The price of one GB of vector store storage for one day, as a decimal string. Without it
+    /// the storage meter has no rate and charges nothing (it logs each resource it could not
+    /// charge).
+    #[serde(deserialize_with = "de_opt_price")]
+    vector_store_gb_day_price: Option<Decimal>,
+}
+
+impl Default for ResourcesSection {
+    fn default() -> Self {
+        ResourcesSection {
+            cache_ttl_seconds: 30,
+            reconcile_interval_minutes: 5,
+            vector_store_gb_day_price: None,
+        }
+    }
+}
+
+fn de_opt_price<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Decimal>, D::Error> {
+    let raw = String::deserialize(d)?;
+    match raw.parse::<Decimal>() {
+        Ok(price) if !price.is_sign_negative() => Ok(Some(price)),
+        _ => Err(de::Error::custom(
+            "must be a non-negative decimal such as \"0.10\"",
+        )),
+    }
+}
+
+fn de_resource_cache_seconds<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    bounded(d, MAX_RESOURCE_CACHE_SECONDS, "cache_ttl_seconds")
+}
+
+fn de_reconcile_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    bounded(d, MAX_RECONCILE_MINUTES, "reconcile_interval_minutes")
+}
+
+impl ResourcesSection {
+    pub(crate) fn vector_store_gb_day_price(&self) -> Option<Decimal> {
+        self.vector_store_gb_day_price
+    }
+
+    pub(crate) fn resources_config(&self) -> ResourcesConfig {
+        ResourcesConfig {
+            cache_ttl: Duration::from_secs(self.cache_ttl_seconds),
+            reconcile_interval: Duration::from_secs(
+                self.reconcile_interval_minutes.saturating_mul(60),
+            ),
+            ..ResourcesConfig::default()
+        }
+    }
+}
+
+/// `[jobs]` (plan Task 27): the asynchronous provider jobs.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct JobsSection {
+    #[serde(deserialize_with = "de_poll_lease_minutes")]
+    poll_lease_minutes: u64,
+}
+
+impl Default for JobsSection {
+    fn default() -> Self {
+        JobsSection {
+            poll_lease_minutes: 2,
+        }
+    }
+}
+
+fn de_poll_lease_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    bounded(d, MAX_POLL_LEASE_MINUTES, "poll_lease_minutes")
+}
+
+impl JobsSection {
+    pub(crate) fn jobs_config(&self) -> JobsConfig {
+        JobsConfig {
+            poll_lease: Duration::from_secs(self.poll_lease_minutes.saturating_mul(60)),
+            ..JobsConfig::default()
+        }
+    }
+}
+
+/// `[passthrough]` (plan Task 27): the HTTP and WebSocket passthrough.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct PassthroughSection {
+    /// A built-in route beats a configured endpoint inside the same wildcard prefix.
+    builtin_routes_first: bool,
+    /// Requests per minute and source address of an endpoint that needs no key.
+    anonymous_per_minute: NonZeroU32,
+}
+
+impl Default for PassthroughSection {
+    fn default() -> Self {
+        PassthroughSection {
+            builtin_routes_first: false,
+            anonymous_per_minute: NonZeroU32::new(60).unwrap_or(NonZeroU32::MIN),
+        }
+    }
+}
+
+impl PassthroughSection {
+    pub(crate) fn builtin_routes_first(&self) -> bool {
+        self.builtin_routes_first
+    }
+
+    pub(crate) fn anonymous_per_minute(&self) -> u64 {
+        u64::from(self.anonymous_per_minute.get())
+    }
+
+    pub(crate) fn acl_cache_ttl(&self) -> Duration {
+        ACL_CACHE_TTL
+    }
+}
+
+/// `[uploads]` (plan Task 27, design §8.18.2): the body limit table. A route listed in
+/// `file_bytes` has that many bytes per file instead of the table's default.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct UploadsSection {
+    #[serde(deserialize_with = "de_duration")]
+    idle_timeout: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    total_timeout: Duration,
+    file_bytes: UploadFileBytes,
+}
+
+impl Default for UploadsSection {
+    fn default() -> Self {
+        let defaults = BodyLimits::default();
+        UploadsSection {
+            idle_timeout: defaults.idle_timeout,
+            total_timeout: defaults.total_timeout,
+            file_bytes: UploadFileBytes::default(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct UploadFileBytes {
+    files_create: Option<NonZeroU64>,
+    files_batch: Option<NonZeroU64>,
+    audio_transcription: Option<NonZeroU64>,
+    audio_translation: Option<NonZeroU64>,
+    image_edit: Option<NonZeroU64>,
+    image_variation: Option<NonZeroU64>,
+    ocr: Option<NonZeroU64>,
+    rag_ingest: Option<NonZeroU64>,
+    videos: Option<NonZeroU64>,
+    container_files: Option<NonZeroU64>,
+    vector_store_files: Option<NonZeroU64>,
+    passthrough: Option<NonZeroU64>,
+}
+
+impl UploadFileBytes {
+    fn routes(&self) -> [(UploadRoute, Option<NonZeroU64>); 12] {
+        [
+            (UploadRoute::FilesCreate, self.files_create),
+            (UploadRoute::FilesBatch, self.files_batch),
+            (UploadRoute::AudioTranscription, self.audio_transcription),
+            (UploadRoute::AudioTranslation, self.audio_translation),
+            (UploadRoute::ImageEdit, self.image_edit),
+            (UploadRoute::ImageVariation, self.image_variation),
+            (UploadRoute::Ocr, self.ocr),
+            (UploadRoute::RagIngest, self.rag_ingest),
+            (UploadRoute::Videos, self.videos),
+            (UploadRoute::ContainerFiles, self.container_files),
+            (UploadRoute::VectorStoreFiles, self.vector_store_files),
+            (UploadRoute::Passthrough, self.passthrough),
+        ]
+    }
+}
+
+impl UploadsSection {
+    /// The table the file said, set as the platform operator the bootstrap file belongs to.
+    pub(crate) fn body_limits(&self) -> Result<BodyLimits, ConfigError> {
+        let operator = Subject {
+            caller: Caller::MasterKey,
+            grants: vec![RoleGrant {
+                role: Role::PlatformAdmin,
+                scope: RoleScope::Platform,
+            }],
+        };
+        let mut limits = BodyLimits::default();
+        limits.idle_timeout = self.idle_timeout;
+        limits.total_timeout = self.total_timeout;
+        for (route, bytes) in self.file_bytes.routes() {
+            if let Some(bytes) = bytes {
+                limits
+                    .set_route(&operator, route, bytes.get())
+                    .map_err(|error| invalid("uploads.file_bytes", error))?;
+            }
+        }
+        Ok(limits)
     }
 }

@@ -34,6 +34,7 @@ rand.workspace = true
 rust_decimal.workspace = true
 url.workspace = true
 ipnet.workspace = true
+http.workspace = true
 litellm-util.workspace = true
 litellm-domain.workspace = true
 litellm-ports.workspace = true

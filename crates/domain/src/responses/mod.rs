@@ -1,5 +1,6 @@
 //! Stored Responses rules (design §8.15): item hashes, viewer access and the team store policy.
 
+pub mod background;
 mod store_policy;
 mod visibility;
 
@@ -10,7 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 pub use store_policy::{StoreMode, StorePolicy, StorePolicyError, effective_store, retention};
-pub use visibility::{Access, Owner, Viewer, can_access, effective_state};
+pub use visibility::{Access, Owner, Viewer, can_access, effective_state, owns_or_administers};
 
 /// Which protocol created a stored resource (`responses.protocol`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

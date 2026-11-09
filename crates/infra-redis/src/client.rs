@@ -2,6 +2,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use redis::{
     AsyncConnectionConfig, Cmd, ErrorKind, RedisFuture, RedisResult, ServerErrorKind, Value,
     aio::{ConnectionLike, MultiplexedConnection},
@@ -276,6 +278,56 @@ impl RedisClient {
         let reply: RedisResult<String> = redis::cmd("PING").query_async(&mut connection).await;
         reply.map_err(|error| self.fail(&error, generation))?;
         Ok(started.elapsed())
+    }
+
+    /// Publishes `message` on `channel` (`PUBLISH`); how many subscribers heard it is not reported.
+    pub async fn publish(&self, channel: &str, message: &[u8]) -> Result<(), RedisError> {
+        let (mut connection, generation) = self.connection()?;
+        let reply: RedisResult<i64> = redis::cmd("PUBLISH")
+            .arg(channel)
+            .arg(message)
+            .query_async(&mut connection)
+            .await;
+        reply
+            .map(drop)
+            .map_err(|error| self.fail(&error, generation))
+    }
+
+    /// The messages published on `channel` from now on, read over a connection of their own (a
+    /// subscribed connection cannot run commands). In cluster mode the first seed node is
+    /// subscribed: classic publish/subscribe reaches every node. The stream ends when the
+    /// connection is lost.
+    pub async fn subscribe(
+        &self,
+        channel: &str,
+    ) -> Result<BoxStream<'static, Vec<u8>>, RedisError> {
+        let config = &self.inner.shared.config;
+        let url = match &config.mode {
+            RedisMode::Single { url } => url,
+            RedisMode::Cluster { urls } => urls.first().ok_or(RedisError::InvalidUrl)?,
+        };
+        let client = redis::Client::open(url.expose()).map_err(|_| RedisError::InvalidUrl)?;
+        let opened = tokio::time::timeout(config.connect_timeout, async {
+            let mut pubsub = client.get_async_pubsub().await?;
+            pubsub.subscribe(channel).await?;
+            Ok::<_, redis::RedisError>(pubsub)
+        })
+        .await
+        .map_err(|_| RedisError::Timeout)?;
+        let pubsub = opened.map_err(|error| {
+            if error.is_io_error() || error.is_connection_refusal() {
+                RedisError::Down
+            } else {
+                RedisError::Command(category(&error).to_owned())
+            }
+        })?;
+        let (sink, messages) = pubsub.split();
+        Ok(messages
+            .map(move |message| {
+                let _connection = &sink;
+                message.get_payload_bytes().to_vec()
+            })
+            .boxed())
     }
 
     /// Id of the connection that serves the next command (`CLIENT ID`).

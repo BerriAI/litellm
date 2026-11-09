@@ -1450,7 +1450,12 @@ impl CohereAdapter {
         let body = match &req.body {
             FrozenBody::Embeddings(_) => return Ok(0),
             FrozenBody::Chat(body) => body,
-            FrozenBody::Messages(_) | FrozenBody::Completions(_) | FrozenBody::Responses(_) => {
+            FrozenBody::Messages(_)
+            | FrozenBody::Completions(_)
+            | FrozenBody::Responses(_)
+            | FrozenBody::GenerateContent(_)
+            | FrozenBody::Interactions(_)
+            | FrozenBody::Media(_) => {
                 return Err(fail("output_text", "protocol_not_served"));
             }
         };
