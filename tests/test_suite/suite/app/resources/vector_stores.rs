@@ -1393,3 +1393,53 @@ async fn the_provider_reported_size_is_what_the_meter_reads() {
     })
     .await;
 }
+
+async fn search_operations(v: &Vs, team: litellm_domain::ids::TeamId) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!" FROM billing_operations
+            WHERE role = 'primary' AND team_id = $1"#,
+        litellm_infra_postgres::ids::to_uuid(team.ulid())
+    )
+    .fetch_one(&v.w.rig.stack.fx.h.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_search_is_a_billable_operation_of_the_owner_and_a_foreign_search_creates_none() {
+    bounded(async {
+        let mut v = vs_world("vs_search_billed", 2, true).await;
+        let owner = v.w.owner().await;
+        let other = v.w.other_team().await;
+        let file = v.file(&owner, "a").await;
+        let store = v.store(&owner, &[&file]).await;
+        let resources = litellm_app::resources::vector_store_api::VectorStoreResources::with_stores(
+            Arc::clone(&v.w.rig.svc),
+            VectorStores::new(
+                Arc::clone(&v.w.rig.svc.resources),
+                Arc::new(VectorStoresEndpoint::new(Arc::clone(&v.upstream))),
+                Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&v.upstream))),
+                Arc::clone(&v.upstream),
+                None,
+            ),
+        );
+        assert_eq!(search_operations(&v, owner.team).await, 0);
+
+        let foreign = resources
+            .search(&other, &store.id, search_req(json!("q")))
+            .await;
+        assert!(matches!(foreign, Err(AppError::NotFound)), "{foreign:?}");
+        assert_eq!(search_operations(&v, owner.team).await, 0);
+        assert_eq!(locked(&v.stub.searches).len(), 0);
+
+        resources
+            .search(&owner, &store.id, search_req(json!(["q1", "q2"])))
+            .await
+            .unwrap();
+        assert_eq!(locked(&v.stub.searches).len(), 1);
+        assert_eq!(search_operations(&v, owner.team).await, 1);
+        v.close().await;
+    })
+    .await;
+}

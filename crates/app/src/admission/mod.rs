@@ -158,6 +158,15 @@ impl AdmissionShape {
         billable: true,
         checks_model_access: true,
     };
+    /// A search of a vector store the caller owns (§8.18.3 A): one request and one operation
+    /// settled on its queries, no tokens and no permit, judged by ownership and not by model.
+    pub const VECTOR_STORE_SEARCH: AdmissionShape = AdmissionShape {
+        counts_rpm: true,
+        counts_tpm: false,
+        counts_concurrency: false,
+        billable: true,
+        checks_model_access: false,
+    };
     /// The read, delete and cancel of a stored resource (§8.15, §4.2 Resource shape): rpm only, no
     /// operation, no model permission check.
     pub const OWNED_READ: AdmissionShape = AdmissionShape {
