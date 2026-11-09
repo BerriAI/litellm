@@ -39,7 +39,6 @@ from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAnnotation,
     ChatCompletionAnnotationURLCitation,
-    ChatCompletionToolCallChunk,
 )
 from litellm.types.utils import ModelResponse, Usage
 
@@ -273,21 +272,6 @@ def _cohere_tool_params(tools: object, derives_strict_tools: bool) -> Mapping[st
     sends_strict_tools: Final = derives_strict_tools and _any_tool_strict(listed)
     strict_tools: Final = {"strict_tools": True} if sends_strict_tools else _NOTHING
     return {"tools": [_without_strict(tool) for tool in listed], **strict_tools}
-
-
-def _tool_call_without_index(tool_call: object) -> object:
-    fields: Final = as_str_mapping(tool_call)
-    if fields is None or "index" not in fields:
-        return tool_call
-    return {key: value for key, value in fields.items() if key != "index"}
-
-
-def _message_without_tool_call_index(message: object) -> object:
-    fields: Final = as_str_mapping(message)
-    tool_calls: Final = as_object_list((fields or _NOTHING).get("tool_calls"))
-    if fields is None or tool_calls is None:
-        return message
-    return {**fields, "tool_calls": [_tool_call_without_index(tool_call) for tool_call in tool_calls]}
 
 
 def _sole_tool_name(tools: object) -> object:
@@ -573,6 +557,135 @@ def _params_cohere_takes(
     return {**kept, **_cohere_tool_params(sent_tools, derives_strict_tools)}
 
 
+_OBJECT_SEQUENCE: Final = TypeAdapter(list[object])
+
+
+def _as_object_sequence(value: object) -> Sequence[object] | None:
+    listed: Final = as_object_list(value)
+    if listed is not None:
+        return listed
+    if isinstance(value, tuple):
+        return _OBJECT_SEQUENCE.validate_python(value)
+    return None
+
+
+def _as_mapping(value: object) -> Mapping[str, object] | None:
+    mapped: Final = as_str_mapping(value)
+    if mapped is not None:
+        return mapped
+    model_dump: Final = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        return as_str_mapping(model_dump(exclude_none=True))
+    return None
+
+
+def _sanitize_cohere_v2_tool_call(tool_call: object) -> Mapping[str, object] | None:
+    raw: Final = _as_mapping(tool_call)
+    if raw is None:
+        return None
+    fn_raw: Final = _as_mapping(raw.get("function"))
+    sanitized_fn: Final = (
+        {k: fn_raw[k] for k in ("name", "arguments") if k in fn_raw and fn_raw[k] is not None}
+        if fn_raw is not None
+        else raw.get("function")
+    )
+    return {
+        **({"id": raw["id"]} if raw.get("id") is not None else {}),
+        **({"type": raw["type"]} if raw.get("type") is not None else {}),
+        **({"function": sanitized_fn} if sanitized_fn is not None else {}),
+    }
+
+
+def _is_thinking_content_item(item: object) -> bool:
+    mapped: Final = _as_mapping(item)
+    return mapped is not None and mapped.get("type") in ("thinking", "redacted_thinking")
+
+
+def _text_from_content_item(item: object) -> str:
+    if isinstance(item, str):
+        return item
+    mapped: Final = _as_mapping(item)
+    if mapped is not None and mapped.get("type") == "text":
+        text: Final = mapped.get("text")
+        if isinstance(text, str):
+            return text
+    return ""
+
+
+def _extract_assistant_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    items: Final = _as_object_sequence(content)
+    if items is not None:
+        return "".join(_text_from_content_item(item) for item in items)
+    return ""
+
+
+def _strip_thinking_from_content(content: object) -> object:
+    items: Final = _as_object_sequence(content)
+    if items is not None:
+        return [item for item in items if not _is_thinking_content_item(item)]
+    return content
+
+
+def _sanitize_cohere_v2_message(message: object) -> object:
+    raw: Final = _as_mapping(message)
+    if raw is None:
+        return message
+    role: Final = raw.get("role")
+    if role == "assistant":
+        raw_tool_calls: Final = _as_object_sequence(raw.get("tool_calls"))
+        tool_calls: Final[list[Mapping[str, object]]] = (
+            [sanitized for tc in raw_tool_calls if (sanitized := _sanitize_cohere_v2_tool_call(tc)) is not None]
+            if raw_tool_calls is not None
+            else []
+        )
+        raw_content: Final = raw.get("content")
+        explicit_plan: Final = raw.get("tool_plan")
+        citations: Final = raw.get("citations")
+        if tool_calls:
+            tool_plan: Final = (
+                explicit_plan
+                if isinstance(explicit_plan, str) and explicit_plan
+                else _extract_assistant_text(raw_content)
+            )
+            return {
+                "role": "assistant",
+                "tool_calls": tool_calls,
+                **({"tool_plan": tool_plan} if tool_plan else {}),
+                **({"citations": citations} if citations is not None else {}),
+            }
+        cleaned_content: Final = _strip_thinking_from_content(raw_content)
+        return {
+            "role": "assistant",
+            **({"content": cleaned_content} if cleaned_content is not None else {}),
+            **({"tool_plan": explicit_plan} if explicit_plan is not None else {}),
+            **({"citations": citations} if citations is not None else {}),
+        }
+    if role == "tool":
+        return {
+            "role": "tool",
+            **({"tool_call_id": raw["tool_call_id"]} if raw.get("tool_call_id") is not None else {}),
+            **({"content": raw["content"]} if raw.get("content") is not None else {}),
+        }
+    return {
+        **({"role": role} if role is not None else {}),
+        **({"content": raw["content"]} if raw.get("content") is not None else {}),
+    }
+
+
+def _sanitize_cohere_v2_request_data(
+    data: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: BaseConfig transform_request returns a mutable dict
+    raw_messages: Final = _as_object_sequence(data.get("messages"))
+    if raw_messages is None:
+        return dict(data)
+    return {
+        **data,
+        "messages": [_sanitize_cohere_v2_message(msg) for msg in raw_messages],
+    }
+
+
 class CohereV2ChatConfig(OpenAIGPTConfig):
     """
     Configuration class for Cohere's API interface.
@@ -750,8 +863,7 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
                 headers,
             )
         )
-        sent_messages: Final = as_object_list(data.get("messages")) or ()
-        return {**data, "messages": [_message_without_tool_call_index(message) for message in sent_messages]}
+        return _sanitize_cohere_v2_request_data(data)
 
     def transform_response(
         self,
@@ -797,13 +909,7 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
         cohere_tools_response: Final = cohere_v2_chat_response["message"].get("tool_calls", [])
         if cohere_tools_response is not None and cohere_tools_response != []:
             # convert cohere_tools_response to OpenAI response format
-            tool_calls: Final[list[ChatCompletionToolCallChunk]] = []
-            for index, tool in enumerate(cohere_tools_response):
-                tool_call: ChatCompletionToolCallChunk = {
-                    **tool,
-                    "index": index,
-                }
-                tool_calls.append(tool_call)
+            tool_calls: Final = [{**tool} for tool in cohere_tools_response]
             _message: Final = litellm.Message(
                 tool_calls=tool_calls,
                 content=None,

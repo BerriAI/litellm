@@ -1360,7 +1360,8 @@ def test_cohere_v2_responses_function_tool_reaches_cohere_without_strict(
         model=f"cohere_chat/{TOOL_CHOICE_MODEL}",
         input="What is the weather in Paris?",
         tools=[
-            {"type": "function", "name": name, "parameters": CITY_PARAMETERS, **flag} for name, flag in zip(names, flags)
+            {"type": "function", "name": name, "parameters": CITY_PARAMETERS, **flag}
+            for name, flag in zip(names, flags)
         ],
         api_key="cohere-test-key",
     )
@@ -1762,7 +1763,9 @@ def test_cohere_v2_callers_non_boolean_strict_tools_is_a_400_without_drop_params
     ("tools", "cohere_fields"),
     [
         pytest.param(
-            _tools_without_strict(CITY_PARAMETERS), {"tools": _tools_without_strict(CITY_PARAMETERS)}, id="no-tool-strict"
+            _tools_without_strict(CITY_PARAMETERS),
+            {"tools": _tools_without_strict(CITY_PARAMETERS)},
+            id="no-tool-strict",
         ),
         pytest.param(
             _strict_tools(CITY_PARAMETERS),
@@ -2234,3 +2237,92 @@ def test_cohere_v2_pre_call_checks_skip_a_deployment_without_json_mode() -> None
     )
 
     assert picked["litellm_params"]["model"] == f"cohere_chat/{JSON_SCHEMA_MODEL}"
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_cohere_v2_sanitizes_cross_provider_tool_history(respx_mock: respx.MockRouter, sync_mode: bool) -> None:
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            },
+        }
+    ]
+    call: Final = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"city": "Tokyo"}'},
+    }
+    messages: Final = [
+        {"role": "user", "content": "What is the weather in Tokyo?", "name": "alice"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Checking weather tool."},
+                {"type": "text", "text": "Let me check the weather."},
+            ],
+            "reasoning_content": "I need to look up the weather.",
+            "tool_calls": [
+                {
+                    **call,
+                    "index": 0,
+                    "provider_specific_fields": {"thought_signature": "c2ln"},
+                    "extra_content": {"google": {"thought_signature": "c2ln"}},
+                }
+            ],
+            "citations": [{"start": 0, "end": 5, "text": "Tokyo"}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "get_weather",
+            "content": '{"weather": "sunny"}',
+        },
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Synthesizing answer."},
+                {"type": "text", "text": "It is sunny in Tokyo."},
+            ],
+            "reasoning_content": "Synthesizing answer.",
+        },
+        {"role": "user", "content": "And Osaka?"},
+    ]
+    route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=_cohere_v2_response({"content": [{"type": "text", "text": "It is rainy in Osaka."}]}),
+        )
+    )
+    kwargs: Final = {
+        "model": "cohere_chat/v2/command-a-03-2025",
+        "messages": messages,
+        "tools": tools,
+        "api_key": "cohere-test-key",
+    }
+
+    if sync_mode:
+        litellm.completion(**kwargs)
+    else:
+        await litellm.acompletion(**kwargs)
+
+    sent_body: Final = json.loads(route.calls.last.request.content)
+    assert sent_body["messages"] == [
+        {"role": "user", "content": "What is the weather in Tokyo?"},
+        {
+            "role": "assistant",
+            "tool_calls": [call],
+            "tool_plan": "Let me check the weather.",
+            "citations": [{"start": 0, "end": 5, "text": "Tokyo"}],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": '{"weather": "sunny"}'},
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "It is sunny in Tokyo."}],
+        },
+        {"role": "user", "content": "And Osaka?"},
+    ]
