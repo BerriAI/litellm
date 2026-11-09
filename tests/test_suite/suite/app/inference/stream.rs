@@ -99,7 +99,7 @@ pub(super) fn overloaded() -> UpstreamError {
     }
 }
 
-async fn frame(body: &mut ClientStream) -> Option<String> {
+pub(super) async fn frame(body: &mut ClientStream) -> Option<String> {
     tokio::time::timeout(Duration::from_secs(20), body.next())
         .await
         .expect("the stream stalled")

@@ -18,8 +18,10 @@ use rust_decimal::Decimal;
 use serde_json::json;
 use tracing_subscriber::fmt::format::FmtSpan;
 
-use super::rig::{Rig, chat, closed_base};
-use super::stream::{all_frames, body_of, quick, settled_operations, streamed, stubbed, written};
+use super::rig::{Rig, Scripted, chat, closed_base, delta};
+use super::stream::{
+    all_frames, body_of, frame, quick, settled_operations, streamed, stubbed, written,
+};
 use super::success::expected_cost;
 use crate::app::admission::e2e::Setup;
 use crate::support::{LogBuf, bounded};
@@ -200,6 +202,42 @@ async fn write_failure_never_fails_the_request_or_settlement() {
         let logged = logs.text();
         assert_eq!(logged.matches("session_summary_write_failed").count(), 1);
         assert!(!logged.contains("sess-d"), "the session id is not logged");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stream_the_client_left_writes_no_summary() {
+    bounded(async {
+        let mut rig = Rig::open("sess_sum_left", Setup::default()).await;
+        stubbed(&mut rig, "gone").await;
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            delta(json!({"role": "assistant", "content": ""})),
+            delta(json!({"content": "Hello world"})),
+            Scripted::Stall,
+        ]);
+        let inbound = rig.inbound(streamed("gone"), &[(SESSION_HEADER, "sess-left")]);
+        let cancel = inbound.cancel.clone();
+        let response = rig.pipe.run(inbound).await.unwrap();
+        let mut body = body_of(response);
+        frame(&mut body).await.unwrap();
+        assert!(frame(&mut body).await.unwrap().contains("Hello world"));
+        cancel.cancel();
+        assert_eq!(frame(&mut body).await, None);
+        settled_operations(&rig, 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let missed = rig
+            .sessions_store
+            .get(&key_of(&rig, "sess-left"))
+            .await
+            .unwrap();
+        assert_eq!(
+            missed, None,
+            "a stream the client left is not a served call"
+        );
+        assert_eq!(rig.sessions_store.writes.load(Ordering::SeqCst), 0);
         rig.close().await;
     })
     .await;
