@@ -692,6 +692,7 @@ CREATE TABLE managed_resources (
   CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1)
 );
 CREATE INDEX managed_resources_parent ON managed_resources (parent_id) WHERE parent_id IS NOT NULL;
+CREATE UNIQUE INDEX managed_resources_vector_store_file ON managed_resources (parent_id, (metadata ->> 'file_id')) WHERE kind = 'vector_store_file' AND state IN ('creating','active');
 CREATE INDEX managed_resources_reconcile ON managed_resources (state, created_at) WHERE state IN ('creating','deleting','orphaned');
 CREATE INDEX managed_resources_expiry ON managed_resources (expires_at) WHERE state = 'active' AND expires_at IS NOT NULL;
 CREATE TABLE managed_resource_bindings (
@@ -721,7 +722,7 @@ CREATE TABLE async_jobs (
   CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
   CHECK (provider_job_ref IS NOT NULL OR state IN ('submitting','failed_to_submit'))
 );
-CREATE INDEX async_jobs_next_poll ON async_jobs (next_poll_at) WHERE state IN ('running','cancelling','finalizing');
+CREATE INDEX async_jobs_next_poll ON async_jobs (next_poll_at) WHERE state IN ('running','cancelling','finalizing','timed_out');
 CREATE TABLE enqueued_token_reservations (
   operation_id uuid NOT NULL, scope_kind text NOT NULL CHECK (scope_kind IN ('key','team')), scope_id text NOT NULL,
   tokens bigint NOT NULL CHECK (tokens >= 0), created_at timestamptz NOT NULL DEFAULT now(), released_at timestamptz,
