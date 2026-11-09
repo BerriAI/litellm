@@ -190,6 +190,15 @@ pub trait CallEndpoint: Send + Sync + 'static {
     fn inject_usage(req: &mut Self::Req);
     /// The chunk without the usage the client did not ask for; `None` when nothing is left of it.
     fn strip_usage(chunk: Self::Chunk) -> Option<Self::Chunk>;
+    /// Whether a chunk carries the usage figure of the stream.
+    fn carries_usage(_chunk: &Self::Chunk) -> bool {
+        false
+    }
+    /// The closing chunk that reports `usage` to a client that asked for it, for an upstream that
+    /// reported it out of band; `None` for a protocol without such a chunk.
+    fn usage_chunk(_identity: Option<&Identity>, _usage: &Usage) -> Option<Self::Chunk> {
+        None
+    }
 
     /// Step 2 for an endpoint that keeps state (§8.15): the request as it goes upstream, and what
     /// the admission and the settlement need of that state. Reads, takes no lock and opens no

@@ -540,6 +540,12 @@ async fn stream_openai_wire_parses_chunks_and_usage() {
         .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
         .collect();
     assert_eq!(text, "hello world");
+    let usage = chunks
+        .iter()
+        .find(|chunk| chunk["usage"].is_object())
+        .unwrap_or_else(|| panic!("no usage chunk: {}", reply.body));
+    assert_eq!(usage["usage"]["prompt_tokens"], 11);
+    assert_eq!(usage["usage"]["completion_tokens"], 3);
     gateway.wait_settled(1).await;
     let events = gateway.events().await;
     assert_eq!(usage_of(&events[0]), (Some(11), Some(3)));
@@ -560,6 +566,8 @@ async fn stream_openai_parses_chunks_and_usage() {
     };
     assert_eq!(report["class"], Value::Null, "{report}");
     assert_eq!(report["text"], "hello world", "{report}");
+    assert_eq!(report["usage"]["prompt_tokens"], 11, "{report}");
+    assert_eq!(report["usage"]["completion_tokens"], 3, "{report}");
     gateway.wait_settled(1).await;
     let events = gateway.events().await;
     assert_eq!(usage_of(&events[0]), (Some(11), Some(3)));
