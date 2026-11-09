@@ -120,6 +120,24 @@ pub fn build_driver(
         IntegrationKind::AzureSentinel => Some(Arc::new(
             litellm_infra_integrations_sinks::sentinel::SentinelDriver::new(deps),
         )),
+        IntegrationKind::Datadog => Some(Arc::new(
+            litellm_infra_integrations_sinks::datadog::DatadogDriver::new(deps),
+        )),
+        IntegrationKind::DatadogMetrics => Some(Arc::new(
+            litellm_infra_integrations_sinks::datadog_metrics::DatadogMetricsDriver::new(deps),
+        )),
+        IntegrationKind::Clickhouse => Some(Arc::new(
+            litellm_infra_integrations_sinks::clickhouse::ClickhouseDriver::new(deps),
+        )),
+        IntegrationKind::Zerobus => Some(Arc::new(
+            litellm_infra_integrations_sinks::zerobus::ZerobusDriver::new(deps),
+        )),
+        IntegrationKind::Supabase => Some(Arc::new(
+            litellm_infra_integrations_sinks::supabase::SupabaseDriver::new(deps),
+        )),
+        IntegrationKind::Pointfive => Some(Arc::new(
+            litellm_infra_integrations_sinks::pointfive::PointfiveDriver::new(deps),
+        )),
     }
 }
 

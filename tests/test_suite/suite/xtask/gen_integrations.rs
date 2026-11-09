@@ -115,6 +115,12 @@ fn undriven(text: &str) -> String {
         .replace("driver = \"pubsub::PubSubDriver\"\n", "")
         .replace("driver = \"azure_storage::AzureStorageDriver\"\n", "")
         .replace("driver = \"sentinel::SentinelDriver\"\n", "")
+        .replace("driver = \"datadog::DatadogDriver\"\n", "")
+        .replace("driver = \"datadog_metrics::DatadogMetricsDriver\"\n", "")
+        .replace("driver = \"clickhouse::ClickhouseDriver\"\n", "")
+        .replace("driver = \"zerobus::ZerobusDriver\"\n", "")
+        .replace("driver = \"supabase::SupabaseDriver\"\n", "")
+        .replace("driver = \"pointfive::PointfiveDriver\"\n", "")
 }
 
 fn rejection(src: &str) -> String {

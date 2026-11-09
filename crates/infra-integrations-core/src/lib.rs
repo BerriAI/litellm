@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+use litellm_ports::egress::EgressProvider;
+
 pub mod classify;
 pub mod destination;
 pub mod egress;
@@ -20,9 +22,22 @@ pub use tokens::{CloudTokens, TokenError};
 
 /// What the composition root hands every driver constructor. Drivers that need a shared service
 /// add it here when they land, so the generated registry keeps one constructor shape.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct DriverDeps {
+    /// Egress for an origin the destination names only at send time (a presigned upload url, an
+    /// OAuth token host). It applies the destination scope's url policy to that origin, so a driver
+    /// never reaches an address its scope may not. `None` makes such a driver refuse to send.
+    pub egress: Option<Arc<dyn EgressProvider>>,
     /// The token chain of the cloud sinks, `None` where the drivers use the SDK chains.
     pub cloud_tokens: Option<Arc<dyn CloudTokens>>,
+}
+
+impl std::fmt::Debug for DriverDeps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DriverDeps")
+            .field("egress", &self.egress.is_some())
+            .field("cloud_tokens", &self.cloud_tokens)
+            .finish()
+    }
 }

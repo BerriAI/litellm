@@ -3,6 +3,7 @@ mod config_schema;
 mod egress;
 mod fake_destination;
 mod gcp_azure;
+mod log_sinks;
 mod generic_api;
 mod otlp;
 mod otlp_presets;

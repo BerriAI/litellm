@@ -7,14 +7,6 @@ reason = "an arbitrary dotted path to a Python CustomLogger subclass is never im
 
 [[owner]]
 kind = "elsewhere"
-to = "infra-integrations-sinks"
-names = [
-  "clickhouse", "datadog", "datadog_metrics",
-  "pointfive", "supabase", "zerobus",
-]
-
-[[owner]]
-kind = "elsewhere"
 to = "infra-integrations-finops"
 names = [
   "cloudzero", "datadog_cost_management", "focus", "lago", "mavvrik", "openmeter", "ternary",
