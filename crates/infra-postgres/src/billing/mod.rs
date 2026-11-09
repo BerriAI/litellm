@@ -289,6 +289,7 @@ impl BillingRepo for PgBillingRepo {
         let item = Item {
             op,
             event,
+            claim: None,
             payload: Payload::Expiry,
         };
         let effects = [
@@ -316,6 +317,7 @@ impl BillingRepo for PgBillingRepo {
             .map(|op| Item {
                 op: *op,
                 event: BillingEvent::AbortBeforeDispatch,
+                claim: None,
                 payload: Payload::Bare,
             })
             .collect();
@@ -350,6 +352,7 @@ impl BillingRepo for PgBillingRepo {
         let item = Item {
             op,
             event: BillingEvent::SubmitEvidence { basis },
+            claim: None,
             payload: Payload::Usage(Box::new(Metered {
                 detail,
                 cost,
@@ -382,6 +385,7 @@ impl BillingRepo for PgBillingRepo {
         let item = Item {
             op,
             event: BillingEvent::Resolve,
+            claim: None,
             payload: Payload::Resolution(Resolution {
                 verified: Some(verified),
                 evidence,
@@ -402,6 +406,7 @@ impl BillingRepo for PgBillingRepo {
         let item = Item {
             op,
             event: BillingEvent::ResolveNotExecuted,
+            claim: None,
             payload: Payload::Resolution(Resolution {
                 verified: None,
                 evidence,

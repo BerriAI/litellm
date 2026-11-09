@@ -5,6 +5,7 @@
 
 pub(crate) mod crash;
 mod live;
+mod p5_free_quota;
 mod recovery;
 
 use std::collections::BTreeSet;

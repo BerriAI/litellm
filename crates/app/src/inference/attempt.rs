@@ -38,6 +38,7 @@ use super::settle::{
 use super::stream::{LiveAttempt, StreamSuccess, UpstreamStream};
 use super::{CallEndpoint, CallResponse, ResponseBody, Terminal};
 use crate::admission::Ticket;
+use crate::billing::free_quota::claim_for;
 use crate::billing::settle_item_for_end;
 use crate::cache::{CacheProvenance, CachedResponse};
 use crate::catalog::lookup;
@@ -1446,6 +1447,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let mut item = settle_item_for_end(admitted.op, completed(usage), detail, &pricing.view())
             .map_err(|_| AppError::Internal("the completed call cannot be settled"))?;
         item.meta = self.event_meta(f, deployment, served, admitted.key.attempt_index, fallback);
+        let own_credential = matches!(byok(&f.controls, deployment), Ok(None));
+        item.free_quota = own_credential
+            .then(|| {
+                claim_for(
+                    pricing.view().prices,
+                    usage,
+                    deployment.credential_id,
+                    &upstream_model_of(deployment, f.requested.captured.as_deref()),
+                    admitted.event_at,
+                )
+            })
+            .flatten();
         Ok(item)
     }
 }

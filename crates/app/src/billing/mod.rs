@@ -4,6 +4,7 @@
 //! orchestration; manual resolution behind `billing:resolve` (R10, [`ManualResolution`]); leases
 //! ([`lease`]) and the recovery of expired ones ([`recovery`], D7, D8).
 
+pub mod free_quota;
 pub mod lease;
 pub mod recovery;
 pub mod recovery_background;
@@ -136,6 +137,7 @@ pub fn settle_item_for_end(
         cost,
         evidence: None,
         meta: EventMeta::default(),
+        free_quota: None,
     })
 }
 
@@ -164,6 +166,7 @@ pub fn settle_item_for_job(
         cost,
         evidence,
         meta: EventMeta::default(),
+        free_quota: None,
     })
 }
 
@@ -193,6 +196,7 @@ pub fn settle_item_cache_hit(
         cost: zero_cost(pricing),
         evidence: None,
         meta: EventMeta::default(),
+        free_quota: None,
     })
 }
 
@@ -222,6 +226,7 @@ pub fn settle_item_mock(
         cost: zero_cost(pricing),
         evidence: None,
         meta: EventMeta::default(),
+        free_quota: None,
     })
 }
 
@@ -262,6 +267,7 @@ pub fn settle_item_partial_usage(
         cost,
         evidence: Some(evidence),
         meta: EventMeta::default(),
+        free_quota: None,
     })
 }
 

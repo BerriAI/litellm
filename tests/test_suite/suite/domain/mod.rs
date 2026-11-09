@@ -23,6 +23,7 @@ mod managed;
 mod models;
 mod money;
 mod net;
+mod p5_free_quota;
 mod p5_service_tier;
 mod p5_service_units;
 mod p5_training_override;
