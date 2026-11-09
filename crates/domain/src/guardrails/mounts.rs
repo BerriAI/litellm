@@ -88,6 +88,13 @@ impl FrozenGuardrailSet {
     pub fn members(&self) -> &[FrozenMember] {
         &self.members
     }
+
+    /// A set of one member, for the plugin that runs one mounted instance.
+    pub fn single(member: FrozenMember) -> FrozenGuardrailSet {
+        FrozenGuardrailSet {
+            members: vec![member],
+        }
+    }
 }
 
 /// An opt-out only removes the `DefaultOn` source of a guardrail. `Enforced`, `Policy` and
