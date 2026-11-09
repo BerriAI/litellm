@@ -1428,6 +1428,7 @@ deployment 可以覆盖的只有：`base_url`（仅当 `base_url_override = depl
 - **图片与 A2A**：§8.4 规定管道在第 5 步之前取图，桥接需要时把 http 图片内联为 data URL，桥接器的 `Unsupported` 只作兜底。A2A 桥接接收 `history: &[a2a::Message]`（由任务存储展开的历史，§8.23.7，P9 传入）；无 `kind` 的部分按参考实现视为文本，非字符串的 `text` 或 `kind` 在 `a2a::Part` 反序列化即被拒；B8、B10 带 `stream: bool` 参数（由端点或方法决定流式），code execution 与 URL context 一律 `Unsupported`，Gemini 无 id 的调用取 `call_<n>` 并经 `ToolIds` 配对。
 - **`LossyReport` 的安全约束（E-T12-1 ⑥）**：以集合去重，最多记录 64 个名称，其余合并为 `extra.*` 并带 `omitted` 计数与被省略项中最差的 fidelity，名称限 64 字符 `[A-Za-z0-9_.-]`，否则记 `extra.invalid_name`（拒绝错误中的字段名同样清洗），`unknown()` 带路径前缀，防止 drop 策略下的未知键爆炸（5 万个未知键 5 s 内完成、报告不超过 65 项）。`OutputCapRequired` 与 `Malformed` 均映射 400，`BridgeUnavailable` 映射 501（§6.5）。
 - **桥接需要时只排除该部署（E-T21-1 S2）**：候选需要桥接而桥接不可用时只排除该 deployment 并继续选择，不使整次调用失败。
+- **管道接线（P5 Task 5c，用户裁定 2026-11-09）**：`app::inference` 在所选 deployment 的适配器原生不支持端点协议时，经 `Bridge::between(端点协议, Chat)` 取桥接器，只对端点声明 `serves_bridge` 的桥接（Messages 为 B3，Responses 为 B5）生效，其余候选只排除该 deployment。请求方向由 `to_chat` 产出 chat 请求并把 `LossyReport` 记入指标，响应方向（非流式、流式）由 `from_chat_response`、`from_chat_stream` 还原为端点自己的形态，提交点、断流处理与用量块仍属于端点。计费用量始终是 chat 适配器上报的用量。上游只带外上报用量时（`StreamItem::Usage` 而无 usage chunk），在桥接流末尾补一个 OpenAI 形态的收尾用量块（F-43-1），使客户端看到的用量与账本一致。B3 与 B5 不改写请求中的 tool call id，响应方向无需还原。`ModelCaps` 由目录 capabilities 推导（`ModelCaps::of_catalog`），推理预算档位表来自 `[bridge]` 配置段（`effort_budgets` 为全局表，`models.<名称>` 按模型覆盖，五档预算须正且不递减）。已原生提供 Responses 的 deployment 仍走 B4 与 B6，不在本接线范围。
 
 #### 7.5.4 非对话类桥接
 
