@@ -138,6 +138,12 @@ pub fn build_driver(
         IntegrationKind::Pointfive => Some(Arc::new(
             litellm_infra_integrations_sinks::pointfive::PointfiveDriver::new(deps),
         )),
+        IntegrationKind::Lago => Some(Arc::new(
+            litellm_infra_integrations_finops::lago::LagoDriver::new(deps),
+        )),
+        IntegrationKind::Openmeter => Some(Arc::new(
+            litellm_infra_integrations_finops::openmeter::OpenMeterDriver::new(deps),
+        )),
     }
 }
 

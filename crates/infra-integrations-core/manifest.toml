@@ -1355,3 +1355,61 @@ additionalProperties = false
 
 [integration.schema.properties.endpoint]
 type = "string"
+
+[[integration]]
+id = "lago"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "lago::LagoDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "LagoConfig"
+secrets = ["api_key"]
+batch = { max_events = 100, max_bytes = "1MiB", max_linger = "5s" }
+legacy_names = ["lago"]
+legacy_source = "litellm/integrations/lago.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.event_code]
+type = "string"
+
+[integration.schema.properties.charge_by]
+type = "string"
+enum = ["end_user", "team", "user"]
+
+[[integration]]
+id = "openmeter"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "openmeter::OpenMeterDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "OpenMeterConfig"
+secrets = ["api_key"]
+batch = { max_events = 100, max_bytes = "1MiB", max_linger = "5s" }
+legacy_names = ["openmeter"]
+legacy_source = "litellm/integrations/openmeter.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.event_type]
+type = "string"
