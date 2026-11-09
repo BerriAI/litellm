@@ -161,6 +161,8 @@
 | P6 Task 21 入口条件 | musl 与 aarch64 构建检查、xmlsec1 交叉对比、ADFS SHA-384/512 样本、公开真实样本 | 本机工具与公开样本 | 不是环境变量，是欠账登记中明确要补做的项 |
 | P8 Task 22 | AgentOps 联调：`POST {auth_endpoint}` 以 `{"api_key"}` 换取 JWT（应答字段 `token`、`exp` 声明）、JWT 带 `Authorization: Bearer` 投递 OTLP、默认主机与 `auth_endpoint` 的真实值。换 token 的端点现按裁定只允许与 `endpoint` 同源，真实厂商若用不同主机则需改裁定。`live::agentops::roundtrip` 按 E-LIVE-1 skip | AgentOps 账号与 api key | 1 个 live 用例 + 厂商文档核对 |
 | P8 Task 22、23、24 | 其余 OTLP 预设与 REST 驱动的请求形态取自旧实现与厂商公开文档，未经真实厂商接收验证：arize、arize_phoenix、langfuse、langtrace、logfire、weave_otel、levo、signoz、newrelic、mlflow、traceloop，langsmith、opik、braintrust、posthog、argilla，datadog_llm_observability、galileo、literalai、deepeval | 各厂商测试项目与 key | 每个驱动 1 个接收用例，待核实 |
+| P8 Task 21b | 合成 span 的六种属性映射器（genai、openinference、langfuse、weave、langtrace、legacy）的属性名取自旧 V2 mapper 源码与厂商公开文档，未经真实后端接收与显示验证（含 langfuse 的 `langfuse.observation.*`、weave 的 `weave.display_name`、langtrace 的 `llm.prompts`）。OTLP 指标（delta sum）未经真实后端接收验证，且 delta 指标在崩溃重投时可能重复计数 | 各后端测试项目 | 每个映射器 1 个接收用例，待核实 |
+| P8 Task 25 | helicone（路径按提供方族选择，key 只放 `Authorization` 头，旧实现还在 `meta` 里放 `Helicone-Auth`，厂商是否仍需要待核实，`Helicone-Request-Id` 作为幂等标识待核实）、lunary、athina（`external_reference_id` 作为事件引用）、promptlayer（key 在请求体，`track-request` 无幂等键）、greenscale（用 tags 携带事件 id）的请求形态取自旧实现，未经真实厂商接收验证 | 各厂商测试项目与 key | 每个驱动 1 个接收用例，待核实 |
 
 ## 3. 阻塞关系
 
