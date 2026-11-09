@@ -20,7 +20,7 @@ use litellm_app::identity::domains::{
     DomainClaimVerify, DomainsError, EmailDomains, IdentityLinks, VerifyOutcome,
 };
 use litellm_app::identity::sessions::{IssuedSession, Sessions};
-use litellm_app::jobs::Job;
+use litellm_app::jobs::{Job, Schedule};
 use litellm_app::license::LicenseHandle;
 use litellm_domain::authz::{Role, RoleScope, role_rank};
 use litellm_domain::identity::login::{
@@ -1969,6 +1969,57 @@ async fn merge_moves_foreign_idp_links_only_for_a_platform_admin() {
             "a key of another organization stops the merge"
         );
         assert_eq!(rig.status(keyed.from).await, "active");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn verifying_a_verified_claim_answers_verified_and_a_revoked_one_is_gone() {
+    bounded(async {
+        let rig = Rig::new("domains_verify_settled_claims").await;
+        let org = rig.fx.org;
+        let (_, admin) = rig.org_admin(org).await;
+        let approved = rig
+            .domains
+            .claim(&admin, org, "settled.example")
+            .await
+            .unwrap();
+        rig.domains.approve(rig.root(), approved.id).await.unwrap();
+        assert_eq!(
+            rig.domains.verify_now(&admin, approved.id).await.unwrap(),
+            VerifyOutcome::Verified
+        );
+
+        let dropped = rig
+            .domains
+            .claim(&admin, org, "dropped.example")
+            .await
+            .unwrap();
+        rig.domains.revoke(rig.root(), dropped.id).await.unwrap();
+        assert_eq!(
+            rig.domains
+                .verify_now(&admin, dropped.id)
+                .await
+                .unwrap_err(),
+            DomainsError::NotFound
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_domain_verify_task_declares_its_name_period_and_role() {
+    bounded(async {
+        let rig = Rig::new("domains_job_declaration").await;
+
+        assert_eq!(rig.job.name(), JobName(JOB));
+        assert_eq!(
+            rig.job.schedule(),
+            Schedule::Every(Duration::from_secs(600))
+        );
+        assert!(!rig.job.admin_only());
     })
     .await;
 }

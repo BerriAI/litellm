@@ -51,7 +51,7 @@ use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_redis::{
     KeySpace, RedisClient, RedisFlowStore, RedisLoginThrottle, RedisSessionStore,
 };
-use litellm_license_signer::sign_license;
+use litellm_license_signer::{sign_license, sign_srl};
 use litellm_ports::identity::{
     IdentityRepo, IdpError, LoginRepo, NewProvider, OidcCredentials, PasswordHasher, ProviderDraft,
     ProviderMode, ProviderRow, SamlCredentials, SpKeys,
@@ -435,6 +435,22 @@ impl Base {
         }))
         .unwrap();
         sign_license(&payload, &key.signer(), &key.trusted_key()).unwrap()
+    }
+
+    pub(super) fn srl_envelope(&self, sequence: u64, revoked: LicenseId) -> Vec<u8> {
+        let key = self.keys.key("srl-test-a").unwrap();
+        let payload = serde_json::to_vec(&json!({
+            "srl_id": format!("srl-{sequence}"),
+            "sequence": sequence,
+            "issued_at": "2026-01-01T00:00:00Z",
+            "revoked": [{
+                "license_id": revoked.to_string(),
+                "revoked_at": "2026-01-01T00:00:00Z",
+                "reason": "test",
+            }],
+        }))
+        .unwrap();
+        sign_srl(&payload, &key.signer(), &key.trusted_key()).unwrap()
     }
 }
 

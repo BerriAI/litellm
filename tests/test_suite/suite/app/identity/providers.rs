@@ -1602,3 +1602,164 @@ async fn directory_names_the_headers_the_authentication_methods_read() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn writes_refuse_an_unusable_idempotency_key_before_changing_anything() {
+    bounded(async {
+        let env = setup("identity_providers_bad_idem").await;
+        env.grant(&["org_idp", "jwt_auth", "jwt_key_mapping"]).await;
+        let provider = create(&env, oidc(Some(env.org_a()), "org")).await;
+        let jwt_provider = create(&env, jwt(Some(env.org_a()), "jwt", "gateway")).await;
+        let key = ApiKeyId::new(env.a.key);
+        let draft = group(MappingTargetSpec::Org(env.org_a(), Role::OrgAdmin), false);
+
+        for bad in [String::new(), "k".repeat(300)] {
+            assert!(
+                matches!(
+                    env.admin
+                        .create_mapping(&env.root, provider, draft.clone(), &bad)
+                        .await,
+                    Err(IdentityError::Validation(_))
+                ),
+                "role mapping with a {}-byte key",
+                bad.len()
+            );
+            assert!(
+                matches!(
+                    env.admin
+                        .create_jwt_key_mapping(
+                            &env.root,
+                            jwt_provider,
+                            claim_mapping("team", "eng", key.ulid()),
+                            &bad
+                        )
+                        .await,
+                    Err(IdentityError::Validation(_))
+                ),
+                "jwt key mapping with a {}-byte key",
+                bad.len()
+            );
+        }
+        assert!(
+            env.admin
+                .list_mappings(&env.root, provider)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_only_role_cannot_delete_a_role_mapping() {
+    bounded(async {
+        let env = setup("identity_providers_viewer_delete").await;
+        env.grant(&["org_idp"]).await;
+        let provider = create(&env, oidc(Some(env.org_a()), "org")).await;
+        let mapping = env
+            .admin
+            .create_mapping(
+                &env.root,
+                provider,
+                group(MappingTargetSpec::Org(env.org_a(), Role::OrgAdmin), false),
+                &idem(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            env.admin
+                .delete_mapping(&env.viewer(), provider, mapping)
+                .await,
+            Err(IdentityError::Forbidden)
+        );
+        assert_eq!(
+            env.admin
+                .list_mappings(&env.root, provider)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn blank_names_claims_and_match_values_are_refused() {
+    bounded(async {
+        let env = setup("identity_providers_blank_values").await;
+        env.grant(&["org_idp", "jwt_auth", "jwt_key_mapping"]).await;
+        let provider = create(&env, oidc(Some(env.org_a()), "org")).await;
+        let jwt_provider = create(&env, jwt(Some(env.org_a()), "jwt", "gateway")).await;
+        let target = MappingTargetSpec::Org(env.org_a(), Role::OrgAdmin);
+        let key = ApiKeyId::new(env.a.key);
+
+        assert!(matches!(
+            env.admin
+                .create(&env.root, oidc(Some(env.org_a()), "   "), &idem())
+                .await,
+            Err(IdentityError::Validation(_))
+        ));
+        for blank in [
+            MappingMatch::Group(String::new()),
+            MappingMatch::ScimGroup(String::new()),
+            MappingMatch::ClaimValue {
+                claim: String::new(),
+                value: "x".to_owned(),
+            },
+            MappingMatch::ClaimValue {
+                claim: "dept".to_owned(),
+                value: String::new(),
+            },
+        ] {
+            let draft = MappingDraft {
+                match_: blank.clone(),
+                target,
+                confirm_platform_role: false,
+            };
+            assert!(
+                matches!(
+                    env.admin
+                        .create_mapping(&env.root, provider, draft, &idem())
+                        .await,
+                    Err(IdentityError::Validation(_))
+                ),
+                "{blank:?}"
+            );
+        }
+
+        let mapping = env
+            .admin
+            .create_jwt_key_mapping(
+                &env.root,
+                jwt_provider,
+                claim_mapping("team", "eng", key.ulid()),
+                &idem(),
+            )
+            .await
+            .unwrap();
+        for patch in [
+            JwtKeyMappingPatch {
+                claim_name: Some("  ".to_owned()),
+                ..JwtKeyMappingPatch::default()
+            },
+            JwtKeyMappingPatch {
+                claim_value: Some(String::new()),
+                ..JwtKeyMappingPatch::default()
+            },
+        ] {
+            assert!(matches!(
+                env.admin
+                    .update_jwt_key_mapping(&env.root, mapping, 1, patch)
+                    .await,
+                Err(IdentityError::Validation(_))
+            ));
+        }
+        env.close().await;
+    })
+    .await;
+}

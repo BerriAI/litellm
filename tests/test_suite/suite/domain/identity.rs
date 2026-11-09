@@ -1653,7 +1653,7 @@ mod providers_mapping_login {
         let ta = [grant(TeamAdmin, RoleScope::Team(t1))];
         let os = ProviderScope::Org(o1);
         let ps = ProviderScope::Platform;
-        let cases: [CeilingCase<'_>; 21] = [
+        let cases: [CeilingCase<'_>; 22] = [
             (T::Org(o1, OrgAdmin), os, OrgAdmin, &oa, false, Ok(())),
             (T::Team(o1, t1, TeamAdmin), os, OrgAdmin, &oa, false, Ok(())),
             (T::Team(o1, t1, Viewer), os, Member, &oa, false, Ok(())),
@@ -1762,6 +1762,14 @@ mod providers_mapping_login {
                 Err(E::AboveProviderMax),
             ),
             (T::Team(o1, t1, Viewer), ps, Member, &pa, false, Ok(())),
+            (
+                T::Team(o1, t1, Member),
+                ps,
+                ProjectAdmin,
+                &pa,
+                false,
+                Err(E::AboveProviderMax),
+            ),
             (
                 T::Org(o1, OrgAdmin),
                 os,
@@ -2028,6 +2036,14 @@ mod providers_mapping_login {
             org_policies: &OPEN_POLICIES,
             user_is_platform_admin: false,
         }
+    }
+
+    #[test]
+    fn a_password_login_never_provisions_a_user() {
+        assert_eq!(
+            decide_login(&facts(LoginMethod::LocalPassword)),
+            Err(LoginDenied::NotProvisioned)
+        );
     }
 
     #[test]
@@ -3696,6 +3712,156 @@ mod scim {
             ),
             BTreeSet::new(),
             "a group without team or mapping grants nothing"
+        );
+    }
+
+    const PATCH_OP_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
+
+    fn patch_ops(ops: Value) -> Vec<litellm_domain::identity::scim::PatchOp> {
+        parse_patch(&json!({"schemas": [PATCH_OP_SCHEMA], "Operations": ops})).unwrap()
+    }
+
+    fn scim_user() -> ScimUser {
+        ScimUser {
+            user_name: "dev@acme.example".to_owned(),
+            external_id: Some("ext-1".to_owned()),
+            display_name: Some("Dev".to_owned()),
+            active: true,
+        }
+    }
+
+    #[test]
+    fn scim_filters_refuse_unknown_attributes_and_oversized_values() {
+        assert_eq!(
+            parse_filter(r#"emails eq "x""#),
+            Err(ScimError::InvalidFilter)
+        );
+        let huge = "a".repeat(10_000);
+        assert_eq!(
+            parse_filter(&format!(r#"userName eq "{huge}""#)),
+            Err(ScimError::InvalidFilter)
+        );
+    }
+
+    #[test]
+    fn scim_patch_refuses_a_path_that_is_not_a_string() {
+        assert_eq!(
+            parse_patch(&json!({
+                "schemas": [PATCH_OP_SCHEMA],
+                "Operations": [{"op": "add", "path": 5, "value": "x"}]
+            })),
+            Err(ScimError::InvalidPath)
+        );
+    }
+
+    #[test]
+    fn a_user_patch_without_a_path_applies_every_field_of_its_value() {
+        let change = apply_user_patch(
+            &scim_user(),
+            &patch_ops(json!([{
+                "op": "replace",
+                "value": {"active": false, "externalId": "ext-2", "displayName": "Dev Two"}
+            }])),
+        )
+        .unwrap();
+        assert_eq!(change.active, Some(false));
+        assert_eq!(change.external_id, Some(Some("ext-2".to_owned())));
+        assert_eq!(change.display_name, Some(Some("Dev Two".to_owned())));
+        assert_eq!(change.user_name, None);
+    }
+
+    #[test]
+    fn a_user_patch_can_replace_and_remove_the_external_id() {
+        let replaced = apply_user_patch(
+            &scim_user(),
+            &patch_ops(json!([{"op": "replace", "path": "externalId", "value": "ext-9"}])),
+        )
+        .unwrap();
+        assert_eq!(replaced.external_id, Some(Some("ext-9".to_owned())));
+        let removed = apply_user_patch(
+            &scim_user(),
+            &patch_ops(json!([{"op": "remove", "path": "externalId"}])),
+        )
+        .unwrap();
+        assert_eq!(removed.external_id, Some(None));
+        assert_eq!(
+            apply_user_patch(
+                &scim_user(),
+                &patch_ops(json!([{"op": "replace", "path": "externalId", "value": ""}])),
+            ),
+            Err(ScimError::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn a_display_name_made_of_control_characters_is_refused() {
+        assert_eq!(
+            apply_user_patch(
+                &scim_user(),
+                &patch_ops(
+                    json!([{"op": "replace", "path": "displayName", "value": "\u{7}\u{1b}"}])
+                ),
+            ),
+            Err(ScimError::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn a_group_with_too_many_members_is_refused() {
+        let members: Vec<Value> = (0..10_001_u128)
+            .map(|n| {
+                json!({"value": UserId::new(Ulid::from_parts(1_793_491_200_000, n)).to_string()})
+            })
+            .collect();
+        assert_eq!(
+            parse_group(&json!({
+                "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+                "displayName": "Eng",
+                "members": members
+            })),
+            Err(ScimError::TooMany)
+        );
+    }
+
+    #[test]
+    fn a_group_patch_without_a_path_needs_an_object_and_ignores_unknown_attributes() {
+        let current = BTreeSet::new();
+        assert_eq!(
+            apply_group_patch(
+                &current,
+                &patch_ops(json!([{"op": "add", "value": "just text"}]))
+            ),
+            Err(ScimError::InvalidValue)
+        );
+        let ignored = apply_group_patch(
+            &current,
+            &patch_ops(json!([{"op": "replace", "path": "description", "value": "x"}])),
+        )
+        .unwrap();
+        assert!(ignored.is_empty());
+        let added = BTreeSet::from([UserId::new(Ulid::from_parts(1, 1))]);
+        assert!(
+            !GroupChange {
+                add: added,
+                ..GroupChange::default()
+            }
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_trip_always_asks_for_at_least_one_second() {
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+        let minute = now.as_second() / 60;
+        let mut window = GuardWindow::default();
+        assert_eq!(
+            guard_admit(&mut window, minute, 50, 300, &cfg(), None, now),
+            GuardDecision::Proceed
+        );
+        let later = Timestamp::from_second(now.as_second() + 3_600).unwrap();
+        assert_eq!(
+            guard_admit(&mut window, minute, 1, 300, &cfg(), None, later),
+            GuardDecision::Trip { retry_after_s: 1 }
         );
     }
 }

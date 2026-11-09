@@ -1989,3 +1989,54 @@ async fn an_invitation_authorizes_the_account_even_when_jit_is_off() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn logout_sends_the_browser_to_the_end_session_endpoint_of_the_session_provider() {
+    bounded(async {
+        let rig = Rig::new("login_logout_end_session", NoSsoWebhook).await;
+        let with_end = rig
+            .provider(
+                None,
+                ProviderKind::Oidc,
+                oidc_config(json!({"end_session_endpoint": "https://idp.example.test/logout"})),
+                Role::OrgAdmin,
+            )
+            .await;
+        let without_end = rig.platform_oidc().await;
+        let user = rig.fx.h.user("logout@example.test", None).await;
+
+        let via_provider = rig
+            .sessions
+            .issue(user, Some(with_end), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.sessions.logout(&via_provider.session_id).await,
+            Ok(Some(
+                url::Url::parse("https://idp.example.test/logout").unwrap()
+            ))
+        );
+
+        let plain_provider = rig
+            .sessions
+            .issue(user, Some(without_end), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.sessions.logout(&plain_provider.session_id).await,
+            Ok(None)
+        );
+
+        let local = rig.sessions.issue(user, None, &ctx()).await.unwrap();
+        assert_eq!(rig.sessions.logout(&local.session_id).await, Ok(None));
+
+        assert_eq!(
+            rig.sessions
+                .logout(&SecretValue::new("not-a-session-id"))
+                .await,
+            Ok(None)
+        );
+    })
+    .await;
+}

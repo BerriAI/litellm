@@ -2651,3 +2651,40 @@ async fn shadow_group_delete_noop_replace_and_group_filter_rules() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_token_request_with_an_unusable_idempotency_key_issues_nothing() {
+    bounded(async {
+        let rig = Rig::new("scim_token_bad_idem").await;
+        rig.grant(&FEATURES, json!({})).await;
+        let provider = rig.org_provider().await;
+
+        for key in [String::new(), "k".repeat(256)] {
+            let refused = rig
+                .scim
+                .create_token(
+                    &rig.fx.h.root,
+                    provider,
+                    TokenRequest {
+                        idempotency_key: Some(key.clone()),
+                        ..TokenRequest::default()
+                    },
+                )
+                .await;
+            assert!(
+                matches!(refused, Err(ScimAdminError::Invalid(_))),
+                "{}-byte key",
+                key.len()
+            );
+        }
+        assert!(
+            rig.scim
+                .list_tokens(&rig.fx.h.root, provider)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    })
+    .await;
+}

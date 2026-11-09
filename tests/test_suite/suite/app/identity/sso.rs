@@ -2046,3 +2046,35 @@ async fn saml_acs_needs_the_binding_of_the_browser_that_started_the_login() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_default_return_path_is_configurable_and_same_origin_only() {
+    bounded(async {
+        let s = SsoRig::new("sso_default_return_to").await;
+        let rebuilt = || build_sso(&s.rig, s.idp.issuer(), None);
+
+        for bad in ["https://evil.example/", "//evil.example/", "evil", ""] {
+            assert_eq!(
+                rebuilt().await.with_default_return_to(bad).err(),
+                Some(SsoError::InvalidReturnTo),
+                "{bad:?}"
+            );
+        }
+
+        let sso = rebuilt().await.with_default_return_to("/ui/home").unwrap();
+        let started = sso.oidc_start(s.provider, None, &ctx()).await.unwrap();
+        let back = s.idp.authorize(&started.authorize_url, &alice()).unwrap();
+        let (_, location) = sso
+            .oidc_callback(
+                &FakeIdp::state_of(&back).unwrap(),
+                SecretValue::new(FakeIdp::code_of(&back).unwrap()),
+                &started.binding,
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(location, "/ui/home");
+    })
+    .await;
+}

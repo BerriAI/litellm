@@ -390,3 +390,23 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | 真实 Azure OpenAI 接受白名单内的客户端 `api-version` | G16 的 azure 项 | 本地用例只证明 URL 上的版本取自客户端且在 `client_api_versions` 内 |
 | 真实 Anthropic 接受合并后的 `anthropic-beta` | G16 的 anthropic 项 | 本地用例只证明头值为 deployment 配置与客户端请求的并集再经引导白名单过滤 |
 | Azure SDK 默认附带的 `api-version` 不在白名单时的处理 | 无 | A.3.13.4 的两句话互相矛盾（"否则 400"与"按 deployment 版本处理并写 trace"），现按已实现并测试的 `resolve_api_version` 返回 400，待设计方裁定 |
+
+## 17. P6 Task 33 覆盖率与依赖审计登记
+
+覆盖率在独立的 llvm-cov 目标目录里重跑，`litellm-server` 与 `xtask` 先在该目录构建，全量 3992 个用例 0 失败（此前 9 个缺二进制的用例全部通过）。`crates/domain/src` 99.69%，`domain/license` 99.79%，`domain/identity` 99.82%，`app/license` 98.04%，`app/identity` 92.24%，`crates/app/src` 整体 92.00%。计划要求的 100% 未达到，剩余缺口如下。
+
+| 缺口 | 位置 | 性质 |
+|---|---|---|
+| 创建者链最后一道 `role_ceiling_allows` 失败分支 | `domain/identity/mapping.rs` `mapping_write_allowed` | 前两道检查已蕴含它，按现有输入不可达，作为纵深防御保留 |
+| 包络格式未知分支 | `app/license/service.rs` `check_envelope` | `parse_envelope` 已先拒绝未知格式，不可达 |
+| 失效反馈通道关闭、非全局失效范围 | `app/license/evaluator.rs` `run` | `SnapshotHandle` 持有发送端使通道关闭不可达，非全局范围需组织级修订驱动，未做 |
+| `grace_end` 溢出 | `app/license/evaluator.rs` `grace_until` | 授权载荷的窗口校验先拒绝过远的到期时间，导入不可达 |
+| 告警去重竞争分支 | `app/license/gate.rs` `alert_once` | 只在并发插入同一键时进入 |
+| 日志字段求值 | `app/license/jobs.rs` 的 `license_state_recorded` | tracing 在无订阅者时不求值字段，测试进程不装订阅者 |
+| 诊断的 webhook 与 SSO webhook 检查、无 `@` 邮箱遮罩、IdP 失败分类 | `app/identity/diagnostics.rs` 约 90 行 | 管理 HTTP 夹具未接真实 webhook 客户端，需带 `WebhookPeer` 的诊断夹具，未做 |
+| 仓库或 Redis 故障注入路径（`session_subject`、`reload`、`mark_checked` 等） | `app/identity/{sessions,directory,domains,local,login,onboarding,scim,api_auth}.rs` | 需要包装 `LoginRepo`、`IdentityRepo`、`DomainRepo` 的故障注入夹具，未做 |
+| `LicenseAdminFlows`、`DomainAdminFlows`、`ProviderAdminFlows`、`ScimAdminFlows` 的转发方法 | `app/license/service.rs`、`app/identity/{domains,providers,scim}.rs` | 纯转发，只经真实装配的管理 HTTP 到达 |
+| JWT 声明的布尔与数字取值、`email_verified` 字符串形式 | `app/identity/bearer.rs` | 需要对应形状的签名令牌用例，未做 |
+| HIBP 命中与查询失败 | `app/identity/{local,onboarding}.rs` | 依赖 HIBP 实时服务或可注入的假服务，按 E-LIVE-1 留在 live 组 |
+
+依赖审计工具本身无法运行，未伪造结果。`cargo deny check advisories` 失败于 cargo-deny 0.18.4 解析不了公告库中的 CVSS 4.0 条目（`RUSTSEC-2026-0073`），需要升级 cargo-deny 或更新公告库解析器后重跑。`cargo outdated` 失败于它为解析依赖复制的临时 `vendor/bergshamra-c14n` 目录缺失（工作区用 `vendor/` 路径依赖），需要对该工具加路径依赖支持或改用 `cargo update --dry-run` 手工核对 `hickory-resolver` 版本后补验。
