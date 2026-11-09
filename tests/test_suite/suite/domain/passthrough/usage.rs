@@ -1415,3 +1415,54 @@ fn pricing_query_parameters_that_are_repeated_empty_or_unreadable_are_unparsed()
     let none = exchange_of("/v1/listen", None, "", false, &sent);
     assert_eq!(facts(deepgram.parse(&none, body)).model, None);
 }
+
+fn limits_of(body: &str) -> Option<litellm_domain::passthrough::usage::RequestLimits> {
+    let sent = headers(&[]);
+    parser(Handler::Anthropic).request_limits(&post("/v1/messages", body, &sent))
+}
+
+#[test]
+fn anthropic_request_names_the_model_and_output_cap_it_can_cost() {
+    let limits = limits_of(
+        r#"{"model":"claude-sonnet-4-20250514","max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}"#,
+    )
+    .expect("a plain request is bounded by its own fields");
+    assert_eq!(limits.model, "claude-sonnet-4-20250514");
+    assert_eq!(limits.max_output_tokens, 1024);
+}
+
+#[test]
+fn anthropic_request_that_changes_the_price_or_runs_tools_has_no_derived_bound() {
+    let unbounded = [
+        r#"{"model":"m","max_tokens":10,"cache_control":{"type":"ephemeral"}}"#,
+        r#"{"model":"m","max_tokens":10,"service_tier":"auto"}"#,
+        r#"{"model":"m","max_tokens":10,"inference_geo":"us"}"#,
+        r#"{"model":"m","max_tokens":10,"speed":"fast"}"#,
+        r#"{"model":"m","max_tokens":10,"tools":[{"type":"web_search_20250305","name":"web_search"}]}"#,
+        r#"{"model":"m","messages":[]}"#,
+        r#"{"model":"m","max_tokens":0}"#,
+        r#"{"model":"","max_tokens":10}"#,
+        r#"{"max_tokens":10}"#,
+        "not json",
+    ];
+    for body in unbounded {
+        assert_eq!(limits_of(body), None, "{body}");
+    }
+    let custom_tool = r#"{"model":"m","max_tokens":10,"tools":[{"type":"custom","name":"t"}]}"#;
+    assert!(limits_of(custom_tool).is_some());
+}
+
+#[test]
+fn only_the_anthropic_messages_route_has_a_derived_bound() {
+    let sent = headers(&[]);
+    let body = r#"{"model":"m","max_tokens":10}"#;
+    let anthropic = parser(Handler::Anthropic);
+    assert_eq!(
+        anthropic.request_limits(&post("/v1/models", body, &sent)),
+        None
+    );
+    assert_eq!(
+        parser(Handler::Vertex).request_limits(&post("/v1/messages", body, &sent)),
+        None
+    );
+}

@@ -22,6 +22,7 @@ use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{AdmittedOp, EventMeta, SettleItem};
 use litellm_ports::passthrough::UpstreamFault;
+use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
@@ -105,6 +106,9 @@ pub(super) struct Ledger {
     pub(super) version: PriceVersion,
     pub(super) endpoint: PassthroughEndpointId,
     pub(super) retries: u32,
+    /// The bound the request alone set (its output cap priced), when the endpoint declares no
+    /// maximum; the parser's figure is held to it as it is to a declared maximum.
+    pub(super) derived: Option<Decimal>,
 }
 
 fn usage(source: UsageSource, requests: u64) -> Usage {

@@ -258,6 +258,13 @@ pub trait StreamUsage: Send {
     /// What the frames seen so far say, for a stream that was cut.
     fn partial(&self) -> Option<Usage>;
 }
+/// What a request says by itself it can cost at most: the model it names and the most output
+/// tokens it allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestLimits {
+    pub model: String,
+    pub max_output_tokens: u64,
+}
 
 pub trait UsageParser: Send + Sync {
     fn handler(&self) -> Handler;
@@ -275,6 +282,12 @@ pub trait UsageParser: Send + Sync {
             stream.frame(frame);
         }
         stream.finish()
+    }
+    /// The limits the request alone sets, `None` when the route is not one that has them, the
+    /// request does not name them, or it asks for something the limits do not bound (a tool the
+    /// provider runs and charges for, prompt caching).
+    fn request_limits(&self, _ex: &Exchange<'_>) -> Option<RequestLimits> {
+        None
     }
 
     /// Whether a request is the creation of a provider batch: a POST to the batch collection

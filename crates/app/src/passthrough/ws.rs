@@ -605,12 +605,12 @@ impl PassthroughSockets {
         let first = window_key(request_id, 0);
         let session_plan = CallPlan {
             ops: Vec::new(),
-            ..service.plan(target, first, version, Vec::new())
+            ..service.plan(target, first, version, Vec::new(), None)
         };
         let session = admission
             .admit(principal, SESSION_SHAPE, session_plan)
             .await?;
-        let window_plan = service.plan(target, first, version, Vec::new());
+        let window_plan = service.plan(target, first, version, Vec::new(), None);
         let ticket = match admission.arm(principal, WINDOW_SHAPE, window_plan).await {
             Ok(ticket) => ticket,
             Err(failure) => {
@@ -659,6 +659,7 @@ async fn ledger_of(
         version: billing.version,
         endpoint: target.id,
         retries: billing.retries,
+        derived: None,
     })
 }
 
@@ -1020,6 +1021,7 @@ impl Driver {
             window_key(self.live.request_id, part),
             billing.version,
             Vec::new(),
+            None,
         );
         let armed = billing
             .admission

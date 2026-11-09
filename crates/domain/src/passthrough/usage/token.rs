@@ -5,9 +5,9 @@
 use serde_json::{Map, Value};
 
 use super::{
-    BatchCreated, Exchange, Facts, Handler, NoStream, ParseResult, StreamUsage, Unparsed,
-    UsageParser, add_usage, authoritative, ends, model_in_path, normalized, owned_text, parse_json,
-    plausible_ref, text, wire,
+    BatchCreated, Exchange, Facts, Handler, NoStream, ParseResult, RequestLimits, StreamUsage,
+    Unparsed, UsageParser, add_usage, authoritative, ends, model_in_path, normalized, owned_text,
+    parse_json, plausible_ref, text, wire,
 };
 use crate::money::Quantity;
 use crate::passthrough::route::HttpMethod;
@@ -138,6 +138,35 @@ impl UsageParser for Anthropic {
 
     fn stream(&self, _ex: &Exchange<'_>) -> Box<dyn StreamUsage> {
         Box::new(AnthropicStream::default())
+    }
+    fn request_limits(&self, ex: &Exchange<'_>) -> Option<RequestLimits> {
+        let priced_differently = [
+            &b"cache_control"[..],
+            b"service_tier",
+            b"inference_geo",
+            b"\"speed\"",
+        ]
+        .iter()
+        .any(|needle| contains(ex.request_body, needle));
+        if !self.applies(ex) || priced_differently {
+            return None;
+        }
+        let doc = ex.request_json()?;
+        let provider_run_tool = doc
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| {
+                tools.iter().any(|tool| {
+                    tool.get("type")
+                        .is_some_and(|kind| kind.as_str() != Some("custom"))
+                })
+            });
+        let model = text(&doc, "model").filter(|model| !model.is_empty())?;
+        let max_output_tokens = doc.get("max_tokens").and_then(Value::as_u64)?;
+        (!provider_run_tool && max_output_tokens > 0).then(|| RequestLimits {
+            model: model.to_owned(),
+            max_output_tokens,
+        })
     }
 
     fn batch_request(&self, method: HttpMethod, path: &str) -> bool {
@@ -885,4 +914,10 @@ impl UsageParser for VertexAiLive {
             invalid: false,
         })
     }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
