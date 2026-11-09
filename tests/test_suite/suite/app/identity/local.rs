@@ -3,6 +3,7 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
@@ -25,7 +26,7 @@ use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::logins::PgLoginRepo;
 use litellm_infra_redis::{KeySpace, RedisFlowStore, RedisLoginThrottle, RedisSessionStore};
 use litellm_ports::identity::{IdentityRepo, LoginRepo, PasswordHasher};
-use litellm_ports::sessions::SessionHash;
+use litellm_ports::sessions::{SessionHash, SessionRecord, SessionStore, SessionStoreError};
 use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::spans::{SpanCapture, set_thread_default};
@@ -1017,6 +1018,272 @@ async fn platform_admin_of_an_sso_enforced_org_is_still_allowlisted_and_throttle
             ),
             "a banned source cannot log in as the platform admin either"
         );
+    })
+    .await;
+}
+
+#[derive(Default)]
+struct StoreSwitches {
+    down: AtomicBool,
+    delete_down: AtomicBool,
+    touch_finds_nothing: AtomicBool,
+    touch_down: AtomicBool,
+}
+
+struct FlakyStore {
+    inner: RedisSessionStore,
+    switches: Arc<StoreSwitches>,
+}
+
+impl FlakyStore {
+    fn reachable(&self) -> Result<(), SessionStoreError> {
+        if self.switches.down.load(Ordering::SeqCst) {
+            return Err(SessionStoreError::Unavailable);
+        }
+        Ok(())
+    }
+}
+
+impl SessionStore for FlakyStore {
+    async fn create(
+        &self,
+        h: &SessionHash,
+        rec: &SessionRecord,
+        ttl: Duration,
+    ) -> Result<(), SessionStoreError> {
+        self.reachable()?;
+        self.inner.create(h, rec, ttl).await
+    }
+
+    async fn get(&self, h: &SessionHash) -> Result<Option<SessionRecord>, SessionStoreError> {
+        self.reachable()?;
+        self.inner.get(h).await
+    }
+
+    async fn touch(
+        &self,
+        h: &SessionHash,
+        last_seen: jiff::Timestamp,
+        ttl: Duration,
+    ) -> Result<bool, SessionStoreError> {
+        self.reachable()?;
+        if self.switches.touch_down.load(Ordering::SeqCst) {
+            return Err(SessionStoreError::Unavailable);
+        }
+        if self.switches.touch_finds_nothing.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        self.inner.touch(h, last_seen, ttl).await
+    }
+
+    async fn delete(&self, h: &SessionHash) -> Result<(), SessionStoreError> {
+        self.reachable()?;
+        if self.switches.delete_down.load(Ordering::SeqCst) {
+            return Err(SessionStoreError::Unavailable);
+        }
+        self.inner.delete(h).await
+    }
+
+    async fn list_for_user(
+        &self,
+        user: UserId,
+    ) -> Result<Vec<(SessionHash, SessionRecord)>, SessionStoreError> {
+        self.reachable()?;
+        self.inner.list_for_user(user).await
+    }
+
+    async fn delete_for_user(&self, user: UserId) -> Result<u64, SessionStoreError> {
+        self.reachable()?;
+        self.inner.delete_for_user(user).await
+    }
+}
+
+type FlakySessions = Sessions<PgLoginRepo, FlakyStore, TestClock, PgIdentityRepo>;
+
+async fn flaky_sessions(rig: &Rig) -> (FlakySessions, Arc<StoreSwitches>) {
+    let switches = Arc::new(StoreSwitches::default());
+    let client = connect(&rig.redis).await;
+    let sessions = Sessions::new(
+        Arc::new(rig.logins.clone()),
+        FlakyStore {
+            inner: RedisSessionStore::new(client, KeySpace::new(rig.redis.prefix())),
+            switches: Arc::clone(&switches),
+        },
+        rig.directory.clone(),
+        rig.fx.clock.clone(),
+    );
+    (sessions, switches)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_session_store_outage_is_unavailable_never_unauthenticated() {
+    bounded(async {
+        let rig = Rig::new("local_store_outage").await;
+        let user = rig
+            .user("alice@example.test", Some(Role::PlatformAdmin), PASSWORD)
+            .await;
+        let (sessions, switches) = flaky_sessions(&rig).await;
+        let live = sessions.issue(user, None, &here()).await.unwrap();
+        let root = sessions
+            .authenticate(&live.session_id, None, None, false, &here())
+            .await
+            .unwrap();
+
+        switches.down.store(true, Ordering::SeqCst);
+
+        assert_eq!(
+            sessions.issue(user, None, &here()).await.err(),
+            Some(LoginError::Unavailable)
+        );
+        assert_eq!(
+            sessions
+                .authenticate(&live.session_id, None, None, false, &here())
+                .await
+                .err(),
+            Some(AuthError::Unavailable)
+        );
+        assert_eq!(
+            sessions.logout(&live.session_id).await,
+            Err(SessionError::Unavailable)
+        );
+        assert_eq!(
+            sessions.list(&root, user).await.err(),
+            Some(SessionError::Unavailable)
+        );
+        assert_eq!(
+            sessions.revoke(&root, &session_hash(&live)).await,
+            Err(SessionError::Unavailable)
+        );
+
+        switches.down.store(false, Ordering::SeqCst);
+        switches.delete_down.store(true, Ordering::SeqCst);
+        assert_eq!(
+            sessions.logout(&live.session_id).await,
+            Err(SessionError::Unavailable),
+            "a session that cannot be deleted is not reported as logged out"
+        );
+        assert_eq!(
+            sessions.revoke(&root, &session_hash(&live)).await,
+            Err(SessionError::Unavailable)
+        );
+        switches.delete_down.store(false, Ordering::SeqCst);
+        assert!(
+            sessions
+                .authenticate(&live.session_id, None, None, false, &here())
+                .await
+                .is_ok(),
+            "the session survived the failed deletes"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn renewal_trouble_never_ends_a_session_but_a_vanished_one_is_unauthenticated() {
+    bounded(async {
+        let rig = Rig::new("local_renewal_trouble").await;
+        let user = rig.user("alice@example.test", None, PASSWORD).await;
+        let (sessions, switches) = flaky_sessions(&rig).await;
+        let live = sessions.issue(user, None, &here()).await.unwrap();
+        let here = here();
+        let authenticate = || sessions.authenticate(&live.session_id, None, None, false, &here);
+
+        rig.fx.clock.advance(SignedDuration::from_mins(2));
+        switches.touch_finds_nothing.store(true, Ordering::SeqCst);
+        assert_eq!(
+            authenticate().await.err(),
+            Some(AuthError::Unauthenticated),
+            "the session vanished between the read and the renewal"
+        );
+        switches.touch_finds_nothing.store(false, Ordering::SeqCst);
+        assert!(authenticate().await.is_ok());
+
+        rig.fx.clock.advance(SignedDuration::from_mins(2));
+        switches.touch_down.store(true, Ordering::SeqCst);
+        assert!(
+            authenticate().await.is_ok(),
+            "a failed renewal keeps the session on its earlier deadline"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_disabled_user_is_never_issued_a_session() {
+    bounded(async {
+        let rig = Rig::new("local_issue_disabled").await;
+        let user = rig.user("alice@example.test", None, PASSWORD).await;
+        sqlx::query!(
+            "UPDATE users SET status = 'disabled' WHERE id = $1",
+            to_uuid(user.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            rig.sessions.issue(user, None, &here()).await.err(),
+            Some(LoginError::Disabled)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_oversized_password_is_refused_without_being_hashed() {
+    bounded(async {
+        let capture = SpanCapture::install();
+        let rig = Rig::new("local_oversized_password").await;
+        rig.user("dan@example.test", None, PASSWORD).await;
+        let base = capture.closed("password.verify").len();
+
+        let refused = rig
+            .attempt("dan@example.test", &"p".repeat(600), &here())
+            .await;
+
+        assert_eq!(refused, Err(LoginError::InvalidCredentials));
+        assert_eq!(
+            capture.closed("password.verify").len(),
+            base,
+            "no argon2 work is spent on a password no policy allows"
+        );
+        assert!(
+            rig.attempt("dan@example.test", PASSWORD, &here())
+                .await
+                .is_ok()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn only_a_session_can_change_a_password() {
+    bounded(async {
+        let rig = Rig::new("local_change_password_caller").await;
+        let master = Actor {
+            subject: litellm_domain::authz::Subject {
+                caller: Caller::MasterKey,
+                grants: Vec::new(),
+            },
+            audit_id: "master".to_owned(),
+        };
+
+        let refused = rig
+            .login
+            .change_password(
+                &master,
+                secret(PASSWORD),
+                secret("another correct horse battery staple"),
+                &here(),
+            )
+            .await;
+
+        assert_eq!(refused.err(), Some(LoginError::InvalidCredentials));
     })
     .await;
 }

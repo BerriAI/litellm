@@ -3,7 +3,7 @@
 
 use http::{Method, StatusCode};
 use litellm_domain::identity::provider::ProviderKind;
-use litellm_domain::ids::{IdentityProviderId, OrgId};
+use litellm_domain::ids::{IdentityProviderId, LicenseId, OrgId};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
@@ -341,6 +341,58 @@ async fn gated_configs_lists_p6_sources() {
             .send(&rig.app)
             .await;
         assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn revocation_list_is_imported_by_platform_admins_and_read_back() {
+    bounded(async {
+        let rig = AdminRig::new("admin_license_revocations").await;
+        rig.bootstrap().await;
+        let revoked = LicenseId::new(Ulid::new());
+        let envelope = String::from_utf8(rig.base.srl_envelope(3, revoked)).unwrap();
+        let body = json!({"envelope": envelope});
+
+        let none = body_json(
+            rig.key(Method::GET, "/admin/v1/license-revocations")
+                .send(&rig.app)
+                .await,
+        )
+        .await;
+        assert_eq!(none["srl"], Value::Null);
+
+        rig.base
+            .user_with_password("member@example.test", PASSWORD)
+            .await;
+        let member = rig.login("member@example.test", PASSWORD).await;
+        let refused = member
+            .write(Method::POST, "/admin/v1/license-revocations")
+            .json(&body)
+            .send(&rig.app)
+            .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+        let imported = rig
+            .key(Method::POST, "/admin/v1/license-revocations")
+            .json(&body)
+            .send(&rig.app)
+            .await;
+        assert_eq!(imported.status(), StatusCode::CREATED);
+        assert_eq!(body_json(imported).await["sequence"], json!(3));
+
+        let listed = body_json(
+            rig.key(Method::GET, "/admin/v1/license-revocations")
+                .send(&rig.app)
+                .await,
+        )
+        .await;
+        assert_eq!(listed["srl"]["sequence"], json!(3));
+        assert_eq!(
+            listed["srl"]["revoked"][0]["license_id"],
+            json!(revoked.to_string())
+        );
     })
     .await;
 }

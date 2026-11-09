@@ -1450,3 +1450,54 @@ fn rollback_and_t_eval() {
     assert_eq!(startup_high_water(hw, Some(spend), Some(audit)), spend);
     assert_eq!(startup_high_water(spend, Some(audit), Some(hw)), spend);
 }
+
+#[test]
+fn write_class_names_and_the_absent_to_absent_write() {
+    assert_eq!(
+        classify_write(FeatureId::OrgIdp, None, None),
+        WriteClass::Neutral
+    );
+    for (class, name) in [
+        (WriteClass::Create, "create"),
+        (WriteClass::Expand, "expand"),
+        (WriteClass::Neutral, "neutral"),
+        (WriteClass::Narrow, "narrow"),
+        (WriteClass::Disable, "disable"),
+        (WriteClass::Delete, "delete"),
+    ] {
+        assert_eq!(class.as_str(), name);
+    }
+}
+
+#[test]
+fn an_idp_gate_widens_with_every_step_up_the_role_ladder() {
+    use litellm_domain::authz::Role;
+    use litellm_domain::identity::mapping::idp_gate;
+
+    let ladder = [
+        Role::PlatformAdmin,
+        Role::PlatformViewer,
+        Role::OrgAdmin,
+        Role::TeamAdmin,
+        Role::ProjectAdmin,
+        Role::Member,
+        Role::Viewer,
+        Role::BillingAdmin,
+    ];
+    for (idx, higher) in ladder.iter().enumerate() {
+        for lower in &ladder[idx + 1..] {
+            let low = GatedConfig::Idp(idp_gate(true, BTreeSet::new(), *lower));
+            let high = GatedConfig::Idp(idp_gate(true, BTreeSet::new(), *higher));
+            assert_eq!(
+                classify_write(FeatureId::OrgIdp, Some(&low), Some(&high)),
+                WriteClass::Expand,
+                "{lower:?} -> {higher:?}"
+            );
+            assert_eq!(
+                classify_write(FeatureId::OrgIdp, Some(&high), Some(&low)),
+                WriteClass::Narrow,
+                "{higher:?} -> {lower:?}"
+            );
+        }
+    }
+}

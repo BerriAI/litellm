@@ -21,11 +21,11 @@ use litellm_app::error::AppError;
 use litellm_app::identity::providers::{
     IdentityError, JwtKeyMappingDraft, MappingDraft, MappingTargetSpec,
 };
-use litellm_app::jobs::Job;
+use litellm_app::jobs::{Job, Schedule};
 use litellm_app::license::{
-    Gate, GateCounters, GatedObject, ImportStatus, LicenseClockTick, LicenseError,
-    LicenseEvaluator, LicenseHandle, LicenseService, LicenseStateRecord, LicenseUsageReconcile,
-    RuntimeDecision,
+    Gate, GateCounters, GatedConfigEntry, GatedConfigSource, GatedObject, ImportStatus,
+    LicenseAdminFlows, LicenseApi, LicenseClockTick, LicenseError, LicenseEvaluator, LicenseHandle,
+    LicenseService, LicenseStateRecord, LicenseUsageReconcile, RuntimeDecision,
 };
 use litellm_app::ops::{PostgresHealth, Readiness, ReadinessConfig, RedisHealth};
 use litellm_app::secrets::{CredentialService, PlaintextCache};
@@ -897,6 +897,18 @@ struct ScriptedRepo {
     inputs: LicenseInputs,
     fail: Arc<AtomicBool>,
     loads: Arc<AtomicUsize>,
+    fail_writes: Arc<AtomicBool>,
+}
+
+impl ScriptedRepo {
+    fn refuse_when_writes_fail(&self) -> Result<(), LicenseRepoError> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(LicenseRepoError::Persistence(
+                "scripted write failure".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl LicenseRepo for ScriptedRepo {
@@ -940,6 +952,7 @@ impl LicenseRepo for ScriptedRepo {
         reason: &str,
         envelope_sha256: [u8; 32],
     ) -> Result<(), LicenseRepoError> {
+        self.refuse_when_writes_fail()?;
         self.inner
             .record_rejection(audit, reason, envelope_sha256)
             .await
@@ -950,10 +963,12 @@ impl LicenseRepo for ScriptedRepo {
         audit: &AuditEntry,
         write: &GatedWrite,
     ) -> Result<(), LicenseRepoError> {
+        self.refuse_when_writes_fail()?;
         self.inner.record_gated_write(audit, write).await
     }
 
     async fn record_feature_alert(&self, alert: &FeatureAlert) -> Result<(), LicenseRepoError> {
+        self.refuse_when_writes_fail()?;
         self.inner.record_feature_alert(alert).await
     }
 
@@ -1036,6 +1051,7 @@ async fn run_evaluates_at_start_every_minute_and_keeps_the_last_evaluation_on_fa
             inputs: env.repo.load_inputs().await.unwrap(),
             fail: Arc::clone(&fail),
             loads: Arc::clone(&loads),
+            fail_writes: Arc::new(AtomicBool::new(false)),
         };
         let (handle, writer) = LicenseHandle::new();
         let evaluator = Arc::new(LicenseEvaluator::new(
@@ -2563,6 +2579,368 @@ async fn license_loss_never_mutates_data() {
         let before = content_digest(&env.pool).await;
         env.revoke(license).await;
         assert_eq!(content_digest(&env.pool).await, before);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn license_jobs_declare_their_names_schedules_and_roles() {
+    bounded(async {
+        let env = setup("license_job_declarations").await;
+        let tick = LicenseClockTick {
+            repo: env.repo.clone(),
+        };
+        let state = env.state_job();
+        let usage = env.usage_job();
+
+        assert_eq!(tick.name(), JobName(CLOCK_JOB));
+        assert_eq!(
+            tick.schedule(),
+            Schedule::Every(Duration::from_secs(5 * 60))
+        );
+        assert!(!tick.admin_only(), "every role advances the license clock");
+
+        assert_eq!(state.name(), JobName(STATE_JOB));
+        assert_eq!(state.schedule(), Schedule::Every(Duration::from_secs(60)));
+        assert!(!state.admin_only(), "every role records the state");
+
+        assert_eq!(usage.name(), JobName(USAGE_JOB));
+        assert!(matches!(usage.schedule(), Schedule::DailyAt(_)));
+        assert!(usage.admin_only(), "only the admin role recounts usage");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn entering_grace_alerts_once_per_day() {
+    bounded(async {
+        let env = setup("license_job_grace").await;
+        let spec = env.spec(env.pg_now().await - DAY).await;
+        env.import(env.license(&spec)).await;
+        let leader = env.elect(STATE_JOB, 1).await;
+        let job = env.state_job();
+        let mut t_eval = None;
+
+        for _ in 0..2 {
+            let evaluation = env.evaluator.evaluate_once().await.unwrap();
+            assert_eq!(evaluation.state, LicenseState::Grace);
+            t_eval = Some(evaluation.t_eval);
+            job.run_once(&leader).await.unwrap();
+        }
+
+        let day = t_eval.unwrap().strftime("%Y-%m-%d").to_string();
+        assert_eq!(
+            env.license_alerts("license_grace").await,
+            vec![Some(format!("license_grace:{day}"))]
+        );
+        assert_eq!(env.stored_state().await, "grace");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn over_limit_grace_alerts_through_the_state_record() {
+    bounded(async {
+        let env = setup("license_job_over_limit_alert").await;
+        env.count_root_user().await;
+        env.install_limits(json!({"max_users": 1})).await;
+        env.user("a@example.test").await;
+        let evaluation = env.evaluator.evaluate_once().await.unwrap();
+        assert_eq!(evaluation.state, LicenseState::OverLimitGrace);
+        let leader = env.elect(STATE_JOB, 1).await;
+
+        env.state_job().run_once(&leader).await.unwrap();
+
+        let day = evaluation.t_eval.strftime("%Y-%m-%d").to_string();
+        assert!(
+            env.license_alerts("license_over_limit")
+                .await
+                .contains(&Some(format!("license_over_limit:{day}")))
+        );
+        assert_eq!(env.stored_state().await, "over_limit_grace");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_removed_license_is_restored_by_importing_it_again() {
+    bounded(async {
+        let env = setup("license_import_restore").await;
+        let spec = env.spec(env.pg_now().await + DAY * 100).await;
+        let envelope = vec![env.license(&spec)];
+        env.service
+            .import(&env.root, &envelope, "restore-1")
+            .await
+            .unwrap();
+        env.service.remove(&env.root, spec.id).await.unwrap();
+
+        let again = env
+            .service
+            .import(&env.root, &envelope, "restore-2")
+            .await
+            .unwrap();
+
+        assert_eq!(again.licenses, vec![(spec.id, ImportStatus::Restored)]);
+        assert_eq!(env.license_rows().await, 1);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revocations_return_the_stored_list_to_readers_only() {
+    bounded(async {
+        let env = setup("license_revocations_read").await;
+        let spec = env.spec(env.pg_now().await + DAY * 100).await;
+        assert_eq!(env.service.revocations(&env.root).await, Ok(None));
+        env.import(env.srl(7, &[spec.id])).await;
+
+        let stored = env.service.revocations(&env.root).await.unwrap().unwrap();
+
+        assert_eq!(stored.sequence, 7);
+        assert_eq!(
+            stored
+                .revoked
+                .iter()
+                .map(|r| r.license_id)
+                .collect::<Vec<_>>(),
+            vec![spec.id]
+        );
+        let outsider = session(
+            UserId::new(Ulid::new()),
+            at(Role::Member, RoleScope::Org(OrgId::new(Ulid::new()))),
+        );
+        assert_eq!(
+            env.service.revocations(&outsider).await,
+            Err(LicenseError::Forbidden)
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_revocation_list_with_a_bad_signature_is_rejected_and_audited() {
+    bounded(async {
+        let env = setup("license_srl_bad_signature").await;
+        let tampered = flip_signature_char(&env.srl(1, &[]));
+
+        let rejected = env.service.import_srl(&env.root, &tampered).await;
+
+        assert_eq!(
+            rejected,
+            Err(LicenseError::Rejected(LicenseRejection::BadSignature))
+        );
+        assert_eq!(env.audit_count("license.rejected").await, 1);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stored_revocation_list_that_does_not_verify_is_ignored() {
+    bounded(async {
+        let env = setup("license_srl_unverifiable").await;
+        let spec = env.spec(env.pg_now().await + DAY * 100).await;
+        env.import(env.license(&spec)).await;
+        let mut inputs = env.repo.load_inputs().await.unwrap();
+        inputs.srl = Some(flip_signature_char(&env.srl(1, &[spec.id])));
+        let repo = ScriptedRepo {
+            inner: env.repo.clone(),
+            inputs,
+            fail: Arc::new(AtomicBool::new(false)),
+            loads: Arc::new(AtomicUsize::new(0)),
+            fail_writes: Arc::new(AtomicBool::new(false)),
+        };
+        let (_handle, writer) = LicenseHandle::new();
+        let evaluator = LicenseEvaluator::new(
+            repo,
+            Ed25519Verifier::new(env.keys.trusted().unwrap()),
+            writer,
+        );
+
+        let evaluation = evaluator.evaluate_once().await.unwrap();
+
+        assert_eq!(evaluation.state, LicenseState::Valid);
+        assert_eq!(evaluation.effective_license, Some(spec.id));
+        env.close().await;
+    })
+    .await;
+}
+
+async fn repo_whose_audit_writes_fail(env: &Env) -> (ScriptedRepo, Arc<AtomicBool>) {
+    let fail_writes = Arc::new(AtomicBool::new(true));
+    let repo = ScriptedRepo {
+        inner: env.repo.clone(),
+        inputs: env.repo.load_inputs().await.unwrap(),
+        fail: Arc::new(AtomicBool::new(false)),
+        loads: Arc::new(AtomicUsize::new(0)),
+        fail_writes: Arc::clone(&fail_writes),
+    };
+    (repo, fail_writes)
+}
+
+#[tokio::test]
+async fn a_denied_write_stays_denied_when_its_audit_cannot_be_written() {
+    bounded(async {
+        let env = setup("license_gate_audit_failure").await;
+        let (repo, _) = repo_whose_audit_writes_fail(&env).await;
+        let gate = Gate::new(
+            env.handle.clone(),
+            repo,
+            UlidGen,
+            Arc::new(GateCounters::default()),
+        );
+        let ip = FeatureId::ScopedIpAllowlist;
+
+        let denied = gate
+            .check_write(
+                &env.root,
+                ip,
+                None,
+                Some(&cidrs(&["10.0.0.0/8"])),
+                &object("t1"),
+            )
+            .await;
+
+        assert_eq!(denied, Err(LicenseError::LicenseRequired { feature: ip }));
+        assert_eq!(env.audit_count("license.gated_write_denied").await, 0);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_runtime_alert_neither_changes_the_decision_nor_is_retried_within_the_hour() {
+    bounded(async {
+        let env = setup("license_runtime_alert_failure").await;
+        let (repo, fail_writes) = repo_whose_audit_writes_fail(&env).await;
+        let counters = Arc::new(GateCounters::default());
+        let gate = Gate::new(env.handle.clone(), repo, UlidGen, Arc::clone(&counters));
+        let block = FeatureId::JwtAuth;
+
+        assert_eq!(gate.runtime(block, "provider-a"), RuntimeDecision::Block);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            env.license_alerts("license_feature_blocked")
+                .await
+                .is_empty()
+        );
+
+        fail_writes.store(false, Ordering::SeqCst);
+        assert_eq!(gate.runtime(block, "provider-a"), RuntimeDecision::Block);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(counters.blocked_total(block), 2);
+        assert!(
+            env.license_alerts("license_feature_blocked")
+                .await
+                .is_empty(),
+            "a failed alert is not retried before its entry expires"
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_rejected_import_is_still_reported_when_its_audit_cannot_be_written() {
+    bounded(async {
+        let env = setup("license_reject_audit_failure").await;
+        let (repo, _) = repo_whose_audit_writes_fail(&env).await;
+        let service = LicenseService::new(
+            repo,
+            Ed25519Verifier::new(env.keys.trusted().unwrap()),
+            env.handle.clone(),
+            Arc::new(GateCounters::default()),
+            UlidGen,
+        );
+        let spec = env.spec(env.pg_now().await + DAY * 100).await;
+
+        let rejected = service
+            .import(
+                &env.root,
+                &[flip_signature_char(&env.license(&spec))],
+                "ra1",
+            )
+            .await;
+
+        assert_eq!(
+            rejected,
+            Err(LicenseError::Rejected(LicenseRejection::BadSignature))
+        );
+        assert_eq!(env.audit_count("license.rejected").await, 0);
+        env.close().await;
+    })
+    .await;
+}
+
+struct FixedSource(Vec<GatedConfigEntry>);
+
+impl GatedConfigSource for FixedSource {
+    async fn gated_configs(
+        &self,
+        _org: Option<OrgId>,
+    ) -> Result<Vec<GatedConfigEntry>, LicenseError> {
+        Ok(self.0.clone())
+    }
+}
+
+fn gated_entry(owner_org: Option<OrgId>, id: &str) -> GatedConfigEntry {
+    GatedConfigEntry {
+        feature: FeatureId::ScopedIpAllowlist,
+        owner_org,
+        object_kind: "organization",
+        object_id: id.to_owned(),
+        summary: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn gated_configs_of_both_sources_are_listed_and_org_admins_see_only_their_own() {
+    bounded(async {
+        let env = setup("license_gated_two_sources").await;
+        let (org_a, org_b) = (OrgId::new(Ulid::new()), OrgId::new(Ulid::new()));
+        let sources = (
+            FixedSource(vec![
+                gated_entry(None, "platform"),
+                gated_entry(Some(org_a), "a"),
+            ]),
+            FixedSource(vec![gated_entry(Some(org_b), "b")]),
+        );
+        let service = LicenseService::new(
+            env.repo.clone(),
+            Ed25519Verifier::new(env.keys.trusted().unwrap()),
+            env.handle.clone(),
+            Arc::new(GateCounters::default()),
+            UlidGen,
+        );
+        let api = LicenseApi::new(Arc::new(service), sources);
+        let ids = |entries: Vec<GatedConfigEntry>| -> Vec<String> {
+            entries.into_iter().map(|e| e.object_id).collect()
+        };
+
+        let platform = api.gated_configs(&env.root, None).await.unwrap();
+        assert_eq!(ids(platform), ["platform", "a", "b"]);
+
+        let org_admin = session(
+            UserId::new(Ulid::new()),
+            at(Role::OrgAdmin, RoleScope::Org(org_a)),
+        );
+        let own = api.gated_configs(&org_admin, None).await.unwrap();
+        assert_eq!(ids(own), ["a"]);
+
+        let outsider = session(
+            UserId::new(Ulid::new()),
+            at(Role::Member, RoleScope::Org(org_a)),
+        );
+        assert_eq!(
+            api.gated_configs(&outsider, None).await,
+            Err(LicenseError::Forbidden)
+        );
         env.close().await;
     })
     .await;
