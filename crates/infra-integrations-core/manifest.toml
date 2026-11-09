@@ -1463,3 +1463,157 @@ enum = ["hourly", "daily"]
 
 [integration.schema.properties.backfill_days]
 type = "integer"
+
+[[integration]]
+id = "vantage"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "vantage::VantageDriver"
+delivery = "scheduled"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org"]
+feature = "core"
+config_schema = "VantageConfig"
+secrets = ["api_key", "integration_token"]
+legacy_names = ["vantage"]
+legacy_source = "litellm/integrations/vantage/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.cadence]
+type = "string"
+enum = ["hourly", "daily"]
+
+[integration.schema.properties.backfill_days]
+type = "integer"
+
+[[integration]]
+id = "mavvrik"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "mavvrik::MavvrikDriver"
+delivery = "scheduled"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org"]
+feature = "core"
+config_schema = "MavvrikConfig"
+secrets = ["api_key"]
+legacy_names = ["mavvrik"]
+legacy_source = "litellm/integrations/mavvrik_focus/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.connection_id]
+type = "string"
+
+[integration.schema.properties.backfill_days]
+type = "integer"
+
+[[integration]]
+id = "ternary"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "ternary::TernaryDriver"
+delivery = "scheduled"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org"]
+feature = "core"
+config_schema = "TernaryConfig"
+secrets = ["api_key"]
+legacy_names = ["ternary"]
+legacy_source = "litellm/integrations/ternary/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.connection_id]
+type = "string"
+
+[integration.schema.properties.backfill_days]
+type = "integer"
+
+[[integration]]
+id = "cloudzero"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "cloudzero::CloudZeroDriver"
+delivery = "scheduled"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org"]
+feature = "core"
+config_schema = "CloudZeroConfig"
+secrets = ["api_key"]
+legacy_names = ["cloudzero"]
+legacy_source = "litellm/integrations/cloudzero/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.connection_id]
+type = "string"
+
+[integration.schema.properties.cadence]
+type = "string"
+enum = ["hourly", "daily"]
+
+[integration.schema.properties.backfill_days]
+type = "integer"
+
+[[integration]]
+id = "datadog_cost_management"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "datadog_cost::DatadogCostDriver"
+delivery = "scheduled"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org"]
+feature = "core"
+config_schema = "DatadogCostConfig"
+secrets = ["api_key", "app_key"]
+legacy_names = ["datadog_cost_management"]
+legacy_source = "litellm/integrations/datadog/datadog_cost_management.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.billing_currency]
+type = "string"
+
+[integration.schema.properties.cadence]
+type = "string"
+enum = ["hourly", "daily"]
+
+[integration.schema.properties.backfill_days]
+type = "integer"

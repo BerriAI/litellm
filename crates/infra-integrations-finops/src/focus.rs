@@ -199,7 +199,7 @@ fn iso(at: Timestamp) -> String {
     at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-fn quoted(field: &str) -> String {
+pub(crate) fn quoted(field: &str) -> String {
     if field.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
@@ -207,42 +207,54 @@ fn quoted(field: &str) -> String {
     }
 }
 
-/// The rows as RFC 4180 CSV with a header line, also for no rows.
-pub fn to_csv(rows: &[FocusRow]) -> Vec<u8> {
-    let mut out = COLUMNS.join(",");
+/// The CSV fields of a row in `COLUMNS` order, already quoted.
+pub(crate) fn fields(row: &FocusRow) -> [String; 25] {
+    [
+        row.billed_cost.to_string(),
+        row.effective_cost.to_string(),
+        row.contracted_cost.to_string(),
+        row.list_cost.to_string(),
+        row.metered_only_cost.to_string(),
+        quoted(&row.billing_account_id),
+        quoted(&row.billing_currency),
+        iso(row.billing_period_start),
+        iso(row.billing_period_end),
+        iso(row.charge_period_start),
+        iso(row.charge_period_end),
+        row.charge_category.to_owned(),
+        quoted(&row.charge_description),
+        row.invoice_issuer_name.to_owned(),
+        quoted(&row.provider_name),
+        quoted(&row.publisher_name),
+        row.service_category.to_owned(),
+        quoted(&row.service_name),
+        quoted(&row.resource_id),
+        quoted(&row.resource_type),
+        row.input_tokens.to_string(),
+        row.output_tokens.to_string(),
+        row.cache_read_tokens.to_string(),
+        row.cache_write_tokens.to_string(),
+        row.requests.to_string(),
+    ]
+}
+
+/// A header line and records as RFC 4180 CSV.
+pub(crate) fn csv_text<I: IntoIterator<Item = Vec<String>>>(
+    header: &[&str],
+    records: I,
+) -> Vec<u8> {
+    let mut out = header.join(",");
     out.push_str("\r\n");
-    for row in rows {
-        let fields = [
-            row.billed_cost.to_string(),
-            row.effective_cost.to_string(),
-            row.contracted_cost.to_string(),
-            row.list_cost.to_string(),
-            row.metered_only_cost.to_string(),
-            quoted(&row.billing_account_id),
-            quoted(&row.billing_currency),
-            iso(row.billing_period_start),
-            iso(row.billing_period_end),
-            iso(row.charge_period_start),
-            iso(row.charge_period_end),
-            row.charge_category.to_owned(),
-            quoted(&row.charge_description),
-            row.invoice_issuer_name.to_owned(),
-            quoted(&row.provider_name),
-            quoted(&row.publisher_name),
-            row.service_category.to_owned(),
-            quoted(&row.service_name),
-            quoted(&row.resource_id),
-            quoted(&row.resource_type),
-            row.input_tokens.to_string(),
-            row.output_tokens.to_string(),
-            row.cache_read_tokens.to_string(),
-            row.cache_write_tokens.to_string(),
-            row.requests.to_string(),
-        ];
-        out.push_str(&fields.join(","));
+    for record in records {
+        out.push_str(&record.join(","));
         out.push_str("\r\n");
     }
     out.into_bytes()
+}
+
+/// The rows as RFC 4180 CSV with a header line, also for no rows.
+pub fn to_csv(rows: &[FocusRow]) -> Vec<u8> {
+    csv_text(&COLUMNS, rows.iter().map(|row| fields(row).to_vec()))
 }
 
 /// A cost scaled to the parquet decimal: at most 18 places are kept (the rest rounds), a value

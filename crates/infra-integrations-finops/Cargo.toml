@@ -26,6 +26,7 @@ litellm-util.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 hex.workspace = true
+flate2.workspace = true
 parquet.workspace = true
 rust_decimal.workspace = true
 sha2.workspace = true

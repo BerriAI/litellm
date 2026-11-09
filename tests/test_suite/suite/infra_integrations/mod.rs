@@ -1,6 +1,7 @@
 mod aws_sinks;
 mod config_schema;
 mod egress;
+mod finops_exports;
 mod focus;
 mod fake_destination;
 mod gcp_azure;
