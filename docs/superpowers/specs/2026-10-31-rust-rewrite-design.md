@@ -3509,6 +3509,8 @@ Session 形态。连接建立前完成认证（沿用 ep:2715-2745 的"先认证
 ##### 8.18.5.5 会话状态
 
 见 §6.6 的 `RealtimeSession` 与 `SessionTurn`。
+- **WebSocket 认证 [用户决定，2026-11-09]**：WebSocket 升级在 accept 之前认证，密钥可来自请求头，或来自官方 SDK 使用的子协议 token `openai-insecure-api-key.<key>`（头部优先，精确前缀，空或不一致即 401，握手只选无密钥的子协议，密钥不进日志与审计，见 §8.18.10）。
+
 
 #### 8.18.6 异步作业
 
@@ -3654,7 +3656,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 
 **Realtime 与 Session（§8.18.5）**
 - 每帧一个 request id，会话 id 与帧序号只写审计与日志。`/v1/live/sessions` 按组内 provider 选 wire，混合组拒绝。helper（client_secrets、transcription_sessions、calls）按 `WEBRTC_CALL` 形态准入，要求 deployment 声明 `webrtc_allowed` 与 `max_call_seconds`，按安全系数 1.2 以 `ContractEstimated` 结算，仅 `Authorization` 与 `x-api-key` 类头认证。`max_turns = 0` 表示不限，默认 1000。
-- **未决（待用户裁定，实现不改）：官方 Node SDK 的 WebSocket 把 API 密钥放在子协议 `openai-insecure-api-key.<key>` 里，而网关只从请求头认证 WebSocket 升级（Task 11 裁定 6），所以 SDK 的原生 WebSocket Realtime 形态即使密钥有效也无法连接。是否接受子协议密钥（以及它对日志与代理缓存的泄露面）需要用户决定。当前保持仅头部认证，行为不变。**
+- **WebSocket 密钥来源 [用户决定，2026-11-09]**：所有 WebSocket 升级路由（realtime、live、responses、vertex live 与 passthrough 的 ws 入口）除请求头外也接受官方 SDK 的子协议形态 `Sec-WebSocket-Protocol: openai-insecure-api-key.<key>`（浏览器 WebSocket 无法设头）。规则：请求头里有密钥时头部优先（头部密钥无效不会被子协议救回）；只解析带该精确前缀的 token，其余 token 忽略；空密钥或两个不同密钥按与坏头密钥相同的 401 拒绝；握手响应只选择无密钥的子协议（`realtime`、`openai-beta.realtime-v1`，其余不选），绝不回显带密钥的 token；转给 passthrough 上游的 `Sec-WebSocket-Protocol` 去掉带密钥的 token。凭证随后走与头部密钥相同的查找、组织与团队作用域和限流路径，密钥不进日志、span、错误体与审计。
 
 **托管资源与作业（§8.18.6、§8.18.7）**
 - 所有权按数据库行判断。provider id 的响应字段中，不属于请求的 id 被置为 null 并告警（不原样返回，E-T12-2）。`visible` 对 `deleting` 资源只给所有者（引用得 409），读取与列表立即隐藏。资源缓存键 `(team, id)`，只缓存 `active`，跨实例失效没有通知通道，由 `cache_ttl_seconds` 界定。

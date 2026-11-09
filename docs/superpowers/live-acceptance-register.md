@@ -352,7 +352,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 |---|---|---|
 | `e2e::p4_sdk_live::responses_lifecycle` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_RESPONSES_MODEL` | 官方 SDK 的 Responses create、retrieve、continue、delete、流式与 background 轮询。本机无可用上游：仅有 chat 的上游没有 Responses 响应方向（`bridge_unavailable`），为它写 Responses 字节桩违反 D2 |
 | `e2e::p4_sdk_live::files_batches_create_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_BATCH_MODEL` | SDK 上传文件、创建并轮询 batch |
-| `e2e::p4_sdk_live::realtime_session_turn` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_REALTIME_MODEL` | SDK Realtime 会话回合。SDK 的 WebSocket 把密钥放在子协议里，网关只认头部认证（Task 11 裁定 6），官方 SDK 浏览器形态的连接会被拒，这是需要用户确认的兼容缺口 |
+| `e2e::p4_sdk_live::realtime_session_turn` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_REALTIME_MODEL` | SDK Realtime 会话回合。官方 SDK 的 WebSocket 把密钥放在子协议里，该缺口已按用户 2026-11-09 的裁定解决（所有 WebSocket 路由接受 `openai-insecure-api-key.<key>`，头部优先），本机用与官方 SDK 相同的子协议列表（SDK 类本身只接受 wss，网关测试夹具无 TLS）通过 Node 原生 WebSocket 对带 stub 上游的网关验证连接；此用例补 SDK 类（wss）与真实上游的回合 |
 | `e2e::p4_exit::realtime_turn_billing_matrix` | 同上 | 回合计费矩阵对真实字节 |
 | `e2e::p4_exit::async_jobs_create_poll_cancel_deadline_and_stale_poller` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_BATCH_MODEL` | 作业创建、轮询、取消、时限与陈旧轮询者 |
 | `e2e::p4_exit::managed_files_three_deployments_partial_failure_and_delete` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_FILES_DEPLOYMENTS` | 三个 deployment 上的托管文件部分失败与删除 |
