@@ -57,6 +57,9 @@ fn db(e: impl std::fmt::Display) -> ResourceStoreError {
     ResourceStoreError::Db(e.to_string())
 }
 
+/// The unique index that keeps one file attached to a vector store once.
+const VECTOR_STORE_FILE_UNIQUE: &str = "managed_resources_vector_store_file";
+
 fn corrupt(column: &'static str) -> ResourceStoreError {
     ResourceStoreError::Corrupt(format!("column {column}"))
 }
@@ -220,7 +223,12 @@ pub(crate) async fn insert_in<'e>(
     .execute(executor)
     .await
     .map(drop)
-    .map_err(db)
+    .map_err(
+        |error| match error.as_database_error().and_then(|e| e.constraint()) {
+            Some(VECTOR_STORE_FILE_UNIQUE) => ResourceStoreError::Duplicate,
+            _ => db(error),
+        },
+    )
 }
 
 /// Writes the binding row of `b`, replacing the one of the same deployment.

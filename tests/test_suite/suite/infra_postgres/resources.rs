@@ -11,7 +11,9 @@ use litellm_domain::responses::Owner;
 use litellm_domain::state::managed_resource::{BindingState, MinBindings, ResourceState};
 use litellm_infra_postgres::resources::PgResourceRepo;
 use litellm_ports::billing::{BillingError, BillingRepo, SettleEffect, SettlementBatch};
-use litellm_ports::resources::{MetadataPatch, NewBinding, NewResource, ResourceRepo, ResourceRow};
+use litellm_ports::resources::{
+    MetadataPatch, NewBinding, NewResource, ResourceRepo, ResourceRow, ResourceStoreError,
+};
 use litellm_ports::responses::SealedBytes;
 use serde_json::json;
 use ulid::Ulid;
@@ -474,6 +476,66 @@ async fn an_activation_naming_an_operation_outside_the_batch_is_refused() {
             "{refused:?}"
         );
         assert_eq!(w.row(&id).await.state, ResourceState::Creating);
+        w.close().await;
+    })
+    .await;
+}
+
+impl World {
+    fn file_attachment(&self, store: &ManagedId, file: &ManagedId) -> NewResource {
+        NewResource {
+            kind: "vector_store_file".to_owned(),
+            id: ManagedId::generate("vsf", Ulid::new()).unwrap(),
+            parent: Some(store.clone()),
+            metadata: json!({ "file_id": file.to_string() }),
+            ..self.new_resource(1)
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn one_file_is_attached_to_a_store_once_until_its_attachment_is_released() {
+    bounded(async {
+        let w = world("res_pg_vs_file_unique", 1).await;
+        let store = w.insert(1).await;
+        let file = w.insert(1).await;
+        let other_file = w.insert(1).await;
+        let other_store = w.insert(1).await;
+
+        let first = w.file_attachment(&store, &file);
+        let first_id = first.id.clone();
+        w.repo.insert(first).await.unwrap();
+
+        let duplicate = w.repo.insert(w.file_attachment(&store, &file)).await;
+        assert!(
+            matches!(duplicate, Err(ResourceStoreError::Duplicate)),
+            "{duplicate:?}"
+        );
+        w.repo
+            .insert(w.file_attachment(&store, &other_file))
+            .await
+            .unwrap();
+        w.repo
+            .insert(w.file_attachment(&other_store, &file))
+            .await
+            .unwrap();
+
+        assert!(
+            w.repo
+                .transition(
+                    &first_id,
+                    ResourceState::Creating,
+                    ResourceState::Deleting,
+                    1
+                )
+                .await
+                .unwrap()
+        );
+        w.repo
+            .insert(w.file_attachment(&store, &file))
+            .await
+            .unwrap();
         w.close().await;
     })
     .await;

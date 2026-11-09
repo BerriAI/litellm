@@ -276,6 +276,9 @@ pub(crate) fn store_error(error: ResourceStoreError) -> AppError {
             tracing::error!(event = "resource_store_unavailable", %detail);
             AppError::Admission(crate::admission::AdmissionFailure::PersistenceUnavailable)
         }
+        ResourceStoreError::Duplicate => AppError::InvalidRequest {
+            reason: "the file is already attached to the vector store".to_owned(),
+        },
         ResourceStoreError::Corrupt(detail) => {
             tracing::error!(event = "resource_data_unreadable", %detail);
             AppError::Internal("stored resource data is unreadable")

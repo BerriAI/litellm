@@ -20,6 +20,9 @@ pub enum ResourceStoreError {
     Db(String),
     #[error("stored resource data is unreadable: {0}")]
     Corrupt(String),
+    /// A vector store file of the same file is already attached to the store.
+    #[error("the file is already attached to the vector store")]
+    Duplicate,
 }
 
 /// A resource as it is created: `creating`, version 1, no bindings yet.
