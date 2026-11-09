@@ -202,10 +202,15 @@ impl BackgroundRegistry {
         self.lock().len()
     }
 
+    /// Stops taking executions; the running ones go on.
+    pub fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+    }
+
     /// Stops taking executions, waits up to `grace` for the running ones to end, and stops the
     /// ones still running: their upstream calls are cancelled and they settle on what they got.
     pub async fn drain(&self, grace: Duration) {
-        self.closing.store(true, Ordering::SeqCst);
+        self.close();
         if tokio::time::timeout(grace, self.until_idle()).await.is_ok() {
             return;
         }

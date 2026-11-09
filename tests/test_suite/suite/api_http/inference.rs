@@ -661,6 +661,7 @@ async fn payload_limit_holds_behind_the_outer_body_limit() {
                 max_concurrency: 64,
                 data_plane_cors_origins: Vec::new(),
                 admin_cors_origins: Vec::new(),
+                body_limit_exemption: litellm_api_http::inbound::BodyLimitExemption::none(),
             },
             Plane::DataPlane,
         );

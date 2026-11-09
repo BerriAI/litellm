@@ -26,11 +26,12 @@ use litellm_infra_providers_core::exchange::{
 use litellm_infra_providers_core::transport::{PodRoute, Transport};
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::{
-    Call, CallResult, Capabilities, CostBoundProvider, DeploymentView, FrozenBody, FrozenRequest,
-    GeminiGenerateProvider, Outcome, ParamMatrix, PriceLookup, Protocol, ProtocolSet, Provider,
-    ProviderId, ResolvedCredentials, StreamItem, UpstreamError, upstream_model_of,
+    Call, CallResult, Capabilities, CostBoundProvider, DeploymentView, FamilyPorts, FrozenBody,
+    FrozenRequest, GeminiGenerateProvider, Outcome, ParamMatrix, PriceLookup, Protocol,
+    ProtocolSet, Provider, ProviderId, ProviderPorts, ResolvedCredentials, StreamItem,
+    UpstreamError, upstream_model_of,
 };
-use litellm_ports::session::SocketDialer;
+use litellm_ports::session::{RealtimeProvider, SocketDialer};
 use litellm_protocol::generate_content::{self, Invocation};
 use url::Url;
 
@@ -59,6 +60,26 @@ pub struct GoogleAdapter {
 impl GoogleAdapter {
     pub fn new(deps: GoogleDeps) -> GoogleAdapter {
         GoogleAdapter { deps }
+    }
+
+    /// The families this adapter serves: native `generateContent` and Live sessions.
+    pub fn ports(self) -> ProviderPorts {
+        let adapter = Arc::new(self);
+        ProviderPorts {
+            chat: None,
+            messages: None,
+            responses: None,
+            completions: None,
+            embeddings: None,
+            count_tokens: None,
+            models: None,
+            families: FamilyPorts {
+                gemini_generate: Some(Arc::clone(&adapter) as Arc<dyn GeminiGenerateProvider>),
+                realtime: Some(Arc::clone(&adapter) as Arc<dyn RealtimeProvider>),
+                ..FamilyPorts::default()
+            },
+            bound: adapter,
+        }
     }
 
     /// Adds the credentials to a request: a header, or the `key` query parameter.
