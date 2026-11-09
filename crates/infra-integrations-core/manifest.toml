@@ -1413,3 +1413,53 @@ type = "string"
 
 [integration.schema.properties.event_type]
 type = "string"
+
+[[integration]]
+id = "focus"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "focus_export::FocusDriver"
+delivery = "scheduled"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org"]
+feature = "core"
+config_schema = "FocusConfig"
+secrets = ["access_key_id", "secret_access_key", "service_account"]
+legacy_names = ["focus"]
+legacy_source = "litellm/integrations/focus/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.store]
+type = "string"
+enum = ["s3", "gcs"]
+
+[integration.schema.properties.bucket]
+type = "string"
+
+[integration.schema.properties.prefix]
+type = "string"
+
+[integration.schema.properties.format]
+type = "string"
+enum = ["parquet", "csv"]
+
+[integration.schema.properties.region]
+type = "string"
+
+[integration.schema.properties.billing_currency]
+type = "string"
+
+[integration.schema.properties.cadence]
+type = "string"
+enum = ["hourly", "daily"]
+
+[integration.schema.properties.backfill_days]
+type = "integer"

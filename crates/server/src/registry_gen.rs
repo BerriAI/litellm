@@ -144,12 +144,18 @@ pub fn build_driver(
         IntegrationKind::Openmeter => Some(Arc::new(
             litellm_infra_integrations_finops::openmeter::OpenMeterDriver::new(deps),
         )),
+        _ => None,
     }
 }
 
 pub fn build_export_driver(
-    _kind: IntegrationKind,
-    _deps: &DriverDeps,
+    kind: IntegrationKind,
+    deps: &DriverDeps,
 ) -> Option<Arc<dyn ExportDriver>> {
-    None
+    match kind {
+        IntegrationKind::Focus => Some(Arc::new(
+            litellm_infra_integrations_finops::focus_export::FocusDriver::new(deps),
+        )),
+        _ => None,
+    }
 }

@@ -49,6 +49,7 @@ pub enum IntegrationKind {
     Pointfive,
     Lago,
     Openmeter,
+    Focus,
 }
 
 persisted_names!(IntegrationKind, id, {
@@ -96,6 +97,7 @@ persisted_names!(IntegrationKind, id, {
     Pointfive => "pointfive",
     Lago => "lago",
     Openmeter => "openmeter",
+    Focus => "focus",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -123,7 +125,7 @@ pub enum LegacyTarget {
 }
 
 impl IntegrationKind {
-    pub const ALL: [IntegrationKind; 44] = [
+    pub const ALL: [IntegrationKind; 45] = [
         IntegrationKind::GenericApi,
         IntegrationKind::GcsBucket,
         IntegrationKind::AzureBlob,
@@ -168,6 +170,7 @@ impl IntegrationKind {
         IntegrationKind::Pointfive,
         IntegrationKind::Lago,
         IntegrationKind::Openmeter,
+        IntegrationKind::Focus,
     ];
 
     /// The kinds a license feature controls.
@@ -223,6 +226,7 @@ impl IntegrationKind {
             IntegrationKind::Pointfive => &[],
             IntegrationKind::Lago => &[],
             IntegrationKind::Openmeter => &[],
+            IntegrationKind::Focus => &[],
         }
     }
 
@@ -272,6 +276,7 @@ impl IntegrationKind {
             IntegrationKind::Pointfive => IntegrationFamily::Sinks,
             IntegrationKind::Lago => IntegrationFamily::Finops,
             IntegrationKind::Openmeter => IntegrationFamily::Finops,
+            IntegrationKind::Focus => IntegrationFamily::Finops,
         }
     }
 
@@ -323,6 +328,7 @@ impl IntegrationKind {
             IntegrationKind::Pointfive => None,
             IntegrationKind::Lago => None,
             IntegrationKind::Openmeter => None,
+            IntegrationKind::Focus => None,
         }
     }
 
@@ -372,6 +378,7 @@ impl IntegrationKind {
             IntegrationKind::Pointfive => DeliveryMode::Event,
             IntegrationKind::Lago => DeliveryMode::Event,
             IntegrationKind::Openmeter => DeliveryMode::Event,
+            IntegrationKind::Focus => DeliveryMode::Scheduled,
         }
     }
 
@@ -422,6 +429,7 @@ impl IntegrationKind {
             "pointfive" => Some(IntegrationKind::Pointfive),
             "lago" => Some(IntegrationKind::Lago),
             "openmeter" => Some(IntegrationKind::Openmeter),
+            "focus" => Some(IntegrationKind::Focus),
             _ => None,
         }
     }
@@ -482,7 +490,8 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         "pointfive" => Some(LegacyTarget::Driver(IntegrationKind::Pointfive)),
         "lago" => Some(LegacyTarget::Driver(IntegrationKind::Lago)),
         "openmeter" => Some(LegacyTarget::Driver(IntegrationKind::Openmeter)),
-        "cloudzero" | "datadog_cost_management" | "focus" | "mavvrik" | "ternary" | "vantage" => {
+        "focus" => Some(LegacyTarget::Driver(IntegrationKind::Focus)),
+        "cloudzero" | "datadog_cost_management" | "mavvrik" | "ternary" | "vantage" => {
             Some(LegacyTarget::Elsewhere("infra-integrations-finops"))
         }
         "prometheus" | "prometheus_services" | "sentry" => {

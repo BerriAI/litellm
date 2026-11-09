@@ -3,7 +3,7 @@
 
 use litellm_domain::integrations::IntegrationKind;
 
-pub(crate) const SCHEMAS: [(IntegrationKind, &str); 44] = [
+pub(crate) const SCHEMAS: [(IntegrationKind, &str); 45] = [
     (
         IntegrationKind::GenericApi,
         include_str!("../schemas/generic_api.schema.json"),
@@ -179,5 +179,9 @@ pub(crate) const SCHEMAS: [(IntegrationKind, &str); 44] = [
     (
         IntegrationKind::Openmeter,
         include_str!("../schemas/openmeter.schema.json"),
+    ),
+    (
+        IntegrationKind::Focus,
+        include_str!("../schemas/focus.schema.json"),
     ),
 ];

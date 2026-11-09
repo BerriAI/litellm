@@ -9,7 +9,7 @@ reason = "an arbitrary dotted path to a Python CustomLogger subclass is never im
 kind = "elsewhere"
 to = "infra-integrations-finops"
 names = [
-  "cloudzero", "datadog_cost_management", "focus", "mavvrik", "ternary",
+  "cloudzero", "datadog_cost_management", "mavvrik", "ternary",
   "vantage",
 ]
 

@@ -4,6 +4,7 @@ pub(crate) mod billing;
 mod catalog;
 mod credentials;
 mod event_log;
+mod export_runs;
 mod ids;
 mod instances;
 mod integrations;

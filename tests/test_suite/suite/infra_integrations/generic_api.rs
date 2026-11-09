@@ -1271,13 +1271,18 @@ fn the_generated_registry_builds_every_registered_driver() {
             .integration
             .iter()
             .any(|entry| entry.id == kind.id() && entry.driver.is_some());
-        assert_eq!(built.is_some(), driven, "{kind:?}");
+        let scheduled = manifest.integration.iter().any(|entry| {
+            entry.id == kind.id()
+                && entry.delivery == ::xtask::gen_integrations::Delivery::Scheduled
+        });
+        let exporting = registry_gen::build_export_driver(kind, &deps);
+        assert_eq!(built.is_some(), driven && !scheduled, "{kind:?}");
+        assert_eq!(exporting.is_some(), driven && scheduled, "{kind:?}");
         if let Some(driver) = built {
             assert_eq!(driver.kind(), kind, "{kind:?}");
         }
-        assert!(
-            registry_gen::build_export_driver(kind, &deps).is_none(),
-            "{kind:?}"
-        );
+        if let Some(driver) = exporting {
+            assert_eq!(driver.kind(), kind, "{kind:?}");
+        }
     }
 }

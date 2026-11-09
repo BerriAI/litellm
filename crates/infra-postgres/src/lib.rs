@@ -10,6 +10,7 @@ pub mod durability;
 pub mod end_users;
 pub mod event_log;
 pub mod error;
+pub mod export_runs;
 pub mod idempotency;
 pub mod ids;
 pub mod instances;
