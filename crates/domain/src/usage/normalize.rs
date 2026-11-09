@@ -79,11 +79,13 @@ fn required(value: Option<u64>, field: &'static str) -> Result<u64, UsageError> 
     value.ok_or(UsageError::MissingField(field))
 }
 
-/// Absent means Standard; an unrecognized tier would be billed at the wrong price.
-fn service_tier(raw: Option<&str>) -> Result<ServiceTier, UsageError> {
+/// The one place a wire `service_tier` becomes a [`ServiceTier`]. Absent, `standard`, `default` and
+/// `auto` are Standard and `fast` is Priority; an unrecognized tier would be billed at the wrong
+/// price, so it is an error.
+pub fn service_tier(raw: Option<&str>) -> Result<ServiceTier, UsageError> {
     match raw {
-        None | Some("standard") => Ok(ServiceTier::Standard),
-        Some("priority") => Ok(ServiceTier::Priority),
+        None | Some("standard" | "default" | "auto") => Ok(ServiceTier::Standard),
+        Some("priority" | "fast") => Ok(ServiceTier::Priority),
         Some("batch") => Ok(ServiceTier::Batch),
         Some("flex") => Ok(ServiceTier::Flex),
         Some(other) => Err(UsageError::UnknownServiceTier(other.to_owned())),
@@ -111,6 +113,7 @@ fn openai_style(
     cached: u64,
     completion: u64,
     reasoning: u64,
+    tier: ServiceTier,
 ) -> Result<Usage, UsageError> {
     let input_uncached = uncached(prompt, cached)?;
     let output_text = text_output(completion, reasoning)?;
@@ -119,6 +122,7 @@ fn openai_style(
         u.cache_read = cached;
         u.output_text = output_text;
         u.output_reasoning = reasoning;
+        u.service_tier = tier;
     }))
 }
 
@@ -209,12 +213,14 @@ pub struct OpenAiChatUsage {
 }
 
 impl OpenAiChatUsage {
-    pub fn normalize(&self) -> Result<Usage, UsageError> {
+    /// `tier` is the `service_tier` of the response body, which is not part of `usage`.
+    pub fn normalize(&self, tier: Option<&str>) -> Result<Usage, UsageError> {
         openai_style(
             required(self.prompt_tokens, "prompt_tokens")?,
             cached_of(&self.prompt_tokens_details),
             required(self.completion_tokens, "completion_tokens")?,
             reasoning_of(&self.completion_tokens_details),
+            service_tier(tier)?,
         )
     }
 }
@@ -229,12 +235,14 @@ pub struct OpenAiResponsesUsage {
 }
 
 impl OpenAiResponsesUsage {
-    pub fn normalize(&self) -> Result<Usage, UsageError> {
+    /// `tier` is the `service_tier` of the response, which is not part of `usage`.
+    pub fn normalize(&self, tier: Option<&str>) -> Result<Usage, UsageError> {
         openai_style(
             required(self.input_tokens, "input_tokens")?,
             cached_of(&self.input_tokens_details),
             required(self.output_tokens, "output_tokens")?,
             reasoning_of(&self.output_tokens_details),
+            service_tier(tier)?,
         )
     }
 }
@@ -355,7 +363,7 @@ fn xai_style(
     } else {
         output.checked_add(reasoning).ok_or(UsageError::Overflow)?
     };
-    openai_style(prompt, cached, completion, reasoning)
+    openai_style(prompt, cached, completion, reasoning, ServiceTier::Standard)
 }
 
 /// xAI chat usage.

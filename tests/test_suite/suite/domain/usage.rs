@@ -120,7 +120,7 @@ fn anthropic_service_tier_strings() {
 fn openai_subtracts_cached_and_reasoning() {
     assert_eq!(
         load::<OpenAiChatUsage>("openai_chat_reasoning.json")
-            .normalize()
+            .normalize(None)
             .unwrap(),
         u(|x| {
             x.input_uncached = 1240;
@@ -130,7 +130,7 @@ fn openai_subtracts_cached_and_reasoning() {
     );
     assert_eq!(
         load::<OpenAiResponsesUsage>("openai_responses_cached.json")
-            .normalize()
+            .normalize(None)
             .unwrap(),
         u(|x| {
             x.input_uncached = 640;
@@ -245,7 +245,7 @@ fn inconsistent_reports_are_errors() {
     let bad: OpenAiChatUsage = parse(json!(
         {"prompt_tokens": 10, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 11}}));
     assert_eq!(
-        bad.normalize(),
+        bad.normalize(None),
         Err(UsageError::CachedExceedsPrompt {
             prompt: 10,
             cached: 11
@@ -264,7 +264,7 @@ fn inconsistent_reports_are_errors() {
     let r: OpenAiChatUsage = parse(json!(
         {"prompt_tokens": 1, "completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 6}}));
     assert_eq!(
-        r.normalize(),
+        r.normalize(None),
         Err(UsageError::ReasoningExceedsCompletion {
             completion: 5,
             reasoning: 6
@@ -273,7 +273,7 @@ fn inconsistent_reports_are_errors() {
     let resp: OpenAiResponsesUsage = parse(json!(
         {"input_tokens": 1, "output_tokens": 1, "input_tokens_details": {"cached_tokens": 2}}));
     assert_eq!(
-        resp.normalize(),
+        resp.normalize(None),
         Err(UsageError::CachedExceedsPrompt {
             prompt: 1,
             cached: 2
@@ -543,21 +543,21 @@ fn missing_core_counts_are_errors_not_zero() {
         missing("output_tokens")
     );
     assert_eq!(
-        parse::<OpenAiChatUsage>(json!({})).normalize(),
+        parse::<OpenAiChatUsage>(json!({})).normalize(None),
         missing("prompt_tokens")
     );
     assert_eq!(
         parse::<OpenAiChatUsage>(without("openai_chat_reasoning.json", "completion_tokens"))
-            .normalize(),
+            .normalize(None),
         missing("completion_tokens")
     );
     assert_eq!(
-        parse::<OpenAiResponsesUsage>(json!({})).normalize(),
+        parse::<OpenAiResponsesUsage>(json!({})).normalize(None),
         missing("input_tokens")
     );
     assert_eq!(
         parse::<OpenAiResponsesUsage>(without("openai_responses_cached.json", "output_tokens"))
-            .normalize(),
+            .normalize(None),
         missing("output_tokens")
     );
     assert_eq!(

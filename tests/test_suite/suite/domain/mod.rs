@@ -23,6 +23,7 @@ mod managed;
 mod models;
 mod money;
 mod net;
+mod p5_service_tier;
 mod p5_service_units;
 mod passthrough;
 mod persist;

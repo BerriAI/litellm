@@ -22,11 +22,11 @@ use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use litellm_domain::router::policy::Endpoint;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
-use litellm_domain::usage::Usage;
 use litellm_domain::usage::normalize::{
-    AnthropicUsage, DeepSeekUsage, OpenAiChatUsage, OpenAiResponsesUsage, UsageMapping,
+    AnthropicUsage, DeepSeekUsage, OpenAiChatUsage, OpenAiResponsesUsage, UsageError, UsageMapping,
     XaiChatUsage, XaiResponsesUsage,
 };
+use litellm_domain::usage::{ServiceTier, Usage, UsageSource};
 use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::{
@@ -647,7 +647,7 @@ impl Upstream {
         let resp: W::Resp = self.typed(&cx, bytes)?;
         let peek: Peek<'_> = serde_json::from_slice(bytes).map_err(|_| malformed())?;
         let usage = match peek.usage {
-            Some(raw) => self.usage(W::PROTOCOL, &object_of(raw)?)?,
+            Some(raw) => self.usage(W::PROTOCOL, &object_of(raw)?, peek.tier().as_deref())?,
             None => Usage::estimated(),
         };
         let resp = match self.hook {
@@ -668,6 +668,7 @@ impl Upstream {
         &self,
         protocol: SpecProtocol,
         usage: &Map<String, Value>,
+        tier: Option<&str>,
     ) -> Result<Usage, UpstreamError> {
         if self.spec.spec().usage.source == UsageSourceSpec::Estimated || usage.is_empty() {
             return Ok(Usage::estimated());
@@ -687,19 +688,40 @@ impl Upstream {
             SpecProtocol::Embeddings => return embeddings_usage(value),
             SpecProtocol::Chat | SpecProtocol::TextCompletion => named,
         };
-        let normalized = match mapping {
-            UsageMapping::OpenAiChat => from_value::<OpenAiChatUsage>(value)?.normalize(),
-            UsageMapping::DeepSeek => from_value::<DeepSeekUsage>(value)?.normalize(),
-            UsageMapping::Xai if protocol == SpecProtocol::Responses => {
-                from_value::<XaiResponsesUsage>(value)?.normalize()
+        let run = |tier: Option<&str>| -> Result<Result<Usage, UsageError>, UpstreamError> {
+            Ok(match mapping {
+                UsageMapping::OpenAiChat => {
+                    from_value::<OpenAiChatUsage>(value.clone())?.normalize(tier)
+                }
+                UsageMapping::DeepSeek => from_value::<DeepSeekUsage>(value.clone())?.normalize(),
+                UsageMapping::Xai if protocol == SpecProtocol::Responses => {
+                    from_value::<XaiResponsesUsage>(value.clone())?.normalize()
+                }
+                UsageMapping::Xai => from_value::<XaiChatUsage>(value.clone())?.normalize(),
+                UsageMapping::OpenAiResponses => {
+                    from_value::<OpenAiResponsesUsage>(value.clone())?.normalize(tier)
+                }
+                UsageMapping::Anthropic => from_value::<AnthropicUsage>(value.clone())?.normalize(),
+                UsageMapping::Gemini | UsageMapping::BedrockConverse | UsageMapping::CohereV2 => {
+                    tracing::error!(spec = %self.spec.spec().id, "compat_usage_mapping_not_openai_shaped");
+                    return Err(malformed());
+                }
+            })
+        };
+        let normalized = match run(tier)? {
+            Err(UsageError::UnknownServiceTier(raw)) => {
+                tracing::error!(
+                    spec = %self.spec.spec().id,
+                    tier = %raw.chars().take(32).collect::<String>().escape_debug(),
+                    "compat_unknown_service_tier"
+                );
+                run(None)?.map(|usage| Usage {
+                    service_tier: ServiceTier::Priority,
+                    usage_source: UsageSource::Estimated,
+                    ..usage
+                })
             }
-            UsageMapping::Xai => from_value::<XaiChatUsage>(value)?.normalize(),
-            UsageMapping::OpenAiResponses => from_value::<OpenAiResponsesUsage>(value)?.normalize(),
-            UsageMapping::Anthropic => from_value::<AnthropicUsage>(value)?.normalize(),
-            UsageMapping::Gemini | UsageMapping::BedrockConverse | UsageMapping::CohereV2 => {
-                tracing::error!(spec = %self.spec.spec().id, "compat_usage_mapping_not_openai_shaped");
-                return Err(malformed());
-            }
+            other => other,
         };
         let normalized = normalized.map_err(|err| {
             tracing::warn!(error = %err, "compat_usage_not_normalized");
@@ -767,6 +789,7 @@ impl Upstream {
             model,
             done,
             usage: Map::new(),
+            tier: None,
             finished: false,
             terminated: false,
         };
@@ -774,7 +797,11 @@ impl Upstream {
             let mut state = state?;
             loop {
                 if state.finished {
-                    let usage = state.upstream.stream_usage(W::PROTOCOL, &state.usage);
+                    let usage = state.upstream.stream_usage(
+                        W::PROTOCOL,
+                        &state.usage,
+                        state.tier.as_deref(),
+                    );
                     return Some((usage.map(StreamItem::Usage), None));
                 }
                 match state.frames.next().await {
@@ -797,6 +824,7 @@ impl Upstream {
         &self,
         protocol: SpecProtocol,
         usage: &Map<String, Value>,
+        tier: Option<&str>,
     ) -> Result<Usage, UpstreamError> {
         let reported = self
             .spec
@@ -805,7 +833,7 @@ impl Upstream {
             .stream_usage(protocol)
             .is_none_or(|mode| mode != StreamUsage::None);
         if reported {
-            self.usage(protocol, usage)
+            self.usage(protocol, usage, tier)
         } else {
             Ok(Usage::estimated())
         }
@@ -819,6 +847,8 @@ struct StreamState {
     done: String,
     /// Usage fields seen so far; later non-null values replace earlier ones.
     usage: Map<String, Value>,
+    /// The first non-null `service_tier` of the stream.
+    tier: Option<String>,
     finished: bool,
     /// Whether the upstream ended the stream itself: a terminal chunk or the done marker.
     terminated: bool,
@@ -848,6 +878,9 @@ impl StreamState {
         }
         for usage in peek.usages()? {
             merge(&mut self.usage, usage);
+        }
+        if self.tier.is_none() {
+            self.tier = peek.tier();
         }
         let cx = QuirkCx {
             spec: &self.upstream.spec,
@@ -880,6 +913,8 @@ fn merge(into: &mut Map<String, Value>, from: Map<String, Value>) {
 #[derive(Deserialize)]
 struct Peek<'a> {
     #[serde(borrow, default)]
+    service_tier: Option<&'a RawValue>,
+    #[serde(borrow, default)]
     usage: Option<&'a RawValue>,
     #[serde(borrow, default)]
     response: Option<&'a RawValue>,
@@ -893,9 +928,22 @@ struct Peek<'a> {
 struct Nested<'a> {
     #[serde(borrow, default)]
     usage: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    service_tier: Option<&'a RawValue>,
 }
 
 impl Peek<'_> {
+    /// The `service_tier` of the response: its own, else the one of the `response` object a
+    /// Responses event nests it in. Absent, null and non-string values read as none.
+    fn tier(&self) -> Option<String> {
+        self.service_tier.and_then(tier_text).or_else(|| {
+            let nested = self
+                .response
+                .and_then(|raw| serde_json::from_str::<Nested<'_>>(raw.get()).ok())?;
+            nested.service_tier.and_then(tier_text)
+        })
+    }
+
     /// `message.usage` (Anthropic `message_start`), `response.usage` (Responses events), then the
     /// event's own `usage`, in the order they are merged.
     fn usages(&self) -> Result<Vec<Map<String, Value>>, UpstreamError> {
@@ -912,6 +960,12 @@ impl Peek<'_> {
             .map(object_of)
             .collect()
     }
+}
+
+fn tier_text(raw: &RawValue) -> Option<String> {
+    serde_json::from_str::<Option<String>>(raw.get())
+        .ok()
+        .flatten()
 }
 
 /// A usage value as an object; `null` is empty.

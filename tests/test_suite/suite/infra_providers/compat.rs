@@ -2201,3 +2201,41 @@ async fn a_responses_stream_needs_a_terminal_event() {
     ));
     assert!(cut_error(&responses_stream(completed).await).is_none());
 }
+
+#[test]
+fn bound_prices_the_highest_tier_the_request_may_resolve_to() {
+    // `writer.palmyra-vision-7b` carries distinct flex and priority rates in the embedded catalog
+    // (checked 2026-11-09); only the order of the bounds is asserted, never an amount.
+    let adapter = adapter("mistral");
+    let model = "writer.palmyra-vision-7b";
+    let row = row(
+        "mistral",
+        "https://api.mistral.ai",
+        model,
+        DeploymentParams::default(),
+    );
+    let base = base_of(&row);
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let bound = |tier: Option<&str>| {
+        let mut body = json!({"model": model, "messages": [], "max_tokens": 40});
+        if let Some(tier) = tier {
+            body["service_tier"] = json!(tier);
+        }
+        let chat: chat::Request = serde_json::from_value(body).unwrap();
+        adapter
+            .bound(&view, &frozen(FrozenBody::Chat(chat)), &price_version())
+            .unwrap()
+            .amount
+    };
+    let standard = bound(None);
+    let priority = bound(Some("priority"));
+    assert!(priority > standard);
+    assert_eq!(bound(Some("auto")), priority);
+    assert_eq!(bound(Some("fast")), priority);
+    assert!(bound(Some("flex")) < standard);
+}
