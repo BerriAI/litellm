@@ -45,6 +45,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
+use super::faults::{FlakyLogin, LoginSwitches};
 use crate::app::keys::{Fx, TestClock, fixture};
 use crate::infra_identity::webhook::{Redirected, SECRET, StaticSecrets, loopback_policy};
 use crate::infra_redis::limiter::connect;
@@ -2037,6 +2038,64 @@ async fn logout_sends_the_browser_to_the_end_session_endpoint_of_the_session_pro
                 .await,
             Ok(None)
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn repository_failures_during_a_login_are_unavailable_and_create_nobody() {
+    bounded(async {
+        let rig = rig("login_repo_faults").await;
+        let provider = rig.platform_oidc().await;
+        let switches = Arc::new(LoginSwitches::default());
+        let sessions = Arc::new(Sessions::new(
+            Arc::new(FlakyLogin::new(
+                PgLoginRepo::new(&rig.fx.h.pools),
+                Arc::clone(&switches),
+            )),
+            RedisSessionStore::new(
+                connect(&rig._redis).await,
+                KeySpace::new(rig._redis.prefix()),
+            ),
+            rig.directory.clone(),
+            rig.fx.clock.clone(),
+        ));
+        let login = LoginOrchestrator::new(
+            Arc::clone(&sessions),
+            rig.license.clone(),
+            UlidGen,
+            NoSsoWebhook,
+        );
+        let fay = || assertion(provider, "sub-fay", "fay@example.test", true, &[]);
+        let users = rig.users().await;
+        let identities = rig.identities().await;
+
+        for down in [
+            &switches.login_facts,
+            &switches.apply_login,
+            &switches.apply_raced,
+        ] {
+            LoginSwitches::set(down, true);
+            assert_eq!(
+                login.complete(fay(), &ctx()).await.map(|_| ()),
+                Err(LoginFailure::Unavailable)
+            );
+            LoginSwitches::set(down, false);
+            assert_eq!(rig.users().await, users, "a failed login creates nobody");
+            assert_eq!(rig.identities().await, identities);
+        }
+
+        login.complete(fay(), &ctx()).await.unwrap();
+        assert_eq!(rig.users().await, users + 1);
+        LoginSwitches::set(&switches.session_subject, true);
+        assert_eq!(
+            login.complete(fay(), &ctx()).await.map(|_| ()),
+            Err(LoginFailure::Unavailable),
+            "a known user whose session cannot be issued is not told they are unknown"
+        );
+        LoginSwitches::set(&switches.session_subject, false);
+        assert!(login.complete(fay(), &ctx()).await.is_ok());
     })
     .await;
 }

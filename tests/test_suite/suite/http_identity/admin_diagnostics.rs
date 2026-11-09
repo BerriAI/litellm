@@ -3,17 +3,31 @@
 //! `/sso/debug/login` and `/sso/debug/callback`). The identity provider is the real OIDC test
 //! server of `support::fake_idp`; the SAML metadata comes from real certificates.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use axum::response::Response;
 use http::{Method, StatusCode};
+use litellm_app::identity::diagnostics::{Check, ProviderDiagnostics};
+use litellm_app::identity::providers::IdentityError;
+use litellm_app::identity::sso::SsoError;
 use litellm_domain::authz::Role;
 use litellm_domain::identity::provider::ProviderKind;
 use litellm_domain::ids::IdentityProviderId;
+use litellm_domain::license::feature::FeatureId;
+use litellm_infra_identity::{HttpIntrospector, HttpWebhookClient, JwtVerifier, OpenIdClient};
+use litellm_infra_postgres::identity::PgIdentityRepo;
+use litellm_infra_redis::RedisFlowStore;
+use litellm_test_suite::webhook_peer::{Reply, WebhookPeer};
 use serde_json::{Value, json};
 use ulid::Ulid;
 use url::Url;
 
-use super::admin_identity::{AdminRig, Browser, code};
-use super::{BASE_URL, Req, body_bytes, body_json, cookie_named, set_cookies};
+use super::admin_identity::{AdminRig, Browser, code, diagnostics_with};
+use super::{BASE_URL, Req, Secrets, body_bytes, body_json, cookie_named, set_cookies};
+use crate::infra_identity::webhook::{
+    Redirected, SECRET as WEBHOOK_SECRET, StaticSecrets, loopback_policy,
+};
 use crate::support::bounded;
 use crate::support::fake_idp::{FakeClient, FakeIdp, FakeUser, Fault};
 use crate::support::saml_idp::{IDP_ENTITY, IdpKey, expired_key, metadata_xml, rsa_key};
@@ -447,6 +461,383 @@ async fn debug_callback_is_one_shot_and_binding_bound() {
             .send(&rig.app)
             .await;
         assert_eq!(forged.status(), StatusCode::BAD_REQUEST);
+    })
+    .await;
+}
+
+fn webhook_provider_config(kind: ProviderKind) -> Value {
+    match kind {
+        ProviderKind::CustomAuthWebhook => {
+            json!({"url": "https://hook.example.test/auth", "timeout_ms": 2000, "mode": "exclusive"})
+        }
+        _ => json!({"url": "https://hook.example.test/sso", "timeout_ms": 2000}),
+    }
+}
+
+async fn add_webhooks(rig: &AdminRig) -> (IdentityProviderId, IdentityProviderId) {
+    let auth = IdentityProviderId::new(Ulid::new());
+    let sso = IdentityProviderId::new(Ulid::new());
+    for (id, kind) in [
+        (auth, ProviderKind::CustomAuthWebhook),
+        (sso, ProviderKind::CustomSsoWebhook),
+    ] {
+        rig.base
+            .provider(id, None, kind, webhook_provider_config(kind))
+            .await;
+    }
+    (auth, sso)
+}
+
+type PeerDiagnostics = ProviderDiagnostics<
+    PgIdentityRepo,
+    OpenIdClient,
+    JwtVerifier,
+    Secrets,
+    HttpIntrospector,
+    Redirected<StaticSecrets>,
+    RedisFlowStore,
+>;
+
+fn peer_client(rig: &AdminRig, peer: &WebhookPeer) -> Redirected<StaticSecrets> {
+    let client = HttpWebhookClient::with_policy(
+        &rig.base.http,
+        loopback_policy(),
+        StaticSecrets(WEBHOOK_SECRET),
+    );
+    Redirected::new(client, peer.url())
+}
+
+fn peer_diagnostics(rig: &AdminRig, peer: &WebhookPeer) -> PeerDiagnostics {
+    diagnostics_with(
+        &rig.base,
+        peer_client(rig, peer),
+        &Url::parse(BASE_URL).unwrap(),
+    )
+    .unwrap()
+}
+
+fn webhook_check(result: Result<(), &'static str>) -> Vec<Check> {
+    vec![Check {
+        name: "webhook",
+        result,
+    }]
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn webhook_checks_without_signing_secrets_report_unavailable() {
+    bounded(async {
+        let rig = AdminRig::new("admin_diag_webhook_nosecret").await;
+        rig.bootstrap().await;
+        let (auth, sso) = add_webhooks(&rig).await;
+        for id in [auth, sso] {
+            assert_eq!(
+                test_checks(&rig, id).await,
+                vec![pair("webhook", "error:unavailable")]
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn webhook_checks_call_the_peer_signed_and_name_each_failure() {
+    bounded(async {
+        let rig = AdminRig::new("admin_diag_webhook_peer").await;
+        let (auth, sso) = add_webhooks(&rig).await;
+        let mode = Arc::new(AtomicU8::new(0));
+        let peer = WebhookPeer::start(WEBHOOK_SECRET, {
+            let mode = Arc::clone(&mode);
+            move |call| {
+                let body = if call.json["path"].is_string() {
+                    json!({"decision": "deny", "ttl_seconds": 30})
+                } else {
+                    json!({"groups": []})
+                };
+                match mode.load(Ordering::SeqCst) {
+                    0 => Reply::Signed(body.to_string()),
+                    1 => Reply::Tampered(body.to_string()),
+                    2 => Reply::Signed("not json".to_owned()),
+                    _ => Reply::Status(500),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let diagnostics = peer_diagnostics(&rig, &peer);
+        let root = &rig.base.root;
+
+        for (selected, expected) in [
+            (0, Ok(())),
+            (1, Err("token")),
+            (2, Err("token")),
+            (3, Err("unavailable")),
+        ] {
+            mode.store(selected, Ordering::SeqCst);
+            for id in [auth, sso] {
+                assert_eq!(
+                    diagnostics.test(root, id).await.unwrap(),
+                    webhook_check(expected),
+                    "peer mode {selected}"
+                );
+            }
+        }
+        let calls = peer.calls();
+        assert_eq!(calls.len(), 8);
+        assert!(calls.iter().all(|call| call.signature_valid));
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.json["path"] == json!("/diagnostics/test")),
+            "the auth webhook probe names its diagnostics path"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.json["subject"] == json!("diagnostics-probe")),
+            "the sso webhook probe carries the probe subject"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn jwks_refresh_works_for_jwt_providers_and_saml_without_usable_metadata_is_unusable() {
+    bounded(async {
+        let rig = AdminRig::new("admin_diag_jwt_refresh").await;
+        rig.bootstrap().await;
+        let idp = debug_idp().await;
+        let jwt = IdentityProviderId::new(Ulid::new());
+        rig.base
+            .provider(
+                jwt,
+                None,
+                ProviderKind::Jwt,
+                json!({
+                    "issuer": "https://jwt.example.test", "audience": "gateway",
+                    "jwks_uri": format!("{}/jwks", idp.issuer()),
+                }),
+            )
+            .await;
+        let uri = provider_uri(jwt, "jwks/refresh");
+        let before = idp.jwks_hits();
+        let resp = rig.key(Method::POST, &uri).send(&rig.app).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(resp).await,
+            json!({"name": "jwks", "status": "ok"})
+        );
+        assert_eq!(idp.jwks_hits(), before + 1);
+        idp.set_jwks_fault(Some(Fault::Status(500)));
+        let failed = rig.key(Method::POST, &uri).send(&rig.app).await;
+        assert_eq!(
+            body_json(failed).await,
+            json!({"name": "jwks", "status": "error:jwks"})
+        );
+
+        let keyless = IdentityProviderId::new(Ulid::new());
+        rig.base
+            .provider(keyless, None, ProviderKind::Saml, saml_config(&[]))
+            .await;
+        assert_eq!(
+            test_checks(&rig, keyless).await,
+            vec![pair("metadata", "error:unusable")]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn debug_login_refusals_and_provider_failures() {
+    bounded(async {
+        let rig = AdminRig::new("admin_diag_debug_refusals").await;
+        rig.bootstrap().await;
+        let idp = debug_idp().await;
+        let oidc = add_oidc(&rig, &idp).await;
+
+        let unknown = rig
+            .key(
+                Method::GET,
+                &provider_uri(IdentityProviderId::new(Ulid::new()), "debug-login"),
+            )
+            .send(&rig.app)
+            .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        idp.set_discovery_fault(Some(Fault::Status(500)));
+        let failing = rig
+            .key(Method::GET, &provider_uri(oidc, "debug-login"))
+            .send(&rig.app)
+            .await;
+        assert_eq!(failing.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            String::from_utf8(body_bytes(failing).await)
+                .unwrap()
+                .contains("did not start a login"),
+        );
+        idp.set_discovery_fault(None);
+
+        let jwt = IdentityProviderId::new(Ulid::new());
+        rig.base
+            .provider(
+                jwt,
+                None,
+                ProviderKind::Jwt,
+                json!({
+                    "issuer": "https://jwt.example.test", "audience": "gateway",
+                    "jwks_uri": format!("{}/jwks", idp.issuer()),
+                }),
+            )
+            .await;
+        let not_oidc = rig
+            .key(Method::GET, &provider_uri(jwt, "debug-login"))
+            .send(&rig.app)
+            .await;
+        assert_eq!(not_oidc.status(), StatusCode::BAD_REQUEST);
+
+        let started = start(&rig, oidc).await;
+        let uri = callback_uri(
+            &idp,
+            &started,
+            &FakeUser::new("sub-9", "carol@corp.example.test"),
+        );
+        sqlx::query!(
+            "UPDATE identity_providers SET enabled = false WHERE id = $1",
+            litellm_infra_postgres::ids::to_uuid(oidc.ulid())
+        )
+        .execute(&rig.base.pool)
+        .await
+        .unwrap();
+        rig.base.directory.reload().await.unwrap();
+        let late = Req::get(&uri).cookie(&started.cookie).send(&rig.app).await;
+        assert_eq!(
+            late.status(),
+            StatusCode::BAD_REQUEST,
+            "a provider disabled after the start no longer completes the login"
+        );
+        let disabled_start = rig
+            .key(Method::GET, &provider_uri(oidc, "debug-login"))
+            .send(&rig.app)
+            .await;
+        assert_eq!(disabled_start.status(), StatusCode::NOT_FOUND);
+
+        let shadow = add_oidc(&rig, &idp).await;
+        sqlx::query!(
+            "UPDATE identity_providers SET mode = 'shadow' WHERE id = $1",
+            litellm_infra_postgres::ids::to_uuid(shadow.ulid())
+        )
+        .execute(&rig.base.pool)
+        .await
+        .unwrap();
+        rig.base.directory.reload().await.unwrap();
+        let inactive = rig
+            .key(Method::GET, &provider_uri(shadow, "debug-login"))
+            .send(&rig.app)
+            .await;
+        assert_eq!(inactive.status(), StatusCode::BAD_REQUEST);
+
+        let org_admin = rig
+            .browser_with("org-admin2@example.test", None, true)
+            .await;
+        let hidden = org_admin
+            .write(
+                Method::POST,
+                &provider_uri(IdentityProviderId::new(Ulid::new()), "test"),
+            )
+            .send(&rig.app)
+            .await;
+        assert_eq!(
+            hidden.status(),
+            StatusCode::FORBIDDEN,
+            "a provider id that does not exist is not confirmed to an organization administrator"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_organization_provider_needs_org_idp_for_the_debug_login() {
+    bounded(async {
+        let rig = AdminRig::new("admin_diag_org_license").await;
+        let id = IdentityProviderId::new(Ulid::new());
+        rig.base
+            .provider(
+                id,
+                Some(rig.base.org),
+                ProviderKind::Oidc,
+                json!({
+                    "template": "generic", "issuer": "https://idp.example.test",
+                    "client_id": "gateway", "scopes": ["openid", "email"],
+                    "email_trust": "verified_claim",
+                }),
+            )
+            .await;
+        let peer = WebhookPeer::start(WEBHOOK_SECRET, |_| Reply::Status(500))
+            .await
+            .unwrap();
+        let diagnostics = peer_diagnostics(&rig, &peer);
+
+        let refused = diagnostics.debug_start(&rig.base.root, id).await;
+        assert!(
+            matches!(
+                refused,
+                Err(IdentityError::LicenseRequired {
+                    feature: FeatureId::OrgIdp
+                })
+            ),
+            "{:?}",
+            refused.map(|_| ())
+        );
+        rig.base.grant(&["org_idp"]).await;
+        let licensed = diagnostics.debug_start(&rig.base.root, id).await;
+        assert!(
+            !matches!(licensed, Err(IdentityError::LicenseRequired { .. })),
+            "{:?}",
+            licensed.map(|_| ())
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_email_without_a_domain_is_masked_by_length_and_prefix() {
+    bounded(async {
+        let rig = AdminRig::new("admin_diag_mask_plain_email").await;
+        rig.bootstrap().await;
+        let idp = debug_idp().await;
+        let oidc = add_oidc(&rig, &idp).await;
+
+        let resp =
+            debug_round_trip(&rig, &idp, oidc, &FakeUser::new("sub-77", "not-an-address")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let claims = body_json(resp).await;
+        assert_eq!(
+            claims["claims"]["email"],
+            json!({"len": 14, "prefix": "no"})
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn diagnostics_refuse_a_public_base_url_that_cannot_carry_a_path() {
+    bounded(async {
+        let rig = AdminRig::new("admin_diag_bad_base").await;
+        let peer = WebhookPeer::start(WEBHOOK_SECRET, |_| Reply::Status(500))
+            .await
+            .unwrap();
+        let built = diagnostics_with(
+            &rig.base,
+            peer_client(&rig, &peer),
+            &Url::parse("mailto:ops@example.test").unwrap(),
+        );
+        assert!(matches!(built, Err(SsoError::Unavailable)));
     })
     .await;
 }

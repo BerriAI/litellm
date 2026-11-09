@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -49,6 +50,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 use ulid::Ulid;
 
+use super::faults::{DomainSwitches, FlakyDomain};
 use crate::app::keys::{Fx, TestClock, fixture};
 use crate::app::tenancy::{at, session};
 use crate::infra_redis::limiter::connect;
@@ -2020,6 +2022,98 @@ async fn the_domain_verify_task_declares_its_name_period_and_role() {
             Schedule::Every(Duration::from_secs(600))
         );
         assert!(!rig.job.admin_only());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn repository_failures_are_persistence_errors_and_leave_claims_unverified() {
+    bounded(async {
+        let rig = Rig::new("domains_repo_faults").await;
+        let org = rig.fx.org;
+        let (_, admin) = rig.org_admin(org).await;
+        let switches = Arc::new(DomainSwitches::default());
+        let flaky = || {
+            FlakyDomain::new(
+                PgDomainRepo::new(&rig.fx.h.pools, Arc::new(UlidGen)),
+                Arc::clone(&switches),
+            )
+        };
+        let domains = EmailDomains::new(flaky(), rig.dns.clone(), UlidGen);
+        let job = DomainClaimVerify {
+            repo: flaky(),
+            resolver: rig.dns.clone(),
+        };
+        let due = VERIFY_NOW_MIN_INTERVAL.as_secs() + 1;
+        let persistence = |error: DomainsError| matches!(error, DomainsError::Persistence(_));
+
+        switches.claim_invalid.store(true, Ordering::SeqCst);
+        assert_eq!(
+            domains
+                .claim(&admin, org, "fault.example")
+                .await
+                .unwrap_err(),
+            DomainsError::InvalidDomain
+        );
+        switches.claim_invalid.store(false, Ordering::SeqCst);
+        let info = domains.claim(&admin, org, "fault.example").await.unwrap();
+        rig.dns.set(
+            "fault.example",
+            Answer::Records(vec![info.txt_value.expose().to_owned()]),
+        );
+        let (unmet, _) = rig.claim("unmet.example").await;
+
+        switches.reserve_check.store(true, Ordering::SeqCst);
+        assert!(persistence(
+            domains.verify_now(&admin, info.id).await.unwrap_err()
+        ));
+        switches.reserve_check.store(false, Ordering::SeqCst);
+
+        rig.age_claim(info.id, 60, Some(due)).await;
+        switches.mark_verified.store(true, Ordering::SeqCst);
+        assert!(persistence(
+            domains.verify_now(&admin, info.id).await.unwrap_err()
+        ));
+        switches.mark_verified.store(false, Ordering::SeqCst);
+
+        rig.age_claim(info.id, 60, Some(due)).await;
+        switches
+            .mark_verified_vanished
+            .store(true, Ordering::SeqCst);
+        assert_eq!(
+            domains.verify_now(&admin, info.id).await.unwrap(),
+            VerifyOutcome::Unverified,
+            "a claim that vanished between the check and the write is not reported verified"
+        );
+        switches
+            .mark_verified_vanished
+            .store(false, Ordering::SeqCst);
+        assert_eq!(rig.claim_state(info.id).await.0, "pending");
+
+        let lease = rig.elect(1, 1).await;
+        for broken in [
+            &switches.expire_pending,
+            &switches.pending,
+            &switches.mark_verified,
+        ] {
+            broken.store(true, Ordering::SeqCst);
+            assert!(job.run_once(&lease).await.is_err());
+            broken.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(rig.claim_state(info.id).await.0, "pending");
+
+        switches.mark_checked.store(true, Ordering::SeqCst);
+        assert!(job.run_once(&lease).await.is_err());
+        assert_eq!(
+            rig.claim_state(info.id).await.0,
+            "verified",
+            "one failed write does not stop the other claims from being verified"
+        );
+        switches.mark_checked.store(false, Ordering::SeqCst);
+
+        job.run_once(&lease).await.unwrap();
+        assert_eq!(rig.claim_state(unmet).await.0, "pending");
     })
     .await;
 }

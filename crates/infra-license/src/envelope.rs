@@ -25,7 +25,7 @@ pub(crate) fn open(
     expected: KeyPurpose,
 ) -> Result<SignedPayload, LicenseRejection> {
     let envelope = parse_envelope(bytes).map_err(LicenseRejection::Envelope)?;
-    if KeyPurpose::from_format(&envelope.format) != Some(expected) {
+    if envelope.purpose != expected {
         return Err(LicenseRejection::WrongPurpose);
     }
     let trusted = keys.lookup(&envelope.key_id)?;

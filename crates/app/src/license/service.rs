@@ -11,7 +11,7 @@ use litellm_domain::authz::{
     Subject, Target, authorize,
 };
 use litellm_domain::ids::{EventId, LicenseId, OrgId};
-use litellm_domain::license::document::{DocError, KeyPurpose, ParsedSrl, parse_envelope};
+use litellm_domain::license::document::{KeyPurpose, ParsedSrl, parse_envelope};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{Entitlement, entitled};
 use litellm_domain::license::limits::Limits;
@@ -242,13 +242,12 @@ where
 
     fn check_envelope(&self, envelope: &[u8]) -> Result<Verified, LicenseRejection> {
         let parsed = parse_envelope(envelope).map_err(LicenseRejection::Envelope)?;
-        match KeyPurpose::from_format(&parsed.format) {
-            Some(KeyPurpose::License) => self
+        match parsed.purpose {
+            KeyPurpose::License => self
                 .verifier
                 .verify_license(envelope)
                 .map(|v| Verified::License(Box::new(v))),
-            Some(KeyPurpose::Srl) => self.verifier.verify_srl(envelope).map(Verified::Srl),
-            None => Err(LicenseRejection::Envelope(DocError::Format)),
+            KeyPurpose::Srl => self.verifier.verify_srl(envelope).map(Verified::Srl),
         }
     }
 

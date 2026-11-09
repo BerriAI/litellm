@@ -357,11 +357,6 @@ impl From<LicenseError> for AdminError {
             .with_details(json!({"stored": stored, "offered": offered})),
             LicenseError::IdempotencyMismatch => AdminError::idempotency_mismatch(),
             LicenseError::NotFound => AdminError::not_found(),
-            LicenseError::GraceOverflow { .. } => AdminError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "license_rejected",
-                "the grace period is out of range",
-            ),
             LicenseError::Validation(message) => AdminError::bad_request(&message),
             LicenseError::Persistence(error) => AdminError::internal(&error),
         }

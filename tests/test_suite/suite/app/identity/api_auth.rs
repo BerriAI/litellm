@@ -15,7 +15,8 @@ use litellm_app::UlidGen;
 use litellm_app::admin::keys::OwnerRef;
 use litellm_app::auth::{AuthConfig, AuthError, Credentials, Principal, RequestContext};
 use litellm_app::identity::api_auth::{
-    ApiAuthentication, ApiAuthenticator, IdentityAuth, NoExternalAuth,
+    ApiAuthentication, ApiAuthenticator, BearerAuthentication, ExternalAuthentication,
+    IdentityAuth, NoBearerAuth, NoExternalAuth,
 };
 use litellm_app::identity::bearer::TokenAuth;
 use litellm_app::identity::directory::IdentityDirectory;
@@ -2865,6 +2866,203 @@ async fn a_removed_issuer_does_not_keep_its_jwt_verdict() {
 
         rig.set_mode(provider, "active").await;
         assert!(rig.inference(&token).await.is_ok());
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn no_bearer_and_no_external_methods_fail_closed() {
+    let creds = bearer("any-credential");
+    assert!(!NoBearerAuth.recognizes(&creds));
+    assert_eq!(
+        NoBearerAuth.select(&creds).await.map(|_| ()),
+        Err(AuthError::Unauthenticated)
+    );
+    assert_eq!(
+        NoExternalAuth
+            .webhook(&creds, &ctx([203, 0, 113, 9]))
+            .await
+            .map(|_| ()),
+        Err(AuthError::Unauthenticated)
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_shared_authenticator_answers_like_the_one_it_wraps() {
+    bounded(async {
+        let fx = fixture("api_auth_arc").await;
+        let issued = fx.issue("k-1").await;
+        let run = start(&fx, "api_auth_arc", AuthConfig::default()).await;
+        let api = Arc::new(ApiAuthenticator::new(run.authenticator()));
+        let creds = Credentials::Bearer(issued.secret.clone());
+        let here = ctx([203, 0, 113, 9]);
+
+        let principal = api
+            .authenticate_inference(Some(&creds), &here)
+            .await
+            .unwrap();
+        assert_eq!(principal.key, Some(issued.key));
+        let actor = api.authenticate_admin(Some(&creds), &here).await.unwrap();
+        assert!(matches!(actor.subject.caller, Caller::Key { key, .. } if key == issued.key));
+        assert_eq!(
+            api.authenticate_inference(None, &here).await.map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn fallback_after_keys_asks_the_webhook_only_after_the_key_is_refused() {
+    bounded(async {
+        let fx = fixture("api_auth_wh_fallback").await;
+        let issued = fx.issue("k-1").await;
+        let (owner, team) = (fx.owner, fx.team);
+        let rig = Rig::new(
+            fx,
+            "api_auth_wh_fallback",
+            json!({"mode": "fallback_after_keys"}),
+            vec![("cred-user", Reply::Signed(allow_user(owner, team, 30)))],
+        )
+        .await;
+
+        let by_key = rig.inference(issued.secret.expose()).await.unwrap();
+        assert_eq!(by_key.via, AuthMethod::VirtualKey);
+        assert_eq!(rig.peer_calls(), 0, "a valid key never reaches the webhook");
+
+        let provider = rig.webhook;
+        let by_hook = rig.inference("cred-user").await.unwrap();
+        assert_eq!(by_hook.user, Some(owner));
+        assert_eq!(by_hook.via, AuthMethod::Webhook { provider });
+        let admin = rig.admin("cred-user").await.unwrap();
+        assert!(matches!(admin.subject.caller, Caller::External { .. }));
+
+        assert_eq!(
+            rig.inference("cred-unknown-to-the-peer").await.map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        assert_eq!(
+            rig.admin("cred-unknown-to-the-peer").await.map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+async fn map_groups(rig: &JwtRig, provider: IdentityProviderId, groups: &[&str]) {
+    for group in groups {
+        let mapping = MappingRow {
+            id: RoleMappingId::new(Ulid::new()),
+            provider_id: provider,
+            match_: MappingMatch::Group((*group).to_owned()),
+            target: MappingTarget::Team(rig.fx.org, rig.fx.team, Role::Member),
+            confirm_platform_role: false,
+            created_by_user: None,
+        };
+        rig.repo
+            .create_mapping(&mapping_audit(), &mapping, None)
+            .await
+            .unwrap();
+    }
+    rig.directory.reload().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn role_claims_of_every_scalar_shape_are_matched_as_text_and_other_shapes_are_ignored() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_claim_shapes").await;
+        rig.grant(&["jwt_auth"], json!({})).await;
+        let team = rig.fx.team;
+        let provider = rig
+            .jwt_provider(
+                None,
+                json!({"team_id": "team", "roles": "roles"}),
+                json!({}),
+                Role::Member,
+            )
+            .await;
+        let erin = rig.fx.h.user("erin@example.test", None).await;
+        rig.link(provider, erin, "erin").await;
+        map_groups(&rig, provider, &["true", "42", "2.5", "g-text"]).await;
+        let token = |roles: Value| {
+            rig.jwt(json!({"sub": "erin", "team": team.to_string(), "roles": roles}))
+        };
+
+        for ignored in [
+            json!([null, {"nested": "g-text"}, ["g-text"]]),
+            json!(null),
+            json!({"role": "g-text"}),
+        ] {
+            assert_eq!(
+                rig.inference(&token(ignored.clone())).await.map(|_| ()),
+                Err(AuthError::Unauthenticated),
+                "{ignored}"
+            );
+        }
+        for matched in [
+            json!([true]),
+            json!([42]),
+            json!([2.5]),
+            json!(["unmapped", null, 42]),
+            json!(true),
+            json!(42),
+            json!("g-text"),
+        ] {
+            let principal = rig.inference(&token(matched.clone())).await.unwrap();
+            assert_eq!(principal.user, Some(erin), "{matched}");
+            assert_eq!(principal.subject.grants, member_grant(team), "{matched}");
+        }
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn email_verified_as_text_is_honored_only_when_it_says_true() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_email_verified_text").await;
+        rig.grant(&["jwt_auth"], json!({})).await;
+        let team = rig.fx.team;
+        rig.jwt_provider(
+            None,
+            json!({"email": "email"}),
+            json!({"user_id_upsert": true, "unregistered_behavior": {"default_team": team.to_string()}}),
+            Role::Member,
+        )
+        .await;
+
+        for (sub, verified, kept) in [
+            ("hana", json!("true"), true),
+            ("ivan", json!("false"), false),
+            ("judy", json!("yes"), false),
+            ("kate", json!(1), false),
+        ] {
+            let address = format!("{sub}@example.test");
+            let token = rig.jwt(json!({"sub": sub, "email": address, "email_verified": verified}));
+            let user = rig.inference(&token).await.unwrap().user.unwrap();
+            let stored = sqlx::query_scalar!(
+                "SELECT email FROM users WHERE id = $1",
+                to_uuid(user.ulid())
+            )
+            .fetch_one(&rig.fx.h.pool)
+            .await
+            .unwrap();
+            if kept {
+                assert_eq!(stored, address, "{verified}");
+            } else {
+                assert!(
+                    stored.ends_with(&format!("@{JIT_PLACEHOLDER_DOMAIN}")),
+                    "{verified}: {stored}"
+                );
+            }
+        }
         rig.stop().await;
     })
     .await;

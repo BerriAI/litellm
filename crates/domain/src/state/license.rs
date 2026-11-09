@@ -12,9 +12,11 @@ pub fn grace_period(grace_days: u32) -> SignedDuration {
     SignedDuration::from_hours(i64::from(grace_days) * 24)
 }
 
-/// The end of the grace period; an error when it is beyond the representable time range.
-pub fn grace_end(expires_at: Timestamp, grace_days: u32) -> Result<Timestamp, jiff::Error> {
-    expires_at.checked_add(grace_period(grace_days))
+/// The end of the grace period, saturating at the end of the representable time range.
+pub fn grace_end(expires_at: Timestamp, grace_days: u32) -> Timestamp {
+    expires_at
+        .checked_add(grace_period(grace_days))
+        .unwrap_or(Timestamp::MAX)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
