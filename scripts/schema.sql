@@ -421,7 +421,7 @@ CREATE TABLE price_backfill_applied (
 );
 
 CREATE TABLE spend_rollups (
-  scope_type text NOT NULL CHECK (scope_type IN ('key','team','org','project','membership','end_user','tag')),
+  scope_type text NOT NULL CHECK (scope_type IN ('key','team','org','org_team','project','membership','end_user','tag')),   -- org_team 的 scope_id 是 `<org_id>:<team_id>`（两段 ULID），每个 operation 恰好一行，供 FOCUS 导出带出组织与团队两列
   scope_id text NOT NULL, period_type text NOT NULL CHECK (period_type IN ('day','month')), period_start date NOT NULL,
   resource_kind text NOT NULL, resource_id uuid NOT NULL, provider text NOT NULL,
   cost numeric NOT NULL DEFAULT 0, metered_only_cost numeric NOT NULL DEFAULT 0,
