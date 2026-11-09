@@ -1725,8 +1725,10 @@ async fn http_listen(
         }
         None => Router::new(),
     };
+    // `identity` goes first: of two default fallbacks the merge keeps the second, and the one of
+    // `routes` carries the passthrough interception.
     let routes = match role {
-        Role::All | Role::Admin => routes.merge(identity),
+        Role::All | Role::Admin => identity.merge(routes),
         Role::DataPlane => routes,
     };
     let router = inbound::apply(routes, ops::router(readiness), &inbound_config, plane);

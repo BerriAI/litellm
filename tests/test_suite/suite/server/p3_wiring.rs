@@ -39,7 +39,7 @@ use super::{Fixture, STARTUP, is_step, set, str_field};
 const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
 const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
-const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
+pub(crate) const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
 const NATIVE_PROVIDERS: [&str; 9] = [
     "ollama",
     "anthropic",
@@ -255,10 +255,10 @@ credential = "mistral-main"
 /// endpoint at `upstream_base`.
 pub(crate) struct Gateway {
     fx: Fixture,
-    ids: FixtureIds,
+    pub(crate) ids: FixtureIds,
     key: String,
     pub(crate) server: ServerProcess,
-    pool: PgPool,
+    pub(crate) pool: PgPool,
 }
 
 /// A [`Gateway`] in front of a local [`Upstream`].
