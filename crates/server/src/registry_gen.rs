@@ -156,6 +156,21 @@ pub fn build_export_driver(
         IntegrationKind::Focus => Some(Arc::new(
             litellm_infra_integrations_finops::focus_export::FocusDriver::new(deps),
         )),
+        IntegrationKind::Vantage => Some(Arc::new(
+            litellm_infra_integrations_finops::vantage::VantageDriver::new(deps),
+        )),
+        IntegrationKind::Mavvrik => Some(Arc::new(
+            litellm_infra_integrations_finops::mavvrik::MavvrikDriver::new(deps),
+        )),
+        IntegrationKind::Ternary => Some(Arc::new(
+            litellm_infra_integrations_finops::ternary::TernaryDriver::new(deps),
+        )),
+        IntegrationKind::Cloudzero => Some(Arc::new(
+            litellm_infra_integrations_finops::cloudzero::CloudZeroDriver::new(deps),
+        )),
+        IntegrationKind::DatadogCostManagement => Some(Arc::new(
+            litellm_infra_integrations_finops::datadog_cost::DatadogCostDriver::new(deps),
+        )),
         _ => None,
     }
 }

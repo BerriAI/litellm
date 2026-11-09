@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "backfill_days": {
+      "type": "integer"
+    },
+    "connection_id": {
+      "type": "string"
+    },
+    "endpoint": {
+      "type": "string"
+    }
+  },
+  "title": "TernaryConfig",
+  "type": "object"
+}

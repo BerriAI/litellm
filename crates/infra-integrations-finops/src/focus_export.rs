@@ -14,7 +14,6 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderName, HeaderValue, Method, Request};
-use litellm_domain::integrations::export::Cadence;
 use litellm_domain::integrations::{DeliveryError, IntegrationKind, IntegrationScope};
 use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig, is_valid_region};
 use litellm_infra_cloud_auth::gcp::GcpAuth;
@@ -30,7 +29,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::focus::{rows_of, to_csv, to_parquet};
-use crate::usage::{call, invalid, is_token, outcome, permanent};
+use crate::usage::{call, check_schedule, invalid, is_token, outcome, permanent};
 
 const GCS_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
 const CONTENT_SHA256: HeaderName = HeaderName::from_static("x-amz-content-sha256");
@@ -115,16 +114,7 @@ impl FocusConfig {
         if !prefix.is_empty() && !(prefix.len() <= 256 && prefix.split('/').all(segment)) {
             return Err(invalid("prefix"));
         }
-        if wire
-            .cadence
-            .as_deref()
-            .is_some_and(|name| Cadence::from_name(name).is_none())
-        {
-            return Err(invalid("cadence"));
-        }
-        if wire.backfill_days.is_some_and(|days| days > 31) {
-            return Err(invalid("backfill_days"));
-        }
+        check_schedule(wire.cadence.as_deref(), wire.backfill_days, true)?;
         let region = match (wire.store, wire.region) {
             (Store::S3, Some(region)) if is_valid_region(&region) => Some(region),
             (Store::S3, _) => return Err(invalid("region")),

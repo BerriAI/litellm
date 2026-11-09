@@ -47,7 +47,9 @@ impl Cadence {
     /// What a destination of `kind` does when its configuration names no cadence.
     pub fn default_for(kind: IntegrationKind) -> Cadence {
         match kind {
-            IntegrationKind::Focus => Cadence::Hourly,
+            IntegrationKind::Focus | IntegrationKind::Vantage | IntegrationKind::Cloudzero => {
+                Cadence::Hourly
+            }
             _ => Cadence::Daily,
         }
     }

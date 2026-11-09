@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "backfill_days": {
+      "type": "integer"
+    },
+    "cadence": {
+      "enum": [
+        "hourly",
+        "daily"
+      ],
+      "type": "string"
+    },
+    "connection_id": {
+      "type": "string"
+    },
+    "endpoint": {
+      "type": "string"
+    }
+  },
+  "title": "CloudZeroConfig",
+  "type": "object"
+}

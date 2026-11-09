@@ -50,6 +50,11 @@ pub enum IntegrationKind {
     Lago,
     Openmeter,
     Focus,
+    Vantage,
+    Mavvrik,
+    Ternary,
+    Cloudzero,
+    DatadogCostManagement,
 }
 
 persisted_names!(IntegrationKind, id, {
@@ -98,6 +103,11 @@ persisted_names!(IntegrationKind, id, {
     Lago => "lago",
     Openmeter => "openmeter",
     Focus => "focus",
+    Vantage => "vantage",
+    Mavvrik => "mavvrik",
+    Ternary => "ternary",
+    Cloudzero => "cloudzero",
+    DatadogCostManagement => "datadog_cost_management",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -125,7 +135,7 @@ pub enum LegacyTarget {
 }
 
 impl IntegrationKind {
-    pub const ALL: [IntegrationKind; 45] = [
+    pub const ALL: [IntegrationKind; 50] = [
         IntegrationKind::GenericApi,
         IntegrationKind::GcsBucket,
         IntegrationKind::AzureBlob,
@@ -171,6 +181,11 @@ impl IntegrationKind {
         IntegrationKind::Lago,
         IntegrationKind::Openmeter,
         IntegrationKind::Focus,
+        IntegrationKind::Vantage,
+        IntegrationKind::Mavvrik,
+        IntegrationKind::Ternary,
+        IntegrationKind::Cloudzero,
+        IntegrationKind::DatadogCostManagement,
     ];
 
     /// The kinds a license feature controls.
@@ -227,6 +242,11 @@ impl IntegrationKind {
             IntegrationKind::Lago => &[],
             IntegrationKind::Openmeter => &[],
             IntegrationKind::Focus => &[],
+            IntegrationKind::Vantage => &[],
+            IntegrationKind::Mavvrik => &[],
+            IntegrationKind::Ternary => &[],
+            IntegrationKind::Cloudzero => &[],
+            IntegrationKind::DatadogCostManagement => &[],
         }
     }
 
@@ -277,6 +297,11 @@ impl IntegrationKind {
             IntegrationKind::Lago => IntegrationFamily::Finops,
             IntegrationKind::Openmeter => IntegrationFamily::Finops,
             IntegrationKind::Focus => IntegrationFamily::Finops,
+            IntegrationKind::Vantage => IntegrationFamily::Finops,
+            IntegrationKind::Mavvrik => IntegrationFamily::Finops,
+            IntegrationKind::Ternary => IntegrationFamily::Finops,
+            IntegrationKind::Cloudzero => IntegrationFamily::Finops,
+            IntegrationKind::DatadogCostManagement => IntegrationFamily::Finops,
         }
     }
 
@@ -329,6 +354,11 @@ impl IntegrationKind {
             IntegrationKind::Lago => None,
             IntegrationKind::Openmeter => None,
             IntegrationKind::Focus => None,
+            IntegrationKind::Vantage => None,
+            IntegrationKind::Mavvrik => None,
+            IntegrationKind::Ternary => None,
+            IntegrationKind::Cloudzero => None,
+            IntegrationKind::DatadogCostManagement => None,
         }
     }
 
@@ -379,6 +409,11 @@ impl IntegrationKind {
             IntegrationKind::Lago => DeliveryMode::Event,
             IntegrationKind::Openmeter => DeliveryMode::Event,
             IntegrationKind::Focus => DeliveryMode::Scheduled,
+            IntegrationKind::Vantage => DeliveryMode::Scheduled,
+            IntegrationKind::Mavvrik => DeliveryMode::Scheduled,
+            IntegrationKind::Ternary => DeliveryMode::Scheduled,
+            IntegrationKind::Cloudzero => DeliveryMode::Scheduled,
+            IntegrationKind::DatadogCostManagement => DeliveryMode::Scheduled,
         }
     }
 
@@ -430,6 +465,11 @@ impl IntegrationKind {
             "lago" => Some(IntegrationKind::Lago),
             "openmeter" => Some(IntegrationKind::Openmeter),
             "focus" => Some(IntegrationKind::Focus),
+            "vantage" => Some(IntegrationKind::Vantage),
+            "mavvrik" => Some(IntegrationKind::Mavvrik),
+            "ternary" => Some(IntegrationKind::Ternary),
+            "cloudzero" => Some(IntegrationKind::Cloudzero),
+            "datadog_cost_management" => Some(IntegrationKind::DatadogCostManagement),
             _ => None,
         }
     }
@@ -491,8 +531,12 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         "lago" => Some(LegacyTarget::Driver(IntegrationKind::Lago)),
         "openmeter" => Some(LegacyTarget::Driver(IntegrationKind::Openmeter)),
         "focus" => Some(LegacyTarget::Driver(IntegrationKind::Focus)),
-        "cloudzero" | "datadog_cost_management" | "mavvrik" | "ternary" | "vantage" => {
-            Some(LegacyTarget::Elsewhere("infra-integrations-finops"))
+        "vantage" => Some(LegacyTarget::Driver(IntegrationKind::Vantage)),
+        "mavvrik" => Some(LegacyTarget::Driver(IntegrationKind::Mavvrik)),
+        "ternary" => Some(LegacyTarget::Driver(IntegrationKind::Ternary)),
+        "cloudzero" => Some(LegacyTarget::Driver(IntegrationKind::Cloudzero)),
+        "datadog_cost_management" => {
+            Some(LegacyTarget::Driver(IntegrationKind::DatadogCostManagement))
         }
         "prometheus" | "prometheus_services" | "sentry" => {
             Some(LegacyTarget::Elsewhere("infra-telemetry"))

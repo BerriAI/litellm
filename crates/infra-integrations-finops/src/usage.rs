@@ -2,17 +2,22 @@
 //! billed to, the decimal cost, and one request per event with the answer read by status.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
-use http::{HeaderValue, Method, Request};
-use litellm_domain::integrations::{DeliveryError, EventBody, EventKind, IntegrationEvent};
+use http::{HeaderName, HeaderValue, Method, Request};
+use litellm_domain::integrations::export::Cadence;
+use litellm_domain::integrations::{
+    DeliveryError, EventBody, EventKind, IntegrationEvent, IntegrationScope,
+};
 use litellm_domain::usage::event::UsageEvent;
-use litellm_infra_integrations_core::classify;
-use litellm_ports::egress::{EgressError, EgressResponse};
-use litellm_ports::integration::{ConfigError, DeliveryCx};
+use litellm_infra_integrations_core::{classify, destination};
+use litellm_ports::egress::{EgressError, EgressProvider, EgressResponse};
+use litellm_ports::integration::{ConfigError, DeliveryCx, ExportWindow};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
+use url::Url;
 
 pub(crate) const API_KEY: &str = "api_key";
 
@@ -153,4 +158,117 @@ pub(crate) fn outcome(answer: &EgressResponse, now: jiff::Timestamp) -> Result<(
         classify::retry_after(&answer.headers, now),
         &[],
     ))
+}
+
+/// The cadence and look-back an export destination may name. `hourly` is refused where the
+/// destination keeps one object per day.
+pub(crate) fn check_schedule(
+    cadence: Option<&str>,
+    backfill_days: Option<u32>,
+    hourly_allowed: bool,
+) -> Result<(), ConfigError> {
+    let cadence_ok = cadence.is_none_or(|name| {
+        Cadence::from_name(name)
+            .is_some_and(|cadence| hourly_allowed || cadence.period().as_hours() >= 24)
+    });
+    if !cadence_ok {
+        return Err(invalid("cadence"));
+    }
+    if backfill_days.is_some_and(|days| days > 31) {
+        return Err(invalid("backfill_days"));
+    }
+    Ok(())
+}
+
+/// The UTC day a window starts on, `YYYY-MM-DD`.
+pub(crate) fn day_of(window: &ExportWindow) -> String {
+    window.from.strftime("%Y-%m-%d").to_string()
+}
+
+pub(crate) fn secret<'a>(
+    cx: &'a DeliveryCx<'_>,
+    name: &str,
+) -> Result<&'a SecretValue, DeliveryError> {
+    cx.cfg
+        .secrets
+        .get(name)
+        .filter(|value| !value.expose().is_empty())
+        .ok_or_else(|| permanent("missing_secret"))
+}
+
+/// A header value no `Debug` output shows.
+pub(crate) fn sensitive(text: &str) -> Result<HeaderValue, DeliveryError> {
+    let mut value = HeaderValue::from_str(text).map_err(|_| permanent("header_value_invalid"))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+pub(crate) fn bearer(key: &SecretValue) -> Result<HeaderValue, DeliveryError> {
+    sensitive(&format!("Bearer {}", key.expose()))
+}
+
+fn is_gcs_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "storage.googleapis.com" || host.ends_with(".storage.googleapis.com")
+}
+
+/// The signed upload url a vendor answered with. It has to pass the scope's url rule, and a
+/// tenant's destination may only be handed a Google Cloud Storage url, so a vendor answer
+/// cannot move the upload to a host the tenant could not have named.
+pub fn signed_target(text: &str, scope: &IntegrationScope) -> Result<Url, DeliveryError> {
+    let target = destination::endpoint(text, scope).map_err(|_| permanent("upload_url_refused"))?;
+    let gcs = target.host_str().is_some_and(is_gcs_host);
+    if !matches!(scope, IntegrationScope::Global) && !gcs {
+        return Err(permanent("upload_url_refused"));
+    }
+    Ok(target)
+}
+
+pub(crate) fn request_with(
+    method: Method,
+    url: &str,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    content_type: &str,
+    body: Vec<u8>,
+) -> Result<Request<Bytes>, DeliveryError> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(url)
+        .header(CONTENT_TYPE, content_type);
+    for (name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    builder
+        .body(Bytes::from(body))
+        .map_err(|_| permanent("request_invalid"))
+}
+
+pub(crate) fn json_body(value: &Value) -> Result<Vec<u8>, DeliveryError> {
+    serde_json::to_vec(value).map_err(|_| permanent("unencodable_batch"))
+}
+
+/// The body of an answer as JSON, an unreadable one is a permanent failure of the batch.
+pub(crate) fn answer_json(answer: &EgressResponse) -> Result<Value, DeliveryError> {
+    serde_json::from_slice(&answer.body).map_err(|_| permanent("answer_unreadable"))
+}
+
+/// The upload to a signed url goes through the egress the platform builds for that origin.
+pub(crate) async fn put_signed(
+    provider: Option<&Arc<dyn EgressProvider>>,
+    cx: &DeliveryCx<'_>,
+    target: &Url,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    content_type: &str,
+    body: Vec<u8>,
+) -> Result<(), DeliveryError> {
+    let provider = provider.ok_or_else(|| permanent("egress_unavailable"))?;
+    let egress = provider
+        .egress_for(&cx.cfg.scope, target, None)
+        .map_err(EgressError::delivery_error)?;
+    let request = request_with(Method::PUT, target.as_str(), headers, content_type, body)?;
+    let answer = egress
+        .send(request)
+        .await
+        .map_err(EgressError::delivery_error)?;
+    outcome(&answer, cx.now)
 }

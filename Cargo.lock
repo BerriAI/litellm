@@ -2801,6 +2801,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "bytes",
+ "flate2",
  "futures-util",
  "hex",
  "http",

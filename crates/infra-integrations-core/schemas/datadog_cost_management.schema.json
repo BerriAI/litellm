@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "backfill_days": {
+      "type": "integer"
+    },
+    "billing_currency": {
+      "type": "string"
+    },
+    "cadence": {
+      "enum": [
+        "hourly",
+        "daily"
+      ],
+      "type": "string"
+    },
+    "endpoint": {
+      "type": "string"
+    }
+  },
+  "title": "DatadogCostConfig",
+  "type": "object"
+}
