@@ -240,7 +240,7 @@
 
 ### Task 5b: 覆盖价叠加进准入的 `PriceLookup`（用户裁定 2026-11-09）与 Task 5 收尾
 
-**状态**：待实现。
+**状态**：已实现（b3235ed83a）。快照的 `GlobalConfig.price_overrides` 与 `overrides_revision` 在同一连接读出，重载器在目录文档上叠加（`CatalogDocument::with_price_overrides`、`Prices::overlaid`），目录不再接受训练价键（`lower_override_entry` 只给覆盖路径）。P4 的 fine-tuning 用例改用 `Rig::publish_price_override`。
 
 **问题（代码核对）**：`SnapshotPrices::model` 与 `attempt.rs::pricing` 都只读目录行，`price_override_versions` 只在补价重算里用（`app/pricing/backfill.rs`），所以训练覆盖价在准入时取不到，fine-tuning 在硬预算下永远 `cost_unbounded`，且 P4 的 fine-tuning 用例用 `swap_catalog_with` 把价格塞进目录行来绕过。
 
