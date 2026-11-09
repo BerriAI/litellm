@@ -3,7 +3,7 @@
 
 use litellm_domain::integrations::IntegrationKind;
 
-pub(crate) const SCHEMAS: [(IntegrationKind, &str); 35] = [
+pub(crate) const SCHEMAS: [(IntegrationKind, &str); 36] = [
     (
         IntegrationKind::GenericApi,
         include_str!("../schemas/generic_api.schema.json"),
@@ -143,5 +143,9 @@ pub(crate) const SCHEMAS: [(IntegrationKind, &str); 35] = [
     (
         IntegrationKind::Greenscale,
         include_str!("../schemas/greenscale.schema.json"),
+    ),
+    (
+        IntegrationKind::AzureSentinel,
+        include_str!("../schemas/azure_sentinel.schema.json"),
     ),
 ];

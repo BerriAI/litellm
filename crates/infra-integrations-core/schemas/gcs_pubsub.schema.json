@@ -4,6 +4,15 @@
   "properties": {
     "endpoint": {
       "type": "string"
+    },
+    "full_event": {
+      "type": "boolean"
+    },
+    "project": {
+      "type": "string"
+    },
+    "topic": {
+      "type": "string"
     }
   },
   "title": "GcsPubsubConfig",

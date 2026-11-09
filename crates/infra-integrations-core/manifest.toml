@@ -52,6 +52,8 @@ enum = ["sample_callback", "rubrik", "sumologic", "qualifire_eval", "ramp"]
 id = "gcs_bucket"
 aliases = []
 family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "gcs::GcsDriver"
 delivery = "event"
 consumes = ["usage", "usage_failed"]
 requires_content = "optional"
@@ -59,6 +61,7 @@ scopes = ["global", "org", "team", "key"]
 feature = "callback.gcs_bucket"
 config_schema = "GcsBucketConfig"
 secrets = ["service_account"]
+batch = { max_events = 64, max_bytes = "4MiB", max_linger = "5s" }
 legacy_names = ["gcs_bucket"]
 legacy_source = "litellm/integrations/gcs_bucket/"
 
@@ -69,17 +72,26 @@ additionalProperties = false
 [integration.schema.properties.endpoint]
 type = "string"
 
+[integration.schema.properties.bucket]
+type = "string"
+
+[integration.schema.properties.prefix]
+type = "string"
+
 [[integration]]
 id = "azure_blob"
 aliases = []
 family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "azure_storage::AzureStorageDriver"
 delivery = "event"
-consumes = ["usage", "usage_failed"]
+consumes = ["usage", "usage_failed", "admin_audit"]
 requires_content = "optional"
 scopes = ["global", "org", "team", "key"]
 feature = "callback.azure_blob"
 config_schema = "AzureBlobConfig"
-secrets = ["account_key"]
+secrets = ["client_secret"]
+batch = { max_events = 64, max_bytes = "4MiB", max_linger = "5s" }
 legacy_names = ["azure_storage"]
 legacy_source = "litellm/integrations/azure_storage/"
 
@@ -90,10 +102,24 @@ additionalProperties = false
 [integration.schema.properties.endpoint]
 type = "string"
 
+[integration.schema.properties.file_system]
+type = "string"
+
+[integration.schema.properties.tenant_id]
+type = "string"
+
+[integration.schema.properties.client_id]
+type = "string"
+
+[integration.schema.properties.prefix]
+type = "string"
+
 [[integration]]
 id = "gcs_pubsub"
 aliases = []
 family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "pubsub::PubSubDriver"
 delivery = "event"
 consumes = ["usage", "usage_failed"]
 requires_content = "optional"
@@ -101,6 +127,7 @@ scopes = ["global", "org", "team", "key"]
 feature = "callback.gcs_pubsub"
 config_schema = "GcsPubsubConfig"
 secrets = ["service_account"]
+batch = { max_events = 500, max_bytes = "8MiB", max_linger = "5s" }
 legacy_names = ["gcs_pubsub"]
 legacy_source = "litellm/integrations/gcs_pubsub/"
 
@@ -110,6 +137,15 @@ additionalProperties = false
 
 [integration.schema.properties.endpoint]
 type = "string"
+
+[integration.schema.properties.project]
+type = "string"
+
+[integration.schema.properties.topic]
+type = "string"
+
+[integration.schema.properties.full_event]
+type = "boolean"
 
 [[integration]]
 id = "otel"
@@ -1107,4 +1143,43 @@ type = "object"
 additionalProperties = false
 
 [integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "azure_sentinel"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "sentinel::SentinelDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed", "admin_audit"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "AzureSentinelConfig"
+secrets = ["client_secret"]
+batch = { max_events = 500, max_bytes = "1MiB", max_linger = "5s" }
+legacy_names = ["azure_sentinel"]
+legacy_source = "litellm/integrations/azure_sentinel/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.dcr_immutable_id]
+type = "string"
+
+[integration.schema.properties.stream]
+type = "string"
+
+[integration.schema.properties.audit_stream]
+type = "string"
+
+[integration.schema.properties.tenant_id]
+type = "string"
+
+[integration.schema.properties.client_id]
 type = "string"
