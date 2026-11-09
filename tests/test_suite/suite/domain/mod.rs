@@ -25,6 +25,7 @@ mod money;
 mod net;
 mod p5_service_tier;
 mod p5_service_units;
+mod p5_training_override;
 mod passthrough;
 mod persist;
 mod ratelimit;
