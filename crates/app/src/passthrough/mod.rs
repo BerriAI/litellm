@@ -23,7 +23,8 @@ use futures_util::stream::BoxStream;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
-use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::apply::PricingContext;
+use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
 use litellm_domain::cost::meter::{InputUnit, Meter};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{
@@ -34,11 +35,14 @@ use litellm_domain::money::{Money, Quantity};
 use litellm_domain::passthrough::acl::{PassthroughRouteAcl, permits};
 use litellm_domain::passthrough::headers::{ProviderHeaderDecl, request_headers, response_headers};
 use litellm_domain::passthrough::route::{HttpMethod, PassthroughRoute, suffix_of};
-use litellm_domain::passthrough::usage::{BatchCreated, MAX_BODY_BYTES, UsageParser, parser};
+use litellm_domain::passthrough::usage::{
+    BatchCreated, Exchange, MAX_BODY_BYTES, UsageParser, parser,
+};
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::ratelimit::LimitCheck;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::usage::Usage;
 use litellm_ports::billing::OperationKey;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::limits::{AuthFailureScope, RateLimiter};
@@ -677,12 +681,14 @@ impl PassthroughService {
         key: OperationKey,
         version: PriceVersion,
         effects: Vec<AdmitEffect>,
+        derived: Option<Decimal>,
     ) -> CallPlan {
         let cost = &target.cost;
-        let (amount, unboundable) = match (target.usage.declared(), cost.max_per_request) {
-            (true, None) => (Decimal::ZERO, Some(UNBOUNDABLE)),
-            (true, Some(max)) => (max, None),
-            (false, max) => (cost.per_request.max(max.unwrap_or_default()), None),
+        let (amount, unboundable) = match (derived, target.usage.declared(), cost.max_per_request) {
+            (Some(derived), ..) => (derived, None),
+            (None, true, None) => (Decimal::ZERO, Some(UNBOUNDABLE)),
+            (None, true, Some(max)) => (max, None),
+            (None, false, max) => (cost.per_request.max(max.unwrap_or_default()), None),
         };
         let request_meter = Meter::Input(InputUnit::Request);
         CallPlan {
@@ -728,6 +734,7 @@ impl PassthroughService {
         target: &PassthroughTarget,
         req: &PassthroughRequest,
         effects: Vec<AdmitEffect>,
+        derived: Option<Decimal>,
     ) -> Result<(Ledger, RateLimitHeaders), AppError> {
         let version = self.version()?;
         let key = OperationKey {
@@ -736,7 +743,7 @@ impl PassthroughService {
             part_index: 0,
             slot: Slot::PRIMARY,
         };
-        let plan = self.plan(target, key, version, effects);
+        let plan = self.plan(target, key, version, effects, derived);
         let mut ticket = self
             .p
             .admission
@@ -767,9 +774,63 @@ impl PassthroughService {
                 version,
                 endpoint: target.id,
                 retries: self.p.cfg.settle_retries,
+                derived,
             },
             headers,
         ))
+    }
+
+    /// The cost bound the request itself proves, when the endpoint's parser can derive one: the
+    /// body size bounds the input tokens and `max_tokens` the output tokens.
+    fn derived_bound(
+        &self,
+        target: &PassthroughTarget,
+        req: &PassthroughRequest,
+        prepared: &Prepared,
+    ) -> Option<Decimal> {
+        let UsageSpec::Provider(handler) = &target.usage else {
+            return None;
+        };
+        if prepared.body.len() > MAX_BODY_BYTES {
+            return None;
+        }
+        let limits = parser(*handler).request_limits(&Exchange {
+            method: req.method,
+            path: prepared.url.path(),
+            query: prepared.url.query(),
+            request_headers: &req.headers,
+            request_body: &prepared.body,
+            request_truncated: false,
+            status: 0,
+        })?;
+        let version = self.version().ok()?;
+        let snapshot = self.p.snapshot.load();
+        let catalog = snapshot.catalog.as_deref()?;
+        let entry = crate::catalog::lookup(catalog, handler.catalog_provider(), &limits.model)?;
+        let usage = Usage {
+            input_uncached: u64::try_from(prepared.body.len()).ok()?,
+            output_text: limits.max_output_tokens,
+            ..Usage::estimated()
+        };
+        let ctx = PricingContext {
+            at: jiff::Timestamp::now(),
+            explicit_cache: false,
+            price_version: version,
+        };
+        let bound = price_upper_bound(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &usage,
+            &ctx,
+        )
+        .ok()?;
+        let amount = bound.amount.amount() + target.cost.per_request;
+        Some(
+            target
+                .cost
+                .max_per_request
+                .map_or(amount, |max| amount.min(max)),
+        )
     }
 
     /// Serves one request of `target`.
@@ -797,6 +858,7 @@ impl PassthroughService {
                         target,
                         &req,
                         reservation(principal, batch.as_ref()),
+                        self.derived_bound(target, &req, &prepared),
                     )
                     .await?;
                 (Some(ledger), Some(headers))
@@ -885,14 +947,15 @@ impl PassthroughService {
                 l.version,
                 l.op.event_at,
                 &target.usage,
-                target.cost.bound(),
-                target.cost.max_per_request,
+                l.derived.unwrap_or_else(|| target.cost.bound()),
+                l.derived.or(target.cost.max_per_request),
             )
         });
-        let charge = match (
-            reported_charge(&headers, target.cost.max_per_request),
-            &rater,
-        ) {
+        let max = ledger
+            .as_ref()
+            .and_then(|l| l.derived)
+            .or(target.cost.max_per_request);
+        let charge = match (reported_charge(&headers, max), &rater) {
             (Reported::Cost(amount), _) => Charge::Reported(amount),
             (Reported::Unusable, Some(rater)) if status < 400 => {
                 rater.declared(json!({ "usage_parse": "unusable_reported_cost" }))

@@ -1002,3 +1002,116 @@ async fn batch_token_estimate_is_the_request_body_size_in_bytes() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn anthropic_request_is_bounded_by_its_own_size_and_max_tokens() {
+    use litellm_domain::limits::{Budget, BudgetPeriod};
+    use litellm_domain::money::Money;
+
+    bounded(async {
+        let budget = Budget {
+            hard_limit: Some(Money::new(dec("5"))),
+            soft_limit: None,
+            period: BudgetPeriod::Month,
+        };
+        let setup = Setup {
+            team_policy: Some(policy(Some(budget), None)),
+            ..Setup::default()
+        };
+        let w = world_with("pt_derived_bound", setup, 1000).await;
+        let target = target_with(&w, "/pt/anthropic", None, |t| {
+            t.usage = UsageSpec::Provider(Handler::Anthropic);
+        })
+        .await;
+        let model = "claude-haiku-4-5-20251001";
+        let payload = json!({
+            "model": model,
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let reply = |input: u64, output: u64| {
+            json_reply(
+                200,
+                &json!({
+                    "id": "msg_01", "type": "message", "role": "assistant", "model": model,
+                    "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+                    "usage": {"input_tokens": input, "output_tokens": output},
+                }),
+            )
+        };
+
+        w.capture.reply_with(reply(10, 20));
+        let (status, _) = send(&w, &target, Post, "/pt/anthropic/v1/messages", &payload).await;
+        assert_eq!(
+            status, 200,
+            "a request that bounds its own cost needs no declared maximum"
+        );
+        let item = last(&w);
+        assert_eq!(usage_of(&item).output_text, 20);
+        priced_like_the_catalog(&w, &item, "anthropic", model);
+
+        let bound = {
+            let snapshot = w.rig.svc.snapshot.load();
+            let entry = litellm_app::catalog::lookup(
+                snapshot.catalog.as_deref().expect("a catalog"),
+                "anthropic",
+                model,
+            )
+            .expect("a catalog entry");
+            let usage = litellm_domain::usage::Usage {
+                input_uncached: u64::try_from(payload.to_string().len()).unwrap(),
+                output_text: 100,
+                ..litellm_domain::usage::Usage::estimated()
+            };
+            let ctx = PricingContext {
+                at: jiff::Timestamp::now(),
+                explicit_cache: false,
+                price_version: item.cost.price_version,
+            };
+            apply(
+                &entry.lowered.prices,
+                &entry.lowered.adjustments,
+                &usage,
+                &ctx,
+            )
+            .unwrap()
+            .total
+            .amount()
+                + target.cost.per_request
+        };
+        w.capture.reply_with(reply(100_000_000, 100_000_000));
+        send(&w, &target, Post, "/pt/anthropic/v1/messages", &payload).await;
+        let item = last(&w);
+        assert_eq!(
+            item.cost.total.amount(),
+            bound,
+            "a response that reports more than the request allowed is charged the request's bound"
+        );
+        assert!(evidence(&item).get("capped_from").is_some());
+
+        let before = w.capture.seen().len();
+        let unbounded = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+        let error = w
+            .service
+            .call(
+                Caller::Keyed(&w.principal),
+                &target,
+                request(
+                    Post,
+                    "/pt/anthropic/v1/messages",
+                    unbounded.to_string().as_bytes(),
+                ),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, AppError::Admission(AdmissionFailure::Unboundable(_))),
+            "{error:?}"
+        );
+        assert_eq!(w.capture.seen().len(), before, "refused before it was sent");
+        w.close().await;
+    })
+    .await;
+}
