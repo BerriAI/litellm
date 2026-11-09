@@ -11,6 +11,7 @@ use litellm_domain::ids::{
     ApiKeyId, CredentialId, EventId, InstanceId, IntegrationId, OrgId, TeamId,
 };
 use litellm_domain::integrations::consent::{ConsentTarget, DataCategory};
+use litellm_domain::integrations::export::{DayWindow, LastDone};
 use litellm_domain::integrations::policy::{ContentMode, LoggingPolicy};
 use litellm_domain::integrations::{
     BatchPolicy, DeliveryError, EventKind, IntegrationEvent, IntegrationKind, IntegrationScope,
@@ -703,4 +704,63 @@ pub trait IntegrationAdminRepo: Send + Sync {
         kind: ConsentTarget,
         id: ulid::Ulid,
     ) -> BoxFuture<'a, Result<(), RepoError>>;
+}
+
+/// A running export no instance has finished for this long is taken over by the next claim.
+pub const EXPORT_CLAIM_STALE: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ExportStoreError {
+    /// A newer leader was elected; nothing was written.
+    #[error(transparent)]
+    Fenced(JobError),
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportOutcome {
+    Done { rows: u64 },
+    Failed,
+}
+
+/// The `export_runs` of scheduled destinations, one row per `(destination, window start)`.
+pub trait ExportRunStore: Send + Sync {
+    /// The latest run of the destination with status `done`, the high water of its exports.
+    fn last_done<'a>(
+        &'a self,
+        id: IntegrationId,
+    ) -> BoxFuture<'a, Result<Option<LastDone>, ExportStoreError>>;
+
+    /// Takes the window for this instance under the job's fence: `true` when no run of it is
+    /// done or in flight, `false` when it is done, or running and not stale. `refresh` also
+    /// takes a done window (the open day is exported again for the same key).
+    fn claim<'a>(
+        &'a self,
+        lease: &'a LeaderLease,
+        id: IntegrationId,
+        window: DayWindow,
+        refresh: bool,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<bool, ExportStoreError>>;
+
+    /// Ends a claimed window under the job's fence.
+    fn finish<'a>(
+        &'a self,
+        lease: &'a LeaderLease,
+        id: IntegrationId,
+        window: DayWindow,
+        outcome: ExportOutcome,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<(), ExportStoreError>>;
+}
+
+/// The usage rows of a window, from the organization rollups: one row per organization, day,
+/// resource and provider. `orgs` restricts them to those organizations, `None` is every one.
+pub trait ExportRowSource: Send + Sync {
+    fn org_rows<'a>(
+        &'a self,
+        window: DayWindow,
+        orgs: Option<&'a BTreeSet<OrgId>>,
+    ) -> BoxFuture<'a, Result<Vec<ExportRow>, ExportStoreError>>;
 }

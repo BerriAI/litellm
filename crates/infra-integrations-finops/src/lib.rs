@@ -5,5 +5,8 @@
 
 mod usage;
 
+pub mod focus;
+pub mod focus_export;
+
 pub mod lago;
 pub mod openmeter;

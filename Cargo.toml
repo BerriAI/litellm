@@ -115,6 +115,9 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "with-serde"] }
 prost = "=0.14.4"
 serde_yaml = "=0.9.34"
+parquet = { version = "=60.1.0", default-features = false, features = ["arrow"] }
+arrow-array = { version = "=60.1.0", default-features = false }
+arrow-schema = { version = "=60.1.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

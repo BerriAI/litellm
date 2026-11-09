@@ -95,6 +95,7 @@ fn undriven(text: &str) -> String {
         .replace("driver = \"otlp::Newrelic\"\n", "")
         .replace("driver = \"otlp::Mlflow\"\n", "")
         .replace("driver = \"otlp::Traceloop\"\n", "")
+        .replace("driver = \"focus_export::FocusDriver\"\n", "")
         .replace("driver = \"s3::S3Driver\"\n", "")
         .replace("driver = \"sqs::SqsDriver\"\n", "")
         .replace("driver = \"dynamodb::DynamoDbDriver\"\n", "")
@@ -607,7 +608,7 @@ fn a_driver_renders_an_explicit_registry_without_implicit_registration() {
     assert!(
         registry
             .content
-            .contains("pub fn build_export_driver(_kind: IntegrationKind, _deps: &DriverDeps)")
+            .contains("pub fn build_export_driver(kind: IntegrationKind, deps: &DriverDeps)")
     );
     assert!(registry.content.contains("_ => None,"));
     assert!(registry.content.contains("match kind"));

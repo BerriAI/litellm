@@ -5,6 +5,7 @@ mod bisect;
 mod config;
 mod delivery;
 mod entitlement;
+mod export;
 mod payloads;
 mod retention;
 mod secret_opener;
@@ -31,6 +32,7 @@ pub use delivery::{
     LEASE_RENEW_EVERY, POLL_INTERVAL, ROUND_BUDGET, ReplayError, ReplayOutcome,
 };
 pub use entitlement::{DEFERRED_RECHECK, EntitlementSweeper, resume_entitled};
+pub use export::{EXPORT_CHECK_EVERY, EXPORT_JOB, ExportJob, ExportServices};
 pub use payloads::{
     CallContent, ContentCapture, ContentPlan, ContentRecorder, LoggingPolicySource, NoContent,
     PayloadError, PayloadStore, REDACTION_VERSION, SnapshotPolicies,

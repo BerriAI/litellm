@@ -5,6 +5,7 @@ pub mod binding;
 pub mod consent;
 pub mod delivery;
 pub mod event;
+pub mod export;
 pub mod kind_gen;
 pub mod policy;
 pub mod scope;

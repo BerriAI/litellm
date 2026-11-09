@@ -2,6 +2,7 @@ mod config;
 mod delivery;
 mod egress_entries;
 mod entitlement;
+mod export;
 mod payloads;
 mod poison;
 mod retention;
