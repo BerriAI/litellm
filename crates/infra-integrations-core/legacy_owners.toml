@@ -9,7 +9,7 @@ reason = "an arbitrary dotted path to a Python CustomLogger subclass is never im
 kind = "elsewhere"
 to = "infra-integrations-sinks"
 names = [
-  "azure_sentinel", "clickhouse", "datadog", "datadog_metrics",
+  "clickhouse", "datadog", "datadog_metrics",
   "pointfive", "supabase", "zerobus",
 ]
 

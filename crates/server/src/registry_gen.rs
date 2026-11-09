@@ -15,6 +15,15 @@ pub fn build_driver(
         IntegrationKind::GenericApi => Some(Arc::new(
             litellm_infra_integrations_sinks::generic_api::GenericApiDriver::new(deps),
         )),
+        IntegrationKind::GcsBucket => Some(Arc::new(
+            litellm_infra_integrations_sinks::gcs::GcsDriver::new(deps),
+        )),
+        IntegrationKind::AzureBlob => Some(Arc::new(
+            litellm_infra_integrations_sinks::azure_storage::AzureStorageDriver::new(deps),
+        )),
+        IntegrationKind::GcsPubsub => Some(Arc::new(
+            litellm_infra_integrations_sinks::pubsub::PubSubDriver::new(deps),
+        )),
         IntegrationKind::Otel => Some(Arc::new(
             litellm_infra_integrations_tracing::otlp::OtlpDriver::new(deps),
         )),
@@ -108,7 +117,9 @@ pub fn build_driver(
         IntegrationKind::Greenscale => Some(Arc::new(
             litellm_infra_integrations_tracing::greenscale::GreenscaleDriver::new(deps),
         )),
-        _ => None,
+        IntegrationKind::AzureSentinel => Some(Arc::new(
+            litellm_infra_integrations_sinks::sentinel::SentinelDriver::new(deps),
+        )),
     }
 }
 

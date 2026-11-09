@@ -52,6 +52,22 @@ type = "object"
 additionalProperties = false
 "#;
 
+const UNDRIVEN: &str = r#"
+[[integration]]
+id = "idle_sink"
+family = "sinks"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["org"]
+feature = "core"
+config_schema = "IdleSinkConfig"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+"#;
+
 fn read(relative: &str) -> String {
     std::fs::read_to_string(workspace_root().join(relative)).unwrap()
 }
@@ -95,6 +111,10 @@ fn undriven(text: &str) -> String {
         .replace("driver = \"athina::AthinaDriver\"\n", "")
         .replace("driver = \"promptlayer::PromptlayerDriver\"\n", "")
         .replace("driver = \"greenscale::GreenscaleDriver\"\n", "")
+        .replace("driver = \"gcs::GcsDriver\"\n", "")
+        .replace("driver = \"pubsub::PubSubDriver\"\n", "")
+        .replace("driver = \"azure_storage::AzureStorageDriver\"\n", "")
+        .replace("driver = \"sentinel::SentinelDriver\"\n", "")
 }
 
 fn rejection(src: &str) -> String {
@@ -560,7 +580,8 @@ fn unknown_manifest_fields_are_refused() {
 #[test]
 fn a_driver_renders_an_explicit_registry_without_implicit_registration() {
     let (_, owners, names) = committed();
-    let manifest = parse_integration_manifest(&with_block(DRIVEN)).unwrap();
+    let manifest =
+        parse_integration_manifest(&with_block(&format!("{DRIVEN}\n{UNDRIVEN}"))).unwrap();
     let files = generate_integrations(&manifest, &owners, &names).unwrap();
     let registry = files
         .iter()

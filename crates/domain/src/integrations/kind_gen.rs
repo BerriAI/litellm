@@ -40,6 +40,7 @@ pub enum IntegrationKind {
     Athina,
     Promptlayer,
     Greenscale,
+    AzureSentinel,
 }
 
 persisted_names!(IntegrationKind, id, {
@@ -78,6 +79,7 @@ persisted_names!(IntegrationKind, id, {
     Athina => "athina",
     Promptlayer => "promptlayer",
     Greenscale => "greenscale",
+    AzureSentinel => "azure_sentinel",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -105,7 +107,7 @@ pub enum LegacyTarget {
 }
 
 impl IntegrationKind {
-    pub const ALL: [IntegrationKind; 35] = [
+    pub const ALL: [IntegrationKind; 36] = [
         IntegrationKind::GenericApi,
         IntegrationKind::GcsBucket,
         IntegrationKind::AzureBlob,
@@ -141,6 +143,7 @@ impl IntegrationKind {
         IntegrationKind::Athina,
         IntegrationKind::Promptlayer,
         IntegrationKind::Greenscale,
+        IntegrationKind::AzureSentinel,
     ];
 
     /// The kinds a license feature controls.
@@ -187,6 +190,7 @@ impl IntegrationKind {
             IntegrationKind::Athina => &[],
             IntegrationKind::Promptlayer => &[],
             IntegrationKind::Greenscale => &[],
+            IntegrationKind::AzureSentinel => &[],
         }
     }
 
@@ -227,6 +231,7 @@ impl IntegrationKind {
             IntegrationKind::Athina => IntegrationFamily::Tracing,
             IntegrationKind::Promptlayer => IntegrationFamily::Tracing,
             IntegrationKind::Greenscale => IntegrationFamily::Tracing,
+            IntegrationKind::AzureSentinel => IntegrationFamily::Sinks,
         }
     }
 
@@ -269,6 +274,7 @@ impl IntegrationKind {
             IntegrationKind::Athina => None,
             IntegrationKind::Promptlayer => None,
             IntegrationKind::Greenscale => None,
+            IntegrationKind::AzureSentinel => None,
         }
     }
 
@@ -309,6 +315,7 @@ impl IntegrationKind {
             IntegrationKind::Athina => DeliveryMode::Event,
             IntegrationKind::Promptlayer => DeliveryMode::Event,
             IntegrationKind::Greenscale => DeliveryMode::Event,
+            IntegrationKind::AzureSentinel => DeliveryMode::Event,
         }
     }
 
@@ -350,6 +357,7 @@ impl IntegrationKind {
             "athina" => Some(IntegrationKind::Athina),
             "promptlayer" => Some(IntegrationKind::Promptlayer),
             "greenscale" => Some(IntegrationKind::Greenscale),
+            "azure_sentinel" => Some(IntegrationKind::AzureSentinel),
             _ => None,
         }
     }
@@ -401,8 +409,10 @@ pub fn legacy_target(name: &str) -> Option<LegacyTarget> {
         "athina" => Some(LegacyTarget::Driver(IntegrationKind::Athina)),
         "promptlayer" => Some(LegacyTarget::Driver(IntegrationKind::Promptlayer)),
         "greenscale" => Some(LegacyTarget::Driver(IntegrationKind::Greenscale)),
-        "azure_sentinel" | "clickhouse" | "datadog" | "datadog_metrics" | "pointfive"
-        | "supabase" | "zerobus" => Some(LegacyTarget::Elsewhere("infra-integrations-sinks")),
+        "azure_sentinel" => Some(LegacyTarget::Driver(IntegrationKind::AzureSentinel)),
+        "clickhouse" | "datadog" | "datadog_metrics" | "pointfive" | "supabase" | "zerobus" => {
+            Some(LegacyTarget::Elsewhere("infra-integrations-sinks"))
+        }
         "cloudzero"
         | "datadog_cost_management"
         | "focus"
