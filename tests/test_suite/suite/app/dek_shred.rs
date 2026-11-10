@@ -16,7 +16,8 @@ use litellm_infra_postgres::team_deks::{PgDekShredRepo, PgTeamDekRepo};
 use litellm_infra_secrets::KeyRing;
 use litellm_ports::jobs::{JobError, JobLock, LeaderLease};
 use litellm_ports::secrets::{
-    DekShredRepo, KekId, KekState, KekStore, RewrapPhase, ShredBlock, ShredOutcome, TeamDekError,
+    DekRepoError, DekShredRepo, KekId, KekState, KekStore, RewrapPhase, ShredBlock, ShredOutcome,
+    TeamDekError,
 };
 use litellm_ports::tenancy::CascadeMode;
 use litellm_test_suite::pg::test_pool_sizes;
@@ -657,6 +658,10 @@ async fn a_deposed_leader_shreds_nothing() {
         assert!(matches!(
             Job::run_once(&job, &stale).await,
             Err(JobError::Fenced { .. })
+        ));
+        assert!(matches!(
+            PgDekShredRepo::new(&e.h.pools).shred(&stale, team).await,
+            Err(DekRepoError::Fenced(_))
         ));
         assert_eq!(e.dek_rows(team).await, 1);
         assert_eq!(e.effect(team).await, Some(false));
