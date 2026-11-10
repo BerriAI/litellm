@@ -1,0 +1,245 @@
+//! How the family crates assemble their adapters (plan P5 Task 8): what each `all` registers, and
+//! that a provider added beside them needs nothing from the server's wiring.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::version::PriceVersion;
+use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
+use litellm_infra_providers_aws::BedrockDeps;
+use litellm_infra_providers_compat::adapter::CompatDeps;
+use litellm_infra_providers_compat::quirks::builtin_registry;
+use litellm_infra_providers_compat::validate::SpecSet;
+use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
+use litellm_infra_providers_native::cohere::CohereDeps;
+use litellm_infra_providers_native::ollama::OllamaDeps;
+use litellm_infra_providers_openai::OpenAiDeps;
+use litellm_infra_tokenizer::builtin_names;
+use litellm_ports::passthrough::{FaultKind, UpstreamFault};
+use litellm_ports::provider::{
+    Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, Provider, ProviderId,
+    ProviderPorts, ProviderRegistry,
+};
+
+use super::wire::{FixedClock, RealCatalog, ScriptedDialer, Ulids, http, loopback};
+
+fn compat_deps() -> CompatDeps {
+    CompatDeps {
+        http: http(),
+        global_policy: loopback(),
+        quirks: builtin_registry(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        estimate_margin_permille: 100,
+    }
+}
+
+fn ollama_deps() -> OllamaDeps {
+    OllamaDeps {
+        http: http(),
+        global_policy: loopback(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        ids: Arc::new(Ulids),
+    }
+}
+
+fn cohere_deps() -> CohereDeps {
+    CohereDeps {
+        http: http(),
+        global_policy: loopback(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+    }
+}
+
+fn sockets() -> Arc<ScriptedDialer> {
+    ScriptedDialer::with(Err(UpstreamFault {
+        kind: FaultKind::Connect,
+        sent: false,
+    }))
+}
+
+fn every_family(specs: &SpecSet) -> Vec<ProviderPorts> {
+    let deps = compat_deps();
+    let google = GoogleDeps {
+        http: http(),
+        global_policy: loopback(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        ids: Arc::new(Ulids),
+        estimate_margin_permille: 100,
+        extra_token_hosts: Vec::new(),
+    };
+    let google_native = GoogleNativeDeps {
+        http: http(),
+        global_policy: loopback(),
+        sockets: sockets(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+    };
+    let anthropic = AnthropicDeps {
+        http: http(),
+        global_policy: loopback(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        betas: BetaPolicy::new([]),
+        estimate_margin_permille: 100,
+    };
+    let skills = SkillsDeps {
+        http: http(),
+        global_policy: loopback(),
+        clock: Arc::new(FixedClock),
+        ids: Arc::new(Ulids),
+    };
+    let openai = OpenAiDeps {
+        http: http(),
+        global_policy: loopback(),
+        sockets: sockets(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        ids: Arc::new(Ulids),
+    };
+    let bedrock = BedrockDeps {
+        http: http(),
+        global_policy: loopback(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        ids: Arc::new(Ulids),
+    };
+    [
+        litellm_infra_providers_native::all(ollama_deps(), cohere_deps()),
+        litellm_infra_providers_anthropic::all(anthropic, skills),
+        litellm_infra_providers_openai::all(&deps, openai).unwrap(),
+        litellm_infra_providers_google::all(google, google_native),
+        litellm_infra_providers_aws::all(bedrock),
+        litellm_infra_providers_azure_ai::all(&deps).unwrap(),
+        litellm_infra_providers_compat::all(&deps, specs).unwrap(),
+    ]
+    .concat()
+}
+
+fn builtin_specs() -> SpecSet {
+    SpecSet::builtin(&builtin_names(), &litellm_infra_providers_openai::QUIRKS).unwrap()
+}
+
+fn ids(registry: &ProviderRegistry) -> BTreeSet<String> {
+    registry.ids().map(|id| id.0.clone()).collect()
+}
+
+#[test]
+fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
+    let specs = builtin_specs();
+    let registry = ProviderRegistry::new(every_family(&specs)).unwrap();
+    let native = [
+        litellm_infra_providers_native::ollama::PROVIDER_ID,
+        litellm_infra_providers_native::cohere::PROVIDER_ID,
+        litellm_infra_providers_anthropic::PROVIDER_ID,
+        litellm_infra_providers_openai::OPENAI_ID,
+        litellm_infra_providers_openai::AZURE_ID,
+        litellm_infra_providers_google::gemini::PROVIDER_ID,
+        litellm_infra_providers_google::vertex::PROVIDER_ID,
+        litellm_infra_providers_aws::PROVIDER_ID,
+        litellm_infra_providers_azure_ai::PROVIDER_ID,
+    ];
+    let compat = specs.iter().map(|spec| spec.spec().id.as_str());
+    let expected: BTreeSet<String> = native
+        .into_iter()
+        .chain(compat)
+        .map(str::to_owned)
+        .collect();
+    assert!(expected.len() > native.len());
+    assert_eq!(ids(&registry), expected);
+}
+
+fn assembled() -> ProviderRegistry {
+    ProviderRegistry::new(every_family(&builtin_specs())).unwrap()
+}
+
+fn ports_of(registry: &ProviderRegistry, id: &str) -> ProviderPorts {
+    registry.get(&ProviderId(id.to_owned())).unwrap().clone()
+}
+
+#[test]
+fn openai_and_azure_serve_chat_and_their_endpoint_families() {
+    let registry = assembled();
+    for id in [
+        litellm_infra_providers_openai::OPENAI_ID,
+        litellm_infra_providers_openai::AZURE_ID,
+    ] {
+        let ports = ports_of(&registry, id);
+        assert!(ports.chat.is_some(), "{id} chat");
+        assert!(ports.families.images.is_some(), "{id} images");
+    }
+}
+
+#[test]
+fn anthropic_serves_messages_and_skills_and_gemini_its_generate_content() {
+    let registry = assembled();
+    let anthropic = ports_of(&registry, litellm_infra_providers_anthropic::PROVIDER_ID);
+    assert!(anthropic.messages.is_some());
+    assert!(anthropic.families.skills.is_some());
+    let gemini = ports_of(
+        &registry,
+        litellm_infra_providers_google::gemini::PROVIDER_ID,
+    );
+    assert!(gemini.chat.is_some());
+    assert!(gemini.families.gemini_generate.is_some());
+}
+
+struct Another;
+
+impl Provider for Another {
+    fn id(&self) -> ProviderId {
+        ProviderId("another_native".to_owned())
+    }
+
+    fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {
+        litellm_test_suite::stubs::no_capabilities()
+    }
+}
+
+impl CostBoundProvider for Another {
+    fn bound(
+        &self,
+        _: &DeploymentView<'_>,
+        _: &FrozenRequest,
+        _: &PriceVersion,
+    ) -> Result<UpperBound, Unboundable> {
+        Err(Unboundable {
+            unit: "requests",
+            reason: "missing_input",
+        })
+    }
+}
+
+#[test]
+fn a_second_native_adapter_registers_without_touching_server_providers() {
+    let mut ports = litellm_infra_providers_native::all(ollama_deps(), cohere_deps());
+    ports.push(ProviderPorts {
+        chat: None,
+        messages: None,
+        responses: None,
+        completions: None,
+        embeddings: None,
+        count_tokens: None,
+        models: None,
+        families: Default::default(),
+        bound: Arc::new(Another),
+    });
+    let registry = ProviderRegistry::new(ports).unwrap();
+    assert_eq!(
+        ids(&registry),
+        BTreeSet::from([
+            litellm_infra_providers_native::ollama::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::cohere::PROVIDER_ID.to_owned(),
+            "another_native".to_owned(),
+        ])
+    );
+    assert!(
+        registry
+            .get(&ProviderId("another_native".to_owned()))
+            .is_some()
+    );
+}

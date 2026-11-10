@@ -28,3 +28,17 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
         include_str!("../../infra-providers-openai/specs/azure.toml"),
     ),
 ];
+
+/// One adapter per spec of the set.
+pub fn all(
+    deps: &adapter::CompatDeps,
+    specs: &validate::SpecSet,
+) -> Result<Vec<litellm_ports::provider::ProviderPorts>, adapter::UnregisteredQuirk> {
+    specs
+        .iter()
+        .map(|spec| {
+            adapter::CompatAdapter::new(deps.clone(), std::sync::Arc::clone(spec))
+                .map(adapter::CompatAdapter::ports)
+        })
+        .collect()
+}

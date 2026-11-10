@@ -304,3 +304,7 @@ impl CountTokensProvider for BedrockAdapter {
         Box::pin(self.count_call(call))
     }
 }
+
+pub fn all(deps: BedrockDeps) -> Vec<ProviderPorts> {
+    vec![BedrockAdapter::new(deps).ports()]
+}

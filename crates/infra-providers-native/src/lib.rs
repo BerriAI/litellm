@@ -4,3 +4,14 @@
 
 pub mod cohere;
 pub mod ollama;
+
+/// Every native provider: ollama and cohere.
+pub fn all(
+    ollama: ollama::OllamaDeps,
+    cohere: cohere::CohereDeps,
+) -> Vec<litellm_ports::provider::ProviderPorts> {
+    vec![
+        ollama::OllamaAdapter::new(ollama).ports(),
+        cohere::CohereAdapter::new(cohere).ports(),
+    ]
+}

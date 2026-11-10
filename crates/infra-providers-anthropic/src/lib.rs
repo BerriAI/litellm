@@ -649,3 +649,12 @@ impl CountTokensProvider for AnthropicAdapter {
         Box::pin(self.count_tokens_call(call))
     }
 }
+
+/// Messages and the skills endpoints.
+pub fn all(deps: AnthropicDeps, skills: SkillsDeps) -> Vec<ProviderPorts> {
+    vec![
+        AnthropicAdapter::new(deps)
+            .ports()
+            .join(SkillsAdapter::new(skills).ports()),
+    ]
+}

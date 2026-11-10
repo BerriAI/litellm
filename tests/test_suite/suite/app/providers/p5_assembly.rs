@@ -406,3 +406,28 @@ fn registry_rejects_a_duplicate_provider_id() {
     };
     assert!(ProviderRegistry::new([entry(), entry()]).is_err());
 }
+
+#[tokio::test]
+async fn a_request_key_is_the_only_credential_a_call_to_a_request_url_gets() {
+    let org = OrgId::new(Ulid::new());
+    let row = credential(None, CredentialKind::Aws);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let sources = TokenSources::from([(
+        CredentialKind::Aws,
+        Arc::new(Source {
+            asked: Arc::clone(&asked),
+            outcome: Ok(()),
+        }) as Arc<dyn TokenSource>,
+    )]);
+    let s = setup(true, vec![row.clone()], aws, sources);
+    let client_key = SecretValue::new(CLIENT_KEY);
+    let stored = deployment("fake", None, Some(&row));
+    let bare = deployment("fake", None, None);
+    let private = deployment("fake", Some(org), None);
+    for d in [&stored, &bare, &private] {
+        let resolved = s.creds.resolve(d, Some(&client_key)).await.unwrap();
+        assert_eq!(header_value(&resolved), format!("fake:{CLIENT_KEY}"));
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    assert_eq!(s.host_polled.load(Ordering::SeqCst), 0);
+}

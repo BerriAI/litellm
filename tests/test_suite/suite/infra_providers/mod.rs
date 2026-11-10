@@ -13,5 +13,6 @@ mod openai_media;
 mod openai_resources;
 mod openai_responses_realtime;
 mod p4_native;
+mod p5_assembly;
 mod spec;
 mod wire;
