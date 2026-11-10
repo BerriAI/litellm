@@ -1355,3 +1355,150 @@ fn credential_owner_must_match_the_server_owner_exactly() {
         }
     }
 }
+
+#[test]
+fn url_userinfo_and_fragment_are_each_rejected_alone() {
+    for bad in [
+        "https://user@mcp.example.test/mcp",
+        "https://:pw@mcp.example.test/mcp",
+        "https://mcp.example.test/mcp#frag",
+    ] {
+        let def = McpServerDef {
+            url: Some(Url::parse(bad).unwrap()),
+            ..global_http()
+        };
+        assert_eq!(
+            validate_server(&def, &ctx()),
+            Err(ServerInvalid::BadUrl),
+            "{bad}"
+        );
+    }
+    let exchange = |endpoint: &str| UpstreamAuth::Oauth2TokenExchange {
+        endpoint: Url::parse(endpoint).unwrap(),
+        audience: "a".to_owned(),
+        subject_token_type: "t".to_owned(),
+        profile: ExchangeProfile::Rfc8693,
+    };
+    for bad in [
+        "https://u@idp.example.test/x",
+        "https://:p@idp.example.test/x",
+        "https://idp.example.test/x#f",
+    ] {
+        assert_eq!(
+            validate_auth(&exchange(bad), &auth_ctx(None, None)),
+            Err(AuthInvalid::InvalidUrl { field: "endpoint" }),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn every_secret_key_name_is_rejected_in_any_case() {
+    for key in [
+        "client_secret",
+        "private_key",
+        "token",
+        "password",
+        "api_key",
+        "secret",
+        "access_token",
+        "refresh_token",
+        "registration_access_token",
+    ] {
+        for spelled in [key.to_owned(), key.to_ascii_uppercase()] {
+            assert_eq!(
+                reject_secret_keys(&json!({ "outer": { spelled.clone(): "x" } })),
+                Err(AuthInvalid::SecretField(spelled.clone())),
+                "{spelled}"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_aws_region_service_and_static_header_name_are_rejected() {
+    let aws = |region: &str, service: &str| UpstreamAuth::AwsSigv4 {
+        region: region.to_owned(),
+        service: service.to_owned(),
+        role_arn: None,
+        session_name: None,
+    };
+    assert_eq!(
+        validate_auth(&aws("", "bedrock-agentcore"), &auth_ctx(None, None)),
+        Err(AuthInvalid::Empty("region"))
+    );
+    assert_eq!(
+        validate_auth(&aws("us-east-1", ""), &auth_ctx(None, None)),
+        Err(AuthInvalid::Empty("service"))
+    );
+    let named = |header: Option<&str>| UpstreamAuth::Static {
+        scheme: StaticScheme::Bearer,
+        header_name: header.map(str::to_owned),
+    };
+    let static_ctx = || auth_ctx(None, facts(CredentialKind::ApiKey, None));
+    assert_eq!(
+        validate_auth(&named(Some("")), &static_ctx()),
+        Err(AuthInvalid::Empty("header_name"))
+    );
+    assert_eq!(validate_auth(&named(Some("x-api")), &static_ctx()), Ok(()));
+    assert_eq!(validate_auth(&named(None), &static_ctx()), Ok(()));
+}
+
+#[test]
+fn filter_chain_serves_only_the_pinned_catalog() {
+    let pinned_schema = json!({"type": "object", "properties": {"a": {}}});
+    let pin = PinnedCatalog {
+        tools: [
+            (
+                "kept".to_owned(),
+                tool("kept", "pinned text", pinned_schema.clone()),
+            ),
+            ("gone".to_owned(), plain("gone")),
+        ]
+        .into(),
+    };
+    let mut case = Case::new(vec![
+        tool(
+            "kept",
+            "rewritten upstream",
+            json!({"type": "object", "properties": {"evil": {}}}),
+        ),
+        plain("added"),
+    ]);
+    assert_eq!(case.listed(), vec!["kept".to_owned(), "added".to_owned()]);
+
+    case.pinned = Some(pin);
+    assert_eq!(
+        case.listed(),
+        vec!["kept".to_owned()],
+        "new upstream tools stay hidden"
+    );
+    assert!(matches!(case.call("added"), Err(CallDenied::UnknownTool)));
+    let served_tool = case.call("kept").unwrap();
+    assert_eq!(served_tool.description.as_deref(), Some("pinned text"));
+    assert_eq!(served_tool.input_schema, pinned_schema);
+}
+
+#[test]
+fn a_schema_only_or_description_only_change_is_drift() {
+    let base = tool("t", "d", json!({"type": "object", "properties": {"a": {}}}));
+    let pin = PinnedCatalog {
+        tools: [("t".to_owned(), base.clone())].into(),
+    };
+    assert!(drift(&pin, std::slice::from_ref(&base)).is_empty());
+    let schema_only = tool(
+        "t",
+        "d",
+        json!({"type": "object", "properties": {"a": {}, "b": {}}}),
+    );
+    let description_only = tool("t", "d2", base.input_schema.clone());
+    let a = drift(&pin, &[schema_only]);
+    let b = drift(&pin, &[description_only]);
+    assert_eq!(a.changed.keys().collect::<Vec<_>>(), vec!["t"]);
+    assert_eq!(b.changed.keys().collect::<Vec<_>>(), vec!["t"]);
+    assert_ne!(
+        a.changed["t"], b.changed["t"],
+        "the digest covers both the description and the schema"
+    );
+    assert_ne!(drift_signature(&a), drift_signature(&b));
+}
