@@ -31,12 +31,15 @@ use litellm_ports::provider::{
 };
 use litellm_ports::resources::{Finish, ResourceRow};
 use litellm_ports::tokenizer::Tokenizer;
-use litellm_ports::upload::{BodyStream, TEXT_FIELDS_BYTES, TextFields, UploadError, UploadParser};
+use litellm_ports::upload::{
+    BodyStream, FileBody, FileSink, TEXT_FIELDS_BYTES, TextFields, UploadError, UploadParser,
+};
 use litellm_protocol::{Extra, Nullable, files};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use super::vector_stores::{FileCopier, FileCopy};
 use super::{Activation, BindingTarget, CreateSpec, ManagedResourceService, ResourceEndpoint};
 use crate::auth::{AuthError, Principal, resolve_requested_model};
 use crate::catalog::lookup;
@@ -312,6 +315,145 @@ impl ResourceEndpoint for FilesEndpoint {
             let view = view_of(target.deployment, &base);
             port.delete_on(&view, &credentials, provider).await
         })
+    }
+}
+
+struct CopyFacts<'a> {
+    purpose: &'a str,
+    bytes: u64,
+    check: FileCheck,
+}
+
+fn copy_facts(row: &ResourceRow) -> Option<CopyFacts<'_>> {
+    if row.kind != KIND || row.state != ResourceState::Active {
+        return None;
+    }
+    let purpose = row.purpose.as_deref()?;
+    let text = |key: &str| row.metadata.get(key).and_then(Value::as_str);
+    let route = if purpose == "batch" {
+        UploadRoute::FilesBatch
+    } else {
+        UploadRoute::FilesCreate
+    };
+    let check = FileCheck::of(route, text("filename"), text("content_type")).ok()?;
+    Some(CopyFacts {
+        purpose,
+        bytes: row.bytes?,
+        check,
+    })
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn relay(mut content: BoxStream<'static, Result<Bytes, UpstreamError>>, sink: FileSink) {
+    while let Some(item) = content.next().await {
+        let item = item.map_err(|_| UploadError::Read);
+        let failed = item.is_err();
+        if !sink.send(item).await || failed {
+            return;
+        }
+    }
+}
+
+impl FilesEndpoint {
+    async fn copy_file(&self, job: FileCopy<'_>) -> Result<ProviderResourceRef, UpstreamError> {
+        let FileCopy {
+            row,
+            source,
+            file,
+            onto,
+        } = job;
+        let refused = || gateway_fault(UpstreamErrorClass::BadRequest);
+        let scoped = |target: &BindingTarget<'_>| {
+            target.org == row.owner.org
+                && target
+                    .deployment
+                    .owner_org
+                    .is_none_or(|owner| owner == row.owner.org)
+        };
+        let facts = copy_facts(row).filter(|_| scoped(source) && scoped(onto));
+        let facts = facts.ok_or_else(refused)?;
+        let port = self.files_port(onto.deployment).ok_or_else(refused)?;
+        let credentials = self.credentials_of(onto.deployment).await?;
+        let base = base_url(onto.deployment)?;
+        let view = view_of(onto.deployment, &base);
+        let content = self.content_on(source, file).await?;
+        let (sink, body) = FileBody::channel();
+        let fanout = Fanout::new(
+            body,
+            FanoutSpec {
+                check: facts.check.clone(),
+                max_bytes: facts.bytes,
+                tap: None,
+            },
+        );
+        fanout.expect(&[onto.deployment.id]);
+        let part = fanout
+            .take(onto.deployment.id)
+            .ok_or_else(|| gateway_fault(UpstreamErrorClass::Server))?;
+        let _relay = AbortOnDrop(tokio::spawn(relay(content, sink)));
+        let span = tracing::info_span!("provider.files.copy", deployment = %onto.deployment.id);
+        let created = port
+            .create_on(Call {
+                request: ProviderUpload {
+                    fields: files::CreateRequest {
+                        purpose: facts.purpose.to_owned(),
+                        expires_after: None,
+                        extra: Extra::default(),
+                    },
+                    files: vec![UploadPart {
+                        field: "file".to_owned(),
+                        filename: Some(facts.check.filename.as_str().to_owned()),
+                        content_type: Some(facts.check.content_type.clone()),
+                        body: part,
+                    }],
+                },
+                deployment: &view,
+                credentials: &credentials,
+                timeouts: self.timeouts,
+                request_budget: std::time::Instant::now() + self.budget,
+                cancel: CancellationToken::new(),
+                span: &span,
+                attempt_index: 0,
+                session_id: None,
+            })
+            .await?;
+        match fanout.take_end() {
+            Some(FanoutEnd::Complete { bytes }) if bytes == facts.bytes => Ok(created.reference),
+            _ => {
+                tracing::error!(event = "file_copy_content_mismatch", deployment = %onto.deployment.id);
+                if let Err(error) =
+                    ResourceEndpoint::delete_on(self, onto, &created.reference).await
+                {
+                    tracing::error!(event = "file_copy_orphaned", deployment = %onto.deployment.id,
+                        class = ?error.class);
+                }
+                Err(gateway_fault(UpstreamErrorClass::Server))
+            }
+        }
+    }
+}
+
+impl FileCopier for FilesEndpoint {
+    fn copy<'a>(
+        &'a self,
+        job: FileCopy<'a>,
+    ) -> BoxFuture<'a, Result<ProviderResourceRef, UpstreamError>> {
+        Box::pin(self.copy_file(job))
+    }
+
+    fn discard<'a>(
+        &'a self,
+        onto: &'a BindingTarget<'a>,
+        copy: &'a ProviderResourceRef,
+    ) -> BoxFuture<'a, Result<DeleteOutcome, UpstreamError>> {
+        ResourceEndpoint::delete_on(self, onto, copy)
     }
 }
 

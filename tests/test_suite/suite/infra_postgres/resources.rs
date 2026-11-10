@@ -215,6 +215,121 @@ async fn bindings_are_replaced_per_deployment_and_claims_are_counted() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
+async fn adopt_binding_writes_only_for_an_active_resource_and_never_over_a_live_binding() {
+    bounded(async {
+        let w = world("res_pg_adopt", 3).await;
+        let id = w.insert(1).await;
+        let adopt = |deployment: DeploymentId, tag: u8, state: BindingState| {
+            let repo = w.repo.clone();
+            let id = id.clone();
+            async move {
+                repo.adopt_binding(NewBinding {
+                    resource: id,
+                    deployment,
+                    provider_ref: SealedBytes::new(vec![tag]),
+                    state,
+                    last_error: None,
+                })
+                .await
+                .unwrap()
+            }
+        };
+        assert!(
+            !adopt(w.deployments[0], 1, BindingState::Active).await,
+            "a creating resource takes no adopted copy"
+        );
+        assert!(w.repo.bindings(&id).await.unwrap().is_empty());
+
+        assert!(
+            w.repo
+                .transition(&id, ResourceState::Creating, ResourceState::Active, 1)
+                .await
+                .unwrap()
+        );
+        assert!(adopt(w.deployments[0], 1, BindingState::Active).await);
+        assert!(
+            !adopt(w.deployments[0], 2, BindingState::Active).await,
+            "a live binding is never replaced"
+        );
+        let first = w.repo.bindings(&id).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].provider_ref.as_slice(), &[1]);
+
+        w.bind(&id, w.deployments[1], BindingState::Failed).await;
+        assert!(
+            adopt(w.deployments[1], 3, BindingState::Active).await,
+            "a failed binding is replaced"
+        );
+        w.bind(&id, w.deployments[2], BindingState::Deleting).await;
+        assert!(
+            !adopt(w.deployments[2], 4, BindingState::Active).await,
+            "a binding being deleted is left to its deletion"
+        );
+        let rows = w.repo.bindings(&id).await.unwrap();
+        let of = |d: DeploymentId| rows.iter().find(|b| b.deployment == d).unwrap();
+        assert_eq!(of(w.deployments[1]).state, BindingState::Active);
+        assert_eq!(of(w.deployments[1]).provider_ref.as_slice(), &[3]);
+        assert_eq!(of(w.deployments[2]).state, BindingState::Deleting);
+        assert_eq!(of(w.deployments[2]).provider_ref.as_slice(), &[7, 7]);
+
+        let other = w.insert(1).await;
+        w.repo
+            .transition(&other, ResourceState::Creating, ResourceState::Active, 1)
+            .await
+            .unwrap();
+        w.repo
+            .transition(&other, ResourceState::Active, ResourceState::Deleting, 2)
+            .await
+            .unwrap();
+        let late = w
+            .repo
+            .adopt_binding(NewBinding {
+                resource: other.clone(),
+                deployment: w.deployments[0],
+                provider_ref: SealedBytes::new(vec![9]),
+                state: BindingState::Active,
+                last_error: None,
+            })
+            .await
+            .unwrap();
+        assert!(!late, "a resource that is being deleted takes no new copy");
+        assert!(w.repo.bindings(&other).await.unwrap().is_empty());
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn two_adopters_of_one_deployment_leave_one_binding_and_one_winner() {
+    bounded(async {
+        let w = world("res_pg_adopt_race", 1).await;
+        let id = w.insert(1).await;
+        w.repo
+            .transition(&id, ResourceState::Creating, ResourceState::Active, 1)
+            .await
+            .unwrap();
+        let attempt = |tag: u8| {
+            w.repo.adopt_binding(NewBinding {
+                resource: id.clone(),
+                deployment: w.deployments[0],
+                provider_ref: SealedBytes::new(vec![tag]),
+                state: BindingState::Active,
+                last_error: None,
+            })
+        };
+        let (a, b) = tokio::join!(attempt(1), attempt(2));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert!(a ^ b, "exactly one adopter wins: {a} {b}");
+        let rows = w.repo.bindings(&id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider_ref.as_slice(), &[if a { 1 } else { 2 }]);
+        w.close().await;
+    })
+    .await;
+}
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn list_pages_by_id_and_shows_only_creating_and_active() {
     bounded(async {
         let w = world("res_pg_list", 1).await;

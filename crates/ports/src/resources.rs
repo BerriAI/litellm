@@ -145,6 +145,13 @@ pub trait ResourceRepo: Send + Sync {
     /// existing binding is kept.
     fn put_binding(&self, binding: NewBinding) -> BoxFuture<'_, Result<(), ResourceStoreError>>;
 
+    /// Records the binding of a provider copy made after the resource became `active`. It is
+    /// written only while the resource is `active` and the deployment has no binding or a
+    /// `failed` one; false when the resource moved on or another writer bound the deployment
+    /// first, in which case the caller owns a copy no binding names.
+    fn adopt_binding(&self, binding: NewBinding)
+    -> BoxFuture<'_, Result<bool, ResourceStoreError>>;
+
     fn bindings<'a>(
         &'a self,
         id: &'a ManagedId,

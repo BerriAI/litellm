@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use super::storage_meter::StorageSizes;
 use super::{
     Activation, BindingTarget, CreateSpec, IdRewriter, ManagedResourceService, ResolvedRef,
-    ResourceEndpoint, ResourceRefSet, binding_aad, seal_error, store_error,
+    ResourceEndpoint, ResourceRefSet, store_error,
 };
 use crate::auth::Principal;
 use crate::config::Snapshot;
@@ -463,15 +463,30 @@ impl ResourceEndpoint for VectorStoreFilesEndpoint {
     }
 }
 
+/// One copy of a managed file: the file's row, the provider id of the copy it is read from and the
+/// two deployments, both resolved for the organization that owns the file.
+pub struct FileCopy<'a> {
+    pub row: &'a ResourceRow,
+    pub source: &'a BindingTarget<'a>,
+    pub file: &'a ProviderResourceRef,
+    pub onto: &'a BindingTarget<'a>,
+}
+
 /// Puts a copy of a managed file on another deployment: reads it from the source binding and
-/// uploads it to the target, streaming. The result is the provider id of the copy.
+/// uploads it to the target, streaming. The result is the provider id of the copy, which exists
+/// on the provider only when the call succeeded.
 pub trait FileCopier: Send + Sync {
     fn copy<'a>(
         &'a self,
-        source: &'a BindingTarget<'a>,
-        file: &'a ProviderResourceRef,
-        onto: &'a BindingTarget<'a>,
+        job: FileCopy<'a>,
     ) -> BoxFuture<'a, Result<ProviderResourceRef, UpstreamError>>;
+
+    /// Deletes a copy no binding names.
+    fn discard<'a>(
+        &'a self,
+        onto: &'a BindingTarget<'a>,
+        copy: &'a ProviderResourceRef,
+    ) -> BoxFuture<'a, Result<DeleteOutcome, UpstreamError>>;
 }
 
 /// What a search answered and the usage the provider reported for it.
@@ -988,31 +1003,49 @@ impl VectorStores {
             let snapshot = self.resources.snapshot.load();
             let source_target = target_of(&snapshot, row.owner.org, from)?;
             let onto = target_of(&snapshot, row.owner.org, deployment)?;
-            copier.copy(&source_target, &source, &onto).await?
+            copier
+                .copy(FileCopy {
+                    row: &row,
+                    source: &source_target,
+                    file: &source,
+                    onto: &onto,
+                })
+                .await?
         };
-        let sealed = self
-            .resources
-            .sealer
-            .seal(
-                row.owner.team,
-                &binding_aad(&file.id, deployment),
-                copy.expose().as_bytes(),
-            )
-            .await
-            .map_err(seal_error)?;
-        self.resources
-            .repo
-            .put_binding(litellm_ports::resources::NewBinding {
-                resource: file.id.clone(),
-                deployment,
-                provider_ref: litellm_ports::responses::SealedBytes::new(sealed),
-                state: BindingState::Active,
-                last_error: None,
-            })
-            .await
-            .map_err(store_error)?;
-        self.resources.evict(row.owner.team, &file.id).await;
-        self.file_ref(principal, file.id.as_str()).await
+        let adopted = self.resources.adopt_copy(&row, deployment, &copy).await;
+        if !matches!(adopted, Ok(true)) {
+            self.discard_copy(copier.as_ref(), row.owner.org, deployment, &copy)
+                .await;
+        }
+        adopted?;
+        let file = self.file_ref(principal, file.id.as_str()).await?;
+        if ResourceRefSet::new(vec![file.clone()]).allows(deployment) {
+            Ok(file)
+        } else {
+            Err(AppError::ResourceNotReady)
+        }
+    }
+
+    async fn discard_copy(
+        &self,
+        copier: &dyn FileCopier,
+        org: OrgId,
+        deployment: DeploymentId,
+        copy: &ProviderResourceRef,
+    ) {
+        let removed = {
+            let snapshot = self.resources.snapshot.load();
+            match target_of(&snapshot, org, deployment) {
+                Ok(onto) => copier
+                    .discard(&onto, copy)
+                    .await
+                    .map_err(AppError::Upstream),
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = removed {
+            tracing::error!(event = "vector_store_file_copy_orphaned", %deployment, %error);
+        }
     }
 
     /// The attachment of `raw_file` in `store`, for a caller who may see it.

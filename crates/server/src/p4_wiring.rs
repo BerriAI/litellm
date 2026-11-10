@@ -15,7 +15,7 @@ use std::time::Duration;
 use axum::Router;
 use litellm_api_http::inbound::BodyLimitExemption;
 use litellm_api_http::realtime::RealtimeEdge;
-use litellm_api_http::{files, jobs, media, passthrough};
+use litellm_api_http::{files, jobs, media, passthrough, resources};
 use litellm_app::SystemClock;
 use litellm_app::billing::ExpiredOpHook;
 use litellm_app::billing::recovery_background::{BackgroundRecovery, CancelSweeper};
@@ -49,7 +49,7 @@ use litellm_app::resources::storage_meter::{
     StorageMeter, StoragePrices, StoragePricing, StorageSizes,
 };
 use litellm_app::resources::vector_store_api;
-use litellm_app::resources::vector_stores::VectorStoreUpstream;
+use litellm_app::resources::vector_stores::{FileCopier, VectorStoreUpstream};
 use litellm_app::resources::{
     BindingSealer, Deleters, ManagedResourceReconcile, ManagedResourceService,
 };
@@ -325,6 +325,7 @@ pub(crate) struct SurfaceParts<'a> {
 /// The services of the families' routes, the passthrough and the loops that run beside them.
 pub(crate) struct Surface {
     files: Arc<FilesService>,
+    file_copier: Arc<dyn FileCopier>,
     uploads: Arc<MediaUploads>,
     documents: Arc<OcrDocuments>,
     batches: Arc<BatchesService>,
@@ -389,6 +390,7 @@ where
     let resource_repo = Arc::new(PgResourceRepo::new(pools));
     let job_repo = Arc::new(PgAsyncJobRepo::new(pools));
 
+    let file_copier: Arc<dyn FileCopier> = files.clone();
     let files_service = Arc::new(FilesService::new(
         Arc::clone(&svc.resources),
         files,
@@ -602,6 +604,7 @@ where
 
     Ok(Surface {
         files: files_service,
+        file_copier,
         uploads,
         documents,
         batches,
@@ -638,6 +641,7 @@ impl Surface {
     /// Mounts the services on the routes of `router`.
     pub(crate) fn attach(&self, router: Router) -> Router {
         let router = files::attach(router, Arc::clone(&self.files));
+        let router = resources::attach_file_copier(router, Arc::clone(&self.file_copier));
         let router = media::attach(
             router,
             Arc::clone(&self.uploads),

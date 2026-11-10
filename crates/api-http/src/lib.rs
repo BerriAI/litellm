@@ -13,5 +13,5 @@ pub mod media;
 pub mod ops;
 pub mod passthrough;
 pub mod realtime;
-mod resources;
+pub mod resources;
 mod responses;
