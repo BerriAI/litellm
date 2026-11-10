@@ -200,3 +200,25 @@ fn compat_crate_spec_count_matches_the_ledger() {
         SPECS_IN_COMPAT
     );
 }
+
+#[test]
+fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
+    let registered: BTreeSet<&str> = BTreeSet::from([
+        litellm_infra_providers_native::ollama::PROVIDER_ID,
+        litellm_infra_providers_anthropic::PROVIDER_ID,
+        litellm_infra_providers_openai::OPENAI_ID,
+        litellm_infra_providers_openai::AZURE_ID,
+        litellm_infra_providers_google::gemini::PROVIDER_ID,
+        litellm_infra_providers_google::vertex::PROVIDER_ID,
+        litellm_infra_providers_aws::PROVIDER_ID,
+        litellm_infra_providers_azure_ai::PROVIDER_ID,
+        litellm_infra_providers_native::cohere::PROVIDER_ID,
+    ]);
+    let rows = ledger();
+    let implemented: BTreeSet<&str> = rows
+        .iter()
+        .filter(|row| row.status == "implemented" && row.krate != "infra-providers-compat")
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(implemented, registered);
+}

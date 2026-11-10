@@ -30,7 +30,7 @@ use litellm_util::secret::SecretValue;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::config::DeploymentRow;
+use crate::config::{CredentialRow, DeploymentRow};
 use crate::media::MediaBody;
 use crate::session::RealtimeProvider;
 
@@ -194,6 +194,22 @@ pub trait AwsCredentials: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("aws request signing failed: {0}")]
 pub struct SigningError(pub String);
+
+/// Why a credential could not be turned into request credentials. The text is fixed and carries
+/// no secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct TokenSourceError(pub &'static str);
+
+/// Turns a stored credential of one kind into the credentials a call sends (a signing identity or
+/// an access token). One source serves one `CredentialKind`.
+pub trait TokenSource: Send + Sync {
+    fn resolve<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+        d: &'a DeploymentRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>>;
+}
 
 /// Plaintext credentials of one call, decrypted through the credential plaintext cache.
 #[derive(Clone)]
@@ -418,6 +434,22 @@ pub type CallResult<'a, R, C> = BoxFuture<'a, Result<Outcome<R, C>, UpstreamErro
 pub trait Provider: Send + Sync {
     fn id(&self) -> ProviderId;
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities;
+
+    /// `key` as this adapter sends a plain API key; `None` when the adapter takes no such key or
+    /// the key is malformed.
+    fn credentials_for(&self, _key: &SecretValue) -> Option<ResolvedCredentials> {
+        None
+    }
+
+    /// The host's own cloud identity for a deployment that carries no credential. `None` when the
+    /// adapter has no host identity. A caller consults it only for a gateway-wide deployment
+    /// without a credential row and without a client key.
+    fn host_credentials<'a>(
+        &'a self,
+        _d: &'a DeploymentRow,
+    ) -> Option<BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>>> {
+        None
+    }
 
     /// The HTTP statuses this adapter's contract declares as not billed when received before the
     /// commit point (design §8.7.1 `ProvenZero`). A status outside the set cannot prove zero.
@@ -1290,6 +1322,17 @@ impl Provider for JoinedProvider {
         self.base.id()
     }
 
+    fn credentials_for(&self, key: &SecretValue) -> Option<ResolvedCredentials> {
+        self.base.credentials_for(key)
+    }
+
+    fn host_credentials<'a>(
+        &'a self,
+        d: &'a DeploymentRow,
+    ) -> Option<BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>>> {
+        self.base.host_credentials(d)
+    }
+
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
         let mut caps = self.base.capabilities(d);
         let extra = self.families.capabilities(d);
@@ -1416,5 +1459,9 @@ impl ProviderRegistry {
 
     pub fn get(&self, id: &ProviderId) -> Option<&ProviderPorts> {
         self.ports.get(id)
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &ProviderId> {
+        self.ports.keys()
     }
 }

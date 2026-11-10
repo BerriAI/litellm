@@ -1374,6 +1374,13 @@ impl CohereAdapter {
 // ---------------------------------------------------------------------------------------------
 
 impl Provider for CohereAdapter {
+    fn credentials_for(
+        &self,
+        key: &litellm_util::secret::SecretValue,
+    ) -> Option<litellm_ports::provider::ResolvedCredentials> {
+        Self::credentials_for(self, key)
+    }
+
     fn id(&self) -> ProviderId {
         ProviderId(PROVIDER_ID.to_owned())
     }

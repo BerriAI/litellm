@@ -296,6 +296,8 @@
 
 ### Task 8: provider 装配与凭证分发的单一入口（§7.2，§8.13，P3 Task 26 `providers.rs`）
 
+**状态**：已实现，余项见下（用户裁定 2026-11-10：Provider 增加 `host_credentials`，Vertex 的 `credentials_for` 对客户端 key 返回 GcpToken）。凭证选择逻辑在 `app::providers::ProviderCredentials`（`CredentialStore` 与按 `CredentialKind` 注册的 `TokenSource`），server 只保留存储实现与 aws、azure ad、gcp 三个 source。与计划文字的偏差：`Provider::credentials_for` 不带 `d` 参数（透传凭证路径没有 deployment 行）；host 身份只对无凭证行、无客户端 key 的全局 deployment 询问，组织的 deployment 在此情形直接失败（错误文本改为通用的 "an organization's deployment has no credential of its own"）；Vertex 部署上存的 api_key 型凭证现在按 access token 使用（此前被拒）；各族 crate 的 `all()` 装配函数与 `a_second_native_adapter_registers_without_touching_server_providers` 未做，留作 Task 8 余项。台账原生行的核对改为与各 crate 的 provider id 常量比对。
+
 **Files:**
 - Modify: `crates/ports/src/provider.rs`、`crates/server/src/providers.rs`
 - Create: `crates/app/src/providers/mod.rs`
