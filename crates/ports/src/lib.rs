@@ -32,6 +32,7 @@ pub mod responses;
 pub mod secrets;
 pub mod session;
 pub mod sessions;
+pub mod spec_attestation;
 pub mod telemetry;
 pub mod tenancy;
 pub mod tokenizer;
