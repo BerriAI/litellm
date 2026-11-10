@@ -722,3 +722,41 @@ fn the_manifest_schema_the_registry_and_the_drivers_agree() {
         assert_eq!(entry.secrets, secrets, "{id}");
     }
 }
+
+fn with_team(mut row: ExportRow, team: u64) -> ExportRow {
+    row.values["team_id"] = json!(u(team).to_string());
+    row
+}
+
+#[tokio::test]
+async fn datadog_and_cloudzero_keep_the_teams_apart() {
+    let teamed = vec![
+        with_team(row(1, 4, "0.1"), 20),
+        with_team(row(2, 4, "0.2"), 21),
+        with_team(row(3, 4, "0.3"), 21),
+    ];
+    let (result, sent) = run(Vendor::Datadog, &teamed).await;
+    result.unwrap();
+    let entries: Vec<Value> = serde_json::from_slice(&sent[0].body).unwrap();
+    assert_eq!(entries.len(), 2, "one entry per team");
+    let teams: Vec<&Value> = entries.iter().map(|e| &e["Tags"]["team_id"]).collect();
+    assert!(
+        teams.contains(&&json!(u(20).to_string())) && teams.contains(&&json!(u(21).to_string()))
+    );
+    let text = String::from_utf8(sent[0].body.to_vec()).unwrap();
+    assert!(text.contains("\"BilledCost\":0.5,"), "{text}");
+
+    let (result, sent) = run(Vendor::CloudZero, &teamed).await;
+    result.unwrap();
+    let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+    let data = body["data"].as_array().unwrap();
+    assert_eq!(data[0]["action/operation"], u(20).to_string());
+    assert_eq!(data[0]["resource/tag:team_id"], u(20).to_string());
+    let (result, sent) = run(Vendor::CloudZero, &rows()).await;
+    result.unwrap();
+    let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+    assert!(
+        body["data"][0].get("resource/tag:team_id").is_none(),
+        "no team, no team tag"
+    );
+}

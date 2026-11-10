@@ -113,12 +113,35 @@ impl Harness {
         cost: &str,
         metered: &str,
     ) {
+        self.rollup_counts(
+            scope_type,
+            scope_id,
+            period_type,
+            day,
+            cost,
+            metered,
+            (10, 5, 2),
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rollup_counts(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+        period_type: &str,
+        day: &str,
+        cost: &str,
+        metered: &str,
+        (input, output, requests): (i64, i64, i64),
+    ) {
         sqlx::query!(
             "INSERT INTO spend_rollups (scope_type, scope_id, period_type, period_start,
                                         resource_kind, resource_id, provider, cost,
                                         metered_only_cost, input_tokens, output_tokens, requests)
              VALUES ($1, $2, $3, $4::text::date, 'model_group', $5, 'openai', $6::text::numeric,
-                     $7::text::numeric, 10, 5, 2)",
+                     $7::text::numeric, $8, $9, $10)",
             scope_type,
             scope_id,
             period_type,
@@ -126,6 +149,9 @@ impl Harness {
             Uuid::from_u128(7),
             cost,
             metered,
+            input,
+            output,
+            requests,
         )
         .execute(&self.pool)
         .await
@@ -388,6 +414,158 @@ async fn rows_sum_to_the_rollup_total() {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+        h.close().await;
+    })
+    .await;
+}
+
+fn sums(rows: &[litellm_ports::integration::ExportRow]) -> (Decimal, Decimal) {
+    let focus = rows_of(rows, "USD").unwrap();
+    (
+        focus.iter().map(|row| row.billed_cost).sum(),
+        focus.iter().map(|row| row.metered_only_cost).sum(),
+    )
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn org_team_rows_carry_the_team_and_still_sum_to_the_org_total() {
+    bounded(async {
+        let h = harness("export_org_team").await;
+        let org_a = OrgId::new(Ulid::from_parts(1, 1));
+        let org_b = OrgId::new(Ulid::from_parts(2, 2));
+        let (a, b) = (org_a.ulid().to_string(), org_b.ulid().to_string());
+        let (t1, t2, t3) = (
+            Ulid::from_parts(3, 3).to_string(),
+            Ulid::from_parts(4, 4).to_string(),
+            Ulid::from_parts(5, 5).to_string(),
+        );
+
+        h.rollup("org", &a, "day", "2026-11-08", "1.25", "0.50")
+            .await;
+        h.rollup_counts(
+            "org_team",
+            &format!("{a}:{t1}"),
+            "day",
+            "2026-11-08",
+            "0.75",
+            "0.30",
+            (6, 3, 1),
+        )
+        .await;
+        h.rollup_counts(
+            "org_team",
+            &format!("{a}:{t2}"),
+            "day",
+            "2026-11-08",
+            "0.50",
+            "0.20",
+            (4, 2, 1),
+        )
+        .await;
+        h.rollup("org", &b, "day", "2026-11-08", "2.50", "0.25")
+            .await;
+        h.rollup(
+            "org_team",
+            &format!("{b}:{t3}"),
+            "day",
+            "2026-11-08",
+            "2.50",
+            "0.25",
+        )
+        .await;
+
+        h.rollup("org", &a, "day", "2026-11-07", "4.00", "1.00")
+            .await;
+
+        h.rollup("org", &a, "day", "2026-11-06", "3.00", "0.90")
+            .await;
+        h.rollup(
+            "org_team",
+            &format!("{a}:{t1}"),
+            "day",
+            "2026-11-06",
+            "1.00",
+            "0.40",
+        )
+        .await;
+
+        let full = h
+            .exports
+            .org_rows(window("2026-11-08"), None)
+            .await
+            .unwrap();
+        let teams: Vec<(String, String)> = full
+            .iter()
+            .map(|row| {
+                (
+                    row.values["org_id"].as_str().unwrap().to_owned(),
+                    row.values["team_id"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            teams,
+            vec![
+                (a.clone(), t1.clone()),
+                (a.clone(), t2.clone()),
+                (b.clone(), t3.clone())
+            ]
+        );
+        assert_eq!(sums(&full), (Decimal::new(375, 2), Decimal::new(75, 2)));
+
+        let legacy = h
+            .exports
+            .org_rows(window("2026-11-07"), None)
+            .await
+            .unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(
+            legacy[0].values["team_id"], "",
+            "a day with no org_team rows has no team"
+        );
+        assert_eq!(sums(&legacy), (Decimal::new(400, 2), Decimal::new(100, 2)));
+
+        let partial = h
+            .exports
+            .org_rows(window("2026-11-06"), None)
+            .await
+            .unwrap();
+        let teams: BTreeSet<String> = partial
+            .iter()
+            .map(|row| row.values["team_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(teams, BTreeSet::from([String::new(), t1.clone()]));
+        assert_eq!(
+            sums(&partial),
+            (Decimal::new(300, 2), Decimal::new(90, 2)),
+            "what the org row has beyond its team rows is exported without a team"
+        );
+
+        let only_b = BTreeSet::from([org_b]);
+        let narrowed = h
+            .exports
+            .org_rows(window("2026-11-08"), Some(&only_b))
+            .await
+            .unwrap();
+        assert_eq!(narrowed.len(), 1);
+        assert_eq!(narrowed[0].values["team_id"], t3);
+
+        let ids: Vec<_> = full.iter().map(|row| row.event_id).collect();
+        let again = h
+            .exports
+            .org_rows(window("2026-11-08"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids,
+            again.iter().map(|row| row.event_id).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ids.iter().collect::<BTreeSet<_>>().len(),
+            3,
+            "every team row has its own id"
         );
         h.close().await;
     })

@@ -508,3 +508,39 @@ fn the_manifest_schema_the_registry_and_the_driver_agree() {
     );
     assert_eq!(entry.feature, "core");
 }
+
+#[test]
+fn the_team_is_the_sub_account_in_both_formats() {
+    let team = u(9).to_string();
+    let mut with_team = row(1, "1.5", "0");
+    with_team.values["team_id"] = json!(team);
+    let without = row(2, "0.5", "0");
+    let focus = rows_of(&[with_team, without], "USD").unwrap();
+
+    let csv = csv_lines(&to_csv(&focus));
+    let header: Vec<&str> = csv[0].split(',').collect();
+    let column = header
+        .iter()
+        .position(|name| *name == "SubAccountId")
+        .unwrap();
+    assert_eq!(csv[1].split(',').nth(column).unwrap(), team);
+    assert_eq!(csv[2].split(',').nth(column).unwrap(), "");
+
+    let batches = read_parquet(&Bytes::from(to_parquet(&focus).unwrap()));
+    let values: Vec<String> = batches
+        .iter()
+        .flat_map(|batch| {
+            let array = batch
+                .column_by_name("SubAccountId")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap();
+            array
+                .iter()
+                .map(|value| value.unwrap_or_default().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(values, vec![team, String::new()]);
+}

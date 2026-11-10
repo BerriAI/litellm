@@ -67,12 +67,13 @@ impl DatadogCostDriver {
     }
 }
 
-type Key = (String, String, String, String);
+type Key = (String, String, String, String, String);
 
 fn aggregate(rows: &[FocusRow]) -> BTreeMap<Key, Decimal> {
     rows.iter().fold(BTreeMap::new(), |mut totals, row| {
         let key = (
             row.billing_account_id.clone(),
+            row.sub_account_id.clone(),
             row.provider_name.clone(),
             row.resource_type.clone(),
             row.charge_period_start.strftime("%Y-%m-%d").to_string(),
@@ -88,8 +89,11 @@ fn text(value: &str) -> Result<String, DeliveryError> {
 }
 
 fn entry(key: &Key, cost: Decimal, currency: &str) -> Result<String, DeliveryError> {
-    let (org, provider, kind, day) = key;
-    let tags = json!({ "org_id": org, "provider": provider, "resource_kind": kind });
+    let (org, team, provider, kind, day) = key;
+    let mut tags = json!({ "org_id": org, "provider": provider, "resource_kind": kind });
+    if let (false, Some(object)) = (team.is_empty(), tags.as_object_mut()) {
+        object.insert("team_id".to_owned(), json!(team));
+    }
     Ok(format!(
         "{{\"ProviderName\":{},\"ChargeDescription\":{},\"ChargePeriodStart\":{day},\"ChargePeriodEnd\":{day},\"BilledCost\":{cost},\"BillingCurrency\":{},\"Tags\":{tags}}}",
         text(provider)?,

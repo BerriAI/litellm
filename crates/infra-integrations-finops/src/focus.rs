@@ -57,6 +57,7 @@ pub struct FocusRow {
     pub list_cost: Decimal,
     pub metered_only_cost: Decimal,
     pub billing_account_id: String,
+    pub sub_account_id: String,
     pub billing_currency: String,
     pub billing_period_start: Timestamp,
     pub billing_period_end: Timestamp,
@@ -79,13 +80,14 @@ pub struct FocusRow {
 }
 
 /// The column names, in file order.
-pub const COLUMNS: [&str; 25] = [
+pub const COLUMNS: [&str; 26] = [
     "BilledCost",
     "EffectiveCost",
     "ContractedCost",
     "ListCost",
     "x_MeteredOnlyCost",
     "BillingAccountId",
+    "SubAccountId",
     "BillingCurrency",
     "BillingPeriodStart",
     "BillingPeriodEnd",
@@ -168,6 +170,11 @@ impl FocusRow {
             list_cost: cost,
             metered_only_cost: money(values, "metered_only_cost")?,
             billing_account_id: text(values, "org_id")?.to_owned(),
+            sub_account_id: values
+                .get("team_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
             billing_currency: currency.to_owned(),
             billing_period_start: period_start,
             billing_period_end: period_end,
@@ -208,7 +215,7 @@ pub(crate) fn quoted(field: &str) -> String {
 }
 
 /// The CSV fields of a row in `COLUMNS` order, already quoted.
-pub(crate) fn fields(row: &FocusRow) -> [String; 25] {
+pub(crate) fn fields(row: &FocusRow) -> [String; 26] {
     [
         row.billed_cost.to_string(),
         row.effective_cost.to_string(),
@@ -216,6 +223,7 @@ pub(crate) fn fields(row: &FocusRow) -> [String; 25] {
         row.list_cost.to_string(),
         row.metered_only_cost.to_string(),
         quoted(&row.billing_account_id),
+        quoted(&row.sub_account_id),
         quoted(&row.billing_currency),
         iso(row.billing_period_start),
         iso(row.billing_period_end),
@@ -304,6 +312,7 @@ fn schema() -> Schema {
         money("ListCost"),
         money("x_MeteredOnlyCost"),
         string("BillingAccountId"),
+        string("SubAccountId"),
         string("BillingCurrency"),
         utc("BillingPeriodStart"),
         utc("BillingPeriodEnd"),
@@ -371,6 +380,7 @@ pub fn to_parquet(rows: &[FocusRow]) -> Result<Vec<u8>, FocusError> {
             decimals(rows, |row| row.list_cost)?,
             decimals(rows, |row| row.metered_only_cost)?,
             strings(rows, |row| &row.billing_account_id),
+            strings(rows, |row| &row.sub_account_id),
             strings(rows, |row| &row.billing_currency),
             times(rows, |row| row.billing_period_start),
             times(rows, |row| row.billing_period_end),
