@@ -1,0 +1,119 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,\n                stdio_spec_id, openapi_spec_id, auth, static_headers, forward_headers,\n                visibility, network_exposure, approval_status, version\n           FROM mcp_servers\n          WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2))\n          ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "alias",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "short_prefix",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "transport",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "url",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "protocol_version",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "stdio_spec_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 9,
+        "name": "openapi_spec_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 10,
+        "name": "auth",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 11,
+        "name": "static_headers",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 12,
+        "name": "forward_headers",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 13,
+        "name": "visibility",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 14,
+        "name": "network_exposure",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 15,
+        "name": "approval_status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 16,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c8515d732801ad819ccb54953e84465982cd4a89f727f89a1febc1fade8a2662"
+}

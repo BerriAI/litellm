@@ -242,6 +242,7 @@ async fn load_entities(
     let mut projects = fetch_projects(conn, &uuids).await?;
     let mut tags = fetch_tags(conn, &uuids).await?;
     let mut grants = fetch_grants(conn, &uuids).await?;
+    let mut mcp = crate::mcp::fetch_mcp(conn, want_global, org_ids).await?;
     let (g_groups, mut o_groups) = partition(fetch_groups(conn, want_global, &uuids).await?, |r| {
         r.owner_org
     });
@@ -263,6 +264,7 @@ async fn load_entities(
             kek: fetch_kek(conn).await?,
             overrides_revision,
             price_overrides,
+            mcp: mcp.global,
         })
     } else {
         None
@@ -278,6 +280,7 @@ async fn load_entities(
             projects: projects.remove(id).unwrap_or_default(),
             tags: tags.remove(id).unwrap_or_default(),
             grants: grants.remove(id).unwrap_or_default(),
+            mcp: mcp.orgs.remove(id).unwrap_or_default(),
         });
         out.insert(*id, config);
     }

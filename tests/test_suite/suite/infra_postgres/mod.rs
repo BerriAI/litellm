@@ -8,6 +8,7 @@ mod ids;
 mod instances;
 mod jobs;
 mod license;
+mod mcp;
 mod models;
 mod p4_schema;
 mod p5_free_quota;

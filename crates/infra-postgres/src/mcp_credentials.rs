@@ -1,0 +1,305 @@
+//! Per-user upstream MCP credentials (`mcpuser_credentials`), sealed row by row under the data
+//! key of the user's organization (design §8.10.9, plan P7 D7 and OD-5).
+
+use std::fmt;
+
+use jiff::Timestamp;
+use litellm_domain::ids::{McpServerId, OrgId, UserId};
+use litellm_ports::mcp::{
+    NewUserCredential, PutOutcome, StoredUserCredential, UpstreamCredentialStore,
+    UserCredentialError, UserCredentialKind, UserCredentialMeta,
+};
+use litellm_ports::secrets::{OrgDekError, OrgRowSealer, OrgSealError, UserSealed};
+use litellm_util::secret::SecretValue;
+use sqlx::PgPool;
+use ulid::Ulid;
+use uuid::Uuid;
+
+use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
+use crate::pools::PgPools;
+
+const MAX_PUT_ATTEMPTS: usize = 5;
+
+/// Reads and writes credentials through the admission pool; `sealer` holds the organization keys.
+pub struct PgUpstreamCredentials<S> {
+    pool: PgPool,
+    sealer: S,
+}
+
+impl<S> PgUpstreamCredentials<S> {
+    pub fn new(pools: &PgPools, sealer: S) -> PgUpstreamCredentials<S> {
+        PgUpstreamCredentials {
+            pool: pools.admission().clone(),
+            sealer,
+        }
+    }
+}
+
+impl<S> fmt::Debug for PgUpstreamCredentials<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PgUpstreamCredentials(..)")
+    }
+}
+
+fn db(e: impl fmt::Display) -> UserCredentialError {
+    UserCredentialError::Db(e.to_string())
+}
+
+fn seal_failure(e: OrgSealError) -> UserCredentialError {
+    match e {
+        OrgSealError::Dek(OrgDekError::Db(message)) => UserCredentialError::Db(message),
+        OrgSealError::NoActiveKek | OrgSealError::Dek(_) | OrgSealError::Envelope(_) => {
+            UserCredentialError::Unreadable
+        }
+    }
+}
+
+fn aad(user: UserId, server: McpServerId, kind: UserCredentialKind, version: u64) -> Vec<u8> {
+    format!("lgw-mcp-user-credential-v1|{user}|{server}|{}|{version}", kind.name()).into_bytes()
+}
+
+fn version(raw: i64) -> Result<u64, UserCredentialError> {
+    u64::try_from(raw).map_err(|_| db(format!("negative credential version {raw}")))
+}
+
+fn kind_of(name: &str) -> Result<UserCredentialKind, UserCredentialError> {
+    UserCredentialKind::from_name(name).ok_or_else(|| db(format!("unknown credential kind `{name}`")))
+}
+
+fn timestamp(micros: Option<i64>) -> Result<Option<Timestamp>, UserCredentialError> {
+    micros.map(ts_from_micros).transpose().map_err(db)
+}
+
+impl<S: OrgRowSealer> PgUpstreamCredentials<S> {
+    async fn sealed(
+        &self,
+        credential: &NewUserCredential,
+        version: u64,
+    ) -> Result<UserSealed, UserCredentialError> {
+        let aad = aad(credential.user, credential.server, credential.kind, version);
+        self.sealer
+            .seal(credential.org, &aad, credential.secret.expose().as_bytes())
+            .await
+            .map_err(seal_failure)
+    }
+
+    async fn current_version(
+        &self,
+        credential: &NewUserCredential,
+    ) -> Result<u64, UserCredentialError> {
+        let current = sqlx::query_scalar!(
+            "SELECT version FROM mcp_user_credentials
+              WHERE user_id = $1 AND server_id = $2 AND kind = $3",
+            to_uuid(credential.user.ulid()),
+            to_uuid(credential.server.ulid()),
+            credential.kind.name()
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        current.map_or(Ok(0), version)
+    }
+
+    async fn insert_first(
+        &self,
+        credential: &NewUserCredential,
+    ) -> Result<bool, UserCredentialError> {
+        let sealed = self.sealed(credential, 1).await?;
+        let inserted = sqlx::query!(
+            "INSERT INTO mcp_user_credentials
+                (id, user_id, org_id, server_id, kind, ciphertext, dek_wrapped, expires_at,
+                 scopes, issuer, subject, binding_proof)
+             VALUES ($1, $2, $3, $4, $5, $6, $7,
+                     timestamptz 'epoch' + $8::bigint * interval '1 microsecond',
+                     $9, $10, $11, $12)
+             ON CONFLICT (user_id, server_id, kind) DO NOTHING",
+            Uuid::from(Ulid::new()),
+            to_uuid(credential.user.ulid()),
+            to_uuid(credential.org.ulid()),
+            to_uuid(credential.server.ulid()),
+            credential.kind.name(),
+            sealed.ciphertext,
+            sealed.dek_wrapped,
+            credential.expires_at.map(ts_to_micros),
+            &credential.scopes,
+            credential.issuer.as_deref(),
+            credential.subject.as_deref(),
+            credential.binding_proof.as_deref()
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(inserted.rows_affected() == 1)
+    }
+}
+
+impl<S: OrgRowSealer> UpstreamCredentialStore for PgUpstreamCredentials<S> {
+    async fn get(
+        &self,
+        user: UserId,
+        server: McpServerId,
+        kind: UserCredentialKind,
+    ) -> Result<Option<StoredUserCredential>, UserCredentialError> {
+        let row = sqlx::query!(
+            r#"SELECT org_id, ciphertext, dek_wrapped, scopes, issuer, subject, binding_proof, version,
+                      (extract(epoch from expires_at) * 1000000)::bigint AS expires_us
+                 FROM mcp_user_credentials
+                WHERE user_id = $1 AND server_id = $2 AND kind = $3"#,
+            to_uuid(user.ulid()),
+            to_uuid(server.ulid()),
+            kind.name()
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let version = version(row.version)?;
+        let org = OrgId::new(from_uuid(row.org_id));
+        let plain = self
+            .sealer
+            .open(
+                org,
+                &aad(user, server, kind, version),
+                &UserSealed {
+                    ciphertext: row.ciphertext,
+                    dek_wrapped: row.dek_wrapped,
+                },
+            )
+            .await
+            .map_err(seal_failure)?;
+        let secret = String::from_utf8(plain.to_vec())
+            .map_err(|_| UserCredentialError::Unreadable)?;
+        Ok(Some(StoredUserCredential {
+            user,
+            org,
+            server,
+            kind,
+            secret: SecretValue::new(secret),
+            expires_at: timestamp(row.expires_us)?,
+            scopes: row.scopes,
+            issuer: row.issuer,
+            subject: row.subject,
+            binding_proof: row.binding_proof,
+            version,
+        }))
+    }
+
+    async fn put(&self, credential: &NewUserCredential) -> Result<u64, UserCredentialError> {
+        for _ in 0..MAX_PUT_ATTEMPTS {
+            let expected = self.current_version(credential).await?;
+            if expected == 0 {
+                if self.insert_first(credential).await? {
+                    return Ok(1);
+                }
+                continue;
+            }
+            if let PutOutcome::Stored { version } =
+                self.put_if_version(credential, expected).await?
+            {
+                return Ok(version);
+            }
+        }
+        Err(db("credential row kept changing under concurrent writers"))
+    }
+
+    async fn put_if_version(
+        &self,
+        credential: &NewUserCredential,
+        expected_version: u64,
+    ) -> Result<PutOutcome, UserCredentialError> {
+        let next = expected_version
+            .checked_add(1)
+            .ok_or_else(|| db("credential version overflow"))?;
+        let sealed = self.sealed(credential, next).await?;
+        let updated = sqlx::query!(
+            "UPDATE mcp_user_credentials
+                SET org_id = $4, ciphertext = $5, dek_wrapped = $6,
+                    expires_at = timestamptz 'epoch' + $7::bigint * interval '1 microsecond',
+                    scopes = $8, issuer = $9, subject = $10, binding_proof = $11,
+                    version = $12, updated_at = now()
+              WHERE user_id = $1 AND server_id = $2 AND kind = $3 AND version = $13",
+            to_uuid(credential.user.ulid()),
+            to_uuid(credential.server.ulid()),
+            credential.kind.name(),
+            to_uuid(credential.org.ulid()),
+            sealed.ciphertext,
+            sealed.dek_wrapped,
+            credential.expires_at.map(ts_to_micros),
+            &credential.scopes,
+            credential.issuer.as_deref(),
+            credential.subject.as_deref(),
+            credential.binding_proof.as_deref(),
+            i64::try_from(next).map_err(|_| db("credential version overflow"))?,
+            i64::try_from(expected_version).map_err(|_| db("credential version overflow"))?
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(if updated.rows_affected() == 1 {
+            PutOutcome::Stored { version: next }
+        } else {
+            PutOutcome::Stale
+        })
+    }
+
+    async fn delete(
+        &self,
+        user: UserId,
+        server: McpServerId,
+        kind: UserCredentialKind,
+    ) -> Result<bool, UserCredentialError> {
+        let deleted = sqlx::query!(
+            "DELETE FROM mcp_user_credentials WHERE user_id = $1 AND server_id = $2 AND kind = $3",
+            to_uuid(user.ulid()),
+            to_uuid(server.ulid()),
+            kind.name()
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(deleted.rows_affected() > 0)
+    }
+
+    async fn list_for_server(
+        &self,
+        server: McpServerId,
+    ) -> Result<Vec<UserCredentialMeta>, UserCredentialError> {
+        let rows = sqlx::query!(
+            r#"SELECT user_id, org_id, kind, scopes, version,
+                      (extract(epoch from expires_at) * 1000000)::bigint AS expires_us,
+                      (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!"
+                 FROM mcp_user_credentials WHERE server_id = $1
+                ORDER BY user_id, kind"#,
+            to_uuid(server.ulid())
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(UserCredentialMeta {
+                    user: UserId::new(from_uuid(row.user_id)),
+                    org: OrgId::new(from_uuid(row.org_id)),
+                    kind: kind_of(&row.kind)?,
+                    expires_at: timestamp(row.expires_us)?,
+                    scopes: row.scopes,
+                    version: version(row.version)?,
+                    updated_at: ts_from_micros(row.updated_us).map_err(db)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn delete_for_org(&self, org: OrgId) -> Result<u64, UserCredentialError> {
+        let deleted = sqlx::query!(
+            "DELETE FROM mcp_user_credentials WHERE org_id = $1",
+            to_uuid(org.ulid())
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(deleted.rows_affected())
+    }
+}

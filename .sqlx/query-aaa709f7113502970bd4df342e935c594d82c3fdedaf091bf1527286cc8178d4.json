@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE oauth_clients\n                SET last_used_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond'\n              WHERE client_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "aaa709f7113502970bd4df342e935c594d82c3fdedaf091bf1527286cc8178d4"
+}

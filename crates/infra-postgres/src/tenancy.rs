@@ -1331,7 +1331,8 @@ async fn retire_team(
 /// The rest of an organization's deletion once its teams are gone (the caller holds the
 /// organization row): its private model groups (locked first) and every deployment it owns or
 /// that sits in them are soft-deleted, every grant to it, its teams or projects or of its groups
-/// and its memberships are deleted, and the organization is soft-deleted. Credentials, ledger
+/// and its memberships are deleted, its data key is deleted (crypto-shred of the per-user MCP
+/// credentials sealed under it), and the organization is soft-deleted. Credentials, ledger
 /// and audit rows stay.
 async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), TenancyError> {
     sqlx::query_scalar!(
@@ -1372,6 +1373,10 @@ async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), 
     .await
     .map_err(persistence)?;
     sqlx::query!("DELETE FROM memberships WHERE org_id = $1", org)
+        .execute(&mut *conn)
+        .await
+        .map_err(persistence)?;
+    sqlx::query!("DELETE FROM org_deks WHERE org_id = $1", org)
         .execute(&mut *conn)
         .await
         .map_err(persistence)?;

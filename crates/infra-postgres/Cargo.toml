@@ -16,6 +16,7 @@ futures-util.workspace = true
 sqlx.workspace = true
 uuid.workspace = true
 ulid.workspace = true
+url.workspace = true
 jiff.workspace = true
 thiserror.workspace = true
 serde.workspace = true

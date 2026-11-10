@@ -41,7 +41,7 @@ use litellm_ports::catalog::{
 use litellm_ports::clock::{Clock, RandomDraw};
 use litellm_ports::config::{
     ConfigScope, ConfigSnapshotData, ConfigSubscription, DeploymentRow, GlobalConfig, GrantRow,
-    Grantee, GroupSettings, ModelGroupRow, OrgConfig, OrgRow, PartialSnapshotData, RevisionVector,
+    Grantee, GroupSettings, McpConfig, ModelGroupRow, OrgConfig, OrgRow, PartialSnapshotData, RevisionVector,
     SnapshotError, SnapshotSource, SubscriptionEvent,
 };
 use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
@@ -576,6 +576,7 @@ impl World {
             projects: Vec::new(),
             tags: Vec::new(),
             grants: self.grants.clone(),
+            mcp: McpConfig::default(),
         };
         let data = ConfigSnapshotData {
             revisions: RevisionVector::default(),
@@ -587,6 +588,7 @@ impl World {
                 kek: self.kek.clone(),
                 overrides_revision: 0,
                 price_overrides: None,
+                mcp: McpConfig::default(),
             },
             orgs: BTreeMap::from([(self.org, org)]),
         };
