@@ -10,5 +10,6 @@ mod p4_passthrough_usage_live;
 mod p4_passthrough_ws_live;
 mod p4_realtime_live;
 mod p4_responses_live;
+mod p5_token_live;
 mod record_plan;
 pub(crate) mod recorded;
