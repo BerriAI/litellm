@@ -15,3 +15,5 @@ pub mod pin;
 pub mod price;
 pub mod server;
 pub mod session;
+pub mod stdio;
+pub mod variable;
