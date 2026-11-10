@@ -209,6 +209,14 @@ CREATE TABLE team_deks (
   created_at timestamptz NOT NULL DEFAULT now(), version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
 );
 CREATE INDEX team_deks_kek ON team_deks (kek_id);
+-- 延迟效果（§6.1、§8.16）：与级联删除同一事务写入，由 leader 任务在前置条件满足后执行并置 completed_at
+CREATE TABLE deferred_effects (
+  kind text NOT NULL CHECK (kind IN ('dek_crypto_shred')),
+  team_id uuid NOT NULL REFERENCES teams (id),
+  created_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz,
+  PRIMARY KEY (kind, team_id)
+);
+CREATE INDEX deferred_effects_pending ON deferred_effects (kind, team_id) WHERE completed_at IS NULL;
 CREATE TABLE kek_state (
   id smallint PRIMARY KEY CHECK (id = 1), active_kek_id text NOT NULL, target_kek_id text,
   phase text NOT NULL DEFAULT 'idle' CHECK (phase IN ('idle','waiting_for_instances','rewrapping')),
