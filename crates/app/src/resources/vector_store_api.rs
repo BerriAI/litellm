@@ -37,7 +37,7 @@ use serde_json::Value;
 use super::Deleters;
 use super::misc::ListQuery;
 use super::vector_stores::{
-    VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores, VectorStoresEndpoint,
+    FileCopier, VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores, VectorStoresEndpoint,
 };
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Principal, resolve_requested_model};
@@ -155,14 +155,17 @@ fn search_plan(
 }
 
 impl<A: ApiAuthentication + 'static> VectorStoreResources<A> {
-    pub fn over(svc: Arc<PipelineServices<A>>) -> VectorStoreResources<A> {
+    pub fn over(
+        svc: Arc<PipelineServices<A>>,
+        copier: Option<Arc<dyn FileCopier>>,
+    ) -> VectorStoreResources<A> {
         let upstream = upstream_of(&svc);
         let stores = VectorStores::new(
             Arc::clone(&svc.resources),
             Arc::new(VectorStoresEndpoint::new(Arc::clone(&upstream))),
             Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&upstream))),
             upstream,
-            None,
+            copier,
         );
         VectorStoreResources::with_stores(svc, stores)
     }

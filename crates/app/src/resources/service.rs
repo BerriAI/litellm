@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures_util::future::join_all;
 use jiff::Timestamp;
 use litellm_domain::authz::{Action, Decision, Subject, Target, authorize};
-use litellm_domain::ids::{ModelGroupId, TeamId};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, TeamId};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::managed::ownership::{Reach, client_visible, reference_reach, visible};
 use litellm_domain::managed::placement::{creation_event, required_bindings};
@@ -330,6 +330,39 @@ impl ManagedResourceService {
                 Ok(Err(error))
             }
         }
+    }
+
+    /// Binds a provider copy of the active resource `row` made on `deployment` after its creation.
+    /// False when the resource is no longer active or the deployment was bound meanwhile; the
+    /// copy is then the caller's to delete.
+    pub(super) async fn adopt_copy(
+        &self,
+        row: &ResourceRow,
+        deployment: DeploymentId,
+        copy: &ProviderResourceRef,
+    ) -> Result<bool, AppError> {
+        let sealed = self
+            .sealer
+            .seal(
+                row.owner.team,
+                &binding_aad(&row.id, deployment),
+                copy.expose().as_bytes(),
+            )
+            .await
+            .map_err(seal_error)?;
+        let adopted = self
+            .repo
+            .adopt_binding(NewBinding {
+                resource: row.id.clone(),
+                deployment,
+                provider_ref: SealedBytes::new(sealed),
+                state: BindingState::Active,
+                last_error: None,
+            })
+            .await
+            .map_err(store_error);
+        self.evict(row.owner.team, &row.id).await;
+        adopted
     }
 
     /// The enabled deployments of every group the caller may use; a group the caller may not use,

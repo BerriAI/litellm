@@ -1264,6 +1264,10 @@ async fn retire_team(
     .execute(&mut *conn)
     .await
     .map_err(persistence)?;
+    let retired = crate::resources::retire_team_resources(&mut *conn, team)
+        .await
+        .map_err(persistence)?;
+    tracing::info!(event = "team_resources_retired", %team, resources = retired);
     sqlx::query!(
         "INSERT INTO deferred_effects (kind, team_id) VALUES ('dek_crypto_shred', $1)
          ON CONFLICT DO NOTHING",

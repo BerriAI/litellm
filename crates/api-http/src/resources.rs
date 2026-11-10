@@ -5,6 +5,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
@@ -16,6 +17,7 @@ use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::resources::misc::{ListQuery, MiscResources, placement_model};
 use litellm_app::resources::vector_store_api::VectorStoreResources;
+use litellm_app::resources::vector_stores::FileCopier;
 use litellm_app::responses::read::Read;
 use litellm_protocol::{assistants, containers, evals};
 use serde::de::DeserializeOwned;
@@ -75,6 +77,12 @@ impl Placement {
     fn list(&self) -> Result<ListQuery, AppError> {
         ListQuery::parse(self.query.as_deref())
     }
+}
+
+/// Makes `copier` available to the vector store routes of `router`, which copy a file onto the
+/// deployment of a store that does not hold it.
+pub fn attach_file_copier(router: Router, copier: Arc<dyn FileCopier>) -> Router {
+    router.layer(Extension(copier))
 }
 
 pub(crate) fn routes<A: ApiAuthentication + 'static>() -> Router<Arc<Http<A>>> {
@@ -602,8 +610,9 @@ where
     Fut: Future<Output = Result<Read<Value>, AppError>> + Send + 'static,
 {
     let svc = Arc::clone(&http.svc);
+    let copier = req.extensions().get::<Arc<dyn FileCopier>>().cloned();
     serve(http, req, route, move |_, p, body, at| {
-        work(VectorStoreResources::over(svc), p, body, at)
+        work(VectorStoreResources::over(svc, copier), p, body, at)
     })
     .await
 }
@@ -622,8 +631,9 @@ where
     Fut: Future<Output = Result<Read<Value>, AppError>> + Send + 'static,
 {
     let svc = Arc::clone(&http.svc);
+    let copier = req.extensions().get::<Arc<dyn FileCopier>>().cloned();
     serve_placed(http, req, route, move |_, p, body, at| {
-        work(VectorStoreResources::over(svc), p, body, at)
+        work(VectorStoreResources::over(svc, copier), p, body, at)
     })
     .await
 }

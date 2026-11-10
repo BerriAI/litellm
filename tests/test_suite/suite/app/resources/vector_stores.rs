@@ -12,11 +12,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use futures_util::future::BoxFuture;
 use litellm_app::error::AppError;
 use litellm_app::inference::CredentialResolver;
+use litellm_app::resources::files::FilesEndpoint;
 use litellm_app::resources::storage_meter::{
     StorageMeter, StoragePrices, StoragePricing, StorageSizes,
 };
 use litellm_app::resources::vector_stores::{
-    FileCopier, VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores, VectorStoresEndpoint,
+    FileCopier, FileCopy, VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores,
+    VectorStoresEndpoint,
 };
 use litellm_app::resources::{BindingTarget, Deleters, ResourcesConfig};
 use litellm_domain::ids::DeploymentId;
@@ -26,9 +28,10 @@ use litellm_domain::state::managed_resource::{BindingState, MinBindings, Resourc
 use litellm_domain::usage::Usage;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
-    Call, Capabilities, Created, DeleteOutcome, DeploymentView, FamilyPorts, ParamMatrix,
-    ProtocolSet, Provider, ProviderFuture, ProviderId, ProviderPorts, ProviderRegistry,
-    ProviderResourceRef, ResolvedCredentials, UnaryResult, UpstreamError, VectorStoresProvider,
+    Call, Capabilities, Created, DeleteOutcome, DeploymentView, FamilyPorts, FilesProvider,
+    ParamMatrix, ProtocolSet, Provider, ProviderFuture, ProviderId, ProviderPorts,
+    ProviderRegistry, ProviderResourceRef, ResolvedCredentials, UnaryResult, UpstreamError,
+    VectorStoresProvider,
 };
 use litellm_ports::resources::ResourceRepo;
 use litellm_protocol::vector_stores::{
@@ -40,7 +43,8 @@ use litellm_test_suite::stubs::StubBound;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 
-use super::{World, provider_id, world};
+use super::files::UploadFiles;
+use super::{World, leaky, provider_id, world};
 use crate::support::{bounded, capture_logs};
 
 const PROVIDER: &str = "stubresponses";
@@ -293,17 +297,23 @@ struct StubCopier {
 }
 
 impl FileCopier for StubCopier {
+    fn discard<'a>(
+        &'a self,
+        _: &'a BindingTarget<'a>,
+        _: &'a ProviderResourceRef,
+    ) -> BoxFuture<'a, Result<DeleteOutcome, UpstreamError>> {
+        Box::pin(std::future::ready(Ok(DeleteOutcome::Deleted)))
+    }
+
     fn copy<'a>(
         &'a self,
-        source: &'a BindingTarget<'a>,
-        file: &'a ProviderResourceRef,
-        onto: &'a BindingTarget<'a>,
+        job: FileCopy<'a>,
     ) -> BoxFuture<'a, Result<ProviderResourceRef, UpstreamError>> {
         Box::pin(async move {
             locked(&self.copies).push((
-                source.deployment.id,
-                file.expose().to_owned(),
-                onto.deployment.id,
+                job.source.deployment.id,
+                job.file.expose().to_owned(),
+                job.onto.deployment.id,
             ));
             if self.fail.load(Ordering::SeqCst) {
                 return Err(UpstreamError {
@@ -316,7 +326,7 @@ impl FileCopier for StubCopier {
             }
             Ok(ProviderResourceRef::new(format!(
                 "copy-{}",
-                onto.deployment.id.ulid()
+                job.onto.deployment.id.ulid()
             )))
         })
     }
@@ -1440,6 +1450,647 @@ async fn a_search_is_a_billable_operation_of_the_owner_and_a_foreign_search_crea
         assert_eq!(locked(&v.stub.searches).len(), 1);
         assert_eq!(search_operations(&v, owner.team).await, 1);
         v.close().await;
+    })
+    .await;
+}
+
+#[derive(Default)]
+struct Gate {
+    denied: Mutex<std::collections::BTreeSet<DeploymentId>>,
+}
+
+impl CredentialResolver for Gate {
+    fn resolve<'a>(
+        &'a self,
+        deployment: &'a DeploymentRow,
+        _: Option<&'a SecretValue>,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
+        let denied = locked(&self.denied).contains(&deployment.id);
+        Box::pin(std::future::ready(if denied {
+            Err(AppError::Internal("the credential is not available"))
+        } else {
+            Ok(ResolvedCredentials::None)
+        }))
+    }
+}
+
+struct FlakySealer {
+    inner: Arc<dyn litellm_app::resources::BindingSealer>,
+    refuse: AtomicBool,
+}
+
+impl litellm_app::resources::BindingSealer for FlakySealer {
+    fn seal<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+        aad: &'a [u8],
+        plain: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, litellm_app::secrets::SealError>> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Box::pin(std::future::ready(Err(
+                litellm_app::secrets::SealError::NoActiveKek,
+            )));
+        }
+        self.inner.seal(team, aad, plain)
+    }
+
+    fn open<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+        aad: &'a [u8],
+        sealed: &'a [u8],
+    ) -> BoxFuture<'a, Result<zeroize::Zeroizing<Vec<u8>>, litellm_app::secrets::SealError>> {
+        self.inner.open(team, aad, sealed)
+    }
+}
+
+struct Racing {
+    inner: Arc<FilesEndpoint>,
+    repo: Arc<dyn ResourceRepo>,
+    sealer: Arc<dyn litellm_app::resources::BindingSealer>,
+}
+
+impl FileCopier for Racing {
+    fn copy<'a>(
+        &'a self,
+        job: FileCopy<'a>,
+    ) -> BoxFuture<'a, Result<ProviderResourceRef, UpstreamError>> {
+        Box::pin(async move {
+            let copy = self.inner.copy(FileCopy { ..job }).await?;
+            let aad = format!("{}:{}", job.row.id, job.onto.deployment.id);
+            let sealed = self
+                .sealer
+                .seal(job.row.owner.team, aad.as_bytes(), b"winner")
+                .await
+                .map_err(|_| leaky())?;
+            self.repo
+                .adopt_binding(litellm_ports::resources::NewBinding {
+                    resource: job.row.id.clone(),
+                    deployment: job.onto.deployment.id,
+                    provider_ref: litellm_ports::responses::SealedBytes::new(sealed),
+                    state: BindingState::Active,
+                    last_error: None,
+                })
+                .await
+                .map_err(|_| leaky())?;
+            Ok(copy)
+        })
+    }
+
+    fn discard<'a>(
+        &'a self,
+        onto: &'a BindingTarget<'a>,
+        copy: &'a ProviderResourceRef,
+    ) -> BoxFuture<'a, Result<DeleteOutcome, UpstreamError>> {
+        self.inner.discard(onto, copy)
+    }
+}
+
+struct Cp {
+    w: World,
+    vs: VectorStores,
+    stub: Arc<StubStores>,
+    files: Arc<UploadFiles>,
+    gate: Arc<Gate>,
+    sealer: Arc<FlakySealer>,
+    endpoint: Arc<FilesEndpoint>,
+    home: DeploymentId,
+    away: DeploymentId,
+    made: std::sync::atomic::AtomicU64,
+}
+
+struct CpFile {
+    id: String,
+    source: String,
+}
+
+fn body() -> Vec<u8> {
+    b"copy me\n".repeat(60)
+}
+
+async fn cp_world(case: &str, racing: bool) -> Cp {
+    let w = world(case, 2).await;
+    let stub = Arc::new(StubStores::default());
+    let files = UploadFiles::new(PROVIDER);
+    let ports = ProviderPorts {
+        chat: None,
+        messages: None,
+        responses: None,
+        completions: None,
+        embeddings: None,
+        count_tokens: None,
+        models: None,
+        families: FamilyPorts {
+            files: Some(Arc::clone(&files) as Arc<dyn FilesProvider>),
+            vector_stores: Some(Arc::clone(&stub) as Arc<dyn VectorStoresProvider>),
+            ..FamilyPorts::default()
+        },
+        bound: Arc::new(StubBound { id: PROVIDER }),
+    };
+    let registry = Arc::new(ProviderRegistry::new([ports]).unwrap());
+    let gate = Arc::new(Gate::default());
+    let endpoint = Arc::new(FilesEndpoint::new(
+        Arc::clone(&registry),
+        Arc::clone(&gate) as Arc<dyn CredentialResolver>,
+        Timeouts::default(),
+        std::time::Duration::from_secs(60),
+    ));
+    let upstream = Arc::new(VectorStoreUpstream::new(
+        registry,
+        Arc::clone(&gate) as Arc<dyn CredentialResolver>,
+        Timeouts::default(),
+    ));
+    let stores = Arc::new(VectorStoresEndpoint::new(Arc::clone(&upstream)));
+    let vsf = Arc::new(VectorStoreFilesEndpoint::new(Arc::clone(&upstream)));
+    let sealer = Arc::new(FlakySealer {
+        inner: Arc::clone(&w.rig.bindings_sealer),
+        refuse: AtomicBool::new(false),
+    });
+    let resources = Arc::new(litellm_app::resources::ManagedResourceService::new(
+        Arc::clone(&w.rig.resources_repo) as Arc<dyn ResourceRepo>,
+        Arc::clone(&sealer) as Arc<dyn litellm_app::resources::BindingSealer>,
+        w.rig.svc.snapshot.clone(),
+        Arc::clone(&w.rig.svc.clock),
+        Arc::new(litellm_app::UlidGen),
+        Deleters::default()
+            .with(Arc::clone(&w.kind))
+            .with(Arc::clone(&stores))
+            .with(Arc::clone(&vsf)),
+        ResourcesConfig::default(),
+    ));
+    let copier: Arc<dyn FileCopier> = if racing {
+        Arc::new(Racing {
+            inner: Arc::clone(&endpoint),
+            repo: Arc::clone(&w.rig.resources_repo) as Arc<dyn ResourceRepo>,
+            sealer: Arc::clone(&w.rig.bindings_sealer),
+        })
+    } else {
+        Arc::clone(&endpoint) as Arc<dyn FileCopier>
+    };
+    let vs = VectorStores::new(resources, stores, vsf, upstream, Some(copier));
+    let home = *w.deployments.iter().min().unwrap();
+    let away = *w.deployments.iter().max().unwrap();
+    w.kind.fail_create_on(home);
+    Cp {
+        w,
+        vs,
+        stub,
+        files,
+        gate,
+        sealer,
+        endpoint,
+        home,
+        away,
+        made: AtomicU64::new(0),
+    }
+}
+
+impl Cp {
+    async fn file(&self, p: &litellm_app::auth::Principal, content: &[u8]) -> CpFile {
+        let payload = format!("cp{}", self.made.fetch_add(1, Ordering::SeqCst));
+        let spec = litellm_app::resources::CreateSpec {
+            purpose: Some("assistants".to_owned()),
+            metadata: json!({"filename": "notes.txt", "content_type": "text/plain"}),
+            bytes: Some(content.len() as u64),
+            ..self.w.spec(MinBindings::Any)
+        };
+        let made = self
+            .w
+            .svc
+            .create(&*self.w.kind, p, spec, &payload)
+            .await
+            .unwrap();
+        let source = provider_id(self.away, &payload);
+        locked(&self.files.contents).insert(source.clone(), content.to_vec());
+        CpFile {
+            id: made.record.id.to_string(),
+            source,
+        }
+    }
+
+    async fn store(&self, p: &litellm_app::auth::Principal) -> String {
+        self.vs
+            .create(p, vec![self.w.group], create_req("docs", &[]))
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn home_copy(&self, p: &litellm_app::auth::Principal, file: &str) -> Option<String> {
+        self.w
+            .svc
+            .evict(p.team, &ManagedId::parse(file).unwrap())
+            .await;
+        let refs = self
+            .w
+            .svc
+            .resolve_refs(&[file.to_owned()], p)
+            .await
+            .unwrap();
+        refs.refs()[0]
+            .bindings
+            .iter()
+            .find(|b| b.deployment == self.home && b.state == BindingState::Active)
+            .and_then(|b| b.provider.as_ref().map(|p| p.expose().to_owned()))
+    }
+
+    fn uploads(&self) -> usize {
+        locked(&self.files.stored).len()
+    }
+
+    fn deleted(&self) -> Vec<String> {
+        locked(&self.files.deleted)
+            .iter()
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+
+    fn assert_untouched(&self) {
+        assert_eq!(self.uploads(), 0, "nothing was uploaded");
+        assert!(self.deleted().is_empty(), "nothing was deleted");
+        assert!(
+            locked(&self.stub.attached).is_empty(),
+            "nothing was attached"
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_copy_streams_the_recorded_bytes_to_the_stores_deployment_and_binds_the_copy() {
+    bounded(async {
+        let c = cp_world("vs_cp_happy", false).await;
+        let owner = c.w.owner().await;
+        let content = body();
+        let file = c.file(&owner, &content).await;
+        let store = c.store(&owner).await;
+        let view =
+            c.vs.attach(&owner, &store, attach_req(&file.id))
+                .await
+                .unwrap();
+        assert_eq!(view.id, file.id);
+        assert_no_provider_ids(&dump(&view));
+        {
+            let stored = locked(&c.files.stored);
+            assert_eq!(stored.len(), 1, "one upload");
+            assert_eq!(stored[0].deployment, c.home);
+            assert_eq!(stored[0].bytes, content);
+            assert_eq!(stored[0].purpose, "assistants");
+            assert_eq!(stored[0].filename.as_deref(), Some("notes.txt"));
+            assert_eq!(stored[0].content_type.as_deref(), Some("text/plain"));
+        }
+        assert_eq!(
+            *locked(&c.files.reads),
+            vec![(c.away, file.source.clone())],
+            "the bytes are read from the active binding"
+        );
+        let copy = c
+            .home_copy(&owner, &file.id)
+            .await
+            .expect("a binding on the store's deployment");
+        assert!(locked(&c.files.contents).contains_key(&copy));
+        assert_ne!(copy, file.source);
+        assert_eq!(locked(&c.stub.attached)[0].1.file_id, copy);
+        assert!(c.deleted().is_empty());
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn repeated_attach_is_refused_once_and_never_copies_the_file_twice() {
+    bounded(async {
+        let c = cp_world("vs_cp_repeat", false).await;
+        let owner = c.w.owner().await;
+        let file = c.file(&owner, &body()).await;
+        let first = c.store(&owner).await;
+        let second = c.store(&owner).await;
+        c.vs.attach(&owner, &first, attach_req(&file.id))
+            .await
+            .unwrap();
+        let again = c.vs.attach(&owner, &first, attach_req(&file.id)).await;
+        assert!(
+            matches!(again, Err(AppError::InvalidRequest { .. })),
+            "{again:?}"
+        );
+        c.vs.attach(&owner, &second, attach_req(&file.id))
+            .await
+            .unwrap();
+        assert_eq!(c.uploads(), 1, "the copy on the deployment is reused");
+        assert!(c.deleted().is_empty());
+        let bindings = c.w.bindings(&ManagedId::parse(&file.id).unwrap()).await;
+        assert_eq!(bindings.len(), 2, "{bindings:?}");
+        assert!(bindings.iter().all(|b| b.state == BindingState::Active));
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn concurrent_attaches_of_one_file_leave_exactly_one_live_copy() {
+    bounded(async {
+        let c = cp_world("vs_cp_race", false).await;
+        let owner = c.w.owner().await;
+        let file = c.file(&owner, &body()).await;
+        let store = c.store(&owner).await;
+        let (a, b) = tokio::join!(
+            c.vs.attach(&owner, &store, attach_req(&file.id)),
+            c.vs.attach(&owner, &store, attach_req(&file.id)),
+        );
+        let outcomes = [a, b];
+        let wins = outcomes.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(wins, 1, "{outcomes:?}");
+        assert!(
+            outcomes
+                .iter()
+                .filter_map(|r| r.as_ref().err())
+                .all(|e| matches!(e, AppError::InvalidRequest { .. })),
+            "{outcomes:?}"
+        );
+        let copy = c.home_copy(&owner, &file.id).await.expect("one bound copy");
+        let deleted = c.deleted();
+        let live: Vec<String> = locked(&c.files.contents)
+            .keys()
+            .filter(|id| **id != file.source && !deleted.contains(id))
+            .cloned()
+            .collect();
+        assert_eq!(live, vec![copy], "every other copy was deleted");
+        assert_eq!(c.uploads(), 1 + deleted.len());
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_failed_download_or_upload_leaves_no_copy_and_no_binding_and_a_retry_succeeds() {
+    bounded(async {
+        let c = cp_world("vs_cp_steps", false).await;
+        let owner = c.w.owner().await;
+        let file = c.file(&owner, &body()).await;
+        let store = c.store(&owner).await;
+
+        locked(&c.files.refuse_content).insert(c.away);
+        let download = c.vs.attach(&owner, &store, attach_req(&file.id)).await;
+        assert!(
+            matches!(download, Err(AppError::Upstream(_))),
+            "{download:?}"
+        );
+        c.assert_untouched();
+        assert_eq!(c.home_copy(&owner, &file.id).await, None);
+        locked(&c.files.refuse_content).clear();
+
+        locked(&c.files.refuse_create).insert(c.home);
+        let upload = c.vs.attach(&owner, &store, attach_req(&file.id)).await;
+        assert!(matches!(upload, Err(AppError::Upstream(_))), "{upload:?}");
+        c.assert_untouched();
+        assert_eq!(c.home_copy(&owner, &file.id).await, None);
+        locked(&c.files.refuse_create).clear();
+
+        c.vs.attach(&owner, &store, attach_req(&file.id))
+            .await
+            .unwrap();
+        assert_eq!(c.uploads(), 1);
+        assert!(c.home_copy(&owner, &file.id).await.is_some());
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_source_that_disagrees_with_the_recorded_size_is_never_kept() {
+    bounded(async {
+        let c = cp_world("vs_cp_size", false).await;
+        let owner = c.w.owner().await;
+        let content = body();
+        let file = c.file(&owner, &content).await;
+        let store = c.store(&owner).await;
+
+        locked(&c.files.contents)
+            .insert(file.source.clone(), content[..content.len() - 9].to_vec());
+        let short = c.vs.attach(&owner, &store, attach_req(&file.id)).await;
+        assert!(matches!(short, Err(AppError::Upstream(_))), "{short:?}");
+        assert_eq!(c.uploads(), 1, "the short copy was uploaded");
+        assert_eq!(c.deleted().len(), 1, "and removed again");
+        assert!(locked(&c.stub.attached).is_empty());
+        assert_eq!(c.home_copy(&owner, &file.id).await, None);
+
+        let mut longer = content.clone();
+        longer.extend_from_slice(b"extra\n");
+        locked(&c.files.contents).insert(file.source.clone(), longer);
+        let long = c.vs.attach(&owner, &store, attach_req(&file.id)).await;
+        assert!(matches!(long, Err(AppError::Upstream(_))), "{long:?}");
+        assert_eq!(
+            c.uploads(),
+            1,
+            "an oversized stream is cut before the provider keeps it"
+        );
+        assert_eq!(c.home_copy(&owner, &file.id).await, None);
+        assert!(locked(&c.stub.attached).is_empty());
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_binding_that_cannot_be_written_deletes_the_copy() {
+    bounded(async {
+        let c = cp_world("vs_cp_bind", false).await;
+        let owner = c.w.owner().await;
+        let file = c.file(&owner, &body()).await;
+        let store = c.store(&owner).await;
+
+        c.sealer.refuse.store(true, Ordering::SeqCst);
+        let refused = c.vs.attach(&owner, &store, attach_req(&file.id)).await;
+        assert!(matches!(refused, Err(AppError::Internal(_))), "{refused:?}");
+        assert_eq!(c.uploads(), 1);
+        assert_eq!(
+            c.deleted().len(),
+            1,
+            "the copy is deleted with no binding naming it"
+        );
+        assert_eq!(c.home_copy(&owner, &file.id).await, None);
+        assert!(locked(&c.stub.attached).is_empty());
+        c.sealer.refuse.store(false, Ordering::SeqCst);
+
+        c.vs.attach(&owner, &store, attach_req(&file.id))
+            .await
+            .unwrap();
+        assert_eq!(c.uploads(), 2);
+        assert_eq!(c.deleted().len(), 1);
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_copy_that_lost_the_binding_race_is_deleted_and_the_winners_copy_is_used() {
+    bounded(async {
+        let c = cp_world("vs_cp_lost", true).await;
+        let owner = c.w.owner().await;
+        let file = c.file(&owner, &body()).await;
+        let store = c.store(&owner).await;
+        c.vs.attach(&owner, &store, attach_req(&file.id))
+            .await
+            .unwrap();
+        assert_eq!(c.uploads(), 1);
+        let ours: Vec<String> = locked(&c.files.contents)
+            .keys()
+            .filter(|id| **id != file.source)
+            .cloned()
+            .collect();
+        assert_eq!(c.deleted(), ours, "our copy is the one that was deleted");
+        assert_eq!(
+            c.home_copy(&owner, &file.id).await.as_deref(),
+            Some("winner")
+        );
+        assert_eq!(locked(&c.stub.attached)[0].1.file_id, "winner");
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn only_the_owners_file_is_copied_and_every_other_id_is_not_found() {
+    bounded(async {
+        let mut c = cp_world("vs_cp_tenancy", false).await;
+        let owner = c.w.owner().await;
+        let peer = c.w.peer().await;
+        let other = c.w.other_team().await;
+        let store = c.store(&owner).await;
+        let theirs = c.file(&other, &body()).await;
+        let peers = c.file(&peer, &body()).await;
+        let missing = ManagedId::generate("file", ulid::Ulid::new())
+            .unwrap()
+            .to_string();
+        let mut answers = Vec::new();
+        for id in [&theirs.id, &peers.id, &missing] {
+            let refused = c.vs.attach(&owner, &store, attach_req(id)).await;
+            assert!(
+                matches!(refused, Err(AppError::NotFound)),
+                "{id}: {refused:?}"
+            );
+            answers.push(format!("{refused:?}"));
+        }
+        assert!(
+            answers.windows(2).all(|pair| pair[0] == pair[1]),
+            "{answers:?}"
+        );
+        c.assert_untouched();
+        assert!(
+            locked(&c.files.reads).is_empty(),
+            "no byte was read for a stranger"
+        );
+        let created =
+            c.vs.create(
+                &owner,
+                vec![c.w.group],
+                create_req("x", &[theirs.id.as_str()]),
+            )
+            .await;
+        assert!(matches!(created, Err(AppError::NotFound)), "{created:?}");
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_deployment_without_a_credential_is_never_read_from_or_written_to() {
+    bounded(async {
+        let c = cp_world("vs_cp_credentials", false).await;
+        let owner = c.w.owner().await;
+        let file = c.file(&owner, &body()).await;
+        let store = c.store(&owner).await;
+
+        locked(&c.gate.denied).insert(c.home);
+        let no_target = c.vs.attach(&owner, &store, attach_req(&file.id)).await;
+        assert!(
+            matches!(no_target, Err(AppError::Upstream(_))),
+            "{no_target:?}"
+        );
+        c.assert_untouched();
+        assert!(
+            locked(&c.files.reads).is_empty(),
+            "nothing is read for a target that cannot be used"
+        );
+        locked(&c.gate.denied).clear();
+
+        locked(&c.gate.denied).insert(c.away);
+        let no_source = c.vs.attach(&owner, &store, attach_req(&file.id)).await;
+        assert!(
+            matches!(no_source, Err(AppError::Upstream(_))),
+            "{no_source:?}"
+        );
+        c.assert_untouched();
+        c.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_copier_refuses_a_deployment_of_another_organization() {
+    bounded(async {
+        let c = cp_world("vs_cp_scope", false).await;
+        let owner = c.w.owner().await;
+        let file = c.file(&owner, &body()).await;
+        let row = c.w.row(&ManagedId::parse(&file.id).unwrap()).await;
+        let (source, onto) = {
+            let snapshot = c.w.rig.svc.snapshot.load();
+            (
+                litellm_app::router::deployment_row(&snapshot, row.owner.org, c.away)
+                    .unwrap()
+                    .clone(),
+                litellm_app::router::deployment_row(&snapshot, row.owner.org, c.home)
+                    .unwrap()
+                    .clone(),
+            )
+        };
+        let foreign = litellm_domain::ids::OrgId::new(ulid::Ulid::new());
+        let provider = ProviderResourceRef::new(file.source.clone());
+        let mut private_elsewhere = onto.clone();
+        private_elsewhere.owner_org = Some(foreign);
+        let cases = [
+            (
+                "a private deployment of another org",
+                private_elsewhere,
+                row.owner.org,
+            ),
+            ("a target resolved for another org", onto, foreign),
+        ];
+        for (what, deployment, org) in cases {
+            let from = BindingTarget {
+                deployment: &source,
+                org: row.owner.org,
+            };
+            let to = BindingTarget {
+                deployment: &deployment,
+                org,
+            };
+            let refused = c
+                .endpoint
+                .copy(FileCopy {
+                    row: &row,
+                    source: &from,
+                    file: &provider,
+                    onto: &to,
+                })
+                .await;
+            assert!(
+                matches!(&refused, Err(e) if e.class == UpstreamErrorClass::BadRequest),
+                "{what}: {refused:?}"
+            );
+        }
+        c.assert_untouched();
+        assert!(locked(&c.files.reads).is_empty());
+        c.w.close().await;
     })
     .await;
 }

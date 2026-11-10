@@ -83,24 +83,28 @@ fn connection_lost() -> UpstreamError {
     }
 }
 
-struct Stored {
-    deployment: DeploymentId,
-    bytes: Vec<u8>,
+pub(super) struct Stored {
+    pub(super) deployment: DeploymentId,
+    pub(super) bytes: Vec<u8>,
+    pub(super) purpose: String,
+    pub(super) filename: Option<String>,
+    pub(super) content_type: Option<String>,
 }
 
 /// The files port of one provider: it reads every upload to its end, keeps what it received and
 /// answers reads from it.
-struct UploadFiles {
+pub(super) struct UploadFiles {
     id: &'static str,
-    stored: Mutex<Vec<Stored>>,
-    refuse_create: Mutex<BTreeSet<DeploymentId>>,
-    refuse_content: Mutex<BTreeSet<DeploymentId>>,
-    deleted: Mutex<Vec<(DeploymentId, String)>>,
-    contents: Mutex<BTreeMap<String, Vec<u8>>>,
+    pub(super) stored: Mutex<Vec<Stored>>,
+    pub(super) refuse_create: Mutex<BTreeSet<DeploymentId>>,
+    pub(super) refuse_content: Mutex<BTreeSet<DeploymentId>>,
+    pub(super) deleted: Mutex<Vec<(DeploymentId, String)>>,
+    pub(super) contents: Mutex<BTreeMap<String, Vec<u8>>>,
+    pub(super) reads: Mutex<Vec<(DeploymentId, String)>>,
 }
 
 impl UploadFiles {
-    fn new(id: &'static str) -> Arc<UploadFiles> {
+    pub(super) fn new(id: &'static str) -> Arc<UploadFiles> {
         Arc::new(UploadFiles {
             id,
             stored: Mutex::new(Vec::new()),
@@ -108,6 +112,7 @@ impl UploadFiles {
             refuse_content: Mutex::new(BTreeSet::new()),
             deleted: Mutex::new(Vec::new()),
             contents: Mutex::new(BTreeMap::new()),
+            reads: Mutex::new(Vec::new()),
         })
     }
 
@@ -128,7 +133,7 @@ impl UploadFiles {
         }
     }
 
-    fn received(&self) -> Vec<(DeploymentId, Vec<u8>)> {
+    pub(super) fn received(&self) -> Vec<(DeploymentId, Vec<u8>)> {
         locked(&self.stored)
             .iter()
             .map(|s| (s.deployment, s.bytes.clone()))
@@ -176,6 +181,9 @@ impl FilesProvider for UploadFiles {
             locked(&self.stored).push(Stored {
                 deployment,
                 bytes: bytes.clone(),
+                purpose: fields.purpose.clone(),
+                filename: part.filename.clone(),
+                content_type: part.content_type.clone(),
             });
             Ok(Created {
                 reference: ProviderResourceRef::new(reference.clone()),
@@ -232,6 +240,7 @@ impl FilesProvider for UploadFiles {
         file: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, BoxStream<'static, Result<Bytes, UpstreamError>>> {
         Box::pin(async move {
+            locked(&self.reads).push((d.row.id, file.expose().to_owned()));
             if locked(&self.refuse_content).contains(&d.row.id) {
                 return Err(connection_lost());
             }

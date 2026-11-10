@@ -256,6 +256,34 @@ pub(crate) async fn put_binding_in<'e>(
     .map_err(db)
 }
 
+/// The team deletion event for the active resources of `team` (design §8.18.6.7): each moves to
+/// `deleting` and its provider copies to `deleting`, as `transition` does for a delete. The
+/// provider-side deletion is left to the compensation. Returns the resources moved.
+pub(crate) async fn retire_team_resources(
+    conn: &mut sqlx::PgConnection,
+    team: Uuid,
+) -> Result<u64, sqlx::Error> {
+    let moved = sqlx::query_scalar!(
+        "UPDATE managed_resources
+            SET state = 'deleting', version = version + 1, deleted_at = COALESCE(deleted_at, now())
+          WHERE team_id = $1 AND state = 'active'
+          RETURNING id",
+        team
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "UPDATE managed_resource_bindings
+            SET state = CASE WHEN state = 'active' THEN 'deleting' ELSE 'deleted' END,
+                attempts = 0, updated_at = now()
+          WHERE resource_id = ANY($1) AND state IN ('active', 'creating', 'failed')",
+        &moved[..]
+    )
+    .execute(conn)
+    .await?;
+    Ok(u64::try_from(moved.len()).unwrap_or(u64::MAX))
+}
+
 impl ResourceRepo for PgResourceRepo {
     fn insert(&self, r: NewResource) -> BoxFuture<'_, Result<(), ResourceStoreError>> {
         Box::pin(async move { insert_in(&self.pool, &r, ResourceState::Creating).await })
@@ -414,6 +442,33 @@ impl ResourceRepo for PgResourceRepo {
 
     fn put_binding(&self, b: NewBinding) -> BoxFuture<'_, Result<(), ResourceStoreError>> {
         Box::pin(async move { put_binding_in(&self.pool, &b).await })
+    }
+
+    fn adopt_binding(&self, b: NewBinding) -> BoxFuture<'_, Result<bool, ResourceStoreError>> {
+        Box::pin(async move {
+            let written = sqlx::query!(
+                "INSERT INTO managed_resource_bindings
+                        (resource_id, deployment_id, provider_resource_id_enc, state, last_error)
+                 SELECT r.id, $2::uuid, $3::bytea, $4::text, $5::text
+                   FROM managed_resources r
+                  WHERE r.id = $1 AND r.state = 'active'
+                    FOR SHARE OF r
+                 ON CONFLICT (resource_id, deployment_id) DO UPDATE
+                    SET provider_resource_id_enc = EXCLUDED.provider_resource_id_enc,
+                        state = EXCLUDED.state, last_error = EXCLUDED.last_error,
+                        updated_at = now()
+                  WHERE managed_resource_bindings.state = 'failed'",
+                b.resource.as_str(),
+                ulid_uuid(b.deployment.ulid()),
+                b.provider_ref.as_slice(),
+                b.state.name(),
+                b.last_error
+            )
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+            Ok(written.rows_affected() == 1)
+        })
     }
 
     fn bindings<'a>(
