@@ -374,9 +374,14 @@ fn declared_services_are_part_of_the_spec_hash() {
     assert_eq!(
         SpecService::ALL
             .into_iter()
-            .map(|service| SpecService::of(service.protocol()))
+            .filter_map(|service| service.protocol())
+            .map(SpecService::of)
             .collect::<Vec<_>>(),
-        SpecService::ALL.into_iter().map(Some).collect::<Vec<_>>()
+        SpecService::ALL
+            .into_iter()
+            .filter(|service| service.protocol().is_some())
+            .map(Some)
+            .collect::<Vec<_>>()
     );
     assert!(
         SpecProtocol::ALL
@@ -423,4 +428,112 @@ fn a_chunk_size_is_valid_only_for_a_rerank_metered_in_search_units() {
     ] {
         assert_eq!(errors(&with(misplaced)).len(), 1, "{misplaced}");
     }
+}
+
+const RESOURCE_PATHS: &str = "[endpoint.paths]\nfiles = \"/files\"\nvideos = \"/videos\"";
+
+fn with_resources(extra: &str) -> String {
+    format!("{BASE}{extra}").replace("[endpoint.paths]", RESOURCE_PATHS)
+}
+
+const VIDEO_OK: &str = "\n[services.video_create]\nunits = \"seconds\"\nstatus_map = { done = \"completed\" }\n";
+
+#[test]
+fn files_and_video_services_validate_against_their_own_rules() {
+    assert!(check(&with_resources("\n[services.files]\nunits = \"count\"\n")).is_ok());
+    assert!(check(&with_resources(VIDEO_OK)).is_ok());
+
+    let no_path = with("\n[services.files]\nunits = \"count\"\n");
+    assert_eq!(
+        errors(&no_path),
+        [SpecError::ServiceWithoutPath(SpecService::Files)]
+    );
+    let wrong_units = with_resources("\n[services.files]\nunits = \"seconds\"\n");
+    assert_eq!(errors(&wrong_units).len(), 1);
+    let no_status = with_resources("\n[services.video_create]\nunits = \"seconds\"\n");
+    assert_eq!(
+        errors(&no_status),
+        [SpecError::ServiceStatusMapWithoutCompleted]
+    );
+    let never_completes = with_resources(
+        "\n[services.video_create]\nunits = \"seconds\"\nstatus_map = { boom = \"failed\" }\n",
+    );
+    assert_eq!(
+        errors(&never_completes),
+        [SpecError::ServiceStatusMapWithoutCompleted]
+    );
+    let streams = with_resources(
+        "\n[services.video_create]\nunits = \"seconds\"\nstatus_map = { done = \"completed\" }\nstream = true\n",
+    );
+    assert_eq!(
+        errors(&streams),
+        [SpecError::ServiceNotStreamable(SpecService::VideoCreate)]
+    );
+}
+
+#[test]
+fn a_status_map_belongs_to_video_create_only() {
+    let files = with_resources(
+        "\n[services.files]\nunits = \"count\"\nstatus_map = { done = \"completed\" }\n",
+    );
+    assert_eq!(
+        errors(&files),
+        [SpecError::ServiceStatusMapMisplaced(SpecService::Files)]
+    );
+    let unknown_end = with_resources(
+        "\n[services.video_create]\nunits = \"seconds\"\nstatus_map = { done = \"finished\" }\n",
+    );
+    assert!(matches!(
+        ProviderSpec::from_toml(&unknown_end),
+        Err(SpecError::Parse(_))
+    ));
+}
+
+#[test]
+fn a_content_path_is_an_absolute_path_with_one_id_segment() {
+    let with_path = |path: &str| {
+        with_resources(&format!(
+            "{VIDEO_OK}content_path = \"{path}\"\n"
+        ))
+    };
+    for ok in ["/videos/{id}/content", "/{id}", "/a/b/{id}/c"] {
+        assert!(check(&with_path(ok)).is_ok(), "{ok}");
+    }
+    for bad in [
+        "videos/{id}/content",
+        "/videos/content",
+        "/videos/{id}/{id}",
+        "/videos/{id}/../x",
+        "/videos//{id}",
+        "/videos/{id}?x=1",
+        "/videos/{id}#f",
+        "/vid{id}eos/{id}",
+        "/videos/%2e%2e/{id}",
+        "/videos/{id}/",
+    ] {
+        assert_eq!(
+            errors(&with_path(bad)),
+            [SpecError::ServiceContentPathInvalid(SpecService::VideoCreate)],
+            "{bad}"
+        );
+    }
+    let rerank = with("\n[services.rerank]\nunits = \"search_units\"\ncontent_path = \"/x/{id}\"\n");
+    assert_eq!(
+        errors(&rerank),
+        [SpecError::ServiceContentPathMisplaced(SpecService::Rerank)]
+    );
+}
+
+#[test]
+fn the_resource_fields_are_part_of_the_spec_hash_only_when_declared() {
+    let plain = check(&with_resources(VIDEO_OK)).unwrap();
+    let mapped = check(&with_resources(
+        "\n[services.video_create]\nunits = \"seconds\"\nstatus_map = { done = \"completed\", dead = \"failed\" }\ncontent_path = \"/v/{id}\"\n",
+    ))
+    .unwrap();
+    let canonical = plain.spec().canonical_toml().unwrap();
+    assert!(canonical.contains("status_map"));
+    assert!(!canonical.contains("content_path"));
+    assert!(mapped.spec().canonical_toml().unwrap().contains("content_path"));
+    assert_ne!(plain.hash(), mapped.hash());
 }

@@ -9,7 +9,9 @@ use globset::GlobMatcher;
 use litellm_domain::router::policy::DeploymentParams;
 use litellm_domain::usage::UsageSource;
 use litellm_domain::usage::detail::EndpointFamily;
-use litellm_ports::provider::{Capabilities, DeploymentView, ParamMatrix, Protocol, ProtocolSet};
+use litellm_ports::provider::{
+    Capabilities, DeploymentView, JobTerminal, ParamMatrix, Protocol, ProtocolSet,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -140,6 +142,10 @@ pub struct EndpointPaths {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub videos: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count_tokens: Option<String>,
@@ -173,6 +179,8 @@ impl EndpointPaths {
             ("moderations", &self.moderations),
             ("ocr", &self.ocr),
             ("rerank", &self.rerank),
+            ("files", &self.files),
+            ("videos", &self.videos),
             ("models", &self.models),
             ("count_tokens", &self.count_tokens),
         ]
@@ -193,10 +201,12 @@ pub enum SpecService {
     Rerank,
     Moderations,
     Ocr,
+    Files,
+    VideoCreate,
 }
 
 impl SpecService {
-    pub const ALL: [SpecService; 8] = [
+    pub const ALL: [SpecService; 10] = [
         SpecService::ImagesGenerate,
         SpecService::ImagesEdit,
         SpecService::ImagesVariation,
@@ -205,6 +215,8 @@ impl SpecService {
         SpecService::Rerank,
         SpecService::Moderations,
         SpecService::Ocr,
+        SpecService::Files,
+        SpecService::VideoCreate,
     ];
 
     pub fn name(self) -> &'static str {
@@ -217,6 +229,8 @@ impl SpecService {
             SpecService::Rerank => "rerank",
             SpecService::Moderations => "moderations",
             SpecService::Ocr => "ocr",
+            SpecService::Files => "files",
+            SpecService::VideoCreate => "video_create",
         }
     }
 
@@ -229,11 +243,13 @@ impl SpecService {
             SpecService::Rerank => EndpointFamily::Rerank,
             SpecService::Moderations => EndpointFamily::Moderations,
             SpecService::Ocr => EndpointFamily::Ocr,
+            SpecService::Files => EndpointFamily::Files,
+            SpecService::VideoCreate => EndpointFamily::Video,
         }
     }
 
-    pub fn protocol(self) -> Protocol {
-        match self {
+    pub fn protocol(self) -> Option<Protocol> {
+        Some(match self {
             SpecService::ImagesGenerate => Protocol::ImageGeneration,
             SpecService::ImagesEdit => Protocol::ImageEdit,
             SpecService::ImagesVariation => Protocol::ImageVariation,
@@ -242,13 +258,14 @@ impl SpecService {
             SpecService::Rerank => Protocol::Rerank,
             SpecService::Moderations => Protocol::Moderations,
             SpecService::Ocr => Protocol::Ocr,
-        }
+            SpecService::Files | SpecService::VideoCreate => return None,
+        })
     }
 
     pub fn of(protocol: Protocol) -> Option<SpecService> {
         SpecService::ALL
             .into_iter()
-            .find(|service| service.protocol() == protocol)
+            .find(|service| service.protocol() == Some(protocol))
     }
 
     /// The metering sources a spec may name for this service; each is a quantity the service's
@@ -271,6 +288,8 @@ impl SpecService {
             ],
             SpecService::Moderations => &[ServiceUnits::Tokens],
             SpecService::Ocr => &[ServiceUnits::Pages, ServiceUnits::Credits],
+            SpecService::Files => &[ServiceUnits::Count],
+            SpecService::VideoCreate => &[ServiceUnits::Seconds],
         }
     }
 
@@ -296,6 +315,8 @@ impl SpecService {
             SpecService::Rerank => &paths.rerank,
             SpecService::Moderations => &paths.moderations,
             SpecService::Ocr => &paths.ocr,
+            SpecService::Files => &paths.files,
+            SpecService::VideoCreate => &paths.videos,
         };
         declared.as_deref()
     }
@@ -335,6 +356,32 @@ pub struct ServiceSpec {
     pub native: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub status_map: BTreeMap<String, JobEnd>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_path: Option<String>,
+}
+
+/// How a status literal of an upstream job ends it; a literal the map does not name keeps the job
+/// running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobEnd {
+    Completed,
+    Failed,
+    Expired,
+    Cancelled,
+}
+
+impl JobEnd {
+    pub fn terminal(self) -> JobTerminal {
+        match self {
+            JobEnd::Completed => JobTerminal::Completed,
+            JobEnd::Failed => JobTerminal::Failed,
+            JobEnd::Expired => JobTerminal::Expired,
+            JobEnd::Cancelled => JobTerminal::Cancelled,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1014,7 +1061,7 @@ impl ValidatedSpec {
         self.spec
             .services
             .keys()
-            .map(|service| service.protocol())
+            .filter_map(|service| service.protocol())
             .collect()
     }
 
@@ -1328,6 +1375,16 @@ pub enum SpecError {
     ServiceChunkTokensMisplaced(SpecService),
     #[error("service {0} declares chunk_tokens of zero")]
     ServiceChunkTokensZero(SpecService),
+    #[error("service {0} declares a status_map, which only video_create can")]
+    ServiceStatusMapMisplaced(SpecService),
+    #[error("service video_create declares no status literal that completes a job")]
+    ServiceStatusMapWithoutCompleted,
+    #[error("service {0} declares a content_path, which only files and video_create can")]
+    ServiceContentPathMisplaced(SpecService),
+    #[error(
+        "service {0} declares a content_path that is not an absolute path with one `{{id}}` segment"
+    )]
+    ServiceContentPathInvalid(SpecService),
     #[error("service {0} cannot stream")]
     ServiceNotStreamable(SpecService),
     #[error("service {0} names a native implementation, which only a built-in spec may")]

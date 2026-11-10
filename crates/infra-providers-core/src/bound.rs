@@ -26,7 +26,8 @@ use crate::params::ParamTarget;
 use crate::services::{json_bytes, ocr_annotated};
 use crate::spec::{
     CatalogCap, CostBoundSpec, DefaultOutputCap, FileInput, ImageInput, InputSource, ServerTools,
-    ServiceSpec, ServiceUnits, SpecProtocol, SpecService, ToolSchemaOverhead, ValidatedSpec, model_of,
+    ServiceSpec, ServiceUnits, SpecProtocol, SpecService, ToolSchemaOverhead, ValidatedSpec,
+    model_of,
 };
 
 const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
@@ -238,7 +239,12 @@ impl SpecCostBound {
                 )?;
             }
             (SpecService::Ocr, ServiceUnits::Pages) => {
-                add_bound(&mut usage, &inputs, ServiceUnit::OcrPages, BoundUnit::OcrPages)?;
+                add_bound(
+                    &mut usage,
+                    &inputs,
+                    ServiceUnit::OcrPages,
+                    BoundUnit::OcrPages,
+                )?;
                 if matches!(body, MediaBody::Ocr(call) if ocr_annotated(&call.request)) {
                     add_bound(
                         &mut usage,

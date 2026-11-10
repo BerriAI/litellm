@@ -15,9 +15,9 @@ use crate::params::ParamShape;
 use crate::quirks::QuirkRegistry;
 use crate::services::ServiceRegistry;
 use crate::spec::{
-    AuthKind, Family, InputSource, KnownIds, MESSAGES_CAP, ParamTable, ProviderSpec, RuleOverlap,
-    SCHEMA_VERSION, ServiceUnits, SpecError, SpecProtocol, SpecService, StreamUsage, Trust,
-    UsageSourceSpec, ValidatedSpec, spec_hash,
+    AuthKind, Family, InputSource, JobEnd, KnownIds, MESSAGES_CAP, ParamTable, ProviderSpec,
+    RuleOverlap, SCHEMA_VERSION, ServiceSpec, ServiceUnits, SpecError, SpecProtocol, SpecService,
+    StreamUsage, Trust, UsageSourceSpec, ValidatedSpec, spec_hash,
 };
 
 /// The built-in local-class specs that may reach a private network (§7.4.2, §8.14).
@@ -103,18 +103,72 @@ fn services(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
             });
         }
         match declared.chunk_tokens {
-            Some(_) if service != SpecService::Rerank || declared.units != ServiceUnits::SearchUnits => {
+            Some(_)
+                if service != SpecService::Rerank
+                    || declared.units != ServiceUnits::SearchUnits =>
+            {
                 errors.push(SpecError::ServiceChunkTokensMisplaced(service));
             }
             Some(0) => errors.push(SpecError::ServiceChunkTokensZero(service)),
             _ => {}
         }
+        service_resource_fields(service, declared, errors);
         if declared.stream && !service.streamable() {
             errors.push(SpecError::ServiceNotStreamable(service));
         }
         if declared.native.is_some() && spec.trust != Trust::Builtin {
             errors.push(SpecError::ServiceNativeUntrusted(service));
         }
+    }
+}
+
+const CONTENT_ID: &str = "{id}";
+
+fn content_path_is_valid(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    segments
+        .iter()
+        .filter(|segment| **segment == CONTENT_ID)
+        .count()
+        == 1
+        && segments.iter().all(|segment| {
+            *segment == CONTENT_ID
+                || (!segment.is_empty()
+                    && !matches!(*segment, "." | "..")
+                    && !segment.contains(['{', '}', '?', '#', '%', '\\']))
+        })
+}
+
+fn service_resource_fields(
+    service: SpecService,
+    declared: &ServiceSpec,
+    errors: &mut Vec<SpecError>,
+) {
+    let completes = declared
+        .status_map
+        .values()
+        .any(|end| *end == JobEnd::Completed);
+    match service {
+        SpecService::VideoCreate if !completes => {
+            errors.push(SpecError::ServiceStatusMapWithoutCompleted);
+        }
+        SpecService::VideoCreate => {}
+        _ if !declared.status_map.is_empty() => {
+            errors.push(SpecError::ServiceStatusMapMisplaced(service));
+        }
+        _ => {}
+    }
+    match &declared.content_path {
+        Some(_) if !matches!(service, SpecService::Files | SpecService::VideoCreate) => {
+            errors.push(SpecError::ServiceContentPathMisplaced(service));
+        }
+        Some(path) if !content_path_is_valid(path) => {
+            errors.push(SpecError::ServiceContentPathInvalid(service));
+        }
+        _ => {}
     }
 }
 
