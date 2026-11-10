@@ -15,6 +15,7 @@ pub mod params;
 pub mod quirks;
 pub mod retry_after;
 pub mod send;
+pub mod services;
 pub mod socket;
 pub mod spec;
 pub mod stream;

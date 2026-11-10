@@ -8,6 +8,7 @@ use crate::error::ErrorRule;
 use globset::GlobMatcher;
 use litellm_domain::router::policy::DeploymentParams;
 use litellm_domain::usage::UsageSource;
+use litellm_domain::usage::detail::EndpointFamily;
 use litellm_ports::provider::{Capabilities, DeploymentView, ParamMatrix, Protocol, ProtocolSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -48,6 +49,8 @@ pub struct ProviderSpec {
     pub capabilities: CapabilitiesSpec,
     #[serde(default)]
     pub model_listing: ModelListingSpec,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<SpecService, ServiceSpec>,
 }
 
 impl ProviderSpec {
@@ -127,6 +130,14 @@ pub struct EndpointPaths {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_generations: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_edits: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_variations: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderations: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<String>,
@@ -157,6 +168,10 @@ impl EndpointPaths {
             ("audio_transcriptions", &self.audio_transcriptions),
             ("audio_speech", &self.audio_speech),
             ("image_generations", &self.image_generations),
+            ("image_edits", &self.image_edits),
+            ("image_variations", &self.image_variations),
+            ("moderations", &self.moderations),
+            ("ocr", &self.ocr),
             ("rerank", &self.rerank),
             ("models", &self.models),
             ("count_tokens", &self.count_tokens),
@@ -164,6 +179,160 @@ impl EndpointPaths {
         .into_iter()
         .filter_map(|(name, path)| path.as_deref().map(|path| (name, path)))
     }
+}
+
+/// A call shape beyond the generative protocols that a spec can declare in `[services.*]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecService {
+    ImagesGenerate,
+    ImagesEdit,
+    ImagesVariation,
+    AudioTranscription,
+    AudioSpeech,
+    Rerank,
+    Moderations,
+    Ocr,
+}
+
+impl SpecService {
+    pub const ALL: [SpecService; 8] = [
+        SpecService::ImagesGenerate,
+        SpecService::ImagesEdit,
+        SpecService::ImagesVariation,
+        SpecService::AudioTranscription,
+        SpecService::AudioSpeech,
+        SpecService::Rerank,
+        SpecService::Moderations,
+        SpecService::Ocr,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SpecService::ImagesGenerate => "images_generate",
+            SpecService::ImagesEdit => "images_edit",
+            SpecService::ImagesVariation => "images_variation",
+            SpecService::AudioTranscription => "audio_transcription",
+            SpecService::AudioSpeech => "audio_speech",
+            SpecService::Rerank => "rerank",
+            SpecService::Moderations => "moderations",
+            SpecService::Ocr => "ocr",
+        }
+    }
+
+    pub fn family(self) -> EndpointFamily {
+        match self {
+            SpecService::ImagesGenerate
+            | SpecService::ImagesEdit
+            | SpecService::ImagesVariation => EndpointFamily::Images,
+            SpecService::AudioTranscription | SpecService::AudioSpeech => EndpointFamily::Audio,
+            SpecService::Rerank => EndpointFamily::Rerank,
+            SpecService::Moderations => EndpointFamily::Moderations,
+            SpecService::Ocr => EndpointFamily::Ocr,
+        }
+    }
+
+    pub fn protocol(self) -> Protocol {
+        match self {
+            SpecService::ImagesGenerate => Protocol::ImageGeneration,
+            SpecService::ImagesEdit => Protocol::ImageEdit,
+            SpecService::ImagesVariation => Protocol::ImageVariation,
+            SpecService::AudioTranscription => Protocol::Transcription,
+            SpecService::AudioSpeech => Protocol::Speech,
+            SpecService::Rerank => Protocol::Rerank,
+            SpecService::Moderations => Protocol::Moderations,
+            SpecService::Ocr => Protocol::Ocr,
+        }
+    }
+
+    pub fn of(protocol: Protocol) -> Option<SpecService> {
+        SpecService::ALL
+            .into_iter()
+            .find(|service| service.protocol() == protocol)
+    }
+
+    /// The metering sources a spec may name for this service; each is a quantity the service's
+    /// response (or request) reports and the usage schema can carry.
+    pub fn units(self) -> &'static [ServiceUnits] {
+        match self {
+            SpecService::ImagesGenerate
+            | SpecService::ImagesEdit
+            | SpecService::ImagesVariation => &[ServiceUnits::Count, ServiceUnits::Pixels],
+            SpecService::AudioTranscription => &[ServiceUnits::Seconds, ServiceUnits::Tokens],
+            SpecService::AudioSpeech => &[
+                ServiceUnits::Characters,
+                ServiceUnits::Seconds,
+                ServiceUnits::Tokens,
+            ],
+            SpecService::Rerank => &[
+                ServiceUnits::SearchUnits,
+                ServiceUnits::Queries,
+                ServiceUnits::Tokens,
+            ],
+            SpecService::Moderations => &[ServiceUnits::Tokens],
+            SpecService::Ocr => &[ServiceUnits::Pages, ServiceUnits::Credits],
+        }
+    }
+
+    /// Whether the upstream can answer with a stream.
+    pub fn streamable(self) -> bool {
+        matches!(
+            self,
+            SpecService::ImagesGenerate
+                | SpecService::ImagesEdit
+                | SpecService::AudioTranscription
+                | SpecService::AudioSpeech
+        )
+    }
+
+    /// The path of the service among `paths`, when the spec declares one.
+    pub fn path(self, paths: &EndpointPaths) -> Option<&str> {
+        let declared = match self {
+            SpecService::ImagesGenerate => &paths.image_generations,
+            SpecService::ImagesEdit => &paths.image_edits,
+            SpecService::ImagesVariation => &paths.image_variations,
+            SpecService::AudioTranscription => &paths.audio_transcriptions,
+            SpecService::AudioSpeech => &paths.audio_speech,
+            SpecService::Rerank => &paths.rerank,
+            SpecService::Moderations => &paths.moderations,
+            SpecService::Ocr => &paths.ocr,
+        };
+        declared.as_deref()
+    }
+}
+
+impl fmt::Display for SpecService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The quantity a service is metered in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceUnits {
+    Count,
+    Pixels,
+    Seconds,
+    Characters,
+    Tokens,
+    Queries,
+    SearchUnits,
+    Pages,
+    Credits,
+}
+
+/// One declared service (§7.4.2 `[services.<name>]`). `native` names a compiled-in
+/// implementation for an upstream whose wire format is not OpenAI shaped; without it the shared
+/// OpenAI-shaped implementation serves the call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceSpec {
+    #[serde(default)]
+    pub stream: bool,
+    pub units: ServiceUnits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -838,13 +1007,25 @@ impl ValidatedSpec {
             .collect()
     }
 
-    /// The endpoints of the last model rule matching `model`, else every declared protocol.
+    /// The protocols of the declared services; a model rule does not narrow them.
+    pub fn services(&self) -> ProtocolSet {
+        self.spec
+            .services
+            .keys()
+            .map(|service| service.protocol())
+            .collect()
+    }
+
+    /// The endpoints of the last model rule matching `model`, else every declared protocol, and
+    /// the declared services besides.
     pub fn endpoints_for(&self, model: &str) -> ProtocolSet {
-        self.endpoint_rules
+        let generative = self
+            .endpoint_rules
             .iter()
             .rev()
             .find(|(glob, _)| glob.is_match(model))
-            .map_or_else(|| self.declared(), |(_, endpoints)| *endpoints)
+            .map_or_else(|| self.declared(), |(_, endpoints)| *endpoints);
+        generative.iter().chain(self.services().iter()).collect()
     }
 
     /// The client-facing parameters `model` accepts on `protocol`: the support table plus the
@@ -1133,4 +1314,26 @@ pub enum SpecError {
     // Rule 10: model rules.
     #[error("model rule glob `{0}` does not compile")]
     InvalidGlob(String),
+    // Services.
+    #[error("service {0} declares no path in endpoint.paths and names no native implementation")]
+    ServiceWithoutPath(SpecService),
+    #[error("service {service} cannot be metered in {units:?}")]
+    ServiceUnitsNotMetered {
+        service: SpecService,
+        units: ServiceUnits,
+    },
+    #[error("service {0} cannot stream")]
+    ServiceNotStreamable(SpecService),
+    #[error("service {0} names a native implementation, which only a built-in spec may")]
+    ServiceNativeUntrusted(SpecService),
+    #[error("service {service} names native implementation `{native}`, which is not registered")]
+    ServiceNativeUnregistered {
+        service: SpecService,
+        native: String,
+    },
+    #[error("native implementation `{native}` does not serve {service}")]
+    ServiceNativeMismatch {
+        service: SpecService,
+        native: String,
+    },
 }

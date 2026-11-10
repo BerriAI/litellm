@@ -1,0 +1,387 @@
+//! How a spec declares the call-shape services beyond chat (plan P5 Task 9, design §7.4.2): what
+//! validates, which ports a declared service fills, how it is routed and bounded.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use litellm_domain::cost::bound::Unboundable;
+use litellm_infra_providers_compat::BUILTIN_SPECS;
+use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
+use litellm_infra_providers_compat::quirks::builtin_registry;
+use litellm_infra_providers_compat::services::{ServiceImpl, ServiceRegistry};
+use litellm_infra_providers_compat::spec::{
+    KnownIds, ProviderSpec, SpecError, SpecProtocol, SpecService, ValidatedSpec, spec_hash,
+};
+use litellm_infra_providers_compat::validate::{validate, validate_services};
+use litellm_ports::media::MediaBody;
+use litellm_ports::provider::{
+    CostBoundProvider, FrozenBody, FrozenRequest, Protocol, Provider, ProviderPorts,
+};
+use litellm_protocol::rerank;
+use serde_json::json;
+
+use super::wire::{FixedClock, RealCatalog, Target, http, loopback, price};
+
+const BASE: &str = r#"
+schema_version = 1
+id = "mistral"
+family = "compat_config"
+trust = "unverified"
+
+[endpoint]
+base_url = "https://api.acme.test/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+rerank = "/rerank"
+image_generations = "/images/generations"
+audio_speech = "/audio/speech"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = ["max_tokens", "stream", "stream_options"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[settlement]
+proven_zero = [400, 401, 429]
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = true
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+"#;
+
+const RERANK: &str = "\n[services.rerank]\nunits = \"search_units\"\n";
+
+fn with(extra: &str) -> String {
+    format!("{BASE}{extra}")
+}
+
+fn check(text: &str) -> Result<ValidatedSpec, Vec<SpecError>> {
+    let spec = ProviderSpec::from_toml(text).unwrap();
+    validate(
+        spec,
+        &KnownIds::default(),
+        &["o200k_base"],
+        builtin_registry(),
+    )
+}
+
+fn errors(text: &str) -> Vec<SpecError> {
+    check(text).err().unwrap()
+}
+
+fn deps() -> CompatDeps {
+    CompatDeps {
+        http: http(),
+        global_policy: loopback(),
+        quirks: builtin_registry(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        estimate_margin_permille: 100,
+    }
+}
+
+fn adapter(text: &str) -> CompatAdapter {
+    CompatAdapter::new(deps(), Arc::new(check(text).unwrap())).unwrap()
+}
+
+fn service_ports(ports: &ProviderPorts) -> [bool; 5] {
+    [
+        ports.families.images.is_some(),
+        ports.families.audio.is_some(),
+        ports.families.moderations.is_some(),
+        ports.families.rerank.is_some(),
+        ports.families.ocr.is_some(),
+    ]
+}
+
+#[test]
+fn spec_with_a_rerank_service_exposes_only_the_rerank_port() {
+    let ports = adapter(&with(RERANK)).ports();
+    assert_eq!(service_ports(&ports), [false, false, false, true, false]);
+    assert!(ports.chat.is_some(), "the declared chat protocol stays");
+}
+
+#[test]
+fn each_declared_service_family_fills_its_own_port() {
+    let media = with(
+        "\n[services.images_generate]\nunits = \"count\"\n\n[services.audio_speech]\nunits = \"characters\"\n",
+    );
+    assert_eq!(
+        service_ports(&adapter(&media).ports()),
+        [true, true, false, false, false]
+    );
+    let paths = |name: &str, service: &str, units: &str| {
+        with(&format!("\n[services.{service}]\nunits = \"{units}\"\n")).replace(
+            "[endpoint.paths]",
+            &format!("[endpoint.paths]\n{name} = \"/{name}\""),
+        )
+    };
+    assert_eq!(
+        service_ports(&adapter(&paths("moderations", "moderations", "tokens")).ports()),
+        [false, false, true, false, false]
+    );
+    assert_eq!(
+        service_ports(&adapter(&paths("ocr", "ocr", "pages")).ports()),
+        [false, false, false, false, true]
+    );
+}
+
+#[test]
+fn a_spec_without_services_exposes_no_service_port() {
+    let ports = adapter(BASE).ports();
+    assert_eq!(service_ports(&ports), [false; 5]);
+}
+
+#[test]
+fn service_without_a_resolvable_path_is_rejected() {
+    let moderations = with("\n[services.moderations]\nunits = \"tokens\"\n");
+    assert_eq!(
+        errors(&moderations),
+        [SpecError::ServiceWithoutPath(SpecService::Moderations)]
+    );
+    let native = with("\n[services.moderations]\nunits = \"tokens\"\nnative = \"x\"\n")
+        .replace("trust = \"unverified\"", "trust = \"builtin\"");
+    assert!(check(&native).is_ok());
+}
+
+#[test]
+fn service_units_must_name_a_registered_service_unit() {
+    let seconds = with("\n[services.rerank]\nunits = \"seconds\"\n");
+    assert_eq!(
+        errors(&seconds),
+        [SpecError::ServiceUnitsNotMetered {
+            service: SpecService::Rerank,
+            units: litellm_infra_providers_compat::spec::ServiceUnits::Seconds,
+        }]
+    );
+    let unknown = with("\n[services.rerank]\nunits = \"furlongs\"\n");
+    assert!(matches!(
+        ProviderSpec::from_toml(&unknown),
+        Err(SpecError::Parse(_))
+    ));
+    for ok in [
+        "[services.rerank]\nunits = \"search_units\"",
+        "[services.rerank]\nunits = \"queries\"",
+        "[services.images_generate]\nunits = \"pixels\"",
+        "[services.images_generate]\nunits = \"count\"",
+        "[services.audio_speech]\nunits = \"characters\"",
+    ] {
+        assert!(check(&with(&format!("\n{ok}\n"))).is_ok(), "{ok}");
+    }
+    let pages = with("\n[services.images_generate]\nunits = \"pages\"\n");
+    assert_eq!(errors(&pages).len(), 1);
+}
+
+#[test]
+fn a_service_streams_only_where_its_upstream_can() {
+    let rerank = with("\n[services.rerank]\nunits = \"search_units\"\nstream = true\n");
+    assert_eq!(
+        errors(&rerank),
+        [SpecError::ServiceNotStreamable(SpecService::Rerank)]
+    );
+    let speech = with("\n[services.audio_speech]\nunits = \"characters\"\nstream = true\n");
+    assert!(check(&speech).is_ok());
+}
+
+struct RerankImpl;
+
+impl ServiceImpl for RerankImpl {
+    fn service(&self) -> SpecService {
+        SpecService::Rerank
+    }
+}
+
+static REGISTERED: RerankImpl = RerankImpl;
+
+static REGISTRY: ServiceRegistry = phf::phf_map! {
+    "acme_rerank" => &REGISTERED,
+};
+
+fn native(service: &str, id: &str) -> ProviderSpec {
+    let text = with(&format!(
+        "\n[services.{service}]\nunits = \"{}\"\nnative = \"{id}\"\n",
+        if service == "rerank" {
+            "search_units"
+        } else {
+            "pages"
+        }
+    ))
+    .replace("trust = \"unverified\"", "trust = \"builtin\"")
+    .replace("[endpoint.paths]", "[endpoint.paths]\nocr = \"/ocr\"");
+    ProviderSpec::from_toml(&text).unwrap()
+}
+
+#[test]
+fn native_service_impl_id_must_be_registered() {
+    assert_eq!(
+        validate_services(&native("rerank", "acme_rerank"), &REGISTRY),
+        []
+    );
+    assert_eq!(
+        validate_services(&native("rerank", "nobody"), &REGISTRY),
+        [SpecError::ServiceNativeUnregistered {
+            service: SpecService::Rerank,
+            native: "nobody".to_owned(),
+        }]
+    );
+    assert_eq!(
+        validate_services(&native("ocr", "acme_rerank"), &REGISTRY),
+        [SpecError::ServiceNativeMismatch {
+            service: SpecService::Ocr,
+            native: "acme_rerank".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn a_native_implementation_is_for_built_in_specs_only() {
+    let text = with("\n[services.rerank]\nunits = \"search_units\"\nnative = \"acme_rerank\"\n");
+    assert_eq!(
+        errors(&text),
+        [SpecError::ServiceNativeUntrusted(SpecService::Rerank)]
+    );
+}
+
+fn frozen(body: FrozenBody) -> FrozenRequest {
+    FrozenRequest {
+        body,
+        raw: Bytes::new(),
+        input_tokens: Some(10),
+        n: 1,
+        has_images: false,
+        image_count: 0,
+        tool_schema_bytes: 0,
+        streaming: false,
+    }
+}
+
+#[test]
+fn service_without_evidence_is_unboundable_under_hard_budget() {
+    let adapter = adapter(&with(RERANK));
+    let target = Target::new(
+        "mistral",
+        "https://api.acme.test/v1",
+        "codestral-latest",
+    );
+    let view = target.view();
+    let rerank: rerank::Request = serde_json::from_value(
+        json!({"model": "codestral-latest", "query": "q", "documents": ["a", "b"]}),
+    )
+    .unwrap();
+    let service = adapter.bound(
+        &view,
+        &frozen(FrozenBody::Media(MediaBody::Rerank(rerank))),
+        &price(),
+    );
+    assert_eq!(
+        service.err(),
+        Some(Unboundable {
+            unit: "rerank",
+            reason: "no_evidence"
+        })
+    );
+    let chat = serde_json::from_value(json!({
+        "model": "codestral-latest",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 16
+    }))
+    .unwrap();
+    let bounded = adapter.bound(&view, &frozen(FrozenBody::Chat(chat)), &price());
+    assert!(bounded.is_ok(), "{bounded:?}");
+}
+
+#[test]
+fn unsupported_service_on_a_deployment_is_filtered_by_capability() {
+    let adapter = adapter(&with(RERANK));
+    let target = Target::new("mistral", "https://api.acme.test/v1", "any-model");
+    let native = adapter.capabilities(&target.view()).native;
+    assert!(native.contains(Protocol::Rerank));
+    assert!(native.contains(Protocol::Chat));
+    for absent in [
+        Protocol::ImageGeneration,
+        Protocol::Speech,
+        Protocol::Moderations,
+        Protocol::Ocr,
+    ] {
+        assert!(!native.contains(absent), "{absent:?}");
+    }
+}
+
+#[test]
+fn a_model_rule_narrows_the_protocols_but_not_the_services() {
+    let rules = with(RERANK)
+        + "\n[[protocols.model_rules]]\nmatch = \"narrow-*\"\nendpoints = [\"chat\"]\n";
+    let spec = check(&rules).unwrap();
+    assert!(
+        spec.endpoints_for("narrow-1").contains(Protocol::Rerank),
+        "a rule over the generative protocols must not remove a declared service"
+    );
+    assert!(spec.endpoints_for("narrow-1").contains(Protocol::Chat));
+}
+
+#[test]
+fn existing_builtin_spec_hashes_are_unchanged() {
+    for (id, text) in BUILTIN_SPECS {
+        let spec = ProviderSpec::from_toml(text).unwrap();
+        assert!(spec.services.is_empty(), "{id}");
+        let canonical = spec.canonical_toml().unwrap();
+        assert!(
+            !canonical.contains("services"),
+            "{id}: a spec without services must serialize as before"
+        );
+        assert!(
+            !canonical.contains("image_edits")
+                && !canonical.contains("moderations =")
+                && !canonical.contains("ocr ="),
+            "{id}"
+        );
+        let reparsed = ProviderSpec::from_toml(&canonical).unwrap();
+        assert_eq!(
+            spec_hash(&reparsed.canonical_toml().unwrap()),
+            spec_hash(&canonical),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn declared_services_are_part_of_the_spec_hash() {
+    let plain = check(BASE).unwrap();
+    let served = check(&with(RERANK)).unwrap();
+    assert_ne!(plain.hash(), served.hash());
+    assert!(
+        served
+            .spec()
+            .canonical_toml()
+            .unwrap()
+            .contains("[services.rerank]")
+    );
+    assert_eq!(
+        SpecService::ALL
+            .into_iter()
+            .map(|service| SpecService::of(service.protocol()))
+            .collect::<Vec<_>>(),
+        SpecService::ALL.into_iter().map(Some).collect::<Vec<_>>()
+    );
+    assert!(
+        SpecProtocol::ALL
+            .iter()
+            .all(|p| SpecService::of(p.protocol()).is_none())
+    );
+}
