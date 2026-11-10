@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "CREATE TRIGGER refuse_completion BEFORE UPDATE ON deferred_effects\n               FOR EACH ROW EXECUTE FUNCTION refuse_completion()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "394004de538fc28fc4a62948ff0f86afe337d4afb18c0f6ef1054d10b6fc6ee4"
+}
