@@ -56,6 +56,7 @@ use litellm_app::resources::{
 use litellm_app::responses::ResponseStore;
 use litellm_app::responses::background::{BackgroundRegistry, listen_for_cancels};
 use litellm_app::responses::cleanup::{DEFAULT_CLEANUP_BATCH, ResponsesCleanup};
+use litellm_app::secrets::shred::DekCryptoShred;
 use litellm_app::session::{AuditSink, SessionConfig};
 use litellm_app::uploads::BodyLimits;
 use litellm_domain::cost::meter::Meter;
@@ -79,6 +80,7 @@ use litellm_infra_postgres::passthrough::PgPassthroughRepo;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::resources::PgResourceRepo;
 use litellm_infra_postgres::responses::{PgCancelSubscription, PgResponseRepo};
+use litellm_infra_postgres::team_deks::PgDekShredRepo;
 use litellm_infra_redis::RedisLimiter;
 use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_ports::async_jobs::{AsyncJobRepo, JobMetrics};
@@ -99,6 +101,8 @@ const MANAGEMENT_BUDGET: Duration = Duration::from_secs(120);
 const CANCEL_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
 /// Names the dedicated connection that listens for the cancellation of background Responses.
 const CANCEL_APPLICATION: &str = "litellm_cancel";
+/// Teams a crypto-shred pass reads per page.
+const DEK_SHRED_BATCH: u32 = 100;
 
 /// Why the P4 services cannot be assembled.
 #[derive(Debug, thiserror::Error)]
@@ -165,7 +169,8 @@ pub(crate) fn recovery_hooks(
     ))]
 }
 
-/// The leader jobs of the families: the cleanup of stored Responses and the daily storage meter.
+/// The leader jobs of the families: the cleanup of stored Responses, the daily storage meter and
+/// the deferred crypto-shred of deleted teams.
 pub(crate) fn leader_jobs(
     cfg: &BootstrapConfig,
     pools: &PgPools,
@@ -189,7 +194,11 @@ pub(crate) fn leader_jobs(
         snapshot.clone(),
         SystemClock,
     );
-    vec![Box::new(cleanup), Box::new(meter)]
+    let shred = DekCryptoShred {
+        repo: PgDekShredRepo::new(pools),
+        batch: DEK_SHRED_BATCH,
+    };
+    vec![Box::new(cleanup), Box::new(meter), Box::new(shred)]
 }
 
 /// The size of a stored resource as the gateway recorded it. The provider's own report of a

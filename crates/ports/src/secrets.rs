@@ -233,6 +233,9 @@ pub enum TeamDekError {
     /// initialized); nothing was written (D42). The caller retries after its snapshot reloads.
     #[error("team data key is not wrapped by the active kek")]
     StaleKek,
+    /// The team is deleted (or its key was shredded): a deleted team gets no new data key.
+    #[error("team is deleted, no data key is created for it")]
+    TeamDeleted,
     #[error("team data key could not be created: {0}")]
     Envelope(#[from] EnvelopeError),
     #[error("database error: {0}")]
@@ -456,4 +459,51 @@ pub trait WrappedDekRepo: Send + Sync {
         new_kek: &KekId,
         new_wrapped: &[u8],
     ) -> impl Future<Output = Result<bool, DekRepoError>> + Send;
+}
+
+/// Why a team's data key was not destroyed in one pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShredBlock {
+    /// The team row is locked by a concurrent writer (a cascade, an admission, a resource
+    /// write); the next pass retries.
+    Busy,
+    /// The team is not deleted, so its data key is still in use.
+    TeamLive,
+    /// `reserved`, `dispatched`, `async_pending` or `uncertain` billing operations of the team.
+    OpenOperations(u64),
+    /// Managed resources of the team that are neither `deleted` nor `orphaned`.
+    ResourcesRemain(u64),
+}
+
+/// What one shred attempt did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShredOutcome {
+    /// The data key is destroyed and the effect completed, in one transaction.
+    Shredded,
+    /// The effect was completed by an earlier pass; nothing changed.
+    AlreadyDone,
+    Blocked(ShredBlock),
+}
+
+/// The deferred crypto-shred of the data keys of deleted teams (design §6.1, §8.16).
+pub trait DekShredRepo: Send + Sync {
+    /// Up to `limit` teams with a pending shred effect whose id is above `after`, in id order.
+    /// Fenced.
+    fn pending(
+        &self,
+        lease: &LeaderLease,
+        after: Option<TeamId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<TeamId>, DekRepoError>> + Send;
+
+    /// Destroys the data key of `team` and completes its effect in one transaction, when the
+    /// team is deleted, has no open billing operation and every managed resource of it is
+    /// `deleted` or `orphaned`. All of it is checked under the team row's `FOR UPDATE` lock, so
+    /// a concurrent writer of the team either committed before the check (and blocks the shred)
+    /// or waits for the shred and finds the team deleted. Irreversible. Fenced.
+    fn shred(
+        &self,
+        lease: &LeaderLease,
+        team: TeamId,
+    ) -> impl Future<Output = Result<ShredOutcome, DekRepoError>> + Send;
 }

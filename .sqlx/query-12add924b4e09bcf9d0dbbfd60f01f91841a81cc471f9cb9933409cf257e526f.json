@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deferred_effects (kind, team_id) VALUES ('dek_crypto_shred', $1)\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "12add924b4e09bcf9d0dbbfd60f01f91841a81cc471f9cb9933409cf257e526f"
+}

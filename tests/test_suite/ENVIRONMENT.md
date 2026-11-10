@@ -73,7 +73,7 @@ The shared server has the default `max_connections = 100` and other projects use
   That is about 6 connections per test, plus one LISTEN and one lock connection. Server subprocess test configs use the same small
   `[postgres.pools]` values.
 - These groups run mutually exclusive via `#[serial_test::serial(pg_heavy)]`: `server::*`,
-  `app::config_reload::*`, `app::scheduler::*`, `app::kek_rotation::*`,
+  `app::config_reload::*`, `app::scheduler::*`, `app::kek_rotation::*`, `app::dek_shred::*`,
   `app::catalog_refresh::*`, `infra_postgres::jobs::*`. All other PG tests run in parallel.
 - On `too many clients`, rerun with `RUST_TEST_THREADS=4`.
 
