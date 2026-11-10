@@ -332,6 +332,20 @@
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite infra_providers::p5_services infra_providers::spec infra_providers::compat`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(compat): declare call-shape services in provider specs`。
 
+### Task 9a-bis: infra-http 流式请求体（用户裁定 2026-11-10，9b 的前置）
+
+**Files:**
+- Create: `crates/infra-http/src/upload.rs`
+- Modify: `crates/infra-http/src/{client.rs, lib.rs}`、`crates/infra-providers-core/src/{transport.rs, form.rs, adapter.rs, services.rs}`
+- Test: `tests/test_suite/suite/infra_http/upload.rs`
+
+**Interfaces:**
+- Produces（**新增**）：`infra_http::UploadBody::new(source, max, cancel)`（`http_body::Body`，分块，不整体缓冲，超过 `max` 字节即失败，`cancel` 取消即中断），`OutboundClient::send_stream(http::Request<UploadBody>)`（与 `send` 同一 URL 策略与 origin 绑定，不跟随重定向；超限返回 `HttpError::BodyTooLarge`，取消返回 `HttpError::Transport`）。`core::transport::Outgoing`（`Buffered | Streamed`），`Transport::send` 接受 `impl Into<Outgoing>`，既有调用点不变；流式超限映射为 `BadRequest` 且 `sent = true`（上游已见到部分字节）。`Form::finish_streaming(files, allowed)` 把文本字段与各文件 part 串成一个流，不读入内存。
+- [ ] **Step 1: 写失败测试**：`a_large_upload_streams_with_bounded_buffering`（慢读上游，在途字节峰值有界）、`an_upload_over_its_cap_aborts_the_upstream_request`、`a_cancelled_upload_cuts_the_upstream_request`。
+- [ ] **Step 2: 实现。**
+- [ ] **Step 3: 过滤测试** `cargo test --profile release-fast --test test_suite infra_http::upload`，期望 PASS。
+- [ ] **Step 4: 提交** `feat(http): stream request bodies through the outbound client`。
+
 ### Task 9b: spec 引擎一续：images 与 audio 的通用 OpenAI 形实现（含 multipart 与 usage 单位来源）
 
 **Files:**
@@ -1098,6 +1112,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | §7.3.1 盘点口径 | 215 个 provider 与 17 个非 provider | 7（台账 215 行）、附录 B、44 |
 | §7.3.2 家族与判定规则 | 五个家族的实现方式 | 纯配置 24 至 29，有差异 30 至 33，原生 34、35，云鉴权 36、37，媒体与工具类 38 至 43 |
 | §7.3.3 原生端点与桥接区分、`extra_endpoints` | 显式声明端点、价格校验 | 9、10（spec 声明），11（`check_extra_endpoints`） |
+| §8.14 出站客户端的流式请求体（用户裁定 2026-11-10） | 大上传不整体缓冲，流式超限中止上游请求，取消传播 | 9a-bis（9b 的 images edit、variation 与 transcription 使用） |
 | §7.3.4 变体与别名 | 别名表，变体表达为 `protocol` | 13，24、26、28、35、36、37（变体行） |
 | §7.3.5 非常规鉴权的凭证类型 | `oauth_device`、`oauth_client_credentials`、`ibm_iam`、`oci_api_key`、`gdch_service_account`、`workload_identity` | 8（分发）、14、15、16 |
 | §7.3.6 不适用部分 | vllm 进程内、petals 库模式、custom、deprecated_providers | 31（vllm）、34（petals）、44（A.1 回写） |
