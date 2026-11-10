@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::http_bridge::Bridge;
-use crate::jwks::{Jws, KeySet};
+use litellm_util::jws::{Jws, KeySet};
 use crate::jwks_cache::{CachePolicy, JwksCache, KeysError};
 
 const RANDOM_BYTES: usize = 32;

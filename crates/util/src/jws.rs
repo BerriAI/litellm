@@ -1,8 +1,10 @@
-//! JSON Web Keys and compact JWS verification (RFC 7515, RFC 7517, RFC 8037).
+//! JSON Web Keys and compact JWS signing and verification (RFC 7515, RFC 7517, RFC 8037), the one
+//! JWS implementation of the workspace.
 //!
 //! The algorithm comes from the header but is only ever one of [`Algorithm`]: `none` and the HMAC
 //! family are not on the list, so a token cannot talk the verifier into using a public key as a
 //! shared secret. A key is used for the algorithm family its type allows and for nothing else.
+//! Signing takes no algorithm name: the key family decides it.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -10,19 +12,19 @@ use rsa::BigUint;
 use rsa::RsaPublicKey;
 use rsa::pkcs1v15;
 use rsa::pss;
-use rsa::signature::Verifier;
+use rsa::signature::{SignatureEncoding, Signer, Verifier};
 use rsa::traits::PublicKeyParts;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Sha256, Sha384, Sha512};
 
-const MAX_TOKEN_BYTES: usize = 16 * 1024;
+pub const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const MIN_RSA_BITS: usize = 2048;
 const MAX_KEYS: usize = 50;
 
 /// The signature algorithms an id token may use (design §8.21.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Algorithm {
+pub enum Algorithm {
     Rs256,
     Rs384,
     Rs512,
@@ -33,7 +35,7 @@ pub(crate) enum Algorithm {
 }
 
 impl Algorithm {
-    fn parse(name: &str) -> Option<Algorithm> {
+    pub fn parse(name: &str) -> Option<Algorithm> {
         match name {
             "RS256" => Some(Algorithm::Rs256),
             "RS384" => Some(Algorithm::Rs384),
@@ -46,7 +48,7 @@ impl Algorithm {
         }
     }
 
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Algorithm::Rs256 => "RS256",
             Algorithm::Rs384 => "RS384",
@@ -77,7 +79,7 @@ enum KeyMaterial {
 }
 
 /// One verification key of a JWK Set.
-pub(crate) struct Jwk {
+pub struct Jwk {
     kid: Option<String>,
     alg: Option<String>,
     material: KeyMaterial,
@@ -198,13 +200,13 @@ impl Jwk {
 }
 
 /// The verification keys of a JWK Set document.
-pub(crate) struct KeySet {
+pub struct KeySet {
     keys: Vec<Jwk>,
 }
 
 impl KeySet {
     /// The usable keys of `document`; `None` when it is not a JWK Set or holds no usable key.
-    pub(crate) fn parse(document: &[u8]) -> Option<KeySet> {
+    pub fn parse(document: &[u8]) -> Option<KeySet> {
         #[derive(Deserialize)]
         struct Document {
             keys: Vec<Value>,
@@ -228,7 +230,7 @@ impl KeySet {
     }
 
     /// Whether some key of the set carries `kid` and may verify `alg`.
-    pub(crate) fn has_key_for(&self, alg: Algorithm, kid: Option<&str>) -> bool {
+    pub fn has_key_for(&self, alg: Algorithm, kid: Option<&str>) -> bool {
         self.candidates(alg, kid).next().is_some()
     }
 
@@ -240,14 +242,14 @@ impl KeySet {
 
 /// Why a compact JWS was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum JwsError {
+pub enum JwsError {
     Malformed,
     Algorithm,
     Signature,
 }
 
 impl JwsError {
-    pub(crate) fn reason(self) -> &'static str {
+    pub fn reason(self) -> &'static str {
         match self {
             JwsError::Malformed => "malformed",
             JwsError::Algorithm => "alg",
@@ -257,16 +259,16 @@ impl JwsError {
 }
 
 /// A compact JWS whose header and payload parsed but whose signature is not checked yet.
-pub(crate) struct Jws {
-    pub(crate) alg: Algorithm,
-    pub(crate) kid: Option<String>,
-    pub(crate) claims: Map<String, Value>,
+pub struct Jws {
+    pub alg: Algorithm,
+    pub kid: Option<String>,
+    pub claims: Map<String, Value>,
     signing_input: String,
     signature: Vec<u8>,
 }
 
 /// The payload of a compact JWS as a JSON object, nothing else checked.
-pub(crate) fn unverified_payload(token: &str) -> Option<Map<String, Value>> {
+pub fn unverified_payload(token: &str) -> Option<Map<String, Value>> {
     if token.len() > MAX_TOKEN_BYTES {
         return None;
     }
@@ -282,7 +284,7 @@ pub(crate) fn unverified_payload(token: &str) -> Option<Map<String, Value>> {
 impl Jws {
     /// Splits and decodes `token`. A header with `crit`, or without an algorithm on the list,
     /// is refused here.
-    pub(crate) fn parse(token: &str) -> Result<Jws, JwsError> {
+    pub fn parse(token: &str) -> Result<Jws, JwsError> {
         if token.len() > MAX_TOKEN_BYTES {
             return Err(JwsError::Malformed);
         }
@@ -325,7 +327,7 @@ impl Jws {
     }
 
     /// Checks the signature against `keys`.
-    pub(crate) fn verify(&self, keys: &KeySet) -> Result<(), JwsError> {
+    pub fn verify(&self, keys: &KeySet) -> Result<(), JwsError> {
         if keys.verify(
             self.alg,
             self.kid.as_deref(),
@@ -337,4 +339,79 @@ impl Jws {
             Err(JwsError::Signature)
         }
     }
+}
+
+/// A private signing key. The family decides the algorithm: Ed25519 signs `EdDSA`, P-256 signs
+/// `ES256`, RSA signs `RS256`.
+pub enum SigningKey {
+    Ed25519(ed25519_dalek::SigningKey),
+    P256(p256::ecdsa::SigningKey),
+    Rsa(rsa::RsaPrivateKey),
+}
+
+impl std::fmt::Debug for SigningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SigningKey(..)")
+    }
+}
+
+impl SigningKey {
+    pub fn algorithm(&self) -> Algorithm {
+        match self {
+            SigningKey::Ed25519(_) => Algorithm::EdDsa,
+            SigningKey::P256(_) => Algorithm::Es256,
+            SigningKey::Rsa(_) => Algorithm::Rs256,
+        }
+    }
+}
+
+/// Why a token could not be signed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignError {
+    WeakKey,
+    Encoding,
+}
+
+/// A compact JWS over `claims`. The header holds `alg` (from the key family), `typ` and `kid`
+/// only. An RSA key below 2048 bits is refused.
+pub fn sign_compact(
+    key: &SigningKey,
+    kid: Option<&str>,
+    claims: &Map<String, Value>,
+) -> Result<String, SignError> {
+    if let SigningKey::Rsa(rsa_key) = key
+        && rsa::traits::PublicKeyParts::n(rsa_key).bits() < MIN_RSA_BITS
+    {
+        return Err(SignError::WeakKey);
+    }
+    let mut header = Map::new();
+    header.insert(
+        "alg".to_owned(),
+        Value::String(key.algorithm().name().to_owned()),
+    );
+    header.insert("typ".to_owned(), Value::String("JWT".to_owned()));
+    if let Some(kid) = kid {
+        header.insert("kid".to_owned(), Value::String(kid.to_owned()));
+    }
+    let encode = |value: &Map<String, Value>| {
+        serde_json::to_vec(value)
+            .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+            .map_err(|_| SignError::Encoding)
+    };
+    let signing_input = format!("{}.{}", encode(&header)?, encode(claims)?);
+    let signature = match key {
+        SigningKey::Ed25519(key) => key.sign(signing_input.as_bytes()).to_bytes().to_vec(),
+        SigningKey::P256(key) => {
+            let signature: p256::ecdsa::Signature = key.sign(signing_input.as_bytes());
+            signature.to_bytes().to_vec()
+        }
+        SigningKey::Rsa(key) => pkcs1v15::SigningKey::<Sha256>::new(key.clone())
+            .try_sign(signing_input.as_bytes())
+            .map_err(|_| SignError::Encoding)?
+            .to_vec(),
+    };
+    Ok(format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(signature)
+    ))
 }

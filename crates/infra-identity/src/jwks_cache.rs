@@ -1,5 +1,5 @@
 //! The fetch and cache side of JWK Sets, shared by the OpenID Connect client and the API JWT
-//! verifier (design §8.21.8). Parsing and signature checks stay in [`crate::jwks`]; this module
+//! verifier (design §8.21.8). Parsing and signature checks stay in [`litellm_util::jws`]; this module
 //! only decides when a set is fetched and which copy a verification may use.
 //!
 //! A copy is fresh for `ttl`. A key id the fresh copy lacks, or a copy past `ttl`, asks for a new
@@ -16,7 +16,7 @@ use tracing::Instrument;
 use url::Url;
 
 use crate::http_bridge::{Bridge, BridgeError};
-use crate::jwks::{Algorithm, KeySet};
+use litellm_util::jws::{Algorithm, KeySet};
 
 const CACHE_CAPACITY: u64 = 1024;
 
