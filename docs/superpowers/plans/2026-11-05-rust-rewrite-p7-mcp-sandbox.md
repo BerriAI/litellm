@@ -1421,3 +1421,23 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | 次要 | `sha2` 带 `oid`、`enforce_cap` 回填、Task 7 命名裁定同义反复、kek.rs 行号、授权服务器标题编号、缺失的类型定义、trackc 措辞 | 全部已改：`sha2` 带 `oid`；`enforce_cap` 补回填与指标告警及测试；命名裁定改为"原名 `SessionRecord`、`Scope`"并说明与 `ports::sessions::SessionRecord` 区分；kek.rs 核对结果为 194 `EXISTS`、246 `UNION ALL`、298 `UPDATE team_deks`（CAS 更新，不是 UNION）、322 `UNION`，已按真实结构改写；授权服务器标题理顺为一至六；Task 7 补 `StoredOrgDek`、`OrgDekError`（与 `StoredTeamDek`、`TeamDekError` 同构，Step 1 读后照抄）、`IdClaims`、`VerifyError`、`SignError`、`AccessClaims`、`CapOutcome`、`Lease`、`StreamClaim`、`SessionSummary`、`ReplayStream`、`Page`、`SessionId` 的字段；trackc 工作区核对为干净、SAML 已提交为 4 个提交，"进行中、未提交"的措辞已改为"已提交，按 Task 0 重核" |
 
 本轮后任务共 52 个（51 加 12b），开放决策 13 个，计划裁定 D1 到 D18。
+
+---
+
+## P7 入口核对总结（Task 0，2026-11-10，track A 含 C 合并 85c8b72e43，未编译）
+
+结论：带条件通过，Task 1 至 9 与 7b 可开工，Task 10 起另有门（见下）。
+
+| 核对项 | 结果 |
+|---|---|
+| P6 现状 | track A 已含 `IdentityDirectory`、`ApiAuthenticator`、`ApiAuthentication`、`Gate`、`FlowStore`、`ReplayGuard`、`Sessions`、`JwksSource`、`VerifiedJwt`、`jwks.rs`、`introspection.rs`、`api-http` 的 `session.rs`、`auth_v1.rs`、`scim.rs`、`onboarding.rs`、`admin/`。修订时"Task 23、28 未落地"已过期，7b 的开工门（P6 Task 21、23 对 `jwks.rs` 的修改已合入）满足，Task 18b、25b 的 P6 Task 23 前置满足 |
+| rmcp 3.8.0 特性 | `server`、`client`、`transport-streamable-http-server`、`transport-streamable-http-client`、`elicitation` 均存在；`auth` 依赖 `oauth2` 与 reqwest，`transport-streamable-http-client-reqwest` 依赖 reqwest，D8 不开它们的理由成立；`auth-client-credentials-jwt` 依赖 `jsonwebtoken`，同样不开 |
+| `StreamableHttpClient` | trait 在 `streamable_http_client.rs`，方法 `post_message`、`delete_session`、`get_stream`（另有 `*_with_max_sse_event_size` 变体），`StreamableHttpPostResponse::{Accepted, Json, Sse}` 与计划描述一致 |
+| `ProtocolVersion` 常量 | **与计划修订时不同**：`model.rs` 含 `V_2026_07_28`、`V_2025_11_25`、`V_2025_06_18`、`V_2025_03_26`、`V_2024_11_05` 五个，`LATEST = V_2026_07_28`。Task 41 不再需要为 `2025-03-26` 与 `2025-06-18` 用原始 HTTP 驱动，可直接用常量 |
+| `InputRequiredResult` | 存在于 `src/model/mrtr.rs`（不在 `model.rs`），Task 21、23b 的引用以该路径为准 |
+| adr_008 三处行为 | `resume` 忽略会话 id、`{sid}:common` 流 id、`close_session` 不删存储项，在 adr_008 中有记录，Task 10 升级复核时按 adr 行号重核（本次只核对 adr 文字，未逐行比对 rmcp 行号） |
+| 依赖白名单 | `xtask/src/deps.rs` 以 `INFRA_SHARED = ["http", "cloud-auth", "secrets"]` 判定，D1 成立；`Cargo.lock` 中 `jsonwebtoken` 为 0 处，D16 成立 |
+| 既有符号 | 存在：`McpSessionState`（`domain/src/state/mcp_session.rs`）、`McpServerId`、`McpToolId`、`ResourceKind::McpServer`、`ScopeKind::McpServer`、`UsageDetail::Tool`、`SettlementContract::PriceContract`、`KeyScope::Mcp`、`Action::Mcp`、`AdminResource::McpServers`、`FeatureId::{McpIdpTokenExchange, AdminMcp}`、`CredentialKind::ALL`（16 项）、`SubkeyPurpose::{McpCursor, BridgeEnvelope}`、`TeamDekRepo`、`WrappedDekRepo`、`FlowStore`、`ReplayGuard`、`RedisClient::eval`、`KeySpace::scoped`、`RedisFlowStore`、`HttpClients`、`UrlPolicy`、`AdmissionService`、`Sessions`、`P2_NAMES`、`domain::net::is_internal_ip` |
+| 需 Task 2 与 6 新建 | `OAuthClientId`、`OAuthGrantId`、`McpToolsetId`、`McpStdioSpecId`（`ids.rs` 无 oauth 相关 id）、`SubkeyPurpose::McpContinuation` 与 `McpProxyToolId`（Task 7）、`DekRowId::OrgDek`（Task 1） |
+| 仍依赖其他阶段 | P4 Task 7、23、27（tool bridge，Task 37）按 P4 在 track A 的落地情况在 Task 37 开工时重核；`AdminError`、`IfMatch` 在 `api-http/src/admin/` 的可用性在 Task 30 开工时重核 |
+| 编译与环境 | 磁盘 87%（门槛 90%），本任务不编译 |
