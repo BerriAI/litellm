@@ -29,7 +29,7 @@ const MAX_ROWS_PER_FILE: usize = 10_000;
 const MAX_BYTES_PER_FILE: usize = 2 * 1024 * 1024;
 const CURRENCY: &str = "USD";
 
-const SUPPORTED: [&str; 14] = [
+const SUPPORTED: [&str; 15] = [
     "ChargeCategory",
     "ChargePeriodStart",
     "ChargePeriodEnd",
@@ -41,6 +41,7 @@ const SUPPORTED: [&str; 14] = [
     "ServiceCategory",
     "BillingCurrency",
     "BillingAccountId",
+    "SubAccountId",
     "ChargeDescription",
     "ResourceId",
     "ResourceType",

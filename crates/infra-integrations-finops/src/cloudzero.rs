@@ -83,9 +83,13 @@ fn record(row: &FocusRow) -> Value {
     put("usage/units", "tokens".to_owned());
     put("resource/service", row.service_name.clone());
     put("resource/account", row.billing_account_id.clone());
+    put("action/operation", row.sub_account_id.clone());
     put("resource/usage_family", row.provider_name.clone());
     put("lineitem/type", "Usage".to_owned());
     put("resource/tag:provider", row.provider_name.clone());
+    if !row.sub_account_id.is_empty() {
+        put("resource/tag:team_id", row.sub_account_id.clone());
+    }
     put("resource/tag:prompt_tokens", row.input_tokens.to_string());
     put(
         "resource/tag:completion_tokens",

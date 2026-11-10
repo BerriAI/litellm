@@ -3,7 +3,7 @@
 //! fence, so a deposed leader writes nothing, and `(integration_id, window_start)` is the
 //! idempotency key: a window is done once, or taken again only to refresh the open day.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
 use futures_util::future::BoxFuture;
@@ -150,9 +150,9 @@ impl PgExports {
         window: DayWindow,
         orgs: Option<&BTreeSet<OrgId>>,
     ) -> Result<Vec<ExportRow>, ExportStoreError> {
-        let scope_ids: Option<Vec<String>> =
+        let org_ids: Option<Vec<String>> =
             orgs.map(|orgs| orgs.iter().map(|org| org.ulid().to_string()).collect());
-        let rows = sqlx::query!(
+        let org_rows = sqlx::query!(
             r#"SELECT scope_id, period_start::text AS "day!", resource_kind, resource_id, provider,
                       cost, metered_only_cost, input_tokens, output_tokens, cache_read_tokens,
                       cache_write_tokens, requests
@@ -160,61 +160,193 @@ impl PgExports {
                 WHERE scope_type = 'org' AND period_type = 'day'
                   AND period_start = ((timestamptz 'epoch' + $1::bigint * interval '1 microsecond')
                                       AT TIME ZONE 'UTC')::date
-                  AND ($2::text[] IS NULL OR scope_id = ANY($2))
-                ORDER BY scope_id, resource_kind, resource_id, provider"#,
+                  AND ($2::text[] IS NULL OR scope_id = ANY($2))"#,
             ts_to_micros(window.start),
-            scope_ids.as_deref(),
+            org_ids.as_deref(),
         )
         .fetch_all(&self.pool)
         .await
         .map_err(db)?;
-        Ok(rows
+        let team_rows = sqlx::query!(
+            r#"SELECT scope_id, period_start::text AS "day!", resource_kind, resource_id, provider,
+                      cost, metered_only_cost, input_tokens, output_tokens, cache_read_tokens,
+                      cache_write_tokens, requests
+                 FROM spend_rollups
+                WHERE scope_type = 'org_team' AND period_type = 'day'
+                  AND period_start = ((timestamptz 'epoch' + $1::bigint * interval '1 microsecond')
+                                      AT TIME ZONE 'UTC')::date
+                  AND ($2::text[] IS NULL OR split_part(scope_id, ':', 1) = ANY($2))"#,
+            ts_to_micros(window.start),
+            org_ids.as_deref(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        let mut remainder: BTreeMap<RowKey, Measures> = org_rows
             .into_iter()
             .map(|row| {
-                let cost: Decimal = row.cost;
-                let metered: Decimal = row.metered_only_cost;
-                ExportRow {
-                    event_id: row_id(
+                (
+                    RowKey::new(
                         &row.scope_id,
+                        "",
                         &row.day,
                         &row.resource_kind,
                         row.resource_id,
                         &row.provider,
                     ),
-                    at: window.start,
-                    values: json!({
-                        "org_id": row.scope_id,
-                        "day": row.day,
-                        "resource_kind": row.resource_kind,
-                        "resource_id": row.resource_id.to_string(),
-                        "provider": row.provider,
-                        "cost": cost.to_string(),
-                        "metered_only_cost": metered.to_string(),
-                        "input_tokens": row.input_tokens,
-                        "output_tokens": row.output_tokens,
-                        "cache_read_tokens": row.cache_read_tokens,
-                        "cache_write_tokens": row.cache_write_tokens,
-                        "requests": row.requests,
-                    }),
-                }
+                    Measures {
+                        cost: row.cost,
+                        metered: row.metered_only_cost,
+                        input: row.input_tokens,
+                        output: row.output_tokens,
+                        cache_read: row.cache_read_tokens,
+                        cache_write: row.cache_write_tokens,
+                        requests: row.requests,
+                    },
+                )
+            })
+            .collect();
+        let mut exported: BTreeMap<RowKey, Measures> = BTreeMap::new();
+        for row in team_rows {
+            let Some((org, team)) = row.scope_id.split_once(':') else {
+                return Err(db("an org_team rollup row has no team in its scope id"));
+            };
+            let own = Measures {
+                cost: row.cost,
+                metered: row.metered_only_cost,
+                input: row.input_tokens,
+                output: row.output_tokens,
+                cache_read: row.cache_read_tokens,
+                cache_write: row.cache_write_tokens,
+                requests: row.requests,
+            };
+            let org_key = RowKey::new(
+                org,
+                "",
+                &row.day,
+                &row.resource_kind,
+                row.resource_id,
+                &row.provider,
+            );
+            if let Some(whole) = remainder.get_mut(&org_key) {
+                whole.take(&own);
+            }
+            exported.insert(
+                RowKey::new(
+                    org,
+                    team,
+                    &row.day,
+                    &row.resource_kind,
+                    row.resource_id,
+                    &row.provider,
+                ),
+                own,
+            );
+        }
+        exported.extend(remainder.into_iter().filter(|(_, left)| !left.is_zero()));
+        Ok(exported
+            .into_iter()
+            .map(|(key, m)| ExportRow {
+                event_id: key.id(),
+                at: window.start,
+                values: json!({
+                    "org_id": key.org,
+                    "team_id": key.team,
+                    "day": key.day,
+                    "resource_kind": key.kind,
+                    "resource_id": key.resource.to_string(),
+                    "provider": key.provider,
+                    "cost": m.cost.to_string(),
+                    "metered_only_cost": m.metered.to_string(),
+                    "input_tokens": m.input,
+                    "output_tokens": m.output,
+                    "cache_read_tokens": m.cache_read,
+                    "cache_write_tokens": m.cache_write,
+                    "requests": m.requests,
+                }),
             })
             .collect())
     }
 }
 
-/// The id of a rollup row: a digest of its key, so the same row has the same id in every run.
-fn row_id(org: &str, day: &str, kind: &str, resource: Uuid, provider: &str) -> EventId {
-    let mut digest = Sha256::new();
-    for part in [org, day, kind, &resource.to_string(), provider] {
-        digest.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
-        digest.update(part.as_bytes());
+/// One exported row: an organization, the team the spend belongs to (empty for spend settled
+/// before the `org_team` rows existed), the day, the resource and the provider.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RowKey {
+    org: String,
+    team: String,
+    day: String,
+    kind: String,
+    resource: Uuid,
+    provider: String,
+}
+
+impl RowKey {
+    fn new(org: &str, team: &str, day: &str, kind: &str, resource: Uuid, provider: &str) -> RowKey {
+        RowKey {
+            org: org.to_owned(),
+            team: team.to_owned(),
+            day: day.to_owned(),
+            kind: kind.to_owned(),
+            resource,
+            provider: provider.to_owned(),
+        }
     }
-    let hash = digest.finalize();
-    let mut bytes = [0u8; 16];
-    for (slot, byte) in bytes.iter_mut().zip(hash.iter()) {
-        *slot = *byte;
+
+    /// A digest of the key, so the same row has the same id in every run.
+    fn id(&self) -> EventId {
+        let mut digest = Sha256::new();
+        for part in [
+            self.org.as_str(),
+            self.team.as_str(),
+            self.day.as_str(),
+            self.kind.as_str(),
+            &self.resource.to_string(),
+            self.provider.as_str(),
+        ] {
+            digest.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
+            digest.update(part.as_bytes());
+        }
+        let hash = digest.finalize();
+        let mut bytes = [0u8; 16];
+        for (slot, byte) in bytes.iter_mut().zip(hash.iter()) {
+            *slot = *byte;
+        }
+        EventId::new(Ulid::from(u128::from_be_bytes(bytes)))
     }
-    EventId::new(Ulid::from(u128::from_be_bytes(bytes)))
+}
+
+#[derive(Debug, Clone)]
+struct Measures {
+    cost: Decimal,
+    metered: Decimal,
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    requests: i64,
+}
+
+impl Measures {
+    fn take(&mut self, other: &Measures) {
+        self.cost -= other.cost;
+        self.metered -= other.metered;
+        self.input -= other.input;
+        self.output -= other.output;
+        self.cache_read -= other.cache_read;
+        self.cache_write -= other.cache_write;
+        self.requests -= other.requests;
+    }
+
+    fn is_zero(&self) -> bool {
+        self.cost.is_zero()
+            && self.metered.is_zero()
+            && self.input == 0
+            && self.output == 0
+            && self.cache_read == 0
+            && self.cache_write == 0
+            && self.requests == 0
+    }
 }
 
 impl ExportRunStore for PgExports {

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT scope_id, period_start::text AS \"day!\", resource_kind, resource_id, provider,\n                      cost, metered_only_cost, input_tokens, output_tokens, cache_read_tokens,\n                      cache_write_tokens, requests\n                 FROM spend_rollups\n                WHERE scope_type = 'org' AND period_type = 'day'\n                  AND period_start = ((timestamptz 'epoch' + $1::bigint * interval '1 microsecond')\n                                      AT TIME ZONE 'UTC')::date\n                  AND ($2::text[] IS NULL OR scope_id = ANY($2))\n                ORDER BY scope_id, resource_kind, resource_id, provider",
+  "query": "SELECT scope_id, period_start::text AS \"day!\", resource_kind, resource_id, provider,\n                      cost, metered_only_cost, input_tokens, output_tokens, cache_read_tokens,\n                      cache_write_tokens, requests\n                 FROM spend_rollups\n                WHERE scope_type = 'org_team' AND period_type = 'day'\n                  AND period_start = ((timestamptz 'epoch' + $1::bigint * interval '1 microsecond')\n                                      AT TIME ZONE 'UTC')::date\n                  AND ($2::text[] IS NULL OR split_part(scope_id, ':', 1) = ANY($2))",
   "describe": {
     "columns": [
       {
@@ -85,5 +85,5 @@
       false
     ]
   },
-  "hash": "5f585ed927f539febcce248f6b48aab1dfe7aac8413b6c3eefc01bd8c603941c"
+  "hash": "7dea2a1f02c119a437504e2873d1ea3350266e4c8502a8049a477e9c8304010a"
 }
