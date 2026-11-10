@@ -364,6 +364,8 @@
 
 ### Task 9c: spec 引擎一续：rerank、moderations 与 OCR 的通用实现
 
+**状态**：已实现（E-P5T9C-1 至 E-P5T9C-4，已回写设计 §7.4.2）。测试文件按计划 `p5_services_text.rs`，既有 `service_without_evidence_is_unboundable_under_hard_budget` 改用 `native` 声明（通用 rerank 现在可定界）。`search_units` 上界未计超长文档切块，待用户裁定。
+
 **Files:**
 - Modify: `crates/infra-providers-compat/src/{services.rs, bound.rs}`
 - Test: `tests/test_suite/suite/infra_providers/p5_services_text.rs`
@@ -1114,6 +1116,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | §7.3.3 原生端点与桥接区分、`extra_endpoints` | 显式声明端点、价格校验 | 9、10（spec 声明），11（`check_extra_endpoints`） |
 | §8.14 出站客户端的流式请求体（用户裁定 2026-11-10） | 大上传不整体缓冲，流式超限中止上游请求，取消传播 | 9a-bis（9b 的 images edit、variation 与 transcription 使用） |
 | §7.4.2 与 §8.18.3 A 表：images 与 audio 的通用 OpenAI 形服务及其费用上界 | 路径与认证取自 spec，按声明的 `units` 计量与定界，multipart 流式 | 9b（依赖 9a-bis） |
+| §7.4.2 与 §8.18.3 A 表：rerank、moderations 与 OCR 的通用服务及其费用上界 | 请求原样转发，用量只取声明的 `units`，OCR 文档只接受内联，标注页另计 | 9c（E-P5T9C-1 至 E-P5T9C-4） |
 | §7.3.4 变体与别名 | 别名表，变体表达为 `protocol` | 13，24、26、28、35、36、37（变体行） |
 | §7.3.5 非常规鉴权的凭证类型 | `oauth_device`、`oauth_client_credentials`、`ibm_iam`、`oci_api_key`、`gdch_service_account`、`workload_identity` | 8（分发）、14、15、16 |
 | §7.3.6 不适用部分 | vllm 进程内、petals 库模式、custom、deprecated_providers | 31（vllm）、34（petals）、44（A.1 回写） |
