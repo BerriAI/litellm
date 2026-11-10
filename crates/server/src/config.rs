@@ -1941,10 +1941,21 @@ fn de_capabilities<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeSet<Capabilit
 
 /// `[providers]`: settings of the provider adapters that belong to the process, not to a
 /// deployment.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct ProvidersSection {
     pub(crate) anthropic: AnthropicSection,
+    /// Refresh the model lists of the deployments whose spec declares `remote_model_info`.
+    pub(crate) model_info_refresh: bool,
+}
+
+impl Default for ProvidersSection {
+    fn default() -> Self {
+        ProvidersSection {
+            anthropic: AnthropicSection::default(),
+            model_info_refresh: true,
+        }
+    }
 }
 
 /// `[providers.anthropic]` (plan Task 35): the `anthropic-beta` values the gateway may send. An

@@ -983,6 +983,8 @@ pub enum ModelListingKind {
 pub struct ModelListingSpec {
     #[serde(default)]
     pub kind: ModelListingKind,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_model_info: bool,
 }
 
 /// Every id and alias of the built-in and already loaded specs; a new spec may not reuse one.
@@ -1385,6 +1387,8 @@ pub enum SpecError {
         "service {0} declares a content_path that is not an absolute path with one `{{id}}` segment"
     )]
     ServiceContentPathInvalid(SpecService),
+    #[error("model_listing.remote_model_info needs model_listing.kind = openai_models")]
+    RemoteModelInfoWithoutListing,
     #[error("service {0} cannot stream")]
     ServiceNotStreamable(SpecService),
     #[error("service {0} names a native implementation, which only a built-in spec may")]

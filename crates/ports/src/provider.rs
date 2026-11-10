@@ -501,6 +501,11 @@ pub trait CountTokensProvider: Provider {
 }
 
 pub trait ModelListingProvider: Provider {
+    /// Whether the models this adapter lists are refreshed in the background (`remote_model_info`).
+    fn refreshes_model_info(&self) -> bool {
+        false
+    }
+
     fn list_models<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,

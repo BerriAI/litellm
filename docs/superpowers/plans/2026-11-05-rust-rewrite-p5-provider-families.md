@@ -411,6 +411,8 @@
 
 ### Task 11: spec 引擎三：模型信息刷新、`extra_endpoints` 价格校验与 URL 安全（§7.3.3、§8.16 "上游模型信息刷新"，P3 D35）
 
+**状态**：已实现（E-P5T11-1、E-P5T11-2，已回写设计 §7.3.3、§8.16）。`refresh_cache_is_never_written_to_the_database` 无独立用例：`ModelInfoRefresh` 不持有任何仓库，结构上无法写库（不测结构）。`ModelListingProvider::refreshes_model_info`（默认 false，compat 适配器取 spec 声明）为新增的 port 方法。
+
 **Files:**
 - Create: `crates/app/src/jobs/model_info_refresh.rs`
 - Modify: `crates/infra-providers-compat/src/{spec.rs, validate.rs, adapter.rs}`、`crates/domain/src/router/policy.rs`、`crates/app/src/jobs/mod.rs`
@@ -1140,7 +1142,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | §7.4.1 至 §7.4.5、§7.4.7 | spec 适用范围、schema、校验、钩子、结算契约、deployment 覆盖 | P3，增量 9、10、11，各批 |
 | §7.4.6 运行时追加 spec | `spec_dirs`、last-good、`unverified`、`attested` | 1、12，OD-8 |
 | §8.16 provider OAuth 令牌刷新 | 按令牌过期时间 | 16 |
-| §8.16 上游模型信息刷新 | `remote_model_info`，300 秒，每实例 | 11 |
+| §8.16 上游模型信息刷新 | `remote_model_info`，300 秒，每实例；`check_extra_endpoints`（§7.3.3） | 11 |
 | §8.18.3 A 表 images、audio、rerank、OCR、moderations 的 provider | Call 形态各族 | 9、18 至 23、38、39 |
 | §8.18.3 A 表 search 的 provider | `SearchProvider` | 17、19、32、40、41、42 |
 | §8.18.3 B 表 realtime 的 provider | 各族 provider 的会话适配器 | 19（xai）、21（bedrock）、33（meta）、39（soniox） |

@@ -15,9 +15,9 @@ use crate::params::ParamShape;
 use crate::quirks::QuirkRegistry;
 use crate::services::ServiceRegistry;
 use crate::spec::{
-    AuthKind, Family, InputSource, JobEnd, KnownIds, MESSAGES_CAP, ParamTable, ProviderSpec,
-    RuleOverlap, SCHEMA_VERSION, ServiceSpec, ServiceUnits, SpecError, SpecProtocol, SpecService,
-    StreamUsage, Trust, UsageSourceSpec, ValidatedSpec, spec_hash,
+    AuthKind, Family, InputSource, JobEnd, KnownIds, MESSAGES_CAP, ModelListingKind, ParamTable,
+    ProviderSpec, RuleOverlap, SCHEMA_VERSION, ServiceSpec, ServiceUnits, SpecError, SpecProtocol,
+    SpecService, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec, spec_hash,
 };
 
 /// The built-in local-class specs that may reach a private network (§7.4.2, §8.14).
@@ -70,6 +70,7 @@ pub fn validate(
     hooks(&spec, quirks, &mut errors);
     let rules = model_rules(&spec, &mut errors);
     services(&spec, &mut errors);
+    model_listing(&spec, &mut errors);
     let canonical = spec.canonical_toml();
     match (base_url, rules, canonical) {
         (Some(base_url), Some(rules), Ok(canonical)) if errors.is_empty() => Ok(ValidatedSpec {
@@ -86,6 +87,13 @@ pub fn validate(
             errors.extend(canonical.err());
             Err(errors)
         }
+    }
+}
+
+fn model_listing(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
+    let listing = &spec.model_listing;
+    if listing.remote_model_info && listing.kind != ModelListingKind::OpenaiModels {
+        errors.push(SpecError::RemoteModelInfoWithoutListing);
     }
 }
 
