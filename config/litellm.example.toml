@@ -390,3 +390,9 @@ total_timeout = "1h"
 # [bridge.models]
 # Tiers of one upstream model id, instead of effort_budgets.
 # "some-model-id" = [2048, 2048, 4096, 8192, 16384]
+
+[tokenizers]
+# Directory of the pinned Hugging Face tokenizer.json files, one `<name>/tokenizer.json` each
+# (see infra-tokenizer HF_TOKENIZERS for the names and SHA-256 pins). A file that is missing or
+# does not match its pin is logged at ERROR and that tokenizer is not served.
+# dir = "/var/lib/litellm/tokenizers"

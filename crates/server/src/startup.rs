@@ -103,7 +103,7 @@ use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
-use litellm_infra_tokenizer::{Encoding, TiktokenTokenizer};
+use litellm_infra_tokenizer::{builtin_names, load_builtin};
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
 use litellm_ports::clock::Clock;
 use litellm_ports::clock::{IdGen, RandomDraw};
@@ -115,7 +115,6 @@ use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
 use litellm_ports::session::SocketDialer;
-use litellm_ports::tokenizer::Tokenizer;
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -749,19 +748,16 @@ struct UpstreamJobs<'a> {
     instance: InstanceId,
 }
 
-fn tokenizers() -> Result<Tokenizers, StartupError> {
-    let load = |encoding: Encoding| {
-        TiktokenTokenizer::new(encoding)
-            .map(|tokenizer| {
-                let tokenizer: Arc<dyn Tokenizer> = Arc::new(tokenizer);
-                (tokenizer.name(), tokenizer)
-            })
-            .map_err(fail(SCHEDULER, Exit::Other, "tokenizer_load_failed"))
-    };
-    Ok(Tokenizers::from([
-        load(Encoding::O200kBase)?,
-        load(Encoding::Cl100kBase)?,
-    ]))
+fn tokenizers(cfg: &BootstrapConfig) -> Result<Tokenizers, StartupError> {
+    let loaded = load_builtin(cfg.tokenizers.dir.as_deref()).map_err(fail(
+        SCHEDULER,
+        Exit::Other,
+        "tokenizer_load_failed",
+    ))?;
+    for (name, error) in &loaded.unavailable {
+        tracing::error!(tokenizer = name, %error, "tokenizer_unavailable");
+    }
+    Ok(loaded.tokenizers)
 }
 
 /// The pipeline services and the HTTP edge of an instance that admits requests (§4.1, §8.18.1).
@@ -900,7 +896,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         attached: Arc::new(NoAttached),
         providers: registry,
         snapshot: snapshot.clone(),
-        tokenizers: Arc::new(tokenizers()?),
+        tokenizers: Arc::new(tokenizers(cfg)?),
         sealer: Arc::new(sealer),
         metrics: Arc::clone(&metrics) as Arc<dyn litellm_ports::telemetry::Metrics>,
         clock: Arc::clone(&clock),
@@ -1072,11 +1068,8 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         .map(config::load_seed)
         .transpose()
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Config, "config_invalid"))?;
-    let spec_set = SpecSet::builtin(
-        &litellm_infra_providers_openai::adapter::TOKENIZERS,
-        &litellm_infra_providers_openai::QUIRKS,
-    )
-    .map_err(fail(BOOTSTRAP_CONFIG, Exit::Other, "builtin_specs_invalid"))?;
+    let spec_set = SpecSet::builtin(&builtin_names(), &litellm_infra_providers_openai::QUIRKS)
+        .map_err(fail(BOOTSTRAP_CONFIG, Exit::Other, "builtin_specs_invalid"))?;
     let specs = spec_set.stored().into();
     let limits = loaded.config.uploads.body_limits().map_err(fail(
         BOOTSTRAP_CONFIG,
