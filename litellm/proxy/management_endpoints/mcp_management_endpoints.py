@@ -2231,7 +2231,7 @@ if MCP_AVAILABLE:
             await global_mcp_server_manager.add_server(mcp_server)
 
         # Perform health check on the server using server manager
-        checked: Final = mcp_server.model_copy(update=await _health_now(server_id, include_reachability))
+        checked: Final = mcp_server.model_copy(update=await _health_now(mcp_server.server_id, include_reachability))
 
         redacted: Final = _redact_mcp_credentials(checked)
         if is_restricted_virtual_key:
