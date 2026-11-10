@@ -1502,3 +1502,31 @@ fn a_schema_only_or_description_only_change_is_drift() {
     );
     assert_ne!(drift_signature(&a), drift_signature(&b));
 }
+
+#[test]
+fn outbound_headers_debug_shows_names_only() {
+    use litellm_ports::mcp::OutboundHeaders;
+    use litellm_util::secret::SecretValue;
+
+    let headers = OutboundHeaders::new(BTreeMap::from([(
+        "x-api-key".to_owned(),
+        SecretValue::new("sk-live-very-secret"),
+    )]));
+    let shown = format!("{headers:?}");
+    assert!(shown.contains("x-api-key"));
+    assert!(!shown.contains("sk-live-very-secret"));
+    assert_eq!(headers.len(), 1);
+}
+
+#[test]
+fn user_credential_kind_names_roundtrip_and_reject_unknown() {
+    use litellm_ports::mcp::UserCredentialKind;
+
+    for kind in [UserCredentialKind::ApiKey, UserCredentialKind::OAuth] {
+        assert_eq!(UserCredentialKind::from_name(kind.name()), Some(kind));
+    }
+    assert_eq!(UserCredentialKind::ApiKey.name(), "api_key");
+    assert_eq!(UserCredentialKind::OAuth.name(), "oauth");
+    assert_eq!(UserCredentialKind::from_name("OAuth"), None);
+    assert_eq!(UserCredentialKind::from_name(""), None);
+}
