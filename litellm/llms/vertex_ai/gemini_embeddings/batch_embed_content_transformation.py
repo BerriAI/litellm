@@ -18,6 +18,7 @@ from typing_extensions import Self
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_get, subscript
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
 from litellm.llms.base_llm.embedding.transformation import (
     extra_body_fields,
     over_extra_body_items,
@@ -128,25 +129,20 @@ def _parse_data_url(data_url: str, mime_type_override: str | None = None) -> tup
     Raises:
         ValueError: If data URL format is invalid or MIME type is unsupported
     """
-    if not data_url.startswith("data:"):
+    parsed: Final = parse_data_uri(data_url)
+    if parsed is None:
         raise ValueError(f"Invalid data URL format: {data_url[:50]}...")
 
-    if "," not in data_url:
-        raise ValueError(f"Invalid data URL format (missing comma): {data_url[:50]}...")
-
-    metadata, base64_data = data_url.split(",", 1)
-    declared_media_type: Final = metadata[5:].split(";")[0]
-
     if mime_type_override is not None:
-        return mime_type_override, base64_data
+        return mime_type_override, parsed.data
 
-    if declared_media_type not in SUPPORTED_EMBEDDING_MIME_TYPES:
+    if parsed.media_type not in SUPPORTED_EMBEDDING_MIME_TYPES:
         raise ValueError(
-            f"Unsupported MIME type for embedding: {declared_media_type}. "
+            f"Unsupported MIME type for embedding: {parsed.media_type}. "
             f"Supported types: {', '.join(sorted(SUPPORTED_EMBEDDING_MIME_TYPES))}"
         )
 
-    return declared_media_type, base64_data
+    return parsed.media_type, parsed.data
 
 
 def _is_data_url(s: str) -> bool:
