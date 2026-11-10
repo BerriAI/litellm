@@ -856,6 +856,8 @@ JSON 的端点标志不能直接作为 provider 能力：
 | `gdch_service_account` | gdc | `gdc/chat/transformation.py` | 服务账号 JSON + audience |
 | `workload_identity` | anthropic、openai（federation） | `AnthropicFederationConnection`、`OpenAIFederationConnection`（`litellm/types/litellm_params.py`） | 只允许 platform_admin 在全局凭证中使用，与 §8.13 对宿主身份的限制一致 |
 
+- **实现期回写（P5 Task 14、15，E-P5T14-1 至 E-P5T14-4）**：① `infra-cloud-auth::token_http::TokenEgress` 是 OAuth 类令牌请求的唯一出口：端点必须 `https`，只有当调用方的 `UrlPolicy` 列出了私网段（运维声明该路径可信）时才接受 `http`，地址检查在发送前与连接时各做一次，组织凭证用 `Egress::Direct` 与 `public_only`。错误只给类别（状态码、超时、被策略拒绝），不含 URL、请求体与响应体。② `ClientCredentialsAuth` 把 client id 与 secret 放在表单体；`DatabricksM2mAuth` 的端点固定为凭证 `host` 的 `/oidc/v1/token`，用 HTTP Basic 与 `scope=all-apis`；`IbmIamAuth` 的端点是常量 `https://iam.cloud.ibm.com/identity/token`，凭证载荷里的 `iam_endpoint` 不被读取。令牌只在进程内 `TokenCache`（单飞、提前刷新、失败时在未过期期内继续服务缓存）。表单体与 Basic 两种客户端认证方式哪家接受哪种只有真实服务能证实，登记 live。③ `GdchAuth` 用 ES256 签 JWT，exp 为 iat 加 3600 秒，向服务账号文件的 `token_uri`（经 `UrlPolicy`）做 RFC 8693 交换。服务账号文件的 `ca_cert_path` 未使用（出站客户端只信任平台根证书），私有 CA 的 GDCH 会连接失败而不是退到不安全连接。EC 签名走 `p256`，其依赖 `crypto-bigint 0.5.5` 受 RUSTSEC-2026-0387（常数时间问题）影响，`deny.toml` 的原因文字已记录这一处唯一的 EC 签名路径。④ `workload_identity` 的令牌交换未实现：`WorkloadIdentityPayload { provider, audience, token_file }` 不含联合交换所需的字段（Anthropic 的 federation rule id、organization id、service account id，OpenAI 的 identity provider id、service account id），见 Task 14 报告的裁定请求。⑤ `ports::provider::OciSigner` 与 `ResolvedCredentials::OciSignature`：OCI 签名对 `(request-target)`、`date`、`host` 签名，POST、PUT、PATCH 另签 `x-content-sha256`、`content-length`、`content-type`，缺省的 `date`、`host`、`content-type` 由签名器补上，已有的头按原值签名。私钥只接受无口令的 PKCS#8 或 PKCS#1 RSA PEM。
+
 #### 7.3.6 不适用部分
 
 | 项 | 理由 |

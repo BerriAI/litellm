@@ -361,3 +361,13 @@ fn gdch_refuses_a_malformed_account_without_echoing_it() {
     }
     assert!(GdchAuth::new(public(), &good, String::new()).is_err());
 }
+
+#[tokio::test]
+async fn a_failure_status_is_an_error_even_with_a_token_shaped_body() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        500,
+        &serde_json::json!({ "access_token": "looks-valid", "expires_in": 3600 }),
+    ));
+    assert!(credentials_against(&server).await.token().await.is_err());
+}
