@@ -20,6 +20,7 @@ pub mod ops;
 pub mod passthrough;
 pub mod plugins;
 pub mod pricing;
+pub mod providers;
 pub mod resources;
 pub mod responses;
 pub mod router;

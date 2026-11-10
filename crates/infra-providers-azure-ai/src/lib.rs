@@ -284,6 +284,34 @@ impl AzureAiAdapter {
 }
 
 impl Provider for AzureAiAdapter {
+    fn credentials_for(
+        &self,
+        key: &litellm_util::secret::SecretValue,
+    ) -> Option<ResolvedCredentials> {
+        Self::credentials_for(self, key)
+    }
+
+    fn host_credentials<'a>(
+        &'a self,
+        d: &'a litellm_ports::config::DeploymentRow,
+    ) -> Option<
+        futures_util::future::BoxFuture<
+            'a,
+            Result<ResolvedCredentials, litellm_ports::provider::TokenSourceError>,
+        >,
+    > {
+        Some(Box::pin(async move {
+            Self::host_credentials(self, d.owner_org.is_some())
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, "an azure ad token cannot be obtained");
+                    litellm_ports::provider::TokenSourceError(
+                        "an azure ad token cannot be obtained",
+                    )
+                })
+        }))
+    }
+
     fn id(&self) -> ProviderId {
         ProviderId(PROVIDER_ID.to_owned())
     }

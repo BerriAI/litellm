@@ -1,0 +1,172 @@
+//! The plaintext credentials of a call (plan P5 Task 8, design §7.2, §8.13): which source a
+//! deployment's credentials come from, decided without naming any provider. A client key and a
+//! stored api key are formatted by the adapter the registry holds, any other stored kind by the
+//! `TokenSource` registered for it, and a gateway-wide deployment with neither falls back to the
+//! adapter's host identity. No value reaches a log.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+use litellm_domain::credential::{CredentialKind, CredentialPayload};
+use litellm_domain::ids::CredentialId;
+use litellm_domain::secret_ref::SecretField;
+use litellm_ports::config::{CredentialRow, DeploymentRow};
+use litellm_ports::provider::{
+    Provider, ProviderId, ProviderRegistry, ResolvedCredentials, TokenSource,
+};
+use litellm_util::secret::SecretValue;
+
+use crate::error::AppError;
+use crate::inference::CredentialResolver;
+
+const NO_ADAPTER: AppError = AppError::Internal("no adapter serves the provider");
+const NO_CREDENTIAL_ROW: AppError =
+    AppError::Internal("the deployment's credential is not in the configuration");
+const INVALID_FORMAT: AppError = AppError::Internal("the provider's credential format is invalid");
+const KIND_REFUSED: AppError =
+    AppError::Internal("the credential kind is not served by this provider");
+const NO_OWN_CREDENTIAL: AppError =
+    AppError::Internal("an organization's deployment has no credential of its own");
+
+/// Where stored credentials are read from and opened.
+pub trait CredentialStore: Send + Sync {
+    /// The credential `id` among the deployment owner's: the gateway-wide ones for a gateway-wide
+    /// deployment, the owning organization's for an organization's.
+    fn row(&self, d: &DeploymentRow, id: CredentialId) -> Option<CredentialRow>;
+
+    fn open<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+    ) -> BoxFuture<'a, Result<CredentialPayload, AppError>>;
+
+    /// The value of a payload field of `row`.
+    fn secret<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+        field: SecretField,
+    ) -> BoxFuture<'a, Result<SecretValue, AppError>>;
+}
+
+/// `TokenSource`s by the stored credential kind they serve.
+pub type TokenSources = BTreeMap<CredentialKind, Arc<dyn TokenSource>>;
+
+pub struct ProviderCredentials {
+    registry: Arc<ProviderRegistry>,
+    store: Arc<dyn CredentialStore>,
+    sources: TokenSources,
+}
+
+impl ProviderCredentials {
+    pub fn new(
+        registry: Arc<ProviderRegistry>,
+        store: Arc<dyn CredentialStore>,
+        sources: TokenSources,
+    ) -> Self {
+        Self {
+            registry,
+            store,
+            sources,
+        }
+    }
+
+    /// How many providers credentials can be formatted for.
+    pub fn provider_count(&self) -> usize {
+        self.registry.ids().count()
+    }
+
+    pub fn serves(&self, provider: &str) -> bool {
+        self.provider(provider).is_some()
+    }
+
+    fn provider(&self, id: &str) -> Option<&dyn Provider> {
+        self.registry
+            .get(&ProviderId(id.to_owned()))
+            .map(|ports| ports.provider())
+    }
+
+    /// `key` as the provider's adapter sends it.
+    pub fn format(
+        &self,
+        provider: &str,
+        key: &SecretValue,
+    ) -> Result<ResolvedCredentials, AppError> {
+        self.provider(provider)
+            .ok_or(NO_ADAPTER)?
+            .credentials_for(key)
+            .ok_or(INVALID_FORMAT)
+    }
+
+    /// The api key a stored credential holds.
+    pub async fn api_key(
+        &self,
+        row: &CredentialRow,
+        payload: CredentialPayload,
+    ) -> Result<SecretValue, AppError> {
+        let (CredentialPayload::ApiKey(api_key) | CredentialPayload::AzureApiKey(api_key)) =
+            payload
+        else {
+            tracing::error!(credential = %row.id, kind = row.kind.name(), "the credential kind is not served by this provider");
+            return Err(KIND_REFUSED);
+        };
+        self.store.secret(row, api_key.api_key).await
+    }
+
+    pub async fn open(&self, row: &CredentialRow) -> Result<CredentialPayload, AppError> {
+        self.store.open(row).await
+    }
+
+    async fn resolve_call(
+        &self,
+        d: &DeploymentRow,
+        request_key: Option<&SecretValue>,
+    ) -> Result<ResolvedCredentials, AppError> {
+        let provider = self.provider(&d.provider).ok_or(NO_ADAPTER)?;
+        if let Some(key) = request_key {
+            return provider.credentials_for(key).ok_or(INVALID_FORMAT);
+        }
+        let Some(id) = d.credential_id else {
+            return Self::without_credential(provider, d).await;
+        };
+        let row = self.store.row(d, id).ok_or(NO_CREDENTIAL_ROW)?;
+        if let Some(source) = self.sources.get(&row.kind) {
+            return source.resolve(&row, d).await.map_err(|error| {
+                tracing::error!(credential = %row.id, %error, "a credential source failed");
+                AppError::Internal(error.0)
+            });
+        }
+        let payload = self.store.open(&row).await?;
+        let key = self.api_key(&row, payload).await?;
+        provider.credentials_for(&key).ok_or(INVALID_FORMAT)
+    }
+
+    /// A deployment with no client key and no stored credential: only a gateway-wide one may use
+    /// the adapter's host identity. An organization's deployment never borrows it, and an adapter
+    /// that has one makes the missing credential an error.
+    async fn without_credential(
+        provider: &dyn Provider,
+        d: &DeploymentRow,
+    ) -> Result<ResolvedCredentials, AppError> {
+        if d.owner_org.is_none() {
+            let Some(host) = provider.host_credentials(d) else {
+                return Ok(ResolvedCredentials::None);
+            };
+            return host.await.map_err(|error| AppError::Internal(error.0));
+        }
+        if provider.host_credentials(d).is_some() {
+            tracing::error!("an organization's deployment has no credential of its own");
+            return Err(NO_OWN_CREDENTIAL);
+        }
+        Ok(ResolvedCredentials::None)
+    }
+}
+
+impl CredentialResolver for ProviderCredentials {
+    fn resolve<'a>(
+        &'a self,
+        deployment: &'a DeploymentRow,
+        request_key: Option<&'a SecretValue>,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
+        Box::pin(self.resolve_call(deployment, request_key))
+    }
+}

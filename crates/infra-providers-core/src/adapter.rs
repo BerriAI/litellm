@@ -1472,6 +1472,13 @@ impl Wire for embeddings::Request {
 }
 
 impl Provider for CompatAdapter {
+    fn credentials_for(
+        &self,
+        key: &litellm_util::secret::SecretValue,
+    ) -> Option<litellm_ports::provider::ResolvedCredentials> {
+        self.credentials_for(None, key)
+    }
+
     fn id(&self) -> ProviderId {
         ProviderId(self.upstream.spec.spec().id.clone())
     }

@@ -44,7 +44,7 @@ pub fn refusal() -> UpstreamError {
     }
 }
 
-fn no_capabilities() -> Capabilities {
+pub fn no_capabilities() -> Capabilities {
     Capabilities {
         native: ProtocolSet::EMPTY,
         params: ParamMatrix::default(),

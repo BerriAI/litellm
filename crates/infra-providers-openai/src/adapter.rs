@@ -195,6 +195,13 @@ pub fn tokenizer_for(model: &str) -> Option<&'static str> {
 }
 
 impl<S: Scheme> Provider for Adapter<S> {
+    fn credentials_for(
+        &self,
+        key: &litellm_util::secret::SecretValue,
+    ) -> Option<litellm_ports::provider::ResolvedCredentials> {
+        self.inner.credentials_for(None, key)
+    }
+
     fn id(&self) -> ProviderId {
         self.inner.id()
     }
