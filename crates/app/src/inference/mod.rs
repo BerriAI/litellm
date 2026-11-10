@@ -44,6 +44,7 @@ use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::billing::PartialEvidence;
 use litellm_domain::controls::MockControls;
+use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::money::Money;
 use litellm_domain::router::UpstreamErrorClass;
@@ -159,6 +160,17 @@ pub trait CallEndpoint: Send + Sync + 'static {
     /// Whether a cut stream is measured in the endpoint's own units instead of tokens of
     /// generated text.
     const UNIT_BILLED: bool = false;
+
+    /// Whether a completed call's usage is settled at the admission upper bound instead of what
+    /// the adapter returned.
+    fn settles_at_bound(_: &Usage) -> bool {
+        false
+    }
+
+    /// `usage` settled at `bound`, the upper bound recomputed for the attempt.
+    fn at_bound(usage: Usage, _: &UpperBound) -> Usage {
+        usage
+    }
 
     fn model(req: &Self::Req) -> &str;
     fn max_tokens(req: &Self::Req) -> Option<u64>;

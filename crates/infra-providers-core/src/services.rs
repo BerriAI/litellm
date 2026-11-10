@@ -597,14 +597,7 @@ pub(crate) fn json_bytes(value: &Value) -> u64 {
     })
 }
 
-fn rerank_request_bytes(request: &rerank::Request) -> u64 {
-    let query = u64::try_from(request.query.len()).unwrap_or(u64::MAX);
-    request.documents.iter().fold(query, |total, document| {
-        total.saturating_add(json_bytes(document))
-    })
-}
-
-fn rerank_usage(units: ServiceUnits, request_bytes: u64, response: &rerank::Response) -> Usage {
+fn rerank_usage(units: ServiceUnits, response: &rerank::Response) -> Usage {
     let billed = response
         .meta
         .as_ref()
@@ -624,13 +617,11 @@ fn rerank_usage(units: ServiceUnits, request_bytes: u64, response: &rerank::Resp
                 .service
                 .insert(ServiceUnit::RerankQueries, Quantity::from_u64(1));
         }
-        ServiceUnits::Tokens => match billed.and_then(|billed| billed.input_tokens) {
-            Some(tokens) => usage.input_uncached = tokens,
-            None => {
-                usage.usage_source = UsageSource::Estimated;
-                usage.input_uncached = request_bytes;
+        ServiceUnits::Tokens => {
+            if let Some(tokens) = billed.and_then(|billed| billed.input_tokens) {
+                usage.input_uncached = tokens;
             }
-        },
+        }
         _ => {}
     }
     usage
@@ -715,12 +706,11 @@ impl RerankProvider for CompatAdapter {
         Box::pin(async move {
             let env = Env::of(&call);
             let mut request = call.request;
-            let request_bytes = rerank_request_bytes(&request);
             request.model = model_of(env.d).into_owned();
             let service = SpecService::Rerank;
             let response: rerank::Response = self.json_service(&env, service, &request).await?;
             let units = self.units(service).unwrap_or(ServiceUnits::SearchUnits);
-            let usage = rerank_usage(units, request_bytes, &response);
+            let usage = rerank_usage(units, &response);
             Ok((response, usage))
         })
     }

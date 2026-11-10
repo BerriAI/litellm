@@ -551,3 +551,24 @@ async fn a_fetched_document_reaches_the_upstream_inline_and_not_by_the_clients_a
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn token_metered_rerank_without_a_billed_figure_settles_at_the_admission_bound() {
+    use litellm_domain::cost::meter::{InputUnit, Meter, TokenKind};
+    bounded(async {
+        let mut rig = Rig::open("rerank_tokens_at_bound", Setup::default()).await;
+        media_group(&mut rig, "rr", RERANK_MODEL, 1).await;
+        let meter = Meter::Input(InputUnit::Token(TokenKind::Text));
+        locked(&rig.stub_media.bound_units).insert(meter, Quantity::from_u64(4096));
+        let body = json!({ "model": "rr", "query": "q", "documents": vec!["x".repeat(100); 2] });
+        complete(run::<RerankEndpoint>(&rig, body).await.unwrap());
+
+        let usage = usage_of(&written(&rig)[0]);
+        assert_eq!(usage.input_uncached, 4096);
+        assert_eq!(usage.usage_source, UsageSource::Estimated);
+        assert!(usage.service.is_empty());
+        rig.close().await;
+    })
+    .await;
+}

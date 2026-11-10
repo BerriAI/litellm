@@ -389,7 +389,7 @@
 - Test: `tests/test_suite/suite/infra_providers/{p5_services_text.rs, p5_services.rs}`
 
 **Interfaces:**
-- Produces：`ServiceSpec.chunk_tokens: Option<u64>`（只有 `search_units` 计量的 rerank 可声明，0 与错放被拒绝，未声明时规范化 TOML 与哈希不变）；每文档块数上界 `max(1, ceil(json_bytes / (chunk_tokens - query_bytes)))`；`tokens` 计量的 rerank 缺 `billed_units.input_tokens` 时 `input_uncached` 取请求字节数并标 `Estimated`。
+- Produces：`ServiceSpec.chunk_tokens: Option<u64>`（只有 `search_units` 计量的 rerank 可声明，0 与错放被拒绝，未声明时规范化 TOML 与哈希不变）；每文档块数上界 `max(1, ceil(json_bytes / (chunk_tokens - query_bytes)))`；`tokens` 计量的 rerank 缺 `billed_units.input_tokens` 时，`CallEndpoint::{settles_at_bound, at_bound}` 在 `completion_item` 以重算的准入上界输入 token 量结算并标 `Estimated`（用户裁定 2026-11-11，取代字节数估算）。
 
 ### Task 10: spec 引擎二：files 与 video 服务（§8.18.3 C、D 表，P4 Task 12、13、16、19）
 
@@ -1134,7 +1134,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | §8.14 出站客户端的流式请求体（用户裁定 2026-11-10） | 大上传不整体缓冲，流式超限中止上游请求，取消传播 | 9a-bis（9b 的 images edit、variation 与 transcription 使用） |
 | §7.4.2 与 §8.18.3 A 表：images 与 audio 的通用 OpenAI 形服务及其费用上界 | 路径与认证取自 spec，按声明的 `units` 计量与定界，multipart 流式 | 9b（依赖 9a-bis） |
 | §7.4.2 与 §8.18.3 A 表：rerank、moderations 与 OCR 的通用服务及其费用上界 | 请求原样转发，用量只取声明的 `units`，OCR 文档只接受内联，标注页另计 | 9c（E-P5T9C-1 至 E-P5T9C-4） |
-| §7.4.2 `[services.rerank] chunk_tokens`：超长文档切块的真上界；`tokens` 计量缺 `billed_units` 时按声明单位估算 | `chunk_tokens` 校验、每文档块数上界、规范化哈希不变；估算 `input_uncached` 取请求字节数 | 9d（E-P5T9C-4、E-P5T9C-5） |
+| §7.4.2 `[services.rerank] chunk_tokens`：超长文档切块的真上界；`tokens` 计量缺 `billed_units` 时按声明单位估算 | `chunk_tokens` 校验、每文档块数上界、规范化哈希不变；估算由 app 钩子取准入上界的输入 token 量，不取字节数 | 9d（E-P5T9C-4、E-P5T9C-5） |
 | §7.4.2 与 §8.18.3 C、D 表：files 与 video 的通用服务 | `files`、`videos` 路径、`status_map`、`content_path`，流式上传，id 转义与拒绝 | 10（E-P5T10-1 至 E-P5T10-4） |
 | §7.3.4 变体与别名 | 别名表，变体表达为 `protocol` | 13，24、26、28、35、36、37（变体行） |
 | §7.3.5 非常规鉴权的凭证类型 | `oauth_device`、`oauth_client_credentials`、`ibm_iam`、`oci_api_key`、`gdch_service_account`、`workload_identity` | 8（分发）、14、15、16 |
