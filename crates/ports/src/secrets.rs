@@ -176,6 +176,8 @@ pub enum SubkeyPurpose {
     BridgeEnvelope,
     UiPluginToken,
     Onboarding,
+    McpContinuation,
+    McpProxyToolId,
 }
 
 impl SubkeyPurpose {
@@ -186,6 +188,8 @@ impl SubkeyPurpose {
             Self::BridgeEnvelope => "bridge_envelope",
             Self::UiPluginToken => "ui_plugin_token",
             Self::Onboarding => "onboarding",
+            Self::McpContinuation => "mcp_continuation",
+            Self::McpProxyToolId => "mcp_proxy_tool_id",
         }
     }
 }
@@ -309,6 +313,50 @@ pub trait TeamDekRepo: Send + Sync {
         kek: &KekId,
         wrap: W,
     ) -> impl Future<Output = Result<StoredTeamDek, TeamDekError>> + Send
+    where
+        W: FnOnce() -> Result<SealedDek, EnvelopeError> + Send;
+}
+
+/// An organization's stored data key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOrgDek {
+    pub kek_id: KekId,
+    pub wrapped_dek: Vec<u8>,
+    pub version: u64,
+}
+
+/// Why an organization data key could not be read or created.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OrgDekError {
+    /// The key to create is not wrapped by the active KEK of `kek_state`; nothing was written.
+    #[error("org data key is not wrapped by the active kek")]
+    StaleKek,
+    /// The organization is deleted (or its key was shredded): it gets no new data key.
+    #[error("organization is deleted, no data key is created for it")]
+    OrgDeleted,
+    #[error("org data key could not be created: {0}")]
+    Envelope(#[from] EnvelopeError),
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// The `org_deks` rows: one data key per organization, wrapped by a KEK. It wraps the per-row keys of
+/// per-user MCP credentials; deleting the organization deletes the row (crypto-shred).
+pub trait OrgDekRepo: Send + Sync {
+    fn get(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<Option<StoredOrgDek>, OrgDekError>> + Send;
+
+    /// The data key of `org`. When the organization has none, `wrap` creates one wrapped by `kek`,
+    /// which must be the active KEK (checked under the `FOR SHARE` lock on `kek_state`); a key a
+    /// concurrent caller stored first wins and is the one returned.
+    fn get_or_create<W>(
+        &self,
+        org: OrgId,
+        kek: &KekId,
+        wrap: W,
+    ) -> impl Future<Output = Result<StoredOrgDek, OrgDekError>> + Send
     where
         W: FnOnce() -> Result<SealedDek, EnvelopeError> + Send;
 }

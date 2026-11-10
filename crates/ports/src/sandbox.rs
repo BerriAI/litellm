@@ -1,0 +1,99 @@
+//! The gateway's view of the sandbox runner (design §8.10.13, plan P7 Task 7). `sandbox-runner`
+//! may reference only this module of `ports`.
+
+use std::future::Future;
+use std::time::Duration;
+
+use litellm_domain::ids::{InstanceId, McpStdioSpecId, OrgId};
+use litellm_domain::sandbox::instance::InstanceState;
+use litellm_domain::sandbox::spec::InstanceKey;
+use litellm_util::secret::SecretValue;
+use url::Url;
+
+/// A stdio spec at one immutable version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpecRef {
+    pub spec_id: McpStdioSpecId,
+    pub version: u32,
+}
+
+/// Secrets sealed to the runner's public key, one envelope per request.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SealedEnvelope(pub Vec<u8>);
+
+impl std::fmt::Debug for SealedEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SealedEnvelope(..)")
+    }
+}
+
+/// Why an instance is started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    ToolCall,
+    CatalogScan,
+    HealthProbe,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnsureRequest {
+    pub key: InstanceKey,
+    pub spec: SpecRef,
+    pub secrets: SealedEnvelope,
+    pub org: OrgId,
+    pub purpose: Purpose,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnsureResponse {
+    pub instance_id: InstanceId,
+    pub bridge_url: Url,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RunnerError {
+    #[error("sandbox runner unavailable")]
+    Unavailable,
+    #[error("sandbox quota exceeded")]
+    QuotaExceeded { retry_after: Duration },
+    #[error("sandbox runner rejected the request: {0}")]
+    Rejected(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceInfo {
+    pub instance_id: InstanceId,
+    pub key: InstanceKey,
+    pub org: OrgId,
+    pub state: InstanceState,
+}
+
+/// Where and how to reach the stdio bridge of an instance. `token` is the short-lived request
+/// token and is never logged.
+#[derive(Debug, Clone)]
+pub struct BridgeEndpoint {
+    pub url: Url,
+    pub token: SecretValue,
+}
+
+pub trait SandboxRunner: Send + Sync {
+    fn ensure(
+        &self,
+        request: &EnsureRequest,
+    ) -> impl Future<Output = Result<EnsureResponse, RunnerError>> + Send;
+
+    fn delete_instance(
+        &self,
+        instance: &InstanceId,
+    ) -> impl Future<Output = Result<(), RunnerError>> + Send;
+
+    fn list_instances(
+        &self,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<InstanceInfo>, RunnerError>> + Send;
+
+    fn bridge_client(
+        &self,
+        instance: &InstanceId,
+    ) -> impl Future<Output = Result<BridgeEndpoint, RunnerError>> + Send;
+}

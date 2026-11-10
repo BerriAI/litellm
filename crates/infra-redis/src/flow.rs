@@ -16,6 +16,7 @@ use crate::sessions::{digest_hex, millis};
 
 const PUT_LUA: &str = "return redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])";
 const TAKE_LUA: &str = "return redis.call('GETDEL', KEYS[1])";
+const PEEK_LUA: &str = "return redis.call('GET', KEYS[1])";
 const FIRST_USE_LUA: &str = "return redis.call('SET', KEYS[1], '1', 'NX', 'PX', ARGV[1])";
 
 /// [`FlowStore`] and [`ReplayGuard`] on Redis.
@@ -24,6 +25,7 @@ pub struct RedisFlowStore {
     keys: KeySpace,
     put: Script,
     take: Script,
+    peek: Script,
     first_use: Script,
 }
 
@@ -34,6 +36,7 @@ impl RedisFlowStore {
             keys,
             put: Script::new(PUT_LUA),
             take: Script::new(TAKE_LUA),
+            peek: Script::new(PEEK_LUA),
             first_use: Script::new(FIRST_USE_LUA),
         }
     }
@@ -49,6 +52,13 @@ fn family(kind: FlowKind) -> &'static str {
         FlowKind::SamlRequest => "saml_req",
         FlowKind::LoginCode => "login_code",
         FlowKind::OidcDebug => "oidc_debug",
+        FlowKind::McpUpstreamState => "mcp_up_state",
+        FlowKind::OAuthFlow => "oauth_flow",
+        FlowKind::OAuthCode => "oauth_code",
+        FlowKind::DeviceCode => "device_code",
+        FlowKind::ByokCode => "byok_code",
+        FlowKind::McpDraft => "mcp_draft",
+        FlowKind::McpCache => "mcp_cache",
     }
 }
 
@@ -75,6 +85,19 @@ impl FlowStore for RedisFlowStore {
         let reply = self
             .client
             .eval(&self.take, &self.key(family(kind), id), &[])
+            .await
+            .map_err(SessionStoreError::from)?;
+        match reply {
+            Value::Nil => Ok(None),
+            Value::BulkString(value) => Ok(Some(value)),
+            _ => Err(SessionStoreError::Corrupt),
+        }
+    }
+
+    async fn peek(&self, kind: FlowKind, id: &str) -> Result<Option<Vec<u8>>, SessionStoreError> {
+        let reply = self
+            .client
+            .eval(&self.peek, &self.key(family(kind), id), &[])
             .await
             .map_err(SessionStoreError::from)?;
         match reply {

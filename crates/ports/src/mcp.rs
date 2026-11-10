@@ -1,0 +1,570 @@
+//! MCP gateway contracts (design §8.10, plan P7 Task 7): the Redis-backed session store and event
+//! bus, upstream connectors and clients, per-user upstream credentials and the embedding index.
+//!
+//! Object safety: only [`UpstreamConnector`] and [`UpstreamClient`] return `BoxFuture`, because the
+//! transport is chosen at run time and callers hold `Arc<dyn ..>`. Every other trait here uses
+//! `impl Future` and is used through generics, never through `&dyn`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::Stream;
+use futures_util::future::BoxFuture;
+use jiff::Timestamp;
+use litellm_domain::ids::{InstanceId, McpServerId, OrgId, TeamId, UserId};
+use litellm_domain::mcp::event_id::EventId;
+use litellm_domain::mcp::server::McpServerDef;
+use litellm_domain::mcp::session::{
+    McpSessionRecord, OwnedSession, OwnerFp, SessionCaps, SessionId, UpstreamRef,
+};
+use litellm_domain::mcp::ServerEvent;
+use litellm_domain::mcp::pin::ToolDef;
+use litellm_util::secret::SecretValue;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+/// Why a session-store or event-bus operation failed. Never carries payloads or session ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum McpStoreError {
+    /// The backend cannot be reached; callers fail closed.
+    #[error("mcp session store unavailable")]
+    Unavailable,
+    #[error("mcp session store timed out")]
+    Timeout,
+    /// Stored data does not decode.
+    #[error("mcp session store data is corrupt")]
+    Corrupt,
+    /// A lease or stream claim was superseded by a newer holder.
+    #[error("mcp session store operation fenced")]
+    Fenced,
+}
+
+/// A page of results; `next` is an opaque cursor, `None` at the end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next: Option<String>,
+}
+
+/// One in-flight request lease. It expires on its own, so a dead instance never leaves a session
+/// permanently busy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lease {
+    pub sid: SessionId,
+    pub instance: InstanceId,
+    pub token: u64,
+    pub expires_at: Timestamp,
+}
+
+/// The outcome of taking over the server-to-client stream of a session. `previous_owner` is the
+/// instance that must be told to close its stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamClaim {
+    pub epoch: u64,
+    pub previous_owner: Option<InstanceId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapOutcome {
+    WithinCap,
+    Evicted(Vec<SessionId>),
+    RejectTooMany,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub sid_prefix: String,
+    pub client_name: Option<String>,
+    pub client_version: Option<String>,
+    pub user: Option<UserId>,
+    pub key_alias: Option<String>,
+    pub team: Option<TeamId>,
+    pub client_ip: IpAddr,
+    pub last_seen: Timestamp,
+    pub in_flight: u32,
+    pub instance_ids: Vec<InstanceId>,
+}
+
+/// Session records in Redis. Atomicity exists only inside one session (`claim_stream`, `create`,
+/// `lease_in_flight`, `terminate`); the owner and organization indexes are advisory, so
+/// `enforce_cap` is best effort and may be overshot by concurrent `initialize` calls.
+pub trait McpSessionStore: Send + Sync {
+    /// Stores the record and the original `initialize` request. A write failure is an error:
+    /// `initialize` must fail instead of handing out a session that cannot be resumed.
+    fn create(
+        &self,
+        sid: &SessionId,
+        rec: &McpSessionRecord,
+        init: &[u8],
+    ) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
+    /// The live record; a terminated session (tombstone) is `None`.
+    fn load(
+        &self,
+        sid: &SessionId,
+    ) -> impl Future<Output = Result<Option<McpSessionRecord>, McpStoreError>> + Send;
+
+    /// Renews the idle lifetime; `false` when the session is gone (a touch never recreates one).
+    fn touch(
+        &self,
+        sid: &SessionId,
+        ttl: Duration,
+    ) -> impl Future<Output = Result<bool, McpStoreError>> + Send;
+
+    fn lease_in_flight(
+        &self,
+        sid: &SessionId,
+        instance: &InstanceId,
+        ttl: Duration,
+    ) -> impl Future<Output = Result<Lease, McpStoreError>> + Send;
+
+    fn release_in_flight(
+        &self,
+        lease: &Lease,
+    ) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
+    /// Deletes the record and leaves a tombstone for the replay window.
+    fn terminate(&self, sid: &SessionId) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
+    fn owner_sessions(
+        &self,
+        owner: &OwnerFp,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<OwnedSession>, McpStoreError>> + Send;
+
+    /// Advisory: reads the owner index, repairs it, evicts the oldest idle sessions above the cap.
+    fn enforce_cap(
+        &self,
+        owner: &OwnerFp,
+        caps: SessionCaps,
+    ) -> impl Future<Output = Result<CapOutcome, McpStoreError>> + Send;
+
+    fn list_by_org(
+        &self,
+        org: OrgId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Page<SessionSummary>, McpStoreError>> + Send;
+
+    /// Atomic within the session's hash tag: bumps the stream epoch, takes ownership and returns
+    /// the previous owner. Publishes nothing; the caller sends `InstanceMsg::Revoke`.
+    fn claim_stream(
+        &self,
+        sid: &SessionId,
+        instance: &InstanceId,
+    ) -> impl Future<Output = Result<StreamClaim, McpStoreError>> + Send;
+
+    /// Reads the current stream epoch, the cheap check a stream writer runs each keepalive.
+    fn stream_epoch(
+        &self,
+        sid: &SessionId,
+    ) -> impl Future<Output = Result<Option<u64>, McpStoreError>> + Send;
+
+    fn record_upstream(
+        &self,
+        sid: &SessionId,
+        server: McpServerId,
+        upstream: &UpstreamRef,
+    ) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
+    /// Registers a server-to-client request (elicitation, sampling) awaiting the client's answer.
+    fn register_pending(
+        &self,
+        sid: &SessionId,
+        rpc_id: &str,
+        instance: &InstanceId,
+        ttl: Duration,
+    ) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
+    fn pending_owner(
+        &self,
+        sid: &SessionId,
+        rpc_id: &str,
+    ) -> impl Future<Output = Result<Option<InstanceId>, McpStoreError>> + Send;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ReplayError {
+    /// The event id does not belong to the session or principal asking; nothing is returned.
+    #[error("event id is foreign to this session or unbound")]
+    ForeignOrUnbound,
+    #[error("event store unavailable")]
+    Unavailable,
+}
+
+pub type ReplayStream =
+    Pin<Box<dyn Stream<Item = Result<(EventId, ServerEvent), ReplayError>> + Send>>;
+
+/// A message between gateway instances.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InstanceMsg {
+    NewEvents(SessionId),
+    Revoke {
+        sid: SessionId,
+        epoch: u64,
+    },
+    ClientResponse {
+        sid: SessionId,
+        rpc_id: String,
+        body: Value,
+    },
+}
+
+pub type InstanceStream = Pin<Box<dyn Stream<Item = InstanceMsg> + Send>>;
+
+/// Server-sent events of a session and instance-to-instance messages.
+pub trait McpEventBus: Send + Sync {
+    /// Appends to the session's stream, bounded by the replay window, and returns the event id
+    /// (bound to the session, so a replay can never cross sessions).
+    fn append(
+        &self,
+        sid: &SessionId,
+        stream_id: &str,
+        event: &ServerEvent,
+    ) -> impl Future<Output = Result<EventId, McpStoreError>> + Send;
+
+    /// Events after `last_event_id`, verified to belong to `sid` before any event is returned.
+    fn replay_after(
+        &self,
+        sid: &SessionId,
+        last_event_id: &str,
+    ) -> impl Future<Output = Result<ReplayStream, ReplayError>> + Send;
+
+    /// Records which session a request stream belongs to, on its first event.
+    fn bind_stream(
+        &self,
+        stream_id: &str,
+        sid: &SessionId,
+    ) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
+    /// One `SPUBLISH`, independent of any script.
+    fn publish_instance(
+        &self,
+        instance: &InstanceId,
+        msg: &InstanceMsg,
+    ) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
+    fn subscribe_instance(
+        &self,
+        instance: &InstanceId,
+    ) -> impl Future<Output = Result<InstanceStream, McpStoreError>> + Send;
+}
+
+/// Per-request context of an upstream call.
+#[derive(Debug, Clone)]
+pub struct CallContext {
+    pub request_id: String,
+    pub principal_ref: Option<String>,
+    pub deadline: Duration,
+    pub cancel: CancellationToken,
+}
+
+/// Header names and values for an upstream request. `Debug` shows names only.
+#[derive(Clone, Default)]
+pub struct OutboundHeaders(BTreeMap<String, SecretValue>);
+
+impl OutboundHeaders {
+    pub fn new(headers: BTreeMap<String, SecretValue>) -> OutboundHeaders {
+        OutboundHeaders(headers)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &SecretValue)> {
+        self.0.iter().map(|(name, value)| (name.as_str(), value))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for OutboundHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.0.keys()).finish()
+    }
+}
+
+/// Where the credential of an upstream call came from. Org-private servers never use `Platform`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialSource {
+    None,
+    Platform,
+    Org(OrgId),
+    User(UserId),
+    Passthrough,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedCredential {
+    pub headers: OutboundHeaders,
+    pub kind: CredentialSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConnectError {
+    #[error("upstream mcp server unavailable")]
+    Unavailable,
+    #[error("upstream mcp server timed out")]
+    Timeout,
+    #[error("upstream rejected the credential")]
+    AuthRejected,
+    #[error("upstream requires more scope")]
+    InsufficientScope { scope: Option<String> },
+    #[error("destination refused by the egress policy")]
+    Blocked,
+    #[error("upstream mcp protocol error: {0}")]
+    Protocol(String),
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum UpstreamError {
+    #[error("upstream mcp server unavailable")]
+    Unavailable,
+    #[error("upstream mcp server timed out")]
+    Timeout,
+    #[error("request cancelled")]
+    Cancelled,
+    #[error("upstream session expired")]
+    SessionExpired,
+    #[error("upstream rejected the credential")]
+    AuthRejected,
+    #[error("upstream requires more scope")]
+    InsufficientScope { scope: Option<String> },
+    #[error("upstream error {code}: {message}")]
+    Rpc {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
+    #[error("upstream mcp protocol error: {0}")]
+    Protocol(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolPage {
+    pub tools: Vec<ToolDef>,
+    pub next_cursor: Option<String>,
+}
+
+/// Prompts and resources are passed through as JSON; the gateway only rewrites names and uris.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemPage {
+    pub items: Vec<Value>,
+    pub next_cursor: Option<String>,
+}
+
+pub trait UpstreamConnector: Send + Sync {
+    fn connect<'a>(
+        &'a self,
+        server: &'a McpServerDef,
+        cred: &'a ResolvedCredential,
+        session: Option<&'a UpstreamRef>,
+        ctx: &'a CallContext,
+    ) -> BoxFuture<'a, Result<Arc<dyn UpstreamClient>, ConnectError>>;
+}
+
+pub trait UpstreamClient: Send + Sync {
+    /// The upstream session id to store in the gateway session, when the transport has one.
+    fn session_id(&self) -> Option<String>;
+
+    fn list_tools<'a>(
+        &'a self,
+        cursor: Option<&'a str>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ToolPage, UpstreamError>>;
+
+    fn call_tool<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Option<Value>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, UpstreamError>>;
+
+    fn list_prompts<'a>(
+        &'a self,
+        cursor: Option<&'a str>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ItemPage, UpstreamError>>;
+
+    fn get_prompt<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Option<Value>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, UpstreamError>>;
+
+    fn list_resources<'a>(
+        &'a self,
+        cursor: Option<&'a str>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ItemPage, UpstreamError>>;
+
+    fn read_resource<'a>(
+        &'a self,
+        uri: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Value, UpstreamError>>;
+
+    fn subscribe<'a>(
+        &'a self,
+        uri: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), UpstreamError>>;
+
+    /// Tells the upstream to stop the request with this id.
+    fn cancel<'a>(&'a self, request_id: &'a str) -> BoxFuture<'a, Result<(), UpstreamError>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserCredentialKind {
+    ApiKey,
+    OAuth,
+}
+
+impl UserCredentialKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::ApiKey => "api_key",
+            Self::OAuth => "oauth",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<UserCredentialKind> {
+        match name {
+            "api_key" => Some(Self::ApiKey),
+            "oauth" => Some(Self::OAuth),
+            _ => None,
+        }
+    }
+}
+
+/// A per-user upstream credential to store. The store seals `secret` under the organization key;
+/// the ciphertext is bound to (user, server, kind, version).
+#[derive(Debug, Clone)]
+pub struct NewUserCredential {
+    pub user: UserId,
+    pub org: OrgId,
+    pub server: McpServerId,
+    pub kind: UserCredentialKind,
+    pub secret: SecretValue,
+    pub expires_at: Option<Timestamp>,
+    pub scopes: Vec<String>,
+    pub issuer: Option<String>,
+    pub subject: Option<String>,
+    pub binding_proof: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredUserCredential {
+    pub user: UserId,
+    pub org: OrgId,
+    pub server: McpServerId,
+    pub kind: UserCredentialKind,
+    pub secret: SecretValue,
+    pub expires_at: Option<Timestamp>,
+    pub scopes: Vec<String>,
+    pub issuer: Option<String>,
+    pub subject: Option<String>,
+    pub binding_proof: Option<Vec<u8>>,
+    pub version: u64,
+}
+
+/// Credential metadata for listings; never carries the secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserCredentialMeta {
+    pub user: UserId,
+    pub org: OrgId,
+    pub kind: UserCredentialKind,
+    pub expires_at: Option<Timestamp>,
+    pub scopes: Vec<String>,
+    pub version: u64,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutOutcome {
+    Stored { version: u64 },
+    Stale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UserCredentialError {
+    /// The organization key was shredded or the row does not open under its binding.
+    #[error("credential cannot be opened")]
+    Unreadable,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+pub trait UpstreamCredentialStore: Send + Sync {
+    fn get(
+        &self,
+        user: UserId,
+        server: McpServerId,
+        kind: UserCredentialKind,
+    ) -> impl Future<Output = Result<Option<StoredUserCredential>, UserCredentialError>> + Send;
+
+    /// Inserts or replaces the row and returns its new version.
+    fn put(
+        &self,
+        credential: &NewUserCredential,
+    ) -> impl Future<Output = Result<u64, UserCredentialError>> + Send;
+
+    /// Replaces the row only if it still has `expected_version` (one `UPDATE .. WHERE version`),
+    /// so of two concurrent refreshers exactly one stores.
+    fn put_if_version(
+        &self,
+        credential: &NewUserCredential,
+        expected_version: u64,
+    ) -> impl Future<Output = Result<PutOutcome, UserCredentialError>> + Send;
+
+    fn delete(
+        &self,
+        user: UserId,
+        server: McpServerId,
+        kind: UserCredentialKind,
+    ) -> impl Future<Output = Result<bool, UserCredentialError>> + Send;
+
+    fn list_for_server(
+        &self,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<Vec<UserCredentialMeta>, UserCredentialError>> + Send;
+
+    fn delete_for_org(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<u64, UserCredentialError>> + Send;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EmbeddingIndexError {
+    #[error("embedding index unavailable")]
+    Unavailable,
+}
+
+pub trait EmbeddingIndex: Send + Sync {
+    fn upsert(
+        &self,
+        key: &str,
+        vector: &[f32],
+    ) -> impl Future<Output = Result<(), EmbeddingIndexError>> + Send;
+
+    /// The `k` keys nearest to `query` among those under `scope`, best first.
+    fn top_k(
+        &self,
+        query: &[f32],
+        k: usize,
+        scope: &str,
+    ) -> impl Future<Output = Result<Vec<(String, f32)>, EmbeddingIndexError>> + Send;
+}
+
+const _: Option<&dyn UpstreamClient> = None;
+const _: Option<&dyn UpstreamConnector> = None;

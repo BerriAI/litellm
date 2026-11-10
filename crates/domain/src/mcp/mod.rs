@@ -17,3 +17,10 @@ pub mod server;
 pub mod session;
 pub mod stdio;
 pub mod variable;
+
+/// A server-to-client JSON-RPC notification or request carried on a session stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerEvent {
+    pub method: String,
+    pub params: serde_json::Value,
+}
