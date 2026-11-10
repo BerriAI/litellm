@@ -16,6 +16,11 @@ Status: Accepted **[设计方决定]**（P4 计划执行期裁定 E-T1-1 至 E-T
 6. **多租户安全判据。** 私有 deployment 缺少自己的凭证时绝不回退到宿主身份或平台凭证。客户端给出的 URL 或文件指针不得原样透传给带网关凭证的上游，客户端文档 URL 只经 public-only 策略。识别类逻辑一律白名单加 fail closed。
 7. **WebSocket 认证。** 升级请求的密钥来自头部或 SDK 的 `openai-insecure-api-key.` 子协议 token，其余同头部密钥的查找与限流路径，握手只选无密钥的子协议。
 8. **配置键。** 新键按 `[responses]`、`[realtime]`、`[resources]`、`[jobs]`、`[passthrough]`、`[uploads]` 分节，未知键启动失败（退出码 2）。入站体积限制对 multipart 上传与 passthrough 命中请求豁免，其余不变。
+9. **passthrough 的请求推导上界。** 声明了解析器而没有 `max_cost_per_request` 的 Anthropic messages 端点，上界由请求本身推导：输入取请求体字节数（假设一个输入 token 至少占一个字节），输出取 `max_tokens`，按目录价计，结算额以该上界封顶并在证据记 `capped_from`。含 `cache_control`、`service_tier`、`inference_geo`、`speed`、provider 自跑工具或没有正数 `max_tokens` 的请求不推导，保持不可界定。
+10. **向量库搜索是可计费的准入 operation。** 形态 `VECTOR_STORE_SEARCH`，上界与结算用量都是每个查询字符串一个 `SearchQueries` 加查询文本字节数的 embedding 输入上界。`rewrite_query: true` 或非文本查询不可界定。目录里没有 `SearchQueries` 单价时，硬预算作用域拒绝，其余作用域放行并留待恢复（用户裁定 E-T14b-1）。真实 embedding token 计量推迟到 P9。
+11. **同一文件在同一向量库只挂载一次由唯一索引保证。** 冲突映射为 `Duplicate`，再映射为 400 `InvalidRequest`，并发挂载恰有一次成功。
+12. **FileCopier 由 files 端点实现，经请求扩展注入。** 只复制调用者拥有的、有 `active` 绑定的文件，字节经与上传相同的检查单分支流式写到向量库的 deployment，字节数与记录不符即删除。副本用 `adopt_binding` 绑定（仅当文件仍为 `active` 且该 deployment 无绑定或只有 `failed` 绑定），任何失败路径都删除已上传的副本。组织私有 deployment 绝不回退到宿主或平台凭证，客户端 URL 与文件指针不进入复制。
+13. **删除 team 的级联把 active 托管资源转 `deleting`。** `retire_team` 在软删除 team 的同一事务内把该 team 的 active 资源及其 active 绑定转 `deleting`（`TeamDeleted` 事件落地），provider 侧删除由每实例补偿循环异步完成，成功为 `deleted`，超重试预算为 `orphaned` 并告警，之后 DEK shred 才放行。只动该 team 自己的行，重复执行是空操作，有未决 operation 的 team 在级联前已被 409 拒绝。
 
 ## Alternatives Considered
 
@@ -39,5 +44,7 @@ Costs:
 ## 未决项（待用户裁定，未实现）
 
 - provider 内置 passthrough 通配路由（`/openai/{endpoint}` 等）没有目标解析实现
+- 已裁定并实现（2026-11-10）：删除 team 的级联把 active 托管资源转 `deleting`（决定 13），因此已删除 team 的资源经补偿删除后 shred 放行。
+- 已裁定并实现（2026-11-10）：`FileCopier` 的注入与实现、Anthropic 请求推导上界、向量库搜索计费、重复挂载错误映射，见决定 9 至 12 与设计 §8.18.10 后续回写。
 - 已裁定（2026-11-09）：官方 SDK 的 WebSocket 把密钥放在子协议 `openai-insecure-api-key.<key>` 里，所有 WebSocket 路由除头部外也接受该形态（头部优先，精确前缀，空或不一致即 401，握手不回显密钥）。
-- 已裁定并实现（2026-11-10）：DEK crypto-shred 由 `deferred_effects` 表加 leader 任务 `dek_crypto_shred` 承担。级联删除在同一事务登记效果，任务在单事务内检查前置条件（team 已删除、无未决 operation、托管资源全为 `deleted` 或 `orphaned`）并销毁 `team_deks` 行，已删除 team 不再生成新数据密钥。剩余边界：删除 team 的级联尚未把 active 托管资源转 `deleting`，组织私有凭证的销毁未实现，其他实例的数据密钥缓存在 300 秒内仍可解密，备份不受影响，见设计 §6.1。
+- 已裁定并实现（2026-11-10）：DEK crypto-shred 由 `deferred_effects` 表加 leader 任务 `dek_crypto_shred` 承担。级联删除在同一事务登记效果，任务在单事务内检查前置条件（team 已删除、无未决 operation、托管资源全为 `deleted` 或 `orphaned`）并销毁 `team_deks` 行，已删除 team 不再生成新数据密钥。剩余边界：组织私有凭证的销毁未实现，其他实例的数据密钥缓存在 300 秒内仍可解密，备份不受影响，见设计 §6.1。
