@@ -555,11 +555,16 @@ async fn a_failed_completion_rolls_the_key_destruction_back() {
         let (_, team, sealed) = e.sealed_team().await;
         e.delete(team).await;
         let job = job(&e.h.pools, 10);
-        sqlx::raw_sql(
+        sqlx::query!(
             "CREATE FUNCTION refuse_completion() RETURNS trigger LANGUAGE plpgsql AS
-               $$ BEGIN RAISE EXCEPTION 'completion refused'; END $$;
-             CREATE TRIGGER refuse_completion BEFORE UPDATE ON deferred_effects
-               FOR EACH ROW EXECUTE FUNCTION refuse_completion();",
+               $$ BEGIN RAISE EXCEPTION 'completion refused'; END $$"
+        )
+        .execute(&e.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "CREATE TRIGGER refuse_completion BEFORE UPDATE ON deferred_effects
+               FOR EACH ROW EXECUTE FUNCTION refuse_completion()"
         )
         .execute(&e.h.pool)
         .await
@@ -583,7 +588,7 @@ async fn a_failed_completion_rolls_the_key_destruction_back() {
             PLAIN
         );
 
-        sqlx::raw_sql("DROP TRIGGER refuse_completion ON deferred_effects")
+        sqlx::query!("DROP TRIGGER refuse_completion ON deferred_effects")
             .execute(&e.h.pool)
             .await
             .unwrap();
