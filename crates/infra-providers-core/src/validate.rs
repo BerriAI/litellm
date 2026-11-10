@@ -16,8 +16,8 @@ use crate::quirks::QuirkRegistry;
 use crate::services::ServiceRegistry;
 use crate::spec::{
     AuthKind, Family, InputSource, KnownIds, MESSAGES_CAP, ParamTable, ProviderSpec, RuleOverlap,
-    SCHEMA_VERSION, SpecError, SpecProtocol, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec,
-    spec_hash,
+    SCHEMA_VERSION, ServiceUnits, SpecError, SpecProtocol, SpecService, StreamUsage, Trust,
+    UsageSourceSpec, ValidatedSpec, spec_hash,
 };
 
 /// The built-in local-class specs that may reach a private network (§7.4.2, §8.14).
@@ -101,6 +101,13 @@ fn services(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
                 service,
                 units: declared.units,
             });
+        }
+        match declared.chunk_tokens {
+            Some(_) if service != SpecService::Rerank || declared.units != ServiceUnits::SearchUnits => {
+                errors.push(SpecError::ServiceChunkTokensMisplaced(service));
+            }
+            Some(0) => errors.push(SpecError::ServiceChunkTokensZero(service)),
+            _ => {}
         }
         if declared.stream && !service.streamable() {
             errors.push(SpecError::ServiceNotStreamable(service));
