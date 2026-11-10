@@ -456,6 +456,7 @@ owner 通过受审计的 `POST /admin/v1/keys/{id}/claim` 领取；有权为该 
 
 **实现期回写（P2，计划 D26、R4、C2、C3）** **[设计方决定]**：
 - **阶段归属**：P2 落地除"删除 Deployment"外的各行（其判定对象 `async_jobs`、`managed_resource_bindings` 在 P4 建立，**"删除 Deployment"整行归 P4**，P2 不提供 deployment 删除用例，R4）。各行的后续阶段效果（Responses 不可访问 P4、L2 namespace 作废 P3、延迟 crypto-shred P4、授权服务器 grant 吊销 P6、async/托管资源引用 P4）在 P2 以级联结果中的"待后续阶段处理"列表返回，不做空实现。"删除全局资源：被 fallback 链引用时拒绝"归 P3/P4（P2 无 fallback 表，C3）。
+- **延迟 crypto-shred（实现期回写，P4 后续，E-T27-8 裁定）** **[设计方决定]**：表 `deferred_effects(kind, team_id, created_at, completed_at)`，主键 `(kind, team_id)`，目前只有 `kind = dek_crypto_shred`。`retire_team` 在软删除 team 的同一事务内写入该行（删除 team，以及删除组织时其 system team，`ON CONFLICT DO NOTHING`），因此级联提交即持久登记，崩溃或重启不丢。leader 任务 `dek_crypto_shred`（每小时，仅 admin 角色）按 team id 分页扫描未完成的行，对每个 team 在**一个事务**内依次：作业围栏、`teams` 行 `FOR UPDATE SKIP LOCKED`（被并发写者占用则本轮跳过，`Busy`）、确认 team 已删除、锁效果行（已完成则 `AlreadyDone`）、统计未决 operation（reserved、dispatched、async_pending、uncertain）和不在 `deleted`、`orphaned` 的托管资源，任一非零即不执行，之后 `DELETE FROM team_deks`、置 `completed_at`、写审计 `team.dek_shred`（actor `system`）。因为 operation 与托管资源的写入都以外键持有 `teams` 行的 `KEY SHARE`，锁与检查之间不会漏掉并发写入：已提交的被检查看见，未提交的使任务本轮跳过，提交在 shred 之后的写入会发现 team 已删除（准入已有 `TeamDeleted`）。`PgTeamDekRepo::get_or_create` 在持 `kek_state` 共享锁之后对 `teams` 行取 `FOR KEY SHARE` 并要求未删除，已删除 team 不再生成新数据密钥（`TeamDekError::TeamDeleted`），读取已 shred 的数据因此失败而不是被新密钥静默替换。边界：其他实例的 `TeamSealer` 在 `TEAM_DEK_TTL`（300 秒）内仍持有明文数据密钥，数据在该窗口内仍可解开；数据库备份与副本中的包裹密钥与密文随备份保留期存在，crypto-shred 对备份只在备份过期后生效；组织私有凭证的销毁不在本任务（见 ADR 037 未决项）。**删除 team 的级联尚未把 active 托管资源转 `deleting`**（状态机已有 `TeamDeleted` 事件但无调用方），因此仍有 active 资源的已删除 team 不会被 shred，直到它们被删除或孤立。
 - **软删除（R4）**：`model_groups`、`deployments` 有 `deleted_at`，名称唯一改为只在存活行中成立的部分唯一索引，快照查询过滤已删除行。删除 model group 时同事务软删除其 deployment（C3）；别名指向已删除的 model group 时解析为 `None`，不回退到后续解析步骤（有意为之，§6.3）。
 - **全局加锁顺序（C2）**：组织 → team → project → model group → key。级联删除对父行 `FOR UPDATE`，子行写入对父行 `FOR KEY SHARE` 并重查存活；key 按 id 序加锁。所有写入入口（含 key 签发/轮换/领取、EndUser 创建的"组织 → 配额行"）遵守同一顺序。
 - **409 计数**：删除 Team 的 active key 计数包括全部 live key（pending_claim、active、rotating、blocked，C3）。
@@ -2754,7 +2755,7 @@ Codex 的典型用法是客户端 `store=false` 并自己携带包含 `encrypted
 | OAuth 记录清理 | 每小时 | 过期的授权服务器 grant、30 天未使用的 `oauth_clients`、MCP 上游 DCR client 与 draft（§8.10.12、§8.10.15） |
 | billing 归档 | 每日 | 超过围栏期限的 operation 移入 `billing_operations_archive`（§8.7.1） |
 | 导出产物清理 | 每日 | 删除 7 天前的 `spend_export_chunks`；telemetry 报告、autorouter baseline、smart router rollup 的保留期清理 |
-| 延迟 crypto-shred | 每小时 | 已删除且责任结清的组织/team 的 DEK 与凭证（§6.1），前提是托管资源已全部 `deleted` 或 `orphaned`（§8.18.6.7） |
+| 延迟 crypto-shred `dek_crypto_shred` | 每小时 | 已删除且责任结清的 team 的 DEK（§6.1），前提是无未决 operation 且托管资源已全部 `deleted` 或 `orphaned`（§8.18.6.7）；**[实现期回写]** 效果行在 `deferred_effects`，与级联同事务写入，单事务检查并销毁，见 §6.1 回写；组织私有凭证的销毁未实现 |
 | 实例心跳清理 | 每分钟 | 移除过期的 `instance_heartbeats` |
 | 外部配置同步 | 按配置 | prompt 外部源（GitLab、Bitbucket，§8.23.1）与 OpenAPI 规格刷新（§8.10.14）；MCP server 与 search tools 属于配置快照，不需要重载任务 |
 | 授权时钟 `license_clock_tick` | 每 5 分钟 | 推进 `license_clock.high_water_at`（§8.17.7） |
@@ -3678,7 +3679,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 **附录 A.2 状态**
 - 本阶段有 test_suite 用例 id 且不依赖真实上游字节的行改为"已验收"：`/utils/model_info`、`/utils/supported_openai_params`、`/utils/token_counter`。`/utils/transform_request` 保持"实现中"（只预览 chat 请求，`transform_debug` 能力未实现）。依赖录制或 live 的行（Responses、Realtime、Files、Batches、Fine-tuning、Videos、Vector stores、Assistants 族、Containers、Evals、Skills、Gemini 原生、Passthrough 各行）保持"实现中"，欠账见 `docs/superpowers/live-acceptance-register.md`。旧 `native_background_mode` 由 §8.18.4.1 取代。
 
-**未做且需裁定的项**：`gemini_count_tokens_builds_request`（建议删除，`CountTokensProvider` 是 Anthropic 形态，Gemini countTokens 在本地计数）、DEK crypto-shred 延迟任务（没有持久化队列）、`FileCopier`（`VectorStoreResources::over` 无注入点）、请求推导上界（Anthropic `max_tokens`）、OpenAI 流 `stream_options.include_usage` 注入。
+**未做且需裁定的项**：`gemini_count_tokens_builds_request`（建议删除，`CountTokensProvider` 是 Anthropic 形态，Gemini countTokens 在本地计数）、`FileCopier`（`VectorStoreResources::over` 无注入点）、请求推导上界（Anthropic `max_tokens`）、OpenAI 流 `stream_options.include_usage` 注入。
 
 ### 8.19 callback 集成
 
