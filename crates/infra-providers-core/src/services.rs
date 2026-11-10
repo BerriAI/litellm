@@ -6,7 +6,6 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use litellm_domain::money::Quantity;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
@@ -19,6 +18,7 @@ use litellm_ports::provider::{
 };
 use litellm_protocol::{audio, images, moderations, ocr, rerank};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -35,6 +35,7 @@ const IMAGE_VARIATION_FIELDS: [&str; 1] = ["image"];
 const AUDIO_FIELDS: [&str; 1] = ["file"];
 const MASK: &str = "mask";
 const SSE: &str = "sse";
+const ANNOTATION_FIELDS: [&str; 2] = ["bbox_annotation_format", "document_annotation_format"];
 
 /// A service implementation compiled in for an upstream whose wire format is not OpenAI shaped.
 pub trait ServiceImpl: Send + Sync {
@@ -241,13 +242,6 @@ impl CompatAdapter {
             "compat_service_has_no_implementation"
         );
         refusal(UpstreamErrorClass::Server)
-    }
-
-    fn unserved<'a, T: Send + 'a>(
-        &self,
-        service: SpecService,
-    ) -> BoxFuture<'a, Result<T, UpstreamError>> {
-        Box::pin(std::future::ready(Err(self.unserved_error(service))))
     }
 
     fn units(&self, service: SpecService) -> Option<ServiceUnits> {
@@ -547,23 +541,136 @@ impl AudioProvider for CompatAdapter {
     }
 }
 
+fn rerank_usage(units: ServiceUnits, response: &rerank::Response) -> Usage {
+    let billed = response
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.billed_units.as_ref());
+    let mut usage = wire::requested();
+    match units {
+        ServiceUnits::SearchUnits => {
+            if let Some(units) = billed.and_then(|billed| billed.search_units) {
+                usage
+                    .service
+                    .insert(ServiceUnit::RerankSearchUnits, Quantity::from_u64(units));
+            }
+        }
+        ServiceUnits::Queries => {
+            usage.usage_source = UsageSource::Estimated;
+            usage
+                .service
+                .insert(ServiceUnit::RerankQueries, Quantity::from_u64(1));
+        }
+        ServiceUnits::Tokens => {
+            if let Some(tokens) = billed.and_then(|billed| billed.input_tokens) {
+                usage.input_uncached = tokens;
+            }
+        }
+        _ => {}
+    }
+    usage
+}
+
+fn ocr_usage(units: ServiceUnits, annotated: bool, response: &ocr::Response) -> Usage {
+    let mut usage = wire::requested();
+    let processed = response.usage_info.as_ref().map(|info| info.pages_processed);
+    let (ServiceUnits::Pages, Some(pages)) = (units, processed) else {
+        return usage;
+    };
+    usage
+        .service
+        .insert(ServiceUnit::OcrPages, Quantity::from_u64(pages));
+    if annotated {
+        usage
+            .service
+            .insert(ServiceUnit::OcrAnnotationPages, Quantity::from_u64(pages));
+    }
+    usage
+}
+
+pub(crate) fn ocr_annotated(request: &ocr::Request) -> bool {
+    ANNOTATION_FIELDS.iter().any(|field| {
+        request
+            .extra
+            .get(*field)
+            .is_some_and(|value| !value.is_null())
+    })
+}
+
+fn is_inline_document(document: &Value) -> bool {
+    let Some(object) = document.as_object() else {
+        return false;
+    };
+    let field = match object.get("type").and_then(Value::as_str) {
+        Some("document_url") => "document_url",
+        Some("image_url") => "image_url",
+        _ => return false,
+    };
+    object
+        .get(field)
+        .and_then(|value| value.as_str().or_else(|| value.get("url")?.as_str()))
+        .is_some_and(|url| url.trim_start().to_ascii_lowercase().starts_with("data:"))
+}
+
+impl CompatAdapter {
+    async fn json_service<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        env: &Env<'_>,
+        service: SpecService,
+        request: &Req,
+    ) -> Result<Resp, UpstreamError> {
+        let body = json_body(request)?;
+        let bytes = self.unary(env, service, body).await?;
+        parse_json(&bytes)
+    }
+}
+
 impl ModerationsProvider for CompatAdapter {
     fn moderate<'a>(
         &'a self,
-        _: Call<'a, moderations::Request>,
+        call: Call<'a, moderations::Request>,
     ) -> UnaryResult<'a, moderations::Response> {
-        self.unserved(SpecService::Moderations)
+        Box::pin(async move {
+            let env = Env::of(&call);
+            let mut request = call.request;
+            request.model = Some(model_of(env.d).into_owned());
+            let response = self
+                .json_service(&env, SpecService::Moderations, &request)
+                .await?;
+            Ok((response, wire::requested()))
+        })
     }
 }
 
 impl RerankProvider for CompatAdapter {
-    fn rerank<'a>(&'a self, _: Call<'a, rerank::Request>) -> UnaryResult<'a, rerank::Response> {
-        self.unserved(SpecService::Rerank)
+    fn rerank<'a>(&'a self, call: Call<'a, rerank::Request>) -> UnaryResult<'a, rerank::Response> {
+        Box::pin(async move {
+            let env = Env::of(&call);
+            let mut request = call.request;
+            request.model = model_of(env.d).into_owned();
+            let service = SpecService::Rerank;
+            let response: rerank::Response = self.json_service(&env, service, &request).await?;
+            let units = self.units(service).unwrap_or(ServiceUnits::SearchUnits);
+            let usage = rerank_usage(units, &response);
+            Ok((response, usage))
+        })
     }
 }
 
 impl OcrProvider for CompatAdapter {
-    fn ocr<'a>(&'a self, _: Call<'a, ocr::Request>) -> UnaryResult<'a, ocr::Response> {
-        self.unserved(SpecService::Ocr)
+    fn ocr<'a>(&'a self, call: Call<'a, ocr::Request>) -> UnaryResult<'a, ocr::Response> {
+        Box::pin(async move {
+            let env = Env::of(&call);
+            let mut request = call.request;
+            if !is_inline_document(&request.document) {
+                return Err(refusal(UpstreamErrorClass::BadRequest));
+            }
+            request.model = model_of(env.d).into_owned();
+            let service = SpecService::Ocr;
+            let response: ocr::Response = self.json_service(&env, service, &request).await?;
+            let units = self.units(service).unwrap_or(ServiceUnits::Pages);
+            let usage = ocr_usage(units, ocr_annotated(&request), &response);
+            Ok((response, usage))
+        })
     }
 }

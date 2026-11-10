@@ -8,7 +8,8 @@ use litellm_domain::cost::bound::{
     BoundInputs, BoundUnit, Unboundable, UpperBound, apply_estimate_margin, image_service_unit,
     output_cap, price_upper_bound, token_bound_usage, unit_upper_bound,
 };
-use litellm_domain::cost::catalog::Capabilities as CatalogCapabilities;
+use litellm_domain::cost::catalog::{CatalogEntry, Capabilities as CatalogCapabilities};
+use litellm_domain::cost::price::Prices;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::usage::{ServiceTier, ServiceUnit, Usage};
 use litellm_ports::clock::Clock;
@@ -22,6 +23,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::params::ParamTarget;
+use crate::services::ocr_annotated;
 use crate::spec::{
     CatalogCap, CostBoundSpec, DefaultOutputCap, FileInput, ImageInput, InputSource, ServerTools,
     ServiceUnits, SpecProtocol, SpecService, ToolSchemaOverhead, ValidatedSpec, model_of,
@@ -45,7 +47,6 @@ const REASONING_CAPABILITY: &str = "reasoning";
 /// Content part types that carry a file or PDF in any of the OpenAI and Anthropic shapes.
 const FILE_PARTS: [&str; 3] = ["file", "document", "input_file"];
 const REASONING_OFF: &str = "none";
-
 pub struct SpecCostBound {
     spec: Arc<ValidatedSpec>,
     prices: Arc<dyn PriceLookup>,
@@ -158,8 +159,8 @@ impl SpecCostBound {
 
 impl SpecCostBound {
     /// §8.18.3 A table: a service request is bounded in the unit its spec declares, at the
-    /// request's own facts. A service the spec serves natively, and the services of Task 9c, have
-    /// no evidence to bound them by, and a declared unit with no bound rule fails closed.
+    /// request's own facts. A service the spec serves natively has no evidence to bound it by,
+    /// and a declared unit with no bound rule fails closed.
     fn service_bound(
         &self,
         service: SpecService,
@@ -175,54 +176,17 @@ impl SpecCostBound {
         if declared.native.is_some() {
             return Err(no_evidence);
         }
-        let (fixed, bound_unit) = match (service, declared.units) {
-            (
-                SpecService::ImagesGenerate
-                | SpecService::ImagesEdit
-                | SpecService::ImagesVariation,
-                ServiceUnits::Pixels,
-            ) => (Some(ServiceUnit::ImageOutPixels), BoundUnit::ImageOutPixels),
-            (
-                SpecService::ImagesGenerate
-                | SpecService::ImagesEdit
-                | SpecService::ImagesVariation,
-                ServiceUnits::Count,
-            ) => (None, BoundUnit::ImageCount),
-            (SpecService::AudioTranscription, ServiceUnits::Seconds) => {
-                (Some(ServiceUnit::AudioInSeconds), BoundUnit::AudioInSeconds)
-            }
-            (SpecService::AudioSpeech, ServiceUnits::Characters) => {
-                (Some(ServiceUnit::TtsCharacters), BoundUnit::TtsCharacters)
-            }
-            (SpecService::Rerank | SpecService::Moderations | SpecService::Ocr, _) => {
-                return Err(no_evidence);
-            }
-            _ => return Err(fail(service.name(), "units_not_bounded")),
-        };
         let entry = self
             .prices
             .model(price, &self.id(), &model_of(d))
             .ok_or(fail("cost", "price_missing"))?;
         let prices = &entry.lowered.prices;
-        let mut inputs = bound_inputs(body);
-        inputs.image_n = inputs.image_n.map(|n| n.max(1));
-        let unit = match fixed {
-            Some(unit) => unit,
-            None => image_service_unit(prices, &inputs)?,
+        let usage = match service {
+            SpecService::Rerank | SpecService::Moderations | SpecService::Ocr => {
+                self.text_service_usage(service, declared.units, body, req, &entry)?
+            }
+            _ => media_service_usage(service, declared.units, body, prices)?,
         };
-        let mut usage = Usage {
-            requests: 1,
-            ..Usage::estimated()
-        };
-        usage
-            .service
-            .insert(unit, unit_upper_bound(bound_unit, &inputs)?);
-        if matches!(body, MediaBody::ImageEdit(_) | MediaBody::ImageVariation(_)) {
-            usage.service.insert(
-                ServiceUnit::ImageInCount,
-                unit_upper_bound(BoundUnit::ImageInCount, &inputs)?,
-            );
-        }
         let ctx = PricingContext {
             at: self.clock.now(),
             explicit_cache: false,
@@ -230,6 +194,114 @@ impl SpecCostBound {
         };
         price_upper_bound(prices, &entry.lowered.adjustments, &usage, &ctx)
     }
+
+    /// The units a rerank, moderation or OCR request is bounded in: tokens at the request's input
+    /// bound, search units and queries by the request's documents, pages by the document and the
+    /// pages it lists. A request that asks for annotations also bounds the annotated pages.
+    fn text_service_usage(
+        &self,
+        service: SpecService,
+        units: ServiceUnits,
+        body: &MediaBody,
+        req: &FrozenRequest,
+        entry: &CatalogEntry,
+    ) -> Result<Usage, Unboundable> {
+        let inputs = bound_inputs(body);
+        let mut usage = Usage {
+            requests: 1,
+            ..Usage::estimated()
+        };
+        match (service, units) {
+            (SpecService::Moderations | SpecService::Rerank, ServiceUnits::Tokens) => {
+                usage.input_uncached =
+                    self.input(&self.spec.spec().cost_bound, req, &entry.capabilities)?;
+            }
+            (SpecService::Rerank, ServiceUnits::SearchUnits) => {
+                add_bound(
+                    &mut usage,
+                    &inputs,
+                    ServiceUnit::RerankSearchUnits,
+                    BoundUnit::RerankSearchUnits,
+                )?;
+            }
+            (SpecService::Rerank, ServiceUnits::Queries) => {
+                add_bound(
+                    &mut usage,
+                    &inputs,
+                    ServiceUnit::RerankQueries,
+                    BoundUnit::RerankQueries,
+                )?;
+            }
+            (SpecService::Ocr, ServiceUnits::Pages) => {
+                add_bound(&mut usage, &inputs, ServiceUnit::OcrPages, BoundUnit::OcrPages)?;
+                if matches!(body, MediaBody::Ocr(call) if ocr_annotated(&call.request)) {
+                    add_bound(
+                        &mut usage,
+                        &inputs,
+                        ServiceUnit::OcrAnnotationPages,
+                        BoundUnit::OcrAnnotationPages,
+                    )?;
+                }
+            }
+            _ => return Err(fail(service.name(), "units_not_bounded")),
+        }
+        Ok(usage)
+    }
+}
+
+fn add_bound(
+    usage: &mut Usage,
+    inputs: &BoundInputs,
+    unit: ServiceUnit,
+    bound: BoundUnit,
+) -> Result<(), Unboundable> {
+    usage.service.insert(unit, unit_upper_bound(bound, inputs)?);
+    Ok(())
+}
+
+fn media_service_usage(
+    service: SpecService,
+    units: ServiceUnits,
+    body: &MediaBody,
+    prices: &Prices,
+) -> Result<Usage, Unboundable> {
+    let (fixed, bound_unit) = match (service, units) {
+        (
+            SpecService::ImagesGenerate | SpecService::ImagesEdit | SpecService::ImagesVariation,
+            ServiceUnits::Pixels,
+        ) => (Some(ServiceUnit::ImageOutPixels), BoundUnit::ImageOutPixels),
+        (
+            SpecService::ImagesGenerate | SpecService::ImagesEdit | SpecService::ImagesVariation,
+            ServiceUnits::Count,
+        ) => (None, BoundUnit::ImageCount),
+        (SpecService::AudioTranscription, ServiceUnits::Seconds) => {
+            (Some(ServiceUnit::AudioInSeconds), BoundUnit::AudioInSeconds)
+        }
+        (SpecService::AudioSpeech, ServiceUnits::Characters) => {
+            (Some(ServiceUnit::TtsCharacters), BoundUnit::TtsCharacters)
+        }
+        _ => return Err(fail(service.name(), "units_not_bounded")),
+    };
+    let mut inputs = bound_inputs(body);
+    inputs.image_n = inputs.image_n.map(|n| n.max(1));
+    let unit = match fixed {
+        Some(unit) => unit,
+        None => image_service_unit(prices, &inputs)?,
+    };
+    let mut usage = Usage {
+        requests: 1,
+        ..Usage::estimated()
+    };
+    add_bound(&mut usage, &inputs, unit, bound_unit)?;
+    if matches!(body, MediaBody::ImageEdit(_) | MediaBody::ImageVariation(_)) {
+        add_bound(
+            &mut usage,
+            &inputs,
+            ServiceUnit::ImageInCount,
+            BoundUnit::ImageInCount,
+        )?;
+    }
+    Ok(usage)
 }
 
 /// The upstream-only switches hooks write: `thinking.type` other than `disabled` (DeepSeek) and
