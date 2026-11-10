@@ -22,7 +22,7 @@ use serde_json::json;
 
 use super::wire::{FixedClock, RealCatalog, Target, http, loopback, price};
 
-pub(super) const BASE: &str = r#"
+pub(crate) const BASE: &str = r#"
 schema_version = 1
 id = "mistral"
 family = "compat_config"
@@ -97,8 +97,12 @@ fn deps() -> CompatDeps {
     }
 }
 
-pub(super) fn adapter(text: &str) -> CompatAdapter {
+pub(crate) fn adapter(text: &str) -> CompatAdapter {
     CompatAdapter::new(deps(), Arc::new(check(text).unwrap())).unwrap()
+}
+
+pub(super) fn adapter_of(spec: ValidatedSpec) -> CompatAdapter {
+    CompatAdapter::new(deps(), Arc::new(spec)).unwrap()
 }
 
 fn service_ports(ports: &ProviderPorts) -> [bool; 5] {
@@ -436,7 +440,8 @@ fn with_resources(extra: &str) -> String {
     format!("{BASE}{extra}").replace("[endpoint.paths]", RESOURCE_PATHS)
 }
 
-const VIDEO_OK: &str = "\n[services.video_create]\nunits = \"seconds\"\nstatus_map = { done = \"completed\" }\n";
+const VIDEO_OK: &str =
+    "\n[services.video_create]\nunits = \"seconds\"\nstatus_map = { done = \"completed\" }\n";
 
 #[test]
 fn files_and_video_services_validate_against_their_own_rules() {
@@ -491,11 +496,7 @@ fn a_status_map_belongs_to_video_create_only() {
 
 #[test]
 fn a_content_path_is_an_absolute_path_with_one_id_segment() {
-    let with_path = |path: &str| {
-        with_resources(&format!(
-            "{VIDEO_OK}content_path = \"{path}\"\n"
-        ))
-    };
+    let with_path = |path: &str| with_resources(&format!("{VIDEO_OK}content_path = \"{path}\"\n"));
     for ok in ["/videos/{id}/content", "/{id}", "/a/b/{id}/c"] {
         assert!(check(&with_path(ok)).is_ok(), "{ok}");
     }
@@ -513,11 +514,14 @@ fn a_content_path_is_an_absolute_path_with_one_id_segment() {
     ] {
         assert_eq!(
             errors(&with_path(bad)),
-            [SpecError::ServiceContentPathInvalid(SpecService::VideoCreate)],
+            [SpecError::ServiceContentPathInvalid(
+                SpecService::VideoCreate
+            )],
             "{bad}"
         );
     }
-    let rerank = with("\n[services.rerank]\nunits = \"search_units\"\ncontent_path = \"/x/{id}\"\n");
+    let rerank =
+        with("\n[services.rerank]\nunits = \"search_units\"\ncontent_path = \"/x/{id}\"\n");
     assert_eq!(
         errors(&rerank),
         [SpecError::ServiceContentPathMisplaced(SpecService::Rerank)]
@@ -534,6 +538,12 @@ fn the_resource_fields_are_part_of_the_spec_hash_only_when_declared() {
     let canonical = plain.spec().canonical_toml().unwrap();
     assert!(canonical.contains("status_map"));
     assert!(!canonical.contains("content_path"));
-    assert!(mapped.spec().canonical_toml().unwrap().contains("content_path"));
+    assert!(
+        mapped
+            .spec()
+            .canonical_toml()
+            .unwrap()
+            .contains("content_path")
+    );
     assert_ne!(plain.hash(), mapped.hash());
 }

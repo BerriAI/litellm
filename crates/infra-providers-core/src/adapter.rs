@@ -33,10 +33,10 @@ use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{
     AudioProvider, Call, CallResult, Capabilities, ChatProvider, CompletionProvider,
     CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts,
-    FilesProvider, FrozenBody, FrozenRequest, ImagesProvider, ListedModel, MessagesProvider, ModelListingProvider,
-    ModerationsProvider, OcrProvider, Outcome, ParamMatrix, PriceLookup, Protocol, Provider,
-    ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider, StreamItem,
-    UpstreamError, VideoProvider,
+    FilesProvider, FrozenBody, FrozenRequest, ImagesProvider, ListedModel, MessagesProvider,
+    ModelListingProvider, ModerationsProvider, OcrProvider, Outcome, ParamMatrix, PriceLookup,
+    Protocol, Provider, ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials,
+    ResponsesProvider, StreamItem, UpstreamError, VideoProvider,
 };
 use litellm_protocol::{
     Extra, Nullable, chat, completions, embeddings, messages, models, responses,
@@ -178,14 +178,8 @@ impl CompatAdapter {
             .count_tokens
             .is_some();
         let serves = self.upstream.spec.services();
-        let declared_services: BTreeSet<SpecService> = self
-            .upstream
-            .spec
-            .spec()
-            .services
-            .keys()
-            .copied()
-            .collect();
+        let declared_services: BTreeSet<SpecService> =
+            self.upstream.spec.spec().services.keys().copied().collect();
         let adapter = Arc::new(self);
         let has = |p: SpecProtocol| declared.contains(&p);
         let serving = |protocols: &[Protocol]| protocols.iter().any(|p| serves.contains(*p));
@@ -480,16 +474,19 @@ impl CompatAdapter {
             .await
             .unwrap_or_default();
         let spec = &self.upstream.spec;
-        let hooked = self.upstream.hook.zip(protocol).and_then(|(hook, protocol)| {
-            let cx = QuirkCx {
-                spec,
-                protocol,
-                model,
-            };
-            hook.classify_error(&cx, status, &headers, &body)
-        });
-        let class = hooked
-            .unwrap_or_else(|| classify(status, &body, spec.error_rules()));
+        let hooked = self
+            .upstream
+            .hook
+            .zip(protocol)
+            .and_then(|(hook, protocol)| {
+                let cx = QuirkCx {
+                    spec,
+                    protocol,
+                    model,
+                };
+                hook.classify_error(&cx, status, &headers, &body)
+            });
+        let class = hooked.unwrap_or_else(|| classify(status, &body, spec.error_rules()));
         let configured = &spec.spec().errors.retry_after_headers;
         let names: Vec<&str> = if configured.is_empty() {
             vec![DEFAULT_RETRY_AFTER]
@@ -1710,6 +1707,10 @@ impl EmbeddingsProvider for CompatAdapter {
 }
 
 impl ModelListingProvider for CompatAdapter {
+    fn refreshes_model_info(&self) -> bool {
+        self.upstream.spec.spec().model_listing.remote_model_info
+    }
+
     fn list_models<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,

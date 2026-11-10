@@ -39,8 +39,8 @@ use litellm_app::inference::{
 };
 use litellm_app::jobs::{
     ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup,
-    JobScheduler, KeyLifecycle, ModelDiscovery, PartitionMaintenance, PriceBackfill, ProbeServices,
-    PtuAccrual,
+    JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery, ModelInfoCache,
+    ModelInfoRefresh, PartitionMaintenance, PriceBackfill, ProbeServices, PtuAccrual,
 };
 use litellm_app::license::{GateCounters, LicenseHandle, RuntimeGate};
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
@@ -463,6 +463,7 @@ async fn start(
     let billing = PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen));
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
     let providers = provider_services(&boot, &secrets, &snapshot, &credential_service)?;
+    model_info_loop(cfg, role, &snapshot, &providers, life.tasks());
     let team_sealer = Arc::new(TeamSealer::new(
         Arc::clone(&secrets.keyring),
         PgTeamDekRepo::new(&pools),
@@ -1569,6 +1570,27 @@ fn billing_loops(
         stop.clone(),
     ));
     Some(guard)
+}
+
+/// The upstream model info refresh (a local loop of every instance that serves requests, D35).
+fn model_info_loop(
+    cfg: &BootstrapConfig,
+    role: Role,
+    snapshot: &SnapshotHandle,
+    providers: &ProviderServices,
+    tasks: Tasks<'_>,
+) {
+    if !cfg.providers.model_info_refresh || !matches!(role, Role::All | Role::DataPlane) {
+        return;
+    }
+    let Tasks { stop, set } = tasks;
+    let refresh = ModelInfoRefresh {
+        snapshot: snapshot.clone(),
+        providers: Arc::clone(&providers.registry),
+        credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
+        cache: Arc::new(ModelInfoCache::default()),
+    };
+    set.spawn(refresh.run(MODEL_INFO_PERIOD, stop.clone()));
 }
 
 /// Inputs of the per-instance loops.
