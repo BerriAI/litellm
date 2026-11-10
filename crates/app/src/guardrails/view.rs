@@ -993,39 +993,62 @@ fn gemini_response(body: &Value) -> Vec<Segment> {
     out
 }
 
+#[derive(Default)]
+struct Mcp<'a> {
+    server: Option<&'a str>,
+    url: Option<String>,
+    connector_id: Option<String>,
+}
+
+fn written(o: &Map<String, Value>, key: &str) -> Option<String> {
+    match o.get(key)? {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
 fn tool_def(
     o: &Map<String, Value>,
     schema_key: &str,
     kind: Option<&str>,
-    server: Option<&str>,
+    mcp: Mcp<'_>,
     path: String,
 ) -> Option<ToolDef> {
+    let name = match kind {
+        None | Some("function" | "custom") => o.get("name")?.as_str()?.to_owned(),
+        Some(other) => other.to_owned(),
+    };
     Some(ToolDef {
-        name: o.get("name")?.as_str()?.to_owned(),
+        name,
         description: o
             .get("description")
             .and_then(Value::as_str)
             .map(str::to_owned),
         parameters: o.get(schema_key).cloned(),
         kind: kind.map(str::to_owned),
-        server: server.map(str::to_owned),
+        server: mcp.server.map(str::to_owned),
+        url: mcp.url,
+        connector_id: mcp.connector_id,
         path: TextPath::new(path),
     })
 }
 
-/// A tool the protocol lets carry no `name` (a hosted tool, an MCP server) is named after its
-/// type, so a rule on the name still sees it.
+/// A function or custom tool is named by the client. Any other tool is named after its type,
+/// whatever `name` the client wrote, so a client cannot dodge or hit a rule on the name. A
+/// function that carries no name is named after its type too, so a rule still sees it.
 fn hosted_tool_def(
     o: &Map<String, Value>,
     schema_key: &str,
     kind: &str,
-    server: Option<&str>,
+    mcp: Mcp<'_>,
     path: String,
 ) -> Option<ToolDef> {
-    let name = o.get("name").and_then(Value::as_str).unwrap_or(kind);
     let mut named = o.clone();
-    named.insert("name".to_owned(), Value::String(name.to_owned()));
-    tool_def(&named, schema_key, Some(kind), server, path)
+    if !named.get("name").is_some_and(Value::is_string) {
+        named.insert("name".to_owned(), Value::String(kind.to_owned()));
+    }
+    tool_def(&named, schema_key, Some(kind), mcp, path)
 }
 
 fn declared_type(o: &Map<String, Value>) -> Option<&str> {
@@ -1043,7 +1066,7 @@ fn tool_defs(surface: Surface, body: &Value) -> Vec<ToolDef> {
                     function,
                     "parameters",
                     Some(kind),
-                    None,
+                    Mcp::default(),
                     join_idx("/tools", i),
                 )
             });
@@ -1055,7 +1078,7 @@ fn tool_defs(surface: Surface, body: &Value) -> Vec<ToolDef> {
                         f.as_object()?,
                         "parameters",
                         Some("function"),
-                        None,
+                        Mcp::default(),
                         join_idx("/functions", i),
                     )
                 });
@@ -1067,14 +1090,16 @@ fn tool_defs(surface: Surface, body: &Value) -> Vec<ToolDef> {
             .filter_map(|(i, t)| {
                 let o = t.as_object()?;
                 let kind = declared_type(o).unwrap_or("function");
-                let server = o.get("server_label").and_then(Value::as_str);
-                hosted_tool_def(o, "parameters", kind, server, join_idx("/tools", i))
+                let mcp = Mcp {
+                    server: o.get("server_label").and_then(Value::as_str),
+                    url: written(o, "server_url"),
+                    connector_id: written(o, "connector_id"),
+                };
+                hosted_tool_def(o, "parameters", kind, mcp, join_idx("/tools", i))
             })
             .collect(),
-        Surface::Messages => tools
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| {
+        Surface::Messages => {
+            let declared = tools.iter().enumerate().filter_map(|(i, t)| {
                 let o = t.as_object()?;
                 let (kind, server) = match declared_type(o) {
                     None | Some("custom") => ("function", None),
@@ -1083,9 +1108,33 @@ fn tool_defs(surface: Surface, body: &Value) -> Vec<ToolDef> {
                     }
                     Some(other) => (other, None),
                 };
-                hosted_tool_def(o, "input_schema", kind, server, join_idx("/tools", i))
-            })
-            .collect(),
+                let mcp = Mcp {
+                    server,
+                    ..Mcp::default()
+                };
+                hosted_tool_def(o, "input_schema", kind, mcp, join_idx("/tools", i))
+            });
+            let servers = array_of(body, "mcp_servers")
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let o = s.as_object();
+                    let field = |key: &str| o.and_then(|o| written(o, key));
+                    let mcp = Mcp {
+                        server: o.and_then(|o| o.get("name")).and_then(Value::as_str),
+                        url: field("url"),
+                        connector_id: None,
+                    };
+                    hosted_tool_def(
+                        o.unwrap_or(&Map::new()),
+                        "input_schema",
+                        "mcp",
+                        mcp,
+                        join_idx("/mcp_servers", i),
+                    )
+                });
+            declared.chain(servers).collect()
+        }
         Surface::GenerateContent => tools
             .iter()
             .enumerate()
@@ -1103,7 +1152,13 @@ fn tool_defs(surface: Surface, body: &Value) -> Vec<ToolDef> {
                     .map(move |(j, d)| (join_idx(&base, j), d))
             })
             .filter_map(|(path, d)| {
-                tool_def(d.as_object()?, "parameters", Some("function"), None, path)
+                tool_def(
+                    d.as_object()?,
+                    "parameters",
+                    Some("function"),
+                    Mcp::default(),
+                    path,
+                )
             })
             .collect(),
         Surface::TextCompletion | Surface::Embeddings => Vec::new(),

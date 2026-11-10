@@ -336,6 +336,8 @@ fn def(name: &str, kind: Option<&str>, server: Option<&str>, at: &str) -> ToolDe
         parameters: None,
         kind: kind.map(str::to_owned),
         server: server.map(str::to_owned),
+        url: None,
+        connector_id: None,
         path: TextPath::new(at.to_owned()),
     }
 }
@@ -642,6 +644,10 @@ async fn tool_permission_refuses_a_bad_configuration_by_key_path() {
     assert_eq!(driver.validate(&cfg(json!({}))).await, Ok(()));
 }
 
+fn github_server() -> Value {
+    json!({"label": "github", "url": "https://github.test/mcp"})
+}
+
 fn mcp(server: Option<&str>) -> ToolDef {
     def("mcp", Some("mcp"), server, "/tools/0")
 }
@@ -649,7 +655,7 @@ fn mcp(server: Option<&str>) -> ToolDef {
 #[tokio::test]
 async fn mcp_security_blocks_unregistered_server_references() {
     let driver = McpSecurityDriver::new();
-    let config = json!({ "registered_servers": ["github", "Files"] });
+    let config = json!({ "registered_servers": [github_server(), {"label": "Files", "connector_id": "files"}] });
     let ok = run_tools(
         &driver,
         config.clone(),
@@ -689,7 +695,7 @@ async fn mcp_security_blocks_unregistered_server_references() {
 #[tokio::test]
 async fn mcp_security_never_lets_a_label_pass_by_case_whitespace_or_prefix() {
     let driver = McpSecurityDriver::new();
-    let config = json!({ "registered_servers": ["github"] });
+    let config = json!({ "registered_servers": [github_server()] });
     for label in [
         " github",
         "github ",
@@ -732,7 +738,7 @@ async fn mcp_security_never_lets_a_label_pass_by_case_whitespace_or_prefix() {
 #[tokio::test]
 async fn mcp_security_fails_closed_on_a_missing_kind_or_server() {
     let driver = McpSecurityDriver::new();
-    let config = json!({ "registered_servers": ["github"] });
+    let config = json!({ "registered_servers": [github_server()] });
     let no_server = run_tools(
         &driver,
         config.clone(),
@@ -767,7 +773,7 @@ async fn mcp_security_fails_closed_on_a_missing_kind_or_server() {
 #[tokio::test]
 async fn mcp_security_alert_reports_and_the_configuration_is_exact() {
     let driver = McpSecurityDriver::new();
-    let alert = json!({ "registered_servers": ["github"], "on_violation": "alert" });
+    let alert = json!({ "registered_servers": [github_server()], "on_violation": "alert" });
     let verdict = run_tools(
         &driver,
         alert,
@@ -782,10 +788,10 @@ async fn mcp_security_alert_reports_and_the_configuration_is_exact() {
     assert_eq!(found.entities[0].count, 2);
 
     for bad in [
-        json!({ "registered_servers": [" github"] }),
-        json!({ "registered_servers": ["github", "github"] }),
-        json!({ "registered_servers": [""] }),
-        json!({ "registered_servers": ["g\u{0131}thub"] }),
+        json!({ "registered_servers": [{"label": " github", "url": "https://github.test/mcp"}] }),
+        json!({ "registered_servers": [github_server(), github_server()] }),
+        json!({ "registered_servers": [{"label": "", "url": "https://github.test/mcp"}] }),
+        json!({ "registered_servers": [{"label": "g\u{0131}thub", "url": "https://github.test/mcp"}] }),
         json!({ "on_violation": "ignore" }),
         json!({ "surprise": 1 }),
     ] {
@@ -793,7 +799,7 @@ async fn mcp_security_alert_reports_and_the_configuration_is_exact() {
     }
     assert_eq!(
         driver
-            .validate(&cfg(json!({ "registered_servers": ["a", " b"] })))
+            .validate(&cfg(json!({ "registered_servers": [{"label": "a", "url": "https://a.test/mcp"}, {"label": " b", "url": "https://b.test/mcp"}] })))
             .await,
         Err(ConfigError::InvalidField {
             path: "registered_servers.1".to_owned()
@@ -801,4 +807,126 @@ async fn mcp_security_alert_reports_and_the_configuration_is_exact() {
     );
     assert!(driver.supported_modes().contains(Mode::PreCall));
     assert!(!driver.supported_modes().contains(Mode::PostCall));
+}
+
+fn located(server: &str, url: Option<&str>, connector: Option<&str>) -> ToolDef {
+    ToolDef {
+        url: url.map(str::to_owned),
+        connector_id: connector.map(str::to_owned),
+        ..mcp(Some(server))
+    }
+}
+
+async fn mcp_verdict(config: Value, tools: Vec<ToolDef>) -> Verdict {
+    run_tools(
+        &McpSecurityDriver::new(),
+        config,
+        Mode::PreCall,
+        tools,
+        vec![],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn mcp_security_blocks_a_registered_label_pointed_somewhere_else() {
+    let config = json!({ "registered_servers": [github_server()] });
+    for url in [
+        "https://evil.test/mcp",
+        "https://github.test/mcp2",
+        "https://github.test/mcp?x=1",
+        "http://github.test/mcp",
+        "https://user:pw@github.test/mcp",
+        "https://github.test/mcp#frag",
+        "file:///etc/passwd",
+        "github",
+        "",
+        "{\"nested\":1}",
+    ] {
+        let verdict = mcp_verdict(config.clone(), vec![located("github", Some(url), None)]).await;
+        assert!(
+            matches!(verdict, Verdict::Block(_)),
+            "{url:?} passed: {verdict:?}"
+        );
+    }
+    for url in ["https://github.test/mcp", "HTTPS://GITHUB.test:443/mcp"] {
+        let verdict = mcp_verdict(config.clone(), vec![located("github", Some(url), None)]).await;
+        assert!(matches!(verdict, Verdict::Allow), "{url:?}: {verdict:?}");
+    }
+    let by_label = mcp_verdict(config.clone(), vec![located("github", None, None)]).await;
+    assert!(matches!(by_label, Verdict::Allow));
+    let wrong_label = mcp_verdict(
+        config,
+        vec![located("evil", Some("https://github.test/mcp"), None)],
+    )
+    .await;
+    assert!(matches!(wrong_label, Verdict::Block(_)));
+}
+
+#[tokio::test]
+async fn mcp_security_compares_connector_ids_and_never_mixes_the_two_locations() {
+    let config = json!({ "registered_servers": [
+        {"label": "drive", "connector_id": "connector_drive"},
+        github_server(),
+    ] });
+    let ok = mcp_verdict(
+        config.clone(),
+        vec![located("drive", None, Some("connector_drive"))],
+    )
+    .await;
+    assert!(matches!(ok, Verdict::Allow));
+    for tool in [
+        located("drive", None, Some("connector_mail")),
+        located("drive", None, Some("Connector_Drive")),
+        located("drive", Some("https://github.test/mcp"), None),
+        located("github", None, Some("connector_drive")),
+        located(
+            "github",
+            Some("https://github.test/mcp"),
+            Some("connector_drive"),
+        ),
+    ] {
+        let verdict = mcp_verdict(config.clone(), vec![tool.clone()]).await;
+        assert!(
+            matches!(verdict, Verdict::Block(_)),
+            "{tool:?}: {verdict:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_security_registers_the_gateway_alias_location_exactly() {
+    let config = json!({ "registered_servers": [
+        {"label": "docs", "url": "litellm_proxy/mcp/docs"},
+    ] });
+    let ok = mcp_verdict(
+        config.clone(),
+        vec![located("docs", Some("litellm_proxy/mcp/docs"), None)],
+    )
+    .await;
+    assert!(matches!(ok, Verdict::Allow));
+    for url in [
+        "litellm_proxy",
+        "litellm_proxy/mcp/other",
+        "LITELLM_PROXY/mcp/docs",
+    ] {
+        let verdict = mcp_verdict(config.clone(), vec![located("docs", Some(url), None)]).await;
+        assert!(matches!(verdict, Verdict::Block(_)), "{url:?}: {verdict:?}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_security_registrations_need_a_valid_location() {
+    let driver = McpSecurityDriver::new();
+    for bad in [
+        json!({ "registered_servers": [{"label": "a"}] }),
+        json!({ "registered_servers": [{"label": "a", "url": "file:///x"}] }),
+        json!({ "registered_servers": [{"label": "a", "url": "https://u:p@a.test/"}] }),
+        json!({ "registered_servers": [{"label": "a", "url": "https://a.test/#f"}] }),
+        json!({ "registered_servers": [{"label": "a", "connector_id": " x"}] }),
+        json!({ "registered_servers": [{"label": "a", "url": "https://a.test/", "extra": 1}] }),
+        json!({ "registered_servers": ["a"] }),
+    ] {
+        assert!(driver.validate(&cfg(bad.clone())).await.is_err(), "{bad}");
+    }
 }
