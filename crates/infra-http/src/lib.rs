@@ -17,6 +17,7 @@ pub mod record;
 mod resolver;
 mod stream;
 mod txt;
+mod upload;
 pub mod ws;
 
 pub use client::{
@@ -28,3 +29,4 @@ pub use error::{HttpError, PolicyViolation};
 pub use policy::UrlPolicy;
 pub use resolver::{Lookup, NameResolver, SystemResolver};
 pub use txt::TxtResolver;
+pub use upload::{UploadBody, UploadSource};
