@@ -278,6 +278,8 @@
 
 ### Task 7: provider 台账与一致性门禁（附录 A.1 的机器可检查副本）
 
+**状态**：已实现。台账为 215 行，另含 crate 与 note 两列，家族与 crate 逐行取自设计 A.1，其余取自附录 B。`every_implemented_ledger_row_has_a_registered_adapter_or_spec` 在本任务只覆盖 compat 行，原生适配器行的注册核对因 `ProviderRegistry` 尚不能枚举 id，改在 Task 8 的单一装配入口落地。
+
 **Files:**
 - Create: `tests/test_suite/fixtures/provider_ledger.toml`、`tests/test_suite/suite/app/providers/p5_ledger.rs`
 - Modify: `tests/test_suite/suite/app/mod.rs`（加 `mod providers;`，共享文件）
