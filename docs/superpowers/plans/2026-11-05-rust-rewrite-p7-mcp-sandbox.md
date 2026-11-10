@@ -1441,3 +1441,25 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | 需 Task 2 与 6 新建 | `OAuthClientId`、`OAuthGrantId`、`McpToolsetId`、`McpStdioSpecId`（`ids.rs` 无 oauth 相关 id）、`SubkeyPurpose::McpContinuation` 与 `McpProxyToolId`（Task 7）、`DekRowId::OrgDek`（Task 1） |
 | 仍依赖其他阶段 | P4 Task 7、23、27（tool bridge，Task 37）按 P4 在 track A 的落地情况在 Task 37 开工时重核；`AdminError`、`IfMatch` 在 `api-http/src/admin/` 的可用性在 Task 30 开工时重核 |
 | 编译与环境 | 磁盘 87%（门槛 90%），本任务不编译 |
+
+## P7 实现期裁定汇总
+
+| # | 裁定 | 影响 | Task 43 回写 |
+|---|---|---|---|
+| E-T1-1 | `mcp_oauth_clients` 不单设加密列：client_secret 与 registration_access_token 封装在一行 `credentials`（kind `oauth_client_credentials`），表内只有 `credential_id`。理由：沿用已审计的信封加密、`allowed_origins` 绑定与 KEK 重包，不新增 KEK 重包来源 | `mcp_oauth_clients` 列：`id, server_id, issuer, client_id, credential_id, redirect_uris, expires_at, created_at`，`UNIQUE (server_id, issuer)`（"首个注册者获胜"的冲突键） | 设计 §8.10.9 凭证存储表该行 |
+| E-T1-2 | `mcp_tool_prices` 无币种列：`Money` 与账本为单币种 | 列：`server_id, tool_name, unit_price, updated_at`，主键 `(server_id, tool_name)` | 设计 §8.10.16 "币种" |
+| E-T1-3 | 设计 §9 列出的 `mcp_catalog_snapshots`（pin 与扫描签名去重）计划无任务消费，本任务不建，避免无引用表。消费它的任务（pin 漂移告警、描述拦截告警）开工时由其 DDL 提交追加 | 无 | 设计 §9 表清单或消费任务 |
+| E-T1-4 | `mcp_servers.name`、`short_prefix` 的唯一性只对未软删除行生效（部分唯一索引），沿用 `organizations`、`passthrough_endpoints` 的做法；`short_prefix` 可空 | 软删除释放名称与前缀 | 设计 §8.10.4 |
+| E-T1-5 | `mcp_user_credentials`、`mcp_user_variables`、`mcp_sso_assertions` 各带显式 `org_id`（org DEK 的归属，删除组织即 crypto-shred 的判据），`mcp_user_credentials` 另有 `binding_proof`（身份绑定证明摘要） | 仓储（Task 8）按 `org_id` 取 org DEK | 设计 §8.10.9 凭证存储表 |
+| E-T1-6 | 角色授权块写成 `DO` 语句，角色不存在时跳过，因此 `schema.sql` 在没有 `sandbox_runner`、`gateway` 角色的库（开发、测试）上可应用。权限用例在测试账号具备 `CREATEROLE` 时创建一次性角色并重放该块，本机账号不具备，用例 skip 并登记（live 登记表第 28 节） | OD-14 | 部署说明 |
+| E-T1-7 | `grants` 与 MCP 核心表（`mcp_stdio_specs`、`mcp_openapi_specs`、`mcp_servers`、`mcp_toolsets`、`access_groups`）因外键顺序放在 `grants` 之前，其余 P7 表在文件末尾块 | 合并其他轨 DDL 时保持这两处位置 | 无 |
+| E-T1-8 | 既有 `grants` 查询不需改：`snapshot.rs` 的 `JOIN model_groups` 与 `tenancy.rs` 的 `load_grant` 已排除 MCP 行，按 `model_group_id` 的计数与删除不命中 MCP 行；团队与组织删除按被授予方删除授权，MCP 授权随被授予方一并删除是预期。由 `app::cascade::model_group_grant_paths_ignore_mcp_grants` 守住 | 无代码改动 | 无 |
+| E-T1-9 | 计划 Step 1 的 `credential_kinds_all_names_roundtrip_including_oauth_private_key` 并入既有 `domain::credential` 的 `credential_kind_names_round_trip_and_serde` 与 `MINIMAL` 表，不另在 `domain::mcp` 建重复用例 | 测试位置 | 无 |
+| E-T2-1 | `ids.rs` 另增 `McpOpenapiSpecId`（计划只列四个新 id），`McpServerDef` 需要它引用 OpenAPI 规格 | 无 | 无 |
+| E-T2-2 | `name::detect_conflicts` 多一个 `PrefixSep` 参数：冲突的定义依赖分隔符（前缀加分隔符是另一个前缀的开头时，长前缀遮蔽短前缀）。`Prefix::new` 返回 `Option`；`PrefixSep` 只接受 ASCII 标点，所以前缀字符集 `[a-z0-9_]` 与分隔符 `_` 可以共存，最长匹配才有意义 | Task 17、24b 调用 | 无 |
+| E-T2-3 | `UpstreamAuth::from_json` 在读变体之前对原始文档做 secret 键拒绝：serde 内部标签枚举的单元变体会静默忽略多余字段（`deny_unknown_fields` 对其无效，已由测试证实），不能依赖反序列化拒绝 | 写路径（Task 31）必须经 `from_json` | 无 |
+| E-T2-4 | `AwsSigv4.service` 缺省 `bedrock-agentcore`（设计 §8.10.9）；OAuth 变体的凭证种类规则：`client_secret_*` 需要 `oauth_client_credentials`，`private_key_jwt` 需要 `oauth_private_key`，`none` 不带凭证 | Task 11、12、12b | 无 |
+| E-T2-5 | 设计 §8.10.4 "组织私有 server 的 `visibility = all_keys` 只能在本组织内"不是定义自身的约束（私有 server 本就只对本组织可见），`validate_server` 不含该规则，由目录可见性计算（Task 17）按 `owner_org` 限定 | Task 17 | 无 |
+| E-T3-1 | `FilterStage` 枚举不落地（没有消费者）。列举与调用共用 `filter::apply`，调用经 `resolve_call`，顺序由 `apply` 内的语句顺序表达，用例逐级验证。`visible_by_network` 取 `NetworkExposure` 而非整个 `McpServerDef` | 无 | 无 |
+| E-T3-2 | `permission::effective`：`User` 层在存在 `Key` 层时被忽略（设计"user 层只在无 key 的请求使用"）；`tool_search` 三态取最具体层（`Layer` 序最大）的非 `Inherit` 值；`toolset_scope` 只保留 toolset 内的 server 与工具 | 无 | 无 |
+| E-T3-3 | `price_for`：精确价格为 0 时返回 `None`，不回落到 `*`（工具被显式标为免费） | Task 19、20 | 设计 §8.10.16 |
