@@ -315,6 +315,8 @@
 
 ### Task 9: spec 引擎一：服务声明、校验与服务实现注册表（§7.4.2，§8.18.3 A 表，P4 Task 4）
 
+**状态**：已实现。与计划文字的偏差（E-P5T9-1 至 E-P5T9-4，已回写设计 §7.4.2）：`SpecService`、`ServiceSpec`、`ServiceUnits`、校验与 `ServiceImpl`、`ServiceRegistry` 在 `infra-providers-core`（`spec.rs`、`validate.rs`、新 `services.rs`），因为 `CompatAdapter` 与 `validate` 在 core，compat crate 的 `spec.rs`、`validate.rs`、`adapter.rs` 只是再导出；`SERVICE_IMPLS` 静态表在 `infra-providers-compat/src/services.rs`（core 不能依赖 compat 里的实现）。`validate` 不查注册表，`validate_services(spec, registry)` 单独查，`SpecSet::builtin` 两者都跑。没有 `native` 的服务必须显式声明路径（不用 OpenAI 默认路径）。`[cost_bound]` 不增新规则：服务请求的 `bound` 在 9b、9c 之前一律 `Unboundable { unit = 服务名, reason = "no_evidence" }`。`ServiceUnits` 取 `count|pixels|seconds|characters|tokens|queries|search_units|pages|credits`，每个服务接受的子集由 `SpecService::units` 定。服务不被 `[[protocols.model_rules]]` 收窄。声明服务的端口在 9b、9c、19 之前调用返回 Server 类失败（无内置 spec 声明服务，生产不可达）。
+
 **Files:**
 - Create: `crates/infra-providers-compat/src/services.rs`
 - Modify: `crates/infra-providers-compat/src/{spec.rs, validate.rs, adapter.rs}`
