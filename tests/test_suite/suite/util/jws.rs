@@ -171,6 +171,10 @@ fn key_family_is_bound_to_algorithm() {
             "{alg}"
         );
     }
+    assert!(p256_set.has_key_for(Algorithm::Es256, Some("k")));
+    for alg in [Algorithm::Es384, Algorithm::Rs256, Algorithm::EdDsa, Algorithm::Ps256] {
+        assert!(!p256_set.has_key_for(alg, Some("k")), "{alg:?}");
+    }
     let ed = ed_key(3);
     let ed_set = key_set(&[jwk(&ed, "k")]).unwrap();
     assert!(!ed_set.has_key_for(Algorithm::Es256, Some("k")));
