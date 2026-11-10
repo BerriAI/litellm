@@ -3437,6 +3437,7 @@ dependencies = [
  "hex",
  "hickory-resolver",
  "http",
+ "http-body",
  "ipnet",
  "litellm-domain",
  "litellm-ports",
@@ -3453,6 +3454,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "tokio-util",
  "tracing",
  "url",
 ]
@@ -3626,6 +3628,7 @@ dependencies = [
  "litellm-protocol",
  "litellm-util",
  "phf",
+ "rust_decimal",
  "serde",
  "serde_json",
  "sha2 0.10.9",

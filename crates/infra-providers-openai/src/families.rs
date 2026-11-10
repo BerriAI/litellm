@@ -486,8 +486,7 @@ impl OpenAiFamilies {
     }
 }
 
-/// The largest multipart request body an adapter assembles (OpenAI's file size limit).
-pub(crate) const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) use litellm_infra_providers_core::form::MAX_UPLOAD_BYTES;
 
 impl OpenAiFamilies {
     /// A multipart request: `fields` as text fields, then the file parts.

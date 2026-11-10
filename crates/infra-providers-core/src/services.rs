@@ -1,17 +1,40 @@
 //! The call-shape services a spec declares beyond the generative protocols (design §7.4.2): the
-//! registry of compiled-in implementations and the ports a spec's declared services fill.
+//! registry of compiled-in implementations and the ports a spec's declared services fill. The
+//! images and audio services of a spec without `native` speak the OpenAI wire.
+
+use std::time::Instant;
 
 use bytes::Bytes;
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
-use litellm_domain::router::UpstreamErrorClass;
+use futures_util::stream::BoxStream;
+use litellm_domain::money::Quantity;
+use litellm_domain::router::{Timeouts, UpstreamErrorClass};
+use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
+use litellm_ports::media::{image_unit, pixels_of};
 use litellm_ports::provider::{
-    AudioProvider, Call, CallResult, ImageStreamEvent, ImagesProvider, ModerationsProvider,
-    OcrProvider, RerankProvider, UnaryResult, Upload, UpstreamError,
+    AudioProvider, Call, CallResult, DeploymentView, ImageStreamEvent, ImagesProvider,
+    ModerationsProvider, OcrProvider, Outcome, RerankProvider, ResolvedCredentials, StreamItem,
+    UnaryResult, Upload, UploadPart, UpstreamError,
 };
 use litellm_protocol::{audio, images, moderations, ocr, rerank};
+use serde::Serialize;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
-use crate::adapter::CompatAdapter;
-use crate::spec::SpecService;
+use crate::adapter::{CompatAdapter, ServiceBody};
+use crate::deadline::{attempt_deadline, complete_by, stream_by};
+use crate::events::{Parsed, sse_items};
+use crate::exchange::parse_json;
+use crate::form::Form;
+use crate::spec::{ServiceUnits, SpecService, model_of};
+use crate::transport::PodRoute;
+
+const IMAGE_EDIT_FIELDS: [&str; 3] = ["image", "image[]", MASK];
+const IMAGE_VARIATION_FIELDS: [&str; 1] = ["image"];
+const AUDIO_FIELDS: [&str; 1] = ["file"];
+const MASK: &str = "mask";
+const SSE: &str = "sse";
 
 /// A service implementation compiled in for an upstream whose wire format is not OpenAI shaped.
 pub trait ServiceImpl: Send + Sync {
@@ -21,19 +44,178 @@ pub trait ServiceImpl: Send + Sync {
 /// Compiled-in service implementations by the id a spec names in `[services.*] native`.
 pub type ServiceRegistry = phf::Map<&'static str, &'static dyn ServiceImpl>;
 
-impl CompatAdapter {
-    fn unserved<'a, T: Send + 'a>(
-        &self,
-        service: SpecService,
-    ) -> BoxFuture<'a, Result<T, UpstreamError>> {
-        tracing::error!(
-            spec = %self.spec().spec().id,
-            service = service.name(),
-            "compat_service_has_no_implementation"
-        );
-        Box::pin(std::future::ready(Err(refusal(UpstreamErrorClass::Server))))
+/// The OpenAI wire of the media services: the usage a response reports and the events of a
+/// stream, shared by every adapter that speaks it.
+pub mod wire {
+    use bytes::Bytes;
+    use litellm_domain::money::Quantity;
+    use litellm_domain::router::UpstreamErrorClass;
+    use litellm_domain::usage::{ServiceUnit, Usage};
+    use litellm_ports::provider::{ImageStreamEvent, UpstreamError};
+    use litellm_protocol::{audio, images};
+    use rust_decimal::Decimal;
+    use serde::Deserialize;
+    use serde_json::Value;
+
+    use crate::events::Parsed;
+    use crate::exchange::{parse_json, sent_failure};
+
+    const PARTIAL: &str = ".partial_image";
+    const COMPLETED: &str = ".completed";
+    const ERROR: &str = "error";
+    const TRANSCRIPT_DONE: &str = "transcript.text.done";
+    const SPEECH_DONE: &str = "speech.audio.done";
+
+    pub fn requested() -> Usage {
+        Usage {
+            requests: 1,
+            ..Usage::default()
+        }
+    }
+
+    pub fn images(usage: Option<&images::Usage>) -> Usage {
+        let Some(usage) = usage else {
+            return requested();
+        };
+        let mut out = requested();
+        match &usage.input_tokens_details {
+            Some(details) => {
+                out.input_uncached = details.text_tokens.unwrap_or(0);
+                out.image_in = details.image_tokens.unwrap_or(0);
+            }
+            None => out.input_uncached = usage.input_tokens.unwrap_or(0),
+        }
+        out.image_out = usage.output_tokens.unwrap_or(0);
+        out
+    }
+
+    pub fn transcription(usage: Option<&audio::TranscriptionUsage>) -> Usage {
+        let Some(usage) = usage else {
+            return requested();
+        };
+        let mut out = requested();
+        if usage.kind.as_deref() == Some("duration") {
+            let seconds = usage
+                .seconds
+                .and_then(|seconds| Decimal::try_from(seconds).ok())
+                .and_then(|seconds| Quantity::new(seconds).ok());
+            if let Some(seconds) = seconds {
+                out.service.insert(ServiceUnit::AudioInSeconds, seconds);
+            }
+            return out;
+        }
+        match &usage.input_token_details {
+            Some(details) => {
+                out.input_uncached = details.text_tokens.unwrap_or(0);
+                out.audio_in = details.audio_tokens.unwrap_or(0);
+            }
+            None => out.audio_in = usage.input_tokens.unwrap_or(0),
+        }
+        out.output_text = usage.output_tokens.unwrap_or(0);
+        out
+    }
+
+    fn count(object: &Value, name: &str) -> u64 {
+        object.get(name).and_then(Value::as_u64).unwrap_or(0)
+    }
+
+    /// `usage` of the final event of a speech stream: text tokens in, audio tokens out.
+    pub fn speech(usage: Option<&Value>) -> Usage {
+        let Some(usage) = usage else {
+            return requested();
+        };
+        let mut out = requested();
+        out.input_uncached = count(usage, "input_tokens");
+        out.audio_out = count(usage, "output_tokens");
+        out
+    }
+
+    #[derive(Deserialize)]
+    struct Head {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+
+    pub fn image_event(data: &str) -> Result<Parsed<ImageStreamEvent>, UpstreamError> {
+        let head: Head = parse_json(data.as_bytes())?;
+        if head.kind == ERROR {
+            return Err(sent_failure(UpstreamErrorClass::Server));
+        }
+        if head.kind.ends_with(PARTIAL) {
+            let event: images::PartialImageEvent = parse_json(data.as_bytes())?;
+            return Ok(Parsed::Event {
+                chunk: ImageStreamEvent::Partial(event),
+                terminal: None,
+            });
+        }
+        if head.kind.ends_with(COMPLETED) {
+            let event: images::CompletedEvent = parse_json(data.as_bytes())?;
+            let terminal = images(event.usage.value());
+            return Ok(Parsed::Event {
+                chunk: ImageStreamEvent::Completed(event),
+                terminal: Some(terminal),
+            });
+        }
+        Ok(Parsed::Skip)
+    }
+
+    pub fn transcript_event(data: &str) -> Result<Parsed<audio::TranscriptEvent>, UpstreamError> {
+        let event: audio::TranscriptEvent = parse_json(data.as_bytes())?;
+        if event.kind == ERROR {
+            return Err(sent_failure(UpstreamErrorClass::Server));
+        }
+        let terminal = (event.kind == TRANSCRIPT_DONE).then(|| transcription(event.usage.as_ref()));
+        Ok(Parsed::Event {
+            chunk: event,
+            terminal,
+        })
+    }
+
+    #[derive(Deserialize)]
+    struct SpeechHead {
+        #[serde(rename = "type")]
+        kind: String,
+        usage: Option<Value>,
+    }
+
+    pub fn speech_event(data: &str) -> Result<Parsed<Bytes>, UpstreamError> {
+        let head: SpeechHead = parse_json(data.as_bytes())?;
+        if head.kind == ERROR {
+            return Err(sent_failure(UpstreamErrorClass::Server));
+        }
+        let terminal = (head.kind == SPEECH_DONE).then(|| speech(head.usage.as_ref()));
+        Ok(Parsed::Event {
+            chunk: Bytes::copy_from_slice(data.as_bytes()),
+            terminal,
+        })
     }
 }
+
+/// What one call carries besides its request.
+struct Env<'a> {
+    d: &'a DeploymentView<'a>,
+    credentials: &'a ResolvedCredentials,
+    timeouts: Timeouts,
+    budget: Instant,
+    route: PodRoute<'a>,
+    cancel: CancellationToken,
+}
+
+impl<'a> Env<'a> {
+    fn of<R>(call: &Call<'a, R>) -> Env<'a> {
+        Env {
+            d: call.deployment,
+            credentials: call.credentials,
+            timeouts: call.timeouts,
+            budget: call.request_budget,
+            route: PodRoute::of(call),
+            cancel: call.cancel.clone(),
+        }
+    }
+}
+
+type Events<C> = BoxStream<'static, Result<StreamItem<C>, UpstreamError>>;
+type Parser<C> = fn(&str) -> Result<Parsed<C>, UpstreamError>;
 
 fn refusal(class: UpstreamErrorClass) -> UpstreamError {
     UpstreamError {
@@ -45,35 +227,297 @@ fn refusal(class: UpstreamErrorClass) -> UpstreamError {
     }
 }
 
+fn json_body<T: Serialize>(request: &T) -> Result<ServiceBody, UpstreamError> {
+    serde_json::to_vec(request)
+        .map(|bytes| ServiceBody::Json(Bytes::from(bytes)))
+        .map_err(|_| refusal(UpstreamErrorClass::Server))
+}
+
+impl CompatAdapter {
+    pub(crate) fn unserved_error(&self, service: SpecService) -> UpstreamError {
+        tracing::error!(
+            spec = %self.spec().spec().id,
+            service = service.name(),
+            "compat_service_has_no_implementation"
+        );
+        refusal(UpstreamErrorClass::Server)
+    }
+
+    fn unserved<'a, T: Send + 'a>(
+        &self,
+        service: SpecService,
+    ) -> BoxFuture<'a, Result<T, UpstreamError>> {
+        Box::pin(std::future::ready(Err(self.unserved_error(service))))
+    }
+
+    fn units(&self, service: SpecService) -> Option<ServiceUnits> {
+        self.spec()
+            .spec()
+            .services
+            .get(&service)
+            .map(|declared| declared.units)
+    }
+
+    fn upload<T: Serialize>(
+        &self,
+        env: &Env<'_>,
+        fields: &T,
+        files: Vec<UploadPart>,
+        allowed: &[&str],
+    ) -> Result<ServiceBody, UpstreamError> {
+        let form = Form::new(&format!("litellm-{}", self.ids.ulid()))
+            .fields(fields)
+            .map_err(|_| refusal(UpstreamErrorClass::Server))?;
+        let (content_type, source) = form.finish_streaming(files, allowed)?;
+        Ok(ServiceBody::Upload {
+            content_type,
+            source,
+            cancel: env.cancel.clone(),
+        })
+    }
+
+    async fn unary(
+        &self,
+        env: &Env<'_>,
+        service: SpecService,
+        body: ServiceBody,
+    ) -> Result<Bytes, UpstreamError> {
+        let out = self.service_outbound(env.d, env.credentials, env.route, service, body, false)?;
+        self.exchange(out, service.protocol(), &env.timeouts, env.budget)
+            .await
+    }
+
+    async fn events<C: Send + 'static>(
+        &self,
+        env: &Env<'_>,
+        service: SpecService,
+        body: ServiceBody,
+        parse: Parser<C>,
+    ) -> Result<Events<C>, UpstreamError> {
+        let out = self.service_outbound(env.d, env.credentials, env.route, service, body, true)?;
+        let first_by = attempt_deadline(Instant::now(), env.timeouts.ttft, env.budget);
+        let model = out.model.clone();
+        let opened = async {
+            let sent = out.transport.send(out.request, &env.timeouts).await?;
+            self.success(sent.response, service.protocol(), &model)
+                .await
+        };
+        let response = complete_by(opened, first_by).await?;
+        Ok(stream_by(
+            sse_items(response, parse),
+            first_by,
+            env.timeouts.idle,
+            |item| matches!(item, StreamItem::Event(_)),
+        )
+        .boxed())
+    }
+
+    async fn image_call(
+        &self,
+        env: &Env<'_>,
+        service: SpecService,
+        body: ServiceBody,
+        tier: ImageTier,
+        input_images: Option<u64>,
+        streaming: bool,
+    ) -> Result<Outcome<images::Response, ImageStreamEvent>, UpstreamError> {
+        if streaming {
+            return Ok(Outcome::Stream(
+                self.events(env, service, body, wire::image_event).await?,
+            ));
+        }
+        let bytes = self.unary(env, service, body).await?;
+        let response: images::Response = parse_json(&bytes)?;
+        let units = self.units(service).unwrap_or(ServiceUnits::Count);
+        let usage = image_usage(units, &tier, &response, input_images);
+        Ok(Outcome::Complete(response, usage))
+    }
+}
+
+struct ImageTier {
+    size: Option<String>,
+    quality: Option<String>,
+}
+
+/// The usage of an image response: the tokens it reports, else the images it carries in the
+/// unit the spec declares, with the input images of an edit or a variation.
+fn image_usage(
+    units: ServiceUnits,
+    tier: &ImageTier,
+    response: &images::Response,
+    input_images: Option<u64>,
+) -> Usage {
+    let reported = wire::images(response.usage.as_ref());
+    if reported.image_out > 0 || reported.image_in > 0 || reported.input_uncached > 0 {
+        return reported;
+    }
+    let produced = u64::try_from(response.data.len()).unwrap_or(u64::MAX);
+    let output = match units {
+        ServiceUnits::Pixels => {
+            pixels(tier, response, produced).map(|total| (ServiceUnit::ImageOutPixels, total))
+        }
+        _ => Some((
+            image_unit(tier.size.as_deref(), tier.quality.as_deref()),
+            produced,
+        )),
+    };
+    let Some((unit, quantity)) = output else {
+        return reported;
+    };
+    let mut usage = Usage {
+        requests: 1,
+        usage_source: UsageSource::Estimated,
+        ..Usage::default()
+    };
+    usage.service.insert(unit, Quantity::from_u64(quantity));
+    if let Some(inputs) = input_images {
+        usage
+            .service
+            .insert(ServiceUnit::ImageInCount, Quantity::from_u64(inputs));
+    }
+    usage
+}
+
+/// The pixels of `produced` images: the size the response names, else the one requested.
+fn pixels(tier: &ImageTier, response: &images::Response, produced: u64) -> Option<u64> {
+    let size = response
+        .extra
+        .get("size")
+        .and_then(Value::as_str)
+        .or(tier.size.as_deref())?;
+    let (width, height) = pixels_of(size)?;
+    u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(produced)
+}
+
+fn transcript_usage(units: ServiceUnits, response: &audio::TranscriptionResponse) -> Usage {
+    let reported = wire::transcription(response.usage.as_ref());
+    let unmetered = reported.service.is_empty()
+        && reported.audio_in == 0
+        && reported.input_uncached == 0
+        && reported.output_text == 0;
+    if !unmetered || units != ServiceUnits::Seconds {
+        return reported;
+    }
+    wire::transcription(Some(&audio::TranscriptionUsage {
+        kind: Some("duration".to_owned()),
+        seconds: response.duration,
+        ..audio::TranscriptionUsage::default()
+    }))
+}
+
 impl ImagesProvider for CompatAdapter {
     fn generate<'a>(
         &'a self,
-        _: Call<'a, images::GenerateRequest>,
+        call: Call<'a, images::GenerateRequest>,
     ) -> CallResult<'a, images::Response, ImageStreamEvent> {
-        self.unserved(SpecService::ImagesGenerate)
+        Box::pin(async move {
+            let env = Env::of(&call);
+            let mut request = call.request;
+            request.model = model_of(env.d).into_owned();
+            let streaming = request.stream == Some(true);
+            let tier = ImageTier {
+                size: request.size.clone(),
+                quality: request.quality.clone(),
+            };
+            let body = json_body(&request)?;
+            self.image_call(
+                &env,
+                SpecService::ImagesGenerate,
+                body,
+                tier,
+                None,
+                streaming,
+            )
+            .await
+        })
     }
 
     fn edit<'a>(
         &'a self,
-        _: Call<'a, Upload<images::EditRequest>>,
+        call: Call<'a, Upload<images::EditRequest>>,
     ) -> CallResult<'a, images::Response, ImageStreamEvent> {
-        self.unserved(SpecService::ImagesEdit)
+        Box::pin(async move {
+            let env = Env::of(&call);
+            let Upload { mut fields, files } = call.request;
+            let inputs = files.iter().filter(|part| part.field != MASK).count();
+            if inputs == 0 {
+                return Err(refusal(UpstreamErrorClass::BadRequest));
+            }
+            fields.model = model_of(env.d).into_owned();
+            let streaming = fields.stream == Some(true);
+            let tier = ImageTier {
+                size: fields.size.clone(),
+                quality: fields.quality.clone(),
+            };
+            let body = self.upload(&env, &fields, files, &IMAGE_EDIT_FIELDS)?;
+            self.image_call(
+                &env,
+                SpecService::ImagesEdit,
+                body,
+                tier,
+                u64::try_from(inputs).ok(),
+                streaming,
+            )
+            .await
+        })
     }
 
     fn variation<'a>(
         &'a self,
-        _: Call<'a, Upload<images::VariationRequest>>,
+        call: Call<'a, Upload<images::VariationRequest>>,
     ) -> UnaryResult<'a, images::Response> {
-        self.unserved(SpecService::ImagesVariation)
+        Box::pin(async move {
+            let env = Env::of(&call);
+            let Upload { mut fields, files } = call.request;
+            if files.len() != 1 {
+                return Err(refusal(UpstreamErrorClass::BadRequest));
+            }
+            if fields.model.is_some() {
+                fields.model = Some(model_of(env.d).into_owned());
+            }
+            let tier = ImageTier {
+                size: fields.size.clone(),
+                quality: None,
+            };
+            let body = self.upload(&env, &fields, files, &IMAGE_VARIATION_FIELDS)?;
+            let service = SpecService::ImagesVariation;
+            let bytes = self.unary(&env, service, body).await?;
+            let response: images::Response = parse_json(&bytes)?;
+            let units = self.units(service).unwrap_or(ServiceUnits::Count);
+            let usage = image_usage(units, &tier, &response, Some(1));
+            Ok((response, usage))
+        })
     }
 }
 
 impl AudioProvider for CompatAdapter {
     fn transcribe<'a>(
         &'a self,
-        _: Call<'a, Upload<audio::TranscriptionRequest>>,
+        call: Call<'a, Upload<audio::TranscriptionRequest>>,
     ) -> CallResult<'a, audio::TranscriptionResponse, audio::TranscriptEvent> {
-        self.unserved(SpecService::AudioTranscription)
+        Box::pin(async move {
+            let env = Env::of(&call);
+            let Upload { mut fields, files } = call.request;
+            if files.len() != 1 {
+                return Err(refusal(UpstreamErrorClass::BadRequest));
+            }
+            fields.model = model_of(env.d).into_owned();
+            let service = SpecService::AudioTranscription;
+            let body = self.upload(&env, &fields, files, &AUDIO_FIELDS)?;
+            if fields.stream == Some(true) {
+                return Ok(Outcome::Stream(
+                    self.events(&env, service, body, wire::transcript_event)
+                        .await?,
+                ));
+            }
+            let bytes = self.unary(&env, service, body).await?;
+            let response: audio::TranscriptionResponse = parse_json(&bytes)?;
+            let units = self.units(service).unwrap_or(ServiceUnits::Seconds);
+            let usage = transcript_usage(units, &response);
+            Ok(Outcome::Complete(response, usage))
+        })
     }
 
     fn translate<'a>(
@@ -85,8 +529,21 @@ impl AudioProvider for CompatAdapter {
         ))))
     }
 
-    fn speech<'a>(&'a self, _: Call<'a, audio::SpeechRequest>) -> CallResult<'a, Bytes, Bytes> {
-        self.unserved(SpecService::AudioSpeech)
+    fn speech<'a>(&'a self, call: Call<'a, audio::SpeechRequest>) -> CallResult<'a, Bytes, Bytes> {
+        Box::pin(async move {
+            let env = Env::of(&call);
+            let mut request = call.request;
+            request.model = model_of(env.d).into_owned();
+            let service = SpecService::AudioSpeech;
+            let body = json_body(&request)?;
+            if request.stream_format.as_deref() == Some(SSE) {
+                return Ok(Outcome::Stream(
+                    self.events(&env, service, body, wire::speech_event).await?,
+                ));
+            }
+            let audio = self.unary(&env, service, body).await?;
+            Ok(Outcome::Complete(audio, wire::requested()))
+        })
     }
 }
 

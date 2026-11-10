@@ -109,6 +109,7 @@ fn adapter(id: &str, snapshot: &SnapshotHandle) -> CompatAdapter {
             prices: Arc::new(SnapshotPrices::new(snapshot.clone())),
             clock: Arc::new(SystemClock),
             estimate_margin_permille: 100,
+            ids: Arc::new(litellm_app::UlidGen),
         },
         Arc::clone(spec_set().get(id).unwrap()),
     )
@@ -1848,6 +1849,7 @@ fn tokenizing_adapter(snapshot: &SnapshotHandle) -> CompatAdapter {
             prices: Arc::new(SnapshotPrices::new(snapshot.clone())),
             clock: Arc::new(SystemClock),
             estimate_margin_permille: 100,
+            ids: Arc::new(litellm_app::UlidGen),
         },
         Arc::new(spec),
     )

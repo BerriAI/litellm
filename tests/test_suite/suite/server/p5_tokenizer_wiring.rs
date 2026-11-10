@@ -85,6 +85,7 @@ fn capabilities_tokenizer_is_some_for_a_spec_that_names_one() {
             prices: Arc::new(NoPrices),
             clock: Arc::new(Now),
             estimate_margin_permille: 100,
+            ids: Arc::new(litellm_app::UlidGen),
         },
         Arc::new(valid),
     )
