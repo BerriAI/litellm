@@ -5,5 +5,6 @@
 pub mod compress;
 pub mod error;
 pub mod framer;
+pub mod jws;
 pub mod redaction;
 pub mod secret;
