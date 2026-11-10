@@ -393,6 +393,8 @@
 
 ### Task 10: spec 引擎二：files 与 video 服务（§8.18.3 C、D 表，P4 Task 12、13、16、19）
 
+**状态**：已实现（E-P5T10-1 至 E-P5T10-4，已回写设计 §7.4.2）。代码在 `infra-providers-core`（compat 仅再导出）。测试文件按计划 `p5_resource_services.rs`，spec 校验测试在 `p5_services.rs`。`status_map` 的目标是 `JobTerminal`，没有 `AsyncJobState`。OpenAI 原生适配器的 `file_fields` 与 `video_usage` 改为共用 core 的 `wire` 版本。
+
 **Files:**
 - Modify: `crates/infra-providers-compat/src/{spec.rs, validate.rs, services.rs}`
 - Test: `tests/test_suite/suite/infra_providers/p5_resource_services.rs`
@@ -1129,6 +1131,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | §7.4.2 与 §8.18.3 A 表：images 与 audio 的通用 OpenAI 形服务及其费用上界 | 路径与认证取自 spec，按声明的 `units` 计量与定界，multipart 流式 | 9b（依赖 9a-bis） |
 | §7.4.2 与 §8.18.3 A 表：rerank、moderations 与 OCR 的通用服务及其费用上界 | 请求原样转发，用量只取声明的 `units`，OCR 文档只接受内联，标注页另计 | 9c（E-P5T9C-1 至 E-P5T9C-4） |
 | §7.4.2 `[services.rerank] chunk_tokens`：超长文档切块的真上界；`tokens` 计量缺 `billed_units` 时按声明单位估算 | `chunk_tokens` 校验、每文档块数上界、规范化哈希不变；估算 `input_uncached` 取请求字节数 | 9d（E-P5T9C-4、E-P5T9C-5） |
+| §7.4.2 与 §8.18.3 C、D 表：files 与 video 的通用服务 | `files`、`videos` 路径、`status_map`、`content_path`，流式上传，id 转义与拒绝 | 10（E-P5T10-1 至 E-P5T10-4） |
 | §7.3.4 变体与别名 | 别名表，变体表达为 `protocol` | 13，24、26、28、35、36、37（变体行） |
 | §7.3.5 非常规鉴权的凭证类型 | `oauth_device`、`oauth_client_credentials`、`ibm_iam`、`oci_api_key`、`gdch_service_account`、`workload_identity` | 8（分发）、14、15、16 |
 | §7.3.6 不适用部分 | vllm 进程内、petals 库模式、custom、deprecated_providers | 31（vllm）、34（petals）、44（A.1 回写） |

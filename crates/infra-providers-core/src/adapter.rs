@@ -33,10 +33,10 @@ use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{
     AudioProvider, Call, CallResult, Capabilities, ChatProvider, CompletionProvider,
     CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts,
-    FrozenBody, FrozenRequest, ImagesProvider, ListedModel, MessagesProvider, ModelListingProvider,
+    FilesProvider, FrozenBody, FrozenRequest, ImagesProvider, ListedModel, MessagesProvider, ModelListingProvider,
     ModerationsProvider, OcrProvider, Outcome, ParamMatrix, PriceLookup, Protocol, Provider,
     ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider, StreamItem,
-    UpstreamError,
+    UpstreamError, VideoProvider,
 };
 use litellm_protocol::{
     Extra, Nullable, chat, completions, embeddings, messages, models, responses,
@@ -66,9 +66,9 @@ pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ERROR_BYTES: usize = 64 * 1024;
 const DEFAULT_DONE_MARKER: &str = "[DONE]";
 const DEFAULT_RETRY_AFTER: &str = "retry-after";
-const JSON: &str = "application/json";
+pub(crate) const JSON: &str = "application/json";
 const EVENT_STREAM: &str = "text/event-stream";
-const ANY_CONTENT: &str = "*/*";
+pub(crate) const ANY_CONTENT: &str = "*/*";
 const COUNT_TOKENS_QUIRK: &str = "count_tokens";
 const MEDIA_GATE: &str = "compat";
 
@@ -80,6 +80,7 @@ pub(crate) enum ServiceBody {
         source: UploadSource,
         cancel: CancellationToken,
     },
+    Empty,
 }
 
 /// What every adapter of one gateway shares.
@@ -177,9 +178,18 @@ impl CompatAdapter {
             .count_tokens
             .is_some();
         let serves = self.upstream.spec.services();
+        let declared_services: BTreeSet<SpecService> = self
+            .upstream
+            .spec
+            .spec()
+            .services
+            .keys()
+            .copied()
+            .collect();
         let adapter = Arc::new(self);
         let has = |p: SpecProtocol| declared.contains(&p);
         let serving = |protocols: &[Protocol]| protocols.iter().any(|p| serves.contains(*p));
+        let declares = |service: SpecService| declared_services.contains(&service);
         ProviderPorts {
             chat: has(SpecProtocol::Chat).then(|| Arc::clone(&adapter) as Arc<dyn ChatProvider>),
             messages: has(SpecProtocol::Messages)
@@ -208,6 +218,10 @@ impl CompatAdapter {
                     .then(|| Arc::clone(&adapter) as Arc<dyn RerankProvider>),
                 ocr: serving(&[Protocol::Ocr])
                     .then(|| Arc::clone(&adapter) as Arc<dyn OcrProvider>),
+                files: declares(SpecService::Files)
+                    .then(|| Arc::clone(&adapter) as Arc<dyn FilesProvider>),
+                video: declares(SpecService::VideoCreate)
+                    .then(|| Arc::clone(&adapter) as Arc<dyn VideoProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,
@@ -290,6 +304,32 @@ impl CompatAdapter {
         body: ServiceBody,
         streaming: bool,
     ) -> Result<Outbound, UpstreamError> {
+        let accept = match (streaming, service) {
+            (true, _) => EVENT_STREAM,
+            (false, SpecService::AudioSpeech) => ANY_CONTENT,
+            (false, _) => JSON,
+        };
+        let target = ResourceRequest {
+            method: Method::POST,
+            path: ResourcePath::Under(&[]),
+            accept,
+            streaming,
+        };
+        self.resource_outbound(d, credentials, route, service, &target, body)
+    }
+
+    /// The upstream request of one resource call: `target` below the service's declared path,
+    /// or its declared content path with the upstream's own id as one escaped segment.
+    pub(crate) fn resource_outbound(
+        &self,
+        d: &DeploymentView<'_>,
+        credentials: &ResolvedCredentials,
+        route: PodRoute<'_>,
+        service: SpecService,
+        target: &ResourceRequest<'_>,
+        body: ServiceBody,
+    ) -> Result<Outbound, UpstreamError> {
+        let streaming = target.streaming;
         let spec = &self.upstream.spec;
         let declared = spec
             .spec()
@@ -309,25 +349,33 @@ impl CompatAdapter {
             tracing::error!(deployment = %d.row.id, spec = %spec.spec().id, "compat_base_url_override_refused");
             refused(UpstreamErrorClass::Server)
         })?;
-        let mut url = self.upstream.join(path, base);
-        let accept = match (streaming, service) {
-            (true, _) => EVENT_STREAM,
-            (false, SpecService::AudioSpeech) => ANY_CONTENT,
-            (false, _) => JSON,
-        };
+        let (below_service, segments) = target.path.resolve(declared.content_path.as_deref())?;
+        let mut url = self
+            .upstream
+            .join(if below_service { path } else { "" }, base);
+        url.path_segments_mut()
+            .map_err(|()| refused(UpstreamErrorClass::Server))?
+            .pop_if_empty()
+            .extend(segments);
         let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT, HeaderValue::from_static(accept));
-        let content_type = match &body {
-            ServiceBody::Json(_) => HeaderValue::from_static(JSON),
-            ServiceBody::Upload { content_type, .. } => content_type.clone(),
-        };
-        headers.insert(CONTENT_TYPE, content_type);
+        headers.insert(ACCEPT, HeaderValue::from_static(target.accept));
+        match &body {
+            ServiceBody::Json(_) => {
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
+            }
+            ServiceBody::Upload { content_type, .. } => {
+                headers.insert(CONTENT_TYPE, content_type.clone());
+            }
+            ServiceBody::Empty => {}
+        }
         self.authorize(&mut headers, &mut url, credentials, None)?;
+        let method = target.method.clone();
         let request = match body {
-            ServiceBody::Json(bytes) => Outgoing::from(build(Method::POST, &url, headers, bytes)?),
+            ServiceBody::Json(bytes) => Outgoing::from(build(method, &url, headers, bytes)?),
+            ServiceBody::Empty => Outgoing::from(build(method, &url, headers, Bytes::new())?),
             ServiceBody::Upload { source, cancel, .. } => {
                 let upload = UploadBody::new(source, MAX_UPLOAD_BYTES as u64, cancel);
-                Outgoing::from(build(Method::POST, &url, headers, upload)?)
+                Outgoing::from(build(method, &url, headers, upload)?)
             }
         };
         let transport = Transport::new(self.http.clone(), self.global_policy.clone(), d, route)?;
@@ -399,7 +447,7 @@ impl CompatAdapter {
     pub(crate) async fn exchange(
         &self,
         out: Outbound,
-        protocol: Protocol,
+        protocol: Option<Protocol>,
         timeouts: &Timeouts,
         budget: Instant,
     ) -> Result<Bytes, UpstreamError> {
@@ -419,7 +467,7 @@ impl CompatAdapter {
     pub(crate) async fn success(
         &self,
         response: OutboundResponse,
-        protocol: Protocol,
+        protocol: Option<Protocol>,
         model: &str,
     ) -> Result<OutboundResponse, UpstreamError> {
         if response.status.is_success() {
@@ -432,15 +480,15 @@ impl CompatAdapter {
             .await
             .unwrap_or_default();
         let spec = &self.upstream.spec;
-        let cx = QuirkCx {
-            spec,
-            protocol,
-            model,
-        };
-        let class = self
-            .upstream
-            .hook
-            .and_then(|hook| hook.classify_error(&cx, status, &headers, &body))
+        let hooked = self.upstream.hook.zip(protocol).and_then(|(hook, protocol)| {
+            let cx = QuirkCx {
+                spec,
+                protocol,
+                model,
+            };
+            hook.classify_error(&cx, status, &headers, &body)
+        });
+        let class = hooked
             .unwrap_or_else(|| classify(status, &body, spec.error_rules()));
         let configured = &spec.spec().errors.retry_after_headers;
         let names: Vec<&str> = if configured.is_empty() {
@@ -468,7 +516,7 @@ impl CompatAdapter {
         let bytes = self
             .exchange(
                 out,
-                W::PROTOCOL.protocol(),
+                Some(W::PROTOCOL.protocol()),
                 &call.timeouts,
                 call.request_budget,
             )
@@ -495,7 +543,7 @@ impl CompatAdapter {
                 let bytes = self
                     .exchange(
                         out,
-                        W::PROTOCOL.protocol(),
+                        Some(W::PROTOCOL.protocol()),
                         &call.timeouts,
                         call.request_budget,
                     )
@@ -507,7 +555,7 @@ impl CompatAdapter {
                 let bytes = self
                     .exchange(
                         out,
-                        W::PROTOCOL.protocol(),
+                        Some(W::PROTOCOL.protocol()),
                         &call.timeouts,
                         call.request_budget,
                     )
@@ -529,7 +577,7 @@ impl CompatAdapter {
                 let timeouts = call.timeouts;
                 let opened = async {
                     let sent = out.transport.send(out.request, &timeouts).await?;
-                    self.success(sent.response, W::PROTOCOL.protocol(), &model)
+                    self.success(sent.response, Some(W::PROTOCOL.protocol()), &model)
                         .await
                 };
                 let response = complete_by(opened, first_by).await?;
@@ -597,7 +645,7 @@ impl CompatAdapter {
             streaming: false,
         };
         let bytes = self
-            .exchange(out, protocol.protocol(), &timeouts, budget)
+            .exchange(out, Some(protocol.protocol()), &timeouts, budget)
             .await?;
         serde_json::from_slice(&bytes).map_err(|_| malformed())
     }
@@ -646,7 +694,7 @@ impl CompatAdapter {
             streaming: false,
         };
         let bytes = self
-            .exchange(out, Protocol::Chat, &timeouts, budget)
+            .exchange(out, Some(Protocol::Chat), &timeouts, budget)
             .await?;
         let list: models::ModelList = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
         Ok(list
@@ -1724,4 +1772,57 @@ pub fn build_builtin(
         ..deps.clone()
     };
     Ok(CompatAdapter::new(deps, Arc::new(spec))?)
+}
+
+/// Where a resource request goes: below the service's declared path, or to its declared content
+/// path with the upstream's own id as one segment.
+#[derive(Clone, Copy)]
+pub(crate) enum ResourcePath<'a> {
+    Under(&'a [&'a str]),
+    Content { id: &'a str },
+}
+
+const CONTENT_SEGMENT: &str = "content";
+const ID_PLACEHOLDER: &str = "{id}";
+
+fn is_plain_segment(segment: &str) -> bool {
+    !matches!(segment, "" | "." | "..")
+}
+
+impl ResourcePath<'_> {
+    /// Whether the segments continue the service's path, and the segments themselves. An id that
+    /// could change the path is refused before anything is sent.
+    fn resolve(&self, content_path: Option<&str>) -> Result<(bool, Vec<String>), UpstreamError> {
+        match self {
+            ResourcePath::Under(segments) => {
+                if !segments.iter().all(|segment| is_plain_segment(segment)) {
+                    return Err(refused(UpstreamErrorClass::BadRequest));
+                }
+                Ok((true, segments.iter().map(|s| (*s).to_owned()).collect()))
+            }
+            ResourcePath::Content { id } => {
+                if !is_plain_segment(id) {
+                    return Err(refused(UpstreamErrorClass::BadRequest));
+                }
+                match content_path {
+                    Some(template) => Ok((
+                        false,
+                        template
+                            .trim_start_matches('/')
+                            .split('/')
+                            .map(|s| if s == ID_PLACEHOLDER { *id } else { s }.to_owned())
+                            .collect(),
+                    )),
+                    None => Ok((true, vec![(*id).to_owned(), CONTENT_SEGMENT.to_owned()])),
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct ResourceRequest<'a> {
+    pub(crate) method: Method,
+    pub(crate) path: ResourcePath<'a>,
+    pub(crate) accept: &'static str,
+    pub(crate) streaming: bool,
 }
