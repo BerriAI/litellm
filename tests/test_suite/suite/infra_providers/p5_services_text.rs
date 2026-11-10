@@ -6,14 +6,17 @@
 //! (https://docs.mistral.ai/api/endpoint/ocr), checked 2026-11-10, doc example, not recorded.
 //! Prices come from the real catalog.
 
+use litellm_app::inference::{CallEndpoint, RerankEndpoint};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::meter::{InputUnit, Meter, TokenKind};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_infra_providers_compat::adapter::CompatAdapter;
 use litellm_ports::media::{MediaBody, OcrCall};
+use litellm_ports::provider::Outcome;
 use litellm_ports::provider::{
-    CostBoundProvider, FrozenBody, FrozenRequest, ModerationsProvider, OcrProvider,
-    RerankProvider, ResolvedCredentials,
+    CostBoundProvider, FrozenBody, FrozenRequest, ModerationsProvider, OcrProvider, RerankProvider,
+    ResolvedCredentials,
 };
 use litellm_protocol::{moderations, ocr, rerank};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
@@ -41,7 +44,10 @@ fn text(id: &str, services: &str) -> String {
             "format = \"Bearer {key}\"",
             "format = \"Bearer {key}\"\nstatic_headers = { \"X-Source\" = \"litellm\" }",
         )
-        .replace("input = \"context_window\"", "input = \"tokenizer:o200k_base\"")
+        .replace(
+            "input = \"context_window\"",
+            "input = \"tokenizer:o200k_base\"",
+        )
         + services
 }
 
@@ -69,8 +75,7 @@ impl Rig {
     }
 
     fn bound(&self, request: FrozenRequest) -> Result<UpperBound, Unboundable> {
-        self.adapter
-            .bound(&self.target.view(), &request, &price())
+        self.adapter.bound(&self.target.view(), &request, &price())
     }
 
     fn bound_body(&self, body: MediaBody) -> Result<UpperBound, Unboundable> {
@@ -80,8 +85,7 @@ impl Rig {
 
 fn rerank_request(documents: usize) -> rerank::Request {
     let documents: Vec<Value> = (0..documents).map(|n| json!(format!("doc {n}"))).collect();
-    serde_json::from_value(json!({"model": "group", "query": "q", "documents": documents}))
-        .unwrap()
+    serde_json::from_value(json!({"model": "group", "query": "q", "documents": documents})).unwrap()
 }
 
 fn rerank_reply(billed: Value) -> Reply {
@@ -232,9 +236,7 @@ async fn token_declared_services_are_bounded_by_the_request_input() {
         (RERANK_TOKENS, MediaBody::Rerank(rerank_request(2))),
         (
             MODERATIONS,
-            MediaBody::Moderations(
-                serde_json::from_value(json!({"input": "hello"})).unwrap(),
-            ),
+            MediaBody::Moderations(serde_json::from_value(json!({"input": "hello"})).unwrap()),
         ),
     ] {
         let rig = Rig::new("mistral", "codestral-latest", services).await;
@@ -346,8 +348,10 @@ async fn ocr_pages_exact_when_given() {
 #[tokio::test]
 async fn ocr_without_a_reported_page_count_reports_the_request_only() {
     let rig = Rig::new("mistral", "mistral-ocr-latest", OCR_PAGES).await;
-    rig.server
-        .queue(Reply::json(200, &json!({"pages": [{"index": 0, "markdown": "a"}]})));
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"pages": [{"index": 0, "markdown": "a"}]}),
+    ));
     let span = tracing::Span::none();
     let view = rig.target.view();
     let (_, usage) = rig
@@ -470,8 +474,7 @@ async fn a_service_without_a_catalog_price_is_unboundable() {
     );
 }
 
-const CHUNKED: &str =
-    "\n[services.rerank]\nunits = \"search_units\"\nchunk_tokens = 100\n";
+const CHUNKED: &str = "\n[services.rerank]\nunits = \"search_units\"\nchunk_tokens = 100\n";
 
 fn sized_rerank_request(query: &str, documents: usize, bytes: usize) -> rerank::Request {
     let documents: Vec<Value> = (0..documents).map(|_| json!("x".repeat(bytes))).collect();
@@ -483,8 +486,10 @@ fn sized_rerank_request(query: &str, documents: usize, bytes: usize) -> rerank::
 async fn rerank_search_units_bound_counts_the_chunks_a_long_document_is_split_into() {
     let rig = Rig::new("cohere", "rerank-english-v3.0", CHUNKED).await;
     let bound = |query: &str, documents: usize, bytes: usize| {
-        rig.bound_body(MediaBody::Rerank(sized_rerank_request(query, documents, bytes)))
-            .map(|bound| bound.amount.amount())
+        rig.bound_body(MediaBody::Rerank(sized_rerank_request(
+            query, documents, bytes,
+        )))
+        .map(|bound| bound.amount.amount())
     };
     let one = bound("q", 1, 10).unwrap();
     assert!(one > Decimal::ZERO);
@@ -493,8 +498,14 @@ async fn rerank_search_units_bound_counts_the_chunks_a_long_document_is_split_in
     assert_eq!(bound("q", 100, 197).unwrap(), one * Decimal::from(3));
     assert_eq!(bound("q", 1, 9898).unwrap(), one);
     assert_eq!(bound("q", 1, 9899).unwrap(), one * Decimal::from(2));
-    assert_eq!(bound("qqqqqqqqqq", 100, 178).unwrap(), one * Decimal::from(2));
-    assert_eq!(bound("qqqqqqqqqq", 100, 179).unwrap(), one * Decimal::from(3));
+    assert_eq!(
+        bound("qqqqqqqqqq", 100, 178).unwrap(),
+        one * Decimal::from(2)
+    );
+    assert_eq!(
+        bound("qqqqqqqqqq", 100, 179).unwrap(),
+        one * Decimal::from(3)
+    );
 }
 
 #[tokio::test]
@@ -520,14 +531,80 @@ async fn rerank_without_a_chunk_size_keeps_one_unit_per_hundred_documents() {
 }
 
 #[tokio::test]
-async fn token_metered_rerank_without_a_billed_figure_is_estimated_in_tokens() {
+async fn token_metered_rerank_without_a_billed_figure_reports_no_tokens() {
     let rig = Rig::new("cohere", "rerank-english-v3.0", RERANK_TOKENS).await;
     let usage = rerank_usage(&rig, rerank_reply(json!({}))).await;
-    assert!(usage.input_uncached >= 15);
-    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    assert_eq!(usage.input_uncached, 0);
     assert!(usage.service.is_empty());
 
     let billed = rerank_usage(&rig, rerank_reply(json!({"input_tokens": 7}))).await;
     assert_eq!(billed.input_uncached, 7);
     assert_eq!(billed.usage_source, UsageSource::Upstream);
+}
+
+async fn settled(
+    rig: &Rig,
+    services: &str,
+    request: rerank::Request,
+    billed: Value,
+) -> (Usage, UpperBound) {
+    rig.server.queue(rerank_reply(billed));
+    let ports = adapter(&text("cohere", services)).ports();
+    let bound = rig.bound_body(MediaBody::Rerank(request.clone())).unwrap();
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let pending = RerankEndpoint::invoke(&ports, call(request, &view, &rig.creds, &span)).unwrap();
+    let Outcome::Complete(_, usage) = pending.await.unwrap() else {
+        panic!("a rerank completes in one piece");
+    };
+    let usage = if RerankEndpoint::settles_at_bound(&usage) {
+        RerankEndpoint::at_bound(usage, &bound)
+    } else {
+        usage
+    };
+    (usage, bound)
+}
+
+#[tokio::test]
+async fn token_metered_rerank_without_a_billed_figure_settles_at_the_upper_bound_not_the_bytes() {
+    let rig = Rig::new("cohere", "rerank-english-v3.0", RERANK_TOKENS).await;
+    let request = sized_rerank_request("q", 2, 40_000);
+    let bytes = u64::try_from(serde_json::to_vec(&request.documents).unwrap().len()).unwrap();
+    let (usage, bound) = settled(&rig, RERANK_TOKENS, request, json!({})).await;
+
+    let bound_tokens = bound
+        .units
+        .get(&Meter::Input(InputUnit::Token(TokenKind::Text)))
+        .unwrap()
+        .value();
+    assert_eq!(Decimal::from(usage.input_uncached), bound_tokens);
+    assert_ne!(usage.input_uncached, bytes);
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    assert!(usage.service.is_empty());
+}
+
+#[tokio::test]
+async fn a_billed_token_figure_is_never_replaced_by_the_bound() {
+    let rig = Rig::new("cohere", "rerank-english-v3.0", RERANK_TOKENS).await;
+    let (usage, _) = settled(
+        &rig,
+        RERANK_TOKENS,
+        rerank_request(2),
+        json!({"input_tokens": 7}),
+    )
+    .await;
+    assert_eq!(usage.input_uncached, 7);
+    assert_eq!(usage.usage_source, UsageSource::Upstream);
+}
+
+#[tokio::test]
+async fn a_search_unit_rerank_keeps_its_estimate_when_the_bound_has_no_tokens() {
+    let rig = Rig::new("cohere", "rerank-english-v3.0", SEARCH_UNITS).await;
+    let (usage, _) = settled(&rig, SEARCH_UNITS, rerank_request(2), json!({})).await;
+    assert_eq!(usage.input_uncached, 0);
+    assert_eq!(
+        quantity(&usage, &ServiceUnit::RerankSearchUnits),
+        Some(Decimal::ONE)
+    );
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
 }

@@ -1525,6 +1525,23 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         usage: &Usage,
         fallback: bool,
     ) -> Result<litellm_ports::billing::SettleItem, AppError> {
+        let bounded;
+        let usage = if E::settles_at_bound(usage) {
+            let bound = self.bound_over(
+                &f.snapshot,
+                &f.frozen,
+                f.price,
+                std::slice::from_ref(deployment),
+                f.requested.captured.as_deref(),
+            );
+            bounded = match bound.unboundable {
+                None => E::at_bound(usage.clone(), &bound.bound),
+                Some(_) => usage.clone(),
+            };
+            &bounded
+        } else {
+            usage
+        };
         let pricing = self.pricing(
             f,
             admitted.event_at,
