@@ -90,6 +90,36 @@ pub fn validate(
     }
 }
 
+/// `validate` for a spec appended at runtime (§7.4.6): its trust is `unverified` or `attested`
+/// and its family `compat_config`, and it may not take a built-in id or alias (`known` holds
+/// them). An `unverified` spec is returned as `unattested` does, since what it declares about its
+/// output cap is a claim nobody has checked.
+pub fn validate_appended(
+    spec: ProviderSpec,
+    known: &KnownIds,
+    tokenizers: &[&'static str],
+    quirks: &QuirkRegistry,
+) -> Result<ValidatedSpec, Vec<SpecError>> {
+    let mut errors = Vec::new();
+    if spec.trust == Trust::Builtin {
+        errors.push(SpecError::AppendedTrustBuiltin);
+    }
+    if spec.family != Family::CompatConfig {
+        errors.push(SpecError::AppendedHook);
+    }
+    match validate(spec, known, tokenizers, quirks) {
+        Ok(valid) if errors.is_empty() && valid.spec().trust == Trust::Unverified => {
+            Ok(valid.unattested())
+        }
+        Ok(valid) if errors.is_empty() => Ok(valid),
+        Ok(_) => Err(errors),
+        Err(found) => {
+            errors.extend(found);
+            Err(errors)
+        }
+    }
+}
+
 fn model_listing(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
     let listing = &spec.model_listing;
     if listing.remote_model_info && listing.kind != ModelListingKind::OpenaiModels {

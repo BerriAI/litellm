@@ -16,7 +16,7 @@ use litellm_infra_providers_compat::spec::{
     KnownIds, OverrideRefused, ProviderSpec, RuleOverlap, SpecError, SpecProtocol, ValidatedSpec,
     spec_hash,
 };
-use litellm_infra_providers_compat::validate::validate;
+use litellm_infra_providers_compat::validate::{validate, validate_appended};
 use litellm_ports::clock::Clock;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
@@ -728,7 +728,11 @@ fn frozen(f: Frozen) -> FrozenRequest {
 }
 
 fn bound_of(text: &str, f: Frozen) -> Result<UpperBound, Unboundable> {
-    let spec = Arc::new(valid(text));
+    bound_with(valid(text), f)
+}
+
+fn bound_with(spec: ValidatedSpec, f: Frozen) -> Result<UpperBound, Unboundable> {
+    let spec = Arc::new(spec);
     let bound = SpecCostBound::new(spec, Arc::new(RealCatalog), Arc::new(FixedClock), 100);
     let row = DeploymentRow {
         upstream_model: f.model.to_owned(),
@@ -934,6 +938,25 @@ fn image_unbounded_rejects() {
     )
     .unwrap();
     assert_eq!(input_of(&bound), Quantity::from_u64(1170));
+}
+
+#[test]
+fn an_appended_unverified_spec_declaring_an_enforced_cap_is_unboundable() {
+    let spec = validate_appended(
+        ProviderSpec::from_toml(BASE).unwrap(),
+        &KnownIds::default(),
+        TOKENIZERS,
+        &NO_QUIRKS,
+    )
+    .unwrap();
+    assert!(spec.unboundable());
+    assert_eq!(
+        bound_with(spec, Frozen::default()),
+        Err(Unboundable {
+            unit: "output_text",
+            reason: "output_cap_not_enforced"
+        })
+    );
 }
 
 #[test]

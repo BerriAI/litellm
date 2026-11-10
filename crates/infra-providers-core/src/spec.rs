@@ -999,6 +999,10 @@ impl KnownIds {
     pub fn contains(&self, name: &str) -> bool {
         self.0.contains(name)
     }
+
+    pub fn with(&self, names: impl IntoIterator<Item = String>) -> KnownIds {
+        KnownIds(self.0.iter().cloned().chain(names).collect())
+    }
 }
 
 /// Two model rules of one section that can match the same model; the later one wins (rule 10).
@@ -1031,6 +1035,16 @@ pub struct ValidatedSpec {
 impl ValidatedSpec {
     pub fn spec(&self) -> &ProviderSpec {
         &self.spec
+    }
+
+    /// The spec as served without an attestation of its hash: unverified, so its output cap is
+    /// unproven and it cannot declare a 5xx that proves no usage. The hash stays that of the
+    /// text it was loaded from.
+    pub fn unattested(mut self) -> ValidatedSpec {
+        self.spec.trust = Trust::Unverified;
+        self.spec.cost_bound.output_cap_enforced = false;
+        self.spec.settlement.proven_zero_5xx.clear();
+        self
     }
 
     pub fn hash(&self) -> [u8; 32] {
@@ -1403,4 +1417,9 @@ pub enum SpecError {
         service: SpecService,
         native: String,
     },
+    // Appended specs (§7.4.6).
+    #[error("an appended spec cannot declare trust builtin")]
+    AppendedTrustBuiltin,
+    #[error("an appended spec cannot reference a quirk hook, its family must be compat_config")]
+    AppendedHook,
 }
