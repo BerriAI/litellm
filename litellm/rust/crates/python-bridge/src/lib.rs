@@ -21,6 +21,7 @@ mod marshal;
 mod model_cost;
 mod model_registry;
 mod parallel_request_limiter;
+mod policy_engine;
 mod preflight;
 mod python_settings;
 mod redaction;
@@ -120,6 +121,8 @@ mod _rust {
     use crate::model_registry::bundled_model_cost_map;
     #[pymodule_export]
     use crate::parallel_request_limiter::{ParallelRequestLimiterState, PyParallelRequestLimiter};
+    #[pymodule_export]
+    use crate::policy_engine::{PolicyResolution, PyPolicyEngine};
     #[pymodule_export]
     use crate::redaction::{DiagnosticProcessor, PyTokenRedactor};
     #[pymodule_export]
@@ -343,6 +346,8 @@ mod tests {
                 "AttemptShape",
                 "SelectorKey",
                 "NameServing",
+                "PolicyEngine",
+                "PolicyResolution",
                 "gil_stats",
                 "rust_log_lines_delivered",
                 "process_state_started",

@@ -84,6 +84,7 @@ chrono.workspace = true
 http.workspace = true
 jiff.workspace = true
 litellm-coroutine.workspace = true
+litellm-policy-engine.workspace = true
 litellm-host-python.workspace = true
 parking_lot.workspace = true
 litellm-model-catalog.workspace = true
