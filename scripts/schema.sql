@@ -244,6 +244,7 @@ CREATE TABLE provider_spec_attestations (
   spec_id text NOT NULL, spec_hash bytea NOT NULL CHECK (octet_length(spec_hash) = 32),
   attested_by uuid NOT NULL REFERENCES users (id), contract_evidence jsonb NOT NULL,
   attested_at timestamptz NOT NULL DEFAULT now(),
+  breach_flagged_at timestamptz,
   PRIMARY KEY (spec_id, spec_hash)
 );
 -- P5 Task 4：免费额度计数（§6.4 search_free_requests、§8.23.9），只在结算事务内扣减
