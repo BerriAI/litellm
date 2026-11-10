@@ -259,6 +259,8 @@
 
 ### Task 6: HF tokenizer 与 provider 到 tokenizer 的生产映射（E-T23-1，D33，OD-7）
 
+**状态**：已实现（提交 3b7b2566b2）。Step 0 三项答复（2026-11-10）：允许下载 tokenizer.json 到树外新目录，固定版本与 SHA-256，不提交；允许 onig 特性；golden 只取发布方公布的文本与 id。首批只钉 `gpt2`（`openai-community/gpt2` 修订 `607a30d7`，id 来自 tiktoken `tests/test_simple_public.py`），其余候选核对不到发布方公布的 id，不钉，所有内置 provider spec 维持 `context_window`。`[tokenizers] dir` 缺文件或 SHA-256 不符时记 ERROR 且该 tokenizer 不提供，不回落到 o200k。musl 与 aarch64 交叉构建在本机失败，登记为 补-g。
+
 **Files:**
 - Create: `crates/infra-tokenizer/src/hf.rs`
 - Modify: `crates/infra-tokenizer/{Cargo.toml, src/lib.rs}`、根 `Cargo.toml`（`tokenizers` 依赖）、`crates/server/src/startup.rs`（`SpecSet::builtin(&[])` 与 `fn tokenizers()` 改为同一来源）、`config/litellm.example.toml`（`[tokenizers]`）、`crates/server/src/config.rs`

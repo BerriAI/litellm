@@ -184,6 +184,7 @@
 | 补-e | P4 协议类型中三处测试输入缺官方完整示例。Gemini `generateContent` 响应体、`countTokens` 响应、interactions 带 `background` 的创建请求，官方文档只有字段清单，测试载荷按字段名构造。OpenAI 示例取自官方 OpenAPI 仓库，因 platform 站点返回 403 | 真实上游录制，需 provider 凭证（G16、G17） | P4 协议类型的线格式验收行 | 在 P4 Task 21 到 22 的录制中逐字段核对并补正，P12 前清偿 |
 | 补-f1 | P3 覆盖率缺口。domain 为 98.50%，app 的 admission、billing、router 三块合计 89.32%，均低于关键业务模块 100% 的要求 | 无环境依赖，需补测试 | P3 覆盖率验收行 | P3 完整退出前补到规定值，或由用户确认放宽 |
 | 补-f2 | P3 Part A 验收行保持"实现中"。Ollama live、SDK 契约、Redis 集群、k6 与 G3、Task 33 到 44 的录制、Step 6 release 端到端 | G15、G1、G7、G14、G16、G17 | P3 Part A 的对应验收行 | 全部在 `release` 模式通过后才能记"已验收"，P12 前清偿 |
+| 补-g | P5 Task 6 引入 `tokenizers` 的 `onig` 特性（C 代码，用户 2026-11-10 许可）。`onig_sys` 的构建脚本在 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-gnu` 上找不到 C 交叉编译器（`x86_64-linux-musl-gcc`），`cargo check -p litellm-infra-tokenizer --target <t>` 失败。同一原因已在 补-b 登记。依赖审计这一步，`cargo deny check licenses bans sources` 通过，advisories 因 补-a 的 CVSS 4.0 解析问题无法整体运行，改为对本任务新增的 33 个 crate 在本机公告库逐个核对：`paste 1.0.15`（`tokenizers` 的传递依赖）有 RUSTSEC-2024-0436（unmaintained，无补丁版本），其余 `base64 0.13.1`、`crossbeam-deque 0.8.8` 均在补丁范围内 | Linux 目标的交叉编译工具链或 Linux 构建机；能解析 CVSS 4.0 的审计工具 | 发布与交叉构建验收行，依赖审计验收行 | 与 补-b 一并清偿，P12 切换前在 Linux 目标上构建通过；`paste` 随 `tokenizers` 升级复核 |
 
 依据只取自路线图与各计划原文。文字未明确的写为待用户确认。
 
