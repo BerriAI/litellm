@@ -1431,12 +1431,17 @@ pub enum RegistryError {
         expected: ProviderId,
         found: ProviderId,
     },
+    #[error("alias `{0}` is also a provider id")]
+    AliasIsId(String),
+    #[error("alias `{alias}` names `{target}`, which is not registered")]
+    AliasTargetUnknown { alias: String, target: ProviderId },
 }
 
 /// Adapters by `ProviderId`.
 #[derive(Clone, Default)]
 pub struct ProviderRegistry {
     ports: BTreeMap<ProviderId, ProviderPorts>,
+    aliases: BTreeMap<String, ProviderId>,
 }
 
 impl ProviderRegistry {
@@ -1459,7 +1464,37 @@ impl ProviderRegistry {
                     Some(_) => Err(RegistryError::Duplicate(id)),
                 }
             })
-            .map(|ports| ProviderRegistry { ports })
+            .map(|ports| ProviderRegistry {
+                ports,
+                aliases: BTreeMap::new(),
+            })
+    }
+
+    /// Names `aliases` for the registered providers; an alias never gets an entry of its own.
+    pub fn with_aliases(
+        self,
+        aliases: BTreeMap<String, ProviderId>,
+    ) -> Result<ProviderRegistry, RegistryError> {
+        for (alias, target) in &aliases {
+            if self.ports.contains_key(&ProviderId(alias.clone())) {
+                return Err(RegistryError::AliasIsId(alias.clone()));
+            }
+            if !self.ports.contains_key(target) {
+                return Err(RegistryError::AliasTargetUnknown {
+                    alias: alias.clone(),
+                    target: target.clone(),
+                });
+            }
+        }
+        Ok(ProviderRegistry { aliases, ..self })
+    }
+
+    /// The provider `name` is, or is an alias of.
+    pub fn resolve(&self, name: &str) -> Option<&ProviderPorts> {
+        let id = ProviderId(name.to_owned());
+        self.ports
+            .get(&id)
+            .or_else(|| self.ports.get(self.aliases.get(name)?))
     }
 
     pub fn get(&self, id: &ProviderId) -> Option<&ProviderPorts> {
