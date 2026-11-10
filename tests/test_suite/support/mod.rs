@@ -1,3 +1,8 @@
+pub(crate) mod fake_idp;
+pub(crate) mod license_kit;
+pub(crate) mod saml_idp;
+pub(crate) mod scim_replay;
+
 use std::sync::{Arc, Mutex, PoisonError};
 use std::{error::Error, io};
 

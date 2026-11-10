@@ -1,0 +1,10 @@
+{
+  "source": "RFC 7644 3.5.2.1 add without path",
+  "resource": "user",
+  "current": {"userName": "bjensen@example.com", "externalId": "e1", "displayName": "Babs Jensen", "active": true},
+  "patch": {
+    "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+    "Operations": [{"op": "add", "value": {"emails": [{"value": "babs@jensen.org", "type": "home"}], "nickName": "Babs"}}]
+  },
+  "expect": {}
+}

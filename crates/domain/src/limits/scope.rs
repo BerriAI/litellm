@@ -20,6 +20,7 @@ pub enum ScopeKind {
     AgentSession,
     McpServer,
     ShadowEvalJob,
+    EnqueuedTokens,
 }
 
 persisted_names!(ScopeKind, as_str, {
@@ -34,6 +35,7 @@ persisted_names!(ScopeKind, as_str, {
     AgentSession => "agent_session",
     McpServer => "mcp_server",
     ShadowEvalJob => "shadow_eval_job",
+    EnqueuedTokens => "enqueued_tokens",
 });
 
 impl fmt::Display for ScopeKind {

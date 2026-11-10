@@ -2,9 +2,13 @@
 //! that B7–B10 read their requests into, and its three target emitters, each built from the
 //! B1/B2 target pieces.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::pin::Pin;
 
+use futures_util::{Stream, StreamExt};
+use litellm_domain::router::policy::UnsupportedPolicy;
 use litellm_protocol::{ContentSource, Extra, Nullable, chat, completions, messages, responses};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Number, Value, json};
 
@@ -18,7 +22,8 @@ use super::{
     b3::usage_in_stream,
     b5::chat_message,
     b6::web_search_tool,
-    data_url_of, gated_effort, malformed, required_output_cap, to_raw,
+    data_url_of, from_raw, from_value, gated_effort, malformed, required_output_cap, to_raw,
+    type_name,
 };
 
 /// A source field as the lossy report names it, with its value.
@@ -1033,4 +1038,2086 @@ fn prompt(prompt: &completions::Prompt) -> Result<String, BridgeError> {
             })
         }
     }
+}
+
+/// Maps tool call ids a request direction rewrote (E-T12-1 ③) back to the ids the client sent.
+/// Built from the ids of the source request, with the same algorithm the request direction
+/// used, so the two cannot drift apart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdRestore(BTreeMap<String, String>);
+
+impl IdRestore {
+    pub fn new<'a>(
+        request_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<IdRestore, BridgeError> {
+        let ids: Vec<&str> = request_ids.into_iter().collect();
+        let turns = Turns::new(ToolIds::new(ids.iter().copied())?);
+        let mut rec = Recorder::new(UnsupportedPolicy::Drop);
+        let mut restore = BTreeMap::new();
+        for id in ids {
+            let rewritten = turns.tool_id(id, &mut rec);
+            if rewritten != id {
+                restore.insert(rewritten, id.to_owned());
+            }
+        }
+        Ok(IdRestore(restore))
+    }
+
+    pub(super) fn restore(&self, id: &str) -> String {
+        self.0.get(id).cloned().unwrap_or_else(|| id.to_owned())
+    }
+}
+
+/// Everything a response direction reads besides the upstream body.
+#[derive(Clone, Copy)]
+pub struct ReplyCx<'a> {
+    pub bridge: &'a BridgeCx<'a>,
+    pub ids: &'a IdRestore,
+    /// Unix seconds stamped on the source envelope; the upstream bodies of some targets carry none.
+    pub created: u64,
+}
+
+/// Why a streamed upstream cannot be continued. Every message is fixed text: the upstream error
+/// body never reaches the client (§8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StreamFault {
+    #[error("the upstream provider is overloaded")]
+    Overloaded,
+    #[error("the upstream provider rate limited the request")]
+    RateLimited,
+    #[error("the upstream provider rejected the request")]
+    InvalidRequest,
+    #[error("the upstream provider returned an error")]
+    Upstream,
+    #[error("the upstream stream ended before it completed")]
+    Truncated,
+    #[error("the upstream stream carried content the client protocol cannot represent")]
+    Unsupported,
+    #[error("the upstream stream could not be read")]
+    Malformed,
+}
+
+impl StreamFault {
+    /// Only the class of an upstream error survives, read from an allow-list of type names.
+    pub(super) fn classify(kind: &str) -> StreamFault {
+        match kind {
+            "overloaded_error" | "overloaded" | "server_is_overloaded" | "service_unavailable" => {
+                StreamFault::Overloaded
+            }
+            "rate_limit_error" | "rate_limit_exceeded" | "too_many_requests" => {
+                StreamFault::RateLimited
+            }
+            "invalid_request_error" | "invalid_prompt" | "context_length_exceeded" => {
+                StreamFault::InvalidRequest
+            }
+            _ => StreamFault::Upstream,
+        }
+    }
+
+    fn of_error(error: &Value) -> StreamFault {
+        ["type", "code"]
+            .iter()
+            .find_map(|key| error.get(key).and_then(Value::as_str))
+            .map_or(StreamFault::Upstream, StreamFault::classify)
+    }
+}
+
+/// A non-streamed response that cannot be bridged: a bridge limit, or a failed upstream.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ResponseError {
+    #[error(transparent)]
+    Bridge(#[from] BridgeError),
+    #[error(transparent)]
+    Upstream(#[from] StreamFault),
+}
+
+/// An item of a bridged stream: an event of the client protocol, or, once, the lossy report of
+/// the whole stream (emitted before the last item, also when the stream ends in a fault).
+#[derive(Debug, Clone)]
+pub enum Streamed<T> {
+    Event(T),
+    Lossy(LossyReport),
+}
+
+/// How a response field the client protocol cannot carry is treated: refused under `reject`,
+/// counted as lossy under `drop`, never silent.
+pub(super) fn unrepresentable(rec: &mut Recorder, field: &str) -> Result<(), BridgeError> {
+    rec.unsupported(field)?;
+    rec.lossy(field);
+    Ok(())
+}
+
+pub(super) fn refuse_stream(rec: &mut Recorder, field: &str) -> Result<(), StreamFault> {
+    unrepresentable(rec, field).map_err(|_| StreamFault::Unsupported)
+}
+
+/// Keys the typed response does not name are reported, never dropped without a trace.
+/// Metadata of the exchange that no source protocol carries and that no client or ledger reads;
+/// the only keys a response may leave out without a Lossy record.
+const UNTRACKED_METADATA: &[&str] = &["system_fingerprint"];
+
+pub(super) fn lossy_unknown(rec: &mut Recorder, prefix: &str, extra: &Extra, allowed: &[&str]) {
+    extra
+        .keys()
+        .filter(|key| {
+            !allowed.contains(&key.as_str()) && !UNTRACKED_METADATA.contains(&key.as_str())
+        })
+        .for_each(|key| rec.lossy(&format!("{prefix}.{key}")));
+}
+
+fn nonzero(count: u64) -> Option<u64> {
+    (count > 0).then_some(count)
+}
+
+/// How a generation ended, in the vocabulary all targets share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Finish {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+    Other,
+}
+
+/// Opaque reasoning state of the upstream that follows the `Thought` it belongs to. It only
+/// replays to the provider family that issued it (§7.1, §8.3), so a source that cannot hold it
+/// reports it with [`Sealed::lost`] and never shows it as a field of another protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Sealed {
+    Signature(String),
+    Redacted(String),
+    Encrypted { id: Option<String>, value: String },
+}
+
+impl Sealed {
+    pub(super) fn lost(&self) -> &'static str {
+        match self {
+            Sealed::Signature(_) => "reasoning.signature",
+            Sealed::Redacted(_) => "reasoning.redacted",
+            Sealed::Encrypted { .. } => "reasoning.encrypted_content",
+        }
+    }
+}
+
+/// One unit of assistant output. Tool call ids are already restored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Out {
+    Text(String),
+    Thought(String),
+    Sealed(Sealed),
+    Refusal(String),
+    Call {
+        id: String,
+        name: String,
+        arguments: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReplyChoice {
+    pub(super) index: u32,
+    pub(super) parts: Vec<Out>,
+    pub(super) finish: Finish,
+}
+
+/// An upstream response in the form every source protocol is rendered from. Reasoning
+/// signatures and encrypted contents are reported and not carried (§7.5.3: they only replay to
+/// the provider that issued them, and no source of B6 to B10 can hold them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Reply {
+    pub(super) id: String,
+    pub(super) model: String,
+    pub(super) choices: Vec<ReplyChoice>,
+    pub(super) usage: Option<Tokens>,
+}
+
+/// The price tier an upstream served a request on. It changes the price per token, so a bridge
+/// never drops it without a record, and an unknown tier is refused rather than billed as standard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tier {
+    Standard,
+    Priority,
+    Batch,
+    Flex,
+}
+
+impl Tier {
+    fn parse(name: &str) -> Result<Tier, BridgeError> {
+        match name {
+            "standard" | "default" => Ok(Tier::Standard),
+            "priority" => Ok(Tier::Priority),
+            "batch" => Ok(Tier::Batch),
+            "flex" => Ok(Tier::Flex),
+            _ => Err(malformed("service_tier")),
+        }
+    }
+
+    pub(super) fn anthropic_name(self) -> Option<&'static str> {
+        match self {
+            Tier::Standard => Some("standard"),
+            Tier::Priority => Some("priority"),
+            Tier::Batch => Some("batch"),
+            Tier::Flex => None,
+        }
+    }
+
+    pub(super) fn openai_name(self) -> Option<&'static str> {
+        match self {
+            Tier::Standard => Some("default"),
+            Tier::Priority => Some("priority"),
+            Tier::Flex => Some("flex"),
+            Tier::Batch => None,
+        }
+    }
+}
+
+fn tier_of(name: Option<&str>) -> Result<Option<Tier>, BridgeError> {
+    name.map(Tier::parse).transpose()
+}
+
+/// The tier name a source protocol carries, or a Lossy record when its vocabulary lacks the tier.
+pub(super) fn carry_tier(
+    tokens: &Tokens,
+    name: fn(Tier) -> Option<&'static str>,
+    rec: &mut Recorder,
+) -> Option<&'static str> {
+    let tier = tokens.tier?;
+    let carried = name(tier);
+    if carried.is_none() {
+        rec.lossy("service_tier");
+    }
+    carried
+}
+
+/// A source protocol with no field for the tier records that the tier was lost.
+pub(super) fn lose_tier(tokens: &Tokens, rec: &mut Recorder) {
+    if tokens.tier.is_some() {
+        rec.lossy("service_tier");
+    }
+}
+
+/// Token counts with the OpenAI convention: `input` holds every prompt token (cached, written
+/// to the cache, audio), `output` every generated token (reasoning, audio). The detail counts
+/// are subsets, so converting between protocols never changes `input + output` (§6.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Tokens {
+    pub(super) input: u64,
+    pub(super) output: u64,
+    pub(super) cache_read: u64,
+    pub(super) cache_write: u64,
+    pub(super) reasoning: u64,
+    pub(super) audio_in: u64,
+    pub(super) audio_out: u64,
+    pub(super) tier: Option<Tier>,
+}
+
+impl Tokens {
+    pub(super) fn total(&self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+
+    fn checked(self) -> Result<Tokens, BridgeError> {
+        let sound = self.cache_read.saturating_add(self.cache_write) <= self.input
+            && self.audio_in <= self.input
+            && self.reasoning.saturating_add(self.audio_out) <= self.output;
+        sound.then_some(self).ok_or_else(|| malformed("usage"))
+    }
+}
+
+/// Fills the missing one of prompt and completion from the total, never inventing a count.
+fn counts(
+    input: Option<u64>,
+    output: Option<u64>,
+    total: Option<u64>,
+) -> Result<(u64, u64), BridgeError> {
+    let missing = || malformed("usage.total_tokens");
+    Ok(match (input, output, total) {
+        (Some(input), Some(output), _) => (input, output),
+        (Some(input), None, Some(total)) => (input, total.checked_sub(input).ok_or_else(missing)?),
+        (None, Some(output), Some(total)) => {
+            (total.checked_sub(output).ok_or_else(missing)?, output)
+        }
+        (input, output, _) => (input.unwrap_or(0), output.unwrap_or(0)),
+    })
+}
+
+fn tokens_of_chat(usage: &chat::Usage, rec: &mut Recorder) -> Result<Tokens, BridgeError> {
+    lossy_unknown(rec, "usage", &usage.extra, &[]);
+    let (input, output) = counts(
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        usage.total_tokens,
+    )?;
+    let prompt = usage.prompt_tokens_details.as_ref();
+    let completion = usage.completion_tokens_details.as_ref();
+    if let Some(details) = prompt {
+        lossy_unknown(rec, "usage.prompt_tokens_details", &details.extra, &[]);
+    }
+    if let Some(details) = completion {
+        lossy_unknown(rec, "usage.completion_tokens_details", &details.extra, &[]);
+        let predicted = details
+            .accepted_prediction_tokens
+            .unwrap_or(0)
+            .max(details.rejected_prediction_tokens.unwrap_or(0));
+        if predicted > 0 {
+            rec.lossy("usage.prediction_tokens");
+        }
+    }
+    Tokens {
+        input,
+        output,
+        cache_read: prompt.and_then(|d| d.cached_tokens).unwrap_or(0),
+        cache_write: 0,
+        reasoning: completion.and_then(|d| d.reasoning_tokens).unwrap_or(0),
+        audio_in: prompt.and_then(|d| d.audio_tokens).unwrap_or(0),
+        audio_out: completion.and_then(|d| d.audio_tokens).unwrap_or(0),
+        tier: None,
+    }
+    .checked()
+}
+
+/// `service_tier` and the cache breakdown are not token counts; every other extra key is
+/// reported.
+const MESSAGES_USAGE_NAMED: &[&str] = &["cache_creation", "service_tier"];
+
+/// The one reader of a tier held as an untyped value: a value of any other type than a string is
+/// refused, never read as "no tier".
+fn extra_tier(value: Option<&Value>) -> Result<Option<Tier>, BridgeError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => tier_of(Some(name)),
+        Some(_) => Err(malformed("service_tier")),
+    }
+}
+
+fn messages_tier(extra: &Extra) -> Result<Option<Tier>, BridgeError> {
+    extra_tier(extra.get("service_tier"))
+}
+
+fn tokens_of_messages(usage: &messages::Usage, rec: &mut Recorder) -> Result<Tokens, BridgeError> {
+    lossy_unknown(rec, "usage", &usage.extra, MESSAGES_USAGE_NAMED);
+    let read = usage.cache_read_input_tokens.value().copied().unwrap_or(0);
+    let write = usage
+        .cache_creation_input_tokens
+        .value()
+        .copied()
+        .unwrap_or(0);
+    let fresh = usage.input_tokens.value().copied().unwrap_or(0);
+    Tokens {
+        input: fresh.saturating_add(read).saturating_add(write),
+        output: usage.output_tokens.unwrap_or(0),
+        cache_read: read,
+        cache_write: write,
+        tier: messages_tier(&usage.extra)?,
+        ..Tokens::default()
+    }
+    .checked()
+}
+
+fn tokens_of_responses(
+    usage: &responses::Usage,
+    rec: &mut Recorder,
+) -> Result<Tokens, BridgeError> {
+    lossy_unknown(rec, "usage", &usage.extra, &[]);
+    let (input, output) = counts(usage.input_tokens, usage.output_tokens, usage.total_tokens)?;
+    let cached = usage.input_tokens_details.as_ref();
+    let reasoning = usage.output_tokens_details.as_ref();
+    if let Some(details) = cached {
+        lossy_unknown(rec, "usage.input_tokens_details", &details.extra, &[]);
+    }
+    if let Some(details) = reasoning {
+        lossy_unknown(rec, "usage.output_tokens_details", &details.extra, &[]);
+    }
+    Tokens {
+        input,
+        output,
+        cache_read: cached.and_then(|d| d.cached_tokens).unwrap_or(0),
+        reasoning: reasoning.and_then(|d| d.reasoning_tokens).unwrap_or(0),
+        ..Tokens::default()
+    }
+    .checked()
+}
+
+/// A chat-shaped usage, as a text completion carries it. The cache write count has no field
+/// there; it stays inside `prompt_tokens`.
+pub(super) fn chat_usage(tokens: &Tokens, rec: &mut Recorder) -> chat::Usage {
+    if tokens.cache_write > 0 {
+        rec.lossy("usage.cache_creation_input_tokens");
+    }
+    chat::Usage {
+        prompt_tokens: Some(tokens.input),
+        completion_tokens: Some(tokens.output),
+        total_tokens: Some(tokens.total()),
+        prompt_tokens_details: (tokens.cache_read > 0 || tokens.audio_in > 0).then(|| {
+            chat::PromptTokensDetails {
+                cached_tokens: nonzero(tokens.cache_read),
+                audio_tokens: nonzero(tokens.audio_in),
+                extra: Extra::new(),
+            }
+        }),
+        completion_tokens_details: (tokens.reasoning > 0 || tokens.audio_out > 0).then(|| {
+            chat::CompletionTokensDetails {
+                reasoning_tokens: nonzero(tokens.reasoning),
+                audio_tokens: nonzero(tokens.audio_out),
+                accepted_prediction_tokens: None,
+                rejected_prediction_tokens: None,
+                extra: Extra::new(),
+            }
+        }),
+        extra: Extra::new(),
+    }
+}
+
+pub(super) fn responses_usage(tokens: &Tokens, rec: &mut Recorder) -> responses::Usage {
+    if tokens.cache_write > 0 {
+        rec.lossy("usage.cache_creation_input_tokens");
+    }
+    if tokens.audio_in > 0 || tokens.audio_out > 0 {
+        rec.lossy("usage.audio_tokens");
+    }
+    responses::Usage {
+        input_tokens: Some(tokens.input),
+        output_tokens: Some(tokens.output),
+        total_tokens: Some(tokens.total()),
+        input_tokens_details: Some(responses::InputTokensDetails {
+            cached_tokens: Some(tokens.cache_read),
+            extra: Extra::new(),
+        }),
+        output_tokens_details: Some(responses::OutputTokensDetails {
+            reasoning_tokens: Some(tokens.reasoning),
+            extra: Extra::new(),
+        }),
+        extra: Extra::new(),
+    }
+}
+
+// ---- readers of non-streamed targets ------------------------------------------------------
+
+type Respond<S> = Result<(S, LossyReport), ResponseError>;
+
+/// One response direction: read the target body, render the source body, report what was lost.
+pub(super) fn respond<D, S>(
+    dst: D,
+    cx: &ReplyCx<'_>,
+    read: impl FnOnce(D, &ReplyCx<'_>, &mut Recorder) -> Result<Reply, ResponseError>,
+    write: impl FnOnce(Reply, &ReplyCx<'_>, &mut Recorder) -> Result<S, ResponseError>,
+) -> Respond<S> {
+    let mut rec = Recorder::new(cx.bridge.unsupported);
+    let reply = read(dst, cx, &mut rec)?;
+    let out = write(reply, cx, &mut rec)?;
+    Ok((out, rec.finish()))
+}
+
+fn chat_thinking(blocks: &[chat::ThinkingBlock]) -> (String, Vec<Sealed>) {
+    let mut text = String::new();
+    let mut sealed = Vec::new();
+    for block in blocks {
+        match block {
+            chat::ThinkingBlock::Thinking {
+                thinking,
+                signature,
+                ..
+            } => {
+                text.push_str(thinking.as_deref().unwrap_or_default());
+                sealed.extend(signature.clone().map(Sealed::Signature));
+            }
+            chat::ThinkingBlock::RedactedThinking { data, .. } => {
+                sealed.push(Sealed::Redacted(data.clone().unwrap_or_default()));
+            }
+        }
+    }
+    (text, sealed)
+}
+
+fn chat_finish(reason: Option<&str>, rec: &mut Recorder) -> Finish {
+    match reason {
+        Some("stop") => Finish::Stop,
+        Some("length") => Finish::Length,
+        Some("tool_calls" | "function_call") => Finish::ToolCalls,
+        Some("content_filter") => Finish::ContentFilter,
+        Some(_) | None => {
+            rec.lossy("finish_reason");
+            Finish::Other
+        }
+    }
+}
+
+/// The tier belongs to the usage the ledger reads; with no usage to carry it, it is reported lost.
+fn with_tier(usage: Option<Tokens>, tier: Option<Tier>, rec: &mut Recorder) -> Option<Tokens> {
+    match (usage, tier) {
+        (Some(tokens), Some(tier)) => Some(Tokens {
+            tier: Some(tier),
+            ..tokens
+        }),
+        (usage, Some(_)) => {
+            rec.lossy("service_tier");
+            usage
+        }
+        (usage, None) => usage,
+    }
+}
+
+pub(super) fn reply_from_chat(
+    resp: chat::Response,
+    cx: &ReplyCx<'_>,
+    rec: &mut Recorder,
+) -> Result<Reply, ResponseError> {
+    lossy_unknown(rec, "response", &resp.extra, &[]);
+    let tier = tier_of(resp.service_tier.value().map(String::as_str))?;
+    let usage = with_tier(
+        resp.usage
+            .into_value()
+            .map(|usage| tokens_of_chat(&usage, rec))
+            .transpose()?,
+        tier,
+        rec,
+    );
+    let choices = resp
+        .choices
+        .into_iter()
+        .map(|choice| chat_choice(choice, cx, rec))
+        .collect::<Result<_, _>>()?;
+    Ok(Reply {
+        id: resp.id,
+        model: resp.model,
+        choices,
+        usage,
+    })
+}
+
+fn chat_choice(
+    choice: chat::Choice,
+    cx: &ReplyCx<'_>,
+    rec: &mut Recorder,
+) -> Result<ReplyChoice, BridgeError> {
+    lossy_unknown(rec, "choice", &choice.extra, &[]);
+    if choice.logprobs.value().is_some() {
+        rec.lossy("logprobs");
+    }
+    let finish = chat_finish(choice.finish_reason.value().map(String::as_str), rec);
+    let message = choice.message;
+    if message.role != "assistant" {
+        return Err(malformed("choices.message.role"));
+    }
+    lossy_unknown(rec, "message", &message.extra, &[]);
+    let (blocks, sealed) = message
+        .thinking_blocks
+        .as_deref()
+        .map(chat_thinking)
+        .unwrap_or_default();
+    let thought = message.reasoning_content.unwrap_or(blocks);
+    let mut parts = Vec::new();
+    parts.extend((!thought.is_empty()).then_some(Out::Thought(thought)));
+    parts.extend(sealed.into_iter().map(Out::Sealed));
+    parts.extend(
+        message
+            .content
+            .into_value()
+            .filter(|text| !text.is_empty())
+            .map(Out::Text),
+    );
+    parts.extend(
+        message
+            .refusal
+            .into_value()
+            .filter(|text| !text.is_empty())
+            .map(Out::Refusal),
+    );
+    for call in message.tool_calls.unwrap_or_default() {
+        if call.kind != "function" {
+            unrepresentable(rec, "tool_calls.type")?;
+            continue;
+        }
+        lossy_unknown(rec, "tool_calls", &call.extra, &[]);
+        parts.push(Out::Call {
+            id: cx.ids.restore(&call.id),
+            name: call.function.name,
+            arguments: call.function.arguments,
+        });
+    }
+    Ok(ReplyChoice {
+        index: choice.index,
+        parts,
+        finish,
+    })
+}
+
+fn messages_finish(reason: Option<&str>, rec: &mut Recorder) -> Finish {
+    match reason {
+        Some("end_turn" | "stop_sequence") => Finish::Stop,
+        Some("max_tokens" | "model_context_window_exceeded") => Finish::Length,
+        Some("tool_use") => Finish::ToolCalls,
+        Some("refusal") => Finish::ContentFilter,
+        Some(_) | None => {
+            rec.lossy("stop_reason");
+            Finish::Other
+        }
+    }
+}
+
+pub(super) fn reply_from_messages(
+    resp: messages::Response,
+    cx: &ReplyCx<'_>,
+    rec: &mut Recorder,
+) -> Result<Reply, ResponseError> {
+    lossy_unknown(rec, "response", &resp.extra, &[]);
+    if resp.stop_sequence.value().is_some() {
+        rec.lossy("stop_sequence");
+    }
+    let finish = messages_finish(resp.stop_reason.value().map(String::as_str), rec);
+    let usage = resp
+        .usage
+        .into_value()
+        .map(|usage| tokens_of_messages(&usage, rec))
+        .transpose()?;
+    let mut parts = Vec::new();
+    for block in resp.content {
+        parts.extend(messages_block(block, cx, rec)?);
+    }
+    Ok(Reply {
+        id: resp.id,
+        model: resp.model,
+        choices: vec![ReplyChoice {
+            index: 0,
+            parts,
+            finish,
+        }],
+        usage,
+    })
+}
+
+fn messages_block(
+    block: messages::ContentBlock,
+    cx: &ReplyCx<'_>,
+    rec: &mut Recorder,
+) -> Result<Vec<Out>, BridgeError> {
+    use messages::ContentBlock;
+    Ok(match block {
+        ContentBlock::Text(text) => {
+            let cited = text.extra.get("citations").is_some_and(|c| !c.is_null());
+            if cited {
+                rec.lossy("citations");
+            }
+            vec![Out::Text(text.text)]
+        }
+        ContentBlock::Thinking(thinking) => {
+            let signature = thinking
+                .signature
+                .map(|s| Out::Sealed(Sealed::Signature(s)));
+            std::iter::once(Out::Thought(thinking.thinking))
+                .chain(signature)
+                .collect()
+        }
+        ContentBlock::RedactedThinking(redacted) => vec![
+            Out::Thought(String::new()),
+            Out::Sealed(Sealed::Redacted(redacted.data)),
+        ],
+        ContentBlock::ToolUse(call) => vec![Out::Call {
+            id: cx.ids.restore(&call.id),
+            name: call.name,
+            arguments: call.input.get().to_owned(),
+        }],
+        ContentBlock::ServerToolUse(_) => {
+            unrepresentable(rec, "server_tool_use")?;
+            Vec::new()
+        }
+        ContentBlock::Other(raw) => {
+            let kind = serde_json::from_str::<Value>(raw.get()).ok();
+            unrepresentable(
+                rec,
+                kind.as_ref().and_then(type_name).unwrap_or("content_block"),
+            )?;
+            Vec::new()
+        }
+        ContentBlock::Image(_)
+        | ContentBlock::Document(_)
+        | ContentBlock::SearchResult(_)
+        | ContentBlock::ToolResult(_) => {
+            unrepresentable(rec, "content_block")?;
+            Vec::new()
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct OutputPart {
+    #[serde(rename = "type")]
+    kind: String,
+    text: Option<String>,
+    refusal: Option<String>,
+    annotations: Option<Vec<Value>>,
+    logprobs: Option<Vec<Value>>,
+    #[serde(flatten)]
+    extra: Extra,
+}
+
+fn output_parts(content: Option<&RawValue>, rec: &mut Recorder) -> Result<Vec<Out>, BridgeError> {
+    let Some(raw) = content else {
+        return Ok(Vec::new());
+    };
+    let parts: Vec<OutputPart> = from_raw(raw, "output.content")?;
+    let mut out = Vec::new();
+    for part in parts {
+        if part.annotations.is_some_and(|a| !a.is_empty()) {
+            rec.lossy("annotations");
+        }
+        if part.logprobs.is_some_and(|l| !l.is_empty()) {
+            rec.lossy("logprobs");
+        }
+        lossy_unknown(rec, "output.content", &part.extra, &[]);
+        match (part.kind.as_str(), part.text, part.refusal) {
+            ("output_text", Some(text), _) => out.push(Out::Text(text)),
+            ("refusal", _, Some(refusal)) => out.push(Out::Refusal(refusal)),
+            (kind, _, _) => unrepresentable(rec, &format!("output.content.{kind}"))?,
+        }
+    }
+    Ok(out)
+}
+
+fn reasoning_text(item: &responses::Reasoning) -> Result<String, BridgeError> {
+    #[derive(Deserialize)]
+    struct SummaryText {
+        text: String,
+    }
+    [item.summary.as_deref(), item.content.as_deref()]
+        .into_iter()
+        .flatten()
+        .try_fold(String::new(), |text, raw| {
+            let pieces: Vec<SummaryText> = from_raw(raw, "reasoning")?;
+            Ok(pieces
+                .into_iter()
+                .fold(text, |joined, piece| joined + &piece.text))
+        })
+}
+
+pub(super) fn reply_from_responses(
+    resp: responses::Response,
+    cx: &ReplyCx<'_>,
+    rec: &mut Recorder,
+) -> Result<Reply, ResponseError> {
+    lossy_unknown(rec, "response", &resp.extra, RESPONSES_NAMED);
+    let tier = extra_tier(resp.extra.get("service_tier"))?;
+    let finish = match resp.status.as_ref().map(responses::Status::as_str) {
+        Some("completed") | None => None,
+        Some("incomplete") => Some(responses_incomplete(&resp.incomplete_details, rec)),
+        Some("failed") => {
+            let error = resp.error.value().cloned().unwrap_or(Value::Null);
+            return Err(StreamFault::of_error(&error).into());
+        }
+        Some(_) => return Err(malformed("status").into()),
+    };
+    let usage = with_tier(
+        resp.usage
+            .into_value()
+            .map(|usage| tokens_of_responses(&usage, rec))
+            .transpose()?,
+        tier,
+        rec,
+    );
+    let mut parts = Vec::new();
+    for item in resp.output {
+        parts.extend(responses_item(item, cx, rec)?);
+    }
+    let calls = parts.iter().any(|part| matches!(part, Out::Call { .. }));
+    let finish = finish.unwrap_or(if calls {
+        Finish::ToolCalls
+    } else {
+        Finish::Stop
+    });
+    Ok(Reply {
+        id: resp.id,
+        model: resp.model,
+        choices: vec![ReplyChoice {
+            index: 0,
+            parts,
+            finish,
+        }],
+        usage,
+    })
+}
+
+/// Named by the typed response and carried by the reply, or telemetry of the exchange itself.
+const RESPONSES_NAMED: &[&str] = &[
+    "object",
+    "created_at",
+    "parallel_tool_calls",
+    "store",
+    "tools",
+    "tool_choice",
+    "temperature",
+    "top_p",
+    "max_output_tokens",
+    "instructions",
+    "metadata",
+    "truncation",
+    "text",
+    "reasoning",
+    "previous_response_id",
+    "user",
+    "background",
+    "service_tier",
+    "output_text",
+];
+
+fn responses_incomplete(details: &Nullable<Value>, rec: &mut Recorder) -> Finish {
+    let reason = details
+        .value()
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str);
+    match reason {
+        Some("max_output_tokens") => Finish::Length,
+        Some("content_filter") => Finish::ContentFilter,
+        _ => {
+            rec.lossy("incomplete_details");
+            Finish::Other
+        }
+    }
+}
+
+fn responses_item(
+    item: responses::Item,
+    cx: &ReplyCx<'_>,
+    rec: &mut Recorder,
+) -> Result<Vec<Out>, BridgeError> {
+    match item {
+        responses::Item::Message(message) => output_parts(message.content.as_deref(), rec),
+        responses::Item::FunctionCall(call) => Ok(vec![Out::Call {
+            id: cx.ids.restore(&call.call_id),
+            name: call.name,
+            arguments: call.arguments,
+        }]),
+        responses::Item::Reasoning(item) => {
+            let sealed = item.encrypted_content.clone().map(|value| {
+                Out::Sealed(Sealed::Encrypted {
+                    id: item.id.clone(),
+                    value,
+                })
+            });
+            Ok(std::iter::once(Out::Thought(reasoning_text(&item)?))
+                .chain(sealed)
+                .collect())
+        }
+        responses::Item::FunctionCallOutput(_) => {
+            unrepresentable(rec, "function_call_output")?;
+            Ok(Vec::new())
+        }
+        responses::Item::Other(raw) => {
+            let kind = serde_json::from_str::<Value>(raw.get()).ok();
+            unrepresentable(
+                rec,
+                kind.as_ref().and_then(type_name).unwrap_or("output_item"),
+            )?;
+            Ok(Vec::new())
+        }
+    }
+}
+
+// ---- streams ------------------------------------------------------------------------------
+
+/// One step of a target stream in the form every source stream is rendered from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Ev {
+    Start {
+        id: String,
+        model: String,
+    },
+    Text {
+        choice: u32,
+        text: String,
+    },
+    Thought {
+        choice: u32,
+        text: String,
+    },
+    Sealed {
+        choice: u32,
+        state: Sealed,
+    },
+    Refusal {
+        choice: u32,
+        text: String,
+    },
+    ToolStart {
+        choice: u32,
+        slot: u32,
+        id: String,
+        name: String,
+    },
+    ToolArgs {
+        choice: u32,
+        slot: u32,
+        json: String,
+    },
+    Finish {
+        choice: u32,
+        finish: Finish,
+    },
+    Usage(Tokens),
+    /// The upstream finished: every choice is closed and no further event follows.
+    End,
+}
+
+pub(super) trait Reader {
+    type Event;
+
+    fn push(&mut self, event: Self::Event, rec: &mut Recorder) -> Result<Vec<Ev>, StreamFault>;
+
+    /// The upstream ended; `Truncated` unless it ended the way its protocol says it does.
+    fn finish(&mut self) -> Result<Vec<Ev>, StreamFault>;
+}
+
+pub(super) trait Writer {
+    type Event;
+
+    fn push(&mut self, ev: Ev, rec: &mut Recorder) -> Result<Vec<Self::Event>, StreamFault>;
+}
+
+struct Driver<S, R, W: Writer> {
+    input: Pin<Box<S>>,
+    reader: R,
+    writer: W,
+    policy: UnsupportedPolicy,
+    rec: Recorder,
+    queue: VecDeque<Result<Streamed<W::Event>, StreamFault>>,
+    ended: bool,
+}
+
+impl<S, R, W> Driver<S, R, W>
+where
+    S: Stream<Item = Result<R::Event, StreamFault>>,
+    R: Reader,
+    W: Writer,
+{
+    async fn advance(&mut self) {
+        let step = match self.input.next().await {
+            Some(Ok(event)) => self
+                .reader
+                .push(event, &mut self.rec)
+                .and_then(|evs| self.write(evs))
+                .map(|out| (out, false)),
+            Some(Err(fault)) => Err(fault),
+            None => self
+                .reader
+                .finish()
+                .and_then(|evs| self.write(evs))
+                .map(|out| (out, true)),
+        };
+        match step {
+            Ok((events, ended)) => {
+                self.queue
+                    .extend(events.into_iter().map(|event| Ok(Streamed::Event(event))));
+                if ended {
+                    self.report();
+                }
+            }
+            Err(fault) => self.fail(fault),
+        }
+    }
+
+    fn write(&mut self, evs: Vec<Ev>) -> Result<Vec<W::Event>, StreamFault> {
+        let mut out = Vec::new();
+        for ev in evs {
+            out.extend(self.writer.push(ev, &mut self.rec)?);
+        }
+        Ok(out)
+    }
+
+    fn fail(&mut self, fault: StreamFault) {
+        self.report();
+        self.queue.push_back(Err(fault));
+    }
+
+    fn report(&mut self) {
+        let rec = std::mem::replace(&mut self.rec, Recorder::new(self.policy));
+        self.queue.push_back(Ok(Streamed::Lossy(rec.finish())));
+        self.ended = true;
+    }
+}
+
+/// Reads the target stream event by event, renders the source stream, and ends it with the
+/// lossy report. A fault, an in-band upstream error or a stream that stops early ends it with
+/// `Err`, after the report.
+pub(super) fn drive<S, R, W>(
+    input: S,
+    reader: R,
+    writer: W,
+    policy: UnsupportedPolicy,
+) -> impl Stream<Item = Result<Streamed<W::Event>, StreamFault>>
+where
+    S: Stream<Item = Result<R::Event, StreamFault>>,
+    R: Reader,
+    W: Writer,
+{
+    let driver = Driver {
+        input: Box::pin(input),
+        reader,
+        writer,
+        policy,
+        rec: Recorder::new(policy),
+        queue: VecDeque::new(),
+        ended: false,
+    };
+    futures_util::stream::unfold(driver, |mut driver| async move {
+        loop {
+            if let Some(item) = driver.queue.pop_front() {
+                return Some((item, driver));
+            }
+            if driver.ended {
+                return None;
+            }
+            driver.advance().await;
+        }
+    })
+}
+
+#[derive(Default)]
+struct ChatChoiceState {
+    finished: bool,
+    tools: BTreeSet<u32>,
+    skipped: BTreeSet<u32>,
+}
+
+pub(super) struct ChatReader {
+    ids: IdRestore,
+    tier: Option<Tier>,
+    started: bool,
+    choices: BTreeMap<u32, ChatChoiceState>,
+}
+
+impl ChatReader {
+    pub(super) fn new(ids: &IdRestore) -> ChatReader {
+        ChatReader {
+            ids: ids.clone(),
+            tier: None,
+            started: false,
+            choices: BTreeMap::new(),
+        }
+    }
+
+    fn choice(
+        &mut self,
+        choice: chat::ChunkChoice,
+        rec: &mut Recorder,
+        out: &mut Vec<Ev>,
+    ) -> Result<(), StreamFault> {
+        let index = choice.index;
+        lossy_unknown(rec, "choice", &choice.extra, &[]);
+        if choice.logprobs.value().is_some() {
+            rec.lossy("logprobs");
+        }
+        let delta = choice.delta;
+        lossy_unknown(rec, "delta", &delta.extra, &[]);
+        let (blocks, sealed) = delta
+            .thinking_blocks
+            .as_deref()
+            .map(chat_thinking)
+            .unwrap_or_default();
+        let thought = delta.reasoning_content.unwrap_or(blocks);
+        let events = [(!thought.is_empty()).then_some(Ev::Thought {
+            choice: index,
+            text: thought,
+        })];
+        out.extend(events.into_iter().flatten());
+        out.extend(sealed.into_iter().map(|state| Ev::Sealed {
+            choice: index,
+            state,
+        }));
+        let events = [
+            delta
+                .content
+                .into_value()
+                .filter(|text| !text.is_empty())
+                .map(|text| Ev::Text {
+                    choice: index,
+                    text,
+                }),
+            delta
+                .refusal
+                .into_value()
+                .filter(|text| !text.is_empty())
+                .map(|text| Ev::Refusal {
+                    choice: index,
+                    text,
+                }),
+        ];
+        out.extend(events.into_iter().flatten());
+        for call in delta.tool_calls.unwrap_or_default() {
+            self.tool(index, call, rec, out)?;
+        }
+        if let Some(reason) = choice.finish_reason.value() {
+            self.choices.entry(index).or_default().finished = true;
+            out.push(Ev::Finish {
+                choice: index,
+                finish: chat_finish(Some(reason), rec),
+            });
+        }
+        Ok(())
+    }
+
+    fn tool(
+        &mut self,
+        choice: u32,
+        call: chat::ToolCallDelta,
+        rec: &mut Recorder,
+        out: &mut Vec<Ev>,
+    ) -> Result<(), StreamFault> {
+        let state = self.choices.entry(choice).or_default();
+        if call.kind.as_deref().is_some_and(|kind| kind != "function") {
+            refuse_stream(rec, "tool_calls.type")?;
+            state.skipped.insert(call.index);
+            return Ok(());
+        }
+        if state.skipped.contains(&call.index) {
+            return Ok(());
+        }
+        lossy_unknown(rec, "tool_calls", &call.extra, &[]);
+        let function = call.function;
+        if state.tools.insert(call.index) {
+            let id = match call.id {
+                Some(id) => self.ids.restore(&id),
+                None => {
+                    rec.mapped("tool_calls.id");
+                    format!("call_{choice}_{}", call.index)
+                }
+            };
+            let name = function
+                .as_ref()
+                .and_then(|function| function.name.clone())
+                .unwrap_or_default();
+            out.push(Ev::ToolStart {
+                choice,
+                slot: call.index,
+                id,
+                name,
+            });
+        }
+        let json = function
+            .and_then(|function| function.arguments)
+            .filter(|json| !json.is_empty());
+        out.extend(json.map(|json| Ev::ToolArgs {
+            choice,
+            slot: call.index,
+            json,
+        }));
+        Ok(())
+    }
+}
+
+impl Reader for ChatReader {
+    type Event = chat::Chunk;
+
+    fn push(&mut self, chunk: chat::Chunk, rec: &mut Recorder) -> Result<Vec<Ev>, StreamFault> {
+        if let Some(error) = chunk.extra.get("error") {
+            return Err(StreamFault::of_error(error));
+        }
+        lossy_unknown(rec, "chunk", &chunk.extra, &[]);
+        let tier = tier_of(chunk.service_tier.value().map(String::as_str))
+            .map_err(|_| StreamFault::Malformed)?;
+        self.tier = tier.or(self.tier);
+        let mut out = Vec::new();
+        if !self.started {
+            self.started = true;
+            out.push(Ev::Start {
+                id: chunk.id.unwrap_or_default(),
+                model: chunk.model.unwrap_or_default(),
+            });
+        }
+        for choice in chunk.choices {
+            self.choice(choice, rec, &mut out)?;
+        }
+        if let Some(usage) = chunk.usage.into_value() {
+            let tokens = tokens_of_chat(&usage, rec).map_err(|_| StreamFault::Malformed)?;
+            out.push(Ev::Usage(Tokens {
+                tier: self.tier,
+                ..tokens
+            }));
+        }
+        Ok(out)
+    }
+
+    fn finish(&mut self) -> Result<Vec<Ev>, StreamFault> {
+        let done = !self.choices.is_empty() && self.choices.values().all(|state| state.finished);
+        if done {
+            return Ok(vec![Ev::End]);
+        }
+        Err(StreamFault::Truncated)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Block {
+    Text,
+    Thought,
+    Tool(u32),
+    Skipped,
+}
+
+#[derive(Default)]
+struct MessagesUsage {
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    tier: Option<Tier>,
+}
+
+impl MessagesUsage {
+    fn merge(&mut self, usage: &messages::Usage, rec: &mut Recorder) -> Result<(), StreamFault> {
+        lossy_unknown(rec, "usage", &usage.extra, MESSAGES_USAGE_NAMED);
+        let tier = messages_tier(&usage.extra).map_err(|_| StreamFault::Malformed)?;
+        self.tier = tier.or(self.tier);
+        self.input = usage.input_tokens.value().copied().or(self.input);
+        self.output = usage.output_tokens.or(self.output);
+        self.cache_read = usage
+            .cache_read_input_tokens
+            .value()
+            .copied()
+            .or(self.cache_read);
+        self.cache_write = usage
+            .cache_creation_input_tokens
+            .value()
+            .copied()
+            .or(self.cache_write);
+        Ok(())
+    }
+
+    fn tokens(&self) -> Option<Tokens> {
+        let reported = [self.input, self.output, self.cache_read, self.cache_write];
+        if reported.iter().all(Option::is_none) {
+            return None;
+        }
+        let read = self.cache_read.unwrap_or(0);
+        let write = self.cache_write.unwrap_or(0);
+        Some(Tokens {
+            input: self
+                .input
+                .unwrap_or(0)
+                .saturating_add(read)
+                .saturating_add(write),
+            output: self.output.unwrap_or(0),
+            cache_read: read,
+            cache_write: write,
+            tier: self.tier,
+            ..Tokens::default()
+        })
+    }
+}
+
+pub(super) struct MessagesReader {
+    ids: IdRestore,
+    started: bool,
+    complete: bool,
+    blocks: BTreeMap<u64, Block>,
+    tools: u32,
+    usage: MessagesUsage,
+}
+
+impl MessagesReader {
+    pub(super) fn new(ids: &IdRestore) -> MessagesReader {
+        MessagesReader {
+            ids: ids.clone(),
+            started: false,
+            complete: false,
+            blocks: BTreeMap::new(),
+            tools: 0,
+            usage: MessagesUsage::default(),
+        }
+    }
+
+    fn block_start(
+        &mut self,
+        event: messages::ContentBlockStartEvent,
+        rec: &mut Recorder,
+    ) -> Result<Vec<Ev>, StreamFault> {
+        use messages::ContentBlock;
+        let (block, events) = match event.content_block {
+            ContentBlock::Text(text) => (
+                Block::Text,
+                (!text.text.is_empty())
+                    .then_some(Ev::Text {
+                        choice: 0,
+                        text: text.text,
+                    })
+                    .into_iter()
+                    .collect(),
+            ),
+            ContentBlock::Thinking(thinking) => (
+                Block::Thought,
+                (!thinking.thinking.is_empty())
+                    .then_some(Ev::Thought {
+                        choice: 0,
+                        text: thinking.thinking,
+                    })
+                    .into_iter()
+                    .collect(),
+            ),
+            ContentBlock::RedactedThinking(redacted) => (
+                Block::Thought,
+                vec![Ev::Sealed {
+                    choice: 0,
+                    state: Sealed::Redacted(redacted.data),
+                }],
+            ),
+            ContentBlock::ToolUse(call) => {
+                let slot = self.tools;
+                self.tools += 1;
+                let start = Ev::ToolStart {
+                    choice: 0,
+                    slot,
+                    id: self.ids.restore(&call.id),
+                    name: call.name,
+                };
+                (Block::Tool(slot), vec![start])
+            }
+            other => {
+                refuse_stream(rec, &block_name(&other))?;
+                (Block::Skipped, Vec::new())
+            }
+        };
+        self.blocks.insert(event.index, block);
+        Ok(events)
+    }
+
+    fn block_delta(
+        &mut self,
+        event: messages::ContentBlockDeltaEvent,
+        rec: &mut Recorder,
+    ) -> Result<Vec<Ev>, StreamFault> {
+        use messages::Delta;
+        let block = self.blocks.get(&event.index).copied();
+        let block = block.ok_or(StreamFault::Malformed)?;
+        Ok(match (event.delta, block) {
+            (_, Block::Skipped) => Vec::new(),
+            (Delta::Text(delta), Block::Text) => vec![Ev::Text {
+                choice: 0,
+                text: delta.text,
+            }],
+            (Delta::Thinking(delta), Block::Thought) => {
+                vec![Ev::Thought {
+                    choice: 0,
+                    text: delta.thinking,
+                }]
+            }
+            (Delta::InputJson(delta), Block::Tool(slot)) => vec![Ev::ToolArgs {
+                choice: 0,
+                slot,
+                json: delta.partial_json,
+            }],
+            (Delta::Signature(delta), Block::Thought) => vec![Ev::Sealed {
+                choice: 0,
+                state: Sealed::Signature(delta.signature),
+            }],
+            (Delta::Citations(_), Block::Text) => {
+                rec.lossy("citations");
+                Vec::new()
+            }
+            (Delta::Other(_), _) => {
+                refuse_stream(rec, "delta")?;
+                Vec::new()
+            }
+            _ => return Err(StreamFault::Malformed),
+        })
+    }
+}
+
+fn block_name(block: &messages::ContentBlock) -> String {
+    use messages::ContentBlock;
+    match block {
+        ContentBlock::ServerToolUse(_) => "server_tool_use".to_owned(),
+        ContentBlock::Other(raw) => serde_json::from_str::<Value>(raw.get())
+            .ok()
+            .as_ref()
+            .and_then(type_name)
+            .unwrap_or("content_block")
+            .to_owned(),
+        _ => "content_block".to_owned(),
+    }
+}
+
+impl Reader for MessagesReader {
+    type Event = messages::StreamEvent;
+
+    fn push(
+        &mut self,
+        event: messages::StreamEvent,
+        rec: &mut Recorder,
+    ) -> Result<Vec<Ev>, StreamFault> {
+        use messages::StreamEvent;
+        if self.complete {
+            return Ok(Vec::new());
+        }
+        match event {
+            StreamEvent::MessageStart(start) => {
+                self.started = true;
+                if let Some(usage) = start.message.usage.value() {
+                    self.usage.merge(usage, rec)?;
+                }
+                Ok(vec![Ev::Start {
+                    id: start.message.id,
+                    model: start.message.model,
+                }])
+            }
+            StreamEvent::ContentBlockStart(start) => self.block_start(start, rec),
+            StreamEvent::ContentBlockDelta(delta) => self.block_delta(delta, rec),
+            StreamEvent::ContentBlockStop(_) | StreamEvent::Ping(_) => Ok(Vec::new()),
+            StreamEvent::MessageDelta(delta) => {
+                if let Some(usage) = &delta.usage {
+                    self.usage.merge(usage, rec)?;
+                }
+                if delta.delta.stop_sequence.value().is_some() {
+                    rec.lossy("stop_sequence");
+                }
+                let reason = delta.delta.stop_reason.value().map(String::as_str);
+                Ok(reason
+                    .map(|_| Ev::Finish {
+                        choice: 0,
+                        finish: messages_finish(reason, rec),
+                    })
+                    .into_iter()
+                    .collect())
+            }
+            StreamEvent::MessageStop(_) => {
+                self.complete = true;
+                Ok(Vec::new())
+            }
+            StreamEvent::Error(error) => Err(StreamFault::classify(&error.error.kind)),
+            StreamEvent::Other(raw) => {
+                let kind = serde_json::from_str::<Value>(raw.get()).ok();
+                refuse_stream(rec, kind.as_ref().and_then(type_name).unwrap_or("event"))?;
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<Vec<Ev>, StreamFault> {
+        if !(self.started && self.complete) {
+            return Err(StreamFault::Truncated);
+        }
+        Ok(self
+            .usage
+            .tokens()
+            .map(Ev::Usage)
+            .into_iter()
+            .chain(std::iter::once(Ev::End))
+            .collect())
+    }
+}
+
+/// Events of a Responses stream that carry no content of their own.
+const RESPONSES_QUIET: &[&str] = &[
+    "response.in_progress",
+    "response.queued",
+    "response.content_part.added",
+    "response.content_part.done",
+    "response.output_text.done",
+    "response.refusal.done",
+    "response.function_call_arguments.done",
+    "response.reasoning_summary_part.added",
+    "response.reasoning_summary_part.done",
+    "response.reasoning_summary_text.done",
+    "response.reasoning_text.done",
+];
+
+pub(super) struct ResponsesReader {
+    ids: IdRestore,
+    started: bool,
+    complete: bool,
+    items: BTreeMap<u64, Block>,
+    args_seen: BTreeSet<u32>,
+    tools: u32,
+}
+
+impl ResponsesReader {
+    pub(super) fn new(ids: &IdRestore) -> ResponsesReader {
+        ResponsesReader {
+            ids: ids.clone(),
+            started: false,
+            complete: false,
+            items: BTreeMap::new(),
+            args_seen: BTreeSet::new(),
+            tools: 0,
+        }
+    }
+
+    fn item_added(&mut self, data: &Extra, rec: &mut Recorder) -> Result<Vec<Ev>, StreamFault> {
+        let index = data
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .ok_or(StreamFault::Malformed)?;
+        let item = data.get("item").ok_or(StreamFault::Malformed)?;
+        let (block, events) = match type_name(item) {
+            Some("message") => (Block::Text, Vec::new()),
+            Some("reasoning") => (Block::Thought, Vec::new()),
+            Some("function_call") => {
+                let slot = self.tools;
+                self.tools += 1;
+                let call_id = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .ok_or(StreamFault::Malformed)?;
+                let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                let start = Ev::ToolStart {
+                    choice: 0,
+                    slot,
+                    id: self.ids.restore(call_id),
+                    name: name.to_owned(),
+                };
+                (Block::Tool(slot), vec![start])
+            }
+            other => {
+                refuse_stream(rec, other.unwrap_or("output_item"))?;
+                (Block::Skipped, Vec::new())
+            }
+        };
+        self.items.insert(index, block);
+        Ok(events)
+    }
+
+    fn item_done(&mut self, data: &Extra) -> Vec<Ev> {
+        let index = data.get("output_index").and_then(Value::as_u64);
+        let item = data.get("item");
+        let block = index.and_then(|index| self.items.get(&index)).copied();
+        match (block, item) {
+            (Some(Block::Thought), Some(item)) => item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .map(|value| Ev::Sealed {
+                    choice: 0,
+                    state: Sealed::Encrypted {
+                        id: item.get("id").and_then(Value::as_str).map(str::to_owned),
+                        value: value.to_owned(),
+                    },
+                })
+                .into_iter()
+                .collect(),
+            (Some(Block::Tool(slot)), Some(item)) if !self.args_seen.contains(&slot) => item
+                .get("arguments")
+                .and_then(Value::as_str)
+                .filter(|json| !json.is_empty())
+                .map(|json| Ev::ToolArgs {
+                    choice: 0,
+                    slot,
+                    json: json.to_owned(),
+                })
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn delta(
+        &mut self,
+        kind: &str,
+        data: &Extra,
+        rec: &mut Recorder,
+    ) -> Result<Vec<Ev>, StreamFault> {
+        let text = data
+            .get("delta")
+            .and_then(Value::as_str)
+            .ok_or(StreamFault::Malformed)?;
+        let text = text.to_owned();
+        Ok(match kind {
+            "response.output_text.delta" => {
+                if data
+                    .get("logprobs")
+                    .and_then(Value::as_array)
+                    .is_some_and(|l| !l.is_empty())
+                {
+                    rec.lossy("logprobs");
+                }
+                vec![Ev::Text { choice: 0, text }]
+            }
+            "response.refusal.delta" => vec![Ev::Refusal { choice: 0, text }],
+            "response.function_call_arguments.delta" => {
+                let index = data
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .ok_or(StreamFault::Malformed)?;
+                match self.items.get(&index) {
+                    Some(Block::Tool(slot)) => {
+                        self.args_seen.insert(*slot);
+                        vec![Ev::ToolArgs {
+                            choice: 0,
+                            slot: *slot,
+                            json: text,
+                        }]
+                    }
+                    Some(Block::Skipped) => Vec::new(),
+                    _ => return Err(StreamFault::Malformed),
+                }
+            }
+            _ => vec![Ev::Thought { choice: 0, text }],
+        })
+    }
+
+    fn terminal(
+        &mut self,
+        kind: &str,
+        data: &Extra,
+        rec: &mut Recorder,
+    ) -> Result<Vec<Ev>, StreamFault> {
+        let response = data.get("response").ok_or(StreamFault::Malformed)?;
+        if kind == "response.failed" {
+            return Err(response
+                .get("error")
+                .map_or(StreamFault::Upstream, StreamFault::of_error));
+        }
+        self.complete = true;
+        let usage = match response.get("usage").filter(|usage| !usage.is_null()) {
+            Some(usage) => {
+                let usage: responses::Usage =
+                    from_value(usage, "usage").map_err(|_| StreamFault::Malformed)?;
+                let tier =
+                    extra_tier(response.get("service_tier")).map_err(|_| StreamFault::Malformed)?;
+                let tokens =
+                    tokens_of_responses(&usage, rec).map_err(|_| StreamFault::Malformed)?;
+                Some(Ev::Usage(Tokens { tier, ..tokens }))
+            }
+            None => None,
+        };
+        let finish = if kind == "response.incomplete" {
+            let details = response
+                .get("incomplete_details")
+                .cloned()
+                .map_or(Nullable::Null, Nullable::Value);
+            responses_incomplete(&details, rec)
+        } else if self.tools > 0 {
+            Finish::ToolCalls
+        } else {
+            Finish::Stop
+        };
+        Ok(std::iter::once(Ev::Finish { choice: 0, finish })
+            .chain(usage)
+            .collect())
+    }
+}
+
+impl Reader for ResponsesReader {
+    type Event = responses::StreamEvent;
+
+    fn push(
+        &mut self,
+        event: responses::StreamEvent,
+        rec: &mut Recorder,
+    ) -> Result<Vec<Ev>, StreamFault> {
+        let kind = event.kind.as_str();
+        if self.complete {
+            return Ok(Vec::new());
+        }
+        match kind {
+            "response.created" => {
+                self.started = true;
+                let response = event.data.get("response");
+                let text = |key: &str| {
+                    response
+                        .and_then(|response| response.get(key))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                Ok(vec![Ev::Start {
+                    id: text("id"),
+                    model: text("model"),
+                }])
+            }
+            "response.output_item.added" => self.item_added(&event.data, rec),
+            "response.output_item.done" => Ok(self.item_done(&event.data)),
+            "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.function_call_arguments.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta" => self.delta(kind, &event.data, rec),
+            "response.output_text.annotation.added" => {
+                rec.lossy("annotations");
+                Ok(Vec::new())
+            }
+            "response.completed" | "response.incomplete" | "response.failed" => {
+                self.terminal(kind, &event.data, rec)
+            }
+            "error" => Err(StreamFault::of_error(&Value::Object(
+                event.data.into_iter().collect(),
+            ))),
+            quiet if RESPONSES_QUIET.contains(&quiet) => Ok(Vec::new()),
+            unknown => {
+                refuse_stream(rec, unknown)?;
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<Vec<Ev>, StreamFault> {
+        if self.started && self.complete {
+            return Ok(vec![Ev::End]);
+        }
+        Err(StreamFault::Truncated)
+    }
+}
+
+/// A source that has one output, as B6, B9 and B10 answer: a second choice cannot be carried.
+pub(super) fn only_choice(
+    choices: Vec<ReplyChoice>,
+    rec: &mut Recorder,
+) -> Result<ReplyChoice, ResponseError> {
+    let mut choices = choices.into_iter();
+    let first = choices.next().ok_or_else(|| malformed("choices"))?;
+    if choices.next().is_some() {
+        unrepresentable(rec, "choices")?;
+    }
+    Ok(first)
+}
+
+// ---- source: text completions --------------------------------------------------------------
+
+fn completion_finish(finish: Finish, rec: &mut Recorder) -> &'static str {
+    match finish {
+        Finish::Stop | Finish::Other => "stop",
+        Finish::Length => "length",
+        Finish::ContentFilter => "content_filter",
+        Finish::ToolCalls => {
+            rec.lossy("finish_reason");
+            "stop"
+        }
+    }
+}
+
+fn completion_choice(
+    choice: ReplyChoice,
+    rec: &mut Recorder,
+) -> Result<completions::Choice, BridgeError> {
+    let mut text = String::new();
+    for part in choice.parts {
+        match part {
+            Out::Text(piece) => text.push_str(&piece),
+            Out::Refusal(piece) => {
+                rec.lossy("refusal");
+                text.push_str(&piece);
+            }
+            Out::Thought(_) => rec.lossy("reasoning"),
+            Out::Sealed(state) => rec.lossy(state.lost()),
+            Out::Call { .. } => unrepresentable(rec, "tool_calls")?,
+        }
+    }
+    Ok(completions::Choice {
+        text,
+        index: choice.index,
+        logprobs: Nullable::Null,
+        finish_reason: Nullable::Value(completion_finish(choice.finish, rec).to_owned()),
+        extra: Extra::new(),
+    })
+}
+
+fn completions_response(
+    reply: Reply,
+    cx: &ReplyCx<'_>,
+    rec: &mut Recorder,
+) -> Result<completions::Response, ResponseError> {
+    let usage = reply.usage.as_ref().map(|tokens| chat_usage(tokens, rec));
+    if let Some(tokens) = &reply.usage {
+        lose_tier(tokens, rec);
+    }
+    let choices = reply
+        .choices
+        .into_iter()
+        .map(|choice| completion_choice(choice, rec))
+        .collect::<Result<_, _>>()?;
+    Ok(completions::Response {
+        id: reply.id,
+        object: "text_completion".to_owned(),
+        created: cx.created,
+        model: reply.model,
+        choices,
+        usage,
+        system_fingerprint: Nullable::Absent,
+        extra: Extra::new(),
+    })
+}
+
+pub fn from_chat(
+    dst: chat::Response,
+    cx: &ReplyCx<'_>,
+) -> Result<(completions::Response, LossyReport), ResponseError> {
+    respond(dst, cx, reply_from_chat, completions_response)
+}
+
+pub fn from_messages(
+    dst: messages::Response,
+    cx: &ReplyCx<'_>,
+) -> Result<(completions::Response, LossyReport), ResponseError> {
+    respond(dst, cx, reply_from_messages, completions_response)
+}
+
+pub fn from_responses(
+    dst: responses::Response,
+    cx: &ReplyCx<'_>,
+) -> Result<(completions::Response, LossyReport), ResponseError> {
+    respond(dst, cx, reply_from_responses, completions_response)
+}
+
+fn sum(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (None, None) => None,
+        (left, right) => Some(left.unwrap_or(0).saturating_add(right.unwrap_or(0))),
+    }
+}
+
+fn with_total(usage: &chat::Usage) -> chat::Usage {
+    let total = usage
+        .total_tokens
+        .or_else(|| sum(usage.prompt_tokens, usage.completion_tokens));
+    chat::Usage {
+        total_tokens: total,
+        ..usage.clone()
+    }
+}
+
+fn add_usage(left: &chat::Usage, right: &chat::Usage) -> chat::Usage {
+    let (left, right) = (with_total(left), with_total(right));
+    let prompt = [
+        left.prompt_tokens_details.as_ref(),
+        right.prompt_tokens_details.as_ref(),
+    ];
+    let completion = [
+        left.completion_tokens_details.as_ref(),
+        right.completion_tokens_details.as_ref(),
+    ];
+    let pick_prompt = |field: fn(&chat::PromptTokensDetails) -> Option<u64>| {
+        prompt
+            .iter()
+            .flatten()
+            .fold(None, |acc, details| sum(acc, field(details)))
+    };
+    let pick_completion = |field: fn(&chat::CompletionTokensDetails) -> Option<u64>| {
+        completion
+            .iter()
+            .flatten()
+            .fold(None, |acc, details| sum(acc, field(details)))
+    };
+    chat::Usage {
+        prompt_tokens: sum(left.prompt_tokens, right.prompt_tokens),
+        completion_tokens: sum(left.completion_tokens, right.completion_tokens),
+        total_tokens: sum(left.total_tokens, right.total_tokens),
+        prompt_tokens_details: prompt.iter().any(Option::is_some).then(|| {
+            chat::PromptTokensDetails {
+                cached_tokens: pick_prompt(|d| d.cached_tokens),
+                audio_tokens: pick_prompt(|d| d.audio_tokens),
+                extra: Extra::new(),
+            }
+        }),
+        completion_tokens_details: completion.iter().any(Option::is_some).then(|| {
+            chat::CompletionTokensDetails {
+                reasoning_tokens: pick_completion(|d| d.reasoning_tokens),
+                audio_tokens: pick_completion(|d| d.audio_tokens),
+                accepted_prediction_tokens: pick_completion(|d| d.accepted_prediction_tokens),
+                rejected_prediction_tokens: pick_completion(|d| d.rejected_prediction_tokens),
+                extra: Extra::new(),
+            }
+        }),
+        extra: Extra::new(),
+    }
+}
+
+/// Merges the responses of a string-array prompt's parts into one, `choices` in `part_index`
+/// order and re-indexed, `usage` the sum of the parts (§8.7, D32). The parts must be exactly
+/// `0..n`. A part without usage leaves the merged usage out and says so: a partial sum would
+/// pass for the total.
+pub fn merge_fan_out(
+    parts: Vec<(u32, completions::Response)>,
+) -> Result<(completions::Response, LossyReport), BridgeError> {
+    let mut parts = parts;
+    parts.sort_by_key(|(part_index, _)| *part_index);
+    let contiguous = (0u32..)
+        .zip(&parts)
+        .all(|(expected, (part_index, _))| expected == *part_index);
+    if !contiguous {
+        return Err(malformed("part_index"));
+    }
+    let mut rec = Recorder::new(UnsupportedPolicy::Drop);
+    let responses: Vec<completions::Response> = parts.into_iter().map(|(_, resp)| resp).collect();
+    let usage = responses.iter().map(|resp| resp.usage.as_ref()).try_fold(
+        None::<chat::Usage>,
+        |total, usage| {
+            usage
+                .map(|usage| match total {
+                    Some(total) => add_usage(&total, usage),
+                    None => with_total(usage),
+                })
+                .map(Some)
+        },
+    );
+    if usage.is_none() {
+        rec.lossy("usage");
+    }
+    let mut responses = responses.into_iter();
+    let first = responses.next().ok_or_else(|| malformed("part_index"))?;
+    let mut choices = first.choices;
+    for resp in responses {
+        choices.extend(resp.choices);
+    }
+    let mut position = 0u32;
+    for choice in &mut choices {
+        choice.index = position;
+        position = position.saturating_add(1);
+    }
+    let merged = completions::Response {
+        choices,
+        usage: usage.flatten(),
+        ..first
+    };
+    Ok((merged, rec.finish()))
+}
+
+pub(super) struct CompletionsWriter {
+    created: u64,
+    id: String,
+    model: String,
+    finishes: BTreeMap<u32, Finish>,
+    usage: Option<Tokens>,
+}
+
+impl CompletionsWriter {
+    pub(super) fn new(created: u64) -> CompletionsWriter {
+        CompletionsWriter {
+            created,
+            id: String::new(),
+            model: String::new(),
+            finishes: BTreeMap::new(),
+            usage: None,
+        }
+    }
+
+    fn chunk(
+        &self,
+        choices: Vec<completions::Choice>,
+        usage: Option<chat::Usage>,
+    ) -> completions::Chunk {
+        completions::Chunk {
+            id: self.id.clone(),
+            object: "text_completion".to_owned(),
+            created: self.created,
+            model: self.model.clone(),
+            choices,
+            usage,
+            system_fingerprint: Nullable::Absent,
+            extra: Extra::new(),
+        }
+    }
+
+    fn piece(index: u32, text: String, finish: Nullable<String>) -> completions::Choice {
+        completions::Choice {
+            text,
+            index,
+            logprobs: Nullable::Null,
+            finish_reason: finish,
+            extra: Extra::new(),
+        }
+    }
+}
+
+impl Writer for CompletionsWriter {
+    type Event = completions::Chunk;
+
+    fn push(&mut self, ev: Ev, rec: &mut Recorder) -> Result<Vec<completions::Chunk>, StreamFault> {
+        match ev {
+            Ev::Start { id, model } => {
+                self.id = id;
+                self.model = model;
+                Ok(Vec::new())
+            }
+            Ev::Text { choice, text } => {
+                Ok(vec![self.chunk(
+                    vec![Self::piece(choice, text, Nullable::Null)],
+                    None,
+                )])
+            }
+            Ev::Refusal { choice, text } => {
+                rec.lossy("refusal");
+                Ok(vec![self.chunk(
+                    vec![Self::piece(choice, text, Nullable::Null)],
+                    None,
+                )])
+            }
+            Ev::Thought { .. } => {
+                rec.lossy("reasoning");
+                Ok(Vec::new())
+            }
+            Ev::Sealed { state, .. } => {
+                rec.lossy(state.lost());
+                Ok(Vec::new())
+            }
+            Ev::ToolStart { .. } => {
+                refuse_stream(rec, "tool_calls")?;
+                Ok(Vec::new())
+            }
+            Ev::ToolArgs { .. } => Ok(Vec::new()),
+            Ev::Finish { choice, finish } => {
+                self.finishes.insert(choice, finish);
+                Ok(Vec::new())
+            }
+            Ev::Usage(tokens) => {
+                self.usage = Some(tokens);
+                Ok(Vec::new())
+            }
+            Ev::End => {
+                let finishes = std::mem::take(&mut self.finishes);
+                let mut chunks: Vec<completions::Chunk> = finishes
+                    .into_iter()
+                    .map(|(choice, finish)| {
+                        let reason = completion_finish(finish, rec).to_owned();
+                        let piece = Self::piece(choice, String::new(), Nullable::Value(reason));
+                        self.chunk(vec![piece], None)
+                    })
+                    .collect();
+                if let Some(tokens) = self.usage.take() {
+                    lose_tier(&tokens, rec);
+                    chunks.push(self.chunk(Vec::new(), Some(chat_usage(&tokens, rec))));
+                }
+                Ok(chunks)
+            }
+        }
+    }
+}
+
+pub fn stream_from_chat<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+) -> impl Stream<Item = Result<Streamed<completions::Chunk>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<chat::Chunk, StreamFault>>,
+{
+    drive(
+        dst,
+        ChatReader::new(cx.ids),
+        CompletionsWriter::new(cx.created),
+        cx.bridge.unsupported,
+    )
+}
+
+pub fn stream_from_messages<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+) -> impl Stream<Item = Result<Streamed<completions::Chunk>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<messages::StreamEvent, StreamFault>>,
+{
+    drive(
+        dst,
+        MessagesReader::new(cx.ids),
+        CompletionsWriter::new(cx.created),
+        cx.bridge.unsupported,
+    )
+}
+
+pub fn stream_from_responses<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+) -> impl Stream<Item = Result<Streamed<completions::Chunk>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<responses::StreamEvent, StreamFault>>,
+{
+    drive(
+        dst,
+        ResponsesReader::new(cx.ids),
+        CompletionsWriter::new(cx.created),
+        cx.bridge.unsupported,
+    )
 }

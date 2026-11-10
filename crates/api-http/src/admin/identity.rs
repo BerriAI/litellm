@@ -1,0 +1,1055 @@
+//! The identity resources of `/admin/v1` (design §8.21.14; plan Task 29): identity providers with
+//! their role mappings, jwt-key mappings, platform authentication settings, organization
+//! authentication policy, SCIM tokens and change guard, organization e-mail domains, user
+//! identities and sessions.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Path, RawQuery, Request, State};
+use axum::response::Response;
+use axum::routing::{delete, get, post};
+use jiff::{SignedDuration, Timestamp};
+use litellm_app::admin::Actor;
+use litellm_app::identity::domains::{
+    ClaimView, EmailDomainFlows, IdentityLinkFlows, UserIdentityRow, VerifyOutcome,
+};
+use litellm_app::identity::providers::{
+    JwtKeyMappingDraft, JwtKeyMappingPatch, JwtKeyMappingRow, MappingDraft, MappingRow,
+    MappingTargetSpec, ProviderDraft, ProviderFlows, ProviderPatch, ProviderRow,
+};
+use litellm_app::identity::scim::{ScimAdminFlows, ScimGroupLink, TokenRequest};
+use litellm_app::identity::sessions::SessionAdminFlows;
+use litellm_domain::authz::{Caller, Role};
+use litellm_domain::identity::login::OrgAuthPolicy;
+use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleSync};
+use litellm_domain::identity::provider::ProviderMode;
+use litellm_domain::ids::{
+    CredentialId, EmailDomainClaimId, IdentityProviderId, JwtKeyMappingId, OrgId, RoleMappingId,
+    ScimTokenId, TeamId, UserId, UserIdentityId,
+};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+
+use super::error::AdminError;
+use super::extract::{
+    AdminAuthority, AdminCaller, Group, IdempotencyKey, IfMatch, Page, json_body,
+};
+use super::{created, no_content, ok, parsed, path_id, query_param};
+use crate::session::PublicEdge;
+
+/// `Some(None)` for a member that is present and null, `None` for one that is absent.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn provider_json(row: &ProviderRow) -> Value {
+    json!({
+        "id": row.id,
+        "owner_org": row.owner_org,
+        "name": row.name,
+        "kind": row.kind.name(),
+        "enabled": row.enabled,
+        "mode": row.mode.name(),
+        "config": row.config,
+        "credential_id": row.credential_id,
+        "aux_credential_id": row.aux_credential_id,
+        "max_role": row.max_role.name(),
+        "role_sync": row.role_sync.name(),
+        "jit_enabled": row.jit_enabled,
+        "version": row.version,
+    })
+}
+
+fn match_json(matched: &MappingMatch) -> Value {
+    match matched {
+        MappingMatch::Group(group) => json!({"type": "group", "value": group}),
+        MappingMatch::ClaimValue { claim, value } => {
+            json!({"type": "claim_value", "claim": claim, "value": value})
+        }
+        MappingMatch::ScimGroup(group) => json!({"type": "scim_group", "value": group}),
+    }
+}
+
+fn target_json(target: &MappingTarget) -> Value {
+    match target {
+        MappingTarget::Platform(role) => json!({"scope": "platform", "role": role.name()}),
+        MappingTarget::Org(org, role) => {
+            json!({"scope": "org", "org_id": org, "role": role.name()})
+        }
+        MappingTarget::Team(org, team, role) => {
+            json!({"scope": "team", "org_id": org, "team_id": team, "role": role.name()})
+        }
+    }
+}
+
+fn mapping_json(row: &MappingRow) -> Value {
+    json!({
+        "id": row.id,
+        "provider_id": row.provider_id,
+        "match": match_json(&row.match_),
+        "target": target_json(&row.target),
+        "confirm_platform_role": row.confirm_platform_role,
+        "created_by_user": row.created_by_user,
+    })
+}
+
+fn jwt_mapping_json(row: &JwtKeyMappingRow) -> Value {
+    json!({
+        "id": row.id,
+        "provider_id": row.provider_id,
+        "claim_name": row.claim_name,
+        "claim_value": row.claim_value,
+        "key_id": row.key_id,
+        "created_by": row.created_by,
+        "version": row.version,
+    })
+}
+
+fn state_group<Au, T>(auth: Au, service: Arc<T>, edge: PublicEdge) -> Group<Au, T> {
+    Group {
+        auth,
+        service,
+        edge,
+    }
+}
+
+pub fn providers_router<Au, P>(auth: Au, service: Arc<P>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    P: ProviderFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/identity-providers",
+            get(list_providers::<Au, P>).post(create_provider::<Au, P>),
+        )
+        .route(
+            "/admin/v1/identity-providers/{id}",
+            get(get_provider::<Au, P>)
+                .patch(update_provider::<Au, P>)
+                .delete(delete_provider::<Au, P>),
+        )
+        .route(
+            "/admin/v1/identity-providers/{id}/role-mappings",
+            get(list_mappings::<Au, P>).post(create_mapping::<Au, P>),
+        )
+        .route(
+            "/admin/v1/identity-providers/{id}/role-mappings/{mapping_id}",
+            delete(delete_mapping::<Au, P>),
+        )
+        .route(
+            "/admin/v1/jwt-key-mappings",
+            get(list_jwt_mappings::<Au, P>).post(create_jwt_mapping::<Au, P>),
+        )
+        .route(
+            "/admin/v1/jwt-key-mappings/{id}",
+            axum::routing::patch(update_jwt_mapping::<Au, P>).delete(delete_jwt_mapping::<Au, P>),
+        )
+        .route(
+            "/admin/v1/platform-settings/auth",
+            get(get_auth_settings::<Au, P>).patch(patch_auth_settings::<Au, P>),
+        )
+        .route(
+            "/admin/v1/organizations/{id}/auth-policy",
+            get(get_auth_policy::<Au, P>).put(put_auth_policy::<Au, P>),
+        )
+        .with_state(state_group(auth, service, edge))
+}
+
+type ProviderState<Au, P> = State<Group<Au, P>>;
+
+async fn list_providers<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    page: Page,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    let owner: Option<OrgId> = query_param(&query, "owner_org")?;
+    let rows = st.service.list(&caller.actor, owner).await?;
+    Ok(page.reply(rows, |row| row.id.to_string(), provider_json))
+}
+
+async fn get_provider<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: IdentityProviderId = path_id(&id)?;
+    let row = st.service.get(&caller.actor, id).await?;
+    Ok(ok(&provider_json(&row)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderBody {
+    owner_org: Option<OrgId>,
+    name: String,
+    kind: String,
+    enabled: Option<bool>,
+    mode: Option<String>,
+    config: Value,
+    credential_id: Option<CredentialId>,
+    aux_credential_id: Option<CredentialId>,
+    max_role: String,
+    role_sync: Option<String>,
+    jit_enabled: Option<bool>,
+}
+
+async fn create_provider<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    idem: IdempotencyKey,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let idem = idem.require()?;
+    let (parts, body) = req.into_parts();
+    let body: ProviderBody = json_body(&parts.headers, body).await?;
+    let draft = ProviderDraft {
+        owner_org: body.owner_org,
+        name: body.name,
+        kind: parsed(&body.kind, "kind")?,
+        enabled: body.enabled.unwrap_or(true),
+        mode: match body.mode.as_deref() {
+            Some(mode) => parsed(mode, "mode")?,
+            None => ProviderMode::Active,
+        },
+        config: body.config,
+        credential_id: body.credential_id,
+        aux_credential_id: body.aux_credential_id,
+        max_role: parsed(&body.max_role, "max_role")?,
+        role_sync: match body.role_sync.as_deref() {
+            Some(sync) => parsed(sync, "role_sync")?,
+            None => RoleSync::Sync,
+        },
+        jit_enabled: body.jit_enabled.unwrap_or(false),
+    };
+    let id = st.service.create(&caller.actor, draft, &idem).await?;
+    Ok(created(&json!({"id": id})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderPatchBody {
+    name: Option<String>,
+    enabled: Option<bool>,
+    mode: Option<String>,
+    config: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    credential_id: Option<Option<CredentialId>>,
+    #[serde(default, deserialize_with = "present")]
+    aux_credential_id: Option<Option<CredentialId>>,
+    max_role: Option<String>,
+    role_sync: Option<String>,
+    jit_enabled: Option<bool>,
+}
+
+async fn update_provider<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    if_match: IfMatch,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let version = if_match.require()?;
+    let id: IdentityProviderId = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let body: ProviderPatchBody = json_body(&parts.headers, body).await?;
+    let patch = ProviderPatch {
+        name: body.name,
+        enabled: body.enabled,
+        mode: body
+            .mode
+            .as_deref()
+            .map(|mode| parsed(mode, "mode"))
+            .transpose()?,
+        config: body.config,
+        credential_id: body.credential_id,
+        aux_credential_id: body.aux_credential_id,
+        max_role: body
+            .max_role
+            .as_deref()
+            .map(|role| parsed::<Role>(role, "max_role"))
+            .transpose()?,
+        role_sync: body
+            .role_sync
+            .as_deref()
+            .map(|sync| parsed(sync, "role_sync"))
+            .transpose()?,
+        jit_enabled: body.jit_enabled,
+    };
+    let version = st.service.update(&caller.actor, id, version, patch).await?;
+    Ok(ok(&json!({"version": version})))
+}
+
+async fn delete_provider<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: IdentityProviderId = path_id(&id)?;
+    st.service.delete(&caller.actor, id).await?;
+    Ok(no_content())
+}
+
+async fn list_mappings<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    page: Page,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&id)?;
+    let rows = st.service.list_mappings(&caller.actor, provider).await?;
+    Ok(page.reply(rows, |row| row.id.to_string(), mapping_json))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum MatchBody {
+    Group { value: String },
+    ClaimValue { claim: String, value: String },
+    ScimGroup { value: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetBody {
+    scope: String,
+    org_id: Option<OrgId>,
+    team_id: Option<TeamId>,
+    role: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MappingBody {
+    #[serde(rename = "match")]
+    matched: MatchBody,
+    target: TargetBody,
+    #[serde(default)]
+    confirm_platform_role: bool,
+}
+
+fn mapping_target(body: &TargetBody) -> Result<MappingTargetSpec, AdminError> {
+    let role: Role = parsed(&body.role, "role")?;
+    match (body.scope.as_str(), body.org_id, body.team_id) {
+        ("platform", None, None) => Ok(MappingTargetSpec::Platform(role)),
+        ("org", Some(org), None) => Ok(MappingTargetSpec::Org(org, role)),
+        ("team", None, Some(team)) => Ok(MappingTargetSpec::Team(team, role)),
+        _ => Err(AdminError::bad_request(
+            "`target` needs `scope` platform, org (with `org_id`) or team (with `team_id`)",
+        )),
+    }
+}
+
+async fn create_mapping<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    idem: IdempotencyKey,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let idem = idem.require()?;
+    let provider: IdentityProviderId = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let body: MappingBody = json_body(&parts.headers, body).await?;
+    let draft = MappingDraft {
+        match_: match body.matched {
+            MatchBody::Group { value } => MappingMatch::Group(value),
+            MatchBody::ClaimValue { claim, value } => MappingMatch::ClaimValue { claim, value },
+            MatchBody::ScimGroup { value } => MappingMatch::ScimGroup(value),
+        },
+        target: mapping_target(&body.target)?,
+        confirm_platform_role: body.confirm_platform_role,
+    };
+    let id = st
+        .service
+        .create_mapping(&caller.actor, provider, draft, &idem)
+        .await?;
+    Ok(created(&json!({"id": id})))
+}
+
+async fn delete_mapping<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    Path((provider, mapping)): Path<(String, String)>,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&provider)?;
+    let mapping: RoleMappingId = path_id(&mapping)?;
+    st.service
+        .delete_mapping(&caller.actor, provider, mapping)
+        .await?;
+    Ok(no_content())
+}
+
+async fn list_jwt_mappings<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    page: Page,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = query_param(&query, "provider_id")?
+        .ok_or_else(|| AdminError::bad_request("`provider_id` is required"))?;
+    let rows = st
+        .service
+        .list_jwt_key_mappings(&caller.actor, provider)
+        .await?;
+    Ok(page.reply(rows, |row| row.id.to_string(), jwt_mapping_json))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JwtMappingBody {
+    provider_id: IdentityProviderId,
+    claim_name: String,
+    claim_value: String,
+    key_id: litellm_domain::ids::ApiKeyId,
+}
+
+async fn create_jwt_mapping<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    idem: IdempotencyKey,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let idem = idem.require()?;
+    let (parts, body) = req.into_parts();
+    let body: JwtMappingBody = json_body(&parts.headers, body).await?;
+    let draft = JwtKeyMappingDraft {
+        claim_name: body.claim_name,
+        claim_value: body.claim_value,
+        key_id: body.key_id,
+    };
+    let id = st
+        .service
+        .create_jwt_key_mapping(&caller.actor, body.provider_id, draft, &idem)
+        .await?;
+    Ok(created(&json!({"id": id})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JwtMappingPatchBody {
+    claim_name: Option<String>,
+    claim_value: Option<String>,
+    key_id: Option<litellm_domain::ids::ApiKeyId>,
+}
+
+async fn update_jwt_mapping<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    if_match: IfMatch,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let version = if_match.require()?;
+    let id: JwtKeyMappingId = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let body: JwtMappingPatchBody = json_body(&parts.headers, body).await?;
+    let patch = JwtKeyMappingPatch {
+        claim_name: body.claim_name,
+        claim_value: body.claim_value,
+        key_id: body.key_id,
+    };
+    let version = st
+        .service
+        .update_jwt_key_mapping(&caller.actor, id, version, patch)
+        .await?;
+    Ok(ok(&json!({"version": version})))
+}
+
+async fn delete_jwt_mapping<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: JwtKeyMappingId = path_id(&id)?;
+    st.service.delete_jwt_key_mapping(&caller.actor, id).await?;
+    Ok(no_content())
+}
+
+async fn get_auth_settings<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+) -> Result<Response, AdminError> {
+    let (settings, version) = st.service.auth_settings(&caller.actor).await?;
+    let settings = serde_json::to_value(&settings).map_err(|e| AdminError::internal(&e))?;
+    Ok(ok(&json!({"settings": settings, "version": version})))
+}
+
+async fn patch_auth_settings<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    if_match: IfMatch,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let version = if_match.require()?;
+    let (parts, body) = req.into_parts();
+    let patch: Value = json_body(&parts.headers, body).await?;
+    let version = st
+        .service
+        .patch_auth_settings(&caller.actor, version, &patch)
+        .await?;
+    Ok(ok(&json!({"version": version})))
+}
+
+async fn get_auth_policy<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    Path(org): Path<String>,
+) -> Result<Response, AdminError> {
+    let org: OrgId = path_id(&org)?;
+    let policy = st.service.auth_policy(&caller.actor, org).await?;
+    Ok(ok(&json!({
+        "sso_enforced": policy.sso_enforced,
+        "allowed_providers": policy.allowed_providers,
+    })))
+}
+
+async fn put_auth_policy<Au: AdminAuthority, P: ProviderFlows>(
+    State(st): ProviderState<Au, P>,
+    caller: AdminCaller,
+    Path(org): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let org: OrgId = path_id(&org)?;
+    let (parts, body) = req.into_parts();
+    let policy: OrgAuthPolicy = json_body(&parts.headers, body).await?;
+    st.service
+        .put_auth_policy(&caller.actor, org, policy)
+        .await?;
+    Ok(no_content())
+}
+
+pub fn scim_router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    S: ScimAdminFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/identity-providers/{id}/scim-tokens",
+            get(list_scim_tokens::<Au, S>).post(create_scim_token::<Au, S>),
+        )
+        .route(
+            "/admin/v1/identity-providers/{id}/scim-tokens/{token_id}",
+            delete(revoke_scim_token::<Au, S>),
+        )
+        .route(
+            "/admin/v1/identity-providers/{id}/scim-tokens/{token_id}/rotate",
+            post(rotate_scim_token::<Au, S>),
+        )
+        .route(
+            "/admin/v1/identity-providers/{id}/scim-group-links",
+            get(list_group_links::<Au, S>).post(create_group_link::<Au, S>),
+        )
+        .route(
+            "/admin/v1/identity-providers/{id}/scim-group-links/{external_group}",
+            get(get_group_link::<Au, S>)
+                .put(update_group_link::<Au, S>)
+                .delete(delete_group_link::<Au, S>),
+        )
+        .route(
+            "/admin/v1/identity-providers/{id}/scim-guard",
+            get(scim_guard::<Au, S>),
+        )
+        .route(
+            "/admin/v1/identity-providers/{id}/scim-guard/approve",
+            post(approve_scim_guard::<Au, S>),
+        )
+        .route(
+            "/admin/v1/identity-providers/{id}/scim-guard/reset",
+            post(reset_scim_guard::<Au, S>),
+        )
+        .with_state(state_group(auth, service, edge))
+}
+
+async fn list_scim_tokens<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    page: Page,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&id)?;
+    let tokens = st.service.list_tokens(&caller.actor, provider).await?;
+    Ok(page.reply(
+        tokens,
+        |token| token.id.to_string(),
+        |token| {
+            json!({
+                "id": token.id,
+                "prefix": token.prefix,
+                "expires_at": token.expires_at.to_string(),
+                "allowed_cidrs": token.allowed_cidrs.as_ref().map(|cidrs| {
+                    cidrs.iter().map(ToString::to_string).collect::<Vec<_>>()
+                }),
+                "revoked_at": token.revoked_at.map(|at| at.to_string()),
+                "last_used_at": token.last_used_at.map(|at| at.to_string()),
+                "created_by": token.created_by,
+                "created_at": token.created_at.to_string(),
+            })
+        },
+    ))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct ScimTokenBody {
+    ttl_seconds: Option<i64>,
+    allowed_cidrs: Option<Vec<ipnet::IpNet>>,
+}
+
+async fn create_scim_token<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    idem: IdempotencyKey,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let idem = idem.require()?;
+    let provider: IdentityProviderId = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let body: ScimTokenBody = json_body(&parts.headers, body).await?;
+    let request = TokenRequest {
+        ttl: body.ttl_seconds.map(SignedDuration::from_secs),
+        allowed_cidrs: body.allowed_cidrs,
+        idempotency_key: Some(idem),
+    };
+    let issued = st
+        .service
+        .create_token(&caller.actor, provider, request)
+        .await?;
+    Ok(created(&json!({
+        "id": issued.id,
+        "token": issued.secret.expose(),
+        "prefix": issued.prefix,
+        "expires_at": issued.expires_at.to_string(),
+    })))
+}
+
+async fn revoke_scim_token<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path((provider, token)): Path<(String, String)>,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&provider)?;
+    let token: ScimTokenId = path_id(&token)?;
+    st.service
+        .revoke_token(&caller.actor, provider, token)
+        .await?;
+    Ok(no_content())
+}
+
+async fn rotate_scim_token<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    idem: IdempotencyKey,
+    Path((provider, token)): Path<(String, String)>,
+) -> Result<Response, AdminError> {
+    let idem = idem.require()?;
+    let provider: IdentityProviderId = path_id(&provider)?;
+    let token: ScimTokenId = path_id(&token)?;
+    let issued = st
+        .service
+        .rotate_token(&caller.actor, provider, token, idem)
+        .await?;
+    Ok(created(&json!({
+        "id": issued.id,
+        "token": issued.secret.expose(),
+        "prefix": issued.prefix,
+        "expires_at": issued.expires_at.to_string(),
+    })))
+}
+
+fn group_link_json(link: &ScimGroupLink) -> Value {
+    json!({
+        "external_group": link.external_group,
+        "team_id": link.team,
+        "created_by": link.created_by,
+        "created_at": link.created_at.to_string(),
+    })
+}
+
+async fn list_group_links<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    page: Page,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&id)?;
+    let links = st.service.list_group_links(&caller.actor, provider).await?;
+    Ok(page.reply(links, |link| link.external_group.clone(), group_link_json))
+}
+
+async fn get_group_link<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path((provider, external_group)): Path<(String, String)>,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&provider)?;
+    let links = st.service.list_group_links(&caller.actor, provider).await?;
+    links
+        .iter()
+        .find(|link| link.external_group == external_group)
+        .map(|link| ok(&group_link_json(link)))
+        .ok_or_else(AdminError::not_found)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateGroupLinkBody {
+    external_group: String,
+    team_id: TeamId,
+}
+
+async fn create_group_link<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let body: CreateGroupLinkBody = json_body(&parts.headers, body).await?;
+    let link = st
+        .service
+        .create_group_link(&caller.actor, provider, &body.external_group, body.team_id)
+        .await?;
+    Ok(created(&group_link_json(&link)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateGroupLinkBody {
+    team_id: TeamId,
+}
+
+async fn update_group_link<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path((provider, external_group)): Path<(String, String)>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&provider)?;
+    let (parts, body) = req.into_parts();
+    let body: UpdateGroupLinkBody = json_body(&parts.headers, body).await?;
+    let link = st
+        .service
+        .update_group_link(&caller.actor, provider, &external_group, body.team_id)
+        .await?;
+    Ok(ok(&group_link_json(&link)))
+}
+
+async fn delete_group_link<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path((provider, external_group)): Path<(String, String)>,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&provider)?;
+    st.service
+        .delete_group_link(&caller.actor, provider, &external_group)
+        .await?;
+    Ok(no_content())
+}
+
+async fn scim_guard<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&id)?;
+    let guard = st.service.guard_state(&caller.actor, provider).await?;
+    Ok(ok(&json!({
+        "tripped_at": guard.tripped_at.map(|at| at.to_string()),
+        "approved_until": guard.approved_until.map(|at| at.to_string()),
+        "in_window": guard.in_window,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveBody {
+    until: Timestamp,
+}
+
+async fn approve_scim_guard<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let body: ApproveBody = json_body(&parts.headers, body).await?;
+    st.service
+        .approve_guard(&caller.actor, provider, body.until)
+        .await?;
+    Ok(no_content())
+}
+
+async fn reset_scim_guard<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&id)?;
+    st.service.reset_guard(&caller.actor, provider).await?;
+    Ok(no_content())
+}
+
+pub fn domains_router<Au, D>(auth: Au, service: Arc<D>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    D: EmailDomainFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/org-email-domains",
+            get(list_claims::<Au, D>).post(open_claim::<Au, D>),
+        )
+        .route(
+            "/admin/v1/org-email-domains/{id}/verify",
+            post(verify_claim::<Au, D>),
+        )
+        .route(
+            "/admin/v1/org-email-domains/{id}/approve",
+            post(approve_claim::<Au, D>),
+        )
+        .route(
+            "/admin/v1/org-email-domains/{id}/revoke",
+            post(revoke_claim::<Au, D>),
+        )
+        .with_state(state_group(auth, service, edge))
+}
+
+fn claim_json(view: &ClaimView) -> Value {
+    let claim = &view.claim;
+    json!({
+        "id": claim.id,
+        "org_id": claim.org,
+        "domain": claim.domain,
+        "status": claim.status.name(),
+        "verified_at": claim.verified_at.map(|at| at.to_string()),
+        "last_checked_at": claim.last_checked_at.map(|at| at.to_string()),
+        "challenge": view.challenge.as_ref().map(|c| json!({
+            "txt_name": c.txt_name,
+            "txt_value": c.txt_value.expose(),
+        })),
+    })
+}
+
+async fn list_claims<Au: AdminAuthority, D: EmailDomainFlows>(
+    State(st): State<Group<Au, D>>,
+    caller: AdminCaller,
+    page: Page,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    let org: Option<OrgId> = query_param(&query, "org_id")?;
+    let claims = st.service.list(&caller.actor, org).await?;
+    Ok(page.reply(claims, |view| view.claim.id.to_string(), claim_json))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimBody {
+    org_id: OrgId,
+    domain: String,
+}
+
+async fn open_claim<Au: AdminAuthority, D: EmailDomainFlows>(
+    State(st): State<Group<Au, D>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: ClaimBody = json_body(&parts.headers, body).await?;
+    let info = st
+        .service
+        .claim(&caller.actor, body.org_id, &body.domain)
+        .await?;
+    Ok(created(&json!({
+        "id": info.id,
+        "txt_name": info.txt_name,
+        "txt_value": info.txt_value.expose(),
+    })))
+}
+
+async fn verify_claim<Au: AdminAuthority, D: EmailDomainFlows>(
+    State(st): State<Group<Au, D>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: EmailDomainClaimId = path_id(&id)?;
+    let outcome = match st.service.verify_now(&caller.actor, id).await? {
+        VerifyOutcome::Verified => "verified",
+        VerifyOutcome::Unverified => "unverified",
+    };
+    Ok(ok(&json!({"outcome": outcome})))
+}
+
+async fn approve_claim<Au: AdminAuthority, D: EmailDomainFlows>(
+    State(st): State<Group<Au, D>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: EmailDomainClaimId = path_id(&id)?;
+    st.service.approve(&caller.actor, id).await?;
+    Ok(no_content())
+}
+
+async fn revoke_claim<Au: AdminAuthority, D: EmailDomainFlows>(
+    State(st): State<Group<Au, D>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: EmailDomainClaimId = path_id(&id)?;
+    st.service.revoke(&caller.actor, id).await?;
+    Ok(no_content())
+}
+
+pub fn links_router<Au, I>(auth: Au, service: Arc<I>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    I: IdentityLinkFlows,
+{
+    Router::new()
+        .route("/admin/v1/user-identities", get(list_links::<Au, I>))
+        .route(
+            "/admin/v1/user-identities/merge",
+            post(merge_users::<Au, I>),
+        )
+        .route("/admin/v1/user-identities/{id}", delete(unlink::<Au, I>))
+        .with_state(state_group(auth, service, edge))
+}
+
+fn link_json(row: &UserIdentityRow) -> Value {
+    json!({
+        "id": row.id,
+        "user_id": row.user,
+        "provider_id": row.provider,
+        "provider_owner_org": row.provider_owner_org,
+        "subject": row.subject,
+        "channel": row.channel.name(),
+        "linked_at": row.linked_at.to_string(),
+        "linked_by": row.linked_by,
+        "last_login_at": row.last_login_at.map(|at| at.to_string()),
+    })
+}
+
+async fn list_links<Au: AdminAuthority, I: IdentityLinkFlows>(
+    State(st): State<Group<Au, I>>,
+    caller: AdminCaller,
+    page: Page,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    let user: Option<UserId> = query_param(&query, "user_id")?;
+    let org: Option<OrgId> = query_param(&query, "org_id")?;
+    let rows = st.service.list(&caller.actor, user, org).await?;
+    Ok(page.reply(rows, |row| row.id.to_string(), link_json))
+}
+
+async fn unlink<Au: AdminAuthority, I: IdentityLinkFlows>(
+    State(st): State<Group<Au, I>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: UserIdentityId = path_id(&id)?;
+    st.service.unlink(&caller.actor, id).await?;
+    Ok(no_content())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeBody {
+    from_user: UserId,
+    into_user: UserId,
+}
+
+async fn merge_users<Au: AdminAuthority, I: IdentityLinkFlows>(
+    State(st): State<Group<Au, I>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: MergeBody = json_body(&parts.headers, body).await?;
+    let report = st
+        .service
+        .merge(&caller.actor, body.from_user, body.into_user)
+        .await?;
+    Ok(ok(&json!({
+        "identities": report.identities,
+        "invitations_voided": report.invitations_voided,
+        "memberships_moved": report.memberships_moved,
+        "memberships_dropped": report.memberships_dropped,
+        "keys": report.keys,
+    })))
+}
+
+pub fn sessions_router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    S: SessionAdminFlows,
+{
+    Router::new()
+        .route("/admin/v1/sessions", get(list_sessions::<Au, S>))
+        .route("/admin/v1/sessions/{id}", delete(revoke_session::<Au, S>))
+        .with_state(state_group(auth, service, edge))
+}
+
+/// The user a request means: its own, or the one named by `?user=`.
+fn target_user(actor: &Actor, query: &Option<String>) -> Result<UserId, AdminError> {
+    let named = crate::session::form_pairs(query.as_deref().unwrap_or("").as_bytes());
+    match crate::session::only(&named, "user") {
+        None | Some("me") => own_user(actor).ok_or_else(|| {
+            AdminError::bad_request("the caller is not a user; name one with `user`")
+        }),
+        Some(raw) => parsed(raw, "user"),
+    }
+}
+
+/// The user behind the caller, when there is one.
+pub(crate) fn own_user(actor: &Actor) -> Option<UserId> {
+    match &actor.subject.caller {
+        Caller::Session { user } => Some(*user),
+        Caller::Key { owner_user, .. } => *owner_user,
+        Caller::External { user, .. } => *user,
+        Caller::MasterKey => None,
+    }
+}
+
+async fn list_sessions<Au: AdminAuthority, S: SessionAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    page: Page,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    let user = target_user(&caller.actor, &query)?;
+    let sessions = st.service.list(&caller.actor, user).await?;
+    Ok(page.reply(
+        sessions,
+        |session| session.id(),
+        |session| {
+            json!({
+                "id": session.id(),
+                "provider_id": session.provider_id,
+                "created_at": session.created_at.to_string(),
+                "last_seen_at": session.last_seen_at.to_string(),
+                "absolute_expires_at": session.absolute_expires_at.to_string(),
+                "client_ip": session.client_ip.to_string(),
+            })
+        },
+    ))
+}
+
+async fn revoke_session<Au: AdminAuthority, S: SessionAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    st.service.revoke(&caller.actor, &id).await?;
+    Ok(no_content())
+}

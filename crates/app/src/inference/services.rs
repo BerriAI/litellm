@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::controls::rules::Capability;
+use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::ids::ModelGroupId;
+use litellm_domain::managed::ManagedId;
+use litellm_ports::async_jobs::NewAsyncJob;
 use litellm_ports::billing::{BillingRepo, OperationKey, SettleItem, SettleOutcome, Settled};
 use litellm_ports::cache::CacheStore;
 use litellm_ports::clock::{Clock, IdGen, RandomDraw};
@@ -25,8 +28,9 @@ use litellm_util::secret::SecretValue;
 use tokio_util::task::TaskTracker;
 
 use super::InferenceConfig;
+use super::attached::AttachedRuntime;
 use crate::admission::{
-    AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, SettleError, Ticket,
+    AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, NotArmed, SettleError, Ticket,
 };
 use crate::auth::Principal;
 use crate::cache::{
@@ -36,7 +40,10 @@ use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::integrations::CallContent;
+use crate::jobs::async_jobs::AsyncJobService;
 use crate::plugins::PluginBinding;
+use crate::resources::ManagedResourceService;
+use crate::responses::ResponsesService;
 use crate::router::Router;
 use crate::session_summary::SessionSummaries;
 
@@ -101,7 +108,40 @@ pub trait CallAdmission: Send + Sync {
         actual_tokens: u64,
     ) -> BoxFuture<'_, Result<Settled, SettleError>>;
 
+    fn rebound<'a>(
+        &'a self,
+        p: &'a Principal,
+        t: &'a Ticket,
+        key: &'a OperationKey,
+        new_bound: UpperBound,
+    ) -> BoxFuture<'a, Result<(), AdmissionFailure>>;
+
+    fn accept_async<'a>(
+        &'a self,
+        t: Ticket,
+        key: &'a OperationKey,
+        job: NewAsyncJob,
+        actual_tokens: u64,
+    ) -> BoxFuture<'a, Result<ManagedId, AdmissionFailure>>;
+
     fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()>;
+
+    fn arm<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>>;
+
+    fn settle_and_arm<'a>(
+        &'a self,
+        p: &'a Principal,
+        prev: Ticket,
+        items: Vec<SettleItem>,
+        shape: AdmissionShape,
+        next: CallPlan,
+        actual_tokens: u64,
+    ) -> BoxFuture<'a, Result<Ticket, Box<NotArmed>>>;
 }
 
 impl<B, L, E, C, G> CallAdmission for AdmissionService<B, L, E, C, G>
@@ -164,8 +204,63 @@ where
         Box::pin(AdmissionService::settle(self, t, items, actual_tokens))
     }
 
+    fn rebound<'a>(
+        &'a self,
+        p: &'a Principal,
+        t: &'a Ticket,
+        key: &'a OperationKey,
+        new_bound: UpperBound,
+    ) -> BoxFuture<'a, Result<(), AdmissionFailure>> {
+        Box::pin(AdmissionService::rebound(self, p, t, key, new_bound))
+    }
+
+    fn accept_async<'a>(
+        &'a self,
+        t: Ticket,
+        key: &'a OperationKey,
+        job: NewAsyncJob,
+        actual_tokens: u64,
+    ) -> BoxFuture<'a, Result<ManagedId, AdmissionFailure>> {
+        Box::pin(AdmissionService::accept_async(
+            self,
+            t,
+            key,
+            job,
+            actual_tokens,
+        ))
+    }
+
     fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()> {
         Box::pin(AdmissionService::abandon(self, t))
+    }
+
+    fn arm<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
+        Box::pin(AdmissionService::arm(self, p, shape, plan))
+    }
+
+    fn settle_and_arm<'a>(
+        &'a self,
+        p: &'a Principal,
+        prev: Ticket,
+        items: Vec<SettleItem>,
+        shape: AdmissionShape,
+        next: CallPlan,
+        actual_tokens: u64,
+    ) -> BoxFuture<'a, Result<Ticket, Box<NotArmed>>> {
+        Box::pin(AdmissionService::settle_and_arm(
+            self,
+            p,
+            prev,
+            items,
+            shape,
+            next,
+            actual_tokens,
+        ))
     }
 }
 
@@ -222,6 +317,9 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub router: Arc<Router>,
     pub cache: Arc<dyn CallCache>,
     pub plugins: Arc<[PluginBinding]>,
+    /// The attached operations of a call (§8.18.8): what step 2 freezes and what runs before the
+    /// upstream call.
+    pub attached: Arc<dyn AttachedRuntime>,
     pub providers: Arc<ProviderRegistry>,
     pub snapshot: SnapshotHandle,
     pub tokenizers: Arc<Tokenizers>,
@@ -234,6 +332,14 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub capabilities: Arc<dyn CapabilitySource>,
     pub credentials: Arc<dyn CredentialResolver>,
     pub content: Arc<dyn CallContent>,
+    /// The effort tier to thinking budget table the bridges convert with (§7.1).
+    pub effort: Arc<crate::bridge::EffortTable>,
+    /// The stored Responses of the Responses endpoint (§8.15).
+    pub responses: ResponsesService,
+    /// The managed resources the endpoints reference and own (§8.18.7).
+    pub resources: Arc<ManagedResourceService>,
+    /// The asynchronous provider jobs the endpoints create and read (§8.18.6).
+    pub jobs: Arc<AsyncJobService>,
     pub cfg: InferenceConfig,
     /// Where the tasks that outlive a request run (the settlement of a stream, a call whose client
     /// left), so that shutdown can wait for them.

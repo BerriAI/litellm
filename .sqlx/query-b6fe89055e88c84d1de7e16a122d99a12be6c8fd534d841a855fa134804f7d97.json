@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE async_jobs\n            SET state = $2, provider_status = $3, finalized_at = now(), next_poll_at = NULL,\n                poll_owner = NULL, poll_lease_until = NULL, last_error = NULL\n          WHERE job_id = $1 AND poll_generation = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b6fe89055e88c84d1de7e16a122d99a12be6c8fd534d841a855fa134804f7d97"
+}

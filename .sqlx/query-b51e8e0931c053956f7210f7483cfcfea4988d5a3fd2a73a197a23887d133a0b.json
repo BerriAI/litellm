@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys SET allowed_passthrough_routes = ARRAY['/pt/ok','/pt/deny'],\n                                 denied_passthrough_routes = ARRAY['/pt/deny'] WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b51e8e0931c053956f7210f7483cfcfea4988d5a3fd2a73a197a23887d133a0b"
+}

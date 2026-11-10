@@ -3,12 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hkdf::Hkdf;
 use litellm_domain::secret_ref::SecretRef;
-use litellm_ports::secrets::{EnvelopeError, KekId, SecretError, SecretResolver};
+pub use litellm_ports::secrets::SubkeyPurpose;
+use litellm_ports::secrets::{
+    EnvelopeError, KekId, KekState, SecretError, SecretResolver, SubkeySource,
+};
 use litellm_util::secret::SecretValue;
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -24,26 +28,6 @@ const SUBKEY_INFO_PREFIX: &str = "litellm-subkey-v1|";
 pub struct KekConfig {
     pub id: KekId,
     pub source: SecretRef,
-}
-
-/// What a subkey derived from a KEK is used for; each purpose yields an independent key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SubkeyPurpose {
-    SourceEncoding,
-    McpCursor,
-    BridgeEnvelope,
-    UiPluginToken,
-}
-
-impl SubkeyPurpose {
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::SourceEncoding => "source_encoding",
-            Self::McpCursor => "mcp_cursor",
-            Self::BridgeEnvelope => "bridge_envelope",
-            Self::UiPluginToken => "ui_plugin_token",
-        }
-    }
 }
 
 /// The loaded KEKs. Key material is zeroized on drop and never rendered: `Debug` lists ids.
@@ -134,5 +118,49 @@ impl KeyRing {
             .get(id)
             .map(|material| &**material)
             .ok_or_else(|| EnvelopeError::KekMissing(id.clone()))
+    }
+}
+
+/// [`SubkeySource`] over a [`KeyRing`] that follows the KEK rotation state: the active KEK first,
+/// then the rotation target when this instance holds it. `follow` is called whenever the
+/// persisted state is read again.
+pub struct KeyRingSubkeys {
+    ring: Arc<KeyRing>,
+    selection: RwLock<(KekId, Option<KekId>)>,
+}
+
+impl KeyRingSubkeys {
+    pub fn new(ring: Arc<KeyRing>, state: &KekState) -> KeyRingSubkeys {
+        KeyRingSubkeys {
+            ring,
+            selection: RwLock::new((state.active.clone(), state.target.clone())),
+        }
+    }
+
+    pub fn follow(&self, state: &KekState) {
+        let mut selection = self
+            .selection
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *selection = (state.active.clone(), state.target.clone());
+    }
+}
+
+impl SubkeySource for KeyRingSubkeys {
+    fn subkeys(
+        &self,
+        purpose: SubkeyPurpose,
+    ) -> Result<Vec<Zeroizing<[u8; KEY_LEN]>>, EnvelopeError> {
+        let (active, target) = self
+            .selection
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut keys = vec![self.ring.derive_subkey(&active, purpose)?];
+        let held_target = target
+            .filter(|t| *t != active)
+            .and_then(|t| self.ring.derive_subkey(&t, purpose).ok());
+        keys.extend(held_target);
+        Ok(keys)
     }
 }

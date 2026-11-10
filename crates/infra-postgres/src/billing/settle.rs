@@ -15,6 +15,7 @@ use litellm_domain::billing::{
 };
 use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::bound::{UpperBound, exceeds};
+use litellm_domain::cost::free_quota::{FreeQuotaClaim, discount, freed_units};
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{
@@ -30,8 +31,8 @@ use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{
-    Accrual, BillingError, EventMeta, ExpireOutcome, Lease, SettleItem, SettleOutcome, Settled,
-    SettledItem, SettlementBatch,
+    Accrual, BillingError, EventMeta, ExpireOutcome, Lease, SettleEffect, SettleItem,
+    SettleOutcome, Settled, SettledItem, SettlementBatch,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::event_payloads::SealedPayload;
@@ -41,7 +42,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::admit::{Account, Load, covers, insert_accounts};
-use super::{BillingConfig, Statements, bump_lease, parse_state, persistence};
+use super::{BillingConfig, Statements, bump_lease, effects, parse_state, persistence};
 use crate::error::DbError;
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 
@@ -51,7 +52,8 @@ pub(super) enum Payload {
     Resolution(Resolution),
     /// Nothing: an abort before dispatch.
     Bare,
-    /// A lease expiry applied by recovery: the effect follows from the operation row alone.
+    /// A lease expiry applied by recovery, or a job's timeout or loss: the effect follows from
+    /// the operation row alone.
     Expiry,
 }
 
@@ -76,6 +78,8 @@ pub(super) struct Resolution {
 pub(super) struct Item {
     pub(super) op: OperationId,
     pub(super) event: BillingEvent,
+    /// The free quota the settlement counts units against.
+    pub(super) claim: Option<FreeQuotaClaim>,
     pub(super) payload: Payload,
 }
 
@@ -165,6 +169,8 @@ enum Effect {
 /// An item whose transition applies in this transaction.
 struct Applied {
     row: OpRow,
+    /// The units of the settlement the free quota paid for.
+    free_units: i64,
     /// `None`: the operation is created by this transaction (accrual).
     from: Option<BillingOpState>,
     step: BillingStep,
@@ -197,30 +203,121 @@ pub(super) async fn settle(
     b: SettlementBatch,
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
+    let prepared = prepare(b)?;
+    transact(
+        pool,
+        idgen,
+        prepared.lease,
+        prepared.items,
+        &prepared.effects,
+        n,
+    )
+    .await
+}
+
+/// A settlement batch that passed its checks, ready to run inside a transaction.
+pub(super) struct Prepared {
+    lease: Option<Lease>,
+    items: Vec<Item>,
+    effects: Vec<SettleEffect>,
+}
+
+/// The checks of `settle` before any statement: only settlement events, effects naming
+/// operations of the batch, a job's end carrying its finish effect; the `release` operations
+/// become `AbortBeforeDispatch` items.
+pub(super) fn prepare(b: SettlementBatch) -> Result<Prepared, BillingError> {
+    if b.effects.iter().any(|effect| match effect {
+        SettleEffect::SaveResponse { op, .. }
+        | SettleEffect::ActivateResource { op, .. }
+        | SettleEffect::ReleaseEnqueued { op }
+        | SettleEffect::FinishAsyncJob { op, .. } => !b.items.iter().any(|item| item.op == *op),
+        SettleEffect::RecordConversation(_) => false,
+        SettleEffect::SuspendAsyncJob { .. } => true,
+    }) {
+        return Err(BillingError::InvalidBatch(
+            "an effect names an operation outside the batch",
+        ));
+    }
+    let finished: BTreeSet<OperationId> = b
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            SettleEffect::FinishAsyncJob { op, .. } => Some(*op),
+            _ => None,
+        })
+        .collect();
     let mut items = Vec::with_capacity(b.items.len() + b.release.len());
     for item in b.items {
-        if !matches!(
-            item.event,
-            BillingEvent::CacheHitSettle
-                | BillingEvent::SettleNotInvoked
-                | BillingEvent::Settle { .. }
-        ) {
+        let settles_job = matches!(item.event, BillingEvent::AsyncJobFinished { .. });
+        let is_settlement = settles_job
+            || matches!(
+                item.event,
+                BillingEvent::CacheHitSettle
+                    | BillingEvent::SettleNotInvoked
+                    | BillingEvent::Settle { .. }
+            );
+        if !is_settlement {
             return Err(BillingError::InvalidBatch("the event is not a settlement"));
+        }
+        if settles_job != finished.contains(&item.op) {
+            return Err(BillingError::InvalidBatch(
+                "a job's end settles with async_job_finished and its finish effect",
+            ));
         }
         items.push(metered(item));
     }
     items.extend(b.release.into_iter().map(|op| Item {
         op,
         event: BillingEvent::AbortBeforeDispatch,
+        claim: None,
         payload: Payload::Bare,
     }));
-    transact(pool, idgen, b.lease, items, n).await
+    Ok(Prepared {
+        lease: b.lease,
+        items,
+        effects: b.effects,
+    })
+}
+
+/// The settlement of `prepared` inside the open transaction `tx`, the first half of a
+/// settle-and-arm; nothing to settle runs no statement.
+pub(super) async fn settle_in(
+    tx: &mut Transaction<'static, Postgres>,
+    idgen: &dyn IdGen,
+    prepared: Prepared,
+    n: &mut Statements,
+) -> Result<Settled, BillingError> {
+    if prepared.items.is_empty() {
+        return Ok(Settled { items: Vec::new() });
+    }
+    let ids = operation_ids(&prepared.items)?;
+    let presented = prepared.lease.map_or(0, |lease| lease.generation);
+    decide_and_write(
+        tx,
+        idgen,
+        presented,
+        prepared.items,
+        &ids,
+        &prepared.effects,
+        n,
+    )
+    .await
+}
+
+/// The operation ids of `items`, which must not repeat.
+fn operation_ids(items: &[Item]) -> Result<Vec<Uuid>, BillingError> {
+    let ids: Vec<Uuid> = items.iter().map(|item| to_uuid(item.op.ulid())).collect();
+    if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+        return Err(BillingError::InvalidBatch("operation listed twice"));
+    }
+    Ok(ids)
 }
 
 fn metered(item: SettleItem) -> Item {
     Item {
         op: item.op,
         event: item.event,
+        claim: item.free_quota,
         payload: Payload::Usage(Box::new(Metered {
             detail: item.usage_detail,
             cost: item.cost,
@@ -237,19 +334,17 @@ pub(super) async fn transact(
     idgen: &dyn IdGen,
     lease: Option<Lease>,
     items: Vec<Item>,
+    effects: &[SettleEffect],
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
     if items.is_empty() {
         return Ok(Settled { items: Vec::new() });
     }
-    let ids: Vec<Uuid> = items.iter().map(|item| to_uuid(item.op.ulid())).collect();
-    if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
-        return Err(BillingError::InvalidBatch("operation listed twice"));
-    }
+    let ids = operation_ids(&items)?;
     let presented = lease.map_or(0, |lease| lease.generation);
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
-    match decide_and_write(&mut tx, idgen, presented, items, &ids, n).await {
+    match decide_and_write(&mut tx, idgen, presented, items, &ids, effects, n).await {
         Ok(settled) => {
             tx.commit().await.map_err(persistence)?;
             Ok(settled)
@@ -333,9 +428,10 @@ async fn expire_in(
     let item = Item {
         op,
         event: BillingEvent::LeaseExpired,
+        claim: None,
         payload: Payload::Expiry,
     };
-    let applied = match decide(row, item, generation)? {
+    let applied = match decide(row, item, generation, false)? {
         Decision::Apply(a) => *a,
         Decision::Existing(_) => {
             return Err(BillingError::InvalidTransition {
@@ -365,8 +461,18 @@ async fn decide_and_write(
     presented: u64,
     items: Vec<Item>,
     ids: &[Uuid],
+    effects: &[SettleEffect],
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
+    let poll_fenced: BTreeSet<Uuid> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            SettleEffect::FinishAsyncJob { op, .. } | SettleEffect::SuspendAsyncJob { op, .. } => {
+                Some(to_uuid(op.ulid()))
+            }
+            _ => None,
+        })
+        .collect();
     n.sent();
     let mut rows: HashMap<Uuid, OpRow> = lock_operations(tx, ids)
         .await?
@@ -388,6 +494,8 @@ async fn decide_and_write(
     }
     let mut outcomes = Vec::with_capacity(items.len());
     let mut applied = Vec::new();
+    let mut claims = Vec::new();
+    let mut slots = Vec::new();
     for item in items {
         let id = to_uuid(item.op.ulid());
         if let Some(outcome) = tombstones.remove(&id) {
@@ -398,12 +506,16 @@ async fn decide_and_write(
             continue;
         }
         let row = rows.remove(&id).ok_or(BillingError::NotFound(item.op))?;
+        let claim = item.claim.clone();
         // The batch's lease is judged per operation (E-FR-1 ④); a take-over (`expire_in`)
         // presents the generation it just took instead.
         let state = parse_state(&row.state).map_err(persistence)?;
-        match decide(row, item, fenced_generation(state, presented))? {
+        let fenced = poll_fenced.contains(&id);
+        match decide(row, item, fenced_generation(state, presented), fenced)? {
             Decision::Existing(settled) => outcomes.push(settled),
             Decision::Apply(a) => {
+                slots.push(outcomes.len());
+                claims.push(claim);
                 outcomes.push(SettledItem {
                     op: item_op(&a),
                     outcome: SettleOutcome::Applied {
@@ -415,12 +527,100 @@ async fn decide_and_write(
             }
         }
     }
+    deduct_free_quota(tx, &mut applied, &claims, n).await?;
+    for (slot, a) in slots.iter().zip(&applied) {
+        if let Some(outcome) = outcomes.get_mut(*slot) {
+            outcome.outcome = SettleOutcome::Applied {
+                state: a.step.to,
+                amount: a.amount,
+            };
+        }
+    }
+    effects::settle_effects(tx, effects, n).await?;
     write(tx, &applied, idgen, n).await?;
     Ok(Settled { items: outcomes })
 }
 
 fn item_op(a: &Applied) -> OperationId {
     OperationId::new(from_uuid(a.row.id))
+}
+
+/// The free quota of the settlements that claim one (§8.23.9, OD-14 option A): counts their units
+/// in the counter rows and discounts each cost by the units the quota paid for. The rows are
+/// locked in key order after the operations and before every budget account, so no transaction
+/// holds an account while it waits for a counter. Only an operation that settles in this
+/// transaction gets here (a final one keeps its result), so a repeated settlement counts nothing.
+async fn deduct_free_quota(
+    tx: &mut Transaction<'static, Postgres>,
+    applied: &mut [Applied],
+    claims: &[Option<FreeQuotaClaim>],
+    n: &mut Statements,
+) -> Result<(), BillingError> {
+    let mut work: Vec<(usize, &FreeQuotaClaim)> = claims
+        .iter()
+        .enumerate()
+        .filter_map(|(index, claim)| claim.as_ref().map(|claim| (index, claim)))
+        .filter(|(index, _)| {
+            applied
+                .get(*index)
+                .is_some_and(|a| matches!(a.effect, Effect::Settle(_)))
+        })
+        .collect();
+    work.sort_by_key(|(_, claim)| {
+        (
+            to_uuid(claim.credential.ulid()),
+            claim.group.clone(),
+            ts_to_micros(claim.period_start),
+        )
+    });
+    for (index, claim) in work {
+        let credential = to_uuid(claim.credential.ulid());
+        let period = ts_to_micros(claim.period_start);
+        let units = i64::try_from(claim.units)
+            .map_err(|_| persistence(DbError::IntegerOutOfRange("free quota units")))?;
+        n.sent();
+        sqlx::query!(
+            "INSERT INTO free_quota_counters (credential_id, shared_group, period_start, used)
+             VALUES ($1, $2, timestamptz 'epoch' + $3::bigint * interval '1 microsecond', 0)
+             ON CONFLICT DO NOTHING",
+            credential,
+            claim.group,
+            period
+        )
+        .execute(&mut **tx)
+        .await
+        .map_err(persistence)?;
+        n.sent();
+        let total_after = sqlx::query_scalar!(
+            r#"UPDATE free_quota_counters SET used = used + $4
+                WHERE credential_id = $1 AND shared_group = $2
+                  AND period_start = timestamptz 'epoch' + $3::bigint * interval '1 microsecond'
+            RETURNING used AS "used!""#,
+            credential,
+            claim.group,
+            period,
+            units
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(persistence)?;
+        let total_after = u64::try_from(total_after)
+            .map_err(|_| persistence(DbError::IntegerOutOfRange("free quota used")))?;
+        let freed = freed_units(claim.allowance, claim.units, total_after);
+        let Some(a) = applied.get_mut(index) else {
+            continue;
+        };
+        let Effect::Settle(settlement) = &mut a.effect else {
+            continue;
+        };
+        let discounted = discount(settlement.cost.clone(), freed, &claim.meter)
+            .map_err(|_| BillingError::InvalidBatch("the free quota discount overflows"))?;
+        a.amount = discounted.total;
+        settlement.cost = discounted;
+        a.free_units = i64::try_from(freed)
+            .map_err(|_| persistence(DbError::IntegerOutOfRange("free units")))?;
+    }
+    Ok(())
 }
 
 /// S2 (when a billable reservation moves), S3 and S4 (when there is something to emit) of the applied
@@ -476,7 +676,12 @@ enum Decision {
 /// transition must present the current lease generation (late evidence is fenced by the
 /// evidence instead). The effect must match what the item carries: usage for a settlement or an
 /// uncertain outcome, a resolution for a manual decision, nothing for an abort.
-fn decide(row: OpRow, item: Item, presented: u64) -> Result<Decision, BillingError> {
+fn decide(
+    row: OpRow,
+    item: Item,
+    presented: u64,
+    poll_fenced: bool,
+) -> Result<Decision, BillingError> {
     let from = parse_state(&row.state).map_err(persistence)?;
     let contract: SettlementContract = parse(
         &row.settlement_contract,
@@ -516,6 +721,7 @@ fn decide(row: OpRow, item: Item, presented: u64) -> Result<Decision, BillingErr
             return Err(BillingError::StaleGeneration { presented, current });
         }
         Fencing::LeaseGeneration | Fencing::None | Fencing::EvidenceOnly => {}
+        Fencing::PollGeneration if poll_fenced => {}
         Fencing::PollGeneration => return Err(invalid()),
     }
     let step = step?;
@@ -576,6 +782,7 @@ fn make_applied(
     };
     Ok(Applied {
         row,
+        free_units: 0,
         from,
         step,
         amount,
@@ -1065,9 +1272,18 @@ pub(crate) struct RollupSource<'a> {
 }
 
 /// The rollup rows of one operation (D22): its key, team, org, project, membership, end user and
-/// every tag, each by UTC day and month of the operation's `event_at`.
+/// every tag, each by UTC day and month of the operation's `event_at`, and its `org_team` row, the
+/// one row of the operation that carries both its organization and its team: its scope id is
+/// `<org_id>:<team_id>`, so the org_team rows of an organization add up to its org row.
 pub(crate) fn rollup_keys(source: &RollupSource<'_>) -> Vec<RollupKey> {
-    let mut scopes: Vec<(&'static str, Uuid)> = vec![("team", source.team), ("org", source.org)];
+    let mut scopes: Vec<(&'static str, String)> = vec![
+        ("team", from_uuid(source.team).to_string()),
+        ("org", from_uuid(source.org).to_string()),
+        (
+            "org_team",
+            format!("{}:{}", from_uuid(source.org), from_uuid(source.team)),
+        ),
+    ];
     for (kind, id) in [
         ("key", source.key),
         ("project", source.project),
@@ -1075,17 +1291,22 @@ pub(crate) fn rollup_keys(source: &RollupSource<'_>) -> Vec<RollupKey> {
         ("end_user", source.end_user),
     ] {
         if let Some(id) = id {
-            scopes.push((kind, id));
+            scopes.push((kind, from_uuid(id).to_string()));
         }
     }
-    scopes.extend(source.tags.iter().map(|id| ("tag", *id)));
+    scopes.extend(
+        source
+            .tags
+            .iter()
+            .map(|id| ("tag", from_uuid(*id).to_string())),
+    );
     scopes
         .into_iter()
         .flat_map(|(scope_type, scope_id)| {
             [("day", BudgetPeriod::Day), ("month", BudgetPeriod::Month)].map(
                 |(period_type, period)| RollupKey {
                     scope_type,
-                    scope_id: from_uuid(scope_id).to_string(),
+                    scope_id: scope_id.clone(),
                     period_type,
                     period_start: period_start(period, source.event_at).to_string(),
                     resource_kind: source.resource_kind.to_owned(),
@@ -1269,6 +1490,7 @@ struct TransitionColumns {
     controls_used: Vec<Value>,
     credential_sources: Vec<Option<String>>,
     routing_decisions: Vec<Option<Value>>,
+    free_units: Vec<i64>,
     rz_ids: Vec<Uuid>,
     rz_ops: Vec<Uuid>,
     rz_decisions: Vec<String>,
@@ -1330,6 +1552,7 @@ impl TransitionColumns {
                     .push(serde_json::to_value(&s.meta.controls_used).map_err(persistence)?);
                 c.credential_sources.push(s.meta.credential_source.clone());
                 c.routing_decisions.push(s.meta.routing_decision.clone());
+                c.free_units.push(a.free_units);
             }
             if let Some(r) = &a.resolution {
                 c.rz_ids.push(to_uuid(idgen.ulid()));
@@ -1418,7 +1641,7 @@ async fn write_transitions(
                 resource_id, deployment_id, provider, charge_policy, settlement_basis, status,
                 catalog_version_id, overrides_revision, cost, price_missing, detail,
                 cost_breakdown, evidence, requested_group_id, served_group_id, cache_hit,
-                mock, controls_used, credential_source, routing_decision)
+                mock, controls_used, credential_source, routing_decision, free_units)
              SELECT u.event_at, u.event_id, u.id, u.request_id, u.attempt_index, u.part_index,
                     u.slot, u.role, u.attached_role, u.origin, u.parent_operation_id,
                     e.parent_request_id, u.org_id, u.team_id, u.project_id, u.key_id, u.user_id,
@@ -1427,14 +1650,14 @@ async fn write_transitions(
                     u.catalog_version_id, u.overrides_revision, u.settled_amount,
                     e.price_missing, e.detail, e.cost_breakdown, u.evidence, e.requested_group,
                     e.served_group, e.cache_hit, e.mock, e.controls_used,
-                    e.credential_source, e.routing_decision
+                    e.credential_source, e.routing_decision, e.free_units
                FROM upd u
                JOIN unnest($14::uuid[], $15::uuid[], $16::bool[], $17::jsonb[], $18::jsonb[],
                            $19::text[], $48::uuid[], $49::uuid[], $50::bool[], $51::bool[], $52::jsonb[],
-                           $53::text[], $54::jsonb[])
+                           $53::text[], $54::jsonb[], $55::int8[])
                     AS e(id, parent_request_id, price_missing, detail, cost_breakdown, status,
                          requested_group, served_group, cache_hit, mock, controls_used,
-                         credential_source, routing_decision)
+                         credential_source, routing_decision, free_units)
                  ON e.id = u.id
              RETURNING event_id),
            ru AS (
@@ -1551,7 +1774,8 @@ async fn write_transitions(
         &c.mocks,
         &c.controls_used,
         &c.credential_sources as &[Option<String>],
-        &c.routing_decisions as &[Option<Value>]
+        &c.routing_decisions as &[Option<Value>],
+        &c.free_units
     )
     .fetch_one(&mut **tx)
     .await

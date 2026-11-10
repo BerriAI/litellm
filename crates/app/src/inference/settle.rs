@@ -69,14 +69,14 @@ impl Admitted {
 /// The prices an operation settles under: its catalog entry (a model the catalog does not price
 /// settles with no rates, so its usage is reported as `price_missing`, §8.4.2.3) and the pricing
 /// context of its admission.
-pub(super) struct OwnedPricing {
+pub(crate) struct OwnedPricing {
     prices: Prices,
     adjustments: Adjustments,
     ctx: PricingContext,
 }
 
 impl OwnedPricing {
-    pub(super) fn new(
+    pub(crate) fn new(
         entry: Option<&CatalogEntry>,
         event_at: jiff::Timestamp,
         version: PriceVersion,
@@ -94,7 +94,7 @@ impl OwnedPricing {
         }
     }
 
-    pub(super) fn view(&self) -> Pricing<'_> {
+    pub(crate) fn view(&self) -> Pricing<'_> {
         Pricing {
             prices: &self.prices,
             adjustments: &self.adjustments,
@@ -204,7 +204,7 @@ pub(super) fn failed_item(
 
 /// Settles `items` and `ticket`'s remaining reservations, retrying a write PostgreSQL did not
 /// confirm (§4.2 step 8); `actual_tokens` is what the rate limiter settles to.
-pub(super) async fn settle_with_retries(
+pub(crate) async fn settle_with_retries(
     admission: &dyn CallAdmission,
     retries: u32,
     ticket: Ticket,

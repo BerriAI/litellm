@@ -1,0 +1,15 @@
+{
+  "source": "Microsoft Entra provisioning documentation, attributes the gateway does not store are accepted",
+  "resource": "user",
+  "current": {"userName": "test@testuser.com", "externalId": "x1", "displayName": "Test User", "active": true},
+  "patch": {
+    "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+    "Operations": [
+      {"op": "Replace", "path": "emails[type eq \"work\"].value", "value": "other@testuser.com"},
+      {"op": "Replace", "path": "name.givenName", "value": "Tester"},
+      {"op": "Replace", "path": "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:department", "value": "Support"},
+      {"op": "Replace", "path": "displayName", "value": "Tester User"}
+    ]
+  },
+  "expect": {"displayName": "Tester User"}
+}

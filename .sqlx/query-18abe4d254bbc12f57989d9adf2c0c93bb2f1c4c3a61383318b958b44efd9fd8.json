@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE identity_providers SET mode = 'shadow' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "18abe4d254bbc12f57989d9adf2c0c93bb2f1c4c3a61383318b958b44efd9fd8"
+}

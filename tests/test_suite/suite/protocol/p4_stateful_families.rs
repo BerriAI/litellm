@@ -483,3 +483,29 @@ fn unknown_resource_fields_survive_a_round_trip() {
         json!({"id": "c", "output": [], "future_field": 1}),
     );
 }
+
+/// Doc example, not recorded: https://platform.openai.com/docs/api-reference/vector-stores/search
+/// (checked 2026-11-07).
+#[test]
+fn vector_store_search_round_trips_and_keeps_null_next_page() {
+    assert_round_trip::<vector_stores::SearchRequest>(json!({
+        "query": "What is the return policy?",
+        "filters": {"type": "eq", "key": "author", "value": "John Doe"},
+        "max_num_results": 10,
+        "ranking_options": {"ranker": "auto", "score_threshold": 0.0},
+        "rewrite_query": true
+    }));
+    assert_round_trip::<vector_stores::SearchResponse>(json!({
+        "object": "vector_store.search_results.page",
+        "search_query": ["What is the return policy?"],
+        "data": [{
+            "file_id": "file_123", "filename": "document.pdf", "score": 0.95,
+            "attributes": {"author": "John Doe", "date": 1699564800},
+            "content": [{"type": "text", "text": "Relevant chunk"}]
+        }],
+        "has_more": false,
+        "next_page": null
+    }));
+    let array_query: vector_stores::SearchRequest = parse(json!({"query": ["a", "b"]}));
+    assert!(array_query.query.is_array());
+}

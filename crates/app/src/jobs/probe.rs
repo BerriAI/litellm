@@ -51,9 +51,9 @@ use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::health::{HealthKey, HealthReport, HealthStore, ProbeResult};
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::provider::{
-    Call, ChatProvider, DeploymentView, EmbeddingsProvider, FrozenBody, FrozenRequest, Outcome,
-    ProviderId, ProviderPorts, ProviderRegistry, ResolvedCredentials, UpstreamError,
-    upstream_model_of,
+    Call, ChatProvider, ClientHeaders, DeploymentView, EmbeddingsProvider, FrozenBody,
+    FrozenRequest, Outcome, ProviderId, ProviderPorts, ProviderRegistry, ResolvedCredentials,
+    UpstreamError, upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings};
 use serde_json::json;
@@ -257,6 +257,7 @@ impl<'a> CallCx<'a> {
             span: self.span,
             attempt_index: 0,
             session_id: None,
+            client_headers: ClientHeaders::default(),
         }
     }
 }
@@ -394,6 +395,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
     /// The admission of one probe: no budget scope, so no tenant limit applies.
     fn batch(&self, p: &Prepared, target: &Target<'_>, key: OperationKey) -> AdmissionBatch {
         AdmissionBatch {
+            effects: Vec::new(),
             request_id: key.request_id,
             anchor: PeriodAnchor::Transaction,
             attribution: Attribution {
@@ -554,6 +556,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
                 .services
                 .billing
                 .settle(SettlementBatch {
+                    effects: Vec::new(),
                     lease: Some(dispatch.lease),
                     items: vec![item],
                     release: Vec::new(),

@@ -52,6 +52,21 @@ pub fn throttle_source(ip: IpAddr) -> String {
     }
 }
 
+/// A [`throttle_source`] value that can only be built from an address, so it is safe inside a Redis
+/// hash tag.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ThrottleSource(String);
+
+impl ThrottleSource {
+    pub fn of(ip: IpAddr) -> ThrottleSource {
+        ThrottleSource(throttle_source(ip))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// The delay before answering a failed login for a username with `failures_for_username`
 /// cross-source failures: none for 0, else `min(5 s, 250 ms × 2^(n-1))`.
 pub fn slow_delay(failures_for_username: u32) -> Duration {

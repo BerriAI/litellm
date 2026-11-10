@@ -1,0 +1,174 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH due AS (\n                     SELECT j.job_id FROM async_jobs j\n                      WHERE j.state IN ('running', 'cancelling', 'finalizing', 'timed_out')\n                        AND j.next_poll_at <= clock_timestamp()\n                        AND (j.poll_lease_until IS NULL OR j.poll_lease_until < clock_timestamp())\n                        AND EXISTS (SELECT 1 FROM billing_operations o WHERE o.id = j.operation_id)\n                      ORDER BY j.next_poll_at\n                      LIMIT $1\n                        FOR UPDATE OF j SKIP LOCKED),\n                   up AS (\n                     UPDATE async_jobs j\n                        SET poll_generation = j.poll_generation + 1, poll_owner = $2,\n                            poll_lease_until = clock_timestamp() + $3::bigint * interval '1 microsecond'\n                       FROM due WHERE j.job_id = due.job_id\n                   RETURNING j.job_id, j.internal_id, j.kind, j.operation_id, j.team_id,\n                             j.owner_user_id, j.owner_service_account_id, j.deployment_id, j.state,\n                             j.provider_status, j.provider_job_ref, j.next_poll_at,\n                             j.poll_generation, j.deadline_at, j.cancel_requested_at, j.last_error,\n                             j.created_at, j.finalized_at)\n                   SELECT up.job_id AS \"job_id!\", up.internal_id AS \"internal_id!\",\n                          up.kind AS \"kind!\", up.operation_id AS \"operation_id!\",\n                          up.team_id AS \"team_id!\", t.org_id AS \"org_id!\", up.owner_user_id,\n                          up.owner_service_account_id, r.key_id AS \"key_id!\",\n                          up.deployment_id AS \"deployment_id!\",\n                          r.state AS \"resource_state!\", r.metadata AS \"metadata!\", up.state AS \"state!\",\n                          up.provider_status, up.provider_job_ref,\n                          up.poll_generation AS \"poll_generation!\", up.last_error,\n                          (extract(epoch from up.next_poll_at) * 1000000)::bigint AS \"next_poll_us\",\n                          (extract(epoch from up.deadline_at) * 1000000)::bigint AS \"deadline_us!\",\n                          (extract(epoch from up.cancel_requested_at) * 1000000)::bigint\n                              AS \"cancel_requested_us\",\n                          (extract(epoch from up.created_at) * 1000000)::bigint AS \"created_us!\",\n                          (extract(epoch from up.finalized_at) * 1000000)::bigint AS \"finalized_us\",\n                          (extract(epoch from o.event_at) * 1000000)::bigint AS \"event_us!\",\n                          o.catalog_version_id AS \"catalog_version_id!\",\n                          o.overrides_revision AS \"overrides_revision!\", o.provider\n                     FROM up\n                     JOIN teams t ON t.id = up.team_id\n                     JOIN managed_resources r ON r.id = up.job_id\n                     JOIN billing_operations o ON o.id = up.operation_id\n                    ORDER BY up.next_poll_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_id!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "internal_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "operation_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "team_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "org_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "owner_user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 7,
+        "name": "owner_service_account_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 8,
+        "name": "key_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 9,
+        "name": "deployment_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 10,
+        "name": "resource_state!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 11,
+        "name": "metadata!",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 12,
+        "name": "state!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 13,
+        "name": "provider_status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 14,
+        "name": "provider_job_ref",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 15,
+        "name": "poll_generation!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 16,
+        "name": "last_error",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 17,
+        "name": "next_poll_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 18,
+        "name": "deadline_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 19,
+        "name": "cancel_requested_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 20,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 21,
+        "name": "finalized_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 22,
+        "name": "event_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 23,
+        "name": "catalog_version_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 24,
+        "name": "overrides_revision!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 25,
+        "name": "provider",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "bd5eb095871a0bd803c5aeff538276cca3cd221f176c31a8346a7a641a9c258f"
+}

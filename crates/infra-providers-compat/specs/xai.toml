@@ -60,7 +60,7 @@ supported = [
 
 [usage]
 source = "upstream"
-mapping = "openai_chat"
+mapping = "xai"
 
 [errors]
 retry_after_headers = ["retry-after"]

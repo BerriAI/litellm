@@ -322,6 +322,7 @@ async fn settle_with(
             release: Vec::new(),
             lease: Some(lease),
             items: vec![item],
+            effects: Vec::new(),
         })
         .await
         .unwrap();
@@ -456,6 +457,7 @@ fn unpriced(
         cost,
         evidence: None,
         meta: EventMeta::default(),
+        free_quota: None,
     }
 }
 
@@ -544,6 +546,7 @@ async fn settle_unpriced_calls(l: &Ledger, deployment: DeploymentId, count: u32)
             release: Vec::new(),
             lease: Some(lease),
             items,
+            effects: Vec::new(),
         })
         .await
         .unwrap();

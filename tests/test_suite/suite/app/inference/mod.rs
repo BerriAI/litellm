@@ -1,14 +1,23 @@
+mod attached;
+mod audio;
+mod bridged;
 mod continuation;
 mod controls;
 mod count_tokens;
 mod embeddings;
+pub(crate) mod gemini_native;
 mod hedge;
+pub(crate) mod images;
+mod interactions;
 mod metrics;
 mod mock_stream;
 mod p8_events;
+mod moderations;
 mod pipeline;
+mod rerank_ocr;
 mod services;
 mod session_summary;
+mod utils;
 
 pub(crate) mod rig;
 mod spans;

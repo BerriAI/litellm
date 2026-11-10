@@ -15,7 +15,7 @@ use litellm_domain::controls::rules::{ControlField, ControlRule};
 use litellm_domain::controls::{ControlError, RequestControls, check_controls, parse_controls};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId, ResponseId};
 use litellm_domain::money::Money;
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::ResourceRef;
@@ -25,7 +25,9 @@ use litellm_domain::usage::event::TraceRef;
 use litellm_ports::billing::OperationKey;
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::plugin::{CallContextView, PrincipalSummary, RejectDetail, ResponseView};
-use litellm_ports::provider::{DeploymentView, FrozenRequest, ProviderId, upstream_model_of};
+use litellm_ports::provider::{
+    ClientHeaders, DeploymentView, FrozenRequest, ProviderId, upstream_model_of,
+};
 use litellm_ports::telemetry::{
     RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface, TenantDims, TokenDirections,
 };
@@ -34,13 +36,17 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use super::attached::AttachedPlan;
+use super::attempt::Produced;
 use super::continuity::unwrap_request;
 use super::controls::{
     CallPolicy, bypass, cache_controls, call_policy, control_context, keyed_controls,
 };
 use super::services::PipelineServices;
-use super::settle::{OwnedPricing, llm_detail, settle_with_retries, tokens_of};
-use super::{CallEndpoint, CallResponse, Inbound, ResponseBody, ResponseHeaders};
+use super::settle::{Admitted, OwnedPricing, llm_detail, settle_with_retries, tokens_of};
+use super::{
+    CallEndpoint, CallResponse, Inbound, Prepared, PreparedMeta, ResponseBody, ResponseHeaders,
+};
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp, Ticket};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::settle_item_mock;
@@ -50,8 +56,18 @@ use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::plugins::PluginChain;
+use crate::resources::ResourceRefSet;
+use crate::responses::background::{BackgroundRun, Close, Stop, close_generating};
 use crate::router::{RoutingControls, group_deployments, group_row};
+use litellm_domain::responses::background::is_generating;
 use litellm_ports::billing::EventMeta;
+
+/// Where a call's request comes from: the JSON the client sent, or a request the edge built
+/// itself (a multipart upload).
+pub(super) enum Source<R> {
+    Json(Value),
+    Typed(R),
+}
 
 /// The request-level fallback lists, resolved to group ids.
 #[derive(Debug, Clone, Default)]
@@ -66,6 +82,7 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) principal: Arc<Principal>,
     pub(super) request_id: RequestId,
     pub(super) controls: RequestControls,
+    pub(super) client_headers: ClientHeaders,
     pub(super) policy: CallPolicy,
     pub(super) requested: ResolvedModel,
     pub(super) requested_name: String,
@@ -81,9 +98,13 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) continuity: Option<ContinuityDomain>,
     pub(super) identities: RequestIdentities,
     pub(super) routing: RoutingControls,
+    /// The managed resources the request references; every attempt routes against them.
+    pub(super) resources: ResourceRefSet,
     pub(super) dropped: Vec<String>,
     pub(super) bound: UpperBound,
     pub(super) unboundable: Option<Unboundable>,
+    /// The attached operations the request triggers (§8.18.8).
+    pub(super) attached: AttachedPlan,
     /// The `Capability` controls the request used, for the usage event (§8.4.1.4).
     pub(super) controls_used: Vec<String>,
     pub(super) cancel: CancellationToken,
@@ -101,6 +122,8 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) view: Arc<CallContextView>,
     /// What a failed call had already been billed for, for the request metrics.
     pub(super) spent: Arc<Mutex<Spent>>,
+    /// The stored-resource state of an endpoint that keeps one (§8.15).
+    pub(super) meta: Option<PreparedMeta>,
 }
 
 /// Tokens and cost of the parts of a fan-out that were billed although the call failed.
@@ -128,6 +151,7 @@ pub(super) struct Observed {
 
 pub struct CallPipeline<E: CallEndpoint, A: ApiAuthentication> {
     pub(super) svc: Arc<PipelineServices<A>>,
+    pub(super) shape: AdmissionShape,
     marker: PhantomData<fn() -> E>,
 }
 
@@ -197,8 +221,15 @@ pub(super) fn tenant_dims(principal: &Principal, tags: &[String]) -> TenantDims 
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     pub fn new(svc: Arc<PipelineServices<A>>) -> CallPipeline<E, A> {
+        CallPipeline::with_shape(svc, AdmissionShape::CALL)
+    }
+
+    /// A pipeline whose calls are counted as `shape` (a turn of a session whose request and permit
+    /// the session holds counts only its tokens).
+    pub fn with_shape(svc: Arc<PipelineServices<A>>, shape: AdmissionShape) -> CallPipeline<E, A> {
         CallPipeline {
             svc,
+            shape,
             marker: PhantomData,
         }
     }
@@ -207,11 +238,29 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// upstream call starts abandons it; once dispatched, the call is carried to its settlement
     /// whatever the client does (§8.4: the upstream bills the full generation).
     pub async fn run(&self, inbound: Inbound) -> Result<CallResponse<E>, AppError> {
+        self.run_source(inbound, None).await
+    }
+
+    /// [`CallPipeline::run`] for a request the edge already holds as a typed value (a multipart
+    /// upload, whose bytes have no JSON form). The inbound body carries only the controls.
+    pub async fn run_staged(
+        &self,
+        inbound: Inbound,
+        request: E::Req,
+    ) -> Result<CallResponse<E>, AppError> {
+        self.run_source(inbound, Some(request)).await
+    }
+
+    async fn run_source(
+        &self,
+        inbound: Inbound,
+        staged: Option<E::Req>,
+    ) -> Result<CallResponse<E>, AppError> {
         let started = Instant::now();
         let span = tracing::info_span!("request", request_id = %inbound.request_id);
         let mut seen = Observed::default();
         let result = self
-            .execute(inbound, started, &mut seen)
+            .execute(inbound, staged, started, &mut seen)
             .instrument(span)
             .await;
         self.record(&seen, &result, started);
@@ -272,6 +321,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     async fn execute(
         &self,
         inbound: Inbound,
+        staged: Option<E::Req>,
         started: Instant,
         seen: &mut Observed,
     ) -> Result<CallResponse<E>, AppError> {
@@ -281,22 +331,33 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
             .await?;
         let (mut body, controls) = self.parse_body(&inbound)?;
-        svc.admission.gate(&principal, AdmissionShape::CALL).await?;
-        let provenance = unwrap_request(&*svc.sealer, principal.team, &mut body);
+        svc.admission.gate(&principal, self.shape).await?;
+        let (source, domain, invalid_values) = match staged {
+            Some(request) => (Source::Typed(request), None, 0),
+            None => {
+                let provenance = unwrap_request(&*svc.sealer, principal.team, &mut body);
+                (Source::Json(body), provenance.domain, provenance.invalid)
+            }
+        };
         let (frozen, row) = self
             .freeze(
-                &inbound,
+                (
+                    inbound.request_id,
+                    &inbound.cancel,
+                    inbound.client_headers(),
+                    inbound.trace,
+                ),
                 started,
                 principal,
-                body,
+                source,
                 controls,
-                provenance.domain,
+                domain,
             )
             .await?;
         seen.labels = Some(self.labels(&row, "none"));
         seen.tenant = tenant_dims(&frozen.principal, &frozen.controls.tags);
         seen.spent = Arc::clone(&frozen.spent);
-        (0..provenance.invalid).for_each(|_| {
+        (0..invalid_values).for_each(|_| {
             svc.metrics
                 .routing(&self.labels(&row, "none"), RoutingEvent::ProvenanceInvalid);
         });
@@ -304,6 +365,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 
     fn parse_body(&self, inbound: &Inbound) -> Result<(Value, RequestControls), AppError> {
+        if E::STRICT_BODY {
+            super::media_gate::unique_keys(&inbound.body)
+                .map_err(|reason| AppError::InvalidRequest { reason })?;
+        }
         let mut body: Value = serde_json::from_slice(&inbound.body)
             .map_err(|_| invalid("the request body is not valid JSON"))?;
         let object = body
@@ -332,19 +397,22 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
 
     /// Steps 2: resolve the model, judge the controls, run the `pre_call` plugins and freeze the
     /// request and its bound (§4.2, §8.4).
-    async fn freeze(
+    pub(super) async fn freeze(
         &self,
-        inbound: &Inbound,
+        origin: (RequestId, &CancellationToken, ClientHeaders, Option<TraceRef>),
         started: Instant,
         principal: Arc<Principal>,
-        body: Value,
+        source: Source<E::Req>,
         controls: RequestControls,
         continuity: Option<ContinuityDomain>,
     ) -> Result<(Frozen<E>, ModelGroupRow), AppError> {
         let svc = &*self.svc;
         let snapshot = svc.snapshot.load();
-        let mut req: E::Req = serde_json::from_value(body)
-            .map_err(|_| invalid("the request does not match the endpoint's schema"))?;
+        let mut req: E::Req = match source {
+            Source::Json(body) => serde_json::from_value(body)
+                .map_err(|_| invalid("the request does not match the endpoint's schema"))?,
+            Source::Typed(request) => request,
+        };
         E::check(&req, &svc.cfg).map_err(|reason| AppError::InvalidRequest { reason })?;
         let requested = match resolve_requested_model(&snapshot, &principal, E::model(&req)) {
             Resolution::Resolved(resolved) => resolved,
@@ -365,6 +433,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .run_pre_call(&principal, &row, &mut req, &controls)
             .await?;
         let dropped = drop_params(&mut req, &controls)?;
+        let Prepared {
+            req: prepared,
+            meta,
+            continuity: replayed,
+            needs,
+            resources,
+        } = E::prepare(svc, &principal, row.id, req).await?;
+        req = prepared;
+        let continuity = continuity.or(replayed);
         let price = price_version(&snapshot)?;
         let rows = group_deployments(&snapshot, &principal, row.id);
         let max_output = if E::GENERATES {
@@ -393,26 +470,34 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         );
         let policy = call_policy(&settings, &controls);
         let deadline = started + Duration::from_millis(policy.budget_ms);
+        let attached = self
+            .freeze_attached(&principal, requested.group, &value)
+            .await?;
         let frozen = Frozen {
+            attached,
             spent: Arc::default(),
-            request_id: inbound.request_id,
+            meta,
+            client_headers: origin.2,
+            request_id: origin.0,
             identities: identities::<E>(&req, &controls),
             routing: RoutingControls {
                 deployment_id: controls.deployment_id,
+                needs,
             },
+            resources,
             requested_name: row.name.clone(),
             input: InputTokens {
                 uncached: input,
                 cache_read: 0,
             },
-            cancel: inbound.cancel.clone(),
+            cancel: origin.1.clone(),
             started,
             received: svc
                 .clock
                 .now()
                 .checked_sub(started.elapsed())
                 .unwrap_or_else(|_| svc.clock.now()),
-            trace: inbound.trace,
+            trace: origin.3,
             streaming: E::stream(&req),
             client_usage: E::requested_usage(&req),
             keepalive: controls.keepalive_seconds,
@@ -546,7 +631,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
 
     /// The input tokens of the request, counted with the configured public tokenizer (an upper
     /// bound for any deployment's own count); the request's byte length without one.
-    async fn estimate_input(&self, req: &E::Req) -> u64 {
+    pub(super) async fn estimate_input(&self, req: &E::Req) -> u64 {
         self.count_text(E::estimate_text(req)).await
     }
 
@@ -562,29 +647,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// The tokens of each of `texts`, counted on one blocking thread; a text that cannot be
     /// counted counts its byte length.
     pub(super) async fn count_each(&self, texts: Vec<String>) -> Vec<u64> {
-        let lengths: Vec<u64> = texts
-            .iter()
-            .map(|text| u64::try_from(text.len()).unwrap_or(u64::MAX))
-            .collect();
-        let Some(tokenizer) = self.svc.tokenizers.get(self.svc.cfg.estimate_tokenizer) else {
-            return lengths;
-        };
-        let tokenizer = Arc::clone(tokenizer);
-        let counted = tokio::task::spawn_blocking(move || {
-            texts
-                .iter()
-                .map(|text| tokenizer.count(text).ok())
-                .collect::<Vec<_>>()
-        })
-        .await;
-        match counted {
-            Ok(counts) => counts
-                .into_iter()
-                .zip(lengths)
-                .map(|(count, length)| count.unwrap_or(length))
-                .collect(),
-            Err(_) => lengths,
-        }
+        count_texts(&self.svc, texts).await
     }
 
     /// The largest bound over the group's deployments (the router picks one later). A
@@ -650,8 +713,39 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 }
 
+/// The tokens of each of `texts` under the configured public tokenizer, counted on one blocking
+/// thread; a text that cannot be counted counts its byte length.
+pub(super) async fn count_texts<A: ApiAuthentication>(
+    svc: &PipelineServices<A>,
+    texts: Vec<String>,
+) -> Vec<u64> {
+    let lengths: Vec<u64> = texts
+        .iter()
+        .map(|text| u64::try_from(text.len()).unwrap_or(u64::MAX))
+        .collect();
+    let Some(tokenizer) = svc.tokenizers.get(svc.cfg.estimate_tokenizer) else {
+        return lengths;
+    };
+    let tokenizer = Arc::clone(tokenizer);
+    let counted = tokio::task::spawn_blocking(move || {
+        texts
+            .iter()
+            .map(|text| tokenizer.count(text).ok())
+            .collect::<Vec<_>>()
+    })
+    .await;
+    match counted {
+        Ok(counts) => counts
+            .into_iter()
+            .zip(lengths)
+            .map(|(count, length)| count.unwrap_or(length))
+            .collect(),
+        Err(_) => lengths,
+    }
+}
+
 /// The URL a call to `row` is made against: the base URL, or the Service URL of a K8s endpoint.
-pub(super) fn deployment_url(row: &DeploymentRow) -> Option<url::Url> {
+pub(crate) fn deployment_url(row: &DeploymentRow) -> Option<url::Url> {
     match &row.endpoint {
         litellm_domain::router::policy::Endpoint::Url { base_url } => Some(base_url.clone()),
         litellm_domain::router::policy::Endpoint::K8sService(service) => service.service_url().ok(),
@@ -665,7 +759,7 @@ pub(super) struct Bound {
     pub(super) unboundable: Option<Unboundable>,
 }
 
-pub(super) fn zero_bound(price: PriceVersion) -> UpperBound {
+pub(crate) fn zero_bound(price: PriceVersion) -> UpperBound {
     UpperBound {
         amount: Money::ZERO,
         units: BTreeMap::new(),
@@ -675,7 +769,7 @@ pub(super) fn zero_bound(price: PriceVersion) -> UpperBound {
 
 /// The price version the call is priced under: the snapshot's active catalog and its newest
 /// price-override revision.
-fn price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppError> {
+pub(crate) fn price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppError> {
     let catalog = snapshot
         .global
         .active_catalog
@@ -827,15 +921,34 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             (f.bound.clone(), f.unboundable),
         );
         let plan = self.with_parts(&f, &f.requested, None, plan).await?;
+        let plan = self.with_attached(&f, plan, 0);
         let excluded = BTreeSet::new();
         let route_request = self.route_request(&f, &f.requested, &excluded);
         let (ticket, affinity) = tokio::join!(
             svc.admission
-                .admit(&f.principal, AdmissionShape::CALL, plan)
+                .admit(&f.principal, self.shape, plan)
                 .instrument(tracing::info_span!("admission")),
             svc.router.affinity_lookup(&route_request)
         );
-        let ticket = ticket?;
+        let (f, ticket) = self.run_pre_phase(f, ticket?).await?;
+        self.serve_admitted(f, row, ticket, affinity, seen).await
+    }
+
+    /// Steps 5b to 10 of a call whose operations are admitted and whose pre-call operations ran.
+    async fn serve_admitted(
+        &self,
+        f: Frozen<E>,
+        row: &ModelGroupRow,
+        ticket: Ticket,
+        affinity: Option<DeploymentId>,
+        seen: &mut Observed,
+    ) -> Result<CallResponse<E>, AppError> {
+        if f.meta
+            .as_ref()
+            .is_some_and(|meta| meta.background.is_some())
+        {
+            return self.serve_background(f, row, ticket, affinity).await;
+        }
         if f.streaming {
             if let Some(mock) = f.controls.mock.clone() {
                 return self.serve_mock_stream(f, row, ticket, mock, seen).await;
@@ -862,6 +975,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         (bound, unboundable): (UpperBound, Option<Unboundable>),
     ) -> CallPlan {
         CallPlan {
+            admit_effects: f
+                .meta
+                .iter()
+                .flat_map(|meta| E::admit_effects(meta, key.attempt_index))
+                .collect(),
             served_group: group,
             deployment: deployment.map(|d| d.id),
             provider: deployment.map(|d| d.provider.clone()),
@@ -951,7 +1069,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         &self,
         f: &Frozen<E>,
         row: &ModelGroupRow,
-        ticket: Ticket,
+        mut ticket: Ticket,
         seen: &mut Observed,
     ) -> Result<Cached<E>, AppError> {
         let svc = &*self.svc;
@@ -992,6 +1110,22 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(error);
             }
         };
+        let produced = Admitted::of(&ticket, &first_key(f)).map(|admitted| Produced {
+            op: admitted.op,
+            deployment: Some(entry.provenance.deployment),
+            usage: &entry.usage,
+        });
+        let response = match produced {
+            Ok(produced) => self.seal(f, response, None, &mut ticket, produced).await,
+            Err(error) => Err(error),
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
+        };
         let item = match Self::cache_hit_item(f, &ticket, &entry, &provider) {
             Ok(item) => item,
             Err(error) => {
@@ -1025,7 +1159,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         &self,
         f: Frozen<E>,
         row: &ModelGroupRow,
-        ticket: Ticket,
+        mut ticket: Ticket,
         mock: litellm_domain::controls::MockControls,
         seen: &mut Observed,
     ) -> Result<CallResponse<E>, AppError> {
@@ -1040,6 +1174,23 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let response = E::mock_response(&f.req, E::model(&f.req), &mock, &id, created)
             .map_err(|_| AppError::Internal("mock response"))?;
         let response = match self.after_upstream(&f, response, &ticket).await {
+            Ok(response) => response,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
+        };
+        let none = Usage::default();
+        let produced = Admitted::of(&ticket, &first_key(&f)).map(|admitted| Produced {
+            op: admitted.op,
+            deployment: Some(deployment.id),
+            usage: &none,
+        });
+        let response = match produced {
+            Ok(produced) => self.seal(&f, response, None, &mut ticket, produced).await,
+            Err(error) => Err(error),
+        };
+        let response = match response {
             Ok(response) => response,
             Err(error) => {
                 svc.admission.abandon(ticket).await;
@@ -1246,5 +1397,130 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             error: None,
             payload: None,
         }
+    }
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// A request that runs in the background (§8.18.4.1), admitted with its `queued` row: the
+    /// client is answered with the queued resource at once, and a task of this instance carries
+    /// the call, whatever the client does, to a settlement.
+    pub(super) async fn serve_background(
+        &self,
+        f: Frozen<E>,
+        row: &ModelGroupRow,
+        ticket: Ticket,
+        affinity: Option<DeploymentId>,
+    ) -> Result<CallResponse<E>, AppError> {
+        let queued = f.meta.as_ref().and_then(|meta| E::queued(&f.req, meta));
+        let run = f.meta.as_ref().and_then(|meta| meta.background.clone());
+        let (Some(queued), Some(run)) = (queued, run) else {
+            self.svc.admission.abandon(ticket).await;
+            return Err(AppError::Internal("a background call has no run"));
+        };
+        let headers = self.headers(&f, f.requested.group, None, false, &ticket, row);
+        let pipeline = CallPipeline::<E, A>::new(Arc::clone(&self.svc));
+        let row = row.clone();
+        self.svc.tasks.spawn(
+            async move { pipeline.run_background(f, row, ticket, affinity, run).await }
+                .instrument(tracing::Span::current()),
+        );
+        Ok(CallResponse {
+            status: 200,
+            headers,
+            body: ResponseBody::Complete(queued),
+        })
+    }
+
+    /// Steps 6 to 9 of a background call as a stream (the client is not waiting for it): the
+    /// events are recorded as they come, and a call that ends without a settled resource ends the
+    /// row by what stopped it.
+    async fn run_background(
+        &self,
+        mut f: Frozen<E>,
+        row: ModelGroupRow,
+        ticket: Ticket,
+        affinity: Option<DeploymentId>,
+        run: BackgroundRun,
+    ) {
+        let svc = &*self.svc;
+        let (id, team) = (run.queued.id, run.queued.team);
+        let request_id = f.request_id;
+        f.cancel = run.registration.execution().token();
+        f.keepalive = None;
+        let recorder = svc.responses.recorder(team, id);
+        let mut seen = Observed::default();
+        let served = match f.controls.mock.clone() {
+            Some(mock) => {
+                self.serve_mock_stream(f, &row, ticket, mock, &mut seen)
+                    .await
+            }
+            None => {
+                self.serve_upstream(f, &row, ticket, affinity, &mut seen)
+                    .await
+            }
+        };
+        let failure = match served {
+            Ok(CallResponse {
+                body: ResponseBody::Stream(frames),
+                ..
+            }) => {
+                recorder.record(frames).await;
+                None
+            }
+            Ok(_) => Some(Close::Failed {
+                code: "gateway_error".to_owned(),
+                message: "the background call produced no stream".to_owned(),
+            }),
+            Err(error) => {
+                tracing::error!(
+                    event = "background_call_failed",
+                    response = %id,
+                    request = %request_id,
+                    %error
+                );
+                Some(failed_close(&error))
+            }
+        };
+        self.end_unsettled(id, run.registration.execution().stop(), failure)
+            .await;
+    }
+
+    /// Ends the row of a background call that is still generating after its execution stopped: by
+    /// the stop that ended it, otherwise by the failure the call ended with.
+    async fn end_unsettled(&self, id: ResponseId, stop: Option<Stop>, failure: Option<Close>) {
+        let responses = &self.svc.responses;
+        let row = match responses.store.get(&id).await {
+            Ok(Some(row)) if is_generating(row.status) => row,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::error!(event = "background_end_unreadable", response = %id, %error);
+                return;
+            }
+        };
+        let how = stop
+            .map(Close::Stopped)
+            .or(failure)
+            .unwrap_or(Close::Failed {
+                code: "gateway_error".to_owned(),
+                message: "the background call ended without a response".to_owned(),
+            });
+        if let Err(error) =
+            close_generating(&*responses.store, &row, how, responses.cfg.background.page).await
+        {
+            tracing::error!(event = "background_end_failed", response = %id, %error);
+        }
+    }
+}
+
+/// How a background call that failed before it could settle a response ends its row.
+fn failed_close(error: &AppError) -> Close {
+    let code = match error {
+        AppError::Upstream(_) => "upstream_error",
+        AppError::Admission(_) | AppError::Routing(_) => "gateway_unavailable",
+        _ => "gateway_error",
+    };
+    Close::Failed {
+        code: code.to_owned(),
+        message: error.client_message(),
     }
 }

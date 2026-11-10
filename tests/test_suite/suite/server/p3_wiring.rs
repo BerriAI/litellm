@@ -32,13 +32,26 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use ulid::Ulid;
 
+mod cloud_credentials;
+
 use super::config::check_config;
 use super::{Fixture, STARTUP, is_step, set, str_field};
 
 const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
 const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
-const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
+pub(crate) const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
+const NATIVE_PROVIDERS: [&str; 9] = [
+    "ollama",
+    "anthropic",
+    "openai",
+    "azure",
+    "gemini",
+    "vertex_ai",
+    "bedrock",
+    "azure_ai",
+    "cohere",
+];
 const COMPLETION: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"mistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
 const REQUEST_BODY: &str =
     r#"{"model":"chat-main","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#;
@@ -62,12 +75,12 @@ pub(crate) fn test_key() -> String {
 
 struct Answering {
     seen: Mutex<Vec<HeaderMap>>,
-    delay: Duration,
+    pub(crate) delay: Duration,
 }
 
 /// A local OpenAI-compatible endpoint: it records the headers of every call, then answers after
 /// `delay`.
-struct Upstream {
+pub(crate) struct Upstream {
     base: String,
     answering: Arc<Answering>,
     task: JoinHandle<()>,
@@ -112,7 +125,7 @@ impl Upstream {
             .clone()
     }
 
-    async fn wait_for_calls(&self, calls: usize) {
+    pub(crate) async fn wait_for_calls(&self, calls: usize) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while self.headers().len() < calls {
             assert!(
@@ -243,16 +256,16 @@ credential = "mistral-main"
 /// endpoint at `upstream_base`.
 pub(crate) struct Gateway {
     fx: Fixture,
-    ids: FixtureIds,
+    pub(crate) ids: FixtureIds,
     key: String,
-    server: ServerProcess,
-    pool: PgPool,
+    pub(crate) server: ServerProcess,
+    pub(crate) pool: PgPool,
 }
 
 /// A [`Gateway`] in front of a local [`Upstream`].
-struct Live {
-    gateway: Gateway,
-    upstream: Upstream,
+pub(crate) struct Live {
+    pub(crate) gateway: Gateway,
+    pub(crate) upstream: Upstream,
 }
 
 impl std::ops::Deref for Live {
@@ -270,10 +283,10 @@ impl std::ops::DerefMut for Live {
 }
 
 /// What differs between the tests of a [`Live`] server.
-struct Setup {
-    delay: Duration,
-    rpm: Option<u64>,
-    tune: fn(&mut toml::Table),
+pub(crate) struct Setup {
+    pub(crate) delay: Duration,
+    pub(crate) rpm: Option<u64>,
+    pub(crate) tune: fn(&mut toml::Table),
 }
 
 impl Default for Setup {
@@ -287,7 +300,7 @@ impl Default for Setup {
 }
 
 impl Live {
-    async fn open(case: &str, setup: Setup) -> Live {
+    pub(crate) async fn open(case: &str, setup: Setup) -> Live {
         let upstream = Upstream::start(setup.delay).await;
         let gateway = Gateway::open(case, &upstream.base, setup.rpm, setup.tune).await;
         Live { gateway, upstream }
@@ -322,18 +335,37 @@ impl Gateway {
         policy: Option<LimitPolicy>,
         tune: fn(&mut toml::Table),
     ) -> Gateway {
-        Gateway::open_configured(case, upstream_base, upstream_model, policy, |_, config| {
-            tune(config)
-        })
-        .await
+        let seed = seed_text(upstream_base, upstream_model);
+        Gateway::open_seeded(case, &seed, policy, tune).await
     }
 
-    /// [`Gateway::open_with_policy`] where `configure` also sees the ids of the organization,
-    /// team, user and key, which exist before the server starts.
+    /// Starts a server over a fresh database seeded with `seed`, which must define the group
+    /// `chat-main`.
+    pub(crate) async fn open_seeded(
+        case: &str,
+        seed_text: &str,
+        policy: Option<LimitPolicy>,
+        tune: fn(&mut toml::Table),
+    ) -> Gateway {
+        Gateway::open_seeded_configured(case, seed_text, policy, |_, config| tune(config)).await
+    }
+
+    /// [`Gateway::open_seeded`] where `configure` also sees the ids of the organization, team,
+    /// user and key, which exist before the server starts.
     pub(crate) async fn open_configured(
         case: &str,
         upstream_base: &str,
         upstream_model: &str,
+        policy: Option<LimitPolicy>,
+        configure: impl FnOnce(&FixtureIds, &mut toml::Table),
+    ) -> Gateway {
+        let seed = seed_text(upstream_base, upstream_model);
+        Gateway::open_seeded_configured(case, &seed, policy, configure).await
+    }
+
+    pub(crate) async fn open_seeded_configured(
+        case: &str,
+        seed_text: &str,
         policy: Option<LimitPolicy>,
         configure: impl FnOnce(&FixtureIds, &mut toml::Table),
     ) -> Gateway {
@@ -354,7 +386,7 @@ impl Gateway {
             .unwrap();
         }
         let seed = dist_dir(&format!("{case}_seed")).unwrap().join("seed.toml");
-        std::fs::write(&seed, seed_text(upstream_base, upstream_model)).unwrap();
+        std::fs::write(&seed, seed_text).unwrap();
         let mut config = fx.config();
         set(&mut config, "seed.path", text(seed.to_str().unwrap()));
         set(
@@ -503,7 +535,7 @@ impl Gateway {
         format!("Bearer {}", self.key)
     }
 
-    async fn chat(&self) -> Reply {
+    pub(crate) async fn chat(&self) -> Reply {
         send(
             self.server.port(),
             &post_request(CHAT, Some(&self.key), &[], REQUEST_BODY),
@@ -588,8 +620,8 @@ async fn inference_request_is_served_through_the_real_serve_path() {
     assert_eq!(ready["fields"]["capability_source"], true);
     assert_eq!(
         ready["fields"]["providers"],
-        litellm_infra_providers_compat::BUILTIN_SPECS.len() + 1,
-        "the built-in specs and the native ollama adapter"
+        litellm_infra_providers_compat::quirks::builtin_registry().len() + NATIVE_PROVIDERS.len(),
+        "the compat specs and the native adapters"
     );
 }
 
@@ -1164,6 +1196,21 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             toml::Value::Integer(100),
             "estimate_margin_permille",
         ),
+        (
+            "providers.anthropic.betas",
+            toml::Value::Array(vec![text("web-search-2025-03-05,other")]),
+            "must be lowercase",
+        ),
+        (
+            "providers.anthropic.betas",
+            toml::Value::Array(vec![text("")]),
+            "must be lowercase",
+        ),
+        (
+            "providers.anthropic.unknown",
+            toml::Value::Boolean(true),
+            "unknown",
+        ),
         ("http.record.dir", text("/tmp/recordings"), "not wired"),
         (
             "http.egress.allow_private_cidrs",
@@ -1303,6 +1350,14 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             config,
             "cost_bound.estimate_margin_permille",
             toml::Value::Integer(1000),
+        );
+        set(
+            config,
+            "providers.anthropic.betas",
+            toml::Value::Array(vec![
+                text("web-search-2025-03-05"),
+                text("context-management-2025-06-27"),
+            ]),
         );
         set(
             config,

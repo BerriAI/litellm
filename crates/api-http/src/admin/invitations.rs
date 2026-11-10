@@ -1,0 +1,149 @@
+//! `/admin/v1/invitations` (design §8.11.1, §8.23.23; plan Task 29, E-T27-2, E-T27-3): create,
+//! list, update and revoke invitations. The claim link reaches the invited address only; no reply
+//! here carries a token or a link.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Path, RawQuery, Request, State};
+use axum::response::Response;
+use axum::routing::get;
+use jiff::Timestamp;
+use litellm_app::identity::onboarding::{InvitationAdminFlows, InvitationRow, InviteRequest};
+use litellm_domain::authz::Role;
+use litellm_domain::ids::{InvitationId, OrgId, TeamId};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::error::AdminError;
+use super::extract::{AdminAuthority, AdminCaller, Group, Page, json_body};
+use super::{created, no_content, parsed, path_id, query_param};
+use crate::session::PublicEdge;
+
+/// Whether `POST /admin/v1/invitations` is mounted. An invitation link may only reach the invited
+/// address, so creation stays unmounted until a mail channel delivers it (E-T27-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvitationCreation {
+    Mounted,
+    Withheld,
+}
+
+pub fn router<Au, In>(
+    auth: Au,
+    service: Arc<In>,
+    edge: PublicEdge,
+    creation: InvitationCreation,
+) -> Router
+where
+    Au: AdminAuthority,
+    In: InvitationAdminFlows,
+{
+    let collection = match creation {
+        InvitationCreation::Mounted => get(list::<Au, In>).post(create::<Au, In>),
+        InvitationCreation::Withheld => get(list::<Au, In>),
+    };
+    Router::new()
+        .route("/admin/v1/invitations", collection)
+        .route(
+            "/admin/v1/invitations/{id}",
+            axum::routing::patch(update::<Au, In>).delete(revoke::<Au, In>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+fn invitation_json(row: &InvitationRow) -> Value {
+    json!({
+        "id": row.id,
+        "org_id": row.org,
+        "team_id": row.team,
+        "email": row.email,
+        "role": row.role.name(),
+        "expires_at": row.expires_at.to_string(),
+        "accepted_at": row.accepted_at.map(|at| at.to_string()),
+        "revoked_at": row.revoked_at.map(|at| at.to_string()),
+        "created_by": row.created_by,
+        "created_at": row.created_at.to_string(),
+    })
+}
+
+async fn list<Au: AdminAuthority, In: InvitationAdminFlows>(
+    State(st): State<Group<Au, In>>,
+    caller: AdminCaller,
+    page: Page,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    let org: OrgId = query_param(&query, "org_id")?
+        .ok_or_else(|| AdminError::bad_request("`org_id` is required"))?;
+    let rows = st.service.list(&caller.actor, org).await?;
+    Ok(page.reply(rows, |row| row.id.to_string(), invitation_json))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InviteBody {
+    org_id: OrgId,
+    team_id: Option<TeamId>,
+    email: String,
+    role: String,
+}
+
+async fn create<Au: AdminAuthority, In: InvitationAdminFlows>(
+    State(st): State<Group<Au, In>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: InviteBody = json_body(&parts.headers, body).await?;
+    let request = InviteRequest {
+        org: body.org_id,
+        team: body.team_id,
+        email: body.email,
+        role: parsed(&body.role, "role")?,
+    };
+    let invitation = st.service.invite(&caller.actor, request).await?;
+    Ok(created(&json!({
+        "id": invitation.invitation,
+        "org_id": invitation.org,
+        "team_id": invitation.team,
+        "role": invitation.role.name(),
+        "email": invitation.email,
+        "expires_at": invitation.expires_at.to_string(),
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateBody {
+    expires_at: Timestamp,
+    role: String,
+}
+
+async fn update<Au: AdminAuthority, In: InvitationAdminFlows>(
+    State(st): State<Group<Au, In>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let id: InvitationId = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let body: UpdateBody = json_body(&parts.headers, body).await?;
+    let role: Role = parsed(&body.role, "role")?;
+    st.service
+        .update(&caller.actor, id, body.expires_at, role)
+        .await?;
+    Ok(no_content())
+}
+
+async fn revoke<Au: AdminAuthority, In: InvitationAdminFlows>(
+    State(st): State<Group<Au, In>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: InvitationId = path_id(&id)?;
+    st.service.revoke(&caller.actor, id).await?;
+    Ok(no_content())
+}

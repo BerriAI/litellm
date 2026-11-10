@@ -141,6 +141,15 @@ pub trait SecretResolver: Send + Sync {
     ) -> impl Future<Output = Result<SecretValue, SecretError>> + Send;
 }
 
+impl<T: SecretResolver> SecretResolver for std::sync::Arc<T> {
+    fn resolve(
+        &self,
+        r: &SecretRef,
+    ) -> impl Future<Output = Result<SecretValue, SecretError>> + Send {
+        (**self).resolve(r)
+    }
+}
+
 /// Why an envelope operation failed. No variant carries key material or plaintext.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EnvelopeError {
@@ -157,6 +166,47 @@ pub enum EnvelopeError {
     Decrypt,
     #[error("kek could not be resolved: {0}")]
     Resolve(SecretError),
+}
+
+/// What a subkey derived from a KEK is used for; each purpose yields an independent key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SubkeyPurpose {
+    SourceEncoding,
+    McpCursor,
+    BridgeEnvelope,
+    UiPluginToken,
+    Onboarding,
+}
+
+impl SubkeyPurpose {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::SourceEncoding => "source_encoding",
+            Self::McpCursor => "mcp_cursor",
+            Self::BridgeEnvelope => "bridge_envelope",
+            Self::UiPluginToken => "ui_plugin_token",
+            Self::Onboarding => "onboarding",
+        }
+    }
+}
+
+/// The subkeys of the KEKs a short-lived token may be sealed or opened with: the first entry
+/// belongs to the active KEK (tokens are sealed with it), the next to the rotation target when
+/// there is one (tokens sealed under either open).
+pub trait SubkeySource: Send + Sync {
+    fn subkeys(
+        &self,
+        purpose: SubkeyPurpose,
+    ) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>, EnvelopeError>;
+}
+
+impl<T: SubkeySource> SubkeySource for std::sync::Arc<T> {
+    fn subkeys(
+        &self,
+        purpose: SubkeyPurpose,
+    ) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>, EnvelopeError> {
+        (**self).subkeys(purpose)
+    }
 }
 
 /// Envelope encryption: each record is sealed under its own random data key (DEK), which is
@@ -233,6 +283,9 @@ pub enum TeamDekError {
     /// initialized); nothing was written (D42). The caller retries after its snapshot reloads.
     #[error("team data key is not wrapped by the active kek")]
     StaleKek,
+    /// The team is deleted (or its key was shredded): a deleted team gets no new data key.
+    #[error("team is deleted, no data key is created for it")]
+    TeamDeleted,
     #[error("team data key could not be created: {0}")]
     Envelope(#[from] EnvelopeError),
     #[error("database error: {0}")]
@@ -456,4 +509,51 @@ pub trait WrappedDekRepo: Send + Sync {
         new_kek: &KekId,
         new_wrapped: &[u8],
     ) -> impl Future<Output = Result<bool, DekRepoError>> + Send;
+}
+
+/// Why a team's data key was not destroyed in one pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShredBlock {
+    /// The team row is locked by a concurrent writer (a cascade, an admission, a resource
+    /// write); the next pass retries.
+    Busy,
+    /// The team is not deleted, so its data key is still in use.
+    TeamLive,
+    /// `reserved`, `dispatched`, `async_pending` or `uncertain` billing operations of the team.
+    OpenOperations(u64),
+    /// Managed resources of the team that are neither `deleted` nor `orphaned`.
+    ResourcesRemain(u64),
+}
+
+/// What one shred attempt did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShredOutcome {
+    /// The data key is destroyed and the effect completed, in one transaction.
+    Shredded,
+    /// The effect was completed by an earlier pass; nothing changed.
+    AlreadyDone,
+    Blocked(ShredBlock),
+}
+
+/// The deferred crypto-shred of the data keys of deleted teams (design §6.1, §8.16).
+pub trait DekShredRepo: Send + Sync {
+    /// Up to `limit` teams with a pending shred effect whose id is above `after`, in id order.
+    /// Fenced.
+    fn pending(
+        &self,
+        lease: &LeaderLease,
+        after: Option<TeamId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<TeamId>, DekRepoError>> + Send;
+
+    /// Destroys the data key of `team` and completes its effect in one transaction, when the
+    /// team is deleted, has no open billing operation and every managed resource of it is
+    /// `deleted` or `orphaned`. All of it is checked under the team row's `FOR UPDATE` lock, so
+    /// a concurrent writer of the team either committed before the check (and blocks the shred)
+    /// or waits for the shred and finds the team deleted. Irreversible. Fenced.
+    fn shred(
+        &self,
+        lease: &LeaderLease,
+        team: TeamId,
+    ) -> impl Future<Output = Result<ShredOutcome, DekRepoError>> + Send;
 }

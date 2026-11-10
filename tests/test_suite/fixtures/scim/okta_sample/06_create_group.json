@@ -1,0 +1,1 @@
+{"method": "POST", "path": "/Groups", "body": {"schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"], "displayName": "Everyone", "externalId": "00g1abcdEFGHijklMNOP", "members": []}, "status": 201, "expect": {"displayName": "Everyone"}}

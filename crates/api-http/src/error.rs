@@ -15,6 +15,7 @@ use litellm_app::bridge::BridgeError;
 use litellm_app::error::AppError;
 use litellm_app::guardrails::errors::{PipelineBlocked, details_field, guardrail_field};
 use litellm_app::guardrails::view::GuardrailProtocolUnsupported;
+use litellm_app::error::plugin_text;
 use litellm_app::plugins::PluginRejection;
 use litellm_app::router::RouterError;
 use litellm_domain::admission::headers::{RateLimitHeaders, v3_scope_name};
@@ -32,16 +33,8 @@ const CLIENT_CLOSED_REQUEST: StatusCode = match StatusCode::from_u16(499) {
     Ok(status) => status,
     Err(_) => StatusCode::BAD_REQUEST,
 };
-const INTERNAL_MESSAGE: &str = "internal error";
-const UNAVAILABLE_MESSAGE: &str = "the service is temporarily unavailable";
-const BACKLOG_MESSAGE: &str = "the service is temporarily unable to accept this request";
-const GUARDRAIL_UNAVAILABLE_MESSAGE: &str = "the guardrail check is temporarily unavailable";
-const MODIFICATION_FORBIDDEN_MESSAGE: &str =
-    "Your team does not have permission to modify guardrails.";
 const PLUGIN_CODE_MAX: usize = 64;
-const PLUGIN_MESSAGE_MAX: usize = 512;
 const PLUGIN_FALLBACK_CODE: &str = "plugin_rejected";
-const PLUGIN_FALLBACK_MESSAGE: &str = "the request was rejected by a plugin";
 
 /// Every code [`status_and_code`] can return. A plugin verdict that uses one of them is shown
 /// as `plugin_rejected`, so a plugin cannot pose as the gateway.
@@ -105,11 +98,21 @@ pub const RESERVED_CODES: &[&str] = &[
     "request_timeout",
     "rate_limiter_unavailable",
     "shutting_down",
+    "previous_response_not_found",
+    "previous_response_not_completed",
+    "batch_input_changed",
     "invalid_plan",
     "guardrail_unavailable",
     "guardrail_protocol_unsupported",
     "guardrail_modification_forbidden",
     "guardrail_pipeline_blocked",
+    "not_found",
+    "resource_not_ready",
+    "job_not_cancellable",
+    "background_requires_store",
+    "background_capacity",
+    "unsupported_file_type",
+    "conversation_not_supported",
 ];
 
 /// The error dialect of the endpoint that was called.
@@ -117,6 +120,7 @@ pub const RESERVED_CODES: &[&str] = &[
 pub enum ErrorProtocol {
     OpenAi,
     Anthropic,
+    Google,
 }
 
 /// The family of a status, which picks the `type` of each protocol.
@@ -173,6 +177,20 @@ impl Kind {
         }
     }
 
+    fn google(self) -> &'static str {
+        match self {
+            Kind::Authentication => "UNAUTHENTICATED",
+            Kind::Permission => "PERMISSION_DENIED",
+            Kind::NotFound => "NOT_FOUND",
+            Kind::Conflict => "ABORTED",
+            Kind::Billing | Kind::RateLimit => "RESOURCE_EXHAUSTED",
+            Kind::InvalidRequest | Kind::TooLarge => "INVALID_ARGUMENT",
+            Kind::Server => "INTERNAL",
+            Kind::Unavailable | Kind::Overloaded => "UNAVAILABLE",
+            Kind::Timeout => "DEADLINE_EXCEEDED",
+        }
+    }
+
     fn anthropic(self) -> &'static str {
         match self {
             Kind::Authentication => "authentication_error",
@@ -194,11 +212,22 @@ impl Kind {
 /// the variant by [`render`].
 pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
     match error {
-        AppError::Auth(e) => auth(e),
+        AppError::Auth(e) => auth_status_and_code(e),
         AppError::Control(_) => (StatusCode::BAD_REQUEST, "invalid_control"),
         AppError::InvalidRequest { .. } => (StatusCode::BAD_REQUEST, "invalid_request"),
         AppError::Admission(failure) => (admission_status(failure), failure.code()),
         AppError::ModelNotFound => (StatusCode::NOT_FOUND, "model_not_found"),
+        AppError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+        AppError::ResourceNotReady => (StatusCode::CONFLICT, "resource_not_ready"),
+        AppError::JobNotCancellable => (StatusCode::CONFLICT, "job_not_cancellable"),
+        AppError::BackgroundRequiresStore => (StatusCode::BAD_REQUEST, "background_requires_store"),
+        AppError::BackgroundCapacity => (StatusCode::TOO_MANY_REQUESTS, "background_capacity"),
+        AppError::UnsupportedMediaType => {
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_file_type")
+        }
+        AppError::ConversationNotSupported => {
+            (StatusCode::BAD_REQUEST, "conversation_not_supported")
+        }
         AppError::ModelUnavailable { .. } => (StatusCode::SERVICE_UNAVAILABLE, "model_unavailable"),
         AppError::Routing(e) => routing(e),
         AppError::Upstream(e) => upstream(e.class),
@@ -249,7 +278,9 @@ fn block_status(blocked: &GuardrailBlocked) -> u16 {
     }
 }
 
-fn auth(error: &AuthError) -> (StatusCode, &'static str) {
+/// The HTTP status and the error code of an authentication failure; the management envelope
+/// reads them from here too.
+pub(crate) fn auth_status_and_code(error: &AuthError) -> (StatusCode, &'static str) {
     match error {
         AuthError::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
         AuthError::Throttled { .. } => (StatusCode::TOO_MANY_REQUESTS, "auth_throttled"),
@@ -276,9 +307,11 @@ fn admission_status(failure: &AdmissionFailure) -> StatusCode {
         | AdmissionFailure::Forbidden
         | AdmissionFailure::EndUserCapacityExceeded
         | AdmissionFailure::EndUserAutoCreateDisabled => StatusCode::FORBIDDEN,
-        AdmissionFailure::TagNotAllowed { .. } | AdmissionFailure::PtuShareExceeded(_) => {
-            StatusCode::BAD_REQUEST
-        }
+        AdmissionFailure::TagNotAllowed { .. }
+        | AdmissionFailure::PtuShareExceeded(_)
+        | AdmissionFailure::PreviousResponseNotCompleted => StatusCode::BAD_REQUEST,
+        AdmissionFailure::PreviousResponseNotFound => StatusCode::NOT_FOUND,
+        AdmissionFailure::BatchInputChanged => StatusCode::CONFLICT,
         AdmissionFailure::BacklogBlocked(_)
         | AdmissionFailure::ConcurrencyUnavailable
         | AdmissionFailure::RateLimiterUnavailable
@@ -366,62 +399,12 @@ fn param(error: &AppError) -> Option<&str> {
         }
         AppError::Bridge(BridgeError::NGreaterThanOne) => Some("n"),
         AppError::Bridge(BridgeError::OutputCapRequired) => Some("max_tokens"),
+        AppError::Admission(
+            AdmissionFailure::PreviousResponseNotFound
+            | AdmissionFailure::PreviousResponseNotCompleted,
+        ) => Some("previous_response_id"),
         _ => None,
     }
-}
-
-/// The text a client may read. Variants that carry internal detail get a fixed sentence.
-fn message(error: &AppError) -> String {
-    match error {
-        AppError::Auth(e) => match e {
-            AuthError::Validation(_) => "invalid request".to_owned(),
-            AuthError::Persistence(_) => UNAVAILABLE_MESSAGE.to_owned(),
-            AuthError::Unauthenticated
-            | AuthError::Throttled { .. }
-            | AuthError::Forbidden
-            | AuthError::NotReady
-            | AuthError::Conflict
-            | AuthError::LicenseRequired { .. }
-            | AuthError::Unavailable
-            | AuthError::CsrfFailed => e.to_string(),
-        },
-        AppError::Admission(AdmissionFailure::InvalidPlan(_)) | AppError::Internal(_) => {
-            INTERNAL_MESSAGE.to_owned()
-        }
-        AppError::Admission(AdmissionFailure::BacklogBlocked(_)) => BACKLOG_MESSAGE.to_owned(),
-        AppError::ModelUnavailable { .. } => "the model is temporarily unavailable".to_owned(),
-        AppError::Upstream(e) => upstream_message(e.class).to_owned(),
-        AppError::Plugin(PluginRejection::Rejected { message, .. }) => plugin_message(message),
-        AppError::Plugin(PluginRejection::RequiresReauthorization { .. }) => {
-            "a plugin changed fields that require a new authorization".to_owned()
-        }
-        AppError::InvalidRequest { reason } => reason.clone(),
-        AppError::LimiterUnavailable => UNAVAILABLE_MESSAGE.to_owned(),
-        AppError::GuardrailBlocked(blocked) => blocked.public_reason(),
-        AppError::GuardrailPipelineBlocked(blocked) => blocked.message(),
-        AppError::GuardrailUnavailable { .. } => GUARDRAIL_UNAVAILABLE_MESSAGE.to_owned(),
-        AppError::GuardrailModificationForbidden => MODIFICATION_FORBIDDEN_MESSAGE.to_owned(),
-        AppError::GuardrailProtocolUnsupported(e) => e.to_string(),
-        AppError::Control(_)
-        | AppError::Admission(_)
-        | AppError::ModelNotFound
-        | AppError::Routing(_)
-        | AppError::PluginAborted
-        | AppError::SettlementUnavailable
-        | AppError::SettlementUncertain
-        | AppError::Cancelled
-        | AppError::Bridge(_)
-        | AppError::BridgeUnavailable { .. }
-        | AppError::PayloadTooLarge { .. }
-        | AppError::BodyTimeout
-        | AppError::EdgeRateLimited { .. }
-        | AppError::ShuttingDown => error.to_string(),
-    }
-}
-
-/// Plugin text is the plugin's own, so it is bounded and stripped of control characters.
-fn plugin_text(text: &str, max: usize) -> String {
-    text.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
 fn plugin_code(code: &str) -> String {
@@ -430,37 +413,6 @@ fn plugin_code(code: &str) -> String {
         PLUGIN_FALLBACK_CODE.to_owned()
     } else {
         code
-    }
-}
-
-fn plugin_message(message: &str) -> String {
-    let message = plugin_text(message, PLUGIN_MESSAGE_MAX);
-    if message.trim().is_empty() {
-        PLUGIN_FALLBACK_MESSAGE.to_owned()
-    } else {
-        message
-    }
-}
-
-fn upstream_message(class: UpstreamErrorClass) -> &'static str {
-    match class {
-        UpstreamErrorClass::RateLimited => "the upstream provider is rate limiting requests",
-        UpstreamErrorClass::Auth => "the gateway could not authenticate with the upstream provider",
-        UpstreamErrorClass::PaymentRequired => {
-            "the upstream provider refused the request for billing reasons"
-        }
-        UpstreamErrorClass::NotFound => {
-            "the upstream provider does not know the requested model or resource"
-        }
-        UpstreamErrorClass::Timeout => "the upstream provider did not answer in time",
-        UpstreamErrorClass::ContextWindow => "the request exceeds the context window of the model",
-        UpstreamErrorClass::ContentPolicy => {
-            "the request was refused by the content policy of the upstream provider"
-        }
-        UpstreamErrorClass::BadRequest => "the upstream provider rejected the request",
-        UpstreamErrorClass::Server => "the upstream provider failed to process the request",
-        UpstreamErrorClass::Overloaded => "the upstream provider is overloaded",
-        UpstreamErrorClass::Connection => "the upstream provider could not be reached",
     }
 }
 
@@ -504,6 +456,14 @@ fn guardrail_block_body(
                 "guardrail": guardrail_field(blocked),
             },
         }),
+        ErrorProtocol::Google => json!({
+            "error": {
+                "code": status.as_u16(),
+                "message": message,
+                "status": Kind::of_status(status).google(),
+                "guardrail": guardrail_field(blocked),
+            },
+        }),
     }
 }
 
@@ -521,6 +481,14 @@ fn pipeline_body(blocked: &PipelineBlocked, protocol: ErrorProtocol) -> Value {
             "error": {
                 "type": Kind::InvalidRequest.anthropic(),
                 "message": blocked.message(),
+                "pipeline_context": blocked.context(),
+            },
+        }),
+        ErrorProtocol::Google => json!({
+            "error": {
+                "code": StatusCode::BAD_REQUEST.as_u16(),
+                "message": blocked.message(),
+                "status": Kind::InvalidRequest.google(),
                 "pipeline_context": blocked.context(),
             },
         }),
@@ -544,14 +512,16 @@ fn body(error: &AppError, protocol: ErrorProtocol, status: StatusCode, code: &st
         Kind::of(error, status),
         &Fields {
             code: &code,
-            message: &message(error),
+            message: &error.client_message(),
             param: param(error),
             extras: extras(error),
+            status: status.as_u16(),
         },
     )
 }
 
 struct Fields<'a> {
+    status: u16,
     code: &'a str,
     message: &'a str,
     param: Option<&'a str>,
@@ -575,6 +545,13 @@ fn envelope(protocol: ErrorProtocol, kind: Kind, fields: &Fields<'_>) -> Value {
         ErrorProtocol::Anthropic => json!({
             "type": "error",
             "error": {"type": kind.anthropic(), "message": fields.message},
+        }),
+        ErrorProtocol::Google => json!({
+            "error": {
+                "code": fields.status,
+                "message": fields.message,
+                "status": kind.google(),
+            },
         }),
     }
 }

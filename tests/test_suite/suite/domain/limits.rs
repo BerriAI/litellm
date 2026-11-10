@@ -368,6 +368,7 @@ fn resource_scope_names_the_owner_and_the_resource() {
 #[case(ScopeKind::AgentSession, "agent_session")]
 #[case(ScopeKind::McpServer, "mcp_server")]
 #[case(ScopeKind::ShadowEvalJob, "shadow_eval_job")]
+#[case(ScopeKind::EnqueuedTokens, "enqueued_tokens")]
 fn scope_kind_display_matches_its_serde_name(#[case] kind: ScopeKind, #[case] name: &str) {
     assert_eq!(kind.to_string(), name);
     assert_eq!(serde_json::to_value(kind).unwrap(), name);

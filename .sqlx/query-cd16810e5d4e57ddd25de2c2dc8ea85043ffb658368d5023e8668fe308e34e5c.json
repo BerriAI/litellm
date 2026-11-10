@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE managed_resource_bindings\n                    SET state = $4, last_error = $5, updated_at = now()\n                  WHERE resource_id = $1 AND deployment_id = $2 AND attempts = $3\n                    AND state = 'deleting'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Int4",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cd16810e5d4e57ddd25de2c2dc8ea85043ffb658368d5023e8668fe308e34e5c"
+}

@@ -1,27 +1,44 @@
 //! The providers the gateway serves with and the plaintext credentials of a call (plan Task 26,
-//! design §7.3, §8.13). Part A registers the adapters of the built-in OpenAI-compatible specs;
-//! the native adapters of Part B are added to [`build`] as their tasks land (ollama, Task 32).
+//! design §7.3, §8.13). Each adapter family crate assembles its own adapters in `all`, so a new
+//! provider is registered in its crate and not here.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use http::HeaderName;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::error::AppError;
 use litellm_app::inference::CredentialResolver;
+use litellm_app::providers::{CredentialStore, ProviderCredentials, TokenSources};
 use litellm_app::secrets::CredentialService;
-use litellm_domain::credential::CredentialPayload;
-use litellm_domain::ids::CredentialId;
+use litellm_domain::credential::{CredentialKind, CredentialPayload};
+use litellm_domain::ids::{CredentialId, OrgId};
 use litellm_domain::secret_ref::SecretField;
+use litellm_infra_cloud_auth::CloudIdentities;
+use litellm_infra_cloud_auth::aws::AwsAuthConfig;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
-use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps, UnregisteredQuirk};
+use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
+use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, PROVIDER_ID as BEDROCK_ID};
+use litellm_infra_providers_azure_ai::PROVIDER_ID as AZURE_AI_ID;
+use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::validate::SpecSet;
-use litellm_infra_providers_native::ollama::{self, OllamaAdapter, OllamaDeps};
+use litellm_infra_providers_google::vertex::{self, VertexAdapter};
+use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
+use litellm_infra_providers_native::cohere::CohereDeps;
+use litellm_infra_providers_native::ollama::OllamaDeps;
+use litellm_infra_providers_openai::{AZURE_ID, BuildError, OpenAiDeps, azure};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
-use litellm_ports::provider::{ProviderRegistry, RegistryError, ResolvedCredentials};
+use litellm_ports::passthrough::{CredentialRefusal, PassthroughCredentials};
+use litellm_ports::provider::{
+    ProviderId, ProviderRegistry, RegistryError, ResolvedCredentials, TokenSource, TokenSourceError,
+};
 use litellm_ports::secrets::SecretResolver;
 use litellm_util::secret::SecretValue;
+
+const AWS_REGION_PARAM: &str = "region";
+const DEFAULT_AWS_REGION: &str = "us-east-1";
 
 /// Why the provider registry cannot be assembled.
 #[derive(Debug, thiserror::Error)]
@@ -30,14 +47,65 @@ pub(crate) enum ProvidersError {
     Quirk(#[from] UnregisteredQuirk),
     #[error(transparent)]
     Registry(#[from] RegistryError),
+    #[error(transparent)]
+    OpenAi(#[from] BuildError),
 }
 
-/// The registry of the providers calls are routed to, and the adapters that format their
-/// credentials.
+/// What the native and family adapters are built from.
+pub(crate) struct NativeDeps {
+    pub(crate) ollama: OllamaDeps,
+    pub(crate) openai: OpenAiDeps,
+    pub(crate) google: GoogleNativeDeps,
+    pub(crate) anthropic: SkillsDeps,
+}
+
+/// The registry of the providers calls are routed to, and the Vertex adapter that exchanges a
+/// stored service account for a token.
 pub(crate) struct Providers {
     pub(crate) registry: Arc<ProviderRegistry>,
-    adapters: BTreeMap<String, CompatAdapter>,
-    ollama: OllamaAdapter,
+    vertex: VertexAdapter,
+}
+
+fn cohere_deps(deps: &CompatDeps) -> CohereDeps {
+    CohereDeps {
+        http: deps.http.clone(),
+        global_policy: deps.global_policy.clone(),
+        prices: Arc::clone(&deps.prices),
+        clock: Arc::clone(&deps.clock),
+    }
+}
+
+fn bedrock_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> BedrockDeps {
+    BedrockDeps {
+        http: deps.http.clone(),
+        global_policy: deps.global_policy.clone(),
+        prices: Arc::clone(&deps.prices),
+        clock: Arc::clone(&deps.clock),
+        ids: Arc::clone(&ollama.ids),
+    }
+}
+
+fn google_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> GoogleDeps {
+    GoogleDeps {
+        http: deps.http.clone(),
+        global_policy: deps.global_policy.clone(),
+        prices: Arc::clone(&deps.prices),
+        clock: Arc::clone(&deps.clock),
+        ids: Arc::clone(&ollama.ids),
+        estimate_margin_permille: deps.estimate_margin_permille,
+        extra_token_hosts: Vec::new(),
+    }
+}
+
+fn anthropic_deps(deps: &CompatDeps, betas: &BTreeSet<String>) -> AnthropicDeps {
+    AnthropicDeps {
+        http: deps.http.clone(),
+        global_policy: deps.global_policy.clone(),
+        prices: Arc::clone(&deps.prices),
+        clock: Arc::clone(&deps.clock),
+        betas: BetaPolicy::new(betas.iter().cloned()),
+        estimate_margin_permille: deps.estimate_margin_permille,
+    }
 }
 
 /// One adapter per built-in spec and the native adapters. The adapter that serves calls is
@@ -45,78 +113,99 @@ pub(crate) struct Providers {
 pub(crate) fn build(
     specs: &SpecSet,
     deps: &CompatDeps,
-    ollama: OllamaDeps,
+    native: NativeDeps,
+    anthropic_betas: BTreeSet<String>,
 ) -> Result<Providers, ProvidersError> {
-    let mut ports = vec![OllamaAdapter::new(ollama.clone()).ports()];
-    let mut adapters = BTreeMap::new();
-    for spec in specs.iter() {
-        ports.push(CompatAdapter::new(deps.clone(), Arc::clone(spec))?.ports());
-        adapters.insert(
-            spec.spec().id.clone(),
-            CompatAdapter::new(deps.clone(), Arc::clone(spec))?,
-        );
-    }
+    let NativeDeps {
+        ollama,
+        openai,
+        google: google_native,
+        anthropic: skills,
+    } = native;
+    let google = google_deps(deps, &ollama);
+    let bedrock = bedrock_deps(deps, &ollama);
+    let ports = [
+        litellm_infra_providers_native::all(ollama, cohere_deps(deps)),
+        litellm_infra_providers_anthropic::all(anthropic_deps(deps, &anthropic_betas), skills),
+        litellm_infra_providers_openai::all(deps, openai)?,
+        litellm_infra_providers_google::all(google.clone(), google_native),
+        litellm_infra_providers_aws::all(bedrock),
+        litellm_infra_providers_azure_ai::all(deps)?,
+        litellm_infra_providers_compat::all(deps, specs)?,
+    ]
+    .concat();
     Ok(Providers {
         registry: Arc::new(ProviderRegistry::new(ports)?),
-        adapters,
-        ollama: OllamaAdapter::new(ollama),
+        vertex: VertexAdapter::new(google),
     })
 }
 
 impl Providers {
-    /// The credential resolver over these adapters, reading credentials from `snapshot`.
+    /// The credential resolver over this registry, reading credentials from `snapshot`.
     pub(crate) fn credentials(
         self,
         snapshot: SnapshotHandle,
         service: Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
         secrets: Arc<Resolver>,
     ) -> ProductionCredentials {
-        ProductionCredentials {
-            snapshot,
+        let store = Arc::new(StoredCredentials {
+            snapshot: snapshot.clone(),
             service,
             secrets,
-            adapters: self.adapters,
-            ollama: self.ollama,
+        });
+        let identities = CloudIdentities::new();
+        let sources: TokenSources = TokenSources::from([
+            (
+                CredentialKind::Aws,
+                Arc::new(AwsSource {
+                    store: Arc::clone(&store),
+                    identities: identities.clone(),
+                }) as Arc<dyn TokenSource>,
+            ),
+            (
+                CredentialKind::AzureClientSecret,
+                Arc::new(AzureAdSource {
+                    store: Arc::clone(&store),
+                    identities,
+                }),
+            ),
+            (
+                CredentialKind::GcpServiceAccount,
+                Arc::new(GcpSource {
+                    store: Arc::clone(&store),
+                    registry: Arc::clone(&self.registry),
+                    vertex: self.vertex,
+                }),
+            ),
+        ]);
+        ProductionCredentials {
+            snapshot,
+            creds: ProviderCredentials::new(self.registry, store, sources),
         }
     }
 }
 
-/// Resolves the credentials of a call from the configuration snapshot: the deployment's stored
-/// credential (opened through the credential service, whose plaintext cache is keyed by version),
-/// or the client's own key of a BYOK request. No value reaches a log.
-pub(crate) struct ProductionCredentials {
+fn refused(row: &CredentialRow) -> TokenSourceError {
+    tracing::error!(credential = %row.id, kind = row.kind.name(), "the credential kind is not served by this provider");
+    TokenSourceError("the credential kind is not served by this provider")
+}
+
+fn failed(error: AppError) -> TokenSourceError {
+    match error {
+        AppError::Internal(message) => TokenSourceError(message),
+        _ => TokenSourceError("a stored credential cannot be used"),
+    }
+}
+
+/// The stored credentials of the configuration snapshot, opened through the credential service
+/// (whose plaintext cache is keyed by version).
+struct StoredCredentials {
     snapshot: SnapshotHandle,
     service: Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
     secrets: Arc<Resolver>,
-    adapters: BTreeMap<String, CompatAdapter>,
-    ollama: OllamaAdapter,
 }
 
-impl ProductionCredentials {
-    /// How many providers this resolver formats credentials for.
-    pub(crate) fn provider_count(&self) -> usize {
-        self.adapters.len().saturating_add(1)
-    }
-
-    /// `key` as the provider's adapter sends it.
-    fn format(&self, provider: &str, key: &SecretValue) -> Result<ResolvedCredentials, AppError> {
-        let formatted = if provider == ollama::PROVIDER_ID {
-            self.ollama.credentials_for(key)
-        } else {
-            self.adapters
-                .get(provider)
-                .ok_or(AppError::Internal("no adapter serves the provider"))?
-                .credentials_for(None, key)
-        };
-        formatted.ok_or(AppError::Internal(
-            "the provider's credential format is invalid",
-        ))
-    }
-
-    fn serves(&self, provider: &str) -> bool {
-        provider == ollama::PROVIDER_ID || self.adapters.contains_key(provider)
-    }
-
+impl CredentialStore for StoredCredentials {
     fn row(&self, deployment: &DeploymentRow, id: CredentialId) -> Option<CredentialRow> {
         let snapshot = self.snapshot.load();
         let rows = match deployment.owner_org {
@@ -126,47 +215,211 @@ impl ProductionCredentials {
         rows.iter().find(|row| row.id == id).cloned()
     }
 
-    async fn key_of(&self, row: &CredentialRow) -> Result<SecretValue, AppError> {
-        let payload = self.service.open(row).await.map_err(|error| {
-            tracing::error!(credential = %row.id, %error, "a stored credential cannot be opened");
-            AppError::Internal("a stored credential cannot be opened")
-        })?;
-        let CredentialPayload::ApiKey(api_key) = payload else {
-            tracing::error!(credential = %row.id, kind = row.kind.name(), "the credential kind is not served by this provider");
-            return Err(AppError::Internal(
-                "the credential kind is not served by this provider",
-            ));
-        };
-        match api_key.api_key {
-            SecretField::Inline(value) => Ok(value),
-            SecretField::Reference(reference) => {
-                self.secrets.resolve(&reference).await.map_err(|error| {
-                    tracing::error!(credential = %row.id, %error, "a credential reference cannot be resolved");
-                    AppError::Internal("a credential reference cannot be resolved")
-                })
+    fn open<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+    ) -> BoxFuture<'a, Result<CredentialPayload, AppError>> {
+        Box::pin(async move {
+            self.service.open(row).await.map_err(|error| {
+                tracing::error!(credential = %row.id, %error, "a stored credential cannot be opened");
+                AppError::Internal("a stored credential cannot be opened")
+            })
+        })
+    }
+
+    /// An organization's credential is self-contained: a reference would read a secret the
+    /// platform holds, so it is refused even if one was stored.
+    fn secret<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+        field: SecretField,
+    ) -> BoxFuture<'a, Result<SecretValue, AppError>> {
+        Box::pin(async move {
+            match field {
+                SecretField::Inline(value) => Ok(value),
+                SecretField::Reference(_) if row.owner_org.is_some() => {
+                    tracing::error!(credential = %row.id, "an organization's credential holds a secret reference");
+                    Err(AppError::Internal(
+                        "an organization's credential cannot reference a platform secret",
+                    ))
+                }
+                SecretField::Reference(reference) => {
+                    self.secrets.resolve(&reference).await.map_err(|error| {
+                        tracing::error!(credential = %row.id, %error, "a credential reference cannot be resolved");
+                        AppError::Internal("a credential reference cannot be resolved")
+                    })
+                }
+            }
+        })
+    }
+}
+
+/// Bedrock: every request is signed with the credential's own AWS identity. An organization's
+/// credential must carry its own access keys; the host chain is for gateway-wide credentials only.
+struct AwsSource {
+    store: Arc<StoredCredentials>,
+    identities: CloudIdentities,
+}
+
+impl TokenSource for AwsSource {
+    fn resolve<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+        d: &'a DeploymentRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
+        Box::pin(async move {
+            if d.provider != BEDROCK_ID {
+                return Err(refused(row));
+            }
+            let CredentialPayload::Aws(payload) = self.store.open(row).await.map_err(failed)?
+            else {
+                return Err(refused(row));
+            };
+            let static_keys = match (payload.access_key_id, payload.secret_access_key) {
+                (Some(access_key), Some(secret)) => {
+                    let secret = self.store.secret(row, secret).await.map_err(failed)?;
+                    let token = match payload.session_token {
+                        Some(field) => Some(self.store.secret(row, field).await.map_err(failed)?),
+                        None => None,
+                    };
+                    Some((access_key, secret, token))
+                }
+                _ => None,
+            };
+            let region = d
+                .params
+                .provider
+                .get(AWS_REGION_PARAM)
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_AWS_REGION.to_owned());
+            let config = AwsAuthConfig {
+                region,
+                static_keys,
+                role_arn: payload.role_arn,
+                external_id: payload.external_id,
+            };
+            let auth = self
+                .identities
+                .aws(d.owner_org.is_some(), config)
+                .map_err(|error| {
+                    tracing::error!(credential = %row.id, %error, "an aws identity cannot be configured");
+                    TokenSourceError("an aws identity cannot be configured")
+                })?;
+            Ok(BedrockAdapter::sigv4_credentials(auth))
+        })
+    }
+}
+
+/// Azure OpenAI and Azure AI: an Azure AD token of the credential's service principal.
+struct AzureAdSource {
+    store: Arc<StoredCredentials>,
+    identities: CloudIdentities,
+}
+
+impl TokenSource for AzureAdSource {
+    fn resolve<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+        d: &'a DeploymentRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
+        Box::pin(async move {
+            if d.provider != AZURE_ID && d.provider != AZURE_AI_ID {
+                return Err(refused(row));
+            }
+            let CredentialPayload::AzureClientSecret(principal) =
+                self.store.open(row).await.map_err(failed)?
+            else {
+                return Err(refused(row));
+            };
+            let secret = self
+                .store
+                .secret(row, principal.client_secret)
+                .await
+                .map_err(failed)?;
+            let token_failed = |error: litellm_infra_cloud_auth::CloudAuthError| {
+                tracing::error!(credential = %row.id, %error, "an azure ad token cannot be obtained");
+                TokenSourceError("an azure ad token cannot be obtained")
+            };
+            let auth = self
+                .identities
+                .azure_client_secret(&principal.tenant_id, &principal.client_id, &secret)
+                .map_err(token_failed)?;
+            azure::ad_credentials(&auth).await.map_err(token_failed)
+        })
+    }
+}
+
+/// Vertex AI: a stored service account is exchanged for an access token. An account without a
+/// key file means the host's application default credentials, for a gateway-wide deployment only.
+struct GcpSource {
+    store: Arc<StoredCredentials>,
+    registry: Arc<ProviderRegistry>,
+    vertex: VertexAdapter,
+}
+
+impl TokenSource for GcpSource {
+    fn resolve<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+        d: &'a DeploymentRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
+        Box::pin(async move {
+            if d.provider != vertex::PROVIDER_ID {
+                return Err(refused(row));
+            }
+            let CredentialPayload::GcpServiceAccount(account) =
+                self.store.open(row).await.map_err(failed)?
+            else {
+                return Err(refused(row));
+            };
+            let token_failed = |error: litellm_infra_cloud_auth::CloudAuthError| {
+                tracing::error!(%error, "a google access token cannot be obtained");
+                TokenSourceError("a google access token cannot be obtained")
+            };
+            let Some(field) = account.service_account_json else {
+                return self.host(d).await;
+            };
+            let json = self.store.secret(row, field).await.map_err(failed)?;
+            self.vertex
+                .service_account_credentials(&json)
+                .await
+                .map_err(token_failed)
+        })
+    }
+}
+
+impl GcpSource {
+    async fn host(&self, d: &DeploymentRow) -> Result<ResolvedCredentials, TokenSourceError> {
+        let host = (d.owner_org.is_none())
+            .then(|| {
+                self.registry
+                    .get(&ProviderId(vertex::PROVIDER_ID.to_owned()))
+                    .and_then(|ports| ports.provider().host_credentials(d))
+            })
+            .flatten();
+        match host {
+            Some(host) => host.await,
+            None => {
+                tracing::error!(
+                    "an organization's vertex ai deployment has no service account of its own"
+                );
+                Err(TokenSourceError("a google access token cannot be obtained"))
             }
         }
     }
+}
 
-    async fn resolve_call(
-        &self,
-        deployment: &DeploymentRow,
-        request_key: Option<&SecretValue>,
-    ) -> Result<ResolvedCredentials, AppError> {
-        if !self.serves(&deployment.provider) {
-            return Err(AppError::Internal("no adapter serves the provider"));
-        }
-        let key = match (request_key, deployment.credential_id) {
-            (Some(key), _) => key.clone(),
-            (None, None) => return Ok(ResolvedCredentials::None),
-            (None, Some(id)) => {
-                let row = self.row(deployment, id).ok_or(AppError::Internal(
-                    "the deployment's credential is not in the configuration",
-                ))?;
-                self.key_of(&row).await?
-            }
-        };
-        self.format(&deployment.provider, &key)
+/// Resolves the credentials of a call from the configuration snapshot: the deployment's stored
+/// credential, or the client's own key of a BYOK request, and the stored key of a passthrough.
+pub(crate) struct ProductionCredentials {
+    snapshot: SnapshotHandle,
+    creds: ProviderCredentials,
+}
+
+impl ProductionCredentials {
+    /// How many providers this resolver formats credentials for.
+    pub(crate) fn provider_count(&self) -> usize {
+        self.creds.provider_count()
     }
 }
 
@@ -176,6 +429,65 @@ impl CredentialResolver for ProductionCredentials {
         deployment: &'a DeploymentRow,
         request_key: Option<&'a SecretValue>,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
-        Box::pin(self.resolve_call(deployment, request_key))
+        CredentialResolver::resolve(&self.creds, deployment, request_key)
+    }
+}
+
+impl PassthroughCredentials for ProductionCredentials {
+    /// The key of `credential` as the provider the credential is restricted to sends it, else as
+    /// a bearer token. A credential is found only among those of `owner` (the gateway-wide ones
+    /// for `None`), never among another owner's or a user's own.
+    fn resolve<'a>(
+        &'a self,
+        owner: Option<OrgId>,
+        credential: CredentialId,
+        origin: &'a str,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, CredentialRefusal>> {
+        Box::pin(async move {
+            let row = {
+                let snapshot = self.snapshot.load();
+                let rows = match owner {
+                    None => &snapshot.global.credentials,
+                    Some(org) => {
+                        &snapshot
+                            .orgs
+                            .get(&org)
+                            .ok_or(CredentialRefusal::NotOwned)?
+                            .credentials
+                    }
+                };
+                rows.iter()
+                    .find(|row| row.id == credential && row.owner_user_id.is_none())
+                    .cloned()
+                    .ok_or(CredentialRefusal::NotOwned)?
+            };
+            if !row.allowed_origins.is_empty() && !row.allowed_origins.iter().any(|o| o == origin) {
+                return Err(CredentialRefusal::OriginNotAllowed);
+            }
+            let payload = self
+                .creds
+                .open(&row)
+                .await
+                .map_err(|_| CredentialRefusal::Unusable)?;
+            let key = self
+                .creds
+                .api_key(&row, payload)
+                .await
+                .map_err(|_| CredentialRefusal::Unusable)?;
+            match row
+                .allowed_provider
+                .as_deref()
+                .filter(|provider| self.creds.serves(provider))
+            {
+                Some(provider) => self
+                    .creds
+                    .format(provider, &key)
+                    .map_err(|_| CredentialRefusal::Unusable),
+                None => Ok(ResolvedCredentials::Header {
+                    name: HeaderName::from_static("authorization"),
+                    value: SecretValue::new(format!("Bearer {}", key.expose())),
+                }),
+            }
+        })
     }
 }

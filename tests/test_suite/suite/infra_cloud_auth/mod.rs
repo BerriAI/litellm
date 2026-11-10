@@ -2,6 +2,7 @@ mod aws;
 mod azure;
 mod cache;
 mod gcp;
+mod identity;
 mod rds;
 
 use std::time::SystemTime;

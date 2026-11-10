@@ -29,6 +29,7 @@ mod http_identity;
 mod infra_guardrails;
 mod infra_http;
 mod infra_integrations;
+mod infra_identity;
 mod infra_providers;
 
 mod infra_cloud_auth;
@@ -52,6 +53,8 @@ mod server;
 mod protocol;
 
 mod sdk;
+
+mod sdk_p4;
 
 #[path = "../support/mod.rs"]
 mod support;

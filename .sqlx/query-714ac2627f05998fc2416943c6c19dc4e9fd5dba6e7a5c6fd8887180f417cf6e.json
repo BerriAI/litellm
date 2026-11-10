@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.id, t.org_id FROM scim_group_links l\n               JOIN teams t ON t.id = l.team_id AND t.deleted_at IS NULL AND NOT t.is_system\n              WHERE l.provider_id = $1 AND l.external_group = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "714ac2627f05998fc2416943c6c19dc4e9fd5dba6e7a5c6fd8887180f417cf6e"
+}

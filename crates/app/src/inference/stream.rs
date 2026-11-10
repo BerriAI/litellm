@@ -33,7 +33,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use super::attempt::{AttemptEnd, Served};
+use super::attempt::{AttemptEnd, Produced, Served};
 use super::continuation::{Carried, Continued, Cutoff, Identity, Join, Seam};
 use super::pipeline::{CallPipeline, Frozen, Observed, plugin_error};
 use super::settle::{
@@ -41,7 +41,7 @@ use super::settle::{
 };
 use super::{CallEndpoint, CallResponse, ResponseBody};
 use crate::admission::Ticket;
-use crate::billing::{settle_item_mock, settle_item_partial};
+use crate::billing::{settle_item_mock, settle_item_partial_usage};
 use crate::error::AppError;
 use crate::guardrails::errors::guardrail_field;
 use crate::identity::api_auth::ApiAuthentication;
@@ -221,12 +221,27 @@ pub fn post_commit_error_frames(protocol: Protocol, e: &AppError) -> Vec<Bytes> 
                 },
             }),
         ),
+        Protocol::GenerateContent => {
+            let (code, status) = google_status(fields.kind);
+            (
+                None,
+                json!({ "error": { "code": code, "message": fields.message, "status": status } }),
+            )
+        }
         Protocol::Chat
         | Protocol::TextCompletion
-        | Protocol::GenerateContent
         | Protocol::Interactions
         | Protocol::A2a
-        | Protocol::Embeddings => (
+        | Protocol::Embeddings
+        | Protocol::ImageGeneration
+        | Protocol::ImageEdit
+        | Protocol::ImageVariation
+        | Protocol::Transcription
+        | Protocol::Translation
+        | Protocol::Speech
+        | Protocol::Moderations
+        | Protocol::Rerank
+        | Protocol::Ocr => (
             None,
             json!({
                 "error": fields.object(json!({
@@ -242,6 +257,18 @@ pub fn post_commit_error_frames(protocol: Protocol, e: &AppError) -> Vec<Bytes> 
         Bytes::from_static(b"data: {\"error\":{\"type\":\"server_error\"}}\n\n")
     });
     vec![frame]
+}
+
+/// The HTTP code and canonical status Google's error body carries for an OpenAI error type.
+fn google_status(kind: &str) -> (u16, &'static str) {
+    match kind {
+        "invalid_request_error" => (400, "INVALID_ARGUMENT"),
+        "authentication_error" => (401, "UNAUTHENTICATED"),
+        "permission_error" => (403, "PERMISSION_DENIED"),
+        "not_found_error" => (404, "NOT_FOUND"),
+        "rate_limit_error" => (429, "RESOURCE_EXHAUSTED"),
+        _ => (500, "INTERNAL"),
+    }
 }
 
 struct ErrorFields {
@@ -262,7 +289,10 @@ impl ErrorFields {
 
     fn of(e: &AppError) -> ErrorFields {
         match e {
-            AppError::Upstream(error) => ErrorFields::upstream(error),
+            AppError::Upstream(error) => ErrorFields {
+                message: e.client_message(),
+                ..ErrorFields::upstream(error)
+            },
             AppError::Plugin(rejection) => ErrorFields {
                 kind: "invalid_request_error",
                 messages_kind: "invalid_request_error",
@@ -305,6 +335,13 @@ impl ErrorFields {
             | AppError::InvalidRequest { .. }
             | AppError::Admission(_)
             | AppError::ModelNotFound
+            | AppError::NotFound
+            | AppError::ResourceNotReady
+            | AppError::JobNotCancellable
+            | AppError::BackgroundRequiresStore
+            | AppError::BackgroundCapacity
+            | AppError::UnsupportedMediaType
+            | AppError::ConversationNotSupported
             | AppError::ModelUnavailable { .. }
             | AppError::Routing(_)
             | AppError::Cancelled
@@ -372,6 +409,7 @@ pub(super) struct Feed<E: CallEndpoint> {
     client_usage: bool,
     pub(super) usage: Option<Usage>,
     pub(super) text: String,
+    pub(super) units: u64,
     pub(super) observed_input: Option<u64>,
     ended: bool,
 }
@@ -395,6 +433,7 @@ impl<E: CallEndpoint> Feed<E> {
             client_usage,
             usage: None,
             text: String::new(),
+            units: 0,
             observed_input: None,
             ended: false,
         }
@@ -454,9 +493,10 @@ impl<E: CallEndpoint> Feed<E> {
     }
 
     fn account(&mut self, chunks: &[E::Chunk]) {
-        chunks
-            .iter()
-            .for_each(|chunk| E::generated_text(chunk, &mut self.text));
+        chunks.iter().for_each(|chunk| {
+            E::generated_text(chunk, &mut self.text);
+            self.units = self.units.saturating_add(E::forwarded_units(chunk));
+        });
     }
 
     /// Reads the upstream up to the commit point: the chunks that open the client's stream, or
@@ -520,7 +560,10 @@ pub(super) fn wrap_chunk(
     provenance: &litellm_domain::continuity::Provenance,
     data: String,
 ) -> String {
-    if !data.contains("signature") && !data.contains("redacted_thinking") {
+    if !data.contains("signature")
+        && !data.contains("redacted_thinking")
+        && !data.contains("encrypted_content")
+    {
         return data;
     }
     let Ok(mut value) = serde_json::from_str::<Value>(&data) else {
@@ -618,6 +661,8 @@ struct Ended {
     completed: bool,
     client_left: bool,
     error: Option<AppError>,
+    /// The closing events withheld until the settlement is confirmed.
+    frames: Vec<Bytes>,
     ttft: Duration,
     upstream: Option<Duration>,
     cost: Decimal,
@@ -677,6 +722,8 @@ struct Run<E: CallEndpoint> {
     emitted: Emitted,
     /// The id and creation time the client's stream opened with.
     identity: Option<Identity>,
+    /// Whether a chunk with the stream's usage has gone to the client.
+    usage_seen: bool,
     /// How this attempt's chunks join the client's stream; none for the first attempt.
     join: Option<Join>,
     /// What the attempts before this one were settled at.
@@ -685,6 +732,29 @@ struct Run<E: CallEndpoint> {
     continuations: u8,
     /// The deployments the stream has been cut on or refused by.
     excluded: BTreeSet<DeploymentId>,
+    /// The closing event of a stream whose Response is stored: withheld until the resource has
+    /// committed with the settlement (§8.15).
+    held: Option<E::Chunk>,
+    /// The output items the stream has finished, kept for the Response a cut stream leaves.
+    items: Vec<Value>,
+}
+
+/// What a stream that stores its Response closes with: the Response to save, the frames that
+/// close the stream once the settlement is confirmed, and why it cannot.
+struct StoredEnd<E: CallEndpoint> {
+    response: Option<E::Resp>,
+    frames: Vec<Bytes>,
+    error: Option<AppError>,
+}
+
+/// Why a cut stream's Response is incomplete; only a stream the client or the upstream cut leaves
+/// one (a plugin's verdict keeps its output out of the store).
+fn incomplete_reason(reason: PartialReason) -> Option<&'static str> {
+    match reason {
+        PartialReason::ClientCancelled => Some("client_cancelled"),
+        PartialReason::StreamInterrupted => Some("upstream_interrupted"),
+        _ => None,
+    }
 }
 
 impl<E: CallEndpoint> Run<E> {
@@ -693,6 +763,7 @@ impl<E: CallEndpoint> Run<E> {
         if self.identity.is_none() {
             self.identity = E::identity(chunk);
         }
+        self.usage_seen |= E::carries_usage(chunk);
         if let Some(text) = E::answer_text(chunk) {
             self.emitted.text.push_str(text);
         }
@@ -792,7 +863,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             drop(in_flight);
         }
         if let Err(error) = self
-            .settle_ending(f, target, (ticket, admitted, &deployment, fallback), ending)
+            .settle_ending(
+                f,
+                target,
+                (ticket, admitted, &deployment, fallback),
+                ending,
+                None,
+            )
             .await
         {
             tracing::error!(event = "attempt_settlement_failed", %error);
@@ -856,10 +933,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             ttft,
             emitted: Emitted::default(),
             identity: None,
+            usage_seen: false,
             join: None,
             carried: Carried::default(),
             continuations: 0,
             excluded: BTreeSet::new(),
+            held: None,
+            items: Vec::new(),
         };
         let pipeline = CallPipeline::<E, A>::new(Arc::clone(&self.svc));
         self.svc.tasks.spawn(
@@ -920,6 +1000,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     if let Some(end) = self.drain_seam(run, &mut due).await {
                         return end;
                     }
+                    if let Some(end) = self.close_with_usage(run, &mut due).await {
+                        return end;
+                    }
                     return match run.f.chain.await_during().await {
                         Ok(()) => End::Upstream,
                         Err(rejection) => End::Cut(Cut::Stopped(plugin_error(rejection))),
@@ -947,6 +1030,22 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         joined
     }
 
+    /// Sends the closing usage chunk to a client that asked for usage when the upstream reported it
+    /// out of band, with the figure the ledger settles on; `Some` when the stream can go no further.
+    async fn close_with_usage(
+        &self,
+        run: &mut Run<E>,
+        due: &mut Option<tokio::time::Instant>,
+    ) -> Option<End> {
+        if !run.f.client_usage || run.usage_seen {
+            return None;
+        }
+        let usage = run.feed.usage.as_ref()?;
+        let chunk = E::usage_chunk(run.identity.as_ref(), usage)?;
+        let chunks = self.stitched(run, vec![chunk]);
+        self.forward(run, chunks, due).await
+    }
+
     /// Sends the text a finished continuation still held; `Some` when the stream can go no further.
     async fn drain_seam(
         &self,
@@ -967,6 +1066,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         due: &mut Option<tokio::time::Instant>,
     ) -> Option<End> {
         chunks.iter().for_each(|chunk| run.record(chunk));
+        let chunks = Self::withhold(run, chunks);
         let frames = match self.encode(run, chunks).await {
             Ok(frames) => frames,
             Err(error) => return Some(End::Cut(Cut::Stopped(error))),
@@ -989,8 +1089,24 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         None
     }
 
-    /// The SSE frames of `chunks`: opaque values wrapped (§8.15), then each chunk through the
-    /// `on_stream_chunk` plugins. A chunk a plugin rejects is not framed.
+    /// Keeps back the closing event of a stream whose Response is stored: it goes out after the
+    /// resource has committed, with the settlement.
+    fn withhold(run: &mut Run<E>, chunks: Vec<E::Chunk>) -> Vec<E::Chunk> {
+        if !run.f.meta.as_ref().is_some_and(|meta| meta.persists()) {
+            return chunks;
+        }
+        let (closing, rest): (Vec<_>, Vec<_>) = chunks
+            .into_iter()
+            .partition(|chunk| E::kind(chunk) == EventKind::Terminal);
+        if let Some(last) = closing.into_iter().last() {
+            run.held = Some(last);
+        }
+        rest
+    }
+
+    /// The SSE frames of `chunks`: stamped with the call's own identity, opaque values wrapped
+    /// (§8.15), then each chunk through the `on_stream_chunk` plugins. A chunk a plugin rejects is
+    /// not framed.
     async fn encode(
         &self,
         run: &mut Run<E>,
@@ -998,7 +1114,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     ) -> Result<Vec<Bytes>, AppError> {
         let svc = &*self.svc;
         let mut frames = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
+        for mut chunk in chunks {
+            if let Some(meta) = &run.f.meta {
+                E::restamp_chunk(&mut chunk, meta);
+            }
+            let kept = run
+                .f
+                .meta
+                .as_ref()
+                .filter(|meta| meta.persists())
+                .and_then(|_| E::output_item(&chunk));
             let name = E::event_name(&chunk);
             let data =
                 serde_json::to_string(&chunk).map_err(|_| AppError::Internal("chunk encoding"))?;
@@ -1018,6 +1143,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     .map_err(|_| AppError::Internal("a plugin produced an invalid chunk"))?;
             }
             run.index += 1;
+            run.items.extend(kept);
             frames.push(
                 sse::encode_event(name.as_deref(), &data)
                     .map_err(|_| AppError::Internal("chunk framing"))?,
@@ -1036,7 +1162,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }
             End::Cut(cut) => cut,
         };
-        let forwarded = self.count_text(std::mem::take(&mut run.feed.text)).await;
+        let forwarded = if E::UNIT_BILLED {
+            run.feed.units
+        } else {
+            self.count_text(std::mem::take(&mut run.feed.text)).await
+        };
         let evidence = |reason| run.feed.evidence(forwarded, reason);
         match cut {
             Cut::Failed(error) => StreamOutcome::UpstreamFailedAfterCommit {
@@ -1077,7 +1207,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// one is returned with the chunks that open it.
     async fn close_stream(
         &self,
-        run: Run<E>,
+        mut run: Run<E>,
         outcome: StreamOutcome,
     ) -> Option<(Run<E>, Vec<E::Chunk>)> {
         let ending = outcome.ending(run.live.mock);
@@ -1094,11 +1224,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let completed = matches!(outcome, StreamOutcome::Completed { .. });
         let client_left = matches!(outcome, StreamOutcome::ClientCancelled { .. });
         let error = outcome.into_error();
+        let StoredEnd {
+            response,
+            frames,
+            error: unstored,
+        } = self.stored_end(&mut run, &ending).await;
         drop(run.feed);
         let report = (completed || failure.is_some()).then_some((run.ttft, failure));
         let upstream = (!run.live.mock).then(|| run.live.started.elapsed());
         let spent = self
-            .settle_attempt(&run.f, &run.target, run.live, ending, report)
+            .settle_attempt(&run.f, &run.target, run.live, ending, report, response)
             .await;
         if let (Some(class), Ok(billed)) = (cut, &spent.billed) {
             let carried = run.carried.plus(&billed.usage).plus_cost(billed.cost);
@@ -1152,9 +1287,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .checked_add(run.carried.cost)
             .unwrap_or(Decimal::MAX);
         let ended = Ended {
-            completed,
+            completed: completed && unstored.is_none(),
             client_left,
-            error,
+            error: error.or(unstored),
+            frames,
             ttft: run.ttft,
             upstream,
             cost,
@@ -1168,6 +1304,54 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         None
     }
 
+    /// The Response a stream that stores it leaves (§8.15): the one its closing event carried, or
+    /// the incomplete one made of the items it finished when it was cut. The closing event itself
+    /// is framed now and goes out once the settlement is confirmed.
+    async fn stored_end(&self, run: &mut Run<E>, ending: &Ending) -> StoredEnd<E> {
+        let nothing = |error| StoredEnd {
+            response: None,
+            frames: Vec::new(),
+            error,
+        };
+        let Some(meta) = run.f.meta.clone().filter(|meta| meta.persists()) else {
+            return nothing(None);
+        };
+        let held = run.held.take();
+        let items = std::mem::take(&mut run.items);
+        let partial = |reason: &str| E::partial_response(&run.f.req, &meta, items.clone(), reason);
+        let resp = match (ending, held.as_ref()) {
+            (Ending::Completed(_) | Ending::Mock, Some(chunk)) => {
+                E::terminal_response(chunk).or_else(|| partial("stream_ended_early"))
+            }
+            (Ending::Completed(_) | Ending::Mock, None) => partial("stream_ended_early"),
+            (Ending::Partial(evidence), _) => incomplete_reason(evidence.reason).and_then(partial),
+            (Ending::Failed(_), _) => None,
+        };
+        let closing = held.filter(|_| matches!(ending, Ending::Completed(_) | Ending::Mock));
+        let frames = match closing {
+            Some(chunk) => match self.encode(run, vec![chunk]).await {
+                Ok(frames) => frames,
+                Err(error) => return nothing(Some(error)),
+            },
+            None => Vec::new(),
+        };
+        let Some(resp) = resp else {
+            return StoredEnd {
+                response: None,
+                frames,
+                error: None,
+            };
+        };
+        match self.identified(&run.f, resp, Some(run.live.family.as_str())) {
+            Ok(resp) => StoredEnd {
+                response: Some(resp),
+                frames,
+                error: None,
+            },
+            Err(error) => nothing(Some(error)),
+        }
+    }
+
     /// Settles the attempt a stream ended on and reports its outcome to the router (`report` is
     /// the time to the first token and the failure, when the attempt says something about the
     /// deployment's health).
@@ -1178,6 +1362,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         live: LiveAttempt,
         ending: Ending,
         report: Option<(Duration, Option<AttemptFailure>)>,
+        stored: Option<E::Resp>,
     ) -> Spent {
         let LiveAttempt {
             ticket,
@@ -1195,7 +1380,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let attempt = admitted.key.attempt_index;
         let served = matches!(ending, Ending::Completed(_));
         let billed = self
-            .settle_ending(f, target, (ticket, admitted, &deployment, fallback), ending)
+            .settle_ending(
+                f,
+                target,
+                (ticket, admitted, &deployment, fallback),
+                ending,
+                stored,
+            )
             .await;
         if let (true, Ok(billed)) = (served, &billed) {
             self.served_metrics(
@@ -1233,7 +1424,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let settled = billed.is_ok();
         let closing = match (&ended.error, &billed) {
             (Some(error), _) => post_commit_error_frames(E::PROTOCOL, error),
-            (None, Ok(_)) if ended.completed => done_frames::<E>(),
+            (None, Ok(_)) if ended.completed => ended
+                .frames
+                .iter()
+                .cloned()
+                .chain(done_frames::<E>())
+                .collect(),
             (None, Err(error)) if ended.completed => post_commit_error_frames(E::PROTOCOL, error),
             (None, _) => Vec::new(),
         };
@@ -1282,8 +1478,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         &self,
         f: &Frozen<E>,
         target: &ResolvedModel,
-        (ticket, admitted, deployment, fallback): (Ticket, Admitted, &DeploymentRow, bool),
+        (mut ticket, admitted, deployment, fallback): (Ticket, Admitted, &DeploymentRow, bool),
         ending: Ending,
+        stored: Option<E::Resp>,
     ) -> Result<Billed, AppError> {
         let (item, usage) =
             match self.ending_item(f, target, admitted, deployment, fallback, &ending) {
@@ -1299,6 +1496,19 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Ending::Failed(_) | Ending::Mock => 0,
             Ending::Completed(_) | Ending::Partial(_) => tokens_of(&usage),
         };
+        let unsaved = match &stored {
+            Some(resp) => {
+                let produced = Produced {
+                    op: admitted.op,
+                    deployment: Some(deployment.id),
+                    usage: &usage,
+                };
+                self.attach_effects(f, resp, &mut ticket, produced)
+                    .await
+                    .err()
+            }
+            None => None,
+        };
         settle_with_retries(
             &*self.svc.admission,
             self.svc.cfg.settle_retries,
@@ -1307,7 +1517,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             tokens,
         )
         .await?;
-        Ok(Billed { usage, cost })
+        match unsaved {
+            Some(error) => Err(error),
+            None => Ok(Billed { usage, cost }),
+        }
     }
 
     fn ending_item(
@@ -1342,12 +1555,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 usage.clone(),
             ),
             Ending::Partial(evidence) => {
-                let usage = partial_usage(evidence, f.input.uncached)
-                    .map_err(|_| AppError::Internal("the partial evidence overflows"))?;
-                let item = settle_item_partial(
+                let usage = match E::partial_usage(&f.req, evidence, f.input.uncached) {
+                    Some(usage) => usage,
+                    None => partial_usage(evidence, f.input.uncached)
+                        .map_err(|_| AppError::Internal("the partial evidence overflows"))?,
+                };
+                let item = settle_item_partial_usage(
                     admitted.op,
                     *evidence,
-                    f.input.uncached,
+                    usage.clone(),
                     detail(usage.clone()),
                     &pricing.view(),
                 )

@@ -651,3 +651,52 @@ async fn g3_k6_smoke() {
     let report: Value = serde_json::from_slice(&std::fs::read(&summary).unwrap()).unwrap();
     assert!(report["metrics"]["completed"].is_object(), "{report}");
 }
+
+/// The G3 script declares the four P4 scenarios, each running an exported function, with the P4
+/// families at 16.5 % of the mix (adr_007) and a split that adds up to the whole of it.
+#[test]
+fn g3_mix_scenarios_are_declared() {
+    let script =
+        std::fs::read_to_string(workspace_root().join("xtask/bench/g3_hot_account.js")).unwrap();
+    let constant = |name: &str| -> f64 {
+        let line = script
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("const {name} = ")))
+            .unwrap_or_else(|| panic!("`{name}` is not declared"));
+        line.trim_end_matches(';').parse().unwrap()
+    };
+    assert!((constant("P4_SHARE") - 0.165).abs() < f64::EPSILON);
+    for (scenario, function) in [
+        ("responses_background", "responsesBackground"),
+        ("resource", "resource"),
+        ("async_job", "asyncJob"),
+        ("realtime_session", "realtimeSession"),
+    ] {
+        assert!(
+            script.contains(&format!(
+                "    {scenario}: p4Arrival('{function}', P4_SPLIT.{function})"
+            )),
+            "scenario `{scenario}` does not run `{function}`"
+        );
+        assert!(
+            script.contains(&format!("export function {function}()")),
+            "`{function}` is not exported"
+        );
+        assert!(
+            script.contains(&format!(
+                "'dropped_iterations{{scenario:{scenario}}}': ['count==0']"
+            )),
+            "`{scenario}` has no dropped-iterations threshold"
+        );
+    }
+    let split_line = script
+        .lines()
+        .find(|line| line.starts_with("const P4_SPLIT = "))
+        .unwrap();
+    let total: f64 = split_line
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter(|part| part.contains('.'))
+        .map(|part| part.parse::<f64>().unwrap())
+        .sum();
+    assert!((total - 1.0).abs() < 1e-9, "the split adds up to {total}");
+}

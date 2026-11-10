@@ -55,7 +55,7 @@ async fn native_group(rig: &mut Rig, name: &str) {
     rig.publish().await;
 }
 
-fn limited(rpm: u64) -> Setup {
+pub(super) fn limited(rpm: u64) -> Setup {
     Setup {
         team_policy: Some(policy(None, Some(rates(Some(rpm), Some(100_000), Some(5))))),
         ..Setup::default()

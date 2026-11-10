@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 
+use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::authz::{KeyScope, Role};
@@ -55,6 +56,10 @@ pub struct KeyRecord {
     pub expires_at: Option<Timestamp>,
     /// Set while `rotating`: the predecessor authenticates until then (D27).
     pub grace_until: Option<Timestamp>,
+    /// The key's own client allowlist; `None` is an unconfigured layer (`Some(vec![])` denies all, §8.21.9).
+    pub allowed_cidrs: Option<Vec<IpNet>>,
+    /// The routes the key may call (`key_route_acl`); `None` allows every route.
+    pub allowed_routes: Option<Vec<String>>,
 }
 
 /// A membership of the owner user in the key's organization.
@@ -96,6 +101,27 @@ pub struct PrincipalRecord {
     pub owner: OwnerRecord,
 }
 
+/// A user selected by an external authentication method (webhook, trusted header), as its row
+/// says now. `memberships` span every organization of the user.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalUser {
+    pub id: UserId,
+    pub email: String,
+    pub active: bool,
+    pub platform_role: Option<Role>,
+    pub memberships: Vec<(OrgId, MembershipRecord)>,
+}
+
+/// A ServiceAccount selected by an external authentication method, as its row says now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalServiceAccount {
+    pub id: ServiceAccountId,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub active: bool,
+    pub role: Role,
+}
+
 /// D29: the `bootstrap_state` row exists or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootstrapState {
@@ -122,17 +148,38 @@ pub trait PrincipalRepo: Send + Sync {
         h: &KeyHash,
     ) -> impl Future<Output = Result<Option<PrincipalRecord>, AuthRepoError>> + Send;
 
+    /// The key with this id and its owner, for an external method that selected a key by id;
+    /// `None` if no live key has it.
+    fn by_key_id(
+        &self,
+        id: ApiKeyId,
+    ) -> impl Future<Output = Result<Option<PrincipalRecord>, AuthRepoError>> + Send;
+
+    /// The live user with this id and all of its memberships; `None` if there is none.
+    fn external_user(
+        &self,
+        id: UserId,
+    ) -> impl Future<Output = Result<Option<ExternalUser>, AuthRepoError>> + Send;
+
+    /// The live ServiceAccount with this id; `None` if there is none.
+    fn external_service_account(
+        &self,
+        id: ServiceAccountId,
+    ) -> impl Future<Output = Result<Option<ExternalServiceAccount>, AuthRepoError>> + Send;
+
     fn bootstrap_state(&self)
     -> impl Future<Output = Result<BootstrapState, AuthRepoError>> + Send;
 
     /// One transaction (D29, D30): the first `platform_admin` user, the `platform-system`
-    /// organization and its system team, and the `bootstrap_state` row, audited under `audit`.
+    /// organization and its system team, and the `bootstrap_state` row, audited under `audit`. The
+    /// user's `password_hash` is the PHC string of its initial password.
     /// `Conflict` (nothing written) when the row already exists.
     fn bootstrap(
         &self,
         audit: &AuditEntry,
         user: UserId,
         email: &str,
+        password_hash: &str,
         platform_org: OrgId,
         platform_team: TeamId,
     ) -> impl Future<Output = Result<(), AuthRepoError>> + Send;

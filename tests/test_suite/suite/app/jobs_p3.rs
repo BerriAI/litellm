@@ -158,9 +158,11 @@ async fn principal(rig: &Rig) -> Arc<Principal> {
             &RequestContext {
                 peer: [127, 0, 0, 1].into(),
                 client_ip: [127, 0, 0, 1].into(),
+                method: "GET".to_owned(),
                 route: "/v1/models".to_owned(),
                 trusted_peer: false,
                 identity_headers: std::collections::BTreeMap::new(),
+                webhook_headers: std::collections::BTreeMap::new(),
             },
         )
         .await
@@ -1156,6 +1158,18 @@ impl BillingRepo for LedgerDown {
         self.inner.dispatch(ops, owner).await
     }
 
+    async fn settle_and_arm(
+        &self,
+        settlement: ledger::SettlementBatch,
+        next: ledger::AdmissionBatch,
+        owner: InstanceId,
+    ) -> Result<ledger::ArmedTurn, ledger::AdmitError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ledger::AdmitError::Persistence("injected".to_owned()));
+        }
+        self.inner.settle_and_arm(settlement, next, owner).await
+    }
+
     async fn settle(
         &self,
         b: ledger::SettlementBatch,
@@ -1173,6 +1187,43 @@ impl BillingRepo for LedgerDown {
         lease: Option<ledger::Lease>,
     ) -> Result<(), ledger::AdmitError> {
         self.inner.rebound(op, new_bound, lease).await
+    }
+
+    async fn accept_async(
+        &self,
+        op: OperationId,
+        job: litellm_ports::async_jobs::NewAsyncJob,
+        lease: ledger::Lease,
+    ) -> Result<litellm_domain::managed::ManagedId, ledger::BillingError> {
+        self.inner.accept_async(op, job, lease).await
+    }
+
+    async fn record_provider_job(
+        &self,
+        op: OperationId,
+        lease: ledger::Lease,
+        sealed: litellm_ports::responses::SealedBytes,
+    ) -> Result<(), ledger::BillingError> {
+        self.inner.record_provider_job(op, lease, sealed).await
+    }
+
+    async fn suspend_async_job(
+        &self,
+        op: OperationId,
+        job: litellm_domain::managed::ManagedId,
+        poll_generation: u64,
+        cause: ledger::Suspension,
+    ) -> Result<(), ledger::BillingError> {
+        self.inner
+            .suspend_async_job(op, job, poll_generation, cause)
+            .await
+    }
+
+    async fn apply_effects(
+        &self,
+        effects: Vec<ledger::SettleEffect>,
+    ) -> Result<(), ledger::BillingError> {
+        self.inner.apply_effects(effects).await
     }
 
     async fn abort_before_dispatch(
@@ -1446,6 +1497,7 @@ async fn a_provider_without_chat_is_probed_with_an_embedding() {
                 embeddings: Some(Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
                 count_tokens: None,
                 models: None,
+                families: litellm_ports::provider::FamilyPorts::default(),
                 bound: adapter,
             }])
             .unwrap(),

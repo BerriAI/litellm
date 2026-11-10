@@ -9,10 +9,12 @@ use litellm_domain::cost::catalog::CatalogEntry;
 use litellm_domain::cost::meter::{InputUnit, Meter, OutputUnit, TokenKind};
 use litellm_domain::cost::price::{Price, When};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
+use litellm_domain::managed::placement::catalog_serves;
 use litellm_domain::money::UnitPrice;
 use litellm_domain::router::health::Admission;
 use litellm_domain::router::policy::Endpoint;
 use litellm_domain::router::select::CandidateFacts;
+use litellm_domain::usage::detail::EndpointFamily;
 use litellm_ports::config::{DeploymentRow, Grantee, ModelGroupRow};
 use litellm_ports::health::HealthKey;
 use litellm_ports::provider::{
@@ -21,8 +23,8 @@ use litellm_ports::provider::{
 use rust_decimal::Decimal;
 use url::Url;
 
-use super::RouteRequest;
 use super::load::LocalStats;
+use super::{DeploymentNeeds, RouteRequest};
 use crate::auth::Principal;
 use crate::bridge::{Bridge, select_target};
 use crate::config::Snapshot;
@@ -166,7 +168,10 @@ fn candidate<'a>(
         enabled: row.enabled,
         health: Admission::Admit,
         capacity_ok: true,
-        protocols_reachable: target.is_some(),
+        protocols_reachable: target.is_some()
+            && meets(req.controls.needs, row, providers, target.as_ref())
+            && catalog_admits(req.controls.needs, entry)
+            && req.resources.allows(row.id),
         tags: row.tags.clone(),
         region: row.region.clone(),
         context_window: entry.and_then(|entry| entry.capabilities.max_input_tokens),
@@ -243,4 +248,42 @@ fn unit_cost(entry: &CatalogEntry) -> Option<Decimal> {
             .unwrap_or_default()
             .checked_add(output.unwrap_or_default()),
     }
+}
+
+/// Whether the catalog entry of the deployment's model contradicts the endpoint family of the
+/// request (§8.18.2). A request without a family, or a model the catalog does not know, is not
+/// refused here.
+fn catalog_admits(needs: DeploymentNeeds, entry: Option<&CatalogEntry>) -> bool {
+    match (needs.family, entry) {
+        (Some(family), Some(entry)) => catalog_serves(
+            entry.capabilities.mode.as_deref(),
+            &entry.capabilities.supported_endpoints,
+            family,
+        ),
+        _ => true,
+    }
+}
+
+/// Whether the deployment declares what the request needs of it. Compact is served only over
+/// the native protocol: a bridge would not carry the compaction call.
+fn meets(
+    needs: DeploymentNeeds,
+    row: &DeploymentRow,
+    providers: &ProviderRegistry,
+    target: Option<&(Protocol, Option<Bridge>)>,
+) -> bool {
+    let compact = !needs.compact
+        || (row.params.compact
+            && target.is_some_and(|(_, bridge)| bridge.is_none())
+            && providers
+                .get(&ProviderId(row.provider.clone()))
+                .is_some_and(|ports| ports.families.compact.is_some()));
+    let realtime = needs.family != Some(EndpointFamily::Realtime)
+        || providers
+            .get(&ProviderId(row.provider.clone()))
+            .is_some_and(|ports| ports.families.realtime.is_some());
+    compact
+        && realtime
+        && (!needs.conversation_store || row.params.conversation_store)
+        && (!needs.webrtc || row.params.webrtc_allowed)
 }

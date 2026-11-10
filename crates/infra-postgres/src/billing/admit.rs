@@ -25,7 +25,7 @@ use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::{BillingConfig, Statements};
+use super::{BillingConfig, Statements, effects};
 use crate::error::DbError;
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
 
@@ -233,26 +233,78 @@ pub(super) async fn admit(
     b: AdmissionBatch,
     n: &mut Statements,
 ) -> Result<Admitted, AdmitError> {
-    if b.ops.is_empty() {
-        return Ok(Admitted { ops: Vec::new() });
-    }
-    let coverage = validate(&b)?;
-    let cols = OpColumns::of(&b, ids)?;
-    let ttl_us = duration_to_micros(cfg.lease_ttl).map_err(persistence)?;
+    let Some(prepared) = prepare(&b, ids, cfg)? else {
+        return Ok(Admitted {
+            ops: Vec::new(),
+            effects: Vec::new(),
+        });
+    };
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
+    match admit_in(&mut tx, &b, prepared, n).await {
+        Ok(admitted) => {
+            tx.commit().await.map_err(persistence)?;
+            Ok(admitted)
+        }
+        Err(e) => rollback(tx, e).await,
+    }
+}
+
+/// An admission batch that passed its checks: the column arrays of S1, the covered budget
+/// scopes and the lease length of its new operations.
+pub(super) struct Prepared<'a> {
+    coverage: Vec<Coverage<'a>>,
+    cols: OpColumns,
+    ttl_us: i64,
+}
+
+/// The checks of `admit` before any statement; `None` for a batch with nothing to admit.
+pub(super) fn prepare<'a>(
+    b: &'a AdmissionBatch,
+    ids: &dyn IdGen,
+    cfg: BillingConfig,
+) -> Result<Option<Prepared<'a>>, AdmitError> {
+    if b.ops.is_empty() {
+        return if b.effects.is_empty() {
+            Ok(None)
+        } else {
+            Err(AdmitError::InvalidBatch("effects need operations"))
+        };
+    }
+    Ok(Some(Prepared {
+        coverage: validate(b)?,
+        cols: OpColumns::of(b, ids)?,
+        ttl_us: duration_to_micros(cfg.lease_ttl).map_err(persistence)?,
+    }))
+}
+
+/// S1, the effects and the reservations of `b` inside the open transaction `tx`; the caller
+/// commits or rolls back.
+pub(super) async fn admit_in(
+    tx: &mut Transaction<'static, Postgres>,
+    b: &AdmissionBatch,
+    prepared: Prepared<'_>,
+    n: &mut Statements,
+) -> Result<Admitted, AdmitError> {
+    let Prepared {
+        coverage,
+        cols,
+        ttl_us,
+    } = prepared;
     n.sent();
-    let (outcome, admitted) = match s1(&mut tx, &b, &cols, ttl_us).await {
-        Ok(found) => found,
-        Err(e) => return rollback(tx, e).await,
-    };
+    let (outcome, admitted) = s1(tx, b, &cols, ttl_us).await?;
+    let effects = effects::admit_effects(tx, &b.effects, &admitted, n).await?;
     let S1Outcome::Inserted { anchor_us } = outcome else {
-        tx.commit().await.map_err(persistence)?;
-        return Ok(Admitted { ops: admitted });
+        return Ok(Admitted {
+            ops: admitted,
+            effects,
+        });
     };
     if coverage.is_empty() {
-        tx.commit().await.map_err(persistence)?;
-        return Ok(Admitted { ops: admitted });
+        return Ok(Admitted {
+            ops: admitted,
+            effects,
+        });
     }
     let loads: Vec<Load<'_>> = coverage
         .into_iter()
@@ -271,13 +323,11 @@ pub(super) async fn admit(
             total: c.total,
         })
         .collect();
-    match reserve(&mut tx, &loads, anchor_us, n).await {
-        Ok(()) => {
-            tx.commit().await.map_err(persistence)?;
-            Ok(Admitted { ops: admitted })
-        }
-        Err(e) => rollback(tx, e).await,
-    }
+    reserve(tx, &loads, anchor_us, n).await?;
+    Ok(Admitted {
+        ops: admitted,
+        effects,
+    })
 }
 
 /// Rolls the transaction back and fails with `e`.

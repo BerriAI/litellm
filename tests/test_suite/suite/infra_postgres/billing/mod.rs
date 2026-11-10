@@ -41,11 +41,14 @@ use ulid::Ulid;
 use super::bounded;
 
 mod admit;
+mod async_jobs;
 mod concurrency;
 mod metrics;
 pub(crate) mod payload_txn;
 mod p8_events;
+mod effects;
 mod schema;
+mod settle_and_arm;
 mod transitions;
 
 /// Lease length granted by the test repositories.
@@ -239,6 +242,7 @@ impl Ledger {
     pub(crate) fn batch(&self, budgets: Vec<BudgetScope>, bound: &str) -> AdmissionBatch {
         let request = RequestId::from_ulid(Ulid::new());
         AdmissionBatch {
+            effects: Vec::new(),
             request_id: request,
             anchor: PeriodAnchor::Transaction,
             attribution: self.attribution(self.tenant),
@@ -365,6 +369,7 @@ pub(crate) async fn settle_item(
     let settled = l
         .repo
         .settle(SettlementBatch {
+            effects: Vec::new(),
             release: Vec::new(),
             lease,
             items: vec![item],
@@ -407,6 +412,7 @@ pub(crate) fn settlement(
         },
         evidence: None,
         meta: Default::default(),
+        free_quota: None,
     }
 }
 

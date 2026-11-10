@@ -30,6 +30,7 @@ use rust_decimal::prelude::ToPrimitive;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use super::bridged::ChatBridge;
 use super::continuation::Resume;
 use super::continuity::{carries_opaque, strip_opaque, wrap_response};
 use super::controls::{byok, injected_fault, unsupported_policy};
@@ -43,8 +44,9 @@ use super::settle::{
     media_generated, settle_with_retries, tokens_of,
 };
 use super::stream::{LiveAttempt, StreamSuccess, UpstreamStream};
-use super::{CallEndpoint, CallResponse, ResponseBody};
-use crate::admission::{AdmissionShape, Ticket};
+use super::{CallEndpoint, CallResponse, ResponseBody, Terminal};
+use crate::admission::Ticket;
+use crate::billing::free_quota::claim_for;
 use crate::billing::settle_item_for_end;
 use crate::cache::{CacheProvenance, CachedResponse};
 use crate::catalog::lookup;
@@ -71,6 +73,15 @@ fn gen_ai_operation(protocol: Protocol) -> &'static str {
         Protocol::GenerateContent => "generate_content",
         Protocol::A2a => "invoke_agent",
         Protocol::Embeddings => "embeddings",
+        Protocol::ImageGeneration => "image_generation",
+        Protocol::ImageEdit => "image_edit",
+        Protocol::ImageVariation => "image_variation",
+        Protocol::Transcription => "transcription",
+        Protocol::Translation => "translation",
+        Protocol::Speech => "speech",
+        Protocol::Moderations => "moderations",
+        Protocol::Rerank => "rerank",
+        Protocol::Ocr => "ocr",
     }
 }
 
@@ -145,6 +156,21 @@ pub(super) struct DriveState {
     last_route: Option<RouterError>,
     /// The protocol of the last deployment left out because it needs a bridge response direction.
     bridged: Option<litellm_ports::provider::Protocol>,
+}
+
+impl DriveState {
+    /// The state of a call that only routes: no ticket was admitted before it.
+    pub(super) fn routing_only(group: ModelGroupId) -> DriveState {
+        DriveState {
+            pre: None,
+            next_attempt: 0,
+            affinity: None,
+            path: vec![group],
+            last: None,
+            last_route: None,
+            bridged: None,
+        }
+    }
 }
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
@@ -353,7 +379,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     .route_with_affinity(&request, affinity.take())
                     .await?
             };
-            if decision.bridge.is_none() {
+            if decision.bridge.is_none_or(E::serves_bridge) {
                 return Ok(decision);
             }
             st.bridged = Some(decision.target_protocol);
@@ -422,6 +448,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             tags: f.controls.tags.clone(),
             region: f.controls.region.clone(),
             excluded,
+            resources: &f.resources,
         }
     }
 
@@ -549,8 +576,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             None => self.output_cap_for(f, target)?,
         };
         let plan = self.with_parts(f, target, Some(deployment), plan).await?;
+        let plan = self.with_attached(f, plan, attempt);
         svc.admission
-            .admit(&f.principal, AdmissionShape::CALL, plan)
+            .admit(&f.principal, self.shape, plan)
             .await
             .map_err(AppError::from)
     }
@@ -633,7 +661,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(error);
             }
         };
-        if let Err(error) = svc.admission.dispatch(&mut ticket, &[key]).await {
+        if let Err(error) = self.dispatch_attempt(f, &mut ticket, &[key], attempt).await {
             svc.admission.abandon(ticket).await;
             return Err(error.into());
         }
@@ -718,10 +746,79 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
     }
 
+    /// The chat request of an attempt whose adapter does not serve the endpoint's protocol but
+    /// chat (§7.5): the endpoint's request converted for the deployment's model under the
+    /// attempt's unsupported-parameter policy. `None` when the adapter serves the protocol itself
+    /// or the endpoint has no bridge to chat. A request the bridge refuses is the client's error.
+    fn chat_bridge(
+        &self,
+        f: &Frozen<E>,
+        row: &DeploymentRow,
+        base: &url::Url,
+        target: &ResolvedModel,
+        request: &E::Req,
+    ) -> Result<Option<ChatBridge>, AppError> {
+        let svc = &*self.svc;
+        let Some(ports) = svc.providers.get(&ProviderId(row.provider.clone())) else {
+            return Ok(None);
+        };
+        let view = DeploymentView {
+            row,
+            captured_model: target.captured.as_deref(),
+            base_url: base,
+            provider_params: &row.params.provider,
+        };
+        if ports
+            .provider()
+            .capabilities(&view)
+            .native
+            .contains(E::PROTOCOL)
+        {
+            return Ok(None);
+        }
+        let Some(bridge) = crate::bridge::Bridge::between(E::PROTOCOL, Protocol::Chat)
+            .filter(|bridge| E::serves_bridge(*bridge))
+        else {
+            return Ok(None);
+        };
+        let model = upstream_model_of(row, target.captured.as_deref()).into_owned();
+        let entry = f
+            .snapshot
+            .catalog
+            .as_deref()
+            .and_then(|catalog| lookup(catalog, &row.provider, &model));
+        let caps = entry.map_or_else(Default::default, |entry| {
+            crate::bridge::ModelCaps::of_catalog(&entry.capabilities)
+        });
+        let catalog_max_output = entry.and_then(|entry| entry.capabilities.max_output_tokens);
+        let cx = crate::bridge::BridgeCx {
+            target_model: &model,
+            target_model_caps: caps,
+            same_provider_family: false,
+            unsupported: row.params.unsupported_params,
+            catalog_max_output,
+            effort_table: &svc.effort,
+        };
+        let converted = E::to_chat(request, &cx)
+            .ok_or(AppError::Internal("the endpoint has no bridge to chat"))?;
+        let (converted, report) = converted?;
+        report.record(bridge, &*svc.metrics);
+        Ok(Some(ChatBridge {
+            bridge,
+            request: converted,
+            ids: crate::bridge::b7::IdRestore::default(),
+            target_model: model,
+            caps,
+            unsupported: row.params.unsupported_params,
+            catalog_max_output,
+            created: u64::try_from(svc.clock.now().as_second()).unwrap_or(0),
+        }))
+    }
+
     /// The deployment row the adapter sees (the client's `drop_params` applied), its URL and
     /// credentials, and the request of this attempt (the opaque state a stripped continuity
     /// constraint left behind removed, §8.3).
-    async fn prepare(
+    pub(super) async fn prepare(
         &self,
         f: &Frozen<E>,
         target: &ResolvedModel,
@@ -762,12 +859,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             E::set_output_cap(&mut request, self.output_cap_for(f, target)?, param);
         }
         let family = family_of(&row, &base, f.requested.captured.as_deref());
+        let bridge = self.chat_bridge(f, &row, &base, target, &request)?;
         Ok(Prepared {
             row,
             base,
             credentials,
             request,
             family,
+            bridge,
         })
     }
 
@@ -840,6 +939,27 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             "gen_ai.usage.input_tokens" = tracing::field::Empty,
             "gen_ai.usage.output_tokens" = tracing::field::Empty,
         );
+        if let Some(bridge) = &prepared.bridge {
+            let port = svc
+                .providers
+                .get(&ProviderId(prepared.row.provider.clone()))
+                .and_then(|ports| ports.chat.as_ref())
+                .ok_or_else(internal_failure)?;
+            let chat_call = Call {
+                request: bridge.request.clone(),
+                deployment: &view,
+                credentials: &prepared.credentials,
+                timeouts: f.policy.timeouts,
+                request_budget: f.deadline,
+                cancel: cancel.clone(),
+                span: &span,
+                attempt_index: attempt,
+                session_id: f.controls.session_id.as_deref(),
+                client_headers: f.client_headers.clone(),
+            };
+            let outcome = port.chat(chat_call).await?;
+            return bridge.open::<E>(outcome, f.streaming, &svc.effort, &svc.metrics);
+        }
         let call = Call {
             request,
             deployment: &view,
@@ -850,6 +970,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             span: &span,
             attempt_index: attempt,
             session_id: f.controls.session_id.as_deref(),
+            client_headers: f.client_headers.clone(),
         };
         let invoked = svc
             .providers
@@ -992,7 +1113,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             resp,
             usage,
             upstream,
-            ticket,
+            mut ticket,
             admitted,
             served,
             deployment,
@@ -1054,6 +1175,31 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(rejection);
             }
         };
+        let produced = Produced {
+            op: admitted.op,
+            deployment: Some(deployment.id),
+            usage: &usage,
+        };
+        let body = match self
+            .seal(&f, final_resp, Some(family.as_str()), &mut ticket, produced)
+            .await
+        {
+            Ok(body) => body,
+            Err(error) => {
+                if let Err(settle) = settle_with_retries(
+                    &*svc.admission,
+                    svc.cfg.settle_retries,
+                    ticket,
+                    items,
+                    tokens,
+                )
+                .await
+                {
+                    tracing::error!(event = "unsaved_call_settlement_failed", error = %settle);
+                }
+                return Err(error);
+            }
+        };
         let keyed = self.keyed(&f);
         let influence = self.plugin_influence(&f);
         let request = self.cache_request(&f, &keyed, &influence, row);
@@ -1107,7 +1253,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         seen.tokens_out = usage.output_text.saturating_add(usage.output_reasoning);
         seen.cost = cost.map(|cost| cost.amount()).unwrap_or_default();
         seen.upstream = Some(upstream);
-        let body = self.wrap(&f, final_resp, &family)?;
         Ok(CallResponse {
             status: 200,
             headers,
@@ -1130,7 +1275,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         served: ModelGroupId,
         commit: futures_util::future::BoxFuture<'_, Result<SettleOutcome, AppError>>,
     ) -> Result<SettleOutcome, AppError> {
-        let Some(reusable) = reusable.filter(|value| !carries_opaque(value)) else {
+        let Some(reusable) = reusable.filter(|value| !carries_opaque(value) && E::cacheable(value))
+        else {
             return commit.await;
         };
         let entry = CachedResponse {
@@ -1150,6 +1296,66 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .await
     }
 
+    /// The response of a call as it goes to the client and into the store: this call's own
+    /// identity, the opaque values wrapped with the family that issued them (a cache hit has none),
+    /// and the save of the stored resource attached to the ticket, so that it commits with the
+    /// settlement or not at all.
+    pub(super) async fn seal(
+        &self,
+        f: &Frozen<E>,
+        resp: E::Resp,
+        family: Option<&str>,
+        ticket: &mut Ticket,
+        produced: Produced<'_>,
+    ) -> Result<E::Resp, AppError> {
+        let resp = self.identified(f, resp, family)?;
+        self.attach_effects(f, &resp, ticket, produced).await?;
+        Ok(resp)
+    }
+
+    /// `resp` restamped with this call's identity and wrapped with `family`'s provenance.
+    pub(super) fn identified(
+        &self,
+        f: &Frozen<E>,
+        mut resp: E::Resp,
+        family: Option<&str>,
+    ) -> Result<E::Resp, AppError> {
+        if let Some(meta) = &f.meta {
+            E::restamp(&mut resp, meta);
+        }
+        match family {
+            Some(family) => self.wrap(f, resp, family),
+            None => Ok(resp),
+        }
+    }
+
+    /// Attaches the writes the settlement transaction makes for `resp` to `ticket`.
+    pub(super) async fn attach_effects(
+        &self,
+        f: &Frozen<E>,
+        resp: &E::Resp,
+        ticket: &mut Ticket,
+        produced: Produced<'_>,
+    ) -> Result<(), AppError> {
+        let Some(meta) = &f.meta else {
+            return Ok(());
+        };
+        let effects = E::settle_effects(
+            &self.svc,
+            meta,
+            Terminal {
+                resp,
+                op: produced.op,
+                deployment: produced.deployment,
+                group: f.requested.group,
+                usage: produced.usage,
+            },
+        )
+        .await?;
+        effects.into_iter().for_each(|effect| ticket.attach(effect));
+        Ok(())
+    }
+
     /// The response for the client: the opaque values it carries are wrapped with the sealed
     /// provenance of the deployment family that issued them (§8.15).
     fn wrap(&self, f: &Frozen<E>, resp: E::Resp, family: &str) -> Result<E::Resp, AppError> {
@@ -1167,6 +1373,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 }
 
+/// What a call produced, as the stored resource of its response records it.
+pub(super) struct Produced<'a> {
+    pub(super) op: litellm_domain::ids::OperationId,
+    pub(super) deployment: Option<DeploymentId>,
+    pub(super) usage: &'a Usage,
+}
+
 /// What an upstream call opened: the complete response, or the stream of one.
 pub(super) enum Opened<E: CallEndpoint> {
     Complete(E::Resp, Usage),
@@ -1181,6 +1394,8 @@ pub(super) struct Prepared<E: CallEndpoint> {
     credentials: litellm_ports::provider::ResolvedCredentials,
     pub(super) request: E::Req,
     pub(super) family: String,
+    /// The chat request this attempt sends, when the adapter serves chat only (§7.5).
+    pub(super) bridge: Option<ChatBridge>,
 }
 
 fn family_of(row: &DeploymentRow, base: &url::Url, captured: Option<&str>) -> String {
@@ -1457,6 +1672,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let mut item = settle_item_for_end(admitted.op, completed(usage), detail, &pricing.view())
             .map_err(|_| AppError::Internal("the completed call cannot be settled"))?;
         item.meta = self.event_meta(f, deployment, served, admitted, fallback);
+        let own_credential = matches!(byok(&f.controls, deployment), Ok(None));
+        item.free_quota = own_credential
+            .then(|| {
+                claim_for(
+                    pricing.view().prices,
+                    usage,
+                    deployment.credential_id,
+                    &upstream_model_of(deployment, f.requested.captured.as_deref()),
+                    admitted.event_at,
+                )
+            })
+            .flatten();
         Ok(item)
     }
 }

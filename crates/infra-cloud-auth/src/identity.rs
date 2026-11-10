@@ -1,0 +1,116 @@
+//! Cloud identities of stored credentials, built once and shared across calls.
+//!
+//! One identity keeps its own token cache (assumed-role credentials, Azure AD tokens), so a
+//! credential must map to the same instance on every call. The instance is keyed by a digest of
+//! everything that defines it, so a changed secret, role or tenant never reuses a stale one.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use litellm_util::secret::SecretValue;
+use moka::sync::Cache;
+use sha2::{Digest, Sha256};
+
+use crate::CloudAuthError;
+use crate::aws::{AwsAuth, AwsAuthConfig};
+use crate::azure::AzureAuth;
+
+const CAPACITY: u64 = 1024;
+const IDLE: Duration = Duration::from_secs(3600);
+const NO_OWN_AWS_IDENTITY: &str = "an organization's aws credential carries no keys of its own";
+
+/// The AWS and Azure identities of the stored credentials in use.
+#[derive(Clone)]
+pub struct CloudIdentities {
+    aws: Cache<[u8; 32], Arc<AwsAuth>>,
+    azure: Cache<[u8; 32], Arc<AzureAuth>>,
+}
+
+impl Default for CloudIdentities {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn cache<V: Clone + Send + Sync + 'static>() -> Cache<[u8; 32], V> {
+    Cache::builder()
+        .max_capacity(CAPACITY)
+        .time_to_idle(IDLE)
+        .build()
+}
+
+fn digest(parts: &[&str]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part.len().to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn aws_key(config: &AwsAuthConfig) -> [u8; 32] {
+    let (keys, access_key, secret, token) = match &config.static_keys {
+        Some((access_key, secret, token)) => (
+            "keys",
+            access_key.as_str(),
+            secret.expose(),
+            token.as_ref().map_or("", SecretValue::expose),
+        ),
+        None => ("host", "", "", ""),
+    };
+    let (role, role_arn) = match &config.role_arn {
+        Some(arn) => ("role", arn.as_str()),
+        None => ("norole", ""),
+    };
+    digest(&[
+        keys,
+        &config.region,
+        access_key,
+        secret,
+        token,
+        role,
+        role_arn,
+        config.external_id.as_deref().unwrap_or(""),
+    ])
+}
+
+impl CloudIdentities {
+    pub fn new() -> Self {
+        Self {
+            aws: cache(),
+            azure: cache(),
+        }
+    }
+
+    /// The AWS identity of `config`. An organization's credential must carry its own access
+    /// keys: without them the identity would be the host's, which a tenant never borrows.
+    pub fn aws(
+        &self,
+        org_owned: bool,
+        config: AwsAuthConfig,
+    ) -> Result<Arc<AwsAuth>, CloudAuthError> {
+        if org_owned && config.static_keys.is_none() {
+            tracing::error!("an organization's aws credential has no keys of its own");
+            return Err(CloudAuthError::Credentials(NO_OWN_AWS_IDENTITY.to_owned()));
+        }
+        let key = aws_key(&config);
+        self.aws
+            .try_get_with(key, || AwsAuth::new(config).map(Arc::new))
+            .map_err(|error| (*error).clone())
+    }
+
+    /// The service principal `client_id` of `tenant` with its client secret.
+    pub fn azure_client_secret(
+        &self,
+        tenant: &str,
+        client_id: &str,
+        secret: &SecretValue,
+    ) -> Result<Arc<AzureAuth>, CloudAuthError> {
+        let key = digest(&[tenant, client_id, secret.expose()]);
+        self.azure
+            .try_get_with(key, || {
+                AzureAuth::client_secret(tenant, client_id, secret).map(Arc::new)
+            })
+            .map_err(|error| (*error).clone())
+    }
+}

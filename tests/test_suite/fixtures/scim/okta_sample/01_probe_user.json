@@ -1,0 +1,1 @@
+{"method": "GET", "path": "/Users?filter=userName%20eq%20%22isaac.brock%40example.com%22&startIndex=1&count=100", "status": 200, "expect": {"totalResults": 0}}

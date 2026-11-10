@@ -1,0 +1,136 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id, r.internal_id, r.kind, r.parent_id, r.team_id, t.org_id,\n                          r.owner_user_id, r.owner_service_account_id, r.key_id, r.state,\n                          r.placement, r.min_bindings, r.min_bindings_any, r.purpose, r.metadata,\n                          r.bytes, r.version,\n                          (extract(epoch from r.created_at) * 1000000)::bigint AS \"created_us!\",\n                          (extract(epoch from r.expires_at) * 1000000)::bigint AS \"expires_us\",\n                          (extract(epoch from r.deleted_at) * 1000000)::bigint AS \"deleted_us\"\n                     FROM managed_resources r JOIN teams t ON t.id = r.team_id\n                    WHERE r.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "internal_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "parent_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "owner_user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 7,
+        "name": "owner_service_account_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 8,
+        "name": "key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 9,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "placement",
+        "type_info": "UuidArray"
+      },
+      {
+        "ordinal": 11,
+        "name": "min_bindings",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 12,
+        "name": "min_bindings_any",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 13,
+        "name": "purpose",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 14,
+        "name": "metadata",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 15,
+        "name": "bytes",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 16,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 17,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 18,
+        "name": "expires_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 19,
+        "name": "deleted_us",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "f5a1d0e2b21a1e53b37f49281893b43305dc49a8eace3ec257321d36351637dc"
+}

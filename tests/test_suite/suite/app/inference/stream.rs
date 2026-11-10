@@ -1774,3 +1774,129 @@ async fn a_committed_stream_runs_on_the_service_task_tracker() {
     })
     .await;
 }
+
+fn out_of_band_usage() -> Usage {
+    Usage {
+        input_uncached: 7,
+        cache_read: 2,
+        output_text: 5,
+        output_reasoning: 3,
+        usage_source: litellm_domain::usage::UsageSource::Upstream,
+        ..Usage::estimated()
+    }
+}
+
+fn answer_without_usage_chunk(usage: Usage) -> Vec<Scripted> {
+    vec![
+        delta(json!({"role": "assistant", "content": ""})),
+        delta(json!({"content": "hello"})),
+        finish(),
+        Scripted::Usage(usage),
+    ]
+}
+
+fn asking(group: &str) -> Value {
+    let mut body = streamed(group);
+    body["stream_options"] = json!({"include_usage": true});
+    body
+}
+
+fn usage_frames(frames: &[String]) -> Vec<&String> {
+    frames
+        .iter()
+        .filter(|frame| frame.contains("\"usage\""))
+        .collect()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn out_of_band_usage_becomes_the_client_usage_chunk() {
+    bounded(async {
+        let mut rig = Rig::open("stream_usage_synthesized", Setup::default()).await;
+        stubbed(&mut rig, "synth").await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(answer_without_usage_chunk(out_of_band_usage()));
+        let frames = all_frames(body_of(rig.call(asking("synth"), &[]).await.unwrap())).await;
+        let carrying = usage_frames(&frames);
+        assert_eq!(carrying.len(), 1, "{frames:?}");
+        let chunk: Value = serde_json::from_str(
+            carrying[0]
+                .trim_start_matches("data: ")
+                .trim_end_matches('\n'),
+        )
+        .unwrap();
+        assert_eq!(chunk["choices"], json!([]), "{chunk}");
+        assert_eq!(chunk["id"], "stub-1", "the stream's own identity: {chunk}");
+        assert_eq!(chunk["model"], "stub", "{chunk}");
+        assert_eq!(chunk["usage"]["prompt_tokens"], 9, "{chunk}");
+        assert_eq!(chunk["usage"]["completion_tokens"], 8, "{chunk}");
+        assert_eq!(chunk["usage"]["total_tokens"], 17, "{chunk}");
+        assert_eq!(chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 2);
+        assert_eq!(
+            chunk["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            3
+        );
+        let at = frames
+            .iter()
+            .position(|frame| frame == carrying[0])
+            .unwrap();
+        assert!(
+            frames[..at]
+                .iter()
+                .any(|frame| frame.contains("finish_reason")),
+            "the usage chunk follows the finish chunk: {frames:?}"
+        );
+        assert_eq!(frames.last().map(String::as_str), Some(DONE), "{frames:?}");
+        settled_operations(&rig, 1).await;
+        let settled = usage_of(&written(&rig)[0]);
+        assert_eq!(
+            (
+                settled.input_uncached + settled.cache_read,
+                settled.output_text + settled.output_reasoning
+            ),
+            (9, 8),
+            "the client's figure is the ledger's"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn no_usage_chunk_for_a_client_that_did_not_ask() {
+    bounded(async {
+        let mut rig = Rig::open("stream_usage_not_asked", Setup::default()).await;
+        stubbed(&mut rig, "quiet").await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(answer_without_usage_chunk(out_of_band_usage()));
+        let frames = all_frames(body_of(rig.call(streamed("quiet"), &[]).await.unwrap())).await;
+        assert!(usage_frames(&frames).is_empty(), "{frames:?}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_upstream_usage_chunk_is_not_doubled() {
+    bounded(async {
+        let mut rig = Rig::open("stream_usage_not_doubled", Setup::default()).await;
+        stubbed(&mut rig, "once").await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(super::rig::default_script(&out_of_band_usage()));
+        let frames = all_frames(body_of(rig.call(asking("once"), &[]).await.unwrap())).await;
+        assert_eq!(usage_frames(&frames).len(), 1, "{frames:?}");
+        rig.close().await;
+    })
+    .await;
+}

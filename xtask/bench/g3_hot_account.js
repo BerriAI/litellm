@@ -1,5 +1,6 @@
 import http from 'k6/http';
 import exec from 'k6/execution';
+import ws from 'k6/ws';
 import { check } from 'k6';
 import { Counter, Rate, Trend } from 'k6/metrics';
 import { textSummary } from 'https://jslib.k6.io/k6-summary/0.1.0/index.js';
@@ -17,6 +18,14 @@ const SAMPLE_S = Number(__ENV.SAMPLE_S || 600);
 const PRE_ALLOCATED_VUS = Number(__ENV.PRE_ALLOCATED_VUS || 200);
 const MAX_VUS = Number(__ENV.MAX_VUS || 4000);
 const SUMMARY_OUT = __ENV.SUMMARY_OUT || 'g3-summary.json';
+// The P4 families (Background Responses, managed resources, asynchronous jobs, Realtime sessions)
+// are this share of the whole mix (adr_007 G3), split among four scenarios.
+const P4_SHARE = 0.165;
+const P4_RATE = (RATE * P4_SHARE) / (1 - P4_SHARE);
+const P4_SPLIT = { responsesBackground: 0.4, resource: 0.3, asyncJob: 0.2, realtimeSession: 0.1 };
+const WS_URL = (__ENV.WS_URL || GATEWAY_URL).replace(/^http/, 'ws');
+const P4_MODEL = __ENV.P4_MODEL || MODEL;
+const REALTIME_MODEL = __ENV.REALTIME_MODEL || P4_MODEL;
 
 const FAILURE_MS = 3600000;
 const NON_STREAM_SHARE = 38 / (38 + 42);
@@ -27,16 +36,20 @@ if (!GATEWAY_URL || !DIRECT_URL || HOT_API_KEYS.length === 0 || BACKGROUND_API_K
   );
 }
 
-const arrival = (fn, rate, startTime, duration) => ({
+const arrival = (fn, rate, startTime, duration, timeUnit = '1s') => ({
   executor: 'constant-arrival-rate',
   exec: fn,
   rate,
-  timeUnit: '1s',
+  timeUnit,
   duration: `${duration}s`,
   startTime: `${startTime}s`,
   preAllocatedVUs: PRE_ALLOCATED_VUS,
   maxVUs: MAX_VUS,
 });
+
+// A per-minute rate keeps the share exact where the per-second one would not be a whole number.
+const p4Arrival = (fn, split) =>
+  arrival(fn, Math.max(1, Math.round(P4_RATE * split * 60)), WARMUP_S, SAMPLE_S, '1m');
 
 export const options = {
   scenarios: {
@@ -44,6 +57,10 @@ export const options = {
     sample: arrival('hot', RATE, WARMUP_S, SAMPLE_S),
     direct_stream: arrival('directStream', RATE / 2, WARMUP_S, SAMPLE_S),
     background: arrival('background', BACKGROUND_RATE, 0, WARMUP_S + SAMPLE_S),
+    responses_background: p4Arrival('responsesBackground', P4_SPLIT.responsesBackground),
+    resource: p4Arrival('resource', P4_SPLIT.resource),
+    async_job: p4Arrival('asyncJob', P4_SPLIT.asyncJob),
+    realtime_session: p4Arrival('realtimeSession', P4_SPLIT.realtimeSession),
   },
   summaryTrendStats: ['min', 'med', 'p(90)', 'p(99)', 'max', 'count'],
   thresholds: {
@@ -51,6 +68,11 @@ export const options = {
     'dropped_iterations{scenario:sample}': ['count==0'],
     'dropped_iterations{scenario:direct_stream}': ['count==0'],
     'dropped_iterations{scenario:background}': ['count==0'],
+    'dropped_iterations{scenario:responses_background}': ['count==0'],
+    'dropped_iterations{scenario:resource}': ['count==0'],
+    'dropped_iterations{scenario:async_job}': ['count==0'],
+    'dropped_iterations{scenario:realtime_session}': ['count==0'],
+    'p4_errors': ['rate<=0.001'],
     'completed{scenario:sample}': [`count>=${Math.ceil(0.99 * RATE * SAMPLE_S)}`],
   },
 };
@@ -58,6 +80,7 @@ export const options = {
 http.setResponseCallback(http.expectedStatuses(200));
 
 const benchErrors = new Rate('bench_errors');
+const p4Errors = new Rate('p4_errors');
 const completed = new Counter('completed');
 const missingUpstreamUs = new Counter('missing_upstream_us');
 const e2eNonStream = new Trend('e2e_nonstream_ms', true);
@@ -140,6 +163,52 @@ export function background() {
   const key = BACKGROUND_API_KEYS[iteration % BACKGROUND_API_KEYS.length];
   const { ok } = post(GATEWAY_URL, key, stream);
   benchErrors.add(!ok);
+}
+
+function p4Get(path, scenarioKeys) {
+  const iteration = exec.scenario.iterationInTest;
+  const key = scenarioKeys[iteration % scenarioKeys.length];
+  return http.get(`${GATEWAY_URL}${path}`, { headers: { Authorization: `Bearer ${key}` } });
+}
+
+export function responsesBackground() {
+  const iteration = exec.scenario.iterationInTest;
+  const key = BACKGROUND_API_KEYS[iteration % BACKGROUND_API_KEYS.length];
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` };
+  const created = http.post(
+    `${GATEWAY_URL}/v1/responses`,
+    JSON.stringify({ model: P4_MODEL, input: 'hi', background: true, store: true, max_output_tokens: 16 }),
+    { headers },
+  );
+  let ok = check(created, { 'background create is 200': (r) => r.status === 200 });
+  if (ok) {
+    const polled = http.get(`${GATEWAY_URL}/v1/responses/${created.json('id')}`, { headers });
+    ok = check(polled, { 'background poll is 200': (r) => r.status === 200 });
+  }
+  p4Errors.add(!ok);
+}
+
+export function resource() {
+  const res = p4Get('/v1/files?limit=1', BACKGROUND_API_KEYS);
+  p4Errors.add(!check(res, { 'file list is 200': (r) => r.status === 200 }));
+}
+
+export function asyncJob() {
+  const res = p4Get('/v1/batches?limit=1', BACKGROUND_API_KEYS);
+  p4Errors.add(!check(res, { 'batch list is 200': (r) => r.status === 200 }));
+}
+
+export function realtimeSession() {
+  const iteration = exec.scenario.iterationInTest;
+  const key = BACKGROUND_API_KEYS[iteration % BACKGROUND_API_KEYS.length];
+  const res = ws.connect(
+    `${WS_URL}/v1/realtime?model=${REALTIME_MODEL}`,
+    { headers: { Authorization: `Bearer ${key}` } },
+    (socket) => {
+      socket.on('open', () => socket.setTimeout(() => socket.close(), 1000));
+    },
+  );
+  p4Errors.add(!check(res, { 'realtime upgrade is 101': (r) => r && r.status === 101 }));
 }
 
 export function handleSummary(data) {

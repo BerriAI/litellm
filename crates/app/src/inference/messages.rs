@@ -12,8 +12,15 @@ use serde_json::value::RawValue;
 
 use litellm_domain::router::commit::EventKind;
 
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
+use litellm_protocol::chat;
+
 use super::mock_stream::pieces;
 use super::{CallEndpoint, Identity, Join, MOCK_TEXT, SeamOutput};
+use crate::bridge::b3;
+use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
+use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport};
 
 pub struct MessagesEndpoint;
 
@@ -26,6 +33,31 @@ impl CallEndpoint for MessagesEndpoint {
 
     fn model(req: &messages::Request) -> &str {
         &req.model
+    }
+
+    fn serves_bridge(bridge: Bridge) -> bool {
+        bridge == Bridge::B3
+    }
+
+    fn to_chat(
+        req: &messages::Request,
+        cx: &BridgeCx<'_>,
+    ) -> Option<Result<(chat::Request, LossyReport), BridgeError>> {
+        Some(b3::request(req, cx))
+    }
+
+    fn from_chat_response(
+        resp: chat::Response,
+        cx: &ReplyCx<'_>,
+    ) -> Option<Result<(messages::Response, LossyReport), ResponseError>> {
+        Some(b3::response(resp, cx))
+    }
+
+    fn from_chat_stream(
+        stream: BoxStream<'static, Result<chat::Chunk, StreamFault>>,
+        cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<StreamEvent>, StreamFault>>> {
+        Some(b3::stream(stream, cx).boxed())
     }
 
     fn max_tokens(req: &messages::Request) -> Option<u64> {

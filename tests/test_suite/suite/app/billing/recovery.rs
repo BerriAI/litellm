@@ -11,7 +11,8 @@ use futures_util::future::join_all;
 use jiff::Timestamp;
 use litellm_app::UlidGen;
 use litellm_app::billing::{
-    LeaseKeeper, ManualResolution, RecoveryConfig, RecoveryLoop, worker_is_gone,
+    ExpiredOpHook, LeaseKeeper, ManualResolution, RecoveryConfig, RecoveryHookError, RecoveryLoop,
+    worker_is_gone,
 };
 use litellm_app::ops::{PgHealthFeed, PgHealthReceiver, PostgresHealth};
 use litellm_domain::authz::{Role, RoleScope};
@@ -80,6 +81,18 @@ impl Recovery {
         batch: u32,
         interval: Duration,
     ) -> Recovery {
+        Recovery::start_with_hooks(repo, health, ttl, batch, interval, Vec::new())
+    }
+
+    /// [`Recovery::start`] with `hooks` registered on the loop.
+    pub(super) fn start_with_hooks(
+        repo: PgBillingRepo,
+        health: PgHealthReceiver,
+        ttl: Duration,
+        batch: u32,
+        interval: Duration,
+        hooks: Vec<Arc<dyn ExpiredOpHook>>,
+    ) -> Recovery {
         let stop = CancellationToken::new();
         let task = tokio::spawn(RecoveryLoop::run(
             repo,
@@ -90,6 +103,7 @@ impl Recovery {
                 batch,
                 lease_ttl: ttl,
             },
+            Arc::from(hooks),
             stop.clone(),
         ));
         Recovery { stop, task }
@@ -237,6 +251,7 @@ async fn ack_loss_replay_and_recovery_race_settle_once() {
         unknown.usage_detail = llm_detail(&l, deployment, Usage::default());
         l.repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![unknown],
@@ -288,6 +303,7 @@ async fn ack_loss_replay_and_recovery_race_settle_once() {
         let _lost_ack = l
             .repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease2),
                 items: vec![item()],
@@ -298,6 +314,7 @@ async fn ack_loss_replay_and_recovery_race_settle_once() {
             let settled = l
                 .repo
                 .settle(SettlementBatch {
+                    effects: Vec::new(),
                     release: Vec::new(),
                     lease: Some(lease2),
                     items: vec![item()],
@@ -351,6 +368,7 @@ async fn cross_month_replay_keeps_event_at() {
             item
         };
         let batch = || SettlementBatch {
+            effects: Vec::new(),
             release: Vec::new(),
             lease: Some(lease),
             items: vec![item()],
@@ -424,6 +442,7 @@ async fn in_flight_stream_survives_connection_loss_and_settles_with_original_gen
         item.cost = cost.clone();
         let settled = repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![item],
@@ -467,6 +486,7 @@ async fn taken_over_worker_submits_evidence() {
         // The original worker's settlement is fenced by the new generation...
         assert_eq!(
             repo.settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![item],
@@ -636,6 +656,7 @@ fn worker_is_gone_rules() {
         lease_owner: Some(owner),
         org: OrgId::new(Ulid::new()),
         deployment: Some(DeploymentId::new(Ulid::new())),
+        response: None,
     };
     let ttl = Duration::from_secs(600);
     let now = Timestamp::from_second(1_800_000_000).unwrap();
@@ -1170,6 +1191,7 @@ async fn settling_a_still_reserved_attached_op_is_an_invalid_transition() {
         let err = l
             .repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![settlement(
@@ -1391,6 +1413,69 @@ async fn failing_rows_never_stall_recovery() {
         .await
         .unwrap();
         assert_eq!(stuck, 3);
+        l.close().await;
+    })
+    .await;
+}
+
+/// A hook that records what recovery hands it.
+struct Seen(std::sync::Mutex<Vec<(OperationId, ExpireOutcome)>>);
+
+impl ExpiredOpHook for Seen {
+    fn on_expired<'a>(
+        &'a self,
+        op: &'a ExpiredOp,
+        outcome: ExpireOutcome,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), RecoveryHookError>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((op.id, outcome));
+            Ok(())
+        })
+    }
+}
+
+/// A hook that always fails.
+struct Failing;
+
+impl ExpiredOpHook for Failing {
+    fn on_expired<'a>(
+        &'a self,
+        _: &'a ExpiredOp,
+        _: ExpireOutcome,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), RecoveryHookError>> {
+        Box::pin(async { Err(RecoveryHookError("the store is down".to_owned())) })
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn recovery_hands_each_moved_operation_to_every_hook_even_after_a_failing_one() {
+    bounded(async {
+        let l = Ledger::open("app_recovery_hooks", 2).await;
+        let ttl = Duration::from_secs(1);
+        let repo = repo_with(&l, ttl);
+        let (_feed, health) = PgHealthFeed::channel();
+        let seen = Arc::new(Seen(std::sync::Mutex::new(Vec::new())));
+        let recovery = Recovery::start_with_hooks(
+            repo.clone(),
+            health,
+            ttl,
+            100,
+            Duration::from_millis(100),
+            vec![
+                Arc::new(Failing),
+                Arc::clone(&seen) as Arc<dyn ExpiredOpHook>,
+            ],
+        );
+        let deployment = l.deployment().await;
+        let (op, _, _) = dispatched_on(&repo, &l, "0.50", deployment).await;
+        wait_state(&l, op, "uncertain", Duration::from_secs(5)).await;
+        recovery.stop().await;
+        let handed = seen.0.lock().unwrap().clone();
+        assert_eq!(handed, vec![(op, ExpireOutcome::Uncertain)]);
         l.close().await;
     })
     .await;

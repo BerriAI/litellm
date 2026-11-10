@@ -7,13 +7,20 @@
 
 use litellm_domain::limits::{Budget, BudgetPeriod, LimitPolicy, RateLimits};
 use litellm_domain::money::Money;
+use litellm_test_suite::fake_ollama::{Behavior, FakeOllama, Step};
+use litellm_test_suite::faults::{Fault, FaultProxy};
 use litellm_test_suite::sdk;
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use serial_test::serial;
+use std::time::Duration;
 use url::Url;
 
+use crate::e2e::ollama::{
+    Gateway as StreamGateway, Group, frame, last, quick_stream, reason_of, usage_of,
+};
+use crate::e2e::recorded;
 use crate::server::p3_wiring::{Gateway, Reply, post_request, send, test_key};
 
 const NO_UPSTREAM: &str = "http://127.0.0.1:9/v1";
@@ -444,4 +451,217 @@ async fn errors_invalid_control_400_names_param() {
     };
     assert_anthropic_report(&anthropic, "BadRequestError", 400, "invalid_request_error");
     assert_message_contains(&anthropic["message"], BOGUS_CONTROL);
+}
+
+const STREAM_CHAT: &str = "/v1/chat/completions";
+const STREAM_GROUP: &str = "local";
+const CUT_AFTER_FRAMES: u32 = 3;
+
+fn cut_script() -> Behavior {
+    Behavior::Stream(vec![
+        frame("one "),
+        frame("two "),
+        frame("three "),
+        frame("four "),
+        frame("five"),
+        last(11, 5),
+    ])
+}
+
+async fn stream_gateway(case: &str, upstream: &str) -> StreamGateway {
+    StreamGateway::open(case, &[Group::new(STREAM_GROUP, &[upstream])], |_| {}).await
+}
+
+async fn cut_gateway(case: &str) -> (StreamGateway, FakeOllama, FaultProxy) {
+    let upstream = FakeOllama::start(cut_script()).await.unwrap();
+    let proxy = FaultProxy::start(upstream.addr(), Fault::CutAfterFrames(CUT_AFTER_FRAMES))
+        .await
+        .unwrap();
+    let gateway = stream_gateway(case, &format!("http://{}", proxy.addr())).await;
+    (gateway, upstream, proxy)
+}
+
+async fn stream_openai_wire(gateway: &StreamGateway) -> Reply {
+    let body = json!({
+        "model": STREAM_GROUP,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    .to_string();
+    send(
+        gateway.port(),
+        &post_request(STREAM_CHAT, Some(&gateway.key), &[], &body),
+    )
+    .await
+}
+
+fn data_frames(body: &str) -> Vec<String> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|data| data.trim().to_owned())
+        .collect()
+}
+
+fn stream_report(test: &str, script: &str, gateway: &StreamGateway, args: Value) -> Option<Value> {
+    if !sdk::ensure_installed(test).unwrap() {
+        return None;
+    }
+    let base = Url::parse(&format!("http://127.0.0.1:{}", gateway.port())).unwrap();
+    Some(sdk::run_case(script, &base, &SecretValue::new(gateway.key.clone()), &args).unwrap())
+}
+
+fn stream_args() -> Value {
+    json!({"model": STREAM_GROUP})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn stream_openai_wire_parses_chunks_and_usage() {
+    let upstream = FakeOllama::start(quick_stream()).await.unwrap();
+    let gateway = stream_gateway("sdk_stream_openai_wire", &upstream.base_url()).await;
+    let reply = stream_openai_wire(&gateway).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let frames = data_frames(&reply.body);
+    assert_eq!(
+        frames.last().map(String::as_str),
+        Some("[DONE]"),
+        "{}",
+        reply.body
+    );
+    let chunks: Vec<Value> = frames
+        .iter()
+        .filter(|frame| frame.as_str() != "[DONE]")
+        .map(|frame| serde_json::from_str(frame).unwrap())
+        .collect();
+    let text: String = chunks
+        .iter()
+        .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(text, "hello world");
+    let usage = chunks
+        .iter()
+        .find(|chunk| chunk["usage"].is_object())
+        .unwrap_or_else(|| panic!("no usage chunk: {}", reply.body));
+    assert_eq!(usage["usage"]["prompt_tokens"], 11);
+    assert_eq!(usage["usage"]["completion_tokens"], 3);
+    gateway.wait_settled(1).await;
+    let events = gateway.events().await;
+    assert_eq!(usage_of(&events[0]), (Some(11), Some(3)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn stream_openai_parses_chunks_and_usage() {
+    let upstream = FakeOllama::start(quick_stream()).await.unwrap();
+    let gateway = stream_gateway("sdk_stream_openai", &upstream.base_url()).await;
+    let Some(report) = stream_report(
+        "sdk::stream_openai_parses_chunks_and_usage",
+        "stream_openai",
+        &gateway,
+        stream_args(),
+    ) else {
+        return;
+    };
+    assert_eq!(report["class"], Value::Null, "{report}");
+    assert_eq!(report["text"], "hello world", "{report}");
+    assert_eq!(report["usage"]["prompt_tokens"], 11, "{report}");
+    assert_eq!(report["usage"]["completion_tokens"], 3, "{report}");
+    gateway.wait_settled(1).await;
+    let events = gateway.events().await;
+    assert_eq!(usage_of(&events[0]), (Some(11), Some(3)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn stream_post_commit_error_openai_wire() {
+    let (gateway, _upstream, _proxy) = cut_gateway("sdk_stream_error_openai_wire").await;
+    let reply = stream_openai_wire(&gateway).await;
+    assert_eq!(
+        reply.status, 200,
+        "the status was sent before the cut: {}",
+        reply.body
+    );
+    let frames = data_frames(&reply.body);
+    assert!(
+        frames.iter().any(|frame| frame.contains("\"error\"")),
+        "{}",
+        reply.body
+    );
+    assert!(
+        !frames.iter().any(|frame| frame == "[DONE]"),
+        "{}",
+        reply.body
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn stream_post_commit_error_openai() {
+    let (gateway, _upstream, _proxy) = cut_gateway("sdk_stream_error_openai").await;
+    let Some(report) = stream_report(
+        "sdk::stream_post_commit_error_openai",
+        "stream_openai",
+        &gateway,
+        stream_args(),
+    ) else {
+        return;
+    };
+    assert_ne!(
+        report["class"],
+        Value::Null,
+        "the SDK threw while iterating: {report}"
+    );
+    assert_eq!(report["is_api_error"], true, "{report}");
+    assert!(
+        report["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("one")),
+        "{report}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn cancel_mid_stream_settles_partial() {
+    let upstream = FakeOllama::start(Behavior::Stream(vec![
+        frame("first "),
+        Step::Pause(Duration::from_millis(100)),
+        frame("second "),
+        Step::Hang,
+    ]))
+    .await
+    .unwrap();
+    let gateway = stream_gateway("sdk_stream_cancel", &upstream.base_url()).await;
+    let args = json!({"model": STREAM_GROUP, "abort_after_text": true});
+    let Some(report) = stream_report(
+        "sdk::cancel_mid_stream_settles_partial",
+        "stream_openai",
+        &gateway,
+        args,
+    ) else {
+        return;
+    };
+    assert_eq!(report["aborted"], true, "{report}");
+    let ops = gateway.wait_settled(1).await;
+    assert_eq!(ops[0].basis.as_deref(), Some("partial_evidence"));
+    assert_eq!(reason_of(&ops[0]), Some("client_cancelled"));
+}
+
+fn anthropic_stream_case(test: &str) {
+    let test = format!("sdk::{test}");
+    if recorded::cells_recorded(&test, &["anthropic/msg/stream"]) {
+        recorded::driver_pending(&test);
+    }
+}
+
+#[test]
+fn stream_anthropic_parses_events() {
+    anthropic_stream_case("stream_anthropic_parses_events");
+}
+
+#[test]
+fn stream_post_commit_error_anthropic() {
+    anthropic_stream_case("stream_post_commit_error_anthropic");
 }

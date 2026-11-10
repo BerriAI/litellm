@@ -48,7 +48,7 @@ fn text(value: &str) -> toml::Value {
 
 // ---- Fake upstream scripts ----
 
-fn frame(content: &str) -> Step {
+pub(crate) fn frame(content: &str) -> Step {
     Step::Line(
         json!({ "model": MODEL, "created_at": CREATED_AT,
                 "message": { "role": "assistant", "content": content }, "done": false })
@@ -56,7 +56,7 @@ fn frame(content: &str) -> Step {
     )
 }
 
-fn last(input: u64, output: u64) -> Step {
+pub(crate) fn last(input: u64, output: u64) -> Step {
     Step::Line(
         json!({ "model": MODEL, "created_at": CREATED_AT,
                 "message": { "role": "assistant", "content": "" }, "done": true,
@@ -74,7 +74,7 @@ fn answer(content: &str, input: u64, output: u64) -> Behavior {
 }
 
 /// A stream that completes at once.
-fn quick_stream() -> Behavior {
+pub(crate) fn quick_stream() -> Behavior {
     Behavior::Stream(vec![
         frame("hel"),
         frame("lo wor"),
@@ -86,7 +86,7 @@ fn quick_stream() -> Behavior {
 // ---- The gateway process ----
 
 /// One model group served by ollama deployments.
-struct Group {
+pub(crate) struct Group {
     name: &'static str,
     routing: RoutingPolicy,
     upstreams: Vec<String>,
@@ -94,7 +94,7 @@ struct Group {
 }
 
 impl Group {
-    fn new(name: &'static str, upstreams: &[&str]) -> Group {
+    pub(crate) fn new(name: &'static str, upstreams: &[&str]) -> Group {
         Group {
             name,
             routing: RoutingPolicy::default(),
@@ -104,17 +104,21 @@ impl Group {
     }
 }
 
-struct Gateway {
+pub(crate) struct Gateway {
     _fx: Fixture,
-    key: String,
-    server: ServerProcess,
+    pub(crate) key: String,
+    pub(crate) server: ServerProcess,
     pool: PgPool,
 }
 
 impl Gateway {
     /// A server over a fresh database holding an organization, a team and a key of the test and
     /// `groups`, gateway-wide and granted to the organization. `tune` edits the configuration.
-    async fn open(case: &str, groups: &[Group], tune: impl FnOnce(&mut toml::Table)) -> Gateway {
+    pub(crate) async fn open(
+        case: &str,
+        groups: &[Group],
+        tune: impl FnOnce(&mut toml::Table),
+    ) -> Gateway {
         let fx = Fixture::new(case);
         let pool = fx.db.pool().await.unwrap();
         let key = test_key();
@@ -175,7 +179,7 @@ impl Gateway {
         gateway
     }
 
-    fn port(&self) -> u16 {
+    pub(crate) fn port(&self) -> u16 {
         self.server.port()
     }
 
@@ -226,7 +230,7 @@ impl Gateway {
         stream
     }
 
-    async fn ops(&self) -> Vec<Op> {
+    pub(crate) async fn ops(&self) -> Vec<Op> {
         sqlx::query!(
             "SELECT state, settlement_basis, evidence FROM billing_operations ORDER BY created_at"
         )
@@ -242,7 +246,7 @@ impl Gateway {
         .collect()
     }
 
-    async fn events(&self) -> Vec<Event> {
+    pub(crate) async fn events(&self) -> Vec<Event> {
         sqlx::query!(
             "SELECT origin, settlement_basis, status, detail FROM spend_events ORDER BY event_at"
         )
@@ -270,7 +274,7 @@ impl Gateway {
 
     /// Waits until `expected` operations exist and none is open, no reservation is held: nothing
     /// waits for lease recovery (`lease_ttl` is ten minutes).
-    async fn wait_settled(&self, expected: usize) -> Vec<Op> {
+    pub(crate) async fn wait_settled(&self, expected: usize) -> Vec<Op> {
         let deadline = Instant::now() + SETTLE_WITHIN;
         loop {
             let ops = self.ops().await;
@@ -294,17 +298,17 @@ impl Gateway {
     }
 }
 
-struct Op {
-    state: String,
-    basis: Option<String>,
-    evidence: Option<Value>,
+pub(crate) struct Op {
+    pub(crate) state: String,
+    pub(crate) basis: Option<String>,
+    pub(crate) evidence: Option<Value>,
 }
 
-struct Event {
-    origin: String,
-    basis: Option<String>,
-    status: String,
-    detail: Value,
+pub(crate) struct Event {
+    pub(crate) origin: String,
+    pub(crate) basis: Option<String>,
+    pub(crate) status: String,
+    pub(crate) detail: Value,
 }
 
 async fn grant(pool: &PgPool, group: ModelGroupId, ids: &FixtureIds) {
@@ -350,7 +354,7 @@ async fn read_to_end(stream: &mut TcpStream, seen: &mut String, within: Duration
     seen.push_str(&String::from_utf8_lossy(&rest));
 }
 
-fn usage_of(event: &Event) -> (Option<u64>, Option<u64>) {
+pub(crate) fn usage_of(event: &Event) -> (Option<u64>, Option<u64>) {
     (
         event
             .detail
@@ -363,7 +367,7 @@ fn usage_of(event: &Event) -> (Option<u64>, Option<u64>) {
     )
 }
 
-fn reason_of(op: &Op) -> Option<&str> {
+pub(crate) fn reason_of(op: &Op) -> Option<&str> {
     op.evidence.as_ref()?.get("reason")?.as_str()
 }
 

@@ -195,6 +195,8 @@ pub enum AuthFailureScope {
     Ip(IpAddr),
     KeyPrefix(KeyPrefix),
     EventLoggingIp(IpAddr),
+    /// The requests of the unauthenticated passthrough endpoints (`auth = none`), per source IP.
+    PassthroughIp(IpAddr),
 }
 
 pub trait RateLimiter: Send + Sync {

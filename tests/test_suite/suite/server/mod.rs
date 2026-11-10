@@ -5,6 +5,9 @@ mod config;
 mod metrics_port;
 mod p2_wiring;
 pub(crate) mod p3_wiring;
+mod p4_wiring;
+mod p5_tokenizer_wiring;
+mod p6_wiring;
 mod roles;
 mod seed;
 mod startup;
@@ -24,7 +27,7 @@ use serde_json::Value;
 /// Startup of a server against a fresh database stays well below this.
 pub(crate) const STARTUP: Duration = Duration::from_secs(60);
 
-const STARTUP_STEPS: [&str; 10] = [
+const STARTUP_STEPS: [&str; 11] = [
     "bootstrap_config",
     "secrets_kek",
     "postgres",
@@ -32,6 +35,7 @@ const STARTUP_STEPS: [&str; 10] = [
     "listen",
     "snapshot_load",
     "backlog_drain",
+    "license_evaluation",
     "scheduler",
     "http_listen",
     "ready",

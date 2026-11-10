@@ -6,17 +6,25 @@
 //! every address the host resolves to, and the connection is made only to the checked addresses.
 
 mod client;
+mod documents;
 mod error;
 pub mod k8s;
+pub mod multipart;
+pub mod passthrough;
+pub mod passthrough_socket;
 mod policy;
 pub mod record;
 mod resolver;
 mod stream;
+mod txt;
+pub mod ws;
 
 pub use client::{
     ClientIdentity, ClientTimeouts, ConnectionReuse, Egress, HttpClients, HttpConfig, OrgHostnameTargets,
     OutboundClient, OutboundResponse, PoolKey, TlsProfile,
 };
+pub use documents::HttpDocumentFetcher;
 pub use error::{HttpError, PolicyViolation};
 pub use policy::UrlPolicy;
 pub use resolver::{Lookup, NameResolver, SystemResolver};
+pub use txt::TxtResolver;

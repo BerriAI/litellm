@@ -146,6 +146,31 @@ pub struct Usage {
     pub extra: Extra,
 }
 
+/// What an interaction status means to the gateway. A literal outside the list is `Unknown`,
+/// never read as a finished interaction: settlement waits for a status it recognises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InteractionStage {
+    Active,
+    RequiresAction,
+    Completed,
+    Failed,
+    Cancelled,
+    Unknown,
+}
+
+impl Response {
+    pub fn stage(&self) -> InteractionStage {
+        match self.status.as_str() {
+            "in_progress" | "queued" => InteractionStage::Active,
+            "requires_action" => InteractionStage::RequiresAction,
+            "completed" | "incomplete" => InteractionStage::Completed,
+            "failed" => InteractionStage::Failed,
+            "cancelled" | "canceled" => InteractionStage::Cancelled,
+            _ => InteractionStage::Unknown,
+        }
+    }
+}
+
 /// The create request under its design name (§8.18.3).
 pub type CreateRequest = Request;
 

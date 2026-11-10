@@ -1,0 +1,12 @@
+# Production license verification keys (design §8.17.11, plan D8). It must list exactly the
+# keys compiled into crates/infra-license/src/keys.rs; `cargo xtask license-keys --check`
+# compares the sha256 fingerprints of both sets. Empty until the production keys exist, which
+# leaves every deployment on community. One table per key, public key only (the private key
+# stays in the HSM):
+#
+# [[key]]
+# key_id = "lic-2027-a"                   # unique across all keys
+# purpose = "license"                     # "license" or "srl"; the two purposes never share a key
+# public_key = "<64 hex characters>"      # Ed25519 public key (CKA_EC_POINT without DER header)
+# window_from = "2027-01-01T00:00:00Z"    # first issued_at this key may sign
+# window_until = "2028-01-01T00:00:00Z"   # optional, exclusive; omit for an open window

@@ -18,6 +18,7 @@ use litellm_app::admission::{
 };
 use litellm_app::auth::{AuthConfig, KeyAdmission, Principal};
 use litellm_app::end_users::EndUserCache;
+use litellm_app::license::RuntimeGate;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::scopes::AllowedModels;
 use litellm_domain::authz::{AuthMethod, Caller, KeyScope};
@@ -31,13 +32,15 @@ use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::error::DomainError;
 use litellm_domain::ids::{
     CatalogVersionId, DeploymentId, GuardrailId, InstanceId, ModelGroupId, OperationId, OrgId,
-    RequestId,
+    RequestId, ResponseId,
 };
 use litellm_domain::limits::{
     Budget, BudgetPeriod, Enforce, LimitPolicy, LimitScope, RATE_LIMIT_MAX, RateLimits, ScopeKind,
 };
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::ResourceRef;
+use litellm_domain::responses::ResponseProtocol;
+use litellm_domain::state::response::ResponseState;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
@@ -49,10 +52,13 @@ use litellm_infra_redis::limiter::keys::ScopeKeys;
 use litellm_infra_redis::{
     KeySpace, RedisClient, RedisConfig, RedisLimiter, RedisMode, RedisStatus,
 };
-use litellm_ports::billing::{BillingError, BillingRepo, OperationKey, SettleItem, SettleOutcome};
+use litellm_ports::billing::{
+    AdmitEffect, BillingError, BillingRepo, OperationKey, SettleEffect, SettleItem, SettleOutcome,
+};
 use litellm_ports::config::ConfigScope;
 use litellm_ports::keys::Issued;
 use litellm_ports::limits::{ConcurrencyLimiter, LimitKind};
+use litellm_ports::responses::{NewResponseRow, ResponseRecord, SealedBytes};
 use litellm_ports::tenancy::LimitTarget;
 use litellm_test_suite::env::TestEnv;
 use litellm_test_suite::pg::{terminate_own_backends, test_pool_sizes};
@@ -69,6 +75,7 @@ use super::super::keys::{Fx, body, fixture, request};
 use crate::infra_postgres::billing::{
     activate_embedded_catalog, counted, money, monthly, statement_counts,
 };
+use crate::support::license_kit::LicenseKit;
 use crate::support::{LogBuf, bounded, capture_logs, logged_times, wait_for_lock_waiters};
 
 /// Upper bound of one test operation.
@@ -121,6 +128,8 @@ pub(crate) struct Setup {
     pub(crate) team_allowed_tags: Vec<String>,
     /// Tags of the organization: `(name, policy)`.
     pub(crate) tags: Vec<(String, Option<LimitPolicy>)>,
+    /// Whether a license grants `priority_reservation` (a real signed license is imported).
+    pub(crate) licensed: bool,
 }
 
 impl Default for Setup {
@@ -146,6 +155,7 @@ impl Default for Setup {
             key_class: None,
             team_allowed_tags: Vec::new(),
             tags: Vec::new(),
+            licensed: true,
         }
     }
 }
@@ -213,6 +223,8 @@ pub(crate) struct Stack {
     pub(in crate::app) end_users: Arc<EndUserCache<PgEndUserRepo>>,
     pub(in crate::app) backlog: BacklogGuard,
     pub(in crate::app) service: Service,
+    pub(in crate::app) licensing: LicenseKit,
+    pub(in crate::app) gate: Arc<dyn RuntimeGate>,
     pub(in crate::app) cfg: AdmissionConfig,
     pub(in crate::app) price: PriceVersion,
     pub(in crate::app) group: ModelGroupId,
@@ -389,8 +401,17 @@ impl Stack {
             fail_open: s.fail_open,
             per_scope_headers: true,
         };
+        let licensing = LicenseKit::new(&fx.h.pools, &fx.h.pool, fx.h.root.clone());
+        if s.licensed {
+            licensing.grant(&["priority_reservation"]).await;
+        }
+        let gate = licensing.runtime_gate();
         Stack {
-            service: service_over(&repo, &limiter, &end_users, &backlog, &running, &fx, cfg),
+            service: service_over(
+                &repo, &limiter, &end_users, &backlog, &running, &fx, &gate, cfg,
+            ),
+            licensing,
+            gate,
             fx,
             running,
             redis,
@@ -419,6 +440,7 @@ impl Stack {
             &self.backlog,
             &self.running,
             &self.fx,
+            &self.gate,
             cfg,
         )
     }
@@ -442,6 +464,7 @@ impl Stack {
             &self.backlog,
             &self.running,
             &self.fx,
+            &self.gate,
             AdmissionConfig {
                 fail_open,
                 ..self.cfg
@@ -506,6 +529,7 @@ impl Stack {
     ) -> CallPlan {
         let request = RequestId::from_ulid(Ulid::new());
         CallPlan {
+            admit_effects: Vec::new(),
             served_group: self.group,
             deployment: Some(self.deployment),
             provider: Some("openai".to_owned()),
@@ -554,6 +578,7 @@ impl Stack {
             },
             evidence: None,
             meta: Default::default(),
+            free_quota: None,
         }
     }
 
@@ -744,6 +769,7 @@ impl Stack {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn service_over(
     repo: &PgBillingRepo,
     limiter: &Arc<RedisLimiter>,
@@ -751,6 +777,7 @@ fn service_over(
     backlog: &BacklogGuard,
     running: &Running,
     fx: &Fx,
+    gate: &Arc<dyn RuntimeGate>,
     cfg: AdmissionConfig,
 ) -> Service {
     let (_, live) = watch::channel(1_u32);
@@ -765,6 +792,7 @@ fn service_over(
             snapshot: running.handle.clone(),
             clock: fx.clock.clone(),
             ids: UlidGen,
+            gate: Arc::clone(gate),
         },
         cfg,
     )
@@ -2411,6 +2439,7 @@ async fn upstream_pressure_limits_fail_closed_when_unknown() {
         }
         // No deployment to ask about: enforced.
         let without_deployment = || CallPlan {
+            admit_effects: Vec::new(),
             deployment: None,
             ..s.plan(None)
         };
@@ -2628,6 +2657,7 @@ async fn retry_attempt_takes_the_root_period_anchor() {
                 &p,
                 AdmissionShape::CALL,
                 CallPlan {
+                    admit_effects: Vec::new(),
                     ops: vec![retry],
                     ..s.plan(None)
                 },
@@ -2974,6 +3004,7 @@ async fn unconfirmed_settlement_keeps_the_ticket_for_a_retry() {
             &s.backlog,
             &s.running,
             &s.fx,
+            &s.gate,
             s.cfg,
         );
         let p = s.principal().await;
@@ -3075,6 +3106,309 @@ async fn settlement_after_a_lost_lease_goes_through_evidence() {
         s.close().await;
     })
     .await;
+}
+
+fn terminal_response(s: &Stack) -> ResponseRecord {
+    let now = jiff::Timestamp::now();
+    ResponseRecord {
+        id: ResponseId::from_ulid(Ulid::new()),
+        team: s.fx.team,
+        user: Some(s.fx.owner),
+        service_account: None,
+        key: s.key.key,
+        model_group: s.group,
+        origin_deployment: Some(s.deployment),
+        previous_response: None,
+        depth: 0,
+        protocol: ResponseProtocol::Responses,
+        background: false,
+        status: ResponseState::Completed,
+        input_snapshot: Vec::new(),
+        output_items: Vec::new(),
+        envelope: SealedBytes::new(vec![7, 7, 7]),
+        usage: None,
+        created_at: now,
+        expires_at: now + jiff::SignedDuration::from_hours(24),
+    }
+}
+
+async fn response_status(s: &Stack, id: &ResponseId) -> Option<String> {
+    sqlx::query_scalar!("SELECT status FROM responses WHERE id = $1", id.to_string())
+        .fetch_optional(&s.fx.h.pool)
+        .await
+        .unwrap()
+}
+
+async fn response_saved(s: &Stack, op: OperationId) -> bool {
+    sqlx::query_scalar!(
+        "SELECT response_saved FROM billing_operations WHERE id = $1",
+        to_uuid(op.ulid())
+    )
+    .fetch_one(&s.fx.h.pool)
+    .await
+    .unwrap()
+}
+
+/// Plan Task 6: a request whose lease was lost settles its operations one by one, and the
+/// attached effects follow in a single transaction after the last of them: the response is saved
+/// once, with the settlement evidence, and the operation carries the saved flag.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn lease_lost_settlement_applies_effects_once_after_items() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_effects_lease_lost",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let cap = SpanCapture::install();
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        s.recover_request(key.request_id).await;
+        assert_eq!(s.state(op).await, "uncertain");
+
+        let saved = terminal_response(&s);
+        t.attach(SettleEffect::SaveResponse {
+            op,
+            record: Box::new(saved.clone()),
+        });
+        s.service
+            .settle(t, vec![s.item(op, "0.02")], 700)
+            .await
+            .unwrap();
+        assert_eq!(s.state(op).await, "settled");
+        assert_eq!(
+            response_status(&s, &saved.id).await.as_deref(),
+            Some("completed")
+        );
+        assert!(response_saved(&s, op).await);
+        assert_eq!(cap.closed("billing.effects_txn").len(), 1);
+        permits_become(&s, &s.team_scope(), 0).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// Plan Task 6 (design §8.15): the confirmed terminal response is saved even though its operation
+/// stays uncertain for lack of evidence; the budget is not released and the operation is not
+/// settled.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn lease_lost_with_uncertain_item_persists_terminal_without_settling() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_effects_uncertain",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        s.recover_request(key.request_id).await;
+
+        let saved = terminal_response(&s);
+        t.attach(SettleEffect::SaveResponse {
+            op,
+            record: Box::new(saved.clone()),
+        });
+        let mut unknown = s.item(op, "0");
+        unknown.event = BillingEvent::Settle {
+            basis: SettlementBasis::Unknown,
+        };
+        match s.service.settle(t, vec![unknown], 0).await {
+            Err(SettleError::Uncertain { settled, uncertain }) => {
+                assert!(settled.items.is_empty());
+                assert_eq!(uncertain, vec![op]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(s.state(op).await, "uncertain");
+        assert_eq!(response_status(&s, &saved.id).await.as_deref(), Some("completed"));
+        assert!(response_saved(&s, op).await);
+        let held = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM budget_reservations WHERE operation_id = $1 AND state = 'held'"#,
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&s.fx.h.pool)
+        .await
+        .unwrap();
+        assert!(held > 0, "the reservation of an uncertain operation is kept");
+        permits_become(&s, &s.team_scope(), 0).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// Plan Task 6: a settlement PostgreSQL did not confirm hands the ticket back with the effects
+/// still attached: the response is not saved by the failed attempt and is saved by the retry.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn settle_retry_keeps_attached_effects() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_effects_retry",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let quick = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(s.fx.h.db.url()),
+            read_replica_url: None,
+            sizes: test_pool_sizes(),
+            acquire_timeout: Duration::from_secs(1),
+            analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
+            application_name: s.app_name.clone(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let repo = PgBillingRepo::new(
+            &quick,
+            BillingConfig {
+                lease_ttl: Duration::from_secs(600),
+                accrual_lookback_days: 7,
+            },
+            Arc::new(UlidGen),
+        );
+        let service = service_over(
+            &repo,
+            &s.limiter,
+            &s.end_users,
+            &s.backlog,
+            &s.running,
+            &s.fx,
+            &s.gate,
+            s.cfg,
+        );
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = service.admit(&p, AdmissionShape::CALL, plan).await.unwrap();
+        service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        let saved = terminal_response(&s);
+        t.attach(SettleEffect::SaveResponse {
+            op,
+            record: Box::new(saved.clone()),
+        });
+        let (closed, _) = s.fx.h.db.close_to_new_connections().await.unwrap();
+        let retry = match service.settle(t, vec![s.item(op, "0.01")], 700).await {
+            Err(SettleError::Retry(retry)) => retry,
+            other => panic!("{other:?}"),
+        };
+        closed.reopen().await.unwrap();
+        assert_eq!(response_status(&s, &saved.id).await, None);
+        assert!(!response_saved(&s, op).await);
+        let SettleRetry { ticket, items, .. } = *retry;
+        service.settle(ticket, items, 700).await.unwrap();
+        assert_eq!(s.state(op).await, "settled");
+        assert_eq!(
+            response_status(&s, &saved.id).await.as_deref(),
+            Some("completed")
+        );
+        assert!(response_saved(&s, op).await);
+        permits_become(&s, &s.team_scope(), 0).await;
+        quick.close().await.unwrap();
+        s.close().await;
+    })
+    .await;
+}
+
+/// An admission effect refusal reaches the caller as the failure of its own name and the Redis
+/// counts of the request are compensated like any refused admission.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn refused_parent_is_a_named_failure_and_compensates_the_limiter() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_effects_refused",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let viewer = litellm_domain::responses::Viewer {
+            org: s.fx.org,
+            team: s.fx.team,
+            user: Some(s.fx.owner),
+            service_account: None,
+            grants: Vec::new(),
+        };
+        let mut plan = s.plan(None);
+        plan.admit_effects = vec![AdmitEffect::LockParentResponse {
+            id: ResponseId::from_ulid(Ulid::new()),
+            viewer,
+        }];
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap_err();
+        assert_eq!(failure, AdmissionFailure::PreviousResponseNotFound);
+        assert_eq!(s.operations().await, 0);
+        s.counters_become(&s.team_scope(), (0, 0, 0)).await;
+
+        let mut unbillable = s.plan(None);
+        unbillable.admit_effects = vec![AdmitEffect::InsertQueuedResponse(Box::new(
+            queued_response(&s),
+        ))];
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::COUNT_TOKENS, unbillable)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(failure, AdmissionFailure::InvalidPlan(_)),
+            "{failure:?}"
+        );
+        s.close().await;
+    })
+    .await;
+}
+
+fn queued_response(s: &Stack) -> NewResponseRow {
+    let now = jiff::Timestamp::now();
+    NewResponseRow {
+        id: ResponseId::from_ulid(Ulid::new()),
+        team: s.fx.team,
+        user: Some(s.fx.owner),
+        service_account: None,
+        key: s.key.key,
+        model_group: s.group,
+        previous_response: None,
+        depth: 0,
+        protocol: ResponseProtocol::Responses,
+        input_snapshot: Vec::new(),
+        envelope: litellm_ports::responses::SealedBytes::new(b"queued".to_vec()),
+        created_at: now,
+        expires_at: now + jiff::SignedDuration::from_hours(24),
+    }
 }
 
 /// E-FR-2 (review R1): the key limit is the lineage's, stored on the root row. With a pending
@@ -3210,4 +3544,109 @@ impl Stack {
         tx.commit().await.unwrap();
         self.running.caught_up(&self.fx).await;
     }
+}
+
+/// An abandon the ledger cannot confirm is logged and leaves the reservation to recovery, but the
+/// request's limiter counts and permit are still given back.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn abandon_with_the_ledger_down_still_gives_the_limiter_back() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_abandon_ledger_down",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let (logs, _guard) = capture_logs();
+        let quick = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(s.fx.h.db.url()),
+            read_replica_url: None,
+            sizes: test_pool_sizes(),
+            acquire_timeout: Duration::from_secs(1),
+            analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
+            application_name: s.app_name.clone(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let repo = PgBillingRepo::new(
+            &quick,
+            BillingConfig {
+                lease_ttl: Duration::from_secs(600),
+                accrual_lookback_days: 7,
+            },
+            Arc::new(UlidGen),
+        );
+        let service = service_over(
+            &repo,
+            &s.limiter,
+            &s.end_users,
+            &s.backlog,
+            &s.running,
+            &s.fx,
+            &s.gate,
+            s.cfg,
+        );
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let t = service.admit(&p, AdmissionShape::CALL, plan).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        assert_eq!(s.permits(&s.team_scope()).await.len(), 1);
+
+        let (closed, _) = s.fx.h.db.close_to_new_connections().await.unwrap();
+        service.abandon(t).await;
+        closed.reopen().await.unwrap();
+
+        logged_times(&logs, "admission_abort_failed", 1).await;
+        permits_become(&s, &s.team_scope(), 0).await;
+        assert_eq!(s.state(op).await, "reserved");
+        quick.close().await.unwrap();
+        s.close().await;
+    })
+    .await;
+}
+
+/// A settlement the ledger refuses as a caller defect is not retried: the error carries the
+/// refusal, the ticket is finished (its permit is released) and the operation is unchanged.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn refused_settlement_finishes_the_ticket_without_a_retry() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_settle_refused",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+
+        let mut proven_zero = s.item(op, "0.01");
+        proven_zero.event = BillingEvent::Settle {
+            basis: SettlementBasis::ProvenZero,
+        };
+        match s.service.settle(t, vec![proven_zero], 0).await {
+            Err(SettleError::Failed(BillingError::InvalidBatch(_))) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(s.state(op).await, "dispatched");
+        permits_become(&s, &s.team_scope(), 0).await;
+        s.close().await;
+    })
+    .await;
 }

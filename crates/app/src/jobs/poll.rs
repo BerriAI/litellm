@@ -1,0 +1,656 @@
+//! The poller of asynchronous provider jobs (design §8.18.6.3). Every instance runs one; instances
+//! do not elect a leader. A claim raises the job's `poll_generation`, and every write of the claim,
+//! including the settlement, carries it: a poller whose job was claimed by another meanwhile finds
+//! its writes refused, so a stale poll result never overwrites newer state.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use litellm_domain::billing::SettlementBasis;
+use litellm_domain::ids::InstanceId;
+use litellm_domain::jobs::{JobTerminal, backoff};
+use litellm_domain::managed::ManagedId;
+use litellm_domain::state::async_job::{AsyncJobEvent, AsyncJobState};
+use litellm_domain::state::managed_resource::MinBindings;
+use litellm_ports::async_jobs::{
+    Advance, AsyncJobRepo, ClaimedJob, JobMetrics, LastError, NewDerivedResource, PollOutcome,
+    Write,
+};
+use litellm_ports::billing::{BillingError, SettleEffect, SettlementBatch, Suspension};
+use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::provider::{CancelAck, UpstreamError};
+use litellm_ports::resources::NewResource;
+use tokio_util::sync::CancellationToken;
+
+use super::async_jobs::{
+    DerivedSpec, DriverPoll, Finalized, JobAccess, JobDriver, JobDrivers, JobLedger, JobsConfig,
+    OpenJob, job_store_error, sanitize_status, service_detail,
+};
+use crate::billing::settle_item_for_job;
+use crate::catalog::lookup;
+use crate::config::SnapshotHandle;
+use crate::error::AppError;
+use crate::inference::{CredentialResolver, OwnedPricing};
+use crate::resources::BindingSealer;
+
+/// What one pass of the poller found.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PassReport {
+    pub claimed: usize,
+}
+
+/// What an [`AsyncJobPoller`] runs on.
+pub struct PollerParts {
+    pub repo: Arc<dyn AsyncJobRepo>,
+    pub ledger: Arc<dyn JobLedger>,
+    pub drivers: JobDrivers,
+    pub snapshot: SnapshotHandle,
+    pub credentials: Arc<dyn CredentialResolver>,
+    pub sealer: Arc<dyn BindingSealer>,
+    pub instance: InstanceId,
+    pub clock: Arc<dyn Clock>,
+    pub ids: Arc<dyn IdGen>,
+    pub metrics: Arc<dyn JobMetrics>,
+}
+
+pub struct AsyncJobPoller {
+    repo: Arc<dyn AsyncJobRepo>,
+    ledger: Arc<dyn JobLedger>,
+    drivers: JobDrivers,
+    access: JobAccess,
+    snapshot: SnapshotHandle,
+    instance: InstanceId,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGen>,
+    metrics: Arc<dyn JobMetrics>,
+    cfg: JobsConfig,
+}
+
+/// Where a poll of a live job goes next.
+enum Next {
+    Done,
+    Finalize {
+        terminal: JobTerminal,
+        status: super::async_jobs::Observed,
+        label: String,
+    },
+}
+
+impl AsyncJobPoller {
+    pub fn new(parts: PollerParts, cfg: JobsConfig) -> AsyncJobPoller {
+        AsyncJobPoller {
+            repo: parts.repo,
+            ledger: parts.ledger,
+            drivers: parts.drivers,
+            access: JobAccess::new(parts.snapshot.clone(), parts.credentials, parts.sealer),
+            snapshot: parts.snapshot,
+            instance: parts.instance,
+            clock: parts.clock,
+            ids: parts.ids,
+            metrics: parts.metrics,
+            cfg,
+        }
+    }
+
+    /// Polls until `shutdown`.
+    pub async fn run(&self, shutdown: CancellationToken) {
+        loop {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            if self.pass().await.claimed > 0 {
+                continue;
+            }
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(self.cfg.poll_interval) => {}
+            }
+        }
+    }
+
+    /// Claims the jobs that are due and polls them, at most `concurrency` at once.
+    pub async fn pass(&self) -> PassReport {
+        let claims = match self
+            .repo
+            .claim(self.instance, self.cfg.claim_batch, self.cfg.poll_lease)
+            .await
+        {
+            Ok(claims) => claims,
+            Err(error) => {
+                tracing::error!(event = "job_claim_failed", %error);
+                return PassReport::default();
+            }
+        };
+        let claimed = claims.len();
+        futures_util::stream::iter(claims)
+            .for_each_concurrent(self.cfg.concurrency.max(1), |claim| self.poll_one(claim))
+            .await;
+        PassReport { claimed }
+    }
+
+    async fn poll_one(&self, claim: ClaimedJob) {
+        if let Err(error) = self.drive(&claim).await {
+            tracing::error!(event = "job_poll_failed", job = %claim.row.job,
+                kind = claim.row.kind.name(), %error);
+        }
+    }
+
+    fn wait(claim: &ClaimedJob) -> Duration {
+        let attempt =
+            u32::try_from(claim.row.poll_generation.saturating_sub(1)).unwrap_or(u32::MAX);
+        backoff::next(claim.row.kind, attempt)
+    }
+
+    async fn drive(&self, claim: &ClaimedJob) -> Result<(), AppError> {
+        let row = &claim.row;
+        let live = matches!(
+            row.state,
+            AsyncJobState::Running | AsyncJobState::Cancelling | AsyncJobState::Finalizing
+        );
+        if live && self.expired(claim) {
+            return self.suspend(claim, Suspension::DeadlinePassed).await;
+        }
+        let Some(driver) = self.drivers.of(row.kind) else {
+            tracing::error!(event = "job_kind_not_served", job = %row.job, kind = row.kind.name());
+            return self
+                .record(claim, Self::wait(claim), "the job kind is not served here")
+                .await;
+        };
+        let open = match self.access.open(row).await {
+            Ok(open) => open,
+            Err(error) => return self.fail(claim, &error, Self::wait(claim)).await,
+        };
+        if row.state == AsyncJobState::TimedOut {
+            return self.poll_timed_out(claim, driver, &open).await;
+        }
+        self.poll_live(claim, driver, &open).await
+    }
+
+    fn expired(&self, claim: &ClaimedJob) -> bool {
+        self.clock.now() >= claim.row.deadline_at
+    }
+
+    /// Records a failure of the job's own machinery in its last error, as a client may read it.
+    async fn fail(
+        &self,
+        claim: &ClaimedJob,
+        error: &AppError,
+        wait: Duration,
+    ) -> Result<(), AppError> {
+        tracing::error!(event = "job_poll_unavailable", job = %claim.row.job, %error);
+        self.record(claim, wait, &error.client_message()).await
+    }
+
+    async fn record(&self, claim: &ClaimedJob, wait: Duration, text: &str) -> Result<(), AppError> {
+        self.repo
+            .reschedule(claim, wait, LastError::Set(text.to_owned()))
+            .await
+            .map(drop)
+            .map_err(job_store_error)
+    }
+
+    /// A provider call failed: the failure is kept in the last error and the poll is retried. A
+    /// refused credential is an alert and nothing else, the billing state does not change.
+    async fn provider_failed(
+        &self,
+        claim: &ClaimedJob,
+        error: &UpstreamError,
+        wait: Duration,
+    ) -> Result<(), AppError> {
+        if matches!(error.status, Some(401 | 403)) {
+            tracing::error!(event = "job_credential_refused", job = %claim.row.job,
+                kind = claim.row.kind.name(), deployment = %claim.row.deployment,
+                status = ?error.status);
+        } else {
+            tracing::warn!(event = "job_provider_call_failed", job = %claim.row.job,
+                class = ?error.class, status = ?error.status);
+        }
+        self.record(
+            claim,
+            wait,
+            &AppError::Upstream(error.clone()).client_message(),
+        )
+        .await
+    }
+
+    async fn suspend(&self, claim: &ClaimedJob, cause: Suspension) -> Result<(), AppError> {
+        let row = &claim.row;
+        match self
+            .ledger
+            .suspend(row.operation, row.job.clone(), row.poll_generation, cause)
+            .await
+        {
+            Ok(()) => {
+                tracing::warn!(event = "async_job_suspended", job = %row.job,
+                    kind = row.kind.name(), operation = %row.operation, ?cause);
+                Ok(())
+            }
+            Err(BillingError::StaleGeneration { current, .. }) => {
+                tracing::info!(event = "job_poll_superseded", job = %row.job, current);
+                Ok(())
+            }
+            Err(error) => {
+                tracing::error!(event = "job_suspend_failed", job = %row.job, %error);
+                self.record(claim, Self::wait(claim), "the job could not be suspended")
+                    .await
+            }
+        }
+    }
+
+    async fn poll_live(
+        &self,
+        claim: &ClaimedJob,
+        driver: &Arc<dyn JobDriver>,
+        open: &OpenJob,
+    ) -> Result<(), AppError> {
+        let row = &claim.row;
+        let target = open.target();
+        let mut state = row.state;
+        if row.cancel_requested_at.is_some() && state == AsyncJobState::Running {
+            match driver.cancel(&target, &open.reference).await {
+                Ok(ack) => {
+                    let event = AsyncJobEvent::CancelRequested {
+                        provider_terminal: ack == CancelAck::AlreadyTerminal,
+                    };
+                    match self.advance(claim, event, None, Duration::ZERO).await? {
+                        Some(next) => state = next,
+                        None => return Ok(()),
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(event = "job_cancel_failed", job = %row.job,
+                        class = ?error.class, status = ?error.status);
+                }
+            }
+        }
+        let wait = Self::wait(claim);
+        let polled = driver.poll(&target, &open.reference).await;
+        let next = match polled {
+            Err(error) => {
+                self.metrics.poll(row.kind, PollOutcome::Error);
+                self.provider_failed(claim, &error, wait).await?;
+                Next::Done
+            }
+            Ok(DriverPoll::NotFound) => {
+                self.metrics.poll(row.kind, PollOutcome::NotFound);
+                if matches!(state, AsyncJobState::Running | AsyncJobState::Cancelling) {
+                    self.suspend(claim, Suspension::ProviderLost).await?;
+                } else {
+                    self.record(claim, wait, Suspension::ProviderLost.reason())
+                        .await?;
+                }
+                Next::Done
+            }
+            Ok(DriverPoll::Running { label }) => {
+                self.metrics.poll(row.kind, PollOutcome::Running);
+                if state == AsyncJobState::Finalizing {
+                    self.reschedule(claim, wait).await?;
+                } else {
+                    self.advance(
+                        claim,
+                        AsyncJobEvent::PollRunning,
+                        Some(sanitize_status(&label)),
+                        wait,
+                    )
+                    .await?;
+                }
+                Next::Done
+            }
+            Ok(DriverPoll::Terminal {
+                label,
+                terminal,
+                status,
+            }) => {
+                self.metrics.poll(row.kind, PollOutcome::Terminal);
+                if state != AsyncJobState::Finalizing
+                    && self
+                        .advance(
+                            claim,
+                            AsyncJobEvent::PollTerminal,
+                            Some(sanitize_status(&label)),
+                            Duration::ZERO,
+                        )
+                        .await?
+                        .is_none()
+                {
+                    return Ok(());
+                }
+                Next::Finalize {
+                    terminal,
+                    status,
+                    label,
+                }
+            }
+        };
+        match next {
+            Next::Done => Ok(()),
+            Next::Finalize {
+                terminal,
+                status,
+                label,
+            } => {
+                let finalized = driver
+                    .finalize(&target, &open.reference, &status, terminal)
+                    .await;
+                self.settle_end(claim, open, terminal, &label, finalized, wait)
+                    .await
+            }
+        }
+    }
+
+    async fn reschedule(&self, claim: &ClaimedJob, wait: Duration) -> Result<(), AppError> {
+        self.repo
+            .reschedule(claim, wait, LastError::Keep)
+            .await
+            .map(drop)
+            .map_err(job_store_error)
+    }
+
+    /// Applies `event` to the job; the state it moved to, or `None` when the claim was
+    /// superseded and nothing was written.
+    async fn advance(
+        &self,
+        claim: &ClaimedJob,
+        event: AsyncJobEvent,
+        provider_status: Option<String>,
+        wait: Duration,
+    ) -> Result<Option<AsyncJobState>, AppError> {
+        let last_error = match event {
+            AsyncJobEvent::PollRunning | AsyncJobEvent::CancelRequested { .. } => LastError::Clear,
+            _ => LastError::Keep,
+        };
+        match self
+            .repo
+            .advance(
+                claim,
+                Advance {
+                    event,
+                    provider_status,
+                    next_poll_in: wait,
+                    last_error,
+                },
+            )
+            .await
+            .map_err(job_store_error)?
+        {
+            Write::Applied(state) => Ok(Some(state)),
+            Write::Stale { current } => {
+                tracing::info!(event = "job_poll_superseded", job = %claim.row.job, current);
+                Ok(None)
+            }
+        }
+    }
+
+    /// The end of a terminal job: its usage settles the operation in the transaction that finishes
+    /// the job. A failed finalization stays in `finalizing` and is tried again until the deadline.
+    async fn settle_end(
+        &self,
+        claim: &ClaimedJob,
+        open: &OpenJob,
+        terminal: JobTerminal,
+        label: &str,
+        finalized: Result<Finalized, UpstreamError>,
+        wait: Duration,
+    ) -> Result<(), AppError> {
+        let row = &claim.row;
+        let finalized = match finalized {
+            Ok(finalized) => finalized,
+            Err(error) => return self.finalize_failed(claim, &error, wait).await,
+        };
+        let item = match self.settlement(claim, open, terminal, &finalized) {
+            Ok(item) => item,
+            Err(error) => {
+                tracing::error!(event = "job_usage_unsettleable", job = %row.job, %error);
+                return self
+                    .advance_failed(claim, "the usage of the job cannot be settled yet", wait)
+                    .await;
+            }
+        };
+        let derived = self.derived(claim, open, &finalized.derived).await?;
+        let batch = SettlementBatch {
+            lease: None,
+            items: vec![item],
+            release: Vec::new(),
+            effects: vec![
+                SettleEffect::FinishAsyncJob {
+                    op: row.operation,
+                    job: row.job.clone(),
+                    poll_generation: row.poll_generation,
+                    provider_status: sanitize_status(label),
+                    derived,
+                },
+                SettleEffect::ReleaseEnqueued { op: row.operation },
+            ],
+        };
+        match self.ledger.settle(batch).await {
+            Ok(_) => {
+                tracing::info!(event = "async_job_finished", job = %row.job,
+                    kind = row.kind.name(), operation = %row.operation);
+                Ok(())
+            }
+            Err(BillingError::StaleGeneration { current, .. }) => {
+                tracing::info!(event = "job_poll_superseded", job = %row.job, current);
+                Ok(())
+            }
+            Err(error) => {
+                tracing::error!(event = "job_settlement_failed", job = %row.job, %error);
+                self.record(claim, wait, "the job could not be settled yet")
+                    .await
+            }
+        }
+    }
+
+    async fn finalize_failed(
+        &self,
+        claim: &ClaimedJob,
+        error: &UpstreamError,
+        wait: Duration,
+    ) -> Result<(), AppError> {
+        tracing::warn!(event = "job_finalize_failed", job = %claim.row.job,
+            class = ?error.class, status = ?error.status);
+        self.advance_failed(
+            claim,
+            &AppError::Upstream(error.clone()).client_message(),
+            wait,
+        )
+        .await
+    }
+
+    async fn advance_failed(
+        &self,
+        claim: &ClaimedJob,
+        text: &str,
+        wait: Duration,
+    ) -> Result<(), AppError> {
+        self.repo
+            .advance(
+                claim,
+                Advance {
+                    event: AsyncJobEvent::FinalizeFailed,
+                    provider_status: None,
+                    next_poll_in: wait,
+                    last_error: LastError::Set(text.to_owned()),
+                },
+            )
+            .await
+            .map(drop)
+            .map_err(job_store_error)
+    }
+
+    fn settlement(
+        &self,
+        claim: &ClaimedJob,
+        open: &OpenJob,
+        terminal: JobTerminal,
+        finalized: &Finalized,
+    ) -> Result<litellm_ports::billing::SettleItem, BillingError> {
+        let snapshot = self.snapshot.load();
+        let entry = snapshot.catalog.as_deref().and_then(|catalog| {
+            lookup(
+                catalog,
+                &open.deployment.provider,
+                &open.deployment.upstream_model,
+            )
+        });
+        let owned = OwnedPricing::new(entry, claim.facts.event_at, claim.facts.price_version);
+        settle_item_for_job(
+            claim.row.operation,
+            terminal,
+            finalized.basis,
+            service_detail(claim.row.kind, &open.deployment, finalized.usage.clone()),
+            finalized.evidence.clone(),
+            &owned.view(),
+        )
+    }
+
+    async fn derived(
+        &self,
+        claim: &ClaimedJob,
+        open: &OpenJob,
+        specs: &[DerivedSpec],
+    ) -> Result<Vec<NewDerivedResource>, AppError> {
+        let row = &claim.row;
+        let mut derived = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let id = ManagedId::generate(spec.prefix, self.ids.ulid())
+                .map_err(|_| AppError::Internal("a derived resource id could not be generated"))?;
+            let provider_ref = self
+                .access
+                .seal_derived(row.owner.team, &id, open.deployment.id, &spec.provider_ref)
+                .await?;
+            derived.push(NewDerivedResource {
+                resource: NewResource {
+                    id,
+                    internal_id: self.ids.ulid(),
+                    kind: spec.kind.to_owned(),
+                    parent: Some(row.job.clone()),
+                    owner: row.owner,
+                    key: row.key,
+                    placement: Vec::new(),
+                    min: MinBindings::All,
+                    required: 1,
+                    purpose: None,
+                    metadata: spec.metadata.clone(),
+                    bytes: spec.bytes,
+                    expires_at: None,
+                },
+                deployment: open.deployment.id,
+                provider_ref,
+            });
+        }
+        Ok(derived)
+    }
+
+    /// A job that timed out is still polled, rarely: when the provider reports its usage after
+    /// all, the evidence settles the operation and the job finishes.
+    async fn poll_timed_out(
+        &self,
+        claim: &ClaimedJob,
+        driver: &Arc<dyn JobDriver>,
+        open: &OpenJob,
+    ) -> Result<(), AppError> {
+        let row = &claim.row;
+        let target = open.target();
+        let wait = backoff::TIMED_OUT_INTERVAL;
+        match driver.poll(&target, &open.reference).await {
+            Err(error) => {
+                self.metrics.poll(row.kind, PollOutcome::Error);
+                self.provider_failed(claim, &error, wait).await
+            }
+            Ok(DriverPoll::NotFound) => {
+                self.metrics.poll(row.kind, PollOutcome::NotFound);
+                self.reschedule(claim, wait).await
+            }
+            Ok(DriverPoll::Running { .. }) => {
+                self.metrics.poll(row.kind, PollOutcome::Running);
+                self.reschedule(claim, wait).await
+            }
+            Ok(DriverPoll::Terminal {
+                label,
+                terminal,
+                status,
+            }) => {
+                self.metrics.poll(row.kind, PollOutcome::Terminal);
+                let finalized = match driver
+                    .finalize(&target, &open.reference, &status, terminal)
+                    .await
+                {
+                    Ok(finalized) => finalized,
+                    Err(error) => return self.provider_failed(claim, &error, wait).await,
+                };
+                self.late_evidence(claim, open, terminal, &label, finalized, wait)
+                    .await
+            }
+        }
+    }
+
+    async fn late_evidence(
+        &self,
+        claim: &ClaimedJob,
+        open: &OpenJob,
+        terminal: JobTerminal,
+        label: &str,
+        mut finalized: Finalized,
+        wait: Duration,
+    ) -> Result<(), AppError> {
+        let row = &claim.row;
+        finalized.basis = match finalized.basis {
+            SettlementBasis::Authoritative | SettlementBasis::ProvenZero => {
+                SettlementBasis::Authoritative
+            }
+            SettlementBasis::PartialEvidence => SettlementBasis::PartialEvidence,
+            SettlementBasis::ContractEstimated | SettlementBasis::Unknown => {
+                return self
+                    .record(claim, wait, "the provider has not reported the usage yet")
+                    .await;
+            }
+        };
+        let item = match self.settlement(claim, open, terminal, &finalized) {
+            Ok(item) => item,
+            Err(error) => {
+                tracing::error!(event = "job_usage_unsettleable", job = %row.job, %error);
+                return self
+                    .record(claim, wait, "the usage of the job cannot be settled yet")
+                    .await;
+            }
+        };
+        let evidence = item
+            .evidence
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({ "source": "late_poll" }));
+        if let Err(error) = self
+            .ledger
+            .submit_evidence(
+                row.operation,
+                finalized.basis,
+                item.usage_detail,
+                item.cost,
+                evidence,
+            )
+            .await
+        {
+            tracing::error!(event = "job_evidence_failed", job = %row.job, %error);
+            return self
+                .record(claim, wait, "the job could not be settled yet")
+                .await;
+        }
+        let derived = self.derived(claim, open, &finalized.derived).await?;
+        match self
+            .repo
+            .finish_late(claim, sanitize_status(label), derived)
+            .await
+            .map_err(job_store_error)?
+        {
+            Write::Applied(_) => {
+                tracing::info!(event = "late_usage_settled", job = %row.job,
+                    kind = row.kind.name(), operation = %row.operation);
+                Ok(())
+            }
+            Write::Stale { current } => {
+                tracing::info!(event = "job_poll_superseded", job = %row.job, current);
+                Ok(())
+            }
+        }
+    }
+}

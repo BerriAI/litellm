@@ -4,13 +4,17 @@
 //! orchestration; manual resolution behind `billing:resolve` (R10, [`ManualResolution`]); leases
 //! ([`lease`]) and the recovery of expired ones ([`recovery`], D7, D8).
 
+pub mod free_quota;
 pub mod lease;
 pub mod recovery;
+pub mod recovery_background;
 
 pub use lease::{
     ConfigError, LeaseKeeper, LeaseKeeperHandle, LeaseSettings, lease_renewal, validate,
 };
-pub use recovery::{RecoveryConfig, RecoveryLoop, worker_is_gone};
+pub use recovery::{
+    ExpiredOpHook, RecoveryConfig, RecoveryHookError, RecoveryLoop, worker_is_gone,
+};
 
 use std::collections::BTreeSet;
 
@@ -22,12 +26,14 @@ use litellm_domain::billing::{
 use litellm_domain::cost::apply::{CostBreakdown, PricingContext, apply};
 use litellm_domain::cost::price::{Adjustments, Prices};
 use litellm_domain::ids::{EndUserId, InstanceId, OperationId, TagId, UserId};
+use litellm_domain::jobs::JobTerminal;
+use litellm_domain::jobs::billing::terminal_to_event;
 use litellm_domain::money::Money;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{
-    AdmissionBatch, Attribution, BillingError, BillingRepo, BudgetScope, EventMeta, OperationSpec,
-    PeriodAnchor, SettleItem, SettleOutcome,
+    AdmissionBatch, AdmitEffect, Attribution, BillingError, BillingRepo, BudgetScope, EventMeta,
+    OperationSpec, PeriodAnchor, SettleItem, SettleOutcome,
 };
 
 use crate::auth::Principal;
@@ -43,13 +49,14 @@ pub fn settlement_basis_for(end: CallEnd) -> SettlementBasis {
 /// scope with a budget (with its policy version, D5), and `ops`. All operations of a request are
 /// admitted together at its first admission (§4.2 step 5), whose transaction time anchors the
 /// budget period; a batch of later attempts only (`attempt_index > 0`) takes the root's anchor
-/// (D6). `None` for no operations.
+/// (D6). `effects` ride in the same transaction (design §8.15). `None` for no operations.
 pub fn to_port_batch(
     p: &Principal,
     end_user: Option<EndUserId>,
     tags: Vec<(TagId, String)>,
     scopes: &[EffectiveScope],
     ops: Vec<OperationSpec>,
+    effects: Vec<AdmitEffect>,
 ) -> Option<AdmissionBatch> {
     let request_id = ops.first()?.key.request_id;
     let anchor = if ops.iter().any(|op| op.key.attempt_index == 0) {
@@ -82,6 +89,7 @@ pub fn to_port_batch(
         },
         budgets,
         ops,
+        effects,
     })
 }
 
@@ -129,6 +137,36 @@ pub fn settle_item_for_end(
         cost,
         evidence: None,
         meta: EventMeta::default(),
+        free_quota: None,
+    })
+}
+
+/// The settlement item of an asynchronous job that reached `terminal` with usage known on `basis`
+/// (§8.18.6.2): `AsyncJobFinished` at the price of `detail`'s usage, or at amount 0 when the
+/// basis is proven zero. The evidence is saved with the settlement.
+pub fn settle_item_for_job(
+    op: OperationId,
+    terminal: JobTerminal,
+    basis: SettlementBasis,
+    detail: UsageDetail,
+    evidence: Option<serde_json::Value>,
+    pricing: &Pricing<'_>,
+) -> Result<SettleItem, BillingError> {
+    let event = terminal_to_event(terminal, basis).map_err(|_| {
+        BillingError::InvalidBatch("the end of the job cannot settle on this basis")
+    })?;
+    let cost = match basis {
+        SettlementBasis::ProvenZero => zero_cost(pricing),
+        _ => price(&detail, pricing)?,
+    };
+    Ok(SettleItem {
+        op,
+        event,
+        usage_detail: detail,
+        cost,
+        evidence,
+        meta: EventMeta::default(),
+        free_quota: None,
     })
 }
 
@@ -158,6 +196,7 @@ pub fn settle_item_cache_hit(
         cost: zero_cost(pricing),
         evidence: None,
         meta: EventMeta::default(),
+        free_quota: None,
     })
 }
 
@@ -187,6 +226,7 @@ pub fn settle_item_mock(
         cost: zero_cost(pricing),
         evidence: None,
         meta: EventMeta::default(),
+        free_quota: None,
     })
 }
 
@@ -202,6 +242,18 @@ pub fn settle_item_partial(
 ) -> Result<SettleItem, BillingError> {
     let usage = partial_usage(&e, admitted_prompt)
         .map_err(|_| BillingError::InvalidBatch("the partial evidence overflows"))?;
+    settle_item_partial_usage(op, e, usage, detail, pricing)
+}
+
+/// [`settle_item_partial`] for an endpoint whose cut call settles on units of its own (delivered
+/// images, the characters of a text): `usage` is what the endpoint derived from the evidence.
+pub fn settle_item_partial_usage(
+    op: OperationId,
+    e: PartialEvidence,
+    usage: Usage,
+    detail: UsageDetail,
+    pricing: &Pricing<'_>,
+) -> Result<SettleItem, BillingError> {
     let detail = with_usage(detail, usage)?;
     let cost = price(&detail, pricing)?;
     let evidence =
@@ -215,6 +267,7 @@ pub fn settle_item_partial(
         cost,
         evidence: Some(evidence),
         meta: EventMeta::default(),
+        free_quota: None,
     })
 }
 

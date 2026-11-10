@@ -23,6 +23,11 @@ impl KeySpace {
         key
     }
 
+    /// `{prefix}bg:{<response id>}`: the wake-up channel of one background Response.
+    pub fn background(&self, response_id: &str) -> String {
+        format!("{}bg:{{{response_id}}}", self.prefix)
+    }
+
     /// `{prefix}cache:{team:<team>}:<digest_hex>`; every cache key of one team shares a slot.
     pub fn cache(&self, team: &str, digest_hex: &str) -> String {
         self.scoped("cache", "team", team, &[digest_hex])

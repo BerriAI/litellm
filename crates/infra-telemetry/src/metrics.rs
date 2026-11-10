@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use litellm_domain::ids::OrgId;
+use litellm_domain::jobs::JobKind;
+use litellm_ports::async_jobs::{JobMetrics, PollOutcome};
 use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::{
     Metrics, RequestLabels, RequestOutcome, RoutingEvent, ScrapeSource, ServiceMetrics,
@@ -37,6 +39,25 @@ const LATENCY_BUCKETS: [f64; 14] = [
 
 const REQUEST_LABELS: [&str; 5] = ["org", "model_group", "provider", "protocol", "status_class"];
 const GROUP_LABELS: [&str; 3] = ["model_group", "provider", "protocol"];
+const POLL_LABELS: [&str; 2] = ["kind", "outcome"];
+const POLL_OUTCOMES: [PollOutcome; 4] = [
+    PollOutcome::Running,
+    PollOutcome::Terminal,
+    PollOutcome::NotFound,
+    PollOutcome::Error,
+];
+/// What a label value that is not in its closed set is folded to.
+pub const FOLDED_LABEL: &str = "other";
+
+/// `value` when it is one of `allowed`, otherwise [`FOLDED_LABEL`]: nothing a provider, a tenant
+/// or a client chooses (a response id, a job id) becomes a label value.
+pub fn closed_label<'a>(value: &'a str, allowed: &[&str]) -> &'a str {
+    if allowed.contains(&value) {
+        value
+    } else {
+        FOLDED_LABEL
+    }
+}
 
 pub struct MetricsRegistry {
     registry: Registry,
@@ -55,6 +76,7 @@ pub struct MetricsRegistry {
     families: Mutex<BTreeMap<&'static str, (&'static [&'static str], CounterVec)>>,
     pub(crate) service: ServiceFamilies,
     pub(crate) platform: PlatformFamilies,
+    job_polls: CounterVec,
     started: Instant,
     last_negative_cost_warning: AtomicU64,
 }
@@ -107,6 +129,15 @@ fn protocol_label(protocol: Protocol) -> &'static str {
         Protocol::Interactions => "interactions",
         Protocol::A2a => "a2a",
         Protocol::Embeddings => "embeddings",
+        Protocol::ImageGeneration => "image_generation",
+        Protocol::ImageEdit => "image_edit",
+        Protocol::ImageVariation => "image_variation",
+        Protocol::Transcription => "transcription",
+        Protocol::Translation => "translation",
+        Protocol::Speech => "speech",
+        Protocol::Moderations => "moderations",
+        Protocol::Rerank => "rerank",
+        Protocol::Ocr => "ocr",
     }
 }
 
@@ -254,6 +285,12 @@ impl MetricsRegistry {
             families: Mutex::new(BTreeMap::new()),
             service: ServiceFamilies::new(&registry)?,
             platform: PlatformFamilies::new(&registry)?,
+            job_polls: counter(
+                &registry,
+                "litellm_async_job_poll_total",
+                "Polls of asynchronous provider jobs by kind and outcome.",
+                &POLL_LABELS,
+            )?,
             registry,
             org_whitelist,
             started: Instant::now(),
@@ -367,6 +404,19 @@ impl MetricsRegistry {
         histogram
             .with_label_values(labels)
             .observe(seconds.as_secs_f64());
+    }
+}
+
+impl JobMetrics for MetricsRegistry {
+    fn poll(&self, kind: JobKind, outcome: PollOutcome) {
+        let kinds: Vec<&str> = JobKind::ALL.iter().map(|kind| kind.name()).collect();
+        let outcomes: Vec<&str> = POLL_OUTCOMES.iter().map(|o| o.label()).collect();
+        self.job_polls
+            .with_label_values(&[
+                closed_label(kind.name(), &kinds),
+                closed_label(outcome.label(), &outcomes),
+            ])
+            .inc();
     }
 }
 

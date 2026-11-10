@@ -303,6 +303,24 @@ fn admission_rows() -> Vec<Row> {
         unavailable(AdmissionFailure::NotReady, "not_ready"),
         unavailable(AdmissionFailure::LeaseLost, "lease_lost"),
         row(
+            AdmissionFailure::PreviousResponseNotFound,
+            404,
+            "previous_response_not_found",
+            "not_found_error",
+            "not_found_error",
+        ),
+        invalid(
+            AdmissionFailure::PreviousResponseNotCompleted,
+            "previous_response_not_completed",
+        ),
+        row(
+            AdmissionFailure::BatchInputChanged,
+            409,
+            "batch_input_changed",
+            "conflict",
+            "invalid_request_error",
+        ),
+        row(
             AdmissionFailure::InvalidPlan("op 3 has no parent".to_owned()),
             500,
             "invalid_plan",
@@ -593,6 +611,55 @@ fn other_rows() -> Vec<Row> {
             "rate_limit_error",
         ),
         row(
+            AppError::NotFound,
+            404,
+            "not_found",
+            "not_found_error",
+            "not_found_error",
+        ),
+        row(
+            AppError::ResourceNotReady,
+            409,
+            "resource_not_ready",
+            "conflict",
+            "invalid_request_error",
+        ),
+        row(
+            AppError::JobNotCancellable,
+            409,
+            "job_not_cancellable",
+            "conflict",
+            "invalid_request_error",
+        ),
+        row(
+            AppError::BackgroundRequiresStore,
+            400,
+            "background_requires_store",
+            "invalid_request_error",
+            "invalid_request_error",
+        ),
+        row(
+            AppError::BackgroundCapacity,
+            429,
+            "background_capacity",
+            "rate_limit_error",
+            "rate_limit_error",
+        ),
+        row(
+            AppError::UnsupportedMediaType,
+            415,
+            "unsupported_file_type",
+            "invalid_request_error",
+            "invalid_request_error",
+        ),
+        row(
+            AppError::ConversationNotSupported,
+            400,
+            "conversation_not_supported",
+            "invalid_request_error",
+            "invalid_request_error",
+        ),
+        row(
             AppError::LimiterUnavailable,
             503,
             "rate_limiter_unavailable",
@@ -652,6 +719,9 @@ fn variants_are_enumerated(e: &AppError) {
             | AdmissionFailure::NotReady
             | AdmissionFailure::LeaseLost
             | AdmissionFailure::Unboundable(_)
+            | AdmissionFailure::PreviousResponseNotFound
+            | AdmissionFailure::PreviousResponseNotCompleted
+            | AdmissionFailure::BatchInputChanged
             | AdmissionFailure::InvalidPlan(_) => {}
         },
         AppError::Routing(r) => match r {
@@ -683,6 +753,13 @@ fn variants_are_enumerated(e: &AppError) {
         },
         AppError::InvalidRequest { .. }
         | AppError::ModelNotFound
+        | AppError::NotFound
+        | AppError::ResourceNotReady
+        | AppError::JobNotCancellable
+        | AppError::BackgroundRequiresStore
+        | AppError::BackgroundCapacity
+        | AppError::UnsupportedMediaType
+        | AppError::ConversationNotSupported
         | AppError::ModelUnavailable { .. }
         | AppError::PluginAborted
         | AppError::SettlementUnavailable
@@ -1080,5 +1157,82 @@ fn a_backlog_block_does_not_describe_the_billing_state() {
                 "{text}"
             );
         }
+    }
+}
+
+#[test]
+fn previous_response_errors_name_their_param_and_never_the_cause() {
+    for (failure, status, code) in [
+        (
+            AdmissionFailure::PreviousResponseNotFound,
+            404,
+            "previous_response_not_found",
+        ),
+        (
+            AdmissionFailure::PreviousResponseNotCompleted,
+            400,
+            "previous_response_not_completed",
+        ),
+    ] {
+        let (got, _, body) = render(&AppError::Admission(failure), ErrorProtocol::OpenAi);
+        assert_eq!(got.as_u16(), status);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(body["error"]["param"], "previous_response_id");
+    }
+}
+
+#[test]
+fn p4_error_mappings_match_6_5_table() {
+    let table = [
+        (
+            AppError::ResourceNotReady,
+            409,
+            "resource_not_ready",
+            "conflict",
+        ),
+        (
+            AppError::JobNotCancellable,
+            409,
+            "job_not_cancellable",
+            "conflict",
+        ),
+        (
+            AppError::BackgroundRequiresStore,
+            400,
+            "background_requires_store",
+            "invalid_request_error",
+        ),
+        (
+            AppError::BackgroundCapacity,
+            429,
+            "background_capacity",
+            "rate_limit_error",
+        ),
+        (
+            AppError::UnsupportedMediaType,
+            415,
+            "unsupported_file_type",
+            "invalid_request_error",
+        ),
+        (AppError::NotFound, 404, "not_found", "not_found_error"),
+        (
+            AppError::ConversationNotSupported,
+            400,
+            "conversation_not_supported",
+            "invalid_request_error",
+        ),
+    ];
+    for (error, status, code, openai) in table {
+        let (got, got_code) = status_and_code(&error);
+        assert_eq!((got.as_u16(), got_code), (status, code), "{error:?}");
+        assert!(
+            RESERVED_CODES.contains(&code),
+            "{code} can be posed as by a plugin"
+        );
+        let (_, _, body) = render(&error, ErrorProtocol::OpenAi);
+        let body = json(&body);
+        assert_eq!(body["error"]["type"], openai, "{error:?}");
+        assert_eq!(body["error"]["code"], code, "{error:?}");
     }
 }
