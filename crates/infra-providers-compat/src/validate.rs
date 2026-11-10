@@ -12,6 +12,7 @@ pub use litellm_infra_providers_core::validate::*;
 
 use crate::BUILTIN_SPECS;
 use crate::quirks::builtin_registry;
+use crate::services::SERVICE_IMPLS;
 
 /// A built-in spec that fails `validate`, or whose `id` is not the one it is listed under.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -50,6 +51,10 @@ impl SpecSet {
                 let registry = if served { builtin_registry() } else { native };
                 let known = KnownIds::new(set.names());
                 let valid = validate(spec, &known, tokenizers, registry).map_err(invalid)?;
+                let unserved = validate_services(valid.spec(), &SERVICE_IMPLS);
+                if !unserved.is_empty() {
+                    return Err(invalid(unserved));
+                }
                 set.specs
                     .insert(id.to_owned(), (Arc::new(valid), text, served));
                 Ok(set)

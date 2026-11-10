@@ -13,6 +13,7 @@ use url::Url;
 
 use crate::params::ParamShape;
 use crate::quirks::QuirkRegistry;
+use crate::services::ServiceRegistry;
 use crate::spec::{
     AuthKind, Family, InputSource, KnownIds, MESSAGES_CAP, ParamTable, ProviderSpec, RuleOverlap,
     SCHEMA_VERSION, SpecError, SpecProtocol, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec,
@@ -68,6 +69,7 @@ pub fn validate(
     let tokenizer = cost_bound(&spec, tokenizers, &mut errors);
     hooks(&spec, quirks, &mut errors);
     let rules = model_rules(&spec, &mut errors);
+    services(&spec, &mut errors);
     let canonical = spec.canonical_toml();
     match (base_url, rules, canonical) {
         (Some(base_url), Some(rules), Ok(canonical)) if errors.is_empty() => Ok(ValidatedSpec {
@@ -85,6 +87,50 @@ pub fn validate(
             Err(errors)
         }
     }
+}
+
+/// The declared services: each resolves a path or is native, is metered in a unit its service can
+/// report, streams only where the upstream can, and names a native implementation only if built in.
+fn services(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
+    for (&service, declared) in &spec.services {
+        if declared.native.is_none() && service.path(&spec.endpoint.paths).is_none() {
+            errors.push(SpecError::ServiceWithoutPath(service));
+        }
+        if !service.units().contains(&declared.units) {
+            errors.push(SpecError::ServiceUnitsNotMetered {
+                service,
+                units: declared.units,
+            });
+        }
+        if declared.stream && !service.streamable() {
+            errors.push(SpecError::ServiceNotStreamable(service));
+        }
+        if declared.native.is_some() && spec.trust != Trust::Builtin {
+            errors.push(SpecError::ServiceNativeUntrusted(service));
+        }
+    }
+}
+
+/// The native implementations `spec` names against `registry`: each must be registered and serve
+/// the service it is declared for.
+pub fn validate_services(spec: &ProviderSpec, registry: &ServiceRegistry) -> Vec<SpecError> {
+    spec.services
+        .iter()
+        .filter_map(|(&service, declared)| declared.native.as_ref().map(|native| (service, native)))
+        .filter_map(|(service, native)| match registry.get(native.as_str()) {
+            None => Some(SpecError::ServiceNativeUnregistered {
+                service,
+                native: native.clone(),
+            }),
+            Some(implementation) if implementation.service() != service => {
+                Some(SpecError::ServiceNativeMismatch {
+                    service,
+                    native: native.clone(),
+                })
+            }
+            Some(_) => None,
+        })
+        .collect()
 }
 
 fn valid_id(id: &str) -> bool {

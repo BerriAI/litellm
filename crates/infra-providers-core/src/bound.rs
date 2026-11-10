@@ -23,7 +23,7 @@ use serde_json::value::RawValue;
 use crate::params::ParamTarget;
 use crate::spec::{
     CatalogCap, CostBoundSpec, DefaultOutputCap, FileInput, ImageInput, InputSource, ServerTools,
-    SpecProtocol, ToolSchemaOverhead, ValidatedSpec, model_of,
+    SpecProtocol, SpecService, ToolSchemaOverhead, ValidatedSpec, model_of,
 };
 
 const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
@@ -417,6 +417,9 @@ impl CostBoundProvider for SpecCostBound {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
+        if let Some(service) = SpecService::of(req.protocol()) {
+            return Err(fail(service.name(), "no_evidence"));
+        }
         let cb = &self.spec.spec().cost_bound;
         let entry = self
             .prices

@@ -30,10 +30,11 @@ use litellm_domain::usage::{ServiceTier, Usage, UsageSource};
 use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::{
-    Call, CallResult, Capabilities, ChatProvider, CompletionProvider, CostBoundProvider,
-    CountTokensProvider, DeploymentView, EmbeddingsProvider, FrozenBody, FrozenRequest,
-    ListedModel, MessagesProvider, ModelListingProvider, Outcome, ParamMatrix, PriceLookup,
-    Provider, ProviderId, ProviderPorts, ResolvedCredentials, ResponsesProvider, StreamItem,
+    AudioProvider, Call, CallResult, Capabilities, ChatProvider, CompletionProvider,
+    CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts,
+    FrozenBody, FrozenRequest, ImagesProvider, ListedModel, MessagesProvider, ModelListingProvider,
+    ModerationsProvider, OcrProvider, Outcome, ParamMatrix, PriceLookup, Protocol, Provider,
+    ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider, StreamItem,
     UpstreamError,
 };
 use litellm_protocol::{
@@ -158,8 +159,10 @@ impl CompatAdapter {
             .paths
             .count_tokens
             .is_some();
+        let serves = self.upstream.spec.services();
         let adapter = Arc::new(self);
         let has = |p: SpecProtocol| declared.contains(&p);
+        let serving = |protocols: &[Protocol]| protocols.iter().any(|p| serves.contains(*p));
         ProviderPorts {
             chat: has(SpecProtocol::Chat).then(|| Arc::clone(&adapter) as Arc<dyn ChatProvider>),
             messages: has(SpecProtocol::Messages)
@@ -173,7 +176,23 @@ impl CompatAdapter {
             count_tokens: (has(SpecProtocol::Messages) && counts)
                 .then(|| Arc::clone(&adapter) as Arc<dyn CountTokensProvider>),
             models: listing.then(|| Arc::clone(&adapter) as Arc<dyn ModelListingProvider>),
-            families: litellm_ports::provider::FamilyPorts::default(),
+            families: FamilyPorts {
+                images: serving(&[
+                    Protocol::ImageGeneration,
+                    Protocol::ImageEdit,
+                    Protocol::ImageVariation,
+                ])
+                .then(|| Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
+                audio: serving(&[Protocol::Transcription, Protocol::Speech])
+                    .then(|| Arc::clone(&adapter) as Arc<dyn AudioProvider>),
+                moderations: serving(&[Protocol::Moderations])
+                    .then(|| Arc::clone(&adapter) as Arc<dyn ModerationsProvider>),
+                rerank: serving(&[Protocol::Rerank])
+                    .then(|| Arc::clone(&adapter) as Arc<dyn RerankProvider>),
+                ocr: serving(&[Protocol::Ocr])
+                    .then(|| Arc::clone(&adapter) as Arc<dyn OcrProvider>),
+                ..FamilyPorts::default()
+            },
             bound: adapter,
         }
     }
