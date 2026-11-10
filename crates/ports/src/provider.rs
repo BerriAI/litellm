@@ -190,6 +190,11 @@ pub trait AwsCredentials: Send + Sync {
     ) -> BoxFuture<'a, Result<(), SigningError>>;
 }
 
+/// Signs a request with an OCI API key (HTTP Signature, `rsa-sha256`).
+pub trait OciSigner: Send + Sync {
+    fn sign(&self, request: &mut http::Request<Bytes>) -> Result<(), SigningError>;
+}
+
 /// The signer could not obtain credentials or sign; the message never carries key material.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("aws request signing failed: {0}")]
@@ -223,6 +228,7 @@ pub enum ResolvedCredentials {
         value: SecretValue,
     },
     AwsSigV4(Arc<dyn AwsCredentials>),
+    OciSignature(Arc<dyn OciSigner>),
     GcpToken(SecretValue),
     AzureAd(SecretValue),
     None,
@@ -240,6 +246,7 @@ impl fmt::Debug for ResolvedCredentials {
                 .field("name", name)
                 .finish_non_exhaustive(),
             ResolvedCredentials::AwsSigV4(_) => f.write_str("AwsSigV4(..)"),
+            ResolvedCredentials::OciSignature(_) => f.write_str("OciSignature(..)"),
             ResolvedCredentials::GcpToken(_) => f.write_str("GcpToken(..)"),
             ResolvedCredentials::AzureAd(_) => f.write_str("AzureAd(..)"),
             ResolvedCredentials::None => f.write_str("None"),

@@ -89,6 +89,7 @@ pub(crate) fn dial_headers(
             Some((name.clone(), value.clone())),
         )),
         ResolvedCredentials::AwsSigV4(_)
+        | ResolvedCredentials::OciSignature(_)
         | ResolvedCredentials::GcpToken(_)
         | ResolvedCredentials::None => Err(refused(UpstreamErrorClass::Auth)),
     }

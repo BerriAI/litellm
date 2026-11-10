@@ -21,6 +21,7 @@ pub mod gcp;
 pub mod gdch;
 pub mod ibm_iam;
 pub mod identity;
+pub mod oci;
 pub mod rds;
 pub mod token_http;
 

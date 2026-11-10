@@ -331,6 +331,7 @@ impl OpenAiFamilies {
                 url.query_pairs_mut().append_pair(name, value.expose());
             }
             ResolvedCredentials::AwsSigV4(_)
+            | ResolvedCredentials::OciSignature(_)
             | ResolvedCredentials::GcpToken(_)
             | ResolvedCredentials::None => return Err(refused(UpstreamErrorClass::Auth)),
         }
