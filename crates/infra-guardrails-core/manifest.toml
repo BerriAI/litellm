@@ -32,3 +32,67 @@ config_schema = ""
 secrets = []
 request_overridable = []
 data_categories = []
+
+[[driver]]
+id = "hide-secrets"
+owner = "p8"
+aliases = []
+legacy_names = ["hide_secrets"]
+crate = "infra-guardrails-local"
+driver = "hide_secrets::HideSecretsDriver"
+supported_modes = ["pre_call"]
+inspects = ["texts"]
+capabilities = ["mask", "modify"]
+cost_units = []
+config_schema = "HideSecretsConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "block_code_execution"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "block_code::BlockCodeExecutionDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block", "mask", "modify", "flag"]
+cost_units = []
+config_schema = "BlockCodeExecutionConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "tool_permission"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "tool_permission::ToolPermissionDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["tools", "tool_calls"]
+capabilities = ["block", "modify"]
+cost_units = []
+config_schema = "ToolPermissionConfig"
+secrets = []
+request_overridable = []
+data_categories = ["tools"]
+
+[[driver]]
+id = "mcp_security"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "mcp_security::McpSecurityDriver"
+supported_modes = ["pre_call"]
+inspects = ["tools"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "McpSecurityConfig"
+secrets = []
+request_overridable = []
+data_categories = ["tools"]

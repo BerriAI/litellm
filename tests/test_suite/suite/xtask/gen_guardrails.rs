@@ -84,7 +84,10 @@ fn a_p8_driver_renders_the_server_registry_and_all_of_its_names() {
 
 #[test]
 fn without_a_p8_driver_no_server_registry_is_generated() {
-    let manifest = parse_manifest(&with_entry("")).unwrap();
+    let mut manifest = parse_manifest(&with_entry("")).unwrap();
+    manifest
+        .driver
+        .retain(|entry| entry.owner == xtask::gen_integrations::Owner::P7);
     let paths: Vec<&str> = render(&manifest).iter().map(|f| f.path).collect();
     assert_eq!(paths, vec![DRIVER_KIND_PATH]);
 }

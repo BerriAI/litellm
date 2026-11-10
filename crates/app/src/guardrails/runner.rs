@@ -3,7 +3,7 @@
 //! reports a verdict plus one result per member for the event and the metrics.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -119,6 +119,7 @@ struct Evaluated {
 struct Acc {
     working: GuardrailInput,
     edits: BTreeMap<TextPath, String>,
+    dropped: BTreeSet<TextPath>,
     route: Option<ModelGroupId>,
     results: Vec<GuardrailResult>,
 }
@@ -195,6 +196,7 @@ impl GuardrailRunner {
         let mut acc = Acc {
             working: input.clone(),
             edits: BTreeMap::new(),
+            dropped: BTreeSet::new(),
             route: None,
             results: Vec::new(),
         };
@@ -576,6 +578,13 @@ fn failure_flow(
 }
 
 fn merge_edits(acc: &mut Acc, applied: AppliedEdits) {
+    acc.working
+        .tools
+        .retain(|tool| !applied.dropped.contains(&tool.path));
+    acc.working
+        .tool_calls
+        .retain(|call| !applied.dropped.contains(&call.path));
+    acc.dropped.extend(applied.dropped);
     for edit in applied.texts {
         if let Some(slot) = acc.working.texts.iter_mut().find(|t| t.path == edit.path) {
             slot.text.clone_from(&edit.text);
@@ -585,13 +594,17 @@ fn merge_edits(acc: &mut Acc, applied: AppliedEdits) {
 }
 
 fn finish(acc: Acc, verdict: Result<Verdict, GuardrailRefusal>) -> RunOutcome {
-    let edits = (!acc.edits.is_empty() && verdict.is_ok()).then(|| AppliedEdits {
-        texts: acc
-            .edits
-            .into_iter()
-            .map(|(path, text)| TextRef { path, text })
-            .collect(),
-    });
+    let edits =
+        ((!acc.edits.is_empty() || !acc.dropped.is_empty()) && verdict.is_ok()).then(|| {
+            AppliedEdits {
+                texts: acc
+                    .edits
+                    .into_iter()
+                    .map(|(path, text)| TextRef { path, text })
+                    .collect(),
+                dropped: acc.dropped.into_iter().collect(),
+            }
+        });
     RunOutcome {
         verdict,
         edits,

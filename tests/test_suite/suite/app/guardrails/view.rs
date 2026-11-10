@@ -93,6 +93,9 @@ fn tool_arguments_and_nested_content_are_inspected() {
             id: Some("call_1".to_owned()),
             name: "search".to_owned(),
             arguments: json!({"filters": {"tags": ["alpha", "sk-abc123"]}, "limit": 3}),
+            kind: Some("function".to_owned()),
+            server: None,
+            path: TextPath::new("/messages/2/tool_calls/0".to_owned()),
         }
     );
     assert_eq!(input.tools.len(), 1);
@@ -366,6 +369,7 @@ fn apply_roundtrips_every_text_position_for_each_protocol() {
             &mut edited,
             &AppliedEdits {
                 texts: edited_texts.clone(),
+                dropped: Vec::new(),
             },
         )
         .unwrap();
@@ -378,6 +382,7 @@ fn apply_roundtrips_every_text_position_for_each_protocol() {
             &mut restored,
             &AppliedEdits {
                 texts: original.texts.clone(),
+                dropped: Vec::new(),
             },
         )
         .unwrap();
@@ -397,6 +402,7 @@ fn apply_rejects_stale_positions() {
             path: TextPath::new(path),
             text: "x".to_owned(),
         }],
+        dropped: Vec::new(),
     };
     for stale in [
         "/messages/9/content",
@@ -426,6 +432,7 @@ fn apply_rejects_stale_positions() {
                 text: "changed".to_owned(),
             },
         ],
+        dropped: Vec::new(),
     };
     assert!(view.apply(&mut target, &mixed).is_err());
     assert_eq!(
@@ -904,4 +911,247 @@ fn a_text_document_source_is_scanned_as_text() {
     let input = request(Protocol::Messages, &body);
     assert_eq!(values(&input), ["plain body"]);
     assert!(input.unscannable.is_empty());
+}
+
+fn path(text: &str) -> TextPath {
+    TextPath::new(text.to_owned())
+}
+
+fn dropping(paths: &[&str]) -> AppliedEdits {
+    AppliedEdits {
+        texts: Vec::new(),
+        dropped: paths.iter().map(|p| path(p)).collect(),
+    }
+}
+
+fn many_calls() -> Value {
+    json!({"messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "tool_calls": (0..5)
+            .map(|i| json!({"id": format!("c{i}"), "type": "function",
+                            "function": {"name": format!("f{i}"), "arguments": "{}"}}))
+            .collect::<Vec<_>>()},
+    ]})
+}
+
+fn ids(body: &Value) -> Vec<String> {
+    body["messages"][1]["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| call["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn removing_several_calls_never_shifts_the_ones_that_stay() {
+    let view = view(Protocol::Chat);
+    let mut body = many_calls();
+    let input = request(Protocol::Chat, &body);
+    let found: Vec<&str> = input.tool_calls.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(
+        found,
+        (0..5)
+            .map(|i| format!("/messages/1/tool_calls/{i}"))
+            .collect::<Vec<_>>()
+    );
+
+    view.apply(
+        &mut body,
+        &dropping(&["/messages/1/tool_calls/1", "/messages/1/tool_calls/3"]),
+    )
+    .unwrap();
+    assert_eq!(ids(&body), ["c0", "c2", "c4"]);
+
+    let mut again = many_calls();
+    view.apply(
+        &mut again,
+        &dropping(&[
+            "/messages/1/tool_calls/3",
+            "/messages/1/tool_calls/0",
+            "/messages/1/tool_calls/4",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        ids(&again),
+        ["c1", "c2"],
+        "the order the paths come in does not matter"
+    );
+
+    let mut everything = many_calls();
+    let all: Vec<String> = (0..5)
+        .map(|i| format!("/messages/1/tool_calls/{i}"))
+        .collect();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    view.apply(&mut everything, &dropping(&all)).unwrap();
+    assert!(ids(&everything).is_empty());
+}
+
+#[test]
+fn a_removal_that_cannot_be_applied_changes_nothing() {
+    let view = view(Protocol::Chat);
+    let original = many_calls();
+    let mut body = original.clone();
+    let edits = AppliedEdits {
+        texts: vec![TextRef {
+            path: path("/messages/0/content"),
+            text: "changed".to_owned(),
+        }],
+        dropped: vec![
+            path("/messages/1/tool_calls/1"),
+            path("/messages/1/tool_calls/9"),
+        ],
+    };
+    assert!(matches!(
+        view.apply(&mut body, &edits),
+        Err(EditError::UnknownPosition(p)) if p.as_str() == "/messages/1/tool_calls/9"
+    ));
+    assert_eq!(
+        body, original,
+        "neither the text edit nor the first removal stuck"
+    );
+
+    for bad in [
+        "no-slash",
+        "/messages/7/tool_calls/0",
+        "/messages/0/content/0",
+    ] {
+        let mut copy = original.clone();
+        assert!(view.apply(&mut copy, &dropping(&[bad])).is_err(), "{bad}");
+        assert_eq!(copy, original);
+    }
+}
+
+#[test]
+fn a_text_edit_and_a_removal_land_together() {
+    let view = view(Protocol::Chat);
+    let mut body = many_calls();
+    let edits = AppliedEdits {
+        texts: vec![TextRef {
+            path: path("/messages/0/content"),
+            text: "edited".to_owned(),
+        }],
+        dropped: vec![path("/messages/1/tool_calls/2")],
+    };
+    view.apply(&mut body, &edits).unwrap();
+    assert_eq!(body["messages"][0]["content"], "edited");
+    assert_eq!(ids(&body), ["c0", "c1", "c3", "c4"]);
+}
+
+#[test]
+fn calls_and_definitions_carry_their_kind_server_and_path_on_every_protocol() {
+    let responses = json!({
+        "tools": [
+            {"type": "function", "name": "lookup", "parameters": {}},
+            {"type": "mcp", "server_label": "github", "server_url": "https://example.test/mcp"},
+            {"type": "web_search"}
+        ],
+        "input": [{"type": "function_call", "call_id": "c", "name": "lookup", "arguments": "{}"}]
+    });
+    let input = request(Protocol::Responses, &responses);
+    let defs: Vec<_> = input
+        .tools
+        .iter()
+        .map(|t| {
+            (
+                t.name.as_str(),
+                t.kind.as_deref(),
+                t.server.as_deref(),
+                t.path.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        defs,
+        vec![
+            ("lookup", Some("function"), None, "/tools/0"),
+            ("mcp", Some("mcp"), Some("github"), "/tools/1"),
+            ("web_search", Some("web_search"), None, "/tools/2"),
+        ]
+    );
+    assert_eq!(input.tool_calls[0].kind.as_deref(), Some("function"));
+    assert_eq!(input.tool_calls[0].path.as_str(), "/input/0");
+
+    let messages = json!({
+        "tools": [
+            {"name": "calc", "input_schema": {}},
+            {"type": "mcp_toolset", "mcp_server_name": "files"}
+        ],
+        "messages": [{"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t", "name": "calc", "input": {}},
+            {"type": "mcp_tool_use", "id": "m", "name": "read", "server_name": "files", "input": {}}
+        ]}]
+    });
+    let input = request(Protocol::Messages, &messages);
+    let defs: Vec<_> = input
+        .tools
+        .iter()
+        .map(|t| (t.kind.as_deref(), t.server.as_deref(), t.path.as_str()))
+        .collect();
+    assert_eq!(
+        defs,
+        vec![
+            (Some("function"), None, "/tools/0"),
+            (Some("mcp"), Some("files"), "/tools/1")
+        ]
+    );
+    let calls: Vec<_> = input
+        .tool_calls
+        .iter()
+        .map(|c| (c.kind.as_deref(), c.server.as_deref(), c.path.as_str()))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            (Some("function"), None, "/messages/0/content/0"),
+            (Some("mcp"), Some("files"), "/messages/0/content/1")
+        ]
+    );
+
+    let gemini = json!({
+        "tools": [{"functionDeclarations": [{"name": "a"}, {"name": "b"}]}],
+        "contents": [{"role": "model", "parts": [{"functionCall": {"name": "a", "args": {}}}]}]
+    });
+    let input = request(Protocol::GenerateContent, &gemini);
+    let paths: Vec<_> = input.tools.iter().map(|t| t.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/tools/0/functionDeclarations/0",
+            "/tools/0/functionDeclarations/1"
+        ]
+    );
+    assert_eq!(input.tool_calls[0].path.as_str(), "/contents/0/parts/0");
+}
+
+#[test]
+fn removing_a_definition_or_a_legacy_function_call_works_and_keeps_the_rest() {
+    let view = view(Protocol::Chat);
+    let mut body = json!({
+        "messages": [{"role": "assistant", "function_call": {"name": "f", "arguments": "{}"}}],
+        "tools": [
+            {"type": "function", "function": {"name": "keep"}},
+            {"type": "function", "function": {"name": "gone"}},
+            {"type": "function", "function": {"name": "keep2"}}
+        ]
+    });
+    let input = request(Protocol::Chat, &body);
+    assert_eq!(
+        input.tool_calls[0].path.as_str(),
+        "/messages/0/function_call"
+    );
+    view.apply(
+        &mut body,
+        &dropping(&["/tools/1", "/messages/0/function_call"]),
+    )
+    .unwrap();
+    let names: Vec<&str> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["keep", "keep2"]);
+    assert!(body["messages"][0].get("function_call").is_none());
 }

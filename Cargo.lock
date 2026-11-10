@@ -3692,6 +3692,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-guardrails-local"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "litellm-domain",
+ "litellm-ports",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tracing",
+]
+
+[[package]]
 name = "litellm-infra-http"
 version = "0.1.0"
 dependencies = [
@@ -4294,6 +4308,7 @@ dependencies = [
  "litellm-infra-catalog",
  "litellm-infra-cloud-auth",
  "litellm-infra-guardrails-core",
+ "litellm-infra-guardrails-local",
  "litellm-infra-http",
  "litellm-infra-identity",
  "litellm-infra-integrations-core",

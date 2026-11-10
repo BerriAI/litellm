@@ -144,6 +144,7 @@ impl GuardrailView for ProtocolView {
         for edit in &edits.texts {
             set_text(&mut staged, &edit.path, &edit.text)?;
         }
+        remove_paths(&mut staged, &edits.dropped)?;
         *body = staged;
         Ok(())
     }
@@ -225,6 +226,7 @@ pub fn tool_calls_input(calls: &[AssembledToolCall], model: ModelGroupId) -> Gua
             &call.name,
             &Value::String(call.arguments.clone()),
             &join(&join("/tool_calls", &call.key), "arguments"),
+            Origin::new(&join("/tool_calls", &call.key), None, None),
         );
         input.texts.extend(segment.texts);
         input.tool_calls.extend(segment.tool_calls);
@@ -237,6 +239,24 @@ fn escape(token: &str) -> String {
         .replace('~', "~0")
         .replace('/', "~1")
         .replace('#', "~2")
+}
+
+/// Where a tool call sits in the body and what it declares about itself.
+#[derive(Clone, Copy)]
+struct Origin<'a> {
+    object: &'a str,
+    kind: Option<&'a str>,
+    server: Option<&'a str>,
+}
+
+impl<'a> Origin<'a> {
+    fn new(object: &'a str, kind: Option<&'a str>, server: Option<&'a str>) -> Self {
+        Origin {
+            object,
+            kind,
+            server,
+        }
+    }
 }
 
 fn join(base: &str, token: &str) -> String {
@@ -253,6 +273,47 @@ fn pointer(path: &str) -> String {
 
 fn stale(path: &TextPath) -> EditError {
     EditError::UnknownPosition(path.clone())
+}
+
+/// Removes the elements at `paths`: each is an array element or an object member of the body.
+/// The indices of one array are removed from the last to the first, so removing one element
+/// never shifts another that is still to go. A path that no longer leads to an element fails the
+/// whole call.
+fn remove_paths(body: &mut Value, paths: &[TextPath]) -> Result<(), EditError> {
+    let mut targets: Vec<(&TextPath, &str, String)> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let (parent, token) = path.as_str().rsplit_once('/').ok_or_else(|| stale(path))?;
+        let token = token
+            .replace("~2", "#")
+            .replace("~1", "/")
+            .replace("~0", "~");
+        targets.push((path, parent, token));
+    }
+    targets.sort_by_key(|(_, parent, token)| {
+        (
+            parent.to_owned(),
+            std::cmp::Reverse(token.parse::<usize>().ok()),
+        )
+    });
+    for (path, parent, token) in targets {
+        let slot = body
+            .pointer_mut(&pointer(parent))
+            .ok_or_else(|| stale(path))?;
+        match slot {
+            Value::Array(items) => {
+                let index: usize = token.parse().map_err(|_| stale(path))?;
+                if index >= items.len() {
+                    return Err(stale(path));
+                }
+                items.remove(index);
+            }
+            Value::Object(members) => {
+                members.remove(&token).ok_or_else(|| stale(path))?;
+            }
+            _ => return Err(stale(path)),
+        }
+    }
+    Ok(())
 }
 
 fn set_text(body: &mut Value, path: &TextPath, text: &str) -> Result<(), EditError> {
@@ -358,7 +419,14 @@ impl Segment {
         }
     }
 
-    fn tool_call(&mut self, id: Option<&str>, name: &str, arguments: &Value, path: &str) {
+    fn tool_call(
+        &mut self,
+        id: Option<&str>,
+        name: &str,
+        arguments: &Value,
+        path: &str,
+        origin: Origin<'_>,
+    ) {
         let parsed = match arguments {
             Value::String(raw) => match serde_json::from_str::<Value>(raw) {
                 Ok(parsed) => {
@@ -379,10 +447,19 @@ impl Segment {
             id: id.map(str::to_owned),
             name: name.to_owned(),
             arguments: parsed,
+            kind: origin.kind.map(str::to_owned),
+            server: origin.server.map(str::to_owned),
+            path: TextPath::new(origin.object.to_owned()),
         });
     }
 
-    fn call_in(&mut self, id: Option<&str>, o: &Map<String, Value>, path: &str) {
+    fn call_in(
+        &mut self,
+        id: Option<&str>,
+        o: &Map<String, Value>,
+        path: &str,
+        origin: Origin<'_>,
+    ) {
         let name = o.get("name").and_then(Value::as_str).unwrap_or_default();
         let key = if o.contains_key("arguments") {
             "arguments"
@@ -390,7 +467,7 @@ impl Segment {
             "input"
         };
         let arguments = o.get(key).unwrap_or(&Value::Null);
-        self.tool_call(id, name, arguments, &join(path, key));
+        self.tool_call(id, name, arguments, &join(path, key), origin);
     }
 }
 
@@ -569,12 +646,20 @@ fn chat_message(index: usize, message: &Value, path: &str) -> Segment {
         let id = call.get("id").and_then(Value::as_str);
         for key in ["function", "custom"] {
             if let Some(Value::Object(f)) = call.get(key) {
-                seg.call_in(id, f, &join(&call_path, key));
+                let kind = call.get("type").and_then(Value::as_str).unwrap_or(key);
+                let origin = Origin::new(&call_path, Some(kind), None);
+                seg.call_in(id, f, &join(&call_path, key), origin);
             }
         }
     }
     if let Some(Value::Object(f)) = o.get("function_call") {
-        seg.call_in(None, f, &join(path, "function_call"));
+        let object = join(path, "function_call");
+        seg.call_in(
+            None,
+            f,
+            &object,
+            Origin::new(&object, Some("function"), None),
+        );
     }
     seg
 }
@@ -666,7 +751,13 @@ fn anthropic_block(
     match kind {
         "image" => anthropic_image(main, o.get("source"), path),
         "tool_use" | "server_tool_use" | "mcp_tool_use" => {
-            main.call_in(o.get("id").and_then(Value::as_str), o, path);
+            let (kind, server) = match kind {
+                "tool_use" => ("function", None),
+                "mcp_tool_use" => ("mcp", o.get("server_name").and_then(Value::as_str)),
+                other => (other, None),
+            };
+            let origin = Origin::new(path, Some(kind), server);
+            main.call_in(o.get("id").and_then(Value::as_str), o, path, origin);
         }
         "document" => {
             let source = o.get("source").and_then(Value::as_object);
@@ -756,7 +847,12 @@ fn response_items(out: &mut Vec<Segment>, items: &Value, base: &str, default_rol
             }
             "function_call" | "custom_tool_call" => {
                 let mut seg = Segment::new(i + 1, Role::Assistant);
-                seg.call_in(id, o, &path);
+                let kind = if kind == "function_call" {
+                    "function"
+                } else {
+                    "custom"
+                };
+                seg.call_in(id, o, &path, Origin::new(&path, Some(kind), None));
                 out.push(seg);
             }
             "reasoning" => {
@@ -856,7 +952,13 @@ fn gemini_part(
     for (key, call) in aliased(o, ["functionCall", "function_call"]) {
         let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
         let args = call.get("args").unwrap_or(&Value::Null);
-        main.tool_call(None, name, args, &join(&join(path, key), "args"));
+        main.tool_call(
+            None,
+            name,
+            args,
+            &join(&join(path, key), "args"),
+            Origin::new(path, Some("function"), None),
+        );
     }
     for (key, response) in aliased(o, ["functionResponse", "function_response"]) {
         let mut seg = Segment::new(index, Role::Tool);
@@ -891,7 +993,13 @@ fn gemini_response(body: &Value) -> Vec<Segment> {
     out
 }
 
-fn tool_def(o: &Map<String, Value>, schema_key: &str) -> Option<ToolDef> {
+fn tool_def(
+    o: &Map<String, Value>,
+    schema_key: &str,
+    kind: Option<&str>,
+    server: Option<&str>,
+    path: String,
+) -> Option<ToolDef> {
     Some(ToolDef {
         name: o.get("name")?.as_str()?.to_owned(),
         description: o
@@ -899,40 +1007,104 @@ fn tool_def(o: &Map<String, Value>, schema_key: &str) -> Option<ToolDef> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         parameters: o.get(schema_key).cloned(),
+        kind: kind.map(str::to_owned),
+        server: server.map(str::to_owned),
+        path: TextPath::new(path),
     })
+}
+
+/// A tool the protocol lets carry no `name` (a hosted tool, an MCP server) is named after its
+/// type, so a rule on the name still sees it.
+fn hosted_tool_def(
+    o: &Map<String, Value>,
+    schema_key: &str,
+    kind: &str,
+    server: Option<&str>,
+    path: String,
+) -> Option<ToolDef> {
+    let name = o.get("name").and_then(Value::as_str).unwrap_or(kind);
+    let mut named = o.clone();
+    named.insert("name".to_owned(), Value::String(name.to_owned()));
+    tool_def(&named, schema_key, Some(kind), server, path)
+}
+
+fn declared_type(o: &Map<String, Value>) -> Option<&str> {
+    o.get("type").and_then(Value::as_str)
 }
 
 fn tool_defs(surface: Surface, body: &Value) -> Vec<ToolDef> {
     let tools = array_of(body, "tools");
     match surface {
-        Surface::Chat => tools
-            .iter()
-            .filter_map(|t| t.get("function")?.as_object())
-            .chain(
-                array_of(body, "functions")
-                    .iter()
-                    .filter_map(Value::as_object),
-            )
-            .filter_map(|f| tool_def(f, "parameters"))
-            .collect(),
+        Surface::Chat => {
+            let declared = tools.iter().enumerate().filter_map(|(i, t)| {
+                let function = t.get("function")?.as_object()?;
+                let kind = t.get("type").and_then(Value::as_str).unwrap_or("function");
+                tool_def(
+                    function,
+                    "parameters",
+                    Some(kind),
+                    None,
+                    join_idx("/tools", i),
+                )
+            });
+            let legacy = array_of(body, "functions")
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| {
+                    tool_def(
+                        f.as_object()?,
+                        "parameters",
+                        Some("function"),
+                        None,
+                        join_idx("/functions", i),
+                    )
+                });
+            declared.chain(legacy).collect()
+        }
         Surface::Responses => tools
             .iter()
-            .filter_map(Value::as_object)
-            .filter_map(|t| tool_def(t, "parameters"))
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let o = t.as_object()?;
+                let kind = declared_type(o).unwrap_or("function");
+                let server = o.get("server_label").and_then(Value::as_str);
+                hosted_tool_def(o, "parameters", kind, server, join_idx("/tools", i))
+            })
             .collect(),
         Surface::Messages => tools
             .iter()
-            .filter_map(Value::as_object)
-            .filter_map(|t| tool_def(t, "input_schema"))
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let o = t.as_object()?;
+                let (kind, server) = match declared_type(o) {
+                    None | Some("custom") => ("function", None),
+                    Some("mcp_toolset") => {
+                        ("mcp", o.get("mcp_server_name").and_then(Value::as_str))
+                    }
+                    Some(other) => (other, None),
+                };
+                hosted_tool_def(o, "input_schema", kind, server, join_idx("/tools", i))
+            })
             .collect(),
         Surface::GenerateContent => tools
             .iter()
-            .filter_map(Value::as_object)
-            .flat_map(|t| aliased(t, ["functionDeclarations", "function_declarations"]))
-            .filter_map(|(_, declarations)| declarations.as_array())
-            .flatten()
-            .filter_map(Value::as_object)
-            .filter_map(|f| tool_def(f, "parameters"))
+            .enumerate()
+            .filter_map(|(i, t)| Some((i, t.as_object()?)))
+            .flat_map(|(i, t)| {
+                aliased(t, ["functionDeclarations", "function_declarations"]).map(
+                    move |(key, declarations)| (join(&join_idx("/tools", i), key), declarations),
+                )
+            })
+            .filter_map(|(base, declarations)| Some((base, declarations.as_array()?)))
+            .flat_map(|(base, declarations)| {
+                declarations
+                    .iter()
+                    .enumerate()
+                    .map(move |(j, d)| (join_idx(&base, j), d))
+            })
+            .filter_map(|(path, d)| {
+                tool_def(d.as_object()?, "parameters", Some("function"), None, path)
+            })
             .collect(),
         Surface::TextCompletion | Surface::Embeddings => Vec::new(),
     }

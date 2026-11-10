@@ -130,6 +130,8 @@ pub struct TextEdit {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GuardrailEdits {
     pub texts: Vec<TextEdit>,
+    /// Tool definitions or calls to remove from the body, each by the path the input gave it.
+    pub drop_tool_calls: Vec<TextPath>,
     pub model: Option<ModelGroupId>,
     pub metadata: BTreeMap<String, String>,
 }
@@ -137,6 +139,7 @@ pub struct GuardrailEdits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedEdits {
     pub texts: Vec<TextRef>,
+    pub dropped: Vec<TextPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -188,7 +191,26 @@ impl GuardrailEdits {
                 text,
             });
         }
-        Ok(AppliedEdits { texts: applied })
+        let known: HashSet<&TextPath> = input
+            .tools
+            .iter()
+            .map(|tool| &tool.path)
+            .chain(input.tool_calls.iter().map(|call| &call.path))
+            .collect();
+        let mut dropped: Vec<TextPath> = Vec::with_capacity(self.drop_tool_calls.len());
+        for path in self.drop_tool_calls {
+            if !known.contains(&path) {
+                return Err(EditError::UnknownPosition(path));
+            }
+            if dropped.contains(&path) {
+                return Err(EditError::DuplicatePosition(path));
+            }
+            dropped.push(path);
+        }
+        Ok(AppliedEdits {
+            texts: applied,
+            dropped,
+        })
     }
 }
 
