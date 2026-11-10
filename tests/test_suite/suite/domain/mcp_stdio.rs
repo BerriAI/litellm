@@ -498,6 +498,44 @@ fn egress_literal_internal_and_metadata_targets_rejected() {
         validate_spec(&with_egress("api.example.com", 0), &ctx()),
         Err(SpecInvalid::BadEgress(_))
     ));
+    for bad in [
+        "127.1",
+        "0x7f000001",
+        "2130706433",
+        "017700000001",
+        "0177.0.0.1",
+        "0x7f.1",
+        "10.1",
+        "169.254.43518",
+        "0xA9FEA9FE",
+        "127.0.0.1.",
+        "::ffff:127.0.0.1",
+        "[::ffff:10.0.0.1]",
+        "Metadata.Google.Internal",
+        "1.2.3",
+        "example.0x1",
+    ] {
+        assert!(
+            matches!(
+                validate_spec(&with_egress(bad, 443), &ctx()),
+                Err(SpecInvalid::BadEgress(_))
+            ),
+            "`{bad}` must be refused"
+        );
+    }
+    for ok in [
+        "api2.example.com",
+        "Api2.Example.COM",
+        "a0x.example.com",
+        "x1.example.org",
+        "0x.example.com",
+    ] {
+        assert_eq!(
+            validate_spec(&with_egress(ok, 443), &ctx()),
+            Ok(()),
+            "`{ok}`"
+        );
+    }
     for ok in [
         "api.example.com",
         "93.184.216.34",

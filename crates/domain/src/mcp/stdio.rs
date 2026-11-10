@@ -342,7 +342,11 @@ fn egress_allowed(target: &EgressTarget) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
         && !host.starts_with(['-', '.'])
         && !host.contains("..");
+    let last_label = host.rsplit('.').next().unwrap_or_default();
+    let numeric_label =
+        last_label.bytes().all(|b| b.is_ascii_digit()) || last_label.starts_with("0x");
     name_ok
+        && !numeric_label
         && host != "localhost"
         && !host.ends_with(".localhost")
         && !METADATA_HOSTS.contains(&host.as_str())
