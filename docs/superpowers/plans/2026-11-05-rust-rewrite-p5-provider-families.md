@@ -468,6 +468,8 @@
 
 ### Task 14: 凭证提供者一：`oauth_client_credentials`、`databricks_oauth`、`ibm_iam`、`gdch_service_account`、`workload_identity`（§7.3.5）
 
+**状态**：除 `workload_identity` 外已实现（E-P5T14-1 至 E-P5T14-4，已回写设计 §7.3.5）。`workload_identity` 等用户裁定。各族 `TokenSources` 的注册随各族适配器任务（18 起）做，因为现在没有消费这些令牌的适配器。
+
 **Files:**
 - Create: `crates/infra-cloud-auth/src/{client_credentials.rs, ibm_iam.rs, gdch.rs, workload_identity.rs}`
 - Modify: `crates/infra-cloud-auth/src/lib.rs`、各族 crate 的 `TokenSources` 注册（经 Task 8 的入口）
@@ -484,6 +486,8 @@
 - [ ] **Step 5: 提交** `feat(cloud-auth): add client credentials, databricks, ibm iam, gdch and workload identity token providers`。
 
 ### Task 15: 凭证提供者二：`oci_api_key` 请求签名（§7.3.5，oci 适配器的前置）
+
+**状态**：已实现（回写设计 §7.3.5）。
 
 **Files:**
 - Create: `crates/infra-cloud-auth/src/oci.rs`

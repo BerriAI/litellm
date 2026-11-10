@@ -494,3 +494,22 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | E-LIVE-1：multipart 以未知长度分块发送 | Task 9a-bis 之后图片与音频的 multipart 请求体以 chunked 传输、不带 Content-Length 发出。部分上游可能拒绝分块的 multipart，只有真实录制能确认。未验收，留在 live 组 |
 | 后续：OpenAI 音频与图片适配器仍整体缓冲 | OpenAI 家族的 audio 与 images 适配器仍通过 `read_parts` 把文件 part 整体读入内存，没有迁到流式请求体 |
 | 后续：超限上传的适配器级映射无用例 | 适配器层对超限上传映射为 BadRequest 且 `sent = true` 没有用例（需要 512 MiB 上传），`upload_error` 的变异会存活 |
+
+## 28. P5 Task 14 登记（令牌提供者）
+
+代码与用例已写全。缺凭证时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| `e2e::p5_token_live::sap` | `LITELLM_TEST_SAP_TOKEN_URL`、`LITELLM_TEST_SAP_CLIENT_ID`、`LITELLM_TEST_SAP_CLIENT_SECRET` | client credentials 对真实令牌端点的字节验收，含表单体认证是否被接受 |
+| `e2e::p5_token_live::gigachat` | `LITELLM_TEST_GIGACHAT_CLIENT_ID`、`LITELLM_TEST_GIGACHAT_CLIENT_SECRET` | 同上，含该服务是否要求 Basic 头而不是表单体认证 |
+| `e2e::p5_token_live::databricks_m2m` | `LITELLM_TEST_DATABRICKS_HOST`、`LITELLM_TEST_DATABRICKS_CLIENT_ID`、`LITELLM_TEST_DATABRICKS_CLIENT_SECRET` | `/oidc/v1/token` 的 Basic 认证与 `all-apis` scope 的真实字节验收 |
+| `e2e::p5_token_live::ibm_iam` | `LITELLM_TEST_IBM_IAM_API_KEY` | `iam.cloud.ibm.com/identity/token` 的 apikey 授权真实字节验收 |
+| GDCH 令牌交换 | 无 live 用例 | 缺 GDCH 环境。已知缺口：GDCH 服务账号文件的 `ca_cert_path` 没有被使用，出站客户端只信任平台根证书，使用私有 CA 的 GDCH 令牌服务会连接失败（fail closed） |
+| `workload_identity` | 无 | 等待用户裁定：现有凭证载荷缺少联合交换所需的字段，见 Task 14 报告 |
+
+## 29. P5 Task 15 登记（OCI 请求签名）
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| `e2e::p5_oci_live::chat_roundtrip` | `LITELLM_TEST_OCI_TENANCY_OCID`、`LITELLM_TEST_OCI_USER_OCID`、`LITELLM_TEST_OCI_FINGERPRINT`、`LITELLM_TEST_OCI_PRIVATE_KEY_PEM`、`LITELLM_TEST_OCI_COMPARTMENT_ID` | OCI 是否接受 `rsa-sha256` 签名（含 `x-content-sha256`、`content-length`、`content-type`）的真实字节验收。单元用例只证明签名与公钥一致、覆盖文档规定的头集合 |
