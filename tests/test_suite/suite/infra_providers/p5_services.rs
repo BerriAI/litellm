@@ -384,3 +384,43 @@ fn declared_services_are_part_of_the_spec_hash() {
             .all(|p| SpecService::of(p.protocol()).is_none())
     );
 }
+
+#[test]
+fn a_rerank_chunk_size_is_part_of_the_spec_only_when_declared() {
+    let plain = check(&with(RERANK)).unwrap();
+    let chunked = check(&with(
+        "\n[services.rerank]\nunits = \"search_units\"\nchunk_tokens = 4096\n",
+    ))
+    .unwrap();
+    assert!(
+        !plain
+            .spec()
+            .canonical_toml()
+            .unwrap()
+            .contains("chunk_tokens")
+    );
+    assert!(
+        chunked
+            .spec()
+            .canonical_toml()
+            .unwrap()
+            .contains("chunk_tokens = 4096")
+    );
+    assert_ne!(plain.hash(), chunked.hash());
+}
+
+#[test]
+fn a_chunk_size_is_valid_only_for_a_rerank_metered_in_search_units() {
+    let zero = with("\n[services.rerank]\nunits = \"search_units\"\nchunk_tokens = 0\n");
+    assert_eq!(
+        errors(&zero),
+        [SpecError::ServiceChunkTokensZero(SpecService::Rerank)]
+    );
+    for misplaced in [
+        "\n[services.rerank]\nunits = \"queries\"\nchunk_tokens = 100\n",
+        "\n[services.rerank]\nunits = \"tokens\"\nchunk_tokens = 100\n",
+        "\n[services.images_generate]\nunits = \"count\"\nchunk_tokens = 100\n",
+    ] {
+        assert_eq!(errors(&with(misplaced)).len(), 1, "{misplaced}");
+    }
+}

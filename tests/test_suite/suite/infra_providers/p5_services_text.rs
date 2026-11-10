@@ -469,3 +469,65 @@ async fn a_service_without_a_catalog_price_is_unboundable() {
         })
     );
 }
+
+const CHUNKED: &str =
+    "\n[services.rerank]\nunits = \"search_units\"\nchunk_tokens = 100\n";
+
+fn sized_rerank_request(query: &str, documents: usize, bytes: usize) -> rerank::Request {
+    let documents: Vec<Value> = (0..documents).map(|_| json!("x".repeat(bytes))).collect();
+    serde_json::from_value(json!({"model": "group", "query": query, "documents": documents}))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn rerank_search_units_bound_counts_the_chunks_a_long_document_is_split_into() {
+    let rig = Rig::new("cohere", "rerank-english-v3.0", CHUNKED).await;
+    let bound = |query: &str, documents: usize, bytes: usize| {
+        rig.bound_body(MediaBody::Rerank(sized_rerank_request(query, documents, bytes)))
+            .map(|bound| bound.amount.amount())
+    };
+    let one = bound("q", 1, 10).unwrap();
+    assert!(one > Decimal::ZERO);
+    assert_eq!(bound("q", 100, 10).unwrap(), one);
+    assert_eq!(bound("q", 100, 196).unwrap(), one * Decimal::from(2));
+    assert_eq!(bound("q", 100, 197).unwrap(), one * Decimal::from(3));
+    assert_eq!(bound("q", 1, 9898).unwrap(), one);
+    assert_eq!(bound("q", 1, 9899).unwrap(), one * Decimal::from(2));
+    assert_eq!(bound("qqqqqqqqqq", 100, 178).unwrap(), one * Decimal::from(2));
+    assert_eq!(bound("qqqqqqqqqq", 100, 179).unwrap(), one * Decimal::from(3));
+}
+
+#[tokio::test]
+async fn rerank_chunk_bound_fails_closed_when_the_query_fills_the_chunk() {
+    let rig = Rig::new("cohere", "rerank-english-v3.0", CHUNKED).await;
+    let query = "q".repeat(100);
+    let refused = rig
+        .bound_body(MediaBody::Rerank(sized_rerank_request(&query, 1, 10)))
+        .unwrap_err();
+    assert_eq!(refused.reason, "query_exceeds_chunk");
+}
+
+#[tokio::test]
+async fn rerank_without_a_chunk_size_keeps_one_unit_per_hundred_documents() {
+    let rig = Rig::new("cohere", "rerank-english-v3.0", SEARCH_UNITS).await;
+    let bound = |bytes: usize| {
+        rig.bound_body(MediaBody::Rerank(sized_rerank_request("q", 100, bytes)))
+            .unwrap()
+            .amount
+            .amount()
+    };
+    assert_eq!(bound(100_000), bound(1));
+}
+
+#[tokio::test]
+async fn token_metered_rerank_without_a_billed_figure_is_estimated_in_tokens() {
+    let rig = Rig::new("cohere", "rerank-english-v3.0", RERANK_TOKENS).await;
+    let usage = rerank_usage(&rig, rerank_reply(json!({}))).await;
+    assert!(usage.input_uncached >= 15);
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    assert!(usage.service.is_empty());
+
+    let billed = rerank_usage(&rig, rerank_reply(json!({"input_tokens": 7}))).await;
+    assert_eq!(billed.input_uncached, 7);
+    assert_eq!(billed.usage_source, UsageSource::Upstream);
+}

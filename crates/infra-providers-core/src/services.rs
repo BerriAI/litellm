@@ -541,7 +541,19 @@ impl AudioProvider for CompatAdapter {
     }
 }
 
-fn rerank_usage(units: ServiceUnits, response: &rerank::Response) -> Usage {
+pub(crate) fn json_bytes(value: &Value) -> u64 {
+    serde_json::to_vec(value).map_or(u64::MAX, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+}
+
+fn rerank_request_bytes(request: &rerank::Request) -> u64 {
+    let query = u64::try_from(request.query.len()).unwrap_or(u64::MAX);
+    request
+        .documents
+        .iter()
+        .fold(query, |total, document| total.saturating_add(json_bytes(document)))
+}
+
+fn rerank_usage(units: ServiceUnits, request_bytes: u64, response: &rerank::Response) -> Usage {
     let billed = response
         .meta
         .as_ref()
@@ -562,8 +574,12 @@ fn rerank_usage(units: ServiceUnits, response: &rerank::Response) -> Usage {
                 .insert(ServiceUnit::RerankQueries, Quantity::from_u64(1));
         }
         ServiceUnits::Tokens => {
-            if let Some(tokens) = billed.and_then(|billed| billed.input_tokens) {
-                usage.input_uncached = tokens;
+            match billed.and_then(|billed| billed.input_tokens) {
+                Some(tokens) => usage.input_uncached = tokens,
+                None => {
+                    usage.usage_source = UsageSource::Estimated;
+                    usage.input_uncached = request_bytes;
+                }
             }
         }
         _ => {}
@@ -647,11 +663,12 @@ impl RerankProvider for CompatAdapter {
         Box::pin(async move {
             let env = Env::of(&call);
             let mut request = call.request;
+            let request_bytes = rerank_request_bytes(&request);
             request.model = model_of(env.d).into_owned();
             let service = SpecService::Rerank;
             let response: rerank::Response = self.json_service(&env, service, &request).await?;
             let units = self.units(service).unwrap_or(ServiceUnits::SearchUnits);
-            let usage = rerank_usage(units, &response);
+            let usage = rerank_usage(units, request_bytes, &response);
             Ok((response, usage))
         })
     }

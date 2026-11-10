@@ -333,6 +333,8 @@ pub struct ServiceSpec {
     pub units: ServiceUnits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1322,6 +1324,10 @@ pub enum SpecError {
         service: SpecService,
         units: ServiceUnits,
     },
+    #[error("service {0} declares chunk_tokens, which only a rerank metered in search_units can")]
+    ServiceChunkTokensMisplaced(SpecService),
+    #[error("service {0} declares chunk_tokens of zero")]
+    ServiceChunkTokensZero(SpecService),
     #[error("service {0} cannot stream")]
     ServiceNotStreamable(SpecService),
     #[error("service {0} names a native implementation, which only a built-in spec may")]

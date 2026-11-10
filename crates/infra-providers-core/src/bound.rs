@@ -18,15 +18,15 @@ use litellm_ports::provider::{
     Capabilities, CostBoundProvider, DeploymentView, FrozenBody, FrozenRequest, PriceLookup,
     Provider, ProviderId,
 };
-use litellm_protocol::responses;
+use litellm_protocol::{rerank, responses};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::params::ParamTarget;
-use crate::services::ocr_annotated;
+use crate::services::{json_bytes, ocr_annotated};
 use crate::spec::{
     CatalogCap, CostBoundSpec, DefaultOutputCap, FileInput, ImageInput, InputSource, ServerTools,
-    ServiceUnits, SpecProtocol, SpecService, ToolSchemaOverhead, ValidatedSpec, model_of,
+    ServiceSpec, ServiceUnits, SpecProtocol, SpecService, ToolSchemaOverhead, ValidatedSpec, model_of,
 };
 
 const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
@@ -183,7 +183,7 @@ impl SpecCostBound {
         let prices = &entry.lowered.prices;
         let usage = match service {
             SpecService::Rerank | SpecService::Moderations | SpecService::Ocr => {
-                self.text_service_usage(service, declared.units, body, req, &entry)?
+                self.text_service_usage(service, declared, body, req, &entry)?
             }
             _ => media_service_usage(service, declared.units, body, prices)?,
         };
@@ -201,22 +201,27 @@ impl SpecCostBound {
     fn text_service_usage(
         &self,
         service: SpecService,
-        units: ServiceUnits,
+        declared: &ServiceSpec,
         body: &MediaBody,
         req: &FrozenRequest,
         entry: &CatalogEntry,
     ) -> Result<Usage, Unboundable> {
-        let inputs = bound_inputs(body);
+        let mut inputs = bound_inputs(body);
         let mut usage = Usage {
             requests: 1,
             ..Usage::estimated()
         };
-        match (service, units) {
+        match (service, declared.units) {
             (SpecService::Moderations | SpecService::Rerank, ServiceUnits::Tokens) => {
                 usage.input_uncached =
                     self.input(&self.spec.spec().cost_bound, req, &entry.capabilities)?;
             }
             (SpecService::Rerank, ServiceUnits::SearchUnits) => {
+                if let (Some(chunk_tokens), MediaBody::Rerank(request)) =
+                    (declared.chunk_tokens, body)
+                {
+                    inputs.rerank_documents = Some(rerank_billed_documents(request, chunk_tokens)?);
+                }
                 add_bound(
                     &mut usage,
                     &inputs,
@@ -247,6 +252,25 @@ impl SpecCostBound {
         }
         Ok(usage)
     }
+}
+
+/// The documents a rerank is billed as when the upstream splits a document into chunks of
+/// `chunk_tokens` that also carry the query: bytes bound tokens from above, so the count is too.
+fn rerank_billed_documents(
+    request: &rerank::Request,
+    chunk_tokens: u64,
+) -> Result<u64, Unboundable> {
+    const UNIT: &str = "rerank_search_units";
+    let query_bytes = u64::try_from(request.query.len()).unwrap_or(u64::MAX);
+    let capacity = chunk_tokens
+        .checked_sub(query_bytes)
+        .filter(|capacity| *capacity > 0)
+        .ok_or(fail(UNIT, "query_exceeds_chunk"))?;
+    request.documents.iter().try_fold(0u64, |total, document| {
+        total
+            .checked_add(json_bytes(document).div_ceil(capacity).max(1))
+            .ok_or(fail(UNIT, "overflow"))
+    })
 }
 
 fn add_bound(
