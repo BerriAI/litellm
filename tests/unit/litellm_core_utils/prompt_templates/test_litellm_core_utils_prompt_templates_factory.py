@@ -1428,7 +1428,13 @@ async def test_bedrock_converse_adds_no_placeholder_before_a_leading_assistant_t
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize("placement", ["thinking_blocks", "content"])
 @pytest.mark.parametrize(
-    "signature", ["claude-signature", encrypted_reasoning_signature("gAAAA_1")], ids=["claude", "encrypted"]
+    "signature",
+    [
+        "claude-signature",
+        encrypted_reasoning_signature("gAAAA_1"),
+        f"litellm_thought_signature:EoUMCoIMAWkUfRNAt6WiTWGx73C1==",
+    ],
+    ids=["claude", "encrypted", "gemini"],
 )
 @pytest.mark.parametrize(
     ("model", "base_model"),

@@ -101,6 +101,7 @@ from .common_utils import (
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
+from .reasoning_utils import is_gemini_thought_signature_block
 from .tool_call_json_repair import parse_tool_call_arguments_object
 
 if TYPE_CHECKING:
@@ -6436,6 +6437,7 @@ class BedrockConverseMessagesProcessor:
             )
             for thinking_block in thinking_blocks
             if not (to_claude and is_encrypted_reasoning_block(thinking_block))
+            and not is_gemini_thought_signature_block(thinking_block)
             and not (drop_signed and BedrockConverseMessagesProcessor._is_signed(thinking_block))
         ]
 
