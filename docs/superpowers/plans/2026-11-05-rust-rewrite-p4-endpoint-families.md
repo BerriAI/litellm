@@ -927,7 +927,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 
 **结论**：每条设计回写项都登记在设计 §8.18.10（裁定来源逐条在其中引用），无设计、计划、代码三者不一致的已知项，但有以下偏差显式记录：
 - 正向表"设计 ADR-011、022、033、034 写入"：这四个编号在设计正文里没有可引用的定义，ADR 以实际决定内容写成 `adr_037_p4_endpoint_families.md`，并在路线图覆盖行保留原写法。
-- 正向表"延迟 crypto-shred 前置检查"（路线图后台任务归属行）未做：没有持久化队列，列入待裁定。
+- 正向表"延迟 crypto-shred 前置检查"（路线图后台任务归属行）原先未做；2026-11-10 已由 `deferred_effects` 与 leader 任务 `dek_crypto_shred` 实现，见设计 §6.1 回写与 `.superpowers/sdd/p4-followup-dek-shred-report.md`。
 - 反向表 27：`ManagedResourceReconcile` 与 poller 为每实例本地循环，leader 任务只有 `responses_cleanup` 与 `storage_meter`。
 - 反向表 28：`p4_exit.rs` 计划名字中六个未写（验证欠账），三个 live 门控，一个（`legacy_response_id_is_404`）为进程级真实用例。
 - 附录 A.2 只改了不依赖真实字节的三条 `/utils/*` 行，其余保持"实现中"（E-LIVE-1）。`xtask parity` 与 `docs/parity/ledger.toml` 的工具层（P12 Task 5）未落地，Step 3b 写作"工具层落地后补做"，不阻塞阶段代码退出。
