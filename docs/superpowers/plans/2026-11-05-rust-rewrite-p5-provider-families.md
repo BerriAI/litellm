@@ -1113,6 +1113,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | §7.3.2 家族与判定规则 | 五个家族的实现方式 | 纯配置 24 至 29，有差异 30 至 33，原生 34、35，云鉴权 36、37，媒体与工具类 38 至 43 |
 | §7.3.3 原生端点与桥接区分、`extra_endpoints` | 显式声明端点、价格校验 | 9、10（spec 声明），11（`check_extra_endpoints`） |
 | §8.14 出站客户端的流式请求体（用户裁定 2026-11-10） | 大上传不整体缓冲，流式超限中止上游请求，取消传播 | 9a-bis（9b 的 images edit、variation 与 transcription 使用） |
+| §7.4.2 与 §8.18.3 A 表：images 与 audio 的通用 OpenAI 形服务及其费用上界 | 路径与认证取自 spec，按声明的 `units` 计量与定界，multipart 流式 | 9b（依赖 9a-bis） |
 | §7.3.4 变体与别名 | 别名表，变体表达为 `protocol` | 13，24、26、28、35、36、37（变体行） |
 | §7.3.5 非常规鉴权的凭证类型 | `oauth_device`、`oauth_client_credentials`、`ibm_iam`、`oci_api_key`、`gdch_service_account`、`workload_identity` | 8（分发）、14、15、16 |
 | §7.3.6 不适用部分 | vllm 进程内、petals 库模式、custom、deprecated_providers | 31（vllm）、34（petals）、44（A.1 回写） |
