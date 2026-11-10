@@ -382,8 +382,8 @@ fn check_credential(auth: &UpstreamAuth, ctx: &AuthWriteContext) -> Result<(), A
     }
     match (ctx.server_owner_org, credential.owner_org) {
         (Some(server_org), Some(credential_org)) if server_org == credential_org => Ok(()),
-        (Some(_), _) => Err(AuthInvalid::CredentialOrgMismatch),
-        (None, _) => Ok(()),
+        (None, None) => Ok(()),
+        _ => Err(AuthInvalid::CredentialOrgMismatch),
     }
 }
 

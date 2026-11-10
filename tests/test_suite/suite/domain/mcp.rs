@@ -1048,14 +1048,22 @@ fn allowed_params_rejects_extra_and_prunes_schema() {
     );
     assert_eq!(
         denied,
-        Err(CallDenied::Params(ParamViolation {
-            extra: vec!["mode".to_owned(), "z".to_owned()]
-        }))
+        Err(CallDenied::Params(ParamViolation::Extra(vec![
+            "mode".to_owned(),
+            "z".to_owned()
+        ])))
     );
-    assert_eq!(
-        check_params(&["a".to_owned()], &json!("not an object")),
-        Ok(())
-    );
+    for bad in [json!("x"), json!(null), json!([1]), json!(3)] {
+        assert_eq!(
+            check_params(&["a".to_owned()], &bad),
+            Err(ParamViolation::NotAnObject),
+            "{bad}"
+        );
+        assert_eq!(
+            resolve_call(&case.input(), "read", &bad),
+            Err(CallDenied::Params(ParamViolation::NotAnObject))
+        );
+    }
     let unrestricted = Case::new(vec![tool("read", "d", schema.clone())]);
     assert_eq!(apply(&unrestricted.input())[0].input_schema, schema);
     assert!(resolve_call(&unrestricted.input(), "read", &json!({"anything": 1})).is_ok());
@@ -1261,4 +1269,89 @@ fn client_allowlist_unidentified_is_denied_when_enabled() {
     };
     assert_eq!(client_allowed(&off, None), Ok(()));
     assert_eq!(client_allowed(&off, Some("anything")), Ok(()));
+}
+
+#[test]
+fn headers_on_the_client_floor_never_cross_forward_or_static() {
+    let floor = [
+        "Connection",
+        "Transfer-Encoding",
+        "Proxy-Authorization",
+        "proxy-x-anything",
+        "X-Forwarded-For",
+        "X-Forwarded-Host",
+        "x-api-key",
+        "X-Goog-Api-Key",
+        "api-key",
+        "Host",
+        "Content-Length",
+        "Forwarded",
+        "Cookie",
+        "x-litellm-api-key",
+    ];
+    for header in floor {
+        let forwarded = McpServerDef {
+            forward_headers: vec![header.to_owned()],
+            ..global_http()
+        };
+        assert_eq!(
+            validate_server(&forwarded, &ctx()),
+            Err(ServerInvalid::ForbiddenForwardHeader(
+                header.to_ascii_lowercase()
+            )),
+            "forward {header}"
+        );
+        let with_static = McpServerDef {
+            static_headers: BTreeMap::from([(header.to_owned(), "v".to_owned())]),
+            ..global_http()
+        };
+        assert_eq!(
+            validate_server(&with_static, &ctx()),
+            Err(ServerInvalid::ForbiddenForwardHeader(
+                header.to_ascii_lowercase()
+            )),
+            "static {header}"
+        );
+    }
+    let delegate = McpServerDef {
+        auth: UpstreamAuth::OauthDelegate { dcr_bridge: false },
+        static_headers: BTreeMap::from([("Authorization".to_owned(), "x".to_owned())]),
+        ..global_http()
+    };
+    assert!(validate_server(&delegate, &ctx()).is_err());
+    let ok = McpServerDef {
+        static_headers: BTreeMap::from([("X-Tenant".to_owned(), "a".to_owned())]),
+        ..global_http()
+    };
+    assert_eq!(validate_server(&ok, &ctx()), Ok(()));
+}
+
+#[test]
+fn credential_owner_must_match_the_server_owner_exactly() {
+    let bearer = UpstreamAuth::Static {
+        scheme: StaticScheme::Bearer,
+        header_name: None,
+    };
+    let platform = facts(CredentialKind::ApiKey, None);
+    let org_one = facts(CredentialKind::ApiKey, Some(org(1)));
+    let org_two = facts(CredentialKind::ApiKey, Some(org(2)));
+    let cases = [
+        (None, platform, true),
+        (None, org_one, false),
+        (Some(org(1)), org_one, true),
+        (Some(org(1)), org_two, false),
+        (Some(org(1)), platform, false),
+    ];
+    for (server_org, credential, ok) in cases {
+        let result = validate_auth(&bearer, &auth_ctx(server_org, credential));
+        if ok {
+            assert_eq!(result, Ok(()), "{server_org:?} {credential:?}");
+        } else {
+            assert_eq!(
+                result,
+                Err(AuthInvalid::CredentialOrgMismatch),
+                "{server_org:?} {credential:?}"
+            );
+        }
+    }
 }
