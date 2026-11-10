@@ -121,24 +121,27 @@ pub fn resolve_call(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("parameters not allowed: {}", .extra.join(", "))]
-pub struct ParamViolation {
-    pub extra: Vec<String>,
+pub enum ParamViolation {
+    #[error("arguments must be an object")]
+    NotAnObject,
+    #[error("parameters not allowed: {}", .0.join(", "))]
+    Extra(Vec<String>),
 }
 
 pub fn check_params(allowed: &[String], args: &Value) -> Result<(), ParamViolation> {
+    let Some(object) = args.as_object() else {
+        return Err(ParamViolation::NotAnObject);
+    };
     let allowed: BTreeSet<&str> = allowed.iter().map(String::as_str).collect();
-    let extra: Vec<String> = args
-        .as_object()
-        .into_iter()
-        .flatten()
+    let extra: Vec<String> = object
+        .iter()
         .filter(|(key, _)| !allowed.contains(key.as_str()))
         .map(|(key, _)| key.clone())
         .collect();
     if extra.is_empty() {
         Ok(())
     } else {
-        Err(ParamViolation { extra })
+        Err(ParamViolation::Extra(extra))
     }
 }
 

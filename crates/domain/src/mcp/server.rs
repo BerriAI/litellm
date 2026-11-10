@@ -8,6 +8,7 @@ use super::auth::{AuthInvalid, AuthWriteContext, CredentialFacts, UpstreamAuth, 
 use super::name::Prefix;
 use crate::ids::{McpOpenapiSpecId, McpStdioSpecId, OrgId};
 use crate::net::is_internal_host_literal;
+use crate::passthrough::headers::client_floor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamTransport {
@@ -241,14 +242,22 @@ fn check_url(def: &McpServerDef) -> Result<(), ServerInvalid> {
     Ok(())
 }
 
+fn forbidden_header(lower: &str) -> bool {
+    client_floor(lower) || lower.starts_with("x-litellm-")
+}
+
 fn check_forward_headers(def: &McpServerDef) -> Result<(), ServerInvalid> {
     for header in &def.forward_headers {
         let lower = header.to_ascii_lowercase();
         let caller_credential_allowed =
             lower == "authorization" && def.auth.forwards_caller_credential();
-        let forbidden =
-            lower == "authorization" || lower == "cookie" || lower.starts_with("x-litellm-");
-        if forbidden && !caller_credential_allowed {
+        if forbidden_header(&lower) && !caller_credential_allowed {
+            return Err(ServerInvalid::ForbiddenForwardHeader(lower));
+        }
+    }
+    for header in def.static_headers.keys() {
+        let lower = header.to_ascii_lowercase();
+        if forbidden_header(&lower) {
             return Err(ServerInvalid::ForbiddenForwardHeader(lower));
         }
     }
