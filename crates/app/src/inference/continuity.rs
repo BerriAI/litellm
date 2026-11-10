@@ -21,16 +21,21 @@ fn opaque_field(kind: &str) -> Option<&'static str> {
         "thinking" => Some("signature"),
         "redacted_thinking" => Some("data"),
         "signature_delta" => Some("signature"),
+        "reasoning" | "compaction" => Some("encrypted_content"),
         _ => None,
     }
 }
 
+/// A Responses item is opaque only when it carries the encrypted value; a reasoning item with a
+/// summary alone replays on any family.
 fn is_opaque_block(value: &Value) -> bool {
-    value
-        .get("type")
-        .and_then(Value::as_str)
-        .and_then(opaque_field)
-        .is_some()
+    match value.get("type").and_then(Value::as_str) {
+        Some("thinking" | "redacted_thinking" | "signature_delta") => true,
+        Some(kind @ ("reasoning" | "compaction")) => opaque_field(kind)
+            .and_then(|field| value.get(field))
+            .is_some_and(Value::is_string),
+        _ => false,
+    }
 }
 
 /// Applies `f` to every opaque value in `value`.

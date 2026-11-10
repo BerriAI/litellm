@@ -1,0 +1,106 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT slot, role, attached_role, attempt_index, state, settlement_basis, charge_policy,\n                origin, resource_kind, resource_id, settled_amount, upper_bound, evidence,\n                parent_operation_id, id\n           FROM billing_operations WHERE request_id = $1 ORDER BY attempt_index, part_index, slot",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "slot",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "attached_role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "attempt_index",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "settlement_basis",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "charge_policy",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "origin",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "resource_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "resource_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 10,
+        "name": "settled_amount",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 11,
+        "name": "upper_bound",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 12,
+        "name": "evidence",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 13,
+        "name": "parent_operation_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 14,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "2cec533be58a514d29b193829d78041553e06480d05996529a9815839dd7f84c"
+}

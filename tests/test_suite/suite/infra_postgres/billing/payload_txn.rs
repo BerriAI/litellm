@@ -63,6 +63,7 @@ pub(crate) async fn settle_with(
             release: Vec::new(),
             lease: Some(lease),
             items,
+            effects: Vec::new(),
         })
         .await?;
     Ok(settled.items.into_iter().map(|i| i.outcome).collect())

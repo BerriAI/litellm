@@ -5,6 +5,7 @@ use litellm_domain::controls::ControlError;
 use litellm_domain::guardrails::block::GuardrailBlocked;
 use litellm_domain::guardrails::failure::GuardrailUnavailable;
 use litellm_domain::ids::ModelGroupId;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_ports::provider::{Protocol, UpstreamError};
 
 use crate::admission::AdmissionFailure;
@@ -27,6 +28,23 @@ pub enum AppError {
     Admission(#[from] AdmissionFailure),
     #[error("model not found")]
     ModelNotFound,
+    /// A resource that does not exist for this caller. Missing, foreign, deleted and expired are one
+    /// answer, so the existence of an id never leaks (§6.5).
+    #[error("not found")]
+    NotFound,
+    #[error("the resource is not ready")]
+    ResourceNotReady,
+    #[error("the job cannot be cancelled in its current state")]
+    JobNotCancellable,
+    #[error("background mode requires response storage")]
+    BackgroundRequiresStore,
+    /// This instance already runs its limit of background executions (429).
+    #[error("too many background responses are running on this instance")]
+    BackgroundCapacity,
+    #[error("the file type is not supported")]
+    UnsupportedMediaType,
+    #[error("the model does not support provider-stored conversations")]
+    ConversationNotSupported,
     /// The resolved group's stored settings do not load (E-T9-1).
     #[error("model group {group} is unavailable")]
     ModelUnavailable { group: ModelGroupId },
@@ -103,6 +121,13 @@ impl AppError {
             AppError::Control(_)
             | AppError::InvalidRequest { .. }
             | AppError::ModelNotFound
+            | AppError::NotFound
+            | AppError::ResourceNotReady
+            | AppError::JobNotCancellable
+            | AppError::BackgroundRequiresStore
+            | AppError::BackgroundCapacity
+            | AppError::UnsupportedMediaType
+            | AppError::ConversationNotSupported
             | AppError::Bridge(_)
             | AppError::Cancelled
             | AppError::PayloadTooLarge { .. }
@@ -149,5 +174,109 @@ impl AppError {
             | AppError::GuardrailUnavailable { .. }
             | AppError::Internal(_) => false,
         }
+    }
+}
+
+const INTERNAL_MESSAGE: &str = "internal error";
+const UNAVAILABLE_MESSAGE: &str = "the service is temporarily unavailable";
+const BACKLOG_MESSAGE: &str = "the service is temporarily unable to accept this request";
+const PLUGIN_MESSAGE_MAX: usize = 512;
+const PLUGIN_FALLBACK_MESSAGE: &str = "the request was rejected by a plugin";
+const GUARDRAIL_UNAVAILABLE_MESSAGE: &str = "the guardrail check is temporarily unavailable";
+const MODIFICATION_FORBIDDEN_MESSAGE: &str =
+    "Your team does not have permission to modify guardrails.";
+
+impl AppError {
+    /// The text a client may read, in an HTTP error and in a response object the gateway stores:
+    /// variants that carry internal detail get a fixed sentence, and the detail goes to the log.
+    pub fn client_message(&self) -> String {
+        match self {
+            AppError::Auth(e) => match e {
+                AuthError::Validation(_) => "invalid request".to_owned(),
+                AuthError::Persistence(_) => UNAVAILABLE_MESSAGE.to_owned(),
+                AuthError::Unauthenticated
+                | AuthError::Throttled { .. }
+                | AuthError::Forbidden
+                | AuthError::NotReady
+                | AuthError::Conflict
+                | AuthError::LicenseRequired { .. }
+                | AuthError::Unavailable
+                | AuthError::CsrfFailed => e.to_string(),
+            },
+            AppError::Admission(AdmissionFailure::InvalidPlan(_)) | AppError::Internal(_) => {
+                INTERNAL_MESSAGE.to_owned()
+            }
+            AppError::Admission(AdmissionFailure::BacklogBlocked(_)) => BACKLOG_MESSAGE.to_owned(),
+            AppError::ModelUnavailable { .. } => "the model is temporarily unavailable".to_owned(),
+            AppError::Upstream(e) => upstream_message(e.class).to_owned(),
+            AppError::Plugin(PluginRejection::Rejected { message, .. }) => plugin_message(message),
+            AppError::Plugin(PluginRejection::RequiresReauthorization { .. }) => {
+                "a plugin changed fields that require a new authorization".to_owned()
+            }
+            AppError::InvalidRequest { reason } => reason.clone(),
+            AppError::LimiterUnavailable => UNAVAILABLE_MESSAGE.to_owned(),
+            AppError::GuardrailBlocked(blocked) => blocked.public_reason(),
+            AppError::GuardrailPipelineBlocked(blocked) => blocked.message(),
+            AppError::GuardrailUnavailable { .. } => GUARDRAIL_UNAVAILABLE_MESSAGE.to_owned(),
+            AppError::GuardrailModificationForbidden => MODIFICATION_FORBIDDEN_MESSAGE.to_owned(),
+            AppError::GuardrailProtocolUnsupported(e) => e.to_string(),
+            AppError::Control(_)
+            | AppError::Admission(_)
+            | AppError::ModelNotFound
+            | AppError::NotFound
+            | AppError::ResourceNotReady
+            | AppError::JobNotCancellable
+            | AppError::BackgroundRequiresStore
+            | AppError::BackgroundCapacity
+            | AppError::UnsupportedMediaType
+            | AppError::ConversationNotSupported
+            | AppError::Routing(_)
+            | AppError::PluginAborted
+            | AppError::SettlementUnavailable
+            | AppError::SettlementUncertain
+            | AppError::Cancelled
+            | AppError::Bridge(_)
+            | AppError::BridgeUnavailable { .. }
+            | AppError::PayloadTooLarge { .. }
+            | AppError::BodyTimeout
+            | AppError::EdgeRateLimited { .. }
+            | AppError::ShuttingDown => self.to_string(),
+        }
+    }
+}
+
+/// Plugin text is the plugin's own, so it is bounded and stripped of control characters.
+pub fn plugin_text(text: &str, max: usize) -> String {
+    text.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
+fn plugin_message(message: &str) -> String {
+    let message = plugin_text(message, PLUGIN_MESSAGE_MAX);
+    if message.trim().is_empty() {
+        PLUGIN_FALLBACK_MESSAGE.to_owned()
+    } else {
+        message
+    }
+}
+
+fn upstream_message(class: UpstreamErrorClass) -> &'static str {
+    match class {
+        UpstreamErrorClass::RateLimited => "the upstream provider is rate limiting requests",
+        UpstreamErrorClass::Auth => "the gateway could not authenticate with the upstream provider",
+        UpstreamErrorClass::PaymentRequired => {
+            "the upstream provider refused the request for billing reasons"
+        }
+        UpstreamErrorClass::NotFound => {
+            "the upstream provider does not know the requested model or resource"
+        }
+        UpstreamErrorClass::Timeout => "the upstream provider did not answer in time",
+        UpstreamErrorClass::ContextWindow => "the request exceeds the context window of the model",
+        UpstreamErrorClass::ContentPolicy => {
+            "the request was refused by the content policy of the upstream provider"
+        }
+        UpstreamErrorClass::BadRequest => "the upstream provider rejected the request",
+        UpstreamErrorClass::Server => "the upstream provider failed to process the request",
+        UpstreamErrorClass::Overloaded => "the upstream provider is overloaded",
+        UpstreamErrorClass::Connection => "the upstream provider could not be reached",
     }
 }

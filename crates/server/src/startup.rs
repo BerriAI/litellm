@@ -20,24 +20,24 @@ use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use litellm_api_http::inbound::{self, Plane};
-use litellm_api_http::inference::{self as inference_http, Edge};
+use litellm_api_http::inference::{self as inference_http, AuthHeaderNames, Edge};
 use litellm_api_http::metrics as metrics_http;
 use litellm_api_http::ops::{self, DrainState};
 use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
 use litellm_app::auth::Authenticator;
-use litellm_app::billing::RecoveryLoop;
+use litellm_app::billing::{ExpiredOpHook, RecoveryLoop};
 use litellm_app::cache::{ResponseCache, RetentionNotRecorded};
 use litellm_app::catalog::CatalogRefreshJob;
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::seed::{SeedError, SeedImporter};
 use litellm_app::config::{ConfigSnapshotSource, ReloadError, Reloader, SnapshotHandle};
 use litellm_app::end_users::EndUserCache;
-use litellm_app::identity::api_auth::ApiAuthenticator;
 use litellm_app::inference::models::Models;
 use litellm_app::inference::{
-    BoundedCache, CredentialResolver, PipelineServices, PlatformCapabilities, Tokenizers,
+    BoundedCache, CredentialResolver, NoAttached, PipelineServices, PlatformCapabilities,
+    Tokenizers,
 };
 use litellm_app::integrations::{ContentRecorder, PayloadStore, SnapshotPolicies};
 use litellm_app::jobs::{
@@ -45,18 +45,24 @@ use litellm_app::jobs::{
     JobScheduler, KeyLifecycle, ModelDiscovery, PartitionMaintenance, PriceBackfill, ProbeServices,
     PtuAccrual, partitions_ahead,
 };
+use litellm_app::license::{GateCounters, LicenseHandle, RuntimeGate};
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
 use litellm_app::ops::readiness::run_publisher;
 use litellm_app::ops::{
     HeartbeatCleanupJob, HeartbeatLoop, PgHealthFeed, PgHealthReceiver, PgHealthSender,
     PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
+use litellm_app::resources::BindingSealer;
+use litellm_app::responses::ResponseStore;
+use litellm_app::responses::background::BackgroundRegistry;
+use litellm_app::responses::{ResponsesService, StoredResponses};
 use litellm_app::router::Router as CallRouter;
 use litellm_app::router::deployment_metrics::{DeploymentCapacitySource, DeploymentStateSource};
 use litellm_app::router::health::HealthView;
 use litellm_app::secrets::kek::KekRewrapJob;
 use litellm_app::secrets::{CredentialService, PlaintextCache, TeamSealer};
 use litellm_app::session_summary::SessionSummaries;
+use litellm_app::uploads::BodyLimits;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::cost::catalog::IntegrityLimits;
 use litellm_domain::ids::{InstanceId, OrgId};
@@ -64,8 +70,10 @@ use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
-use litellm_infra_http::HttpClients;
 use litellm_infra_http::k8s::K8sObserver;
+use litellm_infra_http::ws::HttpSocketDialer;
+use litellm_infra_http::{HttpClients, SystemResolver};
+use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
@@ -83,17 +91,21 @@ use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenanc
 use litellm_infra_postgres::platform_stats::PgPlatformStats;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::pricing::PgPricingRepo;
+use litellm_infra_postgres::responses::PgResponseRepo;
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
+use litellm_infra_providers_anthropic::SkillsDeps;
 use litellm_infra_providers_compat::adapter::CompatDeps;
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
+use litellm_infra_providers_google::GoogleNativeDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
+use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_redis::{
-    KeySpace, RedisCache, RedisClient, RedisHealthStore, RedisLimiter, RedisMode,
+    KeySpace, RedisCache, RedisClient, RedisEventWake, RedisHealthStore, RedisLimiter, RedisMode,
     RedisSessionSummaries, RedisStatus,
 };
 use litellm_infra_secrets::provenance::KeyRingSealer;
@@ -108,19 +120,20 @@ use litellm_infra_telemetry::otlp::{
 };
 use litellm_infra_telemetry::sentry::{SentryClient, SentryConfig, install_panic_hook};
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
-use litellm_infra_tokenizer::{Encoding, TiktokenTokenizer};
+use litellm_infra_tokenizer::{builtin_names, load_builtin};
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
 use litellm_ports::clock::Clock;
 use litellm_ports::clock::{IdGen, RandomDraw};
 use litellm_ports::config::{SeedRepoError, SnapshotError};
 use litellm_ports::health::HealthStore;
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
+use litellm_ports::passthrough::PassthroughCredentials;
 use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
 use litellm_ports::session_summary::NoSessionFallback;
 use litellm_ports::telemetry::{PlatformMetrics, PlatformStats, ServiceMetrics};
-use litellm_ports::tokenizer::Tokenizer;
+use litellm_ports::session::SocketDialer;
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -136,7 +149,9 @@ use crate::config::{
     redis_node_key,
 };
 use crate::hot_reload::ConfigWatcher;
-use crate::providers::{self, ProductionCredentials};
+use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
+use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
+use crate::providers::{self, NativeDeps, ProductionCredentials};
 use crate::signals::ShutdownSignals;
 
 const BOOTSTRAP_CONFIG: &str = "bootstrap_config";
@@ -146,6 +161,7 @@ const REDIS: &str = "redis";
 const LISTEN: &str = "listen";
 const SNAPSHOT_LOAD: &str = "snapshot_load";
 const BACKLOG_DRAIN: &str = "backlog_drain";
+pub(crate) const LICENSE_EVALUATION: &str = "license_evaluation";
 const SCHEDULER: &str = "scheduler";
 const HTTP_LISTEN: &str = "http_listen";
 const READY: &str = "ready";
@@ -181,7 +197,7 @@ const MONTH_BOUND: Duration = Duration::from_secs(31 * 86_400);
 
 /// Process exit codes (plan D30).
 #[derive(Debug, Clone, Copy)]
-enum Exit {
+pub(crate) enum Exit {
     Other,
     Config,
     Schema,
@@ -200,7 +216,7 @@ impl Exit {
 }
 
 /// A failed startup step. `error` is the rendering of an error type that carries no secret.
-struct StartupError {
+pub(crate) struct StartupError {
     step: &'static str,
     kind: &'static str,
     exit: Exit,
@@ -220,7 +236,7 @@ impl StartupError {
 }
 
 /// `map_err` adapter for one step, failure class and exit code.
-fn fail<E: std::fmt::Display>(
+pub(crate) fn fail<E: std::fmt::Display>(
     step: &'static str,
     exit: Exit,
     kind: &'static str,
@@ -381,6 +397,8 @@ struct Bootstrap {
     specs: Arc<[StoredSpec]>,
     /// The same specs, validated, for the adapters.
     spec_set: SpecSet,
+    /// The body limit table of the routes that accept file bytes.
+    limits: BodyLimits,
 }
 
 async fn start(
@@ -432,6 +450,33 @@ async fn start(
     let (reloader, snapshot) = load_config(cfg, &pools, &secrets, &metrics, life).await?;
     let limiter = RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL);
     let auth = authenticator(cfg, &pools, limiter, &snapshot, secrets.master_key.clone())?;
+    let credential_service = Arc::new(CredentialService::new(
+        PgCredentialRepo::new(&pools),
+        Arc::clone(&secrets.keyring),
+        Arc::new(PlaintextCache::new(
+            CREDENTIAL_PLAINTEXT_TTL,
+            CREDENTIAL_PLAINTEXT_CAPACITY,
+        )),
+    ));
+    let (license, license_writer) = LicenseHandle::new();
+    let identity = identity_wiring::build(
+        IdentityParts {
+            cfg,
+            http: &boot.http,
+            pools: &pools,
+            keyring: &secrets.keyring,
+            resolver: &secrets.resolver,
+            snapshot: &snapshot,
+            redis: &redis,
+            keys: &keys,
+            credentials: &credential_service,
+            authenticator: &auth,
+            license,
+            counters: Arc::new(GateCounters::default()),
+        },
+        license_writer,
+    )
+    .await?;
     let end_users = Arc::new(EndUserCache::new(
         PgEndUserRepo::new(&pools, Arc::new(UlidGen)),
         END_USER_CACHE_TTL,
@@ -443,8 +488,11 @@ async fn start(
         &reloader,
         life.tasks(),
     );
+    identity.follow(&snapshot, life.tasks());
     let stop = life.background_stop.clone();
     life.background.spawn(reloader.run(stop));
+    identity.license_evaluation(cfg, &secrets.resolver).await;
+    life.completed(LICENSE_EVALUATION);
     let readiness = readiness(cfg, &heartbeat, &snapshot);
     life.readiness = Some(Arc::clone(&readiness.writer));
     let lock = PgJobLock::connect(&secrets.listen_url, instance, &pools, ELECTION_INTERVAL)
@@ -455,8 +503,20 @@ async fn start(
         .with_metrics(Arc::clone(&metrics) as Arc<dyn PlatformMetrics>);
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
     register_scrape_sources(&metrics, cfg, &pools, &snapshot, &health_store);
-    let providers = provider_services(&boot, &pools, &secrets, &snapshot, &metrics)?;
-    let jobs = scheduler(
+    let providers =
+        provider_services(&boot, &secrets, &snapshot, &metrics, &credential_service)?;
+    let team_sealer = Arc::new(TeamSealer::new(
+        Arc::clone(&secrets.keyring),
+        PgTeamDekRepo::new(&pools),
+        snapshot.clone(),
+        TEAM_DEK_TTL,
+        TEAM_DEK_CAPACITY,
+    ));
+    let responses_store: Arc<dyn ResponseStore> = Arc::new(StoredResponses::new(
+        PgResponseRepo::new(&pools),
+        Arc::clone(&team_sealer),
+    ));
+    let mut jobs = scheduler(
         &boot,
         &pools,
         &billing,
@@ -470,17 +530,23 @@ async fn start(
             instance,
         },
     )?;
+    for job in identity.jobs(&pools)? {
+        jobs.register(job);
+    }
     metrics.register_source(
         "jobs",
         Arc::new(jobs.metrics_source(Arc::new(PgJobRunStats::new(&pools)))),
     );
     let (pg_health, pg_health_feed) = PgHealthFeed::channel();
+    let recovery_hooks = p4_wiring::recovery_hooks(&responses_store, cfg);
+    let recovery_hooks_registered = recovery_hooks.len();
     let backlog = billing_loops(
         cfg,
         billing.clone(),
         instance,
         role,
         pg_health_feed,
+        recovery_hooks,
         life.tasks(),
     );
     let serving = match backlog {
@@ -492,11 +558,15 @@ async fn start(
                 secrets: &secrets,
                 active_kek,
                 snapshot: snapshot.clone(),
-                auth,
+                api: Arc::clone(&identity.api),
+                gate: identity.gate.clone(),
+                auth_headers: identity.auth_headers(),
                 redis: redis.clone(),
                 keys,
                 health_store,
                 providers,
+                team_sealer,
+                responses_store,
                 billing,
                 end_users,
                 backlog,
@@ -506,6 +576,20 @@ async fn start(
                 metrics: Arc::clone(&metrics),
             })?;
             life.inference = Some(inference.shutdown_handles());
+            inference.surface.load_routes().await.map_err(fail(
+                SCHEDULER,
+                Exit::Dependency,
+                "postgres_error",
+            ))?;
+            let Tasks { stop, set } = life.tasks();
+            inference.surface.spawn(stop, set);
+            tracing::info!(
+                recovery_hooks = recovery_hooks_registered,
+                max_background_executions = cfg.responses.responses_config().background.max_executions,
+                realtime_max_turns = ?cfg.realtime.session_limits().max_turns,
+                builtin_routes_first = cfg.passthrough.builtin_routes_first(),
+                "p4_services_ready"
+            );
             Some(inference)
         }
         None => None,
@@ -521,7 +605,16 @@ async fn start(
     };
     spawn_tasks(&boot, &pools, jobs, loops, &readiness, life.tasks());
     life.completed(SCHEDULER);
-    life.http = Some(http_listen(cfg, role, readiness.handle.clone(), serving).await?);
+    life.http = Some(
+        http_listen(
+            cfg,
+            role,
+            readiness.handle.clone(),
+            serving,
+            identity.surfaces(),
+        )
+        .await?,
+    );
     life.metrics = Some(metrics_listen(cfg, &secrets, metrics, readiness.handle.clone()).await?);
     life.completed(HTTP_LISTEN);
     // Logged first so that no `/health/ready` 200 precedes the `ready` step.
@@ -531,7 +624,7 @@ async fn start(
 }
 
 /// The authentication of the inference routes over the PostgreSQL key store.
-type PgApi = ApiAuthenticator<PgPrincipalRepo, RedisLimiter, SystemClock, UlidGen>;
+type PgApi = Arc<Api>;
 
 /// Tokenizers the gateway counts input tokens with, by `Capabilities::tokenizer` name.
 const ESTIMATE_TOKENIZER: &str = "o200k_base";
@@ -552,6 +645,7 @@ struct Inference {
     services: Arc<PipelineServices<PgApi>>,
     edge: Edge,
     drain: Arc<DrainState>,
+    surface: Surface,
 }
 
 /// What shutdown needs of the inference side.
@@ -559,6 +653,7 @@ struct InferenceHandles {
     drain: Arc<DrainState>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
+    draining: Draining,
 }
 
 impl Inference {
@@ -567,6 +662,7 @@ impl Inference {
             drain: Arc::clone(&self.drain),
             tasks: self.services.tasks.clone(),
             shutdown: self.edge.shutdown.clone(),
+            draining: self.surface.draining(),
         }
     }
 }
@@ -578,11 +674,15 @@ struct InferenceParts<'a> {
     secrets: &'a Secrets,
     active_kek: KekId,
     snapshot: SnapshotHandle,
-    auth: Arc<PgAuthenticator>,
+    api: Arc<Api>,
+    gate: PgGate,
+    auth_headers: Arc<dyn AuthHeaderNames>,
     redis: RedisClient,
     keys: KeySpace,
     health_store: Arc<RedisHealthStore>,
     providers: ProviderServices,
+    team_sealer: Arc<PgTeamSealer>,
+    responses_store: Arc<dyn ResponseStore>,
     billing: PgBillingRepo,
     end_users: Arc<EndUserCache<PgEndUserRepo>>,
     backlog: BacklogGuard,
@@ -592,6 +692,9 @@ struct InferenceParts<'a> {
     metrics: Arc<MetricsRegistry>,
 }
 
+/// The sealer of team data keys over the PostgreSQL key store.
+type PgTeamSealer = TeamSealer<Arc<KeyRing>, PgTeamDekRepo>;
+
 /// The adapters, their registry and the credential resolver: the pipeline and the jobs that call
 /// upstream use the same ones.
 struct ProviderServices {
@@ -599,6 +702,8 @@ struct ProviderServices {
     credentials: Arc<ProductionCredentials>,
     /// How many providers the resolver formats credentials for.
     served: usize,
+    /// The deleters of the managed resource kinds and the files endpoint.
+    families: Families,
 }
 
 /// The registry of the process, built before anything that reports into it.
@@ -694,10 +799,10 @@ impl K8sObserver for K8sMetrics {
 
 fn provider_services(
     boot: &Bootstrap,
-    pools: &PgPools,
     secrets: &Secrets,
     snapshot: &SnapshotHandle,
     metrics: &Arc<MetricsRegistry>,
+    service: &Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
 ) -> Result<ProviderServices, StartupError> {
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -715,36 +820,70 @@ fn provider_services(
         clock: Arc::clone(&clock),
         estimate_margin_permille: cfg.cost_bound.estimate_margin_permille,
     };
-    let ollama = OllamaDeps {
-        http,
-        global_policy: cfg.http.global_url_policy(),
-        prices,
-        clock,
-        ids: Arc::new(UlidGen),
+    let sockets: Arc<dyn SocketDialer> = Arc::new(
+        HttpSocketDialer::new(
+            Arc::new(SystemResolver),
+            cfg.http.global_url_policy(),
+            cfg.http.connect_timeout(),
+            cfg.http.proxy_required(),
+        )
+        .map_err(fail(SCHEDULER, Exit::Other, "providers_invalid"))?,
+    );
+    let native = NativeDeps {
+        ollama: OllamaDeps {
+            http: http.clone(),
+            global_policy: cfg.http.global_url_policy(),
+            prices: Arc::clone(&prices),
+            clock: Arc::clone(&clock),
+            ids: Arc::new(UlidGen),
+        },
+        openai: OpenAiDeps {
+            http: http.clone(),
+            global_policy: cfg.http.global_url_policy(),
+            sockets: Arc::clone(&sockets),
+            prices: Arc::clone(&prices),
+            clock: Arc::clone(&clock),
+            ids: Arc::new(UlidGen),
+        },
+        google: GoogleNativeDeps {
+            http: http.clone(),
+            global_policy: cfg.http.global_url_policy(),
+            sockets,
+            prices,
+            clock: Arc::clone(&clock),
+        },
+        anthropic: SkillsDeps {
+            http: http.clone(),
+            global_policy: cfg.http.global_url_policy(),
+            clock,
+            ids: Arc::new(UlidGen),
+        },
     };
-    let built = providers::build(&boot.spec_set, &deps, ollama).map_err(fail(
-        SCHEDULER,
-        Exit::Other,
-        "providers_invalid",
-    ))?;
+    let built = providers::build(
+        &boot.spec_set,
+        &deps,
+        native,
+        cfg.providers.anthropic.betas.clone(),
+    )
+    .map_err(fail(SCHEDULER, Exit::Other, "providers_invalid"))?;
     let registry = Arc::clone(&built.registry);
     let credentials = built.credentials(
         snapshot.clone(),
-        Arc::new(CredentialService::new(
-            PgCredentialRepo::new(pools),
-            Arc::clone(&secrets.keyring),
-            Arc::new(PlaintextCache::new(
-                CREDENTIAL_PLAINTEXT_TTL,
-                CREDENTIAL_PLAINTEXT_CAPACITY,
-            )),
-        )),
+        Arc::clone(service),
         Arc::clone(&secrets.resolver),
     );
     let served = credentials.provider_count();
+    let credentials = Arc::new(credentials);
+    let families = p4_wiring::families(
+        &boot.limits,
+        &registry,
+        &(Arc::clone(&credentials) as Arc<dyn CredentialResolver>),
+    );
     Ok(ProviderServices {
         registry,
-        credentials: Arc::new(credentials),
+        credentials,
         served,
+        families,
     })
 }
 
@@ -756,19 +895,16 @@ struct UpstreamJobs<'a> {
     instance: InstanceId,
 }
 
-fn tokenizers() -> Result<Tokenizers, StartupError> {
-    let load = |encoding: Encoding| {
-        TiktokenTokenizer::new(encoding)
-            .map(|tokenizer| {
-                let tokenizer: Arc<dyn Tokenizer> = Arc::new(tokenizer);
-                (tokenizer.name(), tokenizer)
-            })
-            .map_err(fail(SCHEDULER, Exit::Other, "tokenizer_load_failed"))
-    };
-    Ok(Tokenizers::from([
-        load(Encoding::O200kBase)?,
-        load(Encoding::Cl100kBase)?,
-    ]))
+fn tokenizers(cfg: &BootstrapConfig) -> Result<Tokenizers, StartupError> {
+    let loaded = load_builtin(cfg.tokenizers.dir.as_deref()).map_err(fail(
+        SCHEDULER,
+        Exit::Other,
+        "tokenizer_load_failed",
+    ))?;
+    for (name, error) in &loaded.unavailable {
+        tracing::error!(tokenizer = name, %error, "tokenizer_unavailable");
+    }
+    Ok(loaded.tokenizers)
 }
 
 /// The pipeline services and the HTTP edge of an instance that admits requests (§4.1, §8.18.1).
@@ -779,11 +915,15 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         secrets,
         active_kek,
         snapshot,
-        auth,
+        api,
+        gate,
+        auth_headers,
         redis,
         keys,
         health_store: store,
         providers,
+        team_sealer,
+        responses_store,
         billing,
         end_users,
         backlog,
@@ -806,7 +946,9 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         registry,
         credentials,
         served: providers_served,
+        families,
     } = providers;
+    let passthrough_credentials = Arc::clone(&credentials) as Arc<dyn PassthroughCredentials>;
     let router = Arc::new(CallRouter::new(
         snapshot.clone(),
         Arc::clone(&registry),
@@ -815,12 +957,23 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         Arc::clone(&clock),
         Arc::clone(&rng),
     ));
-    let team_sealer = Arc::new(TeamSealer::new(
-        Arc::clone(&secrets.keyring),
-        PgTeamDekRepo::new(pools),
+    let responses_config = cfg.responses.responses_config();
+    let responses = ResponsesService {
+        store: responses_store,
+        cfg: responses_config,
+        registry: BackgroundRegistry::new(responses_config.background.max_executions),
+        wake: Arc::new(RedisEventWake::new(redis.clone(), keys.clone())),
+    };
+    let resources = Arc::new(litellm_app::resources::ManagedResourceService::new(
+        Arc::new(litellm_infra_postgres::resources::PgResourceRepo::new(
+            pools,
+        )),
+        Arc::clone(&team_sealer) as Arc<dyn BindingSealer>,
         snapshot.clone(),
-        TEAM_DEK_TTL,
-        TEAM_DEK_CAPACITY,
+        Arc::clone(&clock),
+        Arc::clone(&ids),
+        families.deleters,
+        cfg.resources.resources_config(),
     ));
     let cache = BoundedCache::new(
         ResponseCache::new(
@@ -833,9 +986,10 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         ),
         cfg.cache.lookup_timeout,
     );
+    let gate: Arc<dyn RuntimeGate> = Arc::new(gate);
     let admission = AdmissionService::new(
         AdmissionParts {
-            repo: billing,
+            repo: billing.clone(),
             instance,
             limiter: Arc::clone(&limiter),
             local: Arc::new(LocalLimiter::new(live)),
@@ -844,6 +998,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             snapshot: snapshot.clone(),
             clock: SystemClock,
             ids: UlidGen,
+            gate,
         },
         AdmissionConfig {
             config_deadline: cfg.config_sync.deadline,
@@ -867,7 +1022,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let content = Arc::new(ContentRecorder::new(
         Arc::new(SnapshotPolicies::new(snapshot.clone())),
         PayloadStore::new(
-            team_sealer,
+            Arc::clone(&team_sealer),
             PgEventPayloads::new(pools),
             Arc::clone(&ids),
             Arc::clone(&clock),
@@ -881,17 +1036,35 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         Arc::clone(&service_metrics),
         tasks.clone(),
     ));
+    let admission: Arc<dyn litellm_app::inference::CallAdmission> = Arc::new(admission);
+    let jobs = Arc::new(litellm_app::jobs::async_jobs::AsyncJobService::new(
+        litellm_app::jobs::async_jobs::JobServices {
+            repo: Arc::new(litellm_infra_postgres::async_jobs::PgAsyncJobRepo::new(
+                pools,
+            )),
+            resources: Arc::clone(&resources),
+            admission: Arc::clone(&admission),
+            credentials: Arc::clone(&credentials)
+                as Arc<dyn litellm_app::inference::CredentialResolver>,
+            sealer: Arc::clone(&team_sealer) as Arc<dyn BindingSealer>,
+            snapshot: snapshot.clone(),
+            clock: Arc::clone(&clock),
+            ids: Arc::clone(&ids),
+        },
+        cfg.jobs.jobs_config(),
+    ));
     let services = Arc::new(PipelineServices {
-        auth: ApiAuthenticator::new(auth),
-        admission: Arc::new(admission),
+        auth: api,
+        admission,
         router,
         cache: Arc::new(cache),
         plugins: Arc::from(Vec::new()),
+        attached: Arc::new(NoAttached),
         providers: registry,
         snapshot: snapshot.clone(),
-        tokenizers: Arc::new(tokenizers()?),
+        tokenizers: Arc::new(tokenizers(cfg)?),
         sealer: Arc::new(sealer),
-        metrics,
+        metrics: Arc::clone(&metrics) as Arc<dyn litellm_ports::telemetry::Metrics>,
         service_metrics,
         clock: Arc::clone(&clock),
         ids,
@@ -899,6 +1072,10 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         capabilities: Arc::new(capabilities),
         content,
         credentials,
+        effort: Arc::new(cfg.bridge.effort_table()),
+        responses,
+        resources,
+        jobs,
         cfg: cfg
             .inference
             .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION),
@@ -921,7 +1098,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         shared_status,
         drain: Arc::clone(&drain),
         trusted_proxies: cfg.server.trusted_proxies(),
-        identity_header_names: Vec::new(),
+        auth_headers,
         max_body_bytes: cfg.server.inbound.max_body_bytes(),
         body_idle_timeout: cfg.server.inbound.body_idle_timeout,
         body_read_timeout: cfg.server.inbound.body_read_timeout,
@@ -929,11 +1106,31 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         drain_token: secrets.drain_token.clone(),
         drain_timeout: cfg.server.drain_timeout,
         shutdown: CancellationToken::new(),
+        realtime: p4_wiring::realtime_edge(cfg, &boot.limits, Arc::new(PgAuditSink::new(pools))),
     };
+    let surface = p4_wiring::surface(
+        &services,
+        SurfaceParts {
+            cfg,
+            limits: boot.limits.clone(),
+            pools,
+            http: &boot.http,
+            billing,
+            limiter,
+            sealer: Arc::clone(&team_sealer) as Arc<dyn BindingSealer>,
+            credentials: passthrough_credentials,
+            files: families.files,
+            metrics,
+            instance,
+            listen_url: secrets.listen_url.clone(),
+        },
+    )
+    .map_err(fail(SCHEDULER, Exit::Other, "p4_wiring_invalid"))?;
     Ok(Inference {
         services,
         edge,
         drain,
+        surface,
     })
 }
 
@@ -1040,12 +1237,14 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         .map(config::load_seed)
         .transpose()
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Config, "config_invalid"))?;
-    let spec_set = SpecSet::builtin(&[]).map_err(fail(
-        BOOTSTRAP_CONFIG,
-        Exit::Other,
-        "builtin_specs_invalid",
-    ))?;
+    let spec_set = SpecSet::builtin(&builtin_names(), &litellm_infra_providers_openai::QUIRKS)
+        .map_err(fail(BOOTSTRAP_CONFIG, Exit::Other, "builtin_specs_invalid"))?;
     let specs = spec_set.stored().into();
+    let limits = loaded.config.uploads.body_limits().map_err(fail(
+        BOOTSTRAP_CONFIG,
+        Exit::Config,
+        "config_invalid",
+    ))?;
     Ok(Bootstrap {
         loaded,
         seed,
@@ -1053,6 +1252,7 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         catalog_source,
         specs,
         spec_set,
+        limits,
     })
 }
 
@@ -1359,7 +1559,8 @@ fn reload_failure(step: &'static str, error: ReloadError) -> StartupError {
 type PgReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
 
 /// The authenticator of this instance (its callers, the HTTP entry points, arrive with P10).
-type PgAuthenticator = Authenticator<PgPrincipalRepo, RedisLimiter, SystemClock, UlidGen>;
+pub(crate) type PgAuthenticator =
+    Authenticator<PgPrincipalRepo, RedisLimiter, SystemClock, UlidGen>;
 
 /// The `listen`, `snapshot_load` and `backlog_drain` steps (D40); the caller starts the reloader
 /// once its followers are subscribed.
@@ -1443,9 +1644,9 @@ fn follow_invalidations(
 }
 
 /// Background tasks stopped together on shutdown.
-struct Tasks<'a> {
-    stop: &'a CancellationToken,
-    set: &'a mut JoinSet<()>,
+pub(crate) struct Tasks<'a> {
+    pub(crate) stop: &'a CancellationToken,
+    pub(crate) set: &'a mut JoinSet<()>,
 }
 
 /// The leader-elected jobs, registered on every role; the scheduler elects only those `role`
@@ -1538,6 +1739,9 @@ fn scheduler(
         retention: MONTH_BOUND.saturating_mul(retention.spend_events.saturating_add(1)),
         batch: PRICE_BACKFILL_BATCH,
     }));
+    for job in p4_wiring::leader_jobs(cfg, pools, billing, &upstream.snapshot) {
+        jobs.register(job);
+    }
     let UpstreamJobs {
         snapshot,
         providers,
@@ -1574,6 +1778,7 @@ fn billing_loops(
     instance: InstanceId,
     role: Role,
     pg_health: PgHealthReceiver,
+    hooks: Vec<Arc<dyn ExpiredOpHook>>,
     tasks: Tasks<'_>,
 ) -> Option<BacklogGuard> {
     if !matches!(role, Role::All | Role::DataPlane) {
@@ -1588,6 +1793,7 @@ fn billing_loops(
         instance,
         pg_health,
         cfg.billing.recovery_config(),
+        Arc::from(hooks),
         stop.clone(),
     ));
     Some(guard)
@@ -1729,6 +1935,7 @@ async fn http_listen(
     role: Role,
     readiness: ReadinessHandle,
     inference: Option<Inference>,
+    identity: Router,
 ) -> Result<(CancellationToken, JoinHandle<()>), StartupError> {
     let listener = TcpListener::bind(cfg.server.listen).await.map_err(fail(
         HTTP_LISTEN,
@@ -1739,16 +1946,26 @@ async fn http_listen(
         Role::All | Role::DataPlane => Plane::DataPlane,
         Role::Admin => Plane::Admin,
     };
+    let mut inbound_config = cfg.server.inbound.inbound_config();
     let routes = match inference {
-        Some(Inference { services, edge, .. }) => inference_http::router(services, edge),
+        Some(Inference {
+            services,
+            edge,
+            surface,
+            ..
+        }) => {
+            inbound_config.body_limit_exemption = surface.exemption();
+            surface.attach(inference_http::router(services, edge))
+        }
         None => Router::new(),
     };
-    let router = inbound::apply(
-        routes,
-        ops::router(readiness),
-        &cfg.server.inbound.inbound_config(),
-        plane,
-    );
+    // `identity` goes first: of two default fallbacks the merge keeps the second, and the one of
+    // `routes` carries the passthrough interception.
+    let routes = match role {
+        Role::All | Role::Admin => identity.merge(routes),
+        Role::DataPlane => routes,
+    };
+    let router = inbound::apply(routes, ops::router(readiness), &inbound_config, plane);
     let stop = CancellationToken::new();
     let task = tokio::spawn(serve(
         listener,
@@ -1905,6 +2122,7 @@ impl Lifecycle {
         }
         if let Some(inference) = &self.inference {
             inference.drain.begin();
+            inference.draining.registry.close();
         }
         let draining = tokio::time::Instant::now();
         if let Some((stop, task)) = self.http.take() {
@@ -1975,15 +2193,23 @@ async fn first_request_deadline(first_request: &CancellationToken, timeout: Dura
 }
 
 /// Waits up to `remaining` for the calls the instance still runs (streams being delivered, calls
-/// whose client left) and their settlement. Calls still running after it are cancelled, which
-/// makes them settle what they have; those that do not finish by then are left to the lease
-/// recovery of the billing ledger (§4.1).
+/// whose client left, background Responses, gateway-executed batches) and their settlement.
+/// Background Responses still running at the end of the grace are stopped and settle what they
+/// got; so are the calls still running then, which are cancelled; those that do not finish by
+/// then are left to the lease recovery of the billing ledger (§4.1).
 async fn finish_calls(inference: InferenceHandles, remaining: Duration) {
+    let Draining {
+        registry,
+        batch_runs,
+    } = &inference.draining;
     inference.tasks.close();
-    if tokio::time::timeout(remaining, inference.tasks.wait())
-        .await
-        .is_ok()
-    {
+    batch_runs.close();
+    let (_, calls, runs) = tokio::join!(
+        registry.drain(remaining),
+        tokio::time::timeout(remaining, inference.tasks.wait()),
+        tokio::time::timeout(remaining, batch_runs.wait()),
+    );
+    if calls.is_ok() && runs.is_ok() {
         tracing::info!(
             in_flight = inference.drain.in_flight(),
             "calls_drained: every call settled"
@@ -1993,15 +2219,18 @@ async fn finish_calls(inference: InferenceHandles, remaining: Duration) {
     tracing::warn!(
         in_flight = inference.drain.in_flight(),
         tasks = inference.tasks.len(),
+        batch_runs = batch_runs.len(),
         "call_drain_timeout: cancelling the calls still running"
     );
     inference.shutdown.cancel();
-    if tokio::time::timeout(CANCELLED_CALLS_SETTLE, inference.tasks.wait())
-        .await
-        .is_err()
-    {
+    let (calls, runs) = tokio::join!(
+        tokio::time::timeout(CANCELLED_CALLS_SETTLE, inference.tasks.wait()),
+        tokio::time::timeout(CANCELLED_CALLS_SETTLE, batch_runs.wait()),
+    );
+    if calls.is_err() || runs.is_err() {
         tracing::error!(
             tasks = inference.tasks.len(),
+            batch_runs = batch_runs.len(),
             "calls_left_to_recovery: their leases expire and billing recovery settles them"
         );
     }

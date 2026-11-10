@@ -57,6 +57,7 @@ fn gpt4o_settlement(l: &Ledger, op: OperationId, event_at: Timestamp) -> SettleI
         cost,
         evidence: None,
         meta: Default::default(),
+        free_quota: None,
     }
 }
 
@@ -132,6 +133,7 @@ async fn admit_statement_counts_match_adr_007() {
             .unwrap();
         l.repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(dispatched.lease),
                 items: vec![gpt4o_settlement(&l, op.id, op.event_at)],
@@ -390,8 +392,8 @@ async fn dispatch_then_settle_authoritative() {
         .unwrap();
         assert_eq!(held, Some(2));
 
-        // key, team, org + membership, tag; each by day and month.
-        assert_eq!(l.count(Table::Rollups).await, (3 + 2) * 2);
+        // key, team, org, org_team + membership, tag; each by day and month.
+        assert_eq!(l.count(Table::Rollups).await, (4 + 2) * 2);
         for (scope_type, scope_id) in [
             ("tag", tag.to_string()),
             ("membership", membership.to_string()),
@@ -476,7 +478,7 @@ async fn duplicate_settle_is_existing() {
             ],
             counts
         );
-        assert_eq!(counts, [1, 3 * 2, 1]);
+        assert_eq!(counts, [1, 4 * 2, 1]);
         let accounts = l
             .accounts(ScopeKind::Team, &l.scope(ScopeKind::Team).id)
             .await;
@@ -510,6 +512,7 @@ async fn stale_generation_is_rejected() {
         let err = l
             .repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(Lease {
                     owner,
@@ -577,6 +580,7 @@ async fn resource_budgets_reserve_and_settle_only_their_own_operations() {
             .lease;
         l.repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![
@@ -633,6 +637,7 @@ async fn invalid_batches_are_rejected_without_writes() {
 
         let op = OperationId::new(Ulid::new());
         let twice = SettlementBatch {
+            effects: Vec::new(),
             release: Vec::new(),
             lease: None,
             items: vec![
@@ -669,6 +674,7 @@ async fn settlement_amount_must_match_basis_and_price_version() {
             .lease;
         let settle = |item: SettleItem| {
             l.repo.settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![item],

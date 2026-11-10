@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH wanted AS (\n                   SELECT DISTINCT ON (u.h) u.h, u.b\n                     FROM UNNEST($2::bytea[], $3::bytea[]) AS u(h, b)),\n               touched AS (\n                   UPDATE response_items i SET created_at = now()\n                     FROM wanted w WHERE i.team_id = $1 AND i.content_hash = w.h\n                   RETURNING 1),\n               inserted AS (\n                   INSERT INTO response_items (team_id, content_hash, body_enc)\n                   SELECT $1, w.h, w.b FROM wanted w ON CONFLICT DO NOTHING RETURNING 1)\n               SELECT count(*) AS \"inserted!\" FROM inserted",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "inserted!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "ByteaArray",
+        "ByteaArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ab277cd74d3ba289b3b0c77fd64018bc39f48deb6ec9867b4cead0f046b0cffb"
+}

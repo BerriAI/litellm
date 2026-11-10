@@ -78,6 +78,44 @@ pub fn admission_scopes(
     p: &PrincipalFacts,
     served: ModelGroupId,
 ) -> Result<Vec<EffectiveScope>, ScopeRejection> {
+    ensure_entities_usable(p)?;
+    if allowed_models(p).is_some_and(|allowed| !allowed.contains(&served)) {
+        return Err(ScopeRejection::ModelNotAllowed);
+    }
+    Ok(expand_scopes(p, served))
+}
+
+/// The scopes a read of a resource the caller owns is counted against (design §8.15, §4.2
+/// Resource shape): the same expansion as [`admission_scopes`], without the model permission. The
+/// resource is judged by who owns it, and an owner may read what it created even after its
+/// access to the model group ended.
+pub fn owned_resource_scopes(
+    p: &PrincipalFacts,
+    served: ModelGroupId,
+) -> Result<Vec<EffectiveScope>, ScopeRejection> {
+    ensure_entities_usable(p)?;
+    Ok(expand_scopes(p, served))
+}
+
+/// The budgets the chain keeps on `resource` itself (§8.18.8: an attached operation counts
+/// against its own resource): the per-resource scopes only, without rates and without the
+/// entities' own scopes.
+pub fn resource_budget_scopes(p: &PrincipalFacts, resource: ResourceRef) -> Vec<EffectiveScope> {
+    p.entities()
+        .filter_map(|entity| {
+            let policy = entity.policy.as_ref()?;
+            let budget = policy.resource_budgets.get(&resource).copied()?;
+            Some(EffectiveScope {
+                scope: entity.scope.clone().with_resource(resource),
+                budget: Some(budget),
+                rate: None,
+                policy_version: entity.policy_version,
+            })
+        })
+        .collect()
+}
+
+fn ensure_entities_usable(p: &PrincipalFacts) -> Result<(), ScopeRejection> {
     for entity in p.entities() {
         if entity.blocked {
             return Err(ScopeRejection::Blocked(entity.scope.clone()));
@@ -86,9 +124,10 @@ pub fn admission_scopes(
             return Err(ScopeRejection::Expired(entity.scope.clone()));
         }
     }
-    if allowed_models(p).is_some_and(|allowed| !allowed.contains(&served)) {
-        return Err(ScopeRejection::ModelNotAllowed);
-    }
+    Ok(())
+}
+
+fn expand_scopes(p: &PrincipalFacts, served: ModelGroupId) -> Vec<EffectiveScope> {
     let resource = ResourceRef::ModelGroup(served);
     let mut scopes = Vec::new();
     for entity in p.entities() {
@@ -101,7 +140,7 @@ pub fn admission_scopes(
             ));
         }
     }
-    Ok(scopes)
+    scopes
 }
 
 /// The scopes one entity's `policy` contributes for `resource`: its own scope when the policy
@@ -133,6 +172,19 @@ pub fn entity_scopes(
         });
     }
     scopes
+}
+
+/// The scopes that cap the tokens queued in batches, with the cap of each: the key and the team
+/// whose own policy sets `enqueued_tokens` (design §8.18.6.4).
+pub fn enqueued_quotas(p: &PrincipalFacts) -> Vec<(LimitScope, u64)> {
+    p.key
+        .iter()
+        .chain(std::iter::once(&p.team))
+        .filter_map(|entity| {
+            let cap = entity.policy.as_ref()?.rate?.enqueued_tokens?;
+            Some((entity.scope.clone(), cap))
+        })
+        .collect()
 }
 
 /// Intersection of every restricting layer's set; `None` = unrestricted.

@@ -380,3 +380,73 @@ events = false
 # a secret:// reference. Event text passes the secret redactor and cuts SQL, URLs and host names.
 # dsn = "secret://env/SENTRY_DSN"
 environment = "production"
+[responses]
+# Background Responses one instance runs at once (1 to 100000); more are refused.
+max_background_executions = 256
+# How long a stored Response lives before a team cap shortens it, in days (1 to 3650).
+retention_default_days = 30
+# How long a stored item survives without a Response that references it, in hours (1 to 8760).
+item_sweep_grace_hours = 24
+# The longest a WebSocket Responses session lasts, in seconds (60 to 7200).
+ws_session_limit_seconds = 3600
+# How long a recorded background event waits before its batch is written, in milliseconds
+# (1 to 60000), and how many events make a batch write at once (1 to 10000).
+background_event_batch_ms = 250
+background_event_batch_size = 64
+
+[realtime]
+# The limits of one realtime session, in minutes (1 to 1440 each).
+max_session_minutes = 60
+idle_minutes = 10
+max_turn_window_minutes = 5
+# Turns one session may take; 0 means no limit.
+max_turns = 1000
+
+[resources]
+# How long a resolved managed resource reference is cached, in seconds (1 to 3600), and the
+# period of the compensation of managed resources, in minutes (1 to 1440).
+cache_ttl_seconds = 30
+reconcile_interval_minutes = 5
+# The price of one GB of vector store storage for one day, as a decimal string. Without it the
+# storage meter has no rate and charges nothing.
+# vector_store_gb_day_price = "0.10"
+
+[jobs]
+# How long a poller holds the job it claimed before another instance may claim it, in minutes
+# (1 to 60).
+poll_lease_minutes = 2
+
+[passthrough]
+# A built-in route beats a configured endpoint inside the same wildcard prefix.
+builtin_routes_first = false
+# Requests per minute and source address of an endpoint that needs no key.
+anonymous_per_minute = 60
+# How often the route table is read again from the registry, in seconds (1 to 3600).
+route_reload_seconds = 30
+
+[uploads]
+# How long an upload body may stay silent, and the longest it may take to arrive.
+idle_timeout = "30s"
+total_timeout = "1h"
+
+[uploads.file_bytes]
+# Bytes per file of a route, instead of the table's default. Routes: files_create, files_batch,
+# audio_transcription, audio_translation, image_edit, image_variation, ocr, rag_ingest, videos,
+# container_files, vector_store_files, passthrough.
+# files_create = 536870912
+
+[bridge]
+# Thinking tokens of the reasoning effort tiers [minimal, low, medium, high, xhigh], used when a
+# Messages or Responses call goes to a chat deployment. Positive and non-decreasing. Without this
+# key the reference gateway's tiers apply.
+# effort_budgets = [1024, 1024, 2048, 4096, 8192]
+
+# [bridge.models]
+# Tiers of one upstream model id, instead of effort_budgets.
+# "some-model-id" = [2048, 2048, 4096, 8192, 16384]
+
+[tokenizers]
+# Directory of the pinned Hugging Face tokenizer.json files, one `<name>/tokenizer.json` each
+# (see infra-tokenizer HF_TOKENIZERS for the names and SHA-256 pins). A file that is missing or
+# does not match its pin is logged at ERROR and that tokenizer is not served.
+# dir = "/var/lib/litellm/tokenizers"

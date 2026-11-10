@@ -223,7 +223,43 @@
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_training_override`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(cost): recognise the training token override price`。
 
+### Task 4b: `spend_rollups` 的 org_team 范围（用户裁定 2026-11-09，FOCUS 导出的团队列）
+
+**状态**：已实现（`chore(db)` 0c59cf5f83，实现 dd44b3f4f5）。
+
+**Files:** Modify: `scripts/schema.sql`（`spend_rollups.scope_type` 的 CHECK 加 `org_team`）、`crates/infra-postgres/src/billing/settle.rs`（`rollup_keys`）；Test: `tests/test_suite/suite/infra_postgres/p5_rollup_org_team.rs`，`infra_postgres/billing/admit.rs` 的两处行数断言（`(3+2)*2` 与 `3*2` 各加 org_team 一个范围）
+
+**设计（本任务写回设计 §8.7 rollup 与 §8.16 FOCUS 导出）：**
+- 范围名 `org_team`，`scope_id = <org_id>:<team_id>`（两段 26 位 ULID，冒号分隔，与现有范围同为 ULID 文本）。每个 operation 在 `org_team` 范围恰好写一行（按日与按月各一行），与现有范围同事务、同一 `rollup_keys`，所以结算路径与补价调整（`pricing.rs` 经同一函数）都自动写入。
+- 无团队的请求：账本里 `billing_operations.team_id` 与 `spend_events.team_id` 都是 `NOT NULL`，team 又必属于一个 org，所以不存在无团队的请求，不需要空团队行。若今后放宽该列，规则是 `scope_id = <org_id>:-`，仍保证一个 operation 一行，org 总额等于各 org_team 行之和。
+- 不变量：一个组织的所有 `org_team` 行之和等于其 `org` 范围行（同周期、同资源、同 provider）。
+- **存量（用户裁定 2026-11-09：不回填，不建重建任务）**：项目尚未上线。本变更之前已结算的日子没有 `org_team` 行，所以 FOCUS 导出的团队列对这些日子为空。
+- 消费者：B 轨 P8 Task 30 的 FOCUS 导出读该范围，按 `scope_id` 拆出 org 与 team。
+
+- [x] 测试：`org_team_rollups_add_up_to_the_org_rollup_and_each_equals_its_team`（真实 PG：两个团队三个请求，org_team 行之和等于 org 行，每个 org_team 行等于对应 team 行，月度请求数为 3）。变异 2 个（去掉范围、scope_id 用错）。
+
+### Task 5b: 覆盖价叠加进准入的 `PriceLookup`（用户裁定 2026-11-09）与 Task 5 收尾
+
+**状态**：已实现（b3235ed83a）。快照的 `GlobalConfig.price_overrides` 与 `overrides_revision` 在同一连接读出，重载器在目录文档上叠加（`CatalogDocument::with_price_overrides`、`Prices::overlaid`），目录不再接受训练价键（`lower_override_entry` 只给覆盖路径）。P4 的 fine-tuning 用例改用 `Rig::publish_price_override`。
+
+**问题（代码核对）**：`SnapshotPrices::model` 与 `attempt.rs::pricing` 都只读目录行，`price_override_versions` 只在补价重算里用（`app/pricing/backfill.rs`），所以训练覆盖价在准入时取不到，fine-tuning 在硬预算下永远 `cost_unbounded`，且 P4 的 fine-tuning 用例用 `swap_catalog_with` 把价格塞进目录行来绕过。
+
+**设计：**
+- 叠加发生在快照装配时，不在热路径：重载器读到快照的 `global.overrides_revision` 之后，按该版本读 `price_override_versions` 的内容（版本行不可变，所以与快照同一代，不需要事务一致读），用 `parse_model_prices` 解析，再生成一份"叠加后的目录文档"放进快照。准入与结算的 `lookup` 仍读 `snapshot.catalog`，没有每请求的数据库读，没有每请求的克隆。
+- 叠加规则与补价重算一致：一个覆盖条目按目录同一规则降低，替换同名目录条目的价格，保留目录的能力字段；目录里没有的模型由覆盖价新建条目，能力字段取空。被拒绝的覆盖条目（`rejected`）不进入叠加，ERROR 日志，与补价重算同口径。
+- `price_version = (catalog_version_id, overrides_revision)` 已含覆盖版本，叠加不改变其含义。
+- Task 5 收尾：目录拒绝 `training_cost_per_token`（`lower_entry` 把它记为 unrecognised），覆盖路径用 `lower_override_entry` 接受。P4 的 fine-tuning 用例改为发布真实覆盖版本并重载快照。
+- 测试：覆盖版本存在时 fine-tuning 在硬预算下不再 `cost_unbounded`；覆盖版本不存在时仍 `cost_unbounded`；覆盖价改版后已准入的 operation 仍按其准入时的 `price_version` 结算；叠加后的快照在同一代内与 `overrides_revision` 一致；准入基准不退化（`xtask bench` 的 admission 用例或新增廉价守卫）。
+
+### Task 5c: Messages 与 Responses 经 Chat deployment 的桥接响应接线（用户裁定 2026-11-09，Finding 2）
+
+**状态**：已实现（提交 5a5b9f3a9e、ff48b6f0c2）。`app::inference::bridged` 承载响应方向，`CallEndpoint` 增加 `serves_bridge`、`to_chat`、`from_chat_response`、`from_chat_stream`，`[bridge]` 配置段与 `PipelineServices.effort` 接入启动。设计已写回 §7.5.1。
+
+**问题**：P3 Task 40a、40b 只做了桥接器的响应与流方向，流水线仍对"Messages 请求落在 Chat deployment"返回 501（`serving Messages requests with a Chat deployment needs a bridge response direction that is not available yet`）。本任务把响应方向接进 `app::inference` 的非流式与流式路径，覆盖 Messages 经 Chat 与 Responses 经 Chat，非流式与流式，行为测试覆盖请求与响应两个方向。设计写回 §7.5 与 §8.4。
+
 ### Task 6: HF tokenizer 与 provider 到 tokenizer 的生产映射（E-T23-1，D33，OD-7）
+
+**状态**：已实现（提交 3b7b2566b2）。Step 0 三项答复（2026-11-10）：允许下载 tokenizer.json 到树外新目录，固定版本与 SHA-256，不提交；允许 onig 特性；golden 只取发布方公布的文本与 id。首批只钉 `gpt2`（`openai-community/gpt2` 修订 `607a30d7`，id 来自 tiktoken `tests/test_simple_public.py`），其余候选核对不到发布方公布的 id，不钉，所有内置 provider spec 维持 `context_window`。`[tokenizers] dir` 缺文件或 SHA-256 不符时记 ERROR 且该 tokenizer 不提供，不回落到 o200k。musl 与 aarch64 交叉构建在本机失败，登记为 补-g。
 
 **Files:**
 - Create: `crates/infra-tokenizer/src/hf.rs`
@@ -242,6 +278,8 @@
 
 ### Task 7: provider 台账与一致性门禁（附录 A.1 的机器可检查副本）
 
+**状态**：已实现。台账为 215 行，另含 crate 与 note 两列，家族与 crate 逐行取自设计 A.1，其余取自附录 B。`every_implemented_ledger_row_has_a_registered_adapter_or_spec` 在本任务只覆盖 compat 行，原生适配器行的注册核对因 `ProviderRegistry` 尚不能枚举 id，改在 Task 8 的单一装配入口落地。
+
 **Files:**
 - Create: `tests/test_suite/fixtures/provider_ledger.toml`、`tests/test_suite/suite/app/providers/p5_ledger.rs`
 - Modify: `tests/test_suite/suite/app/mod.rs`（加 `mod providers;`，共享文件）
@@ -257,6 +295,8 @@
 - [ ] **Step 5: 提交** `test(providers): add the provider ledger and its consistency gate`。
 
 ### Task 8: provider 装配与凭证分发的单一入口（§7.2，§8.13，P3 Task 26 `providers.rs`）
+
+**状态**：已实现（用户裁定 2026-11-10：Provider 增加 `host_credentials`，Vertex 的 `credentials_for` 对客户端 key 返回 GcpToken）。凭证选择逻辑在 `app::providers::ProviderCredentials`（`CredentialStore` 与按 `CredentialKind` 注册的 `TokenSource`），server 只保留存储实现与 aws、azure ad、gcp 三个 source。与计划文字的偏差：`Provider::credentials_for` 不带 `d` 参数（透传凭证路径没有 deployment 行）；host 身份只对无凭证行、无客户端 key 的全局 deployment 询问，组织的 deployment 在此情形直接失败（错误文本改为通用的 "an organization's deployment has no credential of its own"）；Vertex 部署上存的 api_key 型凭证现在按 access token 使用（此前被拒）。**此条为实现者在 653cf82021 中的裁定，用户尚未复核，请用户确认保留或改回拒绝**。各族 crate 的 `all()`（compat、native、anthropic、openai、google、aws、azure_ai）已落地，`server::providers::build` 只按族调用 `all`，不再列出适配器，新 provider 在各自 crate 的 `all` 里加一行。测试 `infra_providers::p5_assembly::{the_family_crates_register_every_native_provider_and_every_compat_spec, a_second_native_adapter_registers_without_touching_server_providers}` 与 `app::providers::p5_assembly::a_request_key_is_the_only_credential_a_call_to_a_request_url_gets`（客户端 URL 随请求 key 走时，不询问存储凭证源与宿主身份）已加。台账原生行的核对改为与各 crate 的 provider id 常量比对。
 
 **Files:**
 - Modify: `crates/ports/src/provider.rs`、`crates/server/src/providers.rs`
@@ -1048,6 +1088,9 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | §6.4 Usage 服务计量扩展（Phase 0 Task 17 转来） | 文本输入输出字符、输入图片张数、输出像素、`BrowserOpen`、`AdditionalResult`、输出视频 token | 2（单位与映射），适配器填充随各批，OD-4、OD-5 |
 | §6.4 `service_tier`（Phase 0 终审 M3） | 响应顶层归一化 | 3，各批的 `<b>_stream_usage_modes` 与适配器设置 |
 | §6.4 `search_free_requests` | 免费额度，PG 计数，结算内扣减，`free_units` | 1、4，OD-13、OD-14（方案 A） |
+| §8.7 与 §8.16 FOCUS 导出的团队列（用户裁定 2026-11-09） | `spend_rollups` 的 `org_team` 范围，`scope_id = <org_id>:<team_id>`，每个 operation 一行 | 4b |
+| §8.8 价格覆盖版本在准入时叠加（用户裁定 2026-11-09） | 叠加进快照的目录文档，Task 5 目录拒绝训练价键的收尾 | 5b |
+| §7.5 与 §8.4 桥接响应方向的接线（用户裁定 2026-11-09） | Messages 与 Responses 经 Chat deployment，非流式与流式 | 5c（设计 §7.5.1 管道接线条目） |
 | §6.4 `training_cost_per_token` | 覆盖价 | 5（键解析），P4 Task 19（端点），S3、S5（azure、vertex 的 ft） |
 | §6.4 目录字段到计量单位映射（余项） | 价格目录价格键的覆盖 | 2、5 |
 | §7.3.1 盘点口径 | 215 个 provider 与 17 个非 provider | 7（台账 215 行）、附录 B、44 |

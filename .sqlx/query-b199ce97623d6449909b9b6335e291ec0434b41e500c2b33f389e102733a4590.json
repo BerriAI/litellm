@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "CREATE TRIGGER fail_settled BEFORE UPDATE ON billing_operations FOR EACH ROW EXECUTE FUNCTION fail_settled()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "b199ce97623d6449909b9b6335e291ec0434b41e500c2b33f389e102733a4590"
+}

@@ -8,15 +8,18 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::cost::backfill::ModelPrices;
 use crate::cost::lower::{LoweredEntry, lower_entry};
 
 /// Upper bound of a decompressed catalog document.
 pub const MAX_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Capabilities {
     pub provider: Option<String>,
     pub mode: Option<String>,
+    /// The endpoint paths the catalog lists for the model; empty when it lists none.
+    pub supported_endpoints: Vec<String>,
     pub max_input_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub supports: BTreeSet<String>,
@@ -91,6 +94,44 @@ impl CatalogDocument {
         })
     }
 
+    /// The document with the prices of `overrides` laid over its entries (§8.8): the override
+    /// rates of a model the catalog lists replace that entry's rates and keep its capabilities, and
+    /// a model only the overrides price becomes an entry with no capabilities.
+    pub fn with_price_overrides(&self, overrides: &ModelPrices) -> CatalogDocument {
+        let mut entries = self.entries.clone();
+        let mut folded = self.folded.clone();
+        for (model, lowered) in overrides.iter() {
+            match entries.get_mut(model) {
+                Some(entry) => {
+                    entry.lowered = LoweredEntry {
+                        prices: entry.lowered.prices.overlaid(&lowered.prices),
+                        adjustments: entry.lowered.adjustments.clone(),
+                        report: entry.lowered.report.clone(),
+                    };
+                }
+                None => {
+                    entries.insert(
+                        model.to_owned(),
+                        CatalogEntry {
+                            lowered: lowered.clone(),
+                            capabilities: Capabilities::default(),
+                        },
+                    );
+                    folded
+                        .entry(model.to_lowercase())
+                        .or_default()
+                        .push(model.to_owned());
+                }
+            }
+        }
+        CatalogDocument {
+            content_sha256: self.content_sha256.clone(),
+            report: self.report.clone(),
+            entries,
+            folded,
+        }
+    }
+
     pub fn loaded(&self) -> usize {
         self.entries.len()
     }
@@ -118,6 +159,17 @@ fn capabilities(entry: &Map<String, Value>) -> (Capabilities, Vec<String>) {
     let capabilities = Capabilities {
         provider: text("litellm_provider"),
         mode: text("mode"),
+        supported_endpoints: entry
+            .get("supported_endpoints")
+            .and_then(Value::as_array)
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
         max_input_tokens,
         max_output_tokens,
         supports: entry

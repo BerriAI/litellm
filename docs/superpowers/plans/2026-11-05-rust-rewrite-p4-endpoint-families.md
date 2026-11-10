@@ -780,6 +780,32 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | OD-13 **[设计方已定：采纳推荐]**（计划审查新增） | §8.18.6.4 与 §10 写"读取 `batch_input_bounds` 可与准入事务合并为事务内首个查询"，但金额上界是准入的输入，不能由准入事务产出 | 17 | 推荐：创建前做一次只读查询取得 bounds 与 `bounds_digest` 并据此算上界，准入事务内以 `AdmitEffect::VerifyBatchBounds` 复核该行未变（防文件被删或重算），提交次数不变。Task 29 回写设计该句 |
 | OD-14 **[设计方已定：采纳推荐]**（计划审查新增） | Realtime 每个回合的 Redis tpm、tpd 是否逐回合预占。§8.18.5.1 只写建立时 rpm 计 1 与并发 1，回合的限流口径未写 | 10 | 推荐：逐回合按 `turn_bound` 的输入输出 token 上界计入 tpm、tpd，回合结束按实际校正，与 Call 形态一致，rpm 与并发只在建立时计一次。理由：长会话不应绕过 tpm 与 tpd 限额 |
 
+## 实现期裁定汇总
+
+**实现期裁定汇总（Task 1 至 4b，控制方，2026-11-06）**
+
+- **E-T1-1**：DDL 在计划列之外增加了让设计可被约束强制的部分。`async_jobs (job_id, internal_id)` 复合外键指向 `managed_resources(id, internal_id)`（需要 `managed_resources` 上的 `UNIQUE (id, internal_id)`）。`responses` 前台行只允许终态的 CHECK（`background OR status IN ('completed','failed','incomplete')`，并要求 `cancel_requested_at IS NULL OR background`）。`auth='none'` 的透传端点只能是全局且无注入凭证的 CHECK。`passthrough_endpoints.id` 为 uuid 主键，供 `(passthrough, endpoint_id)` 资源作用域引用。新表的 owner 约束统一为 `num_nonnulls(owner_user_id, owner_service_account_id) = 1`，与 `api_keys` 一致。`previous_response_id` 与 `async_jobs.operation_id` 不建外键，前者的父行可能先被清理，后者是逻辑引用。`enqueued_tokens` 的 `ScopeKind` 缺口不在本任务处理，仍归 Task 17。
+- **E-T2-1**：计划写的 `interactions::{CreateRequest, Interaction}` 与现有代码和 app 桥接使用的 `interactions::{Request, Response}` 不一致。以类型别名对接，不改名，桥接代码不动。`generate_content::Chunk` 是 `Response` 的别名，流式块与响应同形。
+- **E-T3-1**：`responses::Response.status` 由 `Option<String>` 改为 `Option<Status>`，未知字面量进 `Other`。`error` 与 `incomplete_details` 仍是 `Nullable<Value>`，避免触动桥接，`ResponseError` 与 `IncompleteDetails` 只供解析 `response.failed` 载荷的读取方使用（Task 9）。
+- **E-T3-2**：新增 `images::CompletedEvent`（最终流事件携带权威 `usage`）、`interactions::Usage.total_thought_tokens`、`common.rs` 的 `literal_enum!`、`Page<T>` 与 `ListParams`。
+- **E-T4-1**：`ProviderPorts` 用嵌套的 `FamilyPorts`（实现 `Default`）分组所有族端口，不是每个端口一个字段，已有的 `ProviderPorts` 字面量只需加一行。`create_on` 与 `submit` 接 `Call` 入参并返回 `Created { reference, view }`，省去一次 GET。族级候选过滤留给后续端点任务，因为 `ProtocolSet` 的 8 位已满，路由仍按 `Protocol` 与 `Capabilities.native` 过滤。
+- **E-T4-2**：protocol 缺类型导致端口缺口，端口不先于类型。Task 11 补 realtime `client_secrets`、`calls`、`transcription_sessions`。Task 14 补 vector store search 与 `SearchProvider`。Task 15 补 assistants 与 evals 的 update。Task 19 补 video `edits`、`extensions`、`characters`。各任务先补 protocol 类型，再扩对应端口。
+- **E-T23-1**：计划用例 `pre_phase_dispatch_adds_exactly_one_commit` 与 `empty_attached_plan_leaves_p3_transaction_counts_unchanged` 写的是 `pg_stat_database.xact_commit` 差值。改为用 `billing.admit_txn`、`billing.dispatch_txn`、`billing.settle_txn` 三种 span 的关闭数计账本事务数，原因是 `xact_commit` 统计刷新滞后，且会被同库后台连接的提交干扰，差值不稳定。语义不变：空计划与 P3 的事务数相同，存在 Pre 附属时只多一次 dispatch 事务。
+- **E-T23-2**：Task 23 只交付框架。During 与 Post 附属的运行时执行与流式场景的接线留给 P8（guardrail）与 P9（智能路由、语义缓存）。在此之前它们由 `dispatch_attempt` 默认记录为 `NotInvoked` 结算，运行时实现用 `Ticket::record` 覆盖该默认项。`x-litellm-response-cost` 头保持只含主调用费用，请求级总额以 `spend_events` 按 `request_id` 汇总（待用户确认，见 task-23-report.md）。
+- **E-T27-1**：入站体积限制改为 `inbound::apply` 内的中间件，按 `BodyLimitExemption` 豁免两类请求：`multipart/form-data` 的 POST 与 PUT（上传由 multipart 解析器按路由上限逐字节计数），以及命中 passthrough 路由表的请求（端点自带 `body_limit`）。其余请求的限制语义不变（声明长度超限立即 413，流式超限由读取方报错）。`InboundConfig` 新增字段 `body_limit_exemption`。
+- **E-T27-2**：OpenAI、Azure、Gemini 与 Anthropic skills 适配器经各自的 `ports()` 注册进 `ProviderRegistry`，只带族端口（chat、messages、responses、completions、embeddings 为 `None`，这些协议的原生适配器属 P3 Task 33 至 44，缺凭证）。`SkillsAdapter` 补 `CostBoundProvider`，一律 `Unboundable(protocol_not_served)`。凭证格式：openai `Authorization: Bearer`，azure `api-key`，gemini `x-goog-api-key`，anthropic `x-api-key`；私有 deployment 缺凭证时不回退到宿主身份（沿用 `ProductionCredentials::resolve_call`）。
+- **E-T27-3**：`PassthroughCredentials` 由 `ProductionCredentials` 实现：只在端点所有者自己的凭证里找（全局端点只看全局凭证，组织端点只看该组织的，用户私有凭证一律 `NotOwned`），`allowed_origins` 非空时 origin 必须精确命中，注入格式取凭证的 `allowed_provider` 对应适配器格式，未限定则 `Authorization: Bearer`。设计没有给配置端点指定注入头的字段，此规则为本任务裁定，待 Task 29 回写 §8.18.9。
+- **E-T27-4**：存储计量的价格来源设计未定（目录里只有 `sample_spec` 的 0.0）。新增 `[resources] vector_store_gb_day_price`（十进制字符串），未配置则 `StoragePrices::of` 返回 `None`，计量按资源记录 `storage_accrual_failed` 而不计费。provider 报告的 vector store 大小没有 app 层的公开读取，`StorageSizes` 暂返回 `None`，按网关记录的 `bytes` 计量。
+- **E-T27-5**：新增配置键 `[passthrough] anonymous_per_minute`（默认 60，`auth=none` 端点按来源 IP 的每分钟请求数）与 `[uploads] idle_timeout`、`total_timeout`、`file_bytes.<route>`（bootstrap 文件视为平台管理员，可调高路由上限）。passthrough 路由表每 30 秒从注册表重读一次（没有跨实例通知通道，这是其他实例写入的可见性上界）。
+- **E-T27-6**：内置路由表只登记网关自己服务的无参路径（`/v1`、无前缀与 `/openai/v1` 三种前缀乘以各族集合路径，外加 utils、event_logging、health 与 vertex live），按设计规则 ① 让同路径同方法的配置端点不生效。带 `{id}` 的路由无法按路径登记，其下的配置端点按规则 ② 优先于内置路由，`builtin_routes_first = true` 可整体反转。设计里的 provider 内置通配前缀（`/openai/{endpoint}` 等）没有目标解析实现，本任务不登记，需要用户裁定（见任务报告）。
+- **E-T27-7**：每个实例（接收请求的角色）本地运行 job poller、托管资源补偿、`CancelSweeper`、取消订阅与路由表重读；leader 任务为 `responses_cleanup` 与 `storage_meter`（均 admin only）。`BackgroundRecovery` 作为唯一钩子注册进 `RecoveryLoop`。关停时 `BackgroundRegistry::close` 随 `drain.begin()` 立即生效，`drain(remaining)` 到期取消仍在运行的 background 执行并按已得证据结算，gateway-executed batch 的任务与调用任务一起在宽限期内等待。
+- **E-T27-8**：计划中的"延迟 crypto-shred 前置检查 leader 任务"本任务未做：`DeferredEffect::DekCryptoShred` 只是级联删除返回的后续项，没有持久化队列可供任务消费，需要先有设计。托管资源的跨实例缓存失效没有通知通道，由 `cache_ttl_seconds`（默认 30 秒）界定。指标只落地 `litellm_async_job_poll_total{kind,outcome}`（封闭集合，`closed_label` 折叠未知值为 `other`），`endpoint_family`、`shape`、`state` 三个标签的序列在 P8 有生产者之前没有来源。计划项 `gemini_count_tokens_builds_request` 建议删除（`CountTokensProvider` 是 Anthropic 形态，Gemini countTokens 在本地计数），待用户确认。
+- **E-FU-1（P4 后续，2026-11-10，用户已裁定）**：Anthropic messages 的请求推导上界。`UsageParser::request_limits` 与 `PassthroughService::derived_bound`：输入上界取请求体字节数，输出取 `max_tokens`，结算额以上界封顶并记 `capped_from`。`cache_control`、`service_tier`、`inference_geo`、`speed`、provider 自跑工具、无正数 `max_tokens` 一律不推导（fail closed）。提交 `3137d42f51`。设计 §8.18.10 后续回写、ADR-037 决定 9。
+- **E-FU-2（用户已裁定）**：向量库搜索是可计费的准入 operation（`AdmissionShape::VECTOR_STORE_SEARCH`），上界为每个查询字符串一个 `SearchQueries` 加查询文本字节数，`rewrite_query: true` 或非文本查询不可界定。**E-T14b-1**：目录里没有 `SearchQueries` 单价时，硬预算作用域拒绝，其余放行并留待恢复，维持现状。真实 embedding token 计量推迟到 P9。提交 `3c27579b34`。ADR-037 决定 10。
+- **E-FU-3**：重复挂载由唯一索引保证，冲突映射为 400 `InvalidRequest`。提交 `68568a6cb0`（DDL）、`209ab1038f`。ADR-037 决定 11。
+- **E-FU-4（用户已裁定，现在建）**：`FileCopier` 由 `FilesEndpoint` 实现，`resources::attach_file_copier` 注入，`VectorStoreResources::over(svc, copier)` 接收，`ResourceRepo::adopt_binding` 绑定副本，所有失败路径删除副本。设计 §8.18.10 后续回写、ADR-037 决定 12，报告 `.superpowers/sdd/p4-followup-filecopier-report.md`。
+- **E-FU-5（用户已裁定）**：删除 team 的级联把该 team 的 active 托管资源转 `deleting`：`retire_team`（`delete_team` 与 `delete_org` 的 system team 共用）在同一事务内调用 `retire_team_resources`，补偿任务异步删除 provider 副本，到 `deleted` 或 `orphaned` 后 DEK shred 放行。只动该 team 的 active 行，重复执行空操作，有未决 operation 的 team 在级联前已 409。设计 §8.18.6.7 与 §6.1 回写、ADR-037 决定 13，报告 `.superpowers/sdd/p4-followup-filecopier-report.md`。
+
 ## 设计 ↔ 计划对照表
 
 ### 正向（设计条目 → 任务）
@@ -853,6 +879,11 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | 路线图 live 欠账 | P4 live 用例登记 | 29 |
 | 路线图 E-T31-2 ③ | G3 完整混合负载重测场景 | 28 |
 | 设计 ADR-011、022、033、034 | 写入 | 29 |
+| §8.18.9 用量解析（请求推导上界） | `request_limits`、`derived_bound`、封顶与 `capped_from` | 后续 E-FU-1 |
+| §8.18.3 A 表 vector store search | `VECTOR_STORE_SEARCH` 形态，每查询一个 `SearchQueries` 加查询字节上界 | 后续 E-FU-2 |
+| §8.18.7.5 重复挂载 | 唯一索引与 400 映射 | 后续 E-FU-3 |
+| §8.18.7.5 文件复制 | `FileCopier`、`adopt_binding`、注入 | 后续 E-FU-4 |
+| §8.18.6.7 team 删除的托管资源 | `TeamDeleted` 落地：级联内 active 资源转 `deleting`，补偿异步删除，shred 放行 | 后续 E-FU-5 |
 
 ### 反向（任务 → 设计条目）
 
@@ -899,6 +930,20 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 **与实际代码的一处偏差记录**：派发说明称"四种管道形态在 P3 已有"。核对代码，P3 只落地了 Call 形态（`CallPipeline<E: CallEndpoint>`、`PipelineServices`），`SessionEndpoint`、`ResourceEndpoint`、`JobEndpoint`、`ManagedResourceService`、`AsyncJobService`、`accept_async` 与 `SettleEffect` 均不存在，仅 P0 的四个状态机（`ResponseState`、`SessionState`、`ResourceState`、`AsyncJobState`）与 operation 的 async_pending 迁移已在 domain。本计划按实际代码起草，Task 4、6、10、12、16 补齐这些骨架。`billing_operations` 已含 `response_saved`、`async_job_id`、`session_id` 三列（P2 预留），Task 1 不重复添加。
 
 **writing-plans 自审**：（1）覆盖：对照表无空行。（2）步骤：每步一个可检查动作，签名与测试名已定，未写函数体。（3）类型一致：`Access`（Task 5）被 Task 12 复用，`SettleEffect` 在 Task 6 建立、Task 12 与 16 追加，`settle` 只有一个签名，`CallEndpoint` 钩子在 Task 7 定义、Task 9 与 12 消费。（4）Review Focus 五条均在所属任务 Step 1 有对应测试名。（5）比例：设计中 P4 直接范围约 600 行密集条文，本计划含两张对照表与开放决策，代码块只有目录树，无函数体。
+
+### 收尾核对（Task 29，2026-11-09）
+
+**核对范围**：正向表全部行对照实际提交与各任务报告，反向表 1 至 29 对照提交列表，裁定行 E-T1-1 至 E-T27-8 对照设计 §8.18.10 与 `adr_037`。
+
+**结论**：每条设计回写项都登记在设计 §8.18.10（裁定来源逐条在其中引用），无设计、计划、代码三者不一致的已知项，但有以下偏差显式记录：
+- 正向表"设计 ADR-011、022、033、034 写入"：这四个编号在设计正文里没有可引用的定义，ADR 以实际决定内容写成 `adr_037_p4_endpoint_families.md`，并在路线图覆盖行保留原写法。
+- 正向表"延迟 crypto-shred 前置检查"（路线图后台任务归属行）原先未做；2026-11-10 已由 `deferred_effects` 与 leader 任务 `dek_crypto_shred` 实现，见设计 §6.1 回写与 `.superpowers/sdd/p4-followup-dek-shred-report.md`。
+- 反向表 27：`ManagedResourceReconcile` 与 poller 为每实例本地循环，leader 任务只有 `responses_cleanup` 与 `storage_meter`。
+- 反向表 28：`p4_exit.rs` 计划名字中六个未写（验证欠账），三个 live 门控，一个（`legacy_response_id_is_404`）为进程级真实用例。
+- 附录 A.2 只改了不依赖真实字节的三条 `/utils/*` 行，其余保持"实现中"（E-LIVE-1）。`xtask parity` 与 `docs/parity/ledger.toml` 的工具层（P12 Task 5）未落地，Step 3b 写作"工具层落地后补做"，不阻塞阶段代码退出。
+- 待用户裁定（均未改行为）：provider 内置 passthrough 通配路由；官方 SDK WebSocket 子协议密钥认证缺口；`gemini_count_tokens_builds_request` 的删除（`FileCopier` 已于 2026-11-10 裁定并实现，见 E-FU-4）。
+
+**阶段全量门禁**：见任务 29 报告（本阶段只跑了涉及 crate 的 fmt、clippy、deps、sqlx-prepare 检查与过滤测试批；全量 `cargo test` 与 llvm-cov 的结果在报告里如实说明）。
 
 ### 匹配性审查与修订记录（2026-11-05，设计 ↔ 计划审查后修订）
 

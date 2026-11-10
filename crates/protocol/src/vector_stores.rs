@@ -96,3 +96,52 @@ pub struct VectorStoreFile {
 }
 
 pub type VectorStoreFilePage = Page<VectorStoreFile>;
+
+/// `POST /v1/vector_stores/{id}/search`. The query rides in the body, never in the URL.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchRequest {
+    /// A string or an array of strings, forwarded as received.
+    pub query: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filters: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_num_results: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ranking_options: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewrite_query: Option<bool>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_query: Option<Value>,
+    pub data: Vec<SearchResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub next_page: Nullable<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// One hit. `file_id` is the id of the file the chunk comes from.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchResult {
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub file_id: Nullable<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<Value>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}

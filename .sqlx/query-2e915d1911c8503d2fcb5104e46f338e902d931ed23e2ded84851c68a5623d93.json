@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE scim_tokens SET last_used_at = now() - interval '2 minutes' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2e915d1911c8503d2fcb5104e46f338e902d931ed23e2ded84851c68a5623d93"
+}

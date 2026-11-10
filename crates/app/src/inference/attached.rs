@@ -1,0 +1,575 @@
+//! Attached operations (design §8.18.8): the paid sub-calls a request triggers besides its main
+//! call (guardrails, the smart router's classifier and embedding, the semantic cache's embedding,
+//! RAG sub-calls). Step 2 freezes them as an [`AttachedPlan`]; they are admitted with the main
+//! call as extra [`PlannedOp`]s of one transaction, the pre-call ones are dispatched and run
+//! before the upstream call, the others are dispatched with it, and every one of them settles in
+//! the transaction that settles the call.
+
+use futures_util::future::BoxFuture;
+use litellm_domain::billing::{
+    AttachedRole, CallEnd, ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin,
+};
+use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::ids::{ModelGroupId, RequestId};
+use litellm_domain::resource::ResourceRef;
+use litellm_domain::usage::detail::UsageDetail;
+use litellm_ports::billing::{OperationKey, SettleItem};
+use serde_json::Value;
+
+use super::CallEndpoint;
+use super::pipeline::{CallPipeline, Frozen};
+use super::settle::{Admitted, OwnedPricing};
+use crate::admission::{CallPlan, PlannedOp, Ticket};
+use crate::auth::Principal;
+use crate::billing::settle_item_for_end;
+use crate::catalog::lookup;
+use crate::error::AppError;
+use crate::identity::api_auth::ApiAuthentication;
+
+/// When an attached operation runs relative to the main call: `Pre` before the upstream call is
+/// made (and before the cache is read), `During` beside it, `Post` after its response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Pre,
+    During,
+    Post,
+}
+
+/// An attached operation as the planner mounts it, before its slot is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedDraft {
+    pub role: AttachedRole,
+    /// What it is billed against: the guardrail, or the embedding model group of a router or a
+    /// semantic cache (never the main call's group).
+    pub resource: ResourceRef,
+    pub bound: UpperBound,
+    pub charge: ChargePolicy,
+    pub phase: Phase,
+}
+
+/// An attached operation of a frozen plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedItem {
+    pub role: AttachedRole,
+    pub slot: Slot,
+    pub resource: ResourceRef,
+    pub bound: UpperBound,
+    pub charge: ChargePolicy,
+    pub phase: Phase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AttachedError {
+    #[error("a request carries at most {} attached operations", u16::MAX)]
+    TooMany,
+    #[error("the {0:?} operation cannot run in the {1:?} phase")]
+    PhaseMismatch(AttachedRole, Phase),
+}
+
+/// The attached operations step 2 froze for one request. A replay of the request freezes the same
+/// plan, so every operation keeps its slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttachedPlan {
+    items: Vec<AttachedItem>,
+}
+
+/// The fixed order of the roles: the slots run through the roles in this order, and through the
+/// mounts of one role in the order they were mounted.
+fn rank(role: AttachedRole) -> u8 {
+    match role {
+        AttachedRole::GuardrailPre => 0,
+        AttachedRole::GuardrailDuring => 1,
+        AttachedRole::GuardrailPost => 2,
+        AttachedRole::GuardrailLogging => 3,
+        AttachedRole::RouterClassifier => 4,
+        AttachedRole::RouterEmbedding => 5,
+        AttachedRole::CacheEmbedding => 6,
+        AttachedRole::ToolFilterEmbedding => 7,
+        AttachedRole::Compaction => 8,
+        AttachedRole::RagEmbedding => 9,
+        AttachedRole::RagRerank => 10,
+        AttachedRole::RagVectorSearch => 11,
+    }
+}
+
+/// The only phase a role can run in.
+fn phase_of(role: AttachedRole) -> Phase {
+    match role {
+        AttachedRole::GuardrailDuring => Phase::During,
+        AttachedRole::GuardrailPost | AttachedRole::GuardrailLogging => Phase::Post,
+        AttachedRole::GuardrailPre
+        | AttachedRole::RouterClassifier
+        | AttachedRole::RouterEmbedding
+        | AttachedRole::CacheEmbedding
+        | AttachedRole::ToolFilterEmbedding
+        | AttachedRole::Compaction
+        | AttachedRole::RagEmbedding
+        | AttachedRole::RagRerank
+        | AttachedRole::RagVectorSearch => Phase::Pre,
+    }
+}
+
+/// The usage origin of an attached role. An attached call is never a `user` origin, which is the
+/// only one the `requests` metric counts (§6.4); the roles without an origin of their own are
+/// system calls.
+fn origin_of(role: AttachedRole) -> UsageOrigin {
+    match role {
+        AttachedRole::RouterClassifier => UsageOrigin::RouterClassifier,
+        AttachedRole::RouterEmbedding => UsageOrigin::RouterEmbedding,
+        AttachedRole::Compaction => UsageOrigin::Compaction,
+        AttachedRole::RagEmbedding | AttachedRole::RagRerank | AttachedRole::RagVectorSearch => {
+            UsageOrigin::RagSubcall
+        }
+        AttachedRole::GuardrailPre
+        | AttachedRole::GuardrailDuring
+        | AttachedRole::GuardrailPost
+        | AttachedRole::GuardrailLogging
+        | AttachedRole::CacheEmbedding
+        | AttachedRole::ToolFilterEmbedding => UsageOrigin::System,
+    }
+}
+
+impl AttachedPlan {
+    /// Numbers the drafts, given in mount order, from slot 1 (slot 0 is the main call): by the
+    /// fixed role order, then by mount order.
+    pub fn freeze(drafts: Vec<AttachedDraft>) -> Result<AttachedPlan, AttachedError> {
+        if let Some(draft) = drafts
+            .iter()
+            .find(|draft| draft.phase != phase_of(draft.role))
+        {
+            return Err(AttachedError::PhaseMismatch(draft.role, draft.phase));
+        }
+        let mut mounted: Vec<(usize, AttachedDraft)> = drafts.into_iter().enumerate().collect();
+        mounted.sort_by_key(|(mount, draft)| (rank(draft.role), *mount));
+        let items = mounted
+            .into_iter()
+            .enumerate()
+            .map(|(index, (_, draft))| {
+                let slot = u16::try_from(index + 1).map_err(|_| AttachedError::TooMany)?;
+                Ok(AttachedItem {
+                    role: draft.role,
+                    slot: Slot(slot),
+                    resource: draft.resource,
+                    bound: draft.bound,
+                    charge: draft.charge,
+                    phase: draft.phase,
+                })
+            })
+            .collect::<Result<Vec<_>, AttachedError>>()?;
+        Ok(AttachedPlan { items })
+    }
+
+    pub fn items(&self) -> &[AttachedItem] {
+        &self.items
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn in_phase(&self, phase: Phase) -> impl Iterator<Item = &AttachedItem> {
+        self.items.iter().filter(move |item| item.phase == phase)
+    }
+
+    /// The plan of a later attempt of the same request: what ran before the first upstream call
+    /// does not run again.
+    fn after_pre(&self) -> AttachedPlan {
+        AttachedPlan {
+            items: self
+                .items
+                .iter()
+                .filter(|item| item.phase != Phase::Pre)
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+/// The key of the attached operation in `slot` of an attempt.
+fn key_of(request_id: RequestId, attempt: u16, slot: Slot) -> OperationKey {
+    OperationKey {
+        request_id,
+        attempt_index: attempt,
+        part_index: 0,
+        slot,
+    }
+}
+
+/// The plan operations of the attached items, children of the main operation `main`.
+pub fn expand(plan: &AttachedPlan, main: &PlannedOp) -> Vec<PlannedOp> {
+    plan.items
+        .iter()
+        .map(|item| PlannedOp {
+            key: key_of(main.key.request_id, main.key.attempt_index, item.slot),
+            role: OperationRole::Attached(item.role),
+            parent: Some(main.key),
+            origin: origin_of(item.role),
+            resource: item.resource,
+            contract: SettlementContract::Metered,
+            charge: item.charge,
+            bound: item.bound.clone(),
+        })
+        .collect()
+}
+
+/// What the runtime sees of the call an attached operation belongs to.
+pub struct AttachedCall<'a> {
+    pub principal: &'a Principal,
+    pub group: ModelGroupId,
+    /// The request as it stands: the original, or what the earlier pre-call operations made of it.
+    pub request: &'a Value,
+}
+
+/// The catalog entry an attached call is priced by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PricedAs {
+    pub provider: String,
+    pub model: String,
+}
+
+/// How an attached operation that ran ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttachedRun {
+    pub end: CallEnd,
+    pub detail: UsageDetail,
+    /// The catalog entry that prices `detail`; `None` for a call the catalog does not price.
+    pub priced_as: Option<PricedAs>,
+    /// The request the operation changed, when it did (a `pre_call` rewrite).
+    pub rewrite: Option<Value>,
+}
+
+impl AttachedRun {
+    /// The outcome of an operation that was dispatched and never called, proven in this process.
+    pub fn not_invoked(resource: ResourceRef) -> AttachedRun {
+        AttachedRun {
+            end: CallEnd::NotInvoked,
+            detail: UsageDetail::Operation {
+                resource,
+                deployment: None,
+                provider: None,
+            },
+            priced_as: None,
+            rewrite: None,
+        }
+    }
+}
+
+/// What mounts and runs the attached operations of a call. The paid guardrails (P8) and the
+/// smart router and semantic cache (P9) implement it.
+pub trait AttachedRuntime: Send + Sync {
+    /// Step 2: the operations this request triggers. A request that triggers none returns the
+    /// empty plan, which leaves the call's transactions exactly as they are without attachments.
+    fn plan<'a>(
+        &'a self,
+        call: &'a AttachedCall<'a>,
+    ) -> BoxFuture<'a, Result<AttachedPlan, AppError>>;
+
+    /// Runs one pre-call operation.
+    fn run<'a>(
+        &'a self,
+        call: &'a AttachedCall<'a>,
+        item: &'a AttachedItem,
+    ) -> BoxFuture<'a, AttachedRun>;
+}
+
+/// The runtime of a gateway with no attached operations.
+pub struct NoAttached;
+
+impl AttachedRuntime for NoAttached {
+    fn plan<'a>(
+        &'a self,
+        _call: &'a AttachedCall<'a>,
+    ) -> BoxFuture<'a, Result<AttachedPlan, AppError>> {
+        Box::pin(std::future::ready(Ok(AttachedPlan::default())))
+    }
+
+    fn run<'a>(
+        &'a self,
+        _call: &'a AttachedCall<'a>,
+        item: &'a AttachedItem,
+    ) -> BoxFuture<'a, AttachedRun> {
+        Box::pin(std::future::ready(AttachedRun::not_invoked(item.resource)))
+    }
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// Step 2: the attached plan of the request being frozen.
+    pub(super) async fn freeze_attached(
+        &self,
+        principal: &Principal,
+        group: ModelGroupId,
+        request: &Value,
+    ) -> Result<AttachedPlan, AppError> {
+        let call = AttachedCall {
+            principal,
+            group,
+            request,
+        };
+        self.svc.attached.plan(&call).await
+    }
+
+    /// `plan` with the attached operations of `attempt` added to its operations: all of them in
+    /// the first attempt, the ones that run beside or after the upstream call in a later one.
+    pub(super) fn with_attached(&self, f: &Frozen<E>, plan: CallPlan, attempt: u16) -> CallPlan {
+        let Some(main) = plan.ops.first().cloned() else {
+            return plan;
+        };
+        let attached = if attempt == 0 {
+            f.attached.clone()
+        } else {
+            f.attached.after_pre()
+        };
+        let mut ops = plan.ops;
+        ops.extend(expand(&attached, &main));
+        CallPlan { ops, ..plan }
+    }
+
+    /// Dispatches `keys` and the attached operations of the attempt that run with the upstream
+    /// call, in one transaction. Until one of them runs it ends as not invoked.
+    pub(super) async fn dispatch_attempt(
+        &self,
+        f: &Frozen<E>,
+        ticket: &mut Ticket,
+        keys: &[OperationKey],
+        attempt: u16,
+    ) -> Result<(), crate::admission::AdmissionFailure> {
+        let attached: Vec<(OperationKey, &AttachedItem)> = f
+            .attached
+            .items()
+            .iter()
+            .filter(|item| item.phase != Phase::Pre)
+            .map(|item| (key_of(f.request_id, attempt, item.slot), item))
+            .filter(|(key, _)| ticket.operation(key).is_some())
+            .collect();
+        let all: Vec<OperationKey> = keys
+            .iter()
+            .copied()
+            .chain(attached.iter().map(|(key, _)| *key))
+            .collect();
+        self.svc.admission.dispatch(ticket, &all).await?;
+        for (key, item) in attached {
+            match self.attached_item(
+                f,
+                ticket,
+                key,
+                item,
+                AttachedRun::not_invoked(item.resource),
+            ) {
+                Ok(settle) => ticket.record(settle),
+                Err(error) => {
+                    tracing::error!(event = "attached_default_unbuilt", slot = key.slot.0, %error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The settlement of the attached operation in `key` by how it `run`.
+    fn attached_item(
+        &self,
+        f: &Frozen<E>,
+        ticket: &Ticket,
+        key: OperationKey,
+        item: &AttachedItem,
+        run: AttachedRun,
+    ) -> Result<SettleItem, AppError> {
+        let admitted = Admitted::of(ticket, &key)?;
+        let entry = run.priced_as.as_ref().and_then(|priced| {
+            f.snapshot
+                .catalog
+                .as_deref()
+                .and_then(|catalog| lookup(catalog, &priced.provider, &priced.model))
+        });
+        let pricing = OwnedPricing::new(entry, admitted.event_at, f.price);
+        let mut settle =
+            settle_item_for_end(admitted.op, run.end, run.detail.clone(), &pricing.view())
+                .or_else(|_| {
+                    settle_item_for_end(
+                        admitted.op,
+                        CallEnd::NoEvidence,
+                        run.detail,
+                        &pricing.view(),
+                    )
+                })
+                .map_err(|_| AppError::Internal("the attached operation cannot be settled"))?;
+        if run.end == CallEnd::NotInvoked {
+            settle.evidence = Some(serde_json::json!({
+                "source": "in_process_confirmation",
+                "reason": "not_invoked",
+                "role": item.role,
+            }));
+        }
+        Ok(settle)
+    }
+
+    /// Dispatches and runs the pre-call operations of the first attempt, in slot order, each
+    /// seeing the request the ones before it left. A request they changed is frozen again and
+    /// the main call's bound raised if it grew (§8.18.8). On every error the operations that ran
+    /// stay recorded on the ticket and settle when it is abandoned.
+    pub(super) async fn run_pre_phase(
+        &self,
+        f: Frozen<E>,
+        ticket: Ticket,
+    ) -> Result<(Frozen<E>, Ticket), AppError> {
+        let pre: Vec<AttachedItem> = f.attached.in_phase(Phase::Pre).cloned().collect();
+        if pre.is_empty() {
+            return Ok((f, ticket));
+        }
+        let svc = &*self.svc;
+        let mut ticket = ticket;
+        if f.cancel.is_cancelled() {
+            svc.admission.abandon(ticket).await;
+            return Err(AppError::Cancelled);
+        }
+        let keys: Vec<OperationKey> = pre
+            .iter()
+            .map(|item| key_of(f.request_id, 0, item.slot))
+            .collect();
+        if let Err(error) = svc.admission.dispatch(&mut ticket, &keys).await {
+            svc.admission.abandon(ticket).await;
+            return Err(error.into());
+        }
+        let mut body = f.body.clone();
+        for item in &pre {
+            let call = AttachedCall {
+                principal: &f.principal,
+                group: f.requested.group,
+                request: &body,
+            };
+            let mut run = svc.attached.run(&call, item).await;
+            let rewrite = run.rewrite.take();
+            let key = key_of(f.request_id, 0, item.slot);
+            match self.attached_item(&f, &ticket, key, item, run) {
+                Ok(settle) => ticket.record(settle),
+                Err(error) => {
+                    svc.admission.abandon(ticket).await;
+                    return Err(error);
+                }
+            }
+            if let Some(changed) = rewrite {
+                body = changed;
+            }
+        }
+        if body == f.body {
+            return Ok((f, ticket));
+        }
+        self.reframe(f, ticket, body).await
+    }
+
+    /// The call's own operations as admitted: its root and its parts.
+    async fn main_ops(&self, f: &Frozen<E>) -> Result<Vec<PlannedOp>, AppError> {
+        let first = super::pipeline::first_key(f);
+        let plan = self.plan(
+            f,
+            f.requested.group,
+            None,
+            f.requested.captured.as_deref(),
+            first,
+            (f.bound.clone(), f.unboundable),
+        );
+        Ok(self.with_parts(f, &f.requested, None, plan).await?.ops)
+    }
+
+    /// Freezes the request again as `body`, which a pre-call operation produced, and raises the
+    /// bound of each of the call's operations that grew. A budget that cannot hold the increase
+    /// refuses the call.
+    async fn reframe(
+        &self,
+        f: Frozen<E>,
+        ticket: Ticket,
+        body: Value,
+    ) -> Result<(Frozen<E>, Ticket), AppError> {
+        let svc = &*self.svc;
+        let before = match self.main_ops(&f).await {
+            Ok(ops) => ops,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
+        };
+        let f = match self.refreeze(f, body).await {
+            Ok(f) => f,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
+        };
+        let after = match self.main_ops(&f).await {
+            Ok(ops) => ops,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
+        };
+        if before.len() != after.len()
+            || before
+                .iter()
+                .zip(&after)
+                .any(|(old, new)| old.key != new.key)
+        {
+            svc.admission.abandon(ticket).await;
+            return Err(AppError::Internal(
+                "an attached operation changed how the request divides",
+            ));
+        }
+        for (old, new) in before.iter().zip(&after) {
+            if new.bound.amount <= old.bound.amount {
+                continue;
+            }
+            if let Err(failure) = svc
+                .admission
+                .rebound(&f.principal, &ticket, &new.key, new.bound.clone())
+                .await
+            {
+                svc.admission.abandon(ticket).await;
+                return Err(failure.into());
+            }
+        }
+        Ok((f, ticket))
+    }
+
+    /// `f` with the request replaced by `body`: its estimate and bound computed again.
+    async fn refreeze(&self, f: Frozen<E>, body: Value) -> Result<Frozen<E>, AppError> {
+        let svc = &*self.svc;
+        let req: E::Req = serde_json::from_value(body).map_err(|_| {
+            AppError::Internal("an attached operation produced a request the endpoint cannot serve")
+        })?;
+        if E::model(&req) != E::model(&f.req) {
+            return Err(AppError::Internal(
+                "an attached operation changed the model of the request",
+            ));
+        }
+        E::check(&req, &svc.cfg).map_err(|reason| AppError::InvalidRequest { reason })?;
+        let input = self.estimate_input(&req).await;
+        let value =
+            serde_json::to_value(&req).map_err(|_| AppError::Internal("request encoding"))?;
+        let frozen = super::pipeline::frozen_request::<E>(&req, &value, input);
+        let rows = crate::router::group_deployments(&f.snapshot, &f.principal, f.requested.group);
+        let super::pipeline::Bound { bound, unboundable } = self.bound_over(
+            &f.snapshot,
+            &frozen,
+            f.price,
+            &rows,
+            f.requested.captured.as_deref(),
+        );
+        if f.unboundable.is_none()
+            && let Some(reason) = unboundable
+        {
+            return Err(AppError::Admission(
+                crate::admission::AdmissionFailure::Unboundable(reason),
+            ));
+        }
+        Ok(Frozen {
+            req,
+            body: value,
+            frozen,
+            input: litellm_domain::ratelimit::InputTokens {
+                uncached: input,
+                cache_read: 0,
+            },
+            bound,
+            unboundable: f.unboundable,
+            ..f
+        })
+    }
+}

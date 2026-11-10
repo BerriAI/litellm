@@ -369,6 +369,10 @@ fn keys_parse_to_their_meters() {
             Meter::Feature(Feature::DbuTokenOut),
         ),
         (
+            "training_cost_per_token",
+            Meter::Feature(Feature::TrainingToken),
+        ),
+        (
             "file_search_cost_per_gb_per_day",
             Meter::Storage(StorageKind::FileSearch),
         ),

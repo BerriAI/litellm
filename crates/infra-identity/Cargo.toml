@@ -1,0 +1,42 @@
+[package]
+name = "litellm-infra-identity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+litellm-util.workspace = true
+litellm-ports.workspace = true
+litellm-infra-http.workspace = true
+argon2.workspace = true
+sha1.workspace = true
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+http.workspace = true
+url.workspace = true
+hex.workspace = true
+litellm-domain.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+moka.workspace = true
+base64.workspace = true
+sha2 = { workspace = true, features = ["oid"] }
+rsa.workspace = true
+p256.workspace = true
+p384.workspace = true
+ed25519-dalek.workspace = true
+bergshamra-dsig.workspace = true
+bergshamra-keys.workspace = true
+uppsala.workspace = true
+flate2.workspace = true
+pem-rfc7468.workspace = true
+x509-cert.workspace = true
+der.workspace = true

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys SET state = $2, block_reasons = $3, version = version + 1,\n                                 updated_at = now()\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bbd1af9c386f1e6487682660e6f55991a997a802cc96acce5b0b447c02f858fd"
+}

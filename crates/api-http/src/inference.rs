@@ -25,23 +25,27 @@ use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::inference::count_tokens::{CountTokens, Counted};
 use litellm_app::inference::models::ModelListing;
+use litellm_app::inference::utils::Utils;
 use litellm_app::inference::{
     CallEndpoint, CallPipeline, CallResponse, ChatEndpoint, CompletionsEndpoint,
-    EmbeddingsEndpoint, Inbound, MessagesEndpoint, PipelineServices, ResponseBody, ResponseHeaders,
+    EmbeddingsEndpoint, GenerateContentEndpoint, Inbound, MessagesEndpoint, PipelineServices,
+    ResponseBody, ResponseHeaders,
 };
 use litellm_app::ops::edge::{EventLogGate, EventLogVerdict, SharedStatus};
 use litellm_domain::ids::RequestId;
 use litellm_domain::usage::event::TraceRef;
+use litellm_protocol::utils::{CountMethod, TokenCounterResponse};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
-use crate::auth::credentials;
+use crate::auth::{credentials, is_websocket_upgrade, websocket_credentials};
 use crate::client_ip::{TrustedProxies, request_context};
 use crate::error::{ErrorProtocol, ratelimit_headers, render};
 use crate::ops::{DrainState, InFlightGuard, inference_health, json_response};
+use crate::realtime::{Realtime, RealtimeEdge};
 
 /// The body `event_logging` accepts, 1 MiB (design §8.23.13).
 pub const EVENT_LOGGING_MAX_BYTES: usize = 1_048_576;
@@ -56,7 +60,8 @@ const MODELS_PATH: &str = "/v1/models";
 const MODEL_PATH: &str = "/v1/models/{id}";
 const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 /// Headers the pipeline never receives: credentials, and the ids this module owns.
-const WITHHELD: [&str; 8] = [
+const WITHHELD: [&str; 9] = [
+    "x-goog-api-key",
     "authorization",
     "proxy-authorization",
     "x-api-key",
@@ -67,6 +72,15 @@ const WITHHELD: [&str; 8] = [
     TRACESTATE,
 ];
 
+/// The request headers the authentication methods read besides the credentials: those a trusted
+/// proxy sets to identify the caller, and those the custom authentication webhook may receive.
+/// Both come from the identity providers' configuration, which changes while the gateway runs.
+pub trait AuthHeaderNames: Send + Sync {
+    fn identity(&self) -> Vec<String>;
+
+    fn webhook(&self) -> Vec<String>;
+}
+
 /// What the HTTP edge needs besides the pipeline's services.
 pub struct Edge {
     pub models: Arc<dyn ModelListing>,
@@ -74,8 +88,8 @@ pub struct Edge {
     pub shared_status: Arc<SharedStatus>,
     pub drain: Arc<DrainState>,
     pub trusted_proxies: TrustedProxies,
-    /// Headers a trusted proxy may set to identify the caller (`[server.trusted_proxies]`).
-    pub identity_header_names: Vec<String>,
+    /// The headers the authentication methods read besides the credentials.
+    pub auth_headers: Arc<dyn AuthHeaderNames>,
     /// Largest accepted request body (32 MiB by default).
     pub max_body_bytes: usize,
     /// Longest a request body may stay silent before the read is abandoned (408).
@@ -91,6 +105,8 @@ pub struct Edge {
     /// The parent of every call's cancellation token: cancelled when the drain ran out of time, so
     /// the calls still running settle as cancelled instead of being left to lease recovery.
     pub shutdown: CancellationToken,
+    /// The WebSocket routes and realtime helpers (§8.18.3).
+    pub realtime: RealtimeEdge,
 }
 
 pub(crate) struct Http<A: ApiAuthentication> {
@@ -106,7 +122,11 @@ impl<A: ApiAuthentication + 'static> Http<A> {
         parts: &Parts,
         route: &str,
     ) -> Result<Arc<Principal>, AppError> {
-        let creds = credentials(&parts.headers)?;
+        let creds = if is_websocket_upgrade(&parts.headers) {
+            websocket_credentials(&parts.headers)?
+        } else {
+            credentials(&parts.headers)?
+        };
         let ctx = self.context(parts, route)?;
         Ok(self
             .svc
@@ -130,7 +150,8 @@ impl<A: ApiAuthentication + 'static> Http<A> {
             peer,
             &self.edge.trusted_proxies,
             route,
-            &self.edge.identity_header_names,
+            &self.edge.auth_headers.identity(),
+            &self.edge.auth_headers.webhook(),
         ))
     }
 }
@@ -140,6 +161,7 @@ pub fn router<A: ApiAuthentication + 'static>(
     services: Arc<PipelineServices<A>>,
     edge: Edge,
 ) -> Router {
+    let realtime = Arc::new(Realtime::new(&services, &edge.realtime));
     let http = Arc::new(Http {
         svc: services,
         edge,
@@ -208,45 +230,101 @@ pub fn router<A: ApiAuthentication + 'static>(
                 "/engines/{model}/embeddings",
             ),
         )
+        .route(GEMINI_PATH, post(gemini::<A>))
+        .route("/utils/model_info", get(utils_model_info::<A>))
+        .route(
+            "/utils/supported_openai_params",
+            get(utils_supported_params::<A>),
+        )
+        .route("/utils/token_counter", post(utils_token_counter::<A>))
+        .route(
+            "/utils/transform_request",
+            post(utils_transform_request::<A>),
+        )
         .route(MODELS_PATH, get(list_models::<A>))
         .route("/v1/models/{*id}", get(get_model::<A>))
         .route(EVENT_LOGGING_PATH, post(event_logging::<A>))
+        .merge(crate::responses::routes::<A>())
+        .merge(crate::files::routes::<A>())
+        .merge(crate::media::routes::<A>())
+        .merge(crate::jobs::routes::<A>())
+        .merge(crate::jobs::service_routes::<A>())
+        .merge(crate::jobs::run_routes::<A>())
+        .merge(crate::resources::routes::<A>())
+        .merge(crate::realtime::routes::<A>(realtime))
         .merge(inference_health::<A>())
         .merge(crate::session_summary::routes::<A>())
-        .with_state(http)
+        .with_state(Arc::clone(&http))
+        .layer(axum::middleware::from_fn_with_state(
+            http,
+            crate::passthrough::intercept::<A>,
+        ))
 }
 
 #[derive(Clone, Copy)]
 struct Route {
     pattern: &'static str,
     protocol: ErrorProtocol,
+    form: StreamForm,
 }
 
-fn call_route<E: CallEndpoint, A: ApiAuthentication + 'static>(
+/// How the frames of a streamed answer go to the client.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamForm {
+    /// Server-sent events, as the pipeline frames them.
+    Sse,
+    /// One JSON array whose elements are the events (Gemini's `streamGenerateContent` without
+    /// `alt=sse`).
+    JsonArray,
+}
+
+/// What a route's path says about the body: the model, and for Gemini whether it streams.
+struct PathBinding {
+    model: String,
+    stream: Option<bool>,
+}
+
+pub(crate) fn call_route<E: CallEndpoint, A: ApiAuthentication + 'static>(
     protocol: ErrorProtocol,
     pattern: &'static str,
 ) -> MethodRouter<Arc<Http<A>>> {
-    let route = Route { pattern, protocol };
+    let route = Route {
+        pattern,
+        protocol,
+        form: StreamForm::Sse,
+    };
     post(move |State(http): State<Arc<Http<A>>>, req: Request| {
         serve::<E, A>(http, req, route, None)
     })
 }
 
-fn alias_route<E: CallEndpoint, A: ApiAuthentication + 'static>(
+pub(crate) fn alias_route<E: CallEndpoint, A: ApiAuthentication + 'static>(
     protocol: ErrorProtocol,
     pattern: &'static str,
 ) -> MethodRouter<Arc<Http<A>>> {
-    let route = Route { pattern, protocol };
+    let route = Route {
+        pattern,
+        protocol,
+        form: StreamForm::Sse,
+    };
     post(
         move |State(http): State<Arc<Http<A>>>, Path(model): Path<String>, req: Request| {
-            serve::<E, A>(http, req, route, Some(model))
+            serve::<E, A>(
+                http,
+                req,
+                route,
+                Some(PathBinding {
+                    model,
+                    stream: None,
+                }),
+            )
         },
     )
 }
 
 /// The ids a client may send: its own request id (kept as a correlation field only) and the
 /// W3C trace context. A value that is not valid is ignored, never an error.
-pub(crate) struct ClientIds {
+struct ClientIds {
     client_request_id: Option<String>,
     traceparent: Option<String>,
     tracestate: Option<String>,
@@ -329,6 +407,10 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    pub(crate) fn request_id(&self) -> RequestId {
+        self.request_id
+    }
+
     fn begin<A: ApiAuthentication>(http: &Http<A>, headers: &HeaderMap) -> Entry {
         Entry {
             request_id: RequestId::from_ulid(http.svc.ids.ulid()),
@@ -345,6 +427,11 @@ impl Entry {
             traceparent = self.ids.traceparent.as_deref(),
             tracestate = self.ids.tracestate.as_deref(),
         )
+    }
+
+    /// The headers a pipeline receives for a request that arrived with `headers`.
+    pub(crate) fn forwarded_headers(&self, headers: &HeaderMap) -> Vec<(String, String)> {
+        forwarded(headers, &self.ids)
     }
 
     fn stamp(&self, mut response: Response) -> Response {
@@ -459,6 +546,44 @@ async fn read_chunks(
     Ok(kept.freeze())
 }
 
+/// The body of a management request under the edge's size limit and read timeouts.
+pub(crate) async fn read_managed_body<A: ApiAuthentication>(
+    http: &Http<A>,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Bytes, AppError> {
+    let limit = http.edge.max_body_bytes;
+    read_body(
+        body,
+        headers,
+        limit,
+        http.edge.body_idle_timeout,
+        http.edge.body_read_timeout,
+        true,
+    )
+    .await
+    .map_err(|error| body_failure(&error, limit))
+}
+
+/// The body of a passthrough request under the endpoint's own limit and the edge read timeouts.
+pub(crate) async fn read_limited_body<A: ApiAuthentication>(
+    http: &Http<A>,
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+) -> Result<Bytes, AppError> {
+    read_body(
+        body,
+        headers,
+        limit,
+        http.edge.body_idle_timeout,
+        http.edge.body_read_timeout,
+        true,
+    )
+    .await
+    .map_err(|error| body_failure(&error, limit))
+}
+
 fn body_failure(error: &BodyError, limit: usize) -> AppError {
     match error {
         BodyError::TooLarge => AppError::PayloadTooLarge { limit_bytes: limit },
@@ -469,25 +594,47 @@ fn body_failure(error: &BodyError, limit: usize) -> AppError {
     }
 }
 
-/// The body of an alias route with the model of its path: absent from the body it is added, a
-/// different one is a conflict. A body that is not a JSON object is left for the pipeline to
-/// refuse.
-fn with_path_model(raw: Bytes, model: &str) -> Result<Bytes, AppError> {
+/// The body of a route whose path names the model (and for Gemini whether the call streams):
+/// absent from the body it is added, a different one is a conflict. A body that is not a JSON
+/// object is left for the pipeline to refuse.
+fn with_path_binding(raw: Bytes, binding: &PathBinding) -> Result<Bytes, AppError> {
     let Ok(Value::Object(mut object)) = serde_json::from_slice::<Value>(&raw) else {
         return Ok(raw);
     };
+    let conflict = |field: &str| AppError::InvalidRequest {
+        reason: format!("`{field}` in the request body differs from the request path"),
+    };
+    let mut changed = false;
     match object.get("model") {
-        Some(Value::String(named)) if named == model => Ok(raw),
-        Some(_) => Err(AppError::InvalidRequest {
-            reason: "the model in the request body differs from the model in the path".to_owned(),
-        }),
+        Some(Value::String(named)) if *named == binding.model => {}
+        Some(_) => return Err(conflict("model")),
         None => {
-            object.insert("model".to_owned(), Value::String(model.to_owned()));
-            serde_json::to_vec(&object)
-                .map(Bytes::from)
-                .map_err(|_| AppError::Internal("request encoding"))
+            object.insert("model".to_owned(), Value::String(binding.model.clone()));
+            changed = true;
         }
     }
+    if let Some(stream) = binding.stream {
+        match object.get("stream") {
+            Some(Value::Bool(named)) if *named == stream => {}
+            Some(_) => return Err(conflict("stream")),
+            None => {
+                object.insert("stream".to_owned(), Value::Bool(stream));
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(raw);
+    }
+    serde_json::to_vec(&object)
+        .map(Bytes::from)
+        .map_err(|_| AppError::Internal("request encoding"))
+}
+
+pub(crate) fn api_version(parts: &Parts) -> Option<String> {
+    url::form_urlencoded::parse(parts.uri.query()?.as_bytes())
+        .find(|(name, _)| name == "api-version")
+        .map(|(_, value)| value.into_owned())
 }
 
 fn forwarded(headers: &HeaderMap, ids: &ClientIds) -> Vec<(String, String)> {
@@ -511,7 +658,7 @@ async fn serve<E: CallEndpoint, A: ApiAuthentication + 'static>(
     http: Arc<Http<A>>,
     req: Request,
     route: Route,
-    path_model: Option<String>,
+    path_model: Option<PathBinding>,
 ) -> Response {
     let (parts, body) = req.into_parts();
     traced(&http, &parts.headers, route.pattern, |entry| {
@@ -534,7 +681,7 @@ async fn arrive<A: ApiAuthentication + 'static>(
     http: &Http<A>,
     entry: &Entry,
     route: Route,
-    path_model: Option<String>,
+    path_model: Option<PathBinding>,
     parts: &Parts,
     body: Body,
 ) -> Result<Arrival, AppError> {
@@ -556,9 +703,9 @@ async fn arrive<A: ApiAuthentication + 'static>(
     )
     .await
     .map_err(|error| body_failure(&error, limit))?;
-    let raw = match path_model.as_deref() {
+    let raw = match path_model.as_ref() {
         None => raw,
-        Some(model) => with_path_model(raw, model)?,
+        Some(binding) => with_path_binding(raw, binding)?,
     };
     let cancel = http.edge.shutdown.child_token();
     let client_gone = cancel.clone().drop_guard();
@@ -567,6 +714,7 @@ async fn arrive<A: ApiAuthentication + 'static>(
             creds: Some(creds),
             ctx,
             headers: forwarded(&parts.headers, &entry.ids),
+            api_version: api_version(parts),
             body: raw,
             request_id: entry.request_id,
             trace: entry
@@ -584,7 +732,7 @@ async fn arrive<A: ApiAuthentication + 'static>(
 /// Runs `work` on the service's task tracker, apart from the request: a client that leaves
 /// drops the handler's future and cancels the call through its token, but the call itself still
 /// settles, and shutdown waits for it.
-async fn detached<T: Send + 'static>(
+pub(crate) async fn detached<T: Send + 'static>(
     tasks: &TaskTracker,
     work: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, AppError> {
@@ -598,7 +746,7 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
     http: &Arc<Http<A>>,
     entry: Arc<Entry>,
     route: Route,
-    path_model: Option<String>,
+    path_model: Option<PathBinding>,
     parts: &Parts,
     body: Body,
 ) -> Response {
@@ -620,9 +768,38 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
     .await;
     drop(client_gone.disarm());
     match finished {
-        Ok((Ok(response), in_flight)) => success::<E>(response, route.protocol, in_flight),
+        Ok((Ok(response), in_flight)) => {
+            success::<E>(response, route.protocol, route.form, in_flight)
+        }
         Ok((Err(error), _)) | Err(error) => fail(&error, route.protocol),
     }
+}
+
+/// Serves a call whose body a route already read to decide where it goes, under the entry that
+/// route opened.
+pub(crate) async fn serve_call<E: CallEndpoint, A: ApiAuthentication + 'static>(
+    http: &Arc<Http<A>>,
+    entry: Arc<Entry>,
+    protocol: ErrorProtocol,
+    pattern: &'static str,
+    parts: &Parts,
+    body: Body,
+) -> Response {
+    let route = Route {
+        pattern,
+        protocol,
+        form: StreamForm::Sse,
+    };
+    call::<E, A>(http, entry, route, None, parts, body).await
+}
+
+/// What a counting route counts.
+#[derive(Clone, Copy)]
+enum CountKind {
+    Messages,
+    ResponsesInput,
+    Gemini,
+    TokenCounter,
 }
 
 /// `POST /v1/messages/count_tokens`: counted in the request rate, never billed.
@@ -633,10 +810,35 @@ async fn count_tokens<A: ApiAuthentication + 'static>(
     let route = Route {
         pattern: COUNT_TOKENS_PATH,
         protocol: ErrorProtocol::Anthropic,
+        form: StreamForm::Sse,
     };
+    serve_count(http, req, route, CountKind::Messages, None).await
+}
+
+/// `POST /v1/responses/input_tokens`, counted like `count_tokens`.
+pub(crate) fn input_tokens_route<A: ApiAuthentication + 'static>(
+    pattern: &'static str,
+) -> MethodRouter<Arc<Http<A>>> {
+    let route = Route {
+        pattern,
+        protocol: ErrorProtocol::OpenAi,
+        form: StreamForm::Sse,
+    };
+    post(move |State(http): State<Arc<Http<A>>>, req: Request| {
+        serve_count(http, req, route, CountKind::ResponsesInput, None)
+    })
+}
+
+async fn serve_count<A: ApiAuthentication + 'static>(
+    http: Arc<Http<A>>,
+    req: Request,
+    route: Route,
+    kind: CountKind,
+    binding: Option<PathBinding>,
+) -> Response {
     let (parts, body) = req.into_parts();
     traced(&http, &parts.headers, route.pattern, |entry| {
-        count::<A>(&http, entry, route, &parts, body)
+        count::<A>(&http, entry, route, kind, binding, &parts, body)
     })
     .await
 }
@@ -645,6 +847,8 @@ async fn count<A: ApiAuthentication + 'static>(
     http: &Arc<Http<A>>,
     entry: Arc<Entry>,
     route: Route,
+    kind: CountKind,
+    binding: Option<PathBinding>,
     parts: &Parts,
     body: Body,
 ) -> Response {
@@ -652,14 +856,19 @@ async fn count<A: ApiAuthentication + 'static>(
         inbound,
         in_flight,
         client_gone,
-    } = match arrive(http, &entry, route, None, parts, body).await {
+    } = match arrive(http, &entry, route, binding, parts, body).await {
         Ok(arrival) => arrival,
         Err(error) => return fail(&error, route.protocol),
     };
     let counting = CountTokens::new(Arc::clone(&http.svc));
     let drain = Arc::clone(&http.edge.drain);
     let finished = detached(&http.svc.tasks, async move {
-        let result = counting.run(inbound).await;
+        let result = match kind {
+            CountKind::Messages => counting.run(inbound).await,
+            CountKind::ResponsesInput => counting.run_input(inbound).await,
+            CountKind::Gemini => counting.run_gemini(inbound).await,
+            CountKind::TokenCounter => counting.run_token_counter(inbound).await,
+        };
         drain.tally(result.as_ref().err());
         let _in_flight = in_flight;
         result
@@ -667,13 +876,33 @@ async fn count<A: ApiAuthentication + 'static>(
     .await;
     drop(client_gone.disarm());
     match finished {
-        Ok(Ok(counted)) => counted_response(&counted, route.protocol),
+        Ok(Ok(counted)) => counted_response(&counted, route.protocol, kind),
         Ok(Err(error)) | Err(error) => fail(&error, route.protocol),
     }
 }
 
-fn counted_response(counted: &Counted, protocol: ErrorProtocol) -> Response {
-    let Ok(bytes) = serde_json::to_vec(&counted.response) else {
+fn counted_response(counted: &Counted, protocol: ErrorProtocol, kind: CountKind) -> Response {
+    let encoded = match kind {
+        CountKind::Messages => serde_json::to_vec(&counted.response),
+        CountKind::ResponsesInput => serde_json::to_vec(&json!({
+            "object": "response.input_tokens",
+            "input_tokens": counted.response.input_tokens,
+        })),
+        CountKind::Gemini => {
+            serde_json::to_vec(&json!({ "totalTokens": counted.response.input_tokens }))
+        }
+        CountKind::TokenCounter => serde_json::to_vec(&TokenCounterResponse {
+            tokens: counted.response.input_tokens,
+            method: if counted.estimated {
+                CountMethod::Estimated
+            } else {
+                CountMethod::Exact
+            },
+            tokenizer: counted.tokenizer.unwrap_or_default().to_owned(),
+            extra: Default::default(),
+        }),
+    };
+    let Ok(bytes) = encoded else {
         return fail(&AppError::Internal("response encoding"), protocol);
     };
     let mut headers = ratelimit_headers(&counted.ratelimit);
@@ -693,6 +922,225 @@ fn set(headers: &mut HeaderMap, name: &'static str, value: &str) {
     if let Ok(value) = HeaderValue::from_str(value) {
         headers.insert(HeaderName::from_static(name), value);
     }
+}
+
+/// The event data of one SSE frame; comment frames (keepalives) carry none.
+fn frame_data(frame: &Bytes) -> Option<&[u8]> {
+    frame
+        .strip_prefix(b"data: ")
+        .map(|data| data.strip_suffix(b"\n\n").unwrap_or(data))
+}
+
+/// The events of an SSE stream as the elements of one JSON array.
+fn json_array(
+    frames: litellm_app::inference::ClientStream,
+) -> impl futures_util::Stream<Item = Bytes> {
+    let elements = frames
+        .scan(false, |seen, frame| {
+            let element = frame_data(&frame).map(|data| {
+                let separator: &[u8] = if *seen { b",\n" } else { b"" };
+                *seen = true;
+                Bytes::from([separator, data].concat())
+            });
+            std::future::ready(Some(element))
+        })
+        .filter_map(std::future::ready);
+    futures_util::stream::once(std::future::ready(Bytes::from_static(b"[")))
+        .chain(elements)
+        .chain(futures_util::stream::once(std::future::ready(
+            Bytes::from_static(b"]"),
+        )))
+}
+
+const GEMINI_PATH: &str = "/v1beta/models/{*spec}";
+
+/// `POST /v1beta/models/{model}:{generateContent | streamGenerateContent | countTokens}`.
+async fn gemini<A: ApiAuthentication + 'static>(
+    State(http): State<Arc<Http<A>>>,
+    Path(spec): Path<String>,
+    req: Request,
+) -> Response {
+    let sse = req.uri().query().is_some_and(|query| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .any(|(name, value)| name == "alt" && value == "sse")
+    });
+    let route = |form| Route {
+        pattern: GEMINI_PATH,
+        protocol: ErrorProtocol::Google,
+        form,
+    };
+    let Some((model, method)) = spec.rsplit_once(':').filter(|(model, _)| !model.is_empty()) else {
+        return fail(&AppError::NotFound, ErrorProtocol::Google);
+    };
+    let binding = |stream| PathBinding {
+        model: model.to_owned(),
+        stream,
+    };
+    match method {
+        "generateContent" => {
+            serve::<GenerateContentEndpoint, A>(
+                http,
+                req,
+                route(StreamForm::Sse),
+                Some(binding(Some(false))),
+            )
+            .await
+        }
+        "streamGenerateContent" => {
+            let form = if sse {
+                StreamForm::Sse
+            } else {
+                StreamForm::JsonArray
+            };
+            serve::<GenerateContentEndpoint, A>(http, req, route(form), Some(binding(Some(true))))
+                .await
+        }
+        "countTokens" => {
+            serve_count(
+                http,
+                req,
+                route(StreamForm::Sse),
+                CountKind::Gemini,
+                Some(binding(None)),
+            )
+            .await
+        }
+        _ => fail(&AppError::NotFound, ErrorProtocol::Google),
+    }
+}
+
+/// `POST /utils/token_counter`.
+async fn utils_token_counter<A: ApiAuthentication + 'static>(
+    State(http): State<Arc<Http<A>>>,
+    req: Request,
+) -> Response {
+    let route = Route {
+        pattern: "/utils/token_counter",
+        protocol: ErrorProtocol::OpenAi,
+        form: StreamForm::Sse,
+    };
+    serve_count(http, req, route, CountKind::TokenCounter, None).await
+}
+
+fn query_value(query: Option<&str>, name: &str) -> Option<String> {
+    query?
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.to_owned())
+}
+
+fn answered_json<T: serde::Serialize>(
+    answered: &litellm_app::inference::utils::Answered<T>,
+) -> Response {
+    let mut response = json_of(&answered.answer);
+    response
+        .headers_mut()
+        .extend(ratelimit_headers(&answered.ratelimit));
+    response
+}
+
+/// `GET /utils/supported_openai_params?model=`.
+async fn utils_supported_params<A: ApiAuthentication + 'static>(
+    State(http): State<Arc<Http<A>>>,
+    req: Request,
+) -> Response {
+    let route = Route {
+        pattern: "/utils/supported_openai_params",
+        protocol: ErrorProtocol::OpenAi,
+        form: StreamForm::Sse,
+    };
+    let (parts, body) = req.into_parts();
+    let (http_ref, parts_ref) = (&http, &parts);
+    traced(&http, &parts.headers, route.pattern, |entry| async move {
+        let (http, parts) = (http_ref, parts_ref);
+        let Arrival {
+            inbound,
+            in_flight: _in_flight,
+            client_gone,
+        } = match arrive(http, &entry, route, None, parts, body).await {
+            Ok(arrival) => arrival,
+            Err(error) => return fail(&error, route.protocol),
+        };
+        let Some(model) = query_value(parts.uri.query(), "model") else {
+            return fail(
+                &AppError::InvalidRequest {
+                    reason: "the `model` query parameter is required".to_owned(),
+                },
+                route.protocol,
+            );
+        };
+        let result = Utils::new(Arc::clone(&http.svc))
+            .supported_params(&inbound, &model)
+            .await;
+        drop(client_gone.disarm());
+        match result {
+            Ok(answered) => answered_json(&answered),
+            Err(error) => fail(&error, route.protocol),
+        }
+    })
+    .await
+}
+
+/// `POST /utils/transform_request`.
+async fn utils_transform_request<A: ApiAuthentication + 'static>(
+    State(http): State<Arc<Http<A>>>,
+    req: Request,
+) -> Response {
+    let route = Route {
+        pattern: "/utils/transform_request",
+        protocol: ErrorProtocol::OpenAi,
+        form: StreamForm::Sse,
+    };
+    let (parts, body) = req.into_parts();
+    let (http_ref, parts_ref) = (&http, &parts);
+    traced(&http, &parts.headers, route.pattern, |entry| async move {
+        let (http, parts) = (http_ref, parts_ref);
+        let Arrival {
+            inbound,
+            in_flight: _in_flight,
+            client_gone,
+        } = match arrive(http, &entry, route, None, parts, body).await {
+            Ok(arrival) => arrival,
+            Err(error) => return fail(&error, route.protocol),
+        };
+        let result = Utils::new(Arc::clone(&http.svc))
+            .transform_request(&inbound)
+            .await;
+        drop(client_gone.disarm());
+        match result {
+            Ok(answered) => answered_json(&answered),
+            Err(error) => fail(&error, route.protocol),
+        }
+    })
+    .await
+}
+
+/// `GET /utils/model_info[?model=]`: the model listing with its full information.
+async fn utils_model_info<A: ApiAuthentication + 'static>(
+    State(http): State<Arc<Http<A>>>,
+    req: Request,
+) -> Response {
+    let (parts, _) = req.into_parts();
+    traced(&http, &parts.headers, "/utils/model_info", |_| async {
+        let principal = match http.authenticate(&parts, "/utils/model_info").await {
+            Ok(principal) => principal,
+            Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+        };
+        match query_value(parts.uri.query(), "model") {
+            Some(id) => match http.edge.models.get(&principal, &id, true).await {
+                Ok(model) => json_of(&model),
+                Err(error) => fail(&error, ErrorProtocol::OpenAi),
+            },
+            None => match http.edge.models.list(&principal, true).await {
+                Ok(list) => json_of(&list),
+                Err(error) => fail(&error, ErrorProtocol::OpenAi),
+            },
+        }
+    })
+    .await
 }
 
 fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
@@ -730,9 +1178,10 @@ fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
 /// The response of a served call. A stream carries `in_flight` with it, so the instance counts
 /// the call as in flight until the client has the last frame or goes away. The handler does not
 /// cancel the call's token on return: the stream's settlement runs behind the response.
-fn success<E: CallEndpoint>(
+pub(crate) fn success<E: CallEndpoint>(
     response: CallResponse<E>,
     protocol: ErrorProtocol,
+    form: StreamForm,
     in_flight: InFlightGuard,
 ) -> Response {
     let Ok(status) = StatusCode::from_u16(response.status) else {
@@ -743,21 +1192,31 @@ fn success<E: CallEndpoint>(
     };
     let mut headers = gateway_headers(&response.headers);
     let body = match response.body {
-        ResponseBody::Complete(complete) => match serde_json::to_vec(&complete) {
-            Ok(bytes) => {
-                headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
+        ResponseBody::Complete(complete) => match E::raw_body(&complete) {
+            Some((content_type, bytes)) => {
+                let Ok(content_type) = HeaderValue::from_str(&content_type) else {
+                    return fail(&AppError::Internal("response encoding"), protocol);
+                };
+                headers.insert(header::CONTENT_TYPE, content_type);
                 Body::from(bytes)
             }
-            Err(_) => return fail(&AppError::Internal("response encoding"), protocol),
+            None => match serde_json::to_vec(&complete) {
+                Ok(bytes) => {
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    Body::from(bytes)
+                }
+                Err(_) => return fail(&AppError::Internal("response encoding"), protocol),
+            },
         },
         ResponseBody::Stream(frames) => {
-            headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/event-stream"),
-            );
+            let (content_type, frames) = match form {
+                StreamForm::Sse => ("text/event-stream", frames.boxed()),
+                StreamForm::JsonArray => ("application/json", json_array(frames).boxed()),
+            };
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
             headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
             Body::from_stream(frames.map(move |frame| {
                 let _held = &in_flight;

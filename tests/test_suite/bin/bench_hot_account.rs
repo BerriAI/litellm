@@ -790,6 +790,7 @@ fn admission(data: &Dataset, p: &Plan) -> Result<AdmissionBatch, String> {
     let (group, _) = data.groups.get(p.group).ok_or("model group out of range")?;
     let request = RequestId::from_ulid(Ulid::new());
     Ok(AdmissionBatch {
+        effects: Vec::new(),
         request_id: request,
         anchor: PeriodAnchor::Transaction,
         attribution: Attribution {
@@ -880,6 +881,7 @@ fn settlement(data: &Dataset, p: &Plan, op: OperationId) -> Result<SettleItem, S
             payload: sealed_body(data, p),
             ..EventMeta::default()
         },
+        free_quota: None,
     })
 }
 
@@ -911,6 +913,7 @@ async fn billed_request(
     .await;
     let item = settlement(data, p, op)?;
     repo.settle(SettlementBatch {
+        effects: Vec::new(),
         release: Vec::new(),
         lease: Some(dispatched.lease),
         items: vec![item],

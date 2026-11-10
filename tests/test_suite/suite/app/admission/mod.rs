@@ -15,7 +15,7 @@ use jiff::Timestamp;
 use litellm_app::UlidGen;
 use litellm_app::admission::backlog::{BacklogBlocked, BacklogConfig, BacklogGuard};
 use litellm_app::admission::degrade::LocalLimiter;
-use litellm_app::admission::{AdmissionFailure, RateLimitRejection};
+use litellm_app::admission::{AdmissionFailure, AdmissionShape, RateLimitRejection};
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::admission::priority::PtuShareExceeded;
 use litellm_domain::billing::{BillingEvent, SettlementBasis};
@@ -23,12 +23,15 @@ use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::meter::{Meter, OutputUnit, TokenKind};
 use litellm_domain::error::DomainError;
 use litellm_domain::ids::{DeploymentId, InstanceId, OperationId, OrgId, UserId};
+use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::{Enforce, LimitScope, RateLimits, ScopeKind};
 use litellm_domain::money::{Money, Quantity};
 use litellm_domain::usage::Usage;
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::ids::to_uuid;
-use litellm_ports::billing::{AdmitError, BillingError, BillingRepo, SettleItem, SettlementBatch};
+use litellm_ports::billing::{
+    AdmitError, BillingError, BillingRepo, EffectError, SettleItem, SettlementBatch,
+};
 use litellm_ports::end_users::EndUserError;
 use litellm_ports::jobs::JobError;
 use litellm_ports::limits::{AdmitOutcome, AdmitRequest, LimitKind, PriorityCheck, ScopeRequest};
@@ -99,6 +102,7 @@ async fn uncertain(l: &Ledger, tenant: FixtureIds, deployment: DeploymentId, n: 
         .collect();
     l.repo
         .settle(SettlementBatch {
+            effects: Vec::new(),
             release: Vec::new(),
             lease: Some(lease),
             items,
@@ -241,6 +245,7 @@ async fn contract_pause_blocks_only_hard_budget_admissions() {
         item.usage_detail = llm_detail(&l, d, usage);
         l.repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![item],
@@ -379,6 +384,14 @@ fn admit_errors_map_explicitly() {
                 current: 2,
             }),
             AdmissionFailure::LeaseLost,
+        ),
+        (
+            AdmitError::Effect(EffectError::ParentNotFound),
+            AdmissionFailure::PreviousResponseNotFound,
+        ),
+        (
+            AdmitError::Effect(EffectError::ParentNotCompleted),
+            AdmissionFailure::PreviousResponseNotCompleted,
         ),
     ];
     for (error, want) in cases {
@@ -772,6 +785,7 @@ async fn org_level_backlog_blocks_only_operations_without_deployment() {
             .collect();
         l.repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 lease: Some(lease),
                 items,
                 release: Vec::new(),
@@ -797,6 +811,112 @@ async fn org_level_backlog_blocks_only_operations_without_deployment() {
         assert_eq!(hour.len(), "YYYY-MM-DDTHH".len(), "{dedup}");
         stop.cancel();
         l.close().await;
+    })
+    .await;
+}
+
+/// `(dedup_key)` of every license alert of `alert_type`, oldest first.
+async fn license_alerts(pool: &PgPool, alert_type: &str) -> Vec<Option<String>> {
+    sqlx::query_scalar!(
+        "SELECT dedup_key FROM event_outbox
+         WHERE kind = 'license' AND metadata->>'alert_type' = $1 ORDER BY created_seq",
+        alert_type
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+fn shared_group_setup(licensed: bool) -> e2e::Setup {
+    e2e::Setup {
+        deployments: vec![(Some(600), Some(1)), (Some(400), Some(2))],
+        ptu_share: Some(Decimal::new(25, 2)),
+        licensed,
+        ..e2e::Setup::default()
+    }
+}
+
+/// A.3.3.1 D-P4 (plan Task 30): without `priority_reservation` the group runs on the fair share,
+/// so the default class is not held to its priority share, the skip is counted and alerted once
+/// per hour and group; with it the share is enforced as before (`e2e::
+/// ptu_and_priority_shares_are_enforced_by_admission` has the same data).
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn d_p4_unlicensed_priority_reservation_falls_back_to_fair_share() {
+    bounded(async {
+        let feature = FeatureId::PriorityReservation;
+        let s = e2e::Stack::open("adm_d_p4_unlicensed", shared_group_setup(false)).await;
+        let p = s.principal().await;
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(
+                s.service
+                    .admit(&p, AdmissionShape::CALL, s.plan_tokens(None, 150, 50))
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(s.licensing.counters().skipped_total(feature), 4);
+        let start = Instant::now();
+        let alerts = loop {
+            let alerts = license_alerts(&s.fx.h.pool, "license_feature_skipped").await;
+            if !alerts.is_empty() || start.elapsed() > Duration::from_secs(10) {
+                break alerts;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let alerts_after = license_alerts(&s.fx.h.pool, "license_feature_skipped").await;
+        assert_eq!(
+            alerts, alerts_after,
+            "one alert per feature and group and hour"
+        );
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert!(
+            alerts[0].as_deref().unwrap().starts_with(&format!(
+                "license_feature_skipped:priority_reservation:model_group:{}:",
+                s.group
+            )),
+            "{alerts:?}"
+        );
+        for t in held {
+            s.service.abandon(t).await;
+        }
+        s.close().await;
+
+        let s = e2e::Stack::open("adm_d_p4_licensed", shared_group_setup(true)).await;
+        let p = s.principal().await;
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(
+                s.service
+                    .admit(&p, AdmissionShape::CALL, s.plan_tokens(None, 150, 50))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan_tokens(None, 150, 50))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &failure,
+                AdmissionFailure::RateLimited(r) if r.kind == LimitKind::PriorityShare
+            ),
+            "{failure:?}"
+        );
+        assert_eq!(s.licensing.counters().skipped_total(feature), 0);
+        assert!(
+            license_alerts(&s.fx.h.pool, "license_feature_skipped")
+                .await
+                .is_empty()
+        );
+        for t in held {
+            s.service.abandon(t).await;
+        }
+        s.close().await;
     })
     .await;
 }

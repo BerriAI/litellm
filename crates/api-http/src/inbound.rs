@@ -9,12 +9,12 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
+use http::request::Parts;
 use http::{HeaderValue, Method, StatusCode, header};
 use http_body::{Frame, SizeHint};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower::ServiceExt;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
-use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::ops::{LIVE_PATH, READY_PATH};
 
@@ -23,6 +23,57 @@ use crate::ops::{LIVE_PATH, READY_PATH};
 pub enum Plane {
     DataPlane,
     Admin,
+}
+
+/// The requests whose body is bounded by the handler that reads it, so the inbound limit does not
+/// apply: uploads (the multipart parser counts the bytes as they arrive and refuses past its
+/// route's limit) and passthrough requests (the endpoint carries its own limit).
+#[derive(Clone)]
+pub struct BodyLimitExemption(Arc<dyn Fn(&Parts) -> bool + Send + Sync>);
+
+impl BodyLimitExemption {
+    /// Only multipart uploads are exempt.
+    pub fn uploads() -> BodyLimitExemption {
+        BodyLimitExemption::uploads_and(|_| false)
+    }
+
+    /// Multipart uploads and the requests `also` accepts.
+    pub fn uploads_and(
+        also: impl Fn(&Parts) -> bool + Send + Sync + 'static,
+    ) -> BodyLimitExemption {
+        BodyLimitExemption(Arc::new(move |parts| {
+            is_multipart_upload(parts) || also(parts)
+        }))
+    }
+
+    /// No request is exempt.
+    pub fn none() -> BodyLimitExemption {
+        BodyLimitExemption(Arc::new(|_| false))
+    }
+
+    fn applies(&self, parts: &Parts) -> bool {
+        (self.0)(parts)
+    }
+}
+
+impl std::fmt::Debug for BodyLimitExemption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BodyLimitExemption(..)")
+    }
+}
+
+fn is_multipart_upload(parts: &Parts) -> bool {
+    matches!(parts.method, Method::POST | Method::PUT)
+        && parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .trim_start()
+                    .get(.."multipart/form-data".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("multipart/form-data"))
+            })
 }
 
 /// Inbound limits and CORS origins.
@@ -35,6 +86,8 @@ pub struct InboundConfig {
     /// Allowed origins, already parsed by the caller (configuration loading rejects bad strings).
     pub data_plane_cors_origins: Vec<HeaderValue>,
     pub admin_cors_origins: Vec<HeaderValue>,
+    /// The requests the body limit leaves to their handler.
+    pub body_limit_exemption: BodyLimitExemption,
 }
 
 /// Wraps `router` with the concurrency limit, merges `health` (exempt from it), then applies the
@@ -43,12 +96,18 @@ pub struct InboundConfig {
 /// its response body has ended or been dropped.
 pub fn apply(router: Router, health: Router, cfg: &InboundConfig, plane: Plane) -> Router {
     let slots = Arc::new(Semaphore::new(cfg.max_concurrency));
-    let app = router
-        .layer(middleware::from_fn_with_state(slots, shed))
-        .merge(health.clone())
+    let limit = Arc::new(BodyLimit {
+        max_bytes: cfg.max_body_bytes,
+        exemption: cfg.body_limit_exemption.clone(),
+    });
+    // `health` goes first: merging two routers that both have the default fallback keeps the
+    // second one, and the fallback of `router` carries the passthrough interception.
+    let app = health
+        .clone()
+        .merge(router.layer(middleware::from_fn_with_state(slots, shed)))
         // The tower-http layer is the one authoritative body limit, not axum's 2 MiB default.
         .layer(DefaultBodyLimit::disable())
-        .layer(RequestBodyLimitLayer::new(cfg.max_body_bytes));
+        .layer(middleware::from_fn_with_state(limit, limit_body));
     let origins = match plane {
         Plane::DataPlane => &cfg.data_plane_cors_origins,
         Plane::Admin => &cfg.admin_cors_origins,
@@ -64,6 +123,40 @@ pub fn apply(router: Router, health: Router, cfg: &InboundConfig, plane: Plane) 
         )
     };
     app.layer(middleware::from_fn_with_state(health, probe_options))
+}
+
+struct BodyLimit {
+    max_bytes: usize,
+    exemption: BodyLimitExemption,
+}
+
+/// Bounds the body at `max_bytes`, refusing a declared length over it at once and the bytes that
+/// arrive past it, unless the request is exempt.
+async fn limit_body(State(limit): State<Arc<BodyLimit>>, req: Request, next: Next) -> Response {
+    let (parts, body) = req.into_parts();
+    if limit.exemption.applies(&parts) {
+        return next.run(Request::from_parts(parts, body)).await;
+    }
+    let declared = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
+    let bound = match declared {
+        Some(length) if length > limit.max_bytes => return payload_too_large(),
+        Some(length) => limit.max_bytes.min(length),
+        None => limit.max_bytes,
+    };
+    let bounded = Body::new(http_body_util::Limited::new(body, bound));
+    next.run(Request::from_parts(parts, bounded)).await
+}
+
+fn payload_too_large() -> Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "length limit exceeded",
+    )
+        .into_response()
 }
 
 /// The CORS layer answers every OPTIONS itself; the probe routes' OPTIONS must keep their own

@@ -78,7 +78,7 @@
 | R2 | §8.17.4 表 B 中 4 项 `enterprise/` 能力到 FeatureId 的归类（只按文件名与公开行为） | §17 | P6 入口 |
 | R3 | 冻结压测硬件、数据库 RTT、同步复制拓扑、负载模型与发布门槛（含 Session 合并事务时延、AsyncJob 轮询吞吐、outbox 单批 5000 行时延） | §10、§17 | P2 入口（计费事务实现前） |
 | R4 | `rmcp` 对 Redis 会话恢复的原型验证（在独立 scratch worktree 中，结论写 ADR） | §15、§8.10.5 | P7 入口 |
-| R5 | `samael` 维护状态评估与 xmlsec1 薄 FFI 备选结论 | §15、§8.21.4 | P6 入口 |
+| R5 | `samael` 维护状态评估与 xmlsec1 薄 FFI 备选结论（2026-11-03 由 `adr_034` 取代：SAML 验签改走纯 Rust `bergshamra`，原结论见 `adr_009`） | §15、§8.21.4 | P6 入口 |
 | R6 | 冻结离线回放验收的覆盖范围、偏差阈值与对比字段 | §13、§17 | P12 入口 |
 
 各 provider 家族的"费用上界与未知用量核对能力矩阵"按 §17 在对应适配器实现前确认，作为 P3（样板 15 个）与 P5（各家族）的入口条件，而不放在 R 轨。
@@ -145,6 +145,7 @@
 - **入口（执行期回写，P3 计划 D1、P-16）**：P3 核心退出（Part A 全部通过）；依赖录制的 P4 验收另需 P3 退出（Part B 在 `LITELLM_TEST_MODE=release` 通过）；R1 中 §8.18.0 的核实结论。P4 中不依赖录制的任务在核心退出后即可开工，P3 的 Part A 已冻结 provider 与桥接接口，P4 依赖的是这些接口而不是 P3 适配器的验收状态。
 - **退出**：§11 表中 Responses（缓存不同 ID、incomplete/failed、旧 id 404、ServiceAccount 续接、非创建者 404）、realtime 回合、background Responses、异步作业、托管资源、embeddings fan-out 行通过；A.2 的 Responses/Realtime、Google 原生、Images/Audio/Video/OCR、Files/Batches/Fine-tuning、vector stores、Assistants/Containers/Evals、utils、Passthrough 能力域验收（provider 覆盖由 P5 补全）。
 - **依赖**：P3（核心退出后，不依赖录制的任务即可开工，见入口）。
+- **执行期回写（P4 核心退出，控制方，2026-11-09）** **[设计方决定]**：P4 代码任务 1 至 28 已提交，任务 29 收尾。**核心退出**成立的范围：四种管道形态、Responses 状态与读写、background 与恢复、托管资源、作业框架与各作业族、passthrough 与其 WebSocket、服务端装配与关停、官方 SDK 的网关侧错误契约、`/utils/*` 三行已验收。**P4 退出（原义）未成立**：依赖真实上游字节的行与用例按 E-LIVE-1 保持"实现中"，缺变量时 skip 并写入 `skipped.tsv`；G3 完整混合负载脚本已写、本机无 `k6` 与 G3 环境未运行，不出结论。欠账清单见 `docs/superpowers/live-acceptance-register.md` 第 8 至 16 节。未做并待用户裁定：provider 内置 passthrough 通配路由、DEK crypto-shred 延迟任务、`FileCopier`、`gemini_count_tokens_builds_request` 的删除确认。WebSocket 子协议密钥认证已按用户 2026-11-09 的裁定实现（所有 WebSocket 路由，头部优先）。设计回写见设计 §8.18.10，ADR 见 `adr_037_p4_endpoint_families.md`。
 
 - **P0-R 转来（P4）**：视频等异步作业失败时的计费由 deployment 配置 `failed_job_billing = charged|free`（默认 `charged`，§8.18.3 D 表）决定——把该字段加入 deployment 配置 schema（§7.4）并在异步作业 finalize 中按它结算，用例覆盖两种取值。
 
@@ -161,13 +162,19 @@
 - **目标**：管理面登录与身份全链路、离线授权与 FeatureId 门控。
 - **覆盖**：§8.1（UI 登录、CSRF）、§8.11.1、§8.17.1–§8.17.15（§8.17.10 的求值纯函数已在 P0）、§8.21（除 §8.21.11）、§8.23.23、§6.2 的 §8.21.12 扩展、设计 ADR-030；在 §8.12 启动顺序中插入 `LicenseEvaluation`。
 - **入口**：P2 退出（可与 P3–P5 并行，但同一时刻只有一个编译）；R2、R5 完成。
+- **SAML 路线（2026-11-03，`adr_034` 取代 `adr_009`，P6 计划 E-T21-0）**：验签改走纯 Rust（`bergshamra-*` `=0.11.1` 加 `uppsala =0.12.0`，协议层在 `infra-identity` 自写），SAML 路径不依赖 libxml2、xmlsec1、OpenSSL 等任何系统 C 库，P6 不再有系统库安装前置；用户侧前置只剩 Keycloak 26.x + JDK 21。V1 不支持加密断言（EncryptedAssertion，已知缺口，设计附录 A.3.7 登记）。
+- **P6 Task 21 入口条件（`adr_034` 第五节）**：musl 与 aarch64-linux 构建（含无 C 编译器环境）、xmlsec1 交叉对比（CI 的仅测试用作业，xmlsec1 只存在于该作业容器）、ADFS SHA-384/512 样本、对其余候选库（`saml-rs`、`risaml`、`nornir-auth-saml`、`saml`）跑同一批攻击样本；任一项失败即停止 Task 21 并报告。
 - **退出**：§11 授权行（到期、宽限、吊销、时钟回拨、SCIM 争抢席位）、SAML 攻击样本与 SCIM 熔断行通过；A.2 SSO/SCIM/登录与 Onboarding 能力域、A.3.7、A.3.12 的门控部分验收。
 - **依赖**：P2。
-
+- **范围调整（执行期回写，P6 计划 D1、D24、D26、D28、D29）**：① P6 交付自有 HTTP 面，`/auth/v1/*`、`/onboarding/*`、`/scim/v2/*` 与 `/admin/v1` 下的授权与身份资源、`invitations`、`me`、`sessions`，并建立 `api-http::admin` 的公共骨架，P10 在该骨架上扩展，不另建（D1）。② FeatureId 写入矩阵只在 P6 拥有写入点的特性上验收，其余特性的写入点在所属阶段实现时必须经 `Gate::check_write`，运行时必须经 `Gate::runtime`；`custom_public_routes`、`request_callback_override`、`guardrail_*`、`auto_router`、`projects` 等的接线在各自阶段，P6 只交付注册表与 `Gate`（D24、D28）。③ §8.17.13 的 outbox 延迟投递列与投递 worker 归 P8（D26）。④ A.2-g24 的 `/sso/cli/start`、`/sso/cli/complete/{login_id}`、`/sso/cli/poll/{key_id}` 由 §8.10.12 授权服务器承接，归 P7（D29）。⑤ `me/playground-keys`、`me/provider-connections`、`me/mcp-servers` 归 P10，`oauth-clients` 与授权服务器端点归 P7。
+- **实现状态（Task 32 回写，Task 10 至 31 已验收）**：授权块（`infra-license`、`license-signer`、`LicenseRepo`、`app::license`、授权后台任务、limits 执行点）、身份块、公共面与管理面、server 接线与 `license_evaluation` 启动步骤已落地，设计回写见 §8.12、§8.16、§8.17、§8.21.14 与附录 A.2-g24、g25、g49、A.3.3.1 D-P4、A.3.7、A.3.12；ADR 为 `adr_033` 与 `adr_034`。
+- **live 验收（P6 计划 D31、E-LIVE-1）**：真实 IdP 与外部环境的验证按两层退出处理，欠账登记见下文"live 验收欠账登记"：Keycloak 26 加 JDK 21（OIDC、SAML、JWT、introspection、浏览器会话）、Okta 与 Entra 的 SCIM 真实录制（回放驱动与入库样本已交付，`<vendor>_recorded` 目录到位即追加回放）、Entra 组超额 Graph 回退、DNS TXT 真实域名认领、PKCS#11 token 签发、HIBP 外网。对应附录行保持"实现中"，阻塞 P12 对等门禁，不阻塞 P7 入口。
+- **P6 转出的未完成项（执行期回写）**：① 邀请创建路由（`POST /admin/v1/invitations`）在 P8 邮件通道就绪前不暴露，P8 把它改为 `Mounted`，同时落地邀请创建的每 actor 限流（放在 `Onboarding::invite` 用例内）与已登录且邮箱已验证的账户接受邀请的入口。② `AdminAuth` 构造请求上下文时没有身份头与 webhook 头名称，可信头与 webhook 认证只在推理路径生效，由 P6 Task 33 的审计与 P10 承接（设计 §8.21.14）。③ `scoped_ip_allowlist` 与 `key_route_acl` 的授权矩阵只有创建一个写入点，key 更新接口在 P10 落地时必须经 `Gate::check_write`。
 ### P7 MCP 网关与 sandbox-runner
 
 - **目标**：§8.10 能力对等清单全部落地。
 - **覆盖**：§8.10.1–§8.10.23、§8.21.11、§8.11.5、§6.2 的 §8.10.7 扩展、设计 ADR-014（stdio 部分）/019/038/039。
+- **P6 转来（执行期回写，P6 计划 D27、D29）**：P2 `DeferredEffect::OauthGrantsRevoked` 的执行（P6 只负责会话：禁用用户、角色变更、密码修改、IdP 移除均递增 `session_epoch`）；`/sso/cli/start`、`/sso/cli/complete/{login_id}`、`/sso/cli/poll/{key_id}` 三个旧路由由 §8.10.12 授权服务器承接；MCP idp token exchange 与 bridge token。
 - **入口**：P6 退出；P4 退出（tool bridge 依赖 Responses/Chat 管道）；R4 完成（`docs/adrs/adr_008_mcp_session_resumption_with_rmcp.md`：rmcp `=3.8.0`，自定义 `GatewaySessionManager` 包装 `LocalSessionManager` + Redis `SessionStore`/`EventStore` + axum 所有权层）。
 - **退出**：MCP 互操作矩阵（5 协议版本 × 3 传输）、多实例会话故障注入、有价格/无价格工具计费行通过；A.2 MCP 与 Tool 管理能力域验收。
 - **adr_008 后续测试（退出条目，全部通过前 §8.10.5 的方案保持 [设计方决定]）**：① 真实 Redis（单点与带 hash tag 的集群）上对 `RedisSessionStore`、`RedisEventStore`、`GatewaySessionManager` 重跑 S1–S8，S7 跨会话事件 id 被拒绝并返回错误（404 `foreign_session`，不是静默的空 200 流）、S8 以 GET/resume 流断言只剩一个流持有者（两个实例各自服务同一会话的 POST 是设计允许的，不算失败）；② 持有 GET 流与在途 POST 流的实例被 SIGKILL，客户端以 `Last-Event-ID` 连到其他实例，收到其后全部事件再接实时事件、无重复，`in_flight` 租约过期；③ SIGTERM 排空：持有者写 `retry` 后关闭，重连到他处并回放；④ 两实例并发恢复同一会话，CAS 后只有一个流持有者，输家流被 `revoke` 关闭；⑤ `Last-Event-ID` 超出回放窗口：补发整窗并先发一条 `warning`；⑥ elicitation 在实例 A 发起、客户端回应 POST 到实例 B：转交给 A，A 已不在时 404 并丢弃；⑦ `initialize` 时 Redis 不可用：请求失败且不返回会话 id；⑧ 2026-07-28 无状态 GET 携带他人 principal 的事件 id：被拒绝；⑨ 某实例上空闲 worker 被 `keep_alive` 关闭后同实例的下一请求：从 Redis 恢复且 `initialize` 副作用不重复；⑩ 回放时事件存储故障（分别在响应开始前与开始后注入 Redis 错误）：客户端收到 503，或收到一条显式错误事件后流关闭，绝不是空的 200 流（设计 §8.10.5）。rmcp 升级须重跑本组测试。
@@ -181,6 +188,7 @@
 - **conduct 契约测试（P0-R R1-b 转来，退出条目）**：conduct guardrail 以原生驱动实现 MCP JSON-RPC over HTTP（设计 §8.20.10），协议取自第三方 SDK `conduct-litellm-guard` 0.2.x 源码。钉 SDK 0.2.x，对其真实请求抓包，确认 wire 工具名（`guard_check_prompt` / `guard_check`）、请求头与纯文本判定信封语法，写成契约测试；抓包结论与设计不一致时先回写设计。契约测试同时覆盖判定信封的失败路径：未知判定词、缺 `result.content`、非 JSON 响应与 JSON-RPC `error` 一律按 `unreachable_fallback` 处理（默认 fail_closed → 503 `guardrail_unavailable`），断言其中没有任何一种被当作放行（P0-R 终审转来，设计 §8.20.10）。
 - **P0-R R1-b 转来的联调项**：agentops OTLP 主机（V1 `.cloud` 与 V2 `.ai` 不一致）以厂商文档为准确定预设默认值；adr_007 G6（outbox 排序器，目标 5,000 events/s）在本阶段排序器实现后首次实测。
 - **P3 转来（P8）**：指标 `litellm_deployment_state`（gauge，scrape 时读取路由健康）、`lgw_k8s_pods`、`lgw_k8s_dns_errors_total`（设计 §8.9、§8.14.1），随暴露 `/metrics` 端口的任务实现；`budget_alert` 与补价调整事件的 `usage` 导出；插件 `during_call` 每 attempt 重复触发的语义（设计 §8.6）。
+- **P6 转来（执行期回写，P6 计划 D26、E-T31-1、Task 32）**：① §8.17.13 的 `event_outbox.feature_id` 与 `deferred_unlicensed` 列和投递 worker 的延迟投递、容量淘汰与补投，投递 worker 领取事件时必须经 `Gate::runtime`；P6 的 `event_outbox` 只有 `kind` 取值 `license` 与 `identity`。② 邮件通道落地时把邀请创建路由由 `InvitationCreation::Withheld` 改为 `Mounted` 并换掉 fail closed 的 `WithheldDelivery`，同时实现邀请创建的每 actor 限流（放在 `Onboarding::invite` 内，两种传输共用）与已登录账户接受邀请的入口，并回写设计 §8.23.23 的限制说明。③ 授权与身份告警（`license_expiring`、`license_grace`、`license_over_limit`、`license_lapsed`、`license_clock_rollback`、`license_feature_blocked`、`license_feature_skipped`、`license_usage_drift`、`scim_change_guard_tripped`）的路由、静默与投递，以及 `litellm_license_*` 指标的 Prometheus 导出（P6 只有进程内计数）。
 - **依赖**：P4、P6。
 
 ### P9 平台功能与智能路由
@@ -202,6 +210,7 @@
   - key 编辑用例（修改 `allowed_tags`、`default_tags`、`end_user_sources`、`priority_class` 等）必须同事务 bump 组织 revision，使 Principal 缓存失效；
   - 来源 IP（经 §8.21.9 可信代理解析）接入 `bootstrap`、`authenticate`、`authenticate_admin`；
   - 组织默认 EndUser 策略的写入必须同事务递增 `organizations.version`，EndUser 删除必须同事务递减 `org_end_user_quota.used`。
+- **P6 转来（执行期回写，P6 计划 D1、D25、E-T31-1、Task 32）**：① 管理 API 在 P6 的 `api-http::admin` 骨架上扩展（`AdminAuth`、`Idempotency-Key`、`If-Match`、游标分页、统一错误信封），不另建；`utoipa` 派生在 P10 补（P6 的 handler 只用 serde 类型）；`me/playground-keys`、`me/provider-connections`、`me/mcp-servers` 在 P10。② model group `admission` 的管理写入经 `Gate::check_write`（D-P4 的写入侧，D25），key 更新接口落地时同样经 `Gate::check_write`（`scoped_ip_allowlist`、`key_route_acl` 的收窄、扩大、删除写入点）。③ `AdminAuth` 目前用 `public_context` 构造请求上下文，没有身份头与 webhook 头名称，P10 扩展管理面时必须把 `AuthHeaderNames` 接入 `AdminAuth`，或明确管理面不接受可信头与 webhook 认证并回写设计 §8.21.8。④ `POST /admin/v1/identity-providers/{id}/jwks/refresh` 只刷新受理请求的实例，P10 若要求跨实例即时刷新需要新增全局失效通道。
 - **入口**：P2–P9 用例层就绪。
 - **退出**：控制台 Playwright 端到端用例、请求日志洪泛/队列满/正文读取权限行通过；A.2 管理能力域、A.3.11 验收。
 - **依赖**：P2–P9。
@@ -228,13 +237,13 @@
 | 阶段 | ADR（设计 §14 编号） | 已写入的正式文件 |
 |---|---|---|
 | P0 | 003（日历周期 ID）、009（删除旧实现）、021（Usage 互不相交）、023（结算依据矩阵）、028（完整替换与零 Python） | 003 → `adr_002`、009 → `adr_003`、021 → `adr_004`、023 → `adr_005`、028 → `adr_006`（Phase 0 已写入） |
-| P0-R | —（无设计编号） | `adr_007`（性能门槛，P2 入口、P12 压测）、`adr_009`（SAML 库，P6 入口）、`adr_010`（离线回放，P12 入口）；另有设计 019 的实现方案 `adr_008`（见 P7 行） |
+| P0-R | —（无设计编号） | `adr_007`（性能门槛，P2 入口、P12 压测）、`adr_009`（SAML 库，P6 入口；2026-11-03 已被 `adr_034` 取代）、`adr_010`（离线回放，P12 入口）；另有设计 019 的实现方案 `adr_008`（见 P7 行） |
 | P1 | 006（DB 配置 + LISTEN/NOTIFY）、007（信封加密）、013（运行环境前提）、020（选主）、025（price_version）、026（范围化 revision） | 006 → `adr_011`、007 → `adr_012`、013 → `adr_013`、020 → `adr_014`、025 → `adr_015`、026 → `adr_016`（P1 Task 28 写入） |
 | P2 | 004（PG 唯一权威）、005（每 attempt 独立 operation）、010（资源归属）、012（意图先于调用）、027（fan-out part） | 004 → `adr_017`、005 → `adr_018`、010 → `adr_019`、012 → `adr_020`、027 → `adr_021`（P2 Task 24 写入）；另有无设计编号的 `adr_022`（G3 先以事务级驱动测量，修订 `adr_007` §6 G3 与 §7） |
 | P3 | 001（直接 async trait）、002（协议族 + 桥接）、008（编译期插件）、015（缓存与 Responses 分离）、016（单跳桥接）、017（候选选择顺序）、018（流式提交点）、024（连续性域）、036（请求级控制参数）、037（声明式 spec） | 001 → `adr_023`、002 → `adr_024`、008 → `adr_025`、015 → `adr_026`、016 → `adr_027`、017 → `adr_028`、018 → `adr_029`、024 → `adr_030`、036 → `adr_031`、037 → `adr_032`（P3 Task 45 写入） |
 | P4 | 011（Responses 网关自存）、022（item 去重）、033（四种管道形态）、034（附属 operation） | — |
 | P5 | 032（五个家族） | — |
-| P6 | 030（离线授权） | — |
+| P6 | 030（离线授权）；另有无设计编号的 SAML 纯 Rust 验签 ADR | 030 → `adr_033`（P6 Task 32 已写入）；`adr_034`（SAML 验签改走纯 Rust，取代 `adr_009`，2026-11-03 已写入）；两个编号的由来：按 P6 计划为 `adr_033`（P3 计划预留 `adr_023` 至 `adr_032`，SAML ADR 因此编号为 `adr_034`，与 P3 不冲突） |
 | P7 | 014（凭证绑定与 stdio）、019（MCP 会话）、038（sandbox-runner）、039（单一授权服务器） | 019 → `adr_008`（P0-R 已写入实现方案；P7 测试通过后去掉 [设计方决定]） |
 | P8 | 031（webhook + CEL 取代用户 Python）、035（单写者排序器） | — |
 | P10 | 040（请求日志尽力而为） | — |
@@ -242,7 +251,7 @@
 
 ## 后台任务归属（§8.16、附录 A.3.10）
 
-JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12 逐项核对：P1（实例心跳与心跳清理、KEK rewrap、目录刷新；分区预创建与清理按 D22 移到 P2）、P2（分区预创建与清理、billing 恢复（每实例本地循环，不经 JobScheduler 选主，P2 计划 D8）、billing 归档、幂等记录清理、key 生命周期、PTU 固定成本分摊）、P3（补价重算 `price_backfill`、模型发现、主动探活；**上游模型信息刷新推迟到 P5**，15 个样板 provider 没有声明 `remote_model_info` 者，P3 计划 D35、D37）、P4（Responses 清理、异步作业轮询、托管资源补偿、存储计量、延迟 crypto-shred）、P5（provider OAuth 令牌刷新）、P6（授权时钟、授权计数对账、域名认领验证）、P7（MCP 健康检查、上游发现重试、OAuth 记录清理）、P8（outbox 排序器、集成投递、event_log 保留、告警检测器、FinOps 导出、spend 捕获率核对）、P9（外部配置同步、router profile embedding、harness 回收、shadow eval 收尾、beta header 刷新）、P10（日志分区清理、组织级短保留、请求日志擦除、spend 导出、导出产物清理）。
+JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12 逐项核对：P1（实例心跳与心跳清理、KEK rewrap、目录刷新；分区预创建与清理按 D22 移到 P2）、P2（分区预创建与清理、billing 恢复（每实例本地循环，不经 JobScheduler 选主，P2 计划 D8）、billing 归档、幂等记录清理、key 生命周期、PTU 固定成本分摊）、P3（补价重算 `price_backfill`、模型发现、主动探活；**上游模型信息刷新推迟到 P5**，15 个样板 provider 没有声明 `remote_model_info` 者，P3 计划 D35、D37）、P4（Responses 清理、异步作业轮询、托管资源补偿、存储计量、延迟 crypto-shred）、P5（provider OAuth 令牌刷新）、P6（授权时钟 `license_clock_tick`、授权状态记录 `license_state_record`、授权计数对账 `license_usage_reconcile`、域名认领验证 `domain_claim_verify`，另有每实例本地循环 `license_evaluate`，已于 P6 Task 14、22、31 实现并接入 server）、P7（MCP 健康检查、上游发现重试、OAuth 记录清理）、P8（outbox 排序器、集成投递、event_log 保留、告警检测器、FinOps 导出、spend 捕获率核对）、P9（外部配置同步、router profile embedding、harness 回收、shadow eval 收尾、beta header 刷新）、P10（日志分区清理、组织级短保留、请求日志擦除、spend 导出、导出产物清理）。
 
 ## 跨阶段的资源与编译纪律
 
@@ -262,6 +271,7 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | Ollama + 模型 | P3 Task 32、33 起的 e2e 与真实流式用例（D39 对冲败者取消、部分用量结算、探活计费归属、模型发现） | 真实字节的成功路径与流式；`StubChat` 窄例外（E-T21-1）结论的真实回放复核 | 结算与流式控制流只被类型化桩验证 | 提供 Ollama 后跑 Task 32 全部 live 用例并把录制入库 |
 | provider 凭证 | P3 Task 34–44 | 15 个样板 provider 的录制与回放 | 同上 | 用户提供凭证后按 Task 33 流程录制（未在本次决定内，仍待用户提供） |
 | 真实 DNS 域名 | P6 Task 22 的两个 live 用例 | 真实 `TxtResolver` | 解析器超时与真实应答未测 | 提供可写 TXT 的测试域名与 `LITELLM_TEST_DNS_TXT_*` |
+| P4 的真实上游与 G3 | P4 Task 7、9、10、11、17、19、21、22、25、26、28 | Responses、Realtime、Files、Batches、微调、视频、媒体、assistants 族、Gemini 原生与 passthrough 对真实字节的验收；官方 SDK 的 Responses 全流程、文件与 batch 创建、Realtime 回合；G3 完整混合负载（`xtask/bench/g3_hot_account.js`，本机无 `k6`） | 适配器与计费只有单元与类型化桩验证，用量解析与线格式未对真实字节核对；`p4_exit.rs` 另有六个名字未写（验证欠账） | 提供各 provider 的凭证变量并在 `release` 模式通过 `e2e::p4_*_live`、`e2e::p4_sdk_live`、`e2e::p4_exit` 的 live 用例，用户在 adr_007 第 2 节环境运行 G3；清单见 live 登记第 8 至 16 节 |
 
 执行规则：① 依赖上述环境的任务正常实现，不得因环境缺失而停工或降低实现标准；② 其 live 用例必须真实编写（不得用模拟 IdP 或模拟上游替代，也不得删除），环境缺失时跳过；③ 每个这类任务的报告与评审必须列出被跳过的用例名；④ 评审对此类任务按"无 live 验证"加严：只靠静态推演与本地夹具的部分，必须有更多的负向用例与改坏验证；⑤ Task 45 / Task 32（P6）/ P12 回写时，把本表带入验收行（保持"实现中"）。
 
@@ -425,7 +435,7 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | §8.21.1 | 8.21.1 旧系统能力盘点（MIT 侧） | P6 | 旧能力盘点 |
 | §8.21.2 | 8.21.2 统一模型：IdentityProvider 与作用域 | P6 | IdentityProvider 与作用域 |
 | §8.21.3 | 8.21.3 配置的单一事实来源 | P6 | 配置单一来源 |
-| §8.21.4 | 8.21.4 浏览器 SSO：OIDC 与 SAML | P6 | OIDC 与 SAML（samael 评估在 P0-R） |
+| §8.21.4 | 8.21.4 浏览器 SSO：OIDC 与 SAML | P6 | OIDC 与 SAML（SAML 验签纯 Rust：`adr_034` 取代 P0-R 的 `adr_009`） |
 | §8.21.5 | 8.21.5 JIT 开户与组织归属 | P6 | JIT 开户、域名认领任务 |
 | §8.21.6 | 8.21.6 角色映射与上限 | P6 | 角色映射与上限 |
 | §8.21.7 | 8.21.7 SCIM v2 服务端（需 `scim` 授权） | P6 | SCIM v2 |
@@ -504,7 +514,7 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | §13 | 13. 一刀切上线 | P12 | 一刀切上线 |
 | §13.1 | 13.1 灾备 | P12（+P1） | P1：PG 持久性前提写入部署文档与 ready 判定；P12：灾备演练 |
 | §14 | 14. ADR 清单（实现阶段写入 `docs/adrs/`） | 跨阶段 | 每条 ADR 在其决定首次落地的阶段写入 `docs/adrs/`（见"ADR 归属"表） |
-| §15 | 15. 风险 | 跨阶段（P0-R） | 风险缓解随各阶段；"第一阶段"原型（rmcp、samael）在 P0-R |
+| §15 | 15. 风险 | 跨阶段（P0-R） | 风险缓解随各阶段；"第一阶段"原型（rmcp、SAML 库评估）在 P0-R，SAML 部分于 2026-11-03 由 adr_034 改写为纯 Rust 路线 |
 | §16 | 16. 设计 Review 记录（三轮） | 不产生任务 | 设计 Review 记录，供追溯 |
 | §16.1 | 16.1 原待定事项及其决定 | 跨阶段 | 9 项代决分别落在 —（#1，ROI 已于参考源退役，不适用）、P9（#2–#4）、P9（#5 内置 trace 浏览）、P11（#6 `lite` 别名）、P8（#7 key 外部存储）、P11（#8 semver）、P4（#9 conversation） |
 | §17 | 17. 留给实现者的事项 | P0-R | 留给实现者的事项：待核实事实、表 B 归类、性能门槛冻结、离线回放范围冻结；费用上界能力矩阵在对应适配器阶段入口确认 |

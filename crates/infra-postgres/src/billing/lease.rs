@@ -3,7 +3,9 @@
 //! statement; the recovery transition itself (`expire`) goes through the settlement engine.
 
 use litellm_domain::billing::{BillingOpState, SettlementContract};
-use litellm_domain::ids::{DeploymentId, InstanceId, OperationId, OrgId};
+use std::str::FromStr;
+
+use litellm_domain::ids::{DeploymentId, InstanceId, OperationId, OrgId, ResponseId};
 use litellm_ports::billing::{BacklogSnapshot, BillingError, ExpiredOp, Lease};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -107,7 +109,7 @@ pub(super) async fn claim_expired(
            FROM c
           WHERE o.id = c.id
          RETURNING o.id, o.state, o.settlement_contract, o.lease_generation, o.lease_owner,
-                   o.org_id, o.deployment_id",
+                   o.org_id, o.deployment_id, o.response_id",
         &states,
         i64::from(limit),
         retry_us
@@ -131,6 +133,18 @@ pub(super) async fn claim_expired(
                 lease_owner: row.lease_owner.map(|id| InstanceId::new(from_uuid(id))),
                 org: OrgId::new(from_uuid(row.org_id)),
                 deployment: row.deployment_id.map(|id| DeploymentId::new(from_uuid(id))),
+                response: row
+                    .response_id
+                    .as_deref()
+                    .map(|raw| {
+                        ResponseId::from_str(raw).map_err(|_| {
+                            persistence(DbError::Unreadable {
+                                column: "billing_operations.response_id",
+                                value: raw.to_owned(),
+                            })
+                        })
+                    })
+                    .transpose()?,
             })
         })
         .collect()

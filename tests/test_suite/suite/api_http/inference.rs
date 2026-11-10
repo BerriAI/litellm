@@ -21,8 +21,9 @@ use axum::http::{HeaderMap, Request, StatusCode, header};
 use futures_util::StreamExt;
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inbound::{InboundConfig, Plane, apply};
-use litellm_api_http::inference::{EVENT_LOGGING_MAX_BYTES, Edge, router};
+use litellm_api_http::inference::{AuthHeaderNames, EVENT_LOGGING_MAX_BYTES, Edge, router};
 use litellm_api_http::ops::DrainState;
+use litellm_api_http::realtime::RealtimeEdge;
 use litellm_app::SystemClock;
 use litellm_app::inference::models::Models;
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
@@ -31,6 +32,7 @@ use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::ids::{DeploymentId, RequestId};
 use litellm_domain::ratelimit::LimitCheck;
 use litellm_domain::router::UpstreamErrorClass;
+use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisLimiter, RedisMode};
 use litellm_ports::limits::{AuthFailureScope, RateLimiter};
@@ -51,6 +53,18 @@ use crate::support::bounded;
 
 const PRICED_MODEL: &str = "gpt-4o";
 const MAX_BODY: usize = 33_554_432;
+
+struct NoAuthHeaders;
+
+impl AuthHeaderNames for NoAuthHeaders {
+    fn identity(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn webhook(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)), 40_000);
 const CHAT: &str = "/v1/chat/completions";
 const MIB: usize = 1_048_576;
@@ -86,7 +100,7 @@ pub(super) fn edge(
             cidrs: Vec::new(),
             xff_hops: 1,
         },
-        identity_header_names: Vec::new(),
+        auth_headers: Arc::new(NoAuthHeaders),
         max_body_bytes: MAX_BODY,
         body_idle_timeout: Duration::from_secs(30),
         body_read_timeout: Duration::from_secs(120),
@@ -94,6 +108,7 @@ pub(super) fn edge(
         drain_token: drain_token.map(SecretValue::new),
         drain_timeout: shutdown_grace,
         shutdown: CancellationToken::new(),
+        realtime: RealtimeEdge::new(Arc::new(PgAuditSink::new(rig.pools()))),
     }
 }
 
@@ -149,6 +164,24 @@ impl Site {
             gate,
             shared,
         }
+    }
+
+    /// A router over the same services with `realtime` as the realtime edge.
+    pub(super) fn app_with_realtime(&self, realtime: RealtimeEdge) -> Router {
+        router(
+            self.rig.services(),
+            Edge {
+                realtime,
+                ..edge(
+                    &self.rig,
+                    Arc::clone(&self.gate),
+                    Arc::clone(&self.shared),
+                    DrainState::new(),
+                    None,
+                    Duration::from_secs(1),
+                )
+            },
+        )
     }
 
     /// Another router over the same services, with its own draining state.
@@ -640,6 +673,7 @@ async fn payload_limit_holds_behind_the_outer_body_limit() {
                 max_concurrency: 64,
                 data_plane_cors_origins: Vec::new(),
                 admin_cors_origins: Vec::new(),
+                body_limit_exemption: litellm_api_http::inbound::BodyLimitExemption::none(),
             },
             Plane::DataPlane,
         );
@@ -1069,6 +1103,53 @@ async fn the_shutdown_token_cancels_a_stream_in_flight() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         drop(frames);
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_api_version_query_and_the_beta_header_reach_the_provider_call() {
+    bounded(async {
+        let mut site = Site::open("http_client_headers", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        let key = site.key();
+        let messages = json!([{"role": "user", "content": "hi"}]);
+
+        let versioned = with_headers(
+            post_json(
+                "/openai/deployments/alpha/chat/completions?x=1&api-version=2024-10-21",
+                Some(key),
+                &json!({"messages": messages}),
+            ),
+            &[("anthropic-beta", "a-1")],
+        );
+        assert_eq!(send(&site.app, versioned).await.0, StatusCode::OK);
+        let plain = post_json(
+            "/openai/deployments/alpha/chat/completions",
+            Some(key),
+            &json!({"messages": messages}),
+        );
+        assert_eq!(send(&site.app, plain).await.0, StatusCode::OK);
+
+        let seen = site
+            .rig
+            .stub
+            .client_headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            seen,
+            vec![
+                litellm_ports::provider::ClientHeaders {
+                    api_version: Some("2024-10-21".to_owned()),
+                    anthropic_beta: Some("a-1".to_owned()),
+                },
+                litellm_ports::provider::ClientHeaders::default(),
+            ]
+        );
         site.close().await;
     })
     .await;

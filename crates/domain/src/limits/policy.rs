@@ -118,6 +118,9 @@ pub struct RateLimits {
     pub tpd: Option<u64>,
     pub enforce: Enforce,
     pub count_cache_read: bool,
+    /// Tokens the scope may have queued in batches at once (design §8.18.6.4); `None` is unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enqueued_tokens: Option<u64>,
 }
 
 /// The wire shape of `RateLimits` before validation.
@@ -134,6 +137,7 @@ struct RateLimitsShape {
     enforce: Enforce,
     #[serde(default)]
     count_cache_read: bool,
+    enqueued_tokens: Option<u64>,
 }
 
 impl TryFrom<RateLimitsShape> for RateLimits {
@@ -148,6 +152,7 @@ impl TryFrom<RateLimitsShape> for RateLimits {
             tpd: shape.tpd,
             enforce: shape.enforce,
             count_cache_read: shape.count_cache_read,
+            enqueued_tokens: shape.enqueued_tokens,
         };
         rates.validate()?;
         Ok(rates)
@@ -156,7 +161,12 @@ impl TryFrom<RateLimitsShape> for RateLimits {
 
 impl RateLimits {
     pub fn validate(&self) -> Result<(), LimitPolicyError> {
-        for (field, value) in [("rpm", self.rpm), ("tpm", self.tpm), ("tpd", self.tpd)] {
+        for (field, value) in [
+            ("rpm", self.rpm),
+            ("tpm", self.tpm),
+            ("tpd", self.tpd),
+            ("enqueued_tokens", self.enqueued_tokens),
+        ] {
             if value.is_some_and(|v| v > RATE_LIMIT_MAX) {
                 return Err(LimitPolicyError::RateTooLarge { field });
             }

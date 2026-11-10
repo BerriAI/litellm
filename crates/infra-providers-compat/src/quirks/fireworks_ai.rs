@@ -6,15 +6,24 @@
 //! spelled `any`, and a response format cannot be combined with tools, so its schema becomes one
 //! more tool.
 
+use http::HeaderMap;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_ports::provider::{FrozenBody, Protocol, ProtocolSet};
 use litellm_protocol::chat::{self, ToolChoice};
 use serde_json::{Map, Value};
 
 use super::{
-    CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamRequest, json_tool, without_strict,
+    ChunkAction, CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamChunk, UpstreamRequest,
+    UpstreamResponse, chat_chunk, context_window_class, json_tool, refuse_reserved_tool,
+    restore_json_tool, strip_fields, without_strict,
 };
 
 const ID: &str = "fireworks_ai";
+/// Server timings and prompt token ids Fireworks adds to a response (opt-in upstream, never
+/// something the gateway asked for on a tenant's behalf).
+const TOP_LEVEL_DEBUG: &[&str] = &["perf_metrics", "prompt_token_ids"];
+const CHOICE_DEBUG: &[&str] = &["raw_output", "token_ids"];
+const DELTA_DEBUG: &[&str] = &["internal_content"];
 const AZURE_FOUNDRY_PREFIX: &str = "FW-";
 const FIREROUTER: &str = "firerouter";
 const ROUTER_SHORT_NAMES: [&str; 3] = [FIREROUTER, "auto", "auto-instant"];
@@ -46,9 +55,17 @@ impl CompatQuirks for FireworksAi {
         let mut report = QuirkReport::default();
         let model = match &mut req.body {
             FrozenBody::Chat(body) => {
+                refuse_reserved_tool(ID, body.tools.as_deref())?;
                 match response_format_into_tools(body) {
                     Moved::Nothing => {}
-                    Moved::Tool => report.rewritten.push("response_format"),
+                    Moved::Tool => {
+                        report.rewritten.push("response_format");
+                        if body.stream == Some(true) {
+                            body.stream = Some(false);
+                            body.stream_options = None;
+                            report.rewritten.push("stream");
+                        }
+                    }
                     Moved::Dropped => {
                         report.rewritten.push("response_format");
                         report.lossy.push("response_format");
@@ -67,7 +84,12 @@ impl CompatQuirks for FireworksAi {
                 &mut body.model
             }
             FrozenBody::Completions(body) => &mut body.model,
-            FrozenBody::Embeddings(_) | FrozenBody::Messages(_) | FrozenBody::Responses(_) => {
+            FrozenBody::Embeddings(_)
+            | FrozenBody::Messages(_)
+            | FrozenBody::Responses(_)
+            | FrozenBody::GenerateContent(_)
+            | FrozenBody::Interactions(_)
+            | FrozenBody::Media(_) => {
                 return Ok(report);
             }
         };
@@ -77,6 +99,60 @@ impl CompatQuirks for FireworksAi {
             report.rewritten.push("model");
         }
         Ok(report)
+    }
+
+    fn rewrite_response(
+        &self,
+        _cx: &QuirkCx<'_>,
+        resp: &mut UpstreamResponse,
+    ) -> Result<QuirkReport, QuirkError> {
+        let mut report = QuirkReport::default();
+        let stripped = match resp {
+            UpstreamResponse::Chat(resp) => {
+                if restore_json_tool(resp) {
+                    report.rewritten.push("tool_calls");
+                }
+                resp.choices.iter_mut().fold(
+                    strip_fields(&mut resp.extra, TOP_LEVEL_DEBUG),
+                    |found, choice| strip_fields(&mut choice.extra, CHOICE_DEBUG) || found,
+                )
+            }
+            UpstreamResponse::Completions(resp) => resp.choices.iter_mut().fold(
+                strip_fields(&mut resp.extra, TOP_LEVEL_DEBUG),
+                |found, choice| strip_fields(&mut choice.extra, CHOICE_DEBUG) || found,
+            ),
+            _ => false,
+        };
+        if stripped {
+            report.rewritten.push("debug_fields");
+        }
+        Ok(report)
+    }
+
+    fn rewrite_chunk(
+        &self,
+        _cx: &QuirkCx<'_>,
+        chunk: &mut UpstreamChunk,
+    ) -> Result<ChunkAction, QuirkError> {
+        let Some(chunk) = chat_chunk(chunk) else {
+            return Ok(ChunkAction::Keep);
+        };
+        strip_fields(&mut chunk.extra, TOP_LEVEL_DEBUG);
+        for choice in &mut chunk.choices {
+            strip_fields(&mut choice.extra, CHOICE_DEBUG);
+            strip_fields(&mut choice.delta.extra, DELTA_DEBUG);
+        }
+        Ok(ChunkAction::Keep)
+    }
+
+    fn classify_error(
+        &self,
+        _cx: &QuirkCx<'_>,
+        status: u16,
+        _headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<UpstreamErrorClass> {
+        context_window_class(status, body)
     }
 }
 

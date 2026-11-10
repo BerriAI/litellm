@@ -39,9 +39,11 @@ async fn principal(rig: &Rig) -> Arc<Principal> {
         &RequestContext {
             peer: [127, 0, 0, 1].into(),
             client_ip: [127, 0, 0, 1].into(),
+            method: "GET".to_owned(),
             route: "/v1/models".to_owned(),
             trusted_peer: false,
             identity_headers: std::collections::BTreeMap::new(),
+            webhook_headers: std::collections::BTreeMap::new(),
         },
     )
     .await

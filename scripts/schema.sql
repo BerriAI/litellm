@@ -37,8 +37,11 @@ CREATE TABLE users (
   platform_role text CHECK (platform_role IN ('platform_admin','platform_viewer','billing_admin')),
   home_org_id uuid REFERENCES organizations (id), session_epoch bigint NOT NULL DEFAULT 0,
   password_hash text, password_changed_at timestamptz, managed_by_provider_id uuid,   -- P6；外键在身份块
+  platform_role_granted_by_provider_id uuid,   -- P6；外键在身份块；仅 IdP 角色同步授予的平台角色有值
+  display_name text CHECK (display_name IS NULL OR char_length(display_name) BETWEEN 1 AND 128),   -- P6 Task 24；SSO webhook 返回的显示名
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
-  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  CHECK (platform_role_granted_by_provider_id IS NULL OR platform_role IS NOT NULL)
 );
 CREATE UNIQUE INDEX users_email_live ON users (lower(email)) WHERE deleted_at IS NULL;
 CREATE TABLE projects (
@@ -157,6 +160,8 @@ CREATE TABLE credentials (
   ciphertext bytea NOT NULL, wrapped_dek bytea NOT NULL, kek_id text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  -- P5 Task 16：refresh token 轮换中途失败或 invalid_grant 之后失败关闭，直到重新授权
+  reauth_required boolean NOT NULL DEFAULT false,
   CHECK (owner_user_id IS NULL OR owner_org IS NOT NULL),
   CHECK (credential_kind <> 'workload_identity' OR owner_org IS NULL)
 );
@@ -205,6 +210,7 @@ CREATE TABLE audit_log (
   actor_id text NOT NULL, action text NOT NULL, target_kind text NOT NULL, target_id text NOT NULL, org_id uuid, details jsonb NOT NULL DEFAULT '{}'
 );
 CREATE INDEX audit_log_org_at ON audit_log (org_id, at);
+CREATE INDEX audit_log_at ON audit_log (at);   -- 授权高水位启动校验 max(at)（§8.17.7）
 -- bootstrap 状态（D29）：行不存在 = uninitialized
 CREATE TABLE bootstrap_state (id smallint PRIMARY KEY CHECK (id = 1), initialized_at timestamptz NOT NULL DEFAULT now(), initialized_by_user_id uuid NOT NULL REFERENCES users (id));
 CREATE TABLE team_deks (
@@ -212,6 +218,14 @@ CREATE TABLE team_deks (
   created_at timestamptz NOT NULL DEFAULT now(), version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
 );
 CREATE INDEX team_deks_kek ON team_deks (kek_id);
+-- 延迟效果（§6.1、§8.16）：与级联删除同一事务写入，由 leader 任务在前置条件满足后执行并置 completed_at
+CREATE TABLE deferred_effects (
+  kind text NOT NULL CHECK (kind IN ('dek_crypto_shred')),
+  team_id uuid NOT NULL REFERENCES teams (id),
+  created_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz,
+  PRIMARY KEY (kind, team_id)
+);
+CREATE INDEX deferred_effects_pending ON deferred_effects (kind, team_id) WHERE completed_at IS NULL;
 CREATE TABLE kek_state (
   id smallint PRIMARY KEY CHECK (id = 1), active_kek_id text NOT NULL, target_kek_id text,
   phase text NOT NULL DEFAULT 'idle' CHECK (phase IN ('idle','waiting_for_instances','rewrapping')),
@@ -235,6 +249,19 @@ CREATE TABLE catalog_provider_specs (
   catalog_version_id uuid NOT NULL REFERENCES catalog_versions (id), spec_id text NOT NULL,
   spec_hash text NOT NULL CHECK (spec_hash ~ '^[0-9a-f]{64}$'), content text NOT NULL,
   PRIMARY KEY (catalog_version_id, spec_id)
+);
+-- P5 Task 12：运行时追加 spec 的 attested 证明（§7.4.6），按 spec 内容 hash 一行
+CREATE TABLE provider_spec_attestations (
+  spec_id text NOT NULL, spec_hash bytea NOT NULL CHECK (octet_length(spec_hash) = 32),
+  attested_by uuid NOT NULL REFERENCES users (id), contract_evidence jsonb NOT NULL,
+  attested_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (spec_id, spec_hash)
+);
+-- P5 Task 4：免费额度计数（§6.4 search_free_requests、§8.23.9），只在结算事务内扣减
+CREATE TABLE free_quota_counters (
+  credential_id uuid NOT NULL REFERENCES credentials (id), shared_group text NOT NULL,
+  period_start timestamptz NOT NULL, used bigint NOT NULL CHECK (used >= 0),
+  PRIMARY KEY (credential_id, shared_group, period_start)
 );
 CREATE TABLE price_override_versions (
   revision bigint PRIMARY KEY CHECK (revision >= 0), content jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
@@ -391,6 +418,7 @@ CREATE TABLE spend_events (
   kind text NOT NULL DEFAULT 'usage' CHECK (kind IN ('usage','spend_adjustment')), adjusts_event_id uuid,
   requested_group_id uuid, served_group_id uuid, cache_hit boolean NOT NULL DEFAULT false,
   mock boolean NOT NULL DEFAULT false, routing_decision jsonb,
+  free_units bigint NOT NULL DEFAULT 0 CHECK (free_units >= 0),
   CHECK ((kind = 'spend_adjustment') = (adjusts_event_id IS NOT NULL)),
   PRIMARY KEY (event_at, event_id)
 ) PARTITION BY RANGE (event_at);
@@ -405,7 +433,7 @@ CREATE TABLE price_backfill_applied (
 );
 
 CREATE TABLE spend_rollups (
-  scope_type text NOT NULL CHECK (scope_type IN ('key','team','org','project','membership','end_user','tag')),
+  scope_type text NOT NULL CHECK (scope_type IN ('key','team','org','org_team','project','membership','end_user','tag')),   -- org_team 的 scope_id 是 `<org_id>:<team_id>`（两段 ULID），每个 operation 恰好一行，供 FOCUS 导出带出组织与团队两列
   scope_id text NOT NULL, period_type text NOT NULL CHECK (period_type IN ('day','month')), period_start date NOT NULL,
   resource_kind text NOT NULL, resource_id uuid NOT NULL, provider text NOT NULL,
   cost numeric NOT NULL DEFAULT 0, metered_only_cost numeric NOT NULL DEFAULT 0,
@@ -735,8 +763,9 @@ CREATE TABLE identity_providers (
 );
 CREATE UNIQUE INDEX identity_providers_owner_name ON identity_providers (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX identity_providers_jwt_iss_aud ON identity_providers (jwt_issuer, jwt_audience) WHERE kind = 'jwt' AND enabled AND deleted_at IS NULL;
--- users ↔ identity_providers 互相引用，三个 provider 列的外键只能在此补加
+-- users ↔ identity_providers 互相引用，四个 provider 列的外键只能在此补加
 ALTER TABLE users ADD FOREIGN KEY (managed_by_provider_id) REFERENCES identity_providers (id);
+ALTER TABLE users ADD FOREIGN KEY (platform_role_granted_by_provider_id) REFERENCES identity_providers (id);
 ALTER TABLE teams ADD FOREIGN KEY (managed_by_provider_id) REFERENCES identity_providers (id);
 ALTER TABLE memberships ADD FOREIGN KEY (granted_by_provider_id) REFERENCES identity_providers (id);
 CREATE TABLE idp_role_mappings (
@@ -799,11 +828,13 @@ CREATE TABLE jwt_key_mappings (
 CREATE TABLE platform_settings (id smallint PRIMARY KEY CHECK (id = 1), auth jsonb NOT NULL DEFAULT '{}', version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), updated_at timestamptz NOT NULL DEFAULT now());
 INSERT INTO platform_settings (id) VALUES (1);
 CREATE TABLE invitations (
-  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), team_id uuid REFERENCES teams (id), user_id uuid NOT NULL REFERENCES users (id),
+  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), team_id uuid REFERENCES teams (id),
+  email text NOT NULL CHECK (email = lower(email)),   -- P6 Task 27：邀请只带被邀请邮箱，不预建用户
   role text NOT NULL CHECK (role IN ('org_admin','team_admin','member','viewer')), token_sha256 bytea NOT NULL UNIQUE CHECK (octet_length(token_sha256) = 32),
   expires_at timestamptz NOT NULL, accepted_at timestamptz, revoked_at timestamptz, created_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id), CHECK ((role = 'org_admin') = (team_id IS NULL))
 );
+CREATE INDEX invitations_pending_email ON invitations (email) WHERE accepted_at IS NULL AND revoked_at IS NULL;   -- P6 Task 20：SSO 登录按邮箱查 pending 邀请
 
 -- Responses 状态存储（§8.15、§8.18.4.1；P4）。已删除与已过期由 deleted_at、expires_at 表达，不是 status 取值
 CREATE TABLE responses (
@@ -866,6 +897,7 @@ CREATE TABLE managed_resources (
   CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1)
 );
 CREATE INDEX managed_resources_parent ON managed_resources (parent_id) WHERE parent_id IS NOT NULL;
+CREATE UNIQUE INDEX managed_resources_vector_store_file ON managed_resources (parent_id, (metadata ->> 'file_id')) WHERE kind = 'vector_store_file' AND state IN ('creating','active');
 CREATE INDEX managed_resources_reconcile ON managed_resources (state, created_at) WHERE state IN ('creating','deleting','orphaned');
 CREATE INDEX managed_resources_expiry ON managed_resources (expires_at) WHERE state = 'active' AND expires_at IS NOT NULL;
 CREATE TABLE managed_resource_bindings (
@@ -895,10 +927,11 @@ CREATE TABLE async_jobs (
   CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
   CHECK (provider_job_ref IS NOT NULL OR state IN ('submitting','failed_to_submit'))
 );
-CREATE INDEX async_jobs_next_poll ON async_jobs (next_poll_at) WHERE state IN ('running','cancelling','finalizing');
+CREATE INDEX async_jobs_next_poll ON async_jobs (next_poll_at) WHERE state IN ('running','cancelling','finalizing','timed_out');
 CREATE TABLE enqueued_token_reservations (
-  operation_id uuid PRIMARY KEY, scope_kind text NOT NULL CHECK (scope_kind IN ('key','team')), scope_id text NOT NULL,
-  tokens bigint NOT NULL CHECK (tokens >= 0), created_at timestamptz NOT NULL DEFAULT now(), released_at timestamptz
+  operation_id uuid NOT NULL, scope_kind text NOT NULL CHECK (scope_kind IN ('key','team')), scope_id text NOT NULL,
+  tokens bigint NOT NULL CHECK (tokens >= 0), created_at timestamptz NOT NULL DEFAULT now(), released_at timestamptz,
+  PRIMARY KEY (operation_id, scope_kind, scope_id)
 );
 CREATE INDEX enqueued_token_reservations_open ON enqueued_token_reservations (scope_kind, scope_id) WHERE released_at IS NULL;
 -- batch 硬预算的数量上界（§8.18.6.4）：存数量不存金额

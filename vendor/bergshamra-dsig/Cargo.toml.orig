@@ -1,0 +1,53 @@
+[package]
+name = "bergshamra-dsig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "XML Digital Signatures for Bergshamra XML Security library"
+
+[features]
+default = ["rustcrypto", "legacy-algorithms", "post-quantum", "pkcs11"]
+rustcrypto = ["bergshamra-crypto/rustcrypto", "bergshamra-keys/rustcrypto", "bergshamra-transforms/rustcrypto", "kryptering/rustcrypto"]
+aws-lc = ["bergshamra-crypto/aws-lc", "bergshamra-keys/aws-lc", "bergshamra-transforms/aws-lc", "kryptering/aws-lc"]
+fips = ["aws-lc", "bergshamra-crypto/fips", "bergshamra-keys/fips", "bergshamra-transforms/fips", "kryptering/fips"]
+post-quantum = ["bergshamra-crypto/post-quantum", "bergshamra-keys/post-quantum", "bergshamra-transforms/post-quantum", "kryptering/post-quantum"]
+pkcs11 = ["bergshamra-crypto/pkcs11", "bergshamra-keys/pkcs11", "bergshamra-transforms/pkcs11", "kryptering/pkcs11"]
+# Propagate legacy-algorithm support to the X.509 cert-chain validation path.
+legacy-algorithms = ["bergshamra-crypto/legacy-algorithms", "bergshamra-keys/legacy-algorithms", "bergshamra-transforms/legacy-algorithms", "kryptering/legacy"]
+
+[dependencies]
+bergshamra-core.workspace = true
+bergshamra-xml.workspace = true
+bergshamra-transforms.workspace = true
+bergshamra-keys.workspace = true
+bergshamra-c14n.workspace = true
+bergshamra-crypto.workspace = true
+kryptering.workspace = true
+base64.workspace = true
+uppsala.workspace = true
+x509-cert.workspace = true
+der.workspace = true
+
+[dev-dependencies]
+bergshamra-c14n.workspace = true
+bergshamra-xml.workspace = true
+uppsala.workspace = true
+# criterion drives both performance harnesses (benches/dsig.rs and
+# benches/dsig_e2e.rs); rsa and rand exist solely for once-per-process
+# RSA-2048 key generation in dsig_e2e.
+criterion.workspace = true
+rsa.workspace = true
+rand.workspace = true
+
+# String API vs document-native API ("bridge win") at ~1 MB and ~20 MB.
+[[bench]]
+name = "dsig"
+harness = false
+
+# End-to-end sign/verify over the SAML-shaped fixture family, RSA and HMAC.
+[[bench]]
+name = "dsig_e2e"
+harness = false

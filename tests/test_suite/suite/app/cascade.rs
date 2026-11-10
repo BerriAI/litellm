@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use litellm_app::UlidGen;
 use litellm_app::admin::tenancy::Tenancy;
+use litellm_app::license::LicenseHandle;
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, DeploymentId, EventId, GrantId, MembershipId, ModelGroupId, OrgId,
@@ -33,13 +34,13 @@ use crate::support::bounded;
 
 /// Who owns a test key.
 #[derive(Debug, Clone, Copy)]
-enum Owner {
+pub(super) enum Owner {
     User(UserId),
     ServiceAccount(ServiceAccountId),
 }
 
 /// Inserts an issued `active` key of `team` (D35 issuance columns).
-async fn insert_key(pool: &PgPool, org: OrgId, team: TeamId, owner: Owner) -> ApiKeyId {
+pub(super) async fn insert_key(pool: &PgPool, org: OrgId, team: TeamId, owner: Owner) -> ApiKeyId {
     let id = Ulid::new();
     let (user, sa) = match owner {
         Owner::User(u) => (Some(to_uuid(u.ulid())), None),
@@ -226,7 +227,13 @@ async fn insert_credential(pool: &PgPool, owner: Option<OrgId>, name: &str) -> C
 
 /// Inserts a billing operation of `team` in `state` (terminal states get `terminal_at`, a
 /// dispatched one its lease, as the schema requires).
-async fn insert_op(pool: &PgPool, catalog: Uuid, org: OrgId, team: TeamId, state: &str) -> Uuid {
+pub(super) async fn insert_op(
+    pool: &PgPool,
+    catalog: Uuid,
+    org: OrgId,
+    team: TeamId,
+    state: &str,
+) -> Uuid {
     let id = to_uuid(Ulid::new());
     sqlx::query!(
         "INSERT INTO billing_operations
@@ -328,7 +335,7 @@ async fn own_tenancy(
         close_timeout: Duration::from_secs(30),
     };
     let pools = PgPools::connect(&cfg).await.unwrap();
-    let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen);
+    let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen, LicenseHandle::new().0);
     (pools, tenancy)
 }
 
@@ -1443,7 +1450,8 @@ async fn disable_user_refuses_a_stale_authorized_org_set() {
             actor_id: h.root.audit_id.clone(),
         };
         assert_eq!(
-            repo.disable_user(&audit, user, Some(&authorized)).await,
+            repo.disable_user(&audit, user, Some(&authorized), None)
+                .await,
             Err(TenancyError::Forbidden)
         );
         let status = sqlx::query_scalar!(
@@ -1457,7 +1465,7 @@ async fn disable_user_refuses_a_stale_authorized_org_set() {
         assert_eq!((h.revision(a).await, h.revision(b).await), (rev_a, rev_b));
         let current = BTreeSet::from([a, b]);
         assert!(
-            repo.disable_user(&audit, user, Some(&current))
+            repo.disable_user(&audit, user, Some(&current), None)
                 .await
                 .unwrap()
                 .is_some()

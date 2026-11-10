@@ -52,6 +52,7 @@ pub struct IntegrationsApi<A: ApiAuthentication, S> {
     pub admin: Arc<IntegrationAdmin<S>>,
     pub trusted_proxies: TrustedProxies,
     pub identity_header_names: Vec<String>,
+    pub webhook_header_names: Vec<String>,
 }
 
 /// Everything a handler works with once the caller is authenticated.
@@ -209,6 +210,7 @@ where
         &api.trusted_proxies,
         route,
         &api.identity_header_names,
+        &api.webhook_header_names,
     );
     api.auth
         .authenticate_admin(creds.as_ref(), &ctx)

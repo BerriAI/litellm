@@ -324,6 +324,7 @@ impl Site {
                 xff_hops: 1,
             },
             identity_header_names: Vec::new(),
+            webhook_header_names: Vec::new(),
         });
         Site {
             _db: db,

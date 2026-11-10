@@ -12,7 +12,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_app::SystemClock;
-use litellm_app::auth::{KeyAdmission, Principal};
+use litellm_app::auth::{KeyAdmission, KeyNetwork, Principal};
 use litellm_app::config::{ReloadConfig, Reloader, SnapshotHandle};
 use litellm_app::router::health::HealthView;
 use litellm_app::router::{AttemptOutcome, InFlight, RouteRequest, Router, RoutingControls};
@@ -520,6 +520,7 @@ impl World {
                 embeddings: None,
                 count_tokens: None,
                 models: None,
+                families: litellm_ports::provider::FamilyPorts::default(),
                 bound: Arc::new(Declared {
                     id,
                     native: protocols.iter().copied().collect(),
@@ -591,6 +592,7 @@ impl World {
                 active_catalog,
                 kek: self.kek.clone(),
                 overrides_revision: 0,
+                price_overrides: None,
             },
             orgs: BTreeMap::from([(self.org, org)]),
         };
@@ -621,9 +623,11 @@ impl World {
             team: self.team,
             project: self.project,
             user: None,
+            service_account: None,
             membership: None,
             scopes: BTreeSet::from([KeyScope::Inference]),
             key_admission: KeyAdmission::default(),
+            network: KeyNetwork::default(),
             facts: PrincipalFacts {
                 key: None,
                 project: None,
@@ -666,6 +670,7 @@ pub(crate) struct Ask {
     pub(crate) tags: Vec<String>,
     pub(crate) region: Option<String>,
     pub(crate) excluded: BTreeSet<DeploymentId>,
+    pub(crate) resources: litellm_app::resources::ResourceRefSet,
 }
 
 pub(crate) fn ask(group: ModelGroupId) -> Ask {
@@ -685,6 +690,7 @@ pub(crate) fn ask(group: ModelGroupId) -> Ask {
         tags: Vec::new(),
         region: None,
         excluded: BTreeSet::new(),
+        resources: litellm_app::resources::ResourceRefSet::default(),
     }
 }
 
@@ -706,6 +712,7 @@ impl Fx {
                 tags: ask.tags.clone(),
                 region: ask.region.clone(),
                 excluded: &ask.excluded,
+                resources: &ask.resources,
             })
             .await
     }

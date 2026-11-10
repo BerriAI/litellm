@@ -1,0 +1,316 @@
+//! What every management handler reads from its request (design §8.11): who calls, the
+//! idempotency key, the version precondition and the page.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use axum::body::{Body, to_bytes};
+use axum::extract::FromRequestParts;
+use axum::response::Response;
+use http::request::Parts;
+use http::{HeaderMap, Method, StatusCode};
+use litellm_app::admin::Actor;
+use litellm_app::auth::{AuthError, RequestContext};
+use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::identity::sessions::SessionFlows;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use super::error::AdminError;
+use crate::auth::credentials;
+use crate::auth_v1::csrf_header;
+use crate::session::{
+    PublicEdge, form_pairs, is_json, json_reply, only, public_context, read_cookies,
+};
+
+const BODY_LIMIT: usize = 1024 * 1024;
+const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+const IDEMPOTENCY_KEY_MAX: usize = 255;
+const DEFAULT_LIMIT: usize = 50;
+const MAX_LIMIT: usize = 200;
+
+/// The caller of a management request with the context it came in: its actor (the roles it holds
+/// now) and where the request came from.
+pub struct AdminCaller {
+    pub actor: Actor,
+    pub ctx: RequestContext,
+}
+
+/// Authenticates a management request: a key presented in a header (`Authorization: Bearer`, an
+/// API key header) is checked by the API authentication chain; without one, the session cookie
+/// is, and an unsafe method then also needs the CSRF token. A request with neither is
+/// unauthenticated.
+pub trait AdminAuthority: Clone + Send + Sync + 'static {
+    fn authenticate(
+        &self,
+        parts: &Parts,
+    ) -> impl Future<Output = Result<AdminCaller, AdminError>> + Send;
+}
+
+pub struct AdminAuth<A, S> {
+    authenticator: Arc<A>,
+    sessions: Arc<S>,
+    edge: PublicEdge,
+}
+
+impl<A, S> AdminAuth<A, S> {
+    pub fn new(authenticator: Arc<A>, sessions: Arc<S>, edge: PublicEdge) -> Self {
+        AdminAuth {
+            authenticator,
+            sessions,
+            edge,
+        }
+    }
+}
+
+impl<A, S> Clone for AdminAuth<A, S> {
+    fn clone(&self) -> Self {
+        AdminAuth {
+            authenticator: Arc::clone(&self.authenticator),
+            sessions: Arc::clone(&self.sessions),
+            edge: self.edge.clone(),
+        }
+    }
+}
+
+fn is_unsafe(method: &Method) -> bool {
+    !matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
+    )
+}
+
+impl<A, S> AdminAuthority for AdminAuth<A, S>
+where
+    A: ApiAuthentication + 'static,
+    S: SessionFlows,
+{
+    async fn authenticate(&self, parts: &Parts) -> Result<AdminCaller, AdminError> {
+        let ctx = public_context(parts, &self.edge, parts.uri.path())
+            .map_err(|_| AdminError::internal(&"the request carries no peer address"))?;
+        let actor = match credentials(&parts.headers)? {
+            Some(creds) => {
+                self.authenticator
+                    .authenticate_admin(Some(&creds), &ctx)
+                    .await?
+            }
+            None => {
+                let cookies = read_cookies(&parts.headers, &self.edge.cookies);
+                let session = cookies.session.ok_or(AuthError::Unauthenticated)?;
+                let header = csrf_header(&parts.headers);
+                self.sessions
+                    .authenticate(
+                        &session,
+                        header.as_ref(),
+                        cookies.csrf.as_ref(),
+                        is_unsafe(&parts.method),
+                        &ctx,
+                    )
+                    .await?
+            }
+        };
+        Ok(AdminCaller { actor, ctx })
+    }
+}
+
+/// The state of one group of management routes: the authentication and the service behind them.
+pub(crate) struct Group<Au, T> {
+    pub(crate) auth: Au,
+    pub(crate) service: Arc<T>,
+    pub(crate) edge: PublicEdge,
+}
+
+impl<Au: Clone, T> Clone for Group<Au, T> {
+    fn clone(&self) -> Self {
+        Group {
+            auth: self.auth.clone(),
+            service: Arc::clone(&self.service),
+            edge: self.edge.clone(),
+        }
+    }
+}
+
+/// A JSON request body of at most 1 MiB; a page's form cannot send `application/json`, so
+/// requiring it keeps a forged cross-site form from reaching a handler.
+pub(crate) async fn json_body<T: DeserializeOwned>(
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<T, AdminError> {
+    if !is_json(headers) {
+        return Err(AdminError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "the body must be application/json",
+        ));
+    }
+    let bytes = to_bytes(body, BODY_LIMIT).await.map_err(|_| {
+        AdminError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "the body is too large",
+        )
+    })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| AdminError::bad_request("the body is not a valid request"))
+}
+
+impl<Au, T> FromRequestParts<Group<Au, T>> for AdminCaller
+where
+    Au: AdminAuthority,
+    T: Send + Sync + 'static,
+{
+    type Rejection = AdminError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Group<Au, T>,
+    ) -> Result<AdminCaller, AdminError> {
+        state.auth.authenticate(parts).await
+    }
+}
+
+/// The `Idempotency-Key` header: absent, or exactly one value of 1 to 255 visible ASCII bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyKey(pub Option<String>);
+
+impl IdempotencyKey {
+    /// The key of a request that must carry one.
+    pub fn require(self) -> Result<String, AdminError> {
+        self.0.ok_or_else(|| {
+            AdminError::new(
+                StatusCode::BAD_REQUEST,
+                "idempotency_key_required",
+                "the `Idempotency-Key` header is required",
+            )
+        })
+    }
+}
+
+fn idempotency_key(headers: &HeaderMap) -> Result<IdempotencyKey, AdminError> {
+    let mut values = headers.get_all(IDEMPOTENCY_KEY_HEADER).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return match headers.contains_key(IDEMPOTENCY_KEY_HEADER) {
+            true => Err(AdminError::bad_request("`Idempotency-Key` was sent twice")),
+            false => Ok(IdempotencyKey(None)),
+        };
+    };
+    match value.to_str() {
+        Ok(text) if !text.is_empty() && text.len() <= IDEMPOTENCY_KEY_MAX => {
+            Ok(IdempotencyKey(Some(text.to_owned())))
+        }
+        _ => Err(AdminError::bad_request(
+            "`Idempotency-Key` must be 1 to 255 visible ASCII bytes",
+        )),
+    }
+}
+
+impl<St: Send + Sync> FromRequestParts<St> for IdempotencyKey {
+    type Rejection = AdminError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &St,
+    ) -> Result<IdempotencyKey, AdminError> {
+        idempotency_key(&parts.headers)
+    }
+}
+
+/// The `If-Match` header: the version of the resource the caller last read, as the number, quoted
+/// or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IfMatch(pub Option<u64>);
+
+impl IfMatch {
+    /// The version of a request that must carry one.
+    pub fn require(self) -> Result<u64, AdminError> {
+        self.0.ok_or_else(|| {
+            AdminError::new(
+                StatusCode::PRECONDITION_REQUIRED,
+                "precondition_required",
+                "the `If-Match` header is required",
+            )
+        })
+    }
+}
+
+fn if_match(headers: &HeaderMap) -> Result<IfMatch, AdminError> {
+    let mut values = headers.get_all(http::header::IF_MATCH).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return match headers.contains_key(http::header::IF_MATCH) {
+            true => Err(AdminError::bad_request("`If-Match` was sent twice")),
+            false => Ok(IfMatch(None)),
+        };
+    };
+    let text = value.to_str().unwrap_or("").trim();
+    let text = text.strip_prefix("W/").unwrap_or(text);
+    text.trim_matches('"')
+        .parse::<u64>()
+        .map(|version| IfMatch(Some(version)))
+        .map_err(|_| AdminError::bad_request("`If-Match` must be a version number"))
+}
+
+impl<St: Send + Sync> FromRequestParts<St> for IfMatch {
+    type Rejection = AdminError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &St) -> Result<IfMatch, AdminError> {
+        if_match(&parts.headers)
+    }
+}
+
+/// `?cursor=&limit=`: a page of at most `limit` items after the item `cursor` names. A list is
+/// ordered by id, so the cursor is the id of the last item of the previous page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub cursor: Option<String>,
+    pub limit: usize,
+}
+
+impl Page {
+    /// The page of `items` as a reply `{"items": [...], "next_cursor": ...}`.
+    pub fn reply<T>(
+        &self,
+        mut items: Vec<T>,
+        id: impl Fn(&T) -> String,
+        render: impl Fn(&T) -> Value,
+    ) -> Response {
+        items.sort_by_key(&id);
+        let mut rest: Vec<T> = match &self.cursor {
+            Some(cursor) => items
+                .into_iter()
+                .filter(|item| id(item) > *cursor)
+                .collect(),
+            None => items,
+        };
+        let more = rest.len() > self.limit;
+        rest.truncate(self.limit);
+        let next_cursor = if more { rest.last().map(&id) } else { None };
+        let body = json!({
+            "items": rest.iter().map(&render).collect::<Vec<_>>(),
+            "next_cursor": next_cursor,
+        });
+        json_reply(StatusCode::OK, &body)
+    }
+}
+
+fn page(parts: &Parts) -> Result<Page, AdminError> {
+    let pairs = form_pairs(parts.uri.query().unwrap_or("").as_bytes());
+    let limit = match only(&pairs, "limit") {
+        None => DEFAULT_LIMIT,
+        Some(text) => match text.parse::<usize>() {
+            Ok(limit) if limit >= 1 => limit.min(MAX_LIMIT),
+            _ => return Err(AdminError::bad_request("`limit` must be a positive number")),
+        },
+    };
+    Ok(Page {
+        cursor: only(&pairs, "cursor").map(str::to_owned),
+        limit,
+    })
+}
+
+impl<St: Send + Sync> FromRequestParts<St> for Page {
+    type Rejection = AdminError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &St) -> Result<Page, AdminError> {
+        page(parts)
+    }
+}

@@ -750,6 +750,7 @@ fn v3_scope_names_are_fixed() {
         (ScopeKind::AgentSession, "agent_session"),
         (ScopeKind::McpServer, "mcp_server"),
         (ScopeKind::ShadowEvalJob, "shadow_eval_job"),
+        (ScopeKind::EnqueuedTokens, "enqueued_tokens"),
     ] {
         assert_eq!(v3_scope_name(kind), name);
     }

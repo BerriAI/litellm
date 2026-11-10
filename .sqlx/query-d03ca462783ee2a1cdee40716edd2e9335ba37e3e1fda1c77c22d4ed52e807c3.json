@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE teams SET store_policy = '{\"mode\":\"force_false\"}'::jsonb, version = version + 1 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d03ca462783ee2a1cdee40716edd2e9335ba37e3e1fda1c77c22d4ed52e807c3"
+}

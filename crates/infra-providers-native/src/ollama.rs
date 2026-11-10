@@ -133,6 +133,7 @@ impl OllamaAdapter {
             embeddings: Some(Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
             count_tokens: None,
             models: Some(Arc::clone(&adapter) as Arc<dyn ModelListingProvider>),
+            families: litellm_ports::provider::FamilyPorts::default(),
             bound: adapter,
         }
     }
@@ -1490,6 +1491,13 @@ struct Tag {
 // ---------------------------------------------------------------------------------------------
 
 impl Provider for OllamaAdapter {
+    fn credentials_for(
+        &self,
+        key: &litellm_util::secret::SecretValue,
+    ) -> Option<litellm_ports::provider::ResolvedCredentials> {
+        Self::credentials_for(self, key)
+    }
+
     fn id(&self) -> ProviderId {
         ProviderId(PROVIDER_ID.to_owned())
     }
@@ -1574,7 +1582,11 @@ impl OllamaAdapter {
             FrozenBody::Embeddings(_) => return Ok(0),
             FrozenBody::Chat(body) => smaller(body.max_completion_tokens, body.max_tokens),
             FrozenBody::Completions(body) => body.max_tokens,
-            FrozenBody::Messages(_) | FrozenBody::Responses(_) => {
+            FrozenBody::Messages(_)
+            | FrozenBody::Responses(_)
+            | FrozenBody::GenerateContent(_)
+            | FrozenBody::Interactions(_)
+            | FrozenBody::Media(_) => {
                 return Err(fail("output_text", "protocol_not_served"));
             }
         };

@@ -1,0 +1,190 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,\n                  k.key_hash AS \"key_hash!\", k.state,\n                  k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,\n                  k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,\n                  r.logging_policy,\n                  k.bound_role, k.owner_user_id, k.owner_service_account_id,\n                  k.allowed_cidrs::text[] AS \"allowed_cidrs?\", k.allowed_routes AS \"allowed_routes?\",\n                  (extract(epoch from k.expires_at) * 1000000)::bigint AS \"expires_us\",\n                  (extract(epoch from k.grace_until) * 1000000)::bigint AS \"grace_us\",\n                  (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)\n                      AS \"scope_live!\",\n                  t.blocked AS \"team_blocked!\",\n                  u.status AS \"user_status?\", u.platform_role AS \"user_role?\",\n                  sa.status AS \"sa_status?\"\n             FROM api_keys k\n             JOIN api_keys r ON r.id = k.lineage_root_id\n             JOIN organizations o ON o.id = k.org_id\n             JOIN teams t ON t.id = k.team_id\n             LEFT JOIN projects p ON p.id = k.project_id\n             LEFT JOIN users u ON u.id = k.owner_user_id AND u.deleted_at IS NULL\n             LEFT JOIN service_accounts sa\n                    ON sa.id = k.owner_service_account_id AND sa.deleted_at IS NULL\n            WHERE k.key_hash = $1 AND k.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "lineage_root_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "project_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "key_hash!",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 6,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "block_reasons",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 8,
+        "name": "scopes",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 9,
+        "name": "allowed_models",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 10,
+        "name": "allowed_tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 11,
+        "name": "default_tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 12,
+        "name": "end_user_sources",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 13,
+        "name": "priority_class",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 14,
+        "name": "limit_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 15,
+        "name": "limit_version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 16,
+        "name": "logging_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 17,
+        "name": "bound_role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 18,
+        "name": "owner_user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 19,
+        "name": "owner_service_account_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 20,
+        "name": "allowed_cidrs?",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 21,
+        "name": "allowed_routes?",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 22,
+        "name": "expires_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 23,
+        "name": "grace_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 24,
+        "name": "scope_live!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 25,
+        "name": "team_blocked!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 26,
+        "name": "user_status?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 27,
+        "name": "user_role?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 28,
+        "name": "sa_status?",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      null,
+      true,
+      null,
+      null,
+      null,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "9e8dfa24a3b60c4cc20ff744d8e0ae9ba9f1c7344ae3fed5e8a124f093ee5799"
+}

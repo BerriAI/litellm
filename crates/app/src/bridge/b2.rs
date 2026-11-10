@@ -1,11 +1,17 @@
 //! B2: chat → responses (§7.5.3).
 
+use futures_util::Stream;
 use litellm_protocol::{Extra, chat, responses};
 use serde_json::{Value, json};
 
 use super::{
-    BridgeCx, BridgeError, LossyReport, Recorder, SchemaFormat, b1::other_field, gated_effort,
-    malformed, to_raw,
+    BridgeCx, BridgeError, LossyReport, Recorder, SchemaFormat,
+    b1::{ChatWriter, chat_response, other_field},
+    b7::{
+        ReplyCx, ResponseError, ResponsesReader, StreamFault, Streamed, drive,
+        reply_from_responses, respond,
+    },
+    from_value, gated_effort, malformed, to_raw,
 };
 
 /// The `include` value that asks Responses for output-text logprobs.
@@ -109,7 +115,11 @@ fn items(
 ) -> Result<Vec<responses::Item>, BridgeError> {
     let mut items = Vec::new();
     for message in source {
-        rec.unknown("messages", &message.extra, &[])?;
+        let replayable: &[&str] = match message.role.as_str() {
+            "assistant" => &["reasoning_items"],
+            _ => &[],
+        };
+        rec.unknown("messages", &message.extra, replayable)?;
         if message.name.is_some() {
             rec.lossy("messages.name");
         }
@@ -127,7 +137,7 @@ fn items(
                 };
                 items.push(message_item(&message.role, &content)?);
             }
-            "assistant" => assistant(message, rec, &mut items)?,
+            "assistant" => assistant(message, cx, rec, &mut items)?,
             "tool" => {
                 rec.mapped("messages.tool");
                 items.push(function_call_output(message, cx, rec)?);
@@ -233,9 +243,11 @@ fn part_name(part: &chat::ContentPart) -> String {
 
 fn assistant(
     message: &chat::Message,
+    cx: &BridgeCx<'_>,
     rec: &mut Recorder,
     items: &mut Vec<responses::Item>,
 ) -> Result<(), BridgeError> {
+    items.extend(replayed_reasoning(message, cx, rec)?);
     if message
         .thinking_blocks
         .as_ref()
@@ -448,4 +460,71 @@ pub(super) fn text_format(format: &SchemaFormat) -> Result<Value, BridgeError> {
         converted.insert("strict".to_owned(), Value::from(strict));
     }
     Ok(Value::Object(converted))
+}
+
+/// A Responses response as the chat completion the client asked for (§7.5.3 B2, response rows):
+/// function calls keep their `call_id` (the item's own `fc_` id is the upstream's and stays out),
+/// reasoning text becomes `reasoning_content`, and `encrypted_content` is returned in the
+/// `reasoning_items` extension for the continuity wrapper to seal (§8.15).
+pub fn response(
+    dst: responses::Response,
+    cx: &ReplyCx<'_>,
+) -> Result<(chat::Response, LossyReport), ResponseError> {
+    respond(dst, cx, reply_from_responses, chat_response)
+}
+
+/// A Responses stream as chat chunks (§7.5.3 B2). A fault ends the stream with `Err` after the
+/// lossy report; the caller writes the client's in-band error from its fixed text.
+pub fn stream<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+) -> impl Stream<Item = Result<Streamed<chat::Chunk>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<responses::StreamEvent, StreamFault>>,
+{
+    drive(
+        dst,
+        ResponsesReader::new(cx.ids),
+        ChatWriter::new(cx.created),
+        cx.bridge.unsupported,
+    )
+}
+
+/// Reasoning items a B2 response returned in `reasoning_items`: replayed only to the provider
+/// family that issued their `encrypted_content`, stripped (Lossy) elsewhere.
+fn replayed_reasoning(
+    message: &chat::Message,
+    cx: &BridgeCx<'_>,
+    rec: &mut Recorder,
+) -> Result<Vec<responses::Item>, BridgeError> {
+    let Some(value) = message.extra.get("reasoning_items") else {
+        return Ok(Vec::new());
+    };
+    if !cx.same_provider_family {
+        rec.lossy("reasoning_items");
+        return Ok(Vec::new());
+    }
+    let entries: Vec<Value> = from_value(value, "reasoning_items")?;
+    rec.mapped("reasoning_items");
+    entries
+        .iter()
+        .map(|entry| {
+            let encrypted = entry
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| malformed("reasoning_items"))?;
+            let summary = entry
+                .get("summary")
+                .map(|summary| to_raw(summary, "reasoning_items"))
+                .transpose()?;
+            Ok(responses::Item::Reasoning(responses::Reasoning {
+                id: entry.get("id").and_then(Value::as_str).map(str::to_owned),
+                status: None,
+                summary,
+                content: None,
+                encrypted_content: Some(encrypted.to_owned()),
+                extra: Extra::new(),
+            }))
+        })
+        .collect()
 }

@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use jiff::{SignedDuration, Timestamp};
-use litellm_app::admin::keys::{KeyRequest, Keys, OwnerRef};
+use litellm_app::admin::keys::{KeyRequest, KeyStores, Keys, OwnerRef};
 use litellm_app::admin::tenancy::Tenancy;
+use litellm_app::license::{Gate, GateCounters, LicenseHandle};
 use litellm_app::{OsSecretRng, UlidGen};
 use litellm_domain::authz::{Caller, KeyScope, Role, RoleScope, Subject, membership_coverage};
 use litellm_domain::ids::{
@@ -22,6 +23,7 @@ use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::jobs::PgJobLock;
 use litellm_infra_postgres::keys::PgKeyRepo;
+use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_ports::clock::Clock;
@@ -68,18 +70,33 @@ impl Clock for TestClock {
     }
 }
 
-pub(super) type TestKeys =
-    Keys<PgKeyRepo, PgIdempotencyRepo, PgTenancyRepo, OsSecretRng, TestClock, UlidGen>;
+pub(super) type TestKeys = Keys<
+    PgKeyRepo,
+    PgIdempotencyRepo,
+    PgTenancyRepo,
+    OsSecretRng,
+    TestClock,
+    UlidGen,
+    PgLicenseRepo,
+>;
 
 fn keys_over(pools: &PgPools, clock: &TestClock) -> TestKeys {
     Keys::new(
-        PgKeyRepo::new(pools),
-        PgIdempotencyRepo::new(pools),
-        PgTenancyRepo::new(pools),
+        KeyStores {
+            repo: PgKeyRepo::new(pools),
+            idempotency: PgIdempotencyRepo::new(pools),
+            tenancy: PgTenancyRepo::new(pools),
+        },
         OsSecretRng,
         clock.clone(),
         UlidGen,
         RotationPolicy::default(),
+        Gate::new(
+            LicenseHandle::new().0,
+            PgLicenseRepo::new(pools, Arc::new(UlidGen)),
+            UlidGen,
+            Arc::new(GateCounters::default()),
+        ),
     )
 }
 
@@ -134,6 +151,8 @@ pub(super) fn request(team: TeamId, owner: OwnerRef) -> KeyRequest {
         limit_policy: None,
         expires_at: None,
         rotation_interval: None,
+        allowed_cidrs: None,
+        allowed_routes: None,
     }
 }
 
@@ -1166,7 +1185,7 @@ async fn issuing_racing_a_team_deletion_never_leaves_a_live_key() {
         let fx = fixture("keys_race_team_delete").await;
         let pools = own_pools(&fx, 2, false).await;
         let keys = keys_over(&pools, &fx.clock);
-        let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen);
+        let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen, LicenseHandle::new().0);
 
         // Pin the interleaving: the issue holds the team `FOR KEY SHARE` and waits on the owner
         // row; the deletion then waits on the team; only then does the owner row come free.
@@ -1680,7 +1699,7 @@ async fn lineage_limit_writes_serialize_on_the_root() {
         .await
         .unwrap();
         let pools = own_pools(&fx, 2, false).await;
-        let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen);
+        let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen, LicenseHandle::new().0);
         let root = &fx.h.root;
         let first =
             tenancy.set_limit_policy(root, LimitTarget::Key(k0), Some(key_budget("0.50")), 1);

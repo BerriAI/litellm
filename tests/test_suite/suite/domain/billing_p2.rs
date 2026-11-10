@@ -139,11 +139,30 @@ fn role_names_match_serde() {
         PartialReason::ClientCancelled,
         PartialReason::StreamInterrupted,
         PartialReason::PluginAborted,
+        PartialReason::HedgeLost,
+        PartialReason::ProbeFailed,
     ] {
         assert_eq!(r.name(), json_str(&r));
         assert_eq!(PartialReason::from_str(r.name()), Ok(r));
     }
+    assert_eq!(PartialReason::ProbeFailed.name(), "probe_failed");
+    assert_eq!(
+        PartialReason::from_str("probe_failed"),
+        Ok(PartialReason::ProbeFailed)
+    );
     bogus::<PartialReason>();
+
+    for b in [
+        SettlementBasis::Authoritative,
+        SettlementBasis::ProvenZero,
+        SettlementBasis::ContractEstimated,
+        SettlementBasis::PartialEvidence,
+        SettlementBasis::Unknown,
+    ] {
+        assert_eq!(b.name(), json_str(&b));
+        assert_eq!(SettlementBasis::from_str(b.name()), Ok(b));
+    }
+    bogus::<SettlementBasis>();
 }
 
 #[test]
@@ -160,8 +179,9 @@ fn scope_and_resource_kinds_parse() {
         ScopeKind::AgentSession,
         ScopeKind::McpServer,
         ScopeKind::ShadowEvalJob,
+        ScopeKind::EnqueuedTokens,
     ];
-    assert_eq!(scopes.len(), 11);
+    assert_eq!(scopes.len(), 12);
     for k in scopes {
         assert_eq!(k.as_str(), json_str(&k));
         assert_eq!(ScopeKind::from_str(k.as_str()), Ok(k));

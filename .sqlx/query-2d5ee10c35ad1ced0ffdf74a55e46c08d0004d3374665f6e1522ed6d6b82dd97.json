@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_outbox (event_id, kind, metadata, dedup_key)\n             VALUES ($1, 'license', '{}', $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2d5ee10c35ad1ced0ffdf74a55e46c08d0004d3374665f6e1522ed6d6b82dd97"
+}

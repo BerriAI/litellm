@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE license_usage u SET value = d.value\n           FROM unnest($1::text[], $2::bigint[]) AS d(name, value) WHERE u.name = d.name",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "17d2485c6b3d5daa31ca1467c37c2f0dae5ec9953f111407b4868b0d2176295e"
+}

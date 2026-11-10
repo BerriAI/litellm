@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE license_usage SET value = 3 WHERE name = 'orgs'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "dc8b650f4e1dc6b8e31de13abb2233f3ac0226e7b74a85482f015c0702308224"
+}

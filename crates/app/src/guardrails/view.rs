@@ -84,7 +84,17 @@ impl Surface {
             Protocol::TextCompletion => Some(Surface::TextCompletion),
             Protocol::GenerateContent => Some(Surface::GenerateContent),
             Protocol::Embeddings => Some(Surface::Embeddings),
-            Protocol::Interactions | Protocol::A2a => None,
+            Protocol::Interactions
+            | Protocol::A2a
+            | Protocol::ImageGeneration
+            | Protocol::ImageEdit
+            | Protocol::ImageVariation
+            | Protocol::Transcription
+            | Protocol::Translation
+            | Protocol::Speech
+            | Protocol::Moderations
+            | Protocol::Rerank
+            | Protocol::Ocr => None,
         }
     }
 }

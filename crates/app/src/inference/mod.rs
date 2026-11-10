@@ -2,8 +2,12 @@
 //! non-streaming call from authentication to the settled response, over the services of
 //! [`PipelineServices`]. The endpoint families differ only in their [`CallEndpoint`].
 
+mod attached;
 mod attempt;
+pub mod audio;
+mod bridged;
 mod chat;
+mod compact;
 mod completions;
 mod continuation;
 mod continuity;
@@ -11,47 +15,84 @@ pub mod controls;
 pub mod count_tokens;
 mod embeddings;
 mod fanout;
+mod gemini_native;
 mod hedge;
+pub mod images;
+mod interactions;
+pub mod media;
+mod media_gate;
 mod messages;
 mod mock_stream;
 pub mod models;
+pub mod moderations;
+pub mod ocr;
 mod pipeline;
+pub mod rerank;
+mod responses;
 mod services;
 mod settle;
 mod stream;
+pub mod utils;
 
 use std::num::NonZeroU32;
 use std::ops::Range;
 
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use futures_util::stream::BoxStream;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
+use litellm_domain::billing::PartialEvidence;
 use litellm_domain::controls::MockControls;
-use litellm_domain::ids::{DeploymentId, RequestId};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::money::Money;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::commit::EventKind;
 use litellm_domain::router::continuation::DeltaFacts;
 use litellm_domain::router::policy::DeploymentParams;
 use litellm_domain::usage::event::TraceRef;
+use litellm_domain::usage::Usage;
+use litellm_ports::billing::{AdmitEffect, SettleEffect};
 use litellm_ports::provider::{
-    Call, CallResult, Capabilities, FrozenBody, Protocol, ProviderPorts,
+    Call, CallResult, Capabilities, ClientHeaders, FrozenBody, Protocol, ProviderPorts,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{Credentials, RequestContext};
+use crate::auth::{Credentials, Principal, RequestContext};
+use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
+use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport};
+use crate::error::AppError;
+use crate::identity::api_auth::ApiAuthentication;
 
+pub use attached::{
+    AttachedCall, AttachedDraft, AttachedError, AttachedItem, AttachedPlan, AttachedRun,
+    AttachedRuntime, NoAttached, Phase, PricedAs, expand,
+};
+pub use audio::{SpeechAudio, SpeechEndpoint, TranscriptionEndpoint, TranslationEndpoint};
 pub use chat::ChatEndpoint;
+pub use compact::CompactEndpoint;
 pub use completions::CompletionsEndpoint;
 pub use continuation::{Carried, Identity, Join, Seam, SeamOutput};
 pub use embeddings::{
     EmbeddingsEndpoint, Never, convert_encoding, effective_batch, merge as merge_embeddings,
     split as split_embeddings,
 };
+pub use fanout::{BatchLinePort, FrozenLine, LineEnd, LineFacts, LineOp, LineResult};
+pub use gemini_native::GenerateContentEndpoint;
+pub use images::{ImageEditEndpoint, ImageGenerationEndpoint, ImageVariationEndpoint};
+pub use interactions::InteractionsEndpoint;
+pub use media::MediaUploads;
 pub use messages::MessagesEndpoint;
+pub use moderations::ModerationsEndpoint;
+pub use ocr::{OcrDocuments, OcrEndpoint};
 pub use pipeline::CallPipeline;
+pub use rerank::RerankEndpoint;
+pub use responses::{
+    ConversationUse, Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget,
+    Terminal,
+};
 pub use services::{
     BoundedCache, CallAdmission, CallCache, CapabilitySource, CredentialResolver, PipelineServices,
     PlatformCapabilities, Tokenizers, within_lookup_timeout,
@@ -61,7 +102,10 @@ pub use stream::{
     post_commit_error_frames, strip_usage_chunk,
 };
 
-pub(crate) use settle::{completed, failed};
+pub(crate) use interactions::reject_foreign_pointers as reject_interaction_pointers;
+pub(crate) use media_gate::unique_keys;
+pub(crate) use pipeline::{deployment_url, price_version, zero_bound};
+pub(crate) use settle::{OwnedPricing, completed, failed, settle_with_retries};
 
 /// Settings of the call pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +154,12 @@ pub trait CallEndpoint: Send + Sync + 'static {
     const BATCHED: bool = false;
     /// Whether a call generates output tokens, so that an output cap bounds it and is sent with it.
     const GENERATES: bool = true;
+    /// Whether a body that repeats an object key is refused (the media gate must see the one
+    /// document the upstream acts on).
+    const STRICT_BODY: bool = false;
+    /// Whether a cut stream is measured in the endpoint's own units instead of tokens of
+    /// generated text.
+    const UNIT_BILLED: bool = false;
 
     fn model(req: &Self::Req) -> &str;
     fn max_tokens(req: &Self::Req) -> Option<u64>;
@@ -145,6 +195,107 @@ pub trait CallEndpoint: Send + Sync + 'static {
     fn inject_usage(req: &mut Self::Req);
     /// The chunk without the usage the client did not ask for; `None` when nothing is left of it.
     fn strip_usage(chunk: Self::Chunk) -> Option<Self::Chunk>;
+    /// Whether a chunk carries the usage figure of the stream.
+    fn carries_usage(_chunk: &Self::Chunk) -> bool {
+        false
+    }
+    /// The closing chunk that reports `usage` to a client that asked for it, for an upstream that
+    /// reported it out of band; `None` for a protocol without such a chunk.
+    fn usage_chunk(_identity: Option<&Identity>, _usage: &Usage) -> Option<Self::Chunk> {
+        None
+    }
+
+    /// Whether the router's choice of `bridge` is one this endpoint serves: its request goes to a
+    /// chat deployment as a chat request and the chat response comes back as its own.
+    fn serves_bridge(_bridge: Bridge) -> bool {
+        false
+    }
+    /// The request as a chat request; `None` for an endpoint that has no such bridge.
+    fn to_chat(
+        _req: &Self::Req,
+        _cx: &BridgeCx<'_>,
+    ) -> Option<Result<(litellm_protocol::chat::Request, LossyReport), BridgeError>> {
+        None
+    }
+    /// A chat response as this endpoint's response.
+    fn from_chat_response(
+        _resp: litellm_protocol::chat::Response,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Self::Resp, LossyReport), ResponseError>> {
+        None
+    }
+    /// A chat stream as this endpoint's events.
+    fn from_chat_stream(
+        _stream: BoxStream<'static, Result<litellm_protocol::chat::Chunk, StreamFault>>,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<Self::Chunk>, StreamFault>>> {
+        None
+    }
+
+    /// Step 2 for an endpoint that keeps state (§8.15): the request as it goes upstream, and what
+    /// the admission and the settlement need of that state. Reads, takes no lock and opens no
+    /// transaction. The default leaves the request as it is.
+    fn prepare<'a, A: ApiAuthentication + 'static>(
+        _svc: &'a PipelineServices<A>,
+        _p: &'a Principal,
+        _group: ModelGroupId,
+        req: Self::Req,
+    ) -> BoxFuture<'a, Result<Prepared<Self::Req>, AppError>> {
+        Box::pin(std::future::ready(Ok(Prepared::unchanged(req))))
+    }
+
+    /// The writes the admission transaction makes with the reservations of attempt `attempt` (the
+    /// lock of the parent a call continues, the binding of the response it generates).
+    fn admit_effects(_meta: &PreparedMeta, _attempt: u16) -> Vec<AdmitEffect> {
+        Vec::new()
+    }
+
+    /// The response a request that runs in the background is answered with once it is admitted.
+    fn queued(_req: &Self::Req, _meta: &PreparedMeta) -> Option<Self::Resp> {
+        None
+    }
+
+    /// The writes the settlement transaction makes with the ledger items (saving the resource),
+    /// built from the response that goes to the client.
+    fn settle_effects<'a, A: ApiAuthentication + 'static>(
+        _svc: &'a PipelineServices<A>,
+        _meta: &'a PreparedMeta,
+        _terminal: Terminal<'a, Self::Resp>,
+    ) -> BoxFuture<'a, Result<Vec<SettleEffect>, AppError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Gives a response this call's own id, creation time and echoed request fields, whatever the
+    /// upstream or the cache said.
+    fn restamp(_resp: &mut Self::Resp, _meta: &PreparedMeta) {}
+
+    /// The same for a stream event that carries the response.
+    fn restamp_chunk(_chunk: &mut Self::Chunk, _meta: &PreparedMeta) {}
+
+    /// The final response a closing stream event carries, when the event is one that does.
+    fn terminal_response(_chunk: &Self::Chunk) -> Option<Self::Resp> {
+        None
+    }
+
+    /// The complete output item a stream event announces, kept in case the stream is cut.
+    fn output_item(_chunk: &Self::Chunk) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// The incomplete response a cut stream leaves: the items it finished, and why it stopped.
+    fn partial_response(
+        _req: &Self::Req,
+        _meta: &PreparedMeta,
+        _items: Vec<serde_json::Value>,
+        _reason: &str,
+    ) -> Option<Self::Resp> {
+        None
+    }
+
+    /// Whether a response body may be reused from the cache (§8.5).
+    fn cacheable(_body: &serde_json::Value) -> bool {
+        true
+    }
 
     /// Why the request may not be served, judged before anything is spent on it.
     fn check(_req: &Self::Req, _cfg: &InferenceConfig) -> Result<(), String> {
@@ -226,6 +377,30 @@ pub trait CallEndpoint: Send + Sync + 'static {
         None
     }
 
+    /// How much of its own unit (delivered images) a chunk takes out of the stream, for an
+    /// endpoint that does not bill by tokens of generated text; the sum is the evidence of a cut
+    /// stream.
+    fn forwarded_units(_chunk: &Self::Chunk) -> u64 {
+        0
+    }
+
+    /// What a cut stream settles on, for an endpoint whose units are not tokens. The evidence
+    /// carries the sum of [`CallEndpoint::forwarded_units`] when the endpoint is `UNIT_BILLED`,
+    /// the tokens of the forwarded text otherwise. `None` leaves the token rule of §8.7.1.
+    fn partial_usage(
+        _req: &Self::Req,
+        _evidence: &PartialEvidence,
+        _admitted_prompt: u64,
+    ) -> Option<Usage> {
+        None
+    }
+
+    /// The response as raw bytes with their media type, for an endpoint whose answer is not a
+    /// JSON document (speech).
+    fn raw_body(_resp: &Self::Resp) -> Option<(String, Bytes)> {
+        None
+    }
+
     /// The response of a `mock` control (A.3.13.6) to `req`.
     fn mock_response(
         req: &Self::Req,
@@ -251,12 +426,31 @@ pub struct Inbound {
     pub creds: Option<Credentials>,
     pub ctx: RequestContext,
     pub headers: Vec<(String, String)>,
+    /// The `api-version` query parameter of an Azure style route.
+    pub api_version: Option<String>,
     pub body: Bytes,
     pub request_id: RequestId,
     /// The W3C trace context the client sent, validated by the edge (`traceparent` itself is
     /// withheld from `headers`).
     pub trace: Option<TraceRef>,
     pub cancel: CancellationToken,
+}
+
+impl Inbound {
+    /// The client-chosen values an adapter may let through; each is still checked against the
+    /// deployment's own allowlist.
+    pub(crate) fn client_headers(&self) -> ClientHeaders {
+        let betas: Vec<&str> = self
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        ClientHeaders {
+            api_version: self.api_version.clone(),
+            anthropic_beta: (!betas.is_empty()).then(|| betas.join(",")),
+        }
+    }
 }
 
 /// The gateway headers of a response (§4.3).

@@ -4,33 +4,41 @@
 //! settled on its own; one failed part fails the whole request while the parts that succeeded
 //! stay billed.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::ops::Range;
-use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
 use futures_util::{StreamExt, stream};
+use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::models::ResolvedModel;
 use litellm_domain::billing::{CallEnd, Slot};
-use litellm_domain::ids::{ModelGroupId, RequestId};
+use litellm_domain::controls::RequestControls;
+use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::ids::{ModelGroupId, OperationId, RequestId};
 use litellm_domain::usage::event::ErrorClass;
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{OperationKey, SettleItem};
 use litellm_ports::config::DeploymentRow;
-use litellm_ports::provider::{DeploymentView, ProviderId, UpstreamError};
+use litellm_ports::provider::{ClientHeaders, DeploymentView, ProviderId, UpstreamError};
 use rust_decimal::Decimal;
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::CallEndpoint;
-use super::attempt::{AttemptEnd, Opened, Prepared, Served, Stop, Success};
+use super::attempt::{AttemptEnd, DriveState, Opened, Prepared, Served, Stop, Success};
+use super::continuity::unwrap_request;
 use super::embeddings::malformed;
-use super::pipeline::{CallPipeline, Frozen, deployment_url, frozen_request, plugin_error};
+use super::pipeline::{CallPipeline, Frozen, Source, deployment_url, frozen_request, plugin_error};
 use super::settle::{Admitted, extra_tokens, failed, settle_with_retries, tokens_of};
 use crate::admission::{CallPlan, PlannedOp};
+use crate::auth::Principal;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
-use crate::router::{AttemptFailure, InFlight, group_deployments};
+use crate::router::{AttemptFailure, InFlight, RouteDecision, group_deployments};
 
 /// The usage of a fanned-out call: what its parts used, summed. An embeddings call bills input
 /// tokens and counts as one request.
@@ -182,6 +190,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             });
         }
         Ok(CallPlan {
+            admit_effects: Vec::new(),
             ops,
             unboundable,
             ..plan
@@ -231,18 +240,33 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         admitted: Admitted,
         end: CallEnd,
     ) -> Result<SettleItem, AppError> {
-        let pricing = self.pricing(
+        self.end_item(
             f,
-            admitted.event_at,
+            routed.target,
             &routed.deployment,
-            routed.target.captured.as_deref(),
-        );
+            routed.fallback,
+            admitted,
+            end,
+        )
+    }
+
+    /// The item of an operation of `target` that ended as `end` on `deployment` with no usage.
+    fn end_item(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        deployment: &DeploymentRow,
+        fallback: bool,
+        admitted: Admitted,
+        end: CallEnd,
+    ) -> Result<SettleItem, AppError> {
+        let pricing = self.pricing(f, admitted.event_at, deployment, target.captured.as_deref());
         let detail = super::settle::llm_detail(
             f.requested.group,
-            routed.target.group,
-            routed.deployment.id,
-            &routed.deployment.provider,
-            routed.target.captured.as_deref(),
+            target.group,
+            deployment.id,
+            &deployment.provider,
+            target.captured.as_deref(),
             Usage::default(),
         );
         let mut item =
@@ -250,10 +274,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 .map_err(|_| AppError::Internal("the part cannot be settled"))?;
         item.meta = self.event_meta(
             f,
-            &routed.deployment,
-            routed.target.group,
+            deployment,
+            target.group,
             admitted,
-            routed.fallback,
+            fallback,
         );
         Ok(item)
     }
@@ -371,7 +395,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .chain(part_keys.iter().copied())
             .collect();
         let mut routed = routed;
-        if let Err(error) = self.svc.admission.dispatch(&mut routed.ticket, &keys).await {
+        if let Err(error) = self
+            .dispatch_attempt(f, &mut routed.ticket, &keys, routed.attempt)
+            .await
+        {
             self.svc.admission.abandon(routed.ticket).await;
             return Err(error.into());
         }
@@ -566,5 +593,353 @@ impl<R> Ran<R> {
             usage,
             ends,
         }
+    }
+}
+
+/// What the admission of a batch line needs of it.
+#[derive(Debug, Clone)]
+pub struct LineFacts {
+    pub group: ModelGroupId,
+    pub bound: UpperBound,
+    pub unboundable: Option<Unboundable>,
+    pub input: u64,
+    pub max_output: u64,
+    pub identities: RequestIdentities,
+}
+
+/// The admitted operation a batch line runs under.
+#[derive(Debug, Clone, Copy)]
+pub struct LineOp {
+    pub id: OperationId,
+    pub key: OperationKey,
+    pub event_at: jiff::Timestamp,
+}
+
+/// What a line answered, as the output file reports it.
+#[derive(Debug, Clone)]
+pub enum LineResult {
+    Response { body: Value },
+    Failed { status: u16, body: Value },
+}
+
+/// How a line ended: its answer, its settlement item and the tokens it used.
+#[derive(Debug)]
+pub struct LineEnd {
+    pub result: LineResult,
+    pub item: SettleItem,
+    pub tokens: u64,
+}
+
+/// One request line of a batch frozen as the pipeline freezes a call: its model resolved for the
+/// caller, its plugins run, its bound computed. A line either runs once or is given up once.
+pub trait FrozenLine: Send + Sync {
+    fn facts(&self) -> &LineFacts;
+
+    /// Routes the line, calls the upstream once and builds the item that settles `op`. The line
+    /// is carried to its end whatever the batch does meanwhile.
+    fn run(self: Box<Self>, op: LineOp) -> BoxFuture<'static, Result<LineEnd, AppError>>;
+
+    /// The item of a line that was never called.
+    fn give_up(self: Box<Self>, op: LineOp) -> Result<SettleItem, AppError>;
+}
+
+/// The freezing of batch lines for one endpoint family.
+pub trait BatchLinePort: Send + Sync {
+    fn freeze_batch_line<'a>(
+        &'a self,
+        principal: Arc<Principal>,
+        request_id: RequestId,
+        body: Value,
+    ) -> BoxFuture<'a, Result<Box<dyn FrozenLine>, AppError>>;
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> BatchLinePort for CallPipeline<E, A> {
+    fn freeze_batch_line<'a>(
+        &'a self,
+        principal: Arc<Principal>,
+        request_id: RequestId,
+        body: Value,
+    ) -> BoxFuture<'a, Result<Box<dyn FrozenLine>, AppError>> {
+        Box::pin(async move {
+            let pipeline = CallPipeline::<E, A>::with_shape(Arc::clone(&self.svc), self.shape);
+            let frozen = pipeline.freeze_line(principal, request_id, body).await?;
+            let facts = LineFacts {
+                group: frozen.requested.group,
+                bound: frozen.bound.clone(),
+                unboundable: frozen.unboundable,
+                input: frozen.input.uncached,
+                max_output: frozen
+                    .max_output
+                    .saturating_mul(u64::from(E::n(&frozen.req))),
+                identities: frozen.identities.clone(),
+            };
+            Ok(Box::new(Line {
+                pipeline,
+                frozen,
+                facts,
+            }) as Box<dyn FrozenLine>)
+        })
+    }
+}
+
+struct Line<E: CallEndpoint, A: ApiAuthentication + 'static> {
+    pipeline: CallPipeline<E, A>,
+    frozen: Frozen<E>,
+    facts: LineFacts,
+}
+
+fn refused(reason: &str) -> AppError {
+    AppError::InvalidRequest {
+        reason: reason.to_owned(),
+    }
+}
+
+/// The body a client reads of a line that failed.
+fn failure_body(error: &AppError) -> Value {
+    serde_json::json!({
+        "error": { "message": error.client_message(), "type": "gateway_error" }
+    })
+}
+
+fn failure_status(error: &UpstreamError) -> u16 {
+    error
+        .status
+        .filter(|status| (400..600).contains(status))
+        .unwrap_or(502)
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// Freezes one line of a batch for `principal`. A line is judged as a call would be, and
+    /// what a batch cannot run is refused here, before anything is reserved: a stream, a gateway
+    /// control, a request that keeps state, and inputs that need more than one call.
+    async fn freeze_line(
+        &self,
+        principal: Arc<Principal>,
+        request_id: RequestId,
+        body: Value,
+    ) -> Result<Frozen<E>, AppError> {
+        let mut body = body;
+        if body.get("litellm").is_some() {
+            return Err(refused("a batch line takes no gateway controls"));
+        }
+        let runs_in_background = body.get("background") == Some(&Value::Bool(true));
+        let continues_state = ["conversation", "previous_response_id"]
+            .iter()
+            .any(|key| body.get(*key).is_some_and(|value| !value.is_null()));
+        if runs_in_background || continues_state {
+            return Err(refused(
+                "a batch line cannot run in the background or continue stored state",
+            ));
+        }
+        let provenance = unwrap_request(&*self.svc.sealer, principal.team, &mut body);
+        let (frozen, _) = self
+            .freeze(
+                (
+                    request_id,
+                    &CancellationToken::new(),
+                    ClientHeaders::default(),
+                    None,
+                ),
+                Instant::now(),
+                principal,
+                Source::Json(body),
+                RequestControls::default(),
+                provenance.domain,
+            )
+            .await?;
+        if frozen.streaming {
+            return Err(refused("a batch line cannot stream"));
+        }
+        if frozen.meta.as_ref().is_some_and(|meta| {
+            meta.persists() || meta.parent.is_some() || meta.background.is_some()
+        }) {
+            return Err(refused(
+                "a batch line cannot keep or continue a stored response",
+            ));
+        }
+        if !self.parts_for(&frozen, &frozen.requested).is_empty() {
+            return Err(refused("a batch line has more inputs than one call takes"));
+        }
+        Ok(frozen)
+    }
+
+    fn line_deployment(&self, f: &Frozen<E>) -> Result<DeploymentRow, AppError> {
+        group_deployments(&f.snapshot, &f.principal, f.requested.group)
+            .into_iter()
+            .next()
+            .ok_or(AppError::ModelUnavailable {
+                group: f.requested.group,
+            })
+    }
+
+    fn unserved(
+        &self,
+        f: &Frozen<E>,
+        admitted: Admitted,
+        deployment: &DeploymentRow,
+        end: CallEnd,
+        error: &AppError,
+    ) -> Result<LineEnd, AppError> {
+        let item = self.end_item(f, &f.requested, deployment, false, admitted, end)?;
+        let status = if error.is_client_fault() { 400 } else { 503 };
+        Ok(LineEnd {
+            result: LineResult::Failed {
+                status,
+                body: failure_body(error),
+            },
+            item,
+            tokens: 0,
+        })
+    }
+
+    async fn run_line(&self, f: Frozen<E>, op: LineOp) -> Result<LineEnd, AppError> {
+        let mut f = f;
+        let now = Instant::now();
+        f.started = now;
+        f.deadline = now + Duration::from_millis(f.policy.budget_ms);
+        let admitted = Admitted {
+            op: op.id,
+            key: op.key,
+            event_at: op.event_at,
+            dispatched: None,
+            first_token: None,
+        };
+        let target = f.requested.clone();
+        let mut state = DriveState::routing_only(target.group);
+        let mut excluded = BTreeSet::new();
+        let decision = match self
+            .route_open(&f, &target, &mut state, &mut excluded, None)
+            .await
+        {
+            Ok(decision) => decision,
+            Err(error) => {
+                let deployment = self.line_deployment(&f)?;
+                return self.unserved(
+                    &f,
+                    admitted,
+                    &deployment,
+                    CallEnd::NotInvoked,
+                    &AppError::Routing(error),
+                );
+            }
+        };
+        let RouteDecision {
+            deployment,
+            probe,
+            continuity_stripped,
+            in_flight,
+            ..
+        } = decision;
+        let prepared = match self
+            .prepare(&f, &target, &deployment, continuity_stripped, None)
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return self.unserved(&f, admitted, &deployment, CallEnd::NotInvoked, &error);
+            }
+        };
+        let started = Instant::now();
+        let outcome = self
+            .call_upstream(
+                &f,
+                &target,
+                &prepared,
+                prepared.request.clone(),
+                0,
+                &CancellationToken::new(),
+            )
+            .await;
+        let latency = started.elapsed();
+        let tokens = outcome.as_ref().map_or(0, |opened| match opened {
+            Opened::Complete(_, usage) => tokens_of(usage),
+            Opened::Stream(_) => 0,
+        });
+        let failure = outcome.as_ref().err().map(|error| AttemptFailure {
+            status: error.status,
+            class: error.class,
+        });
+        self.report_attempt(
+            &f,
+            &target,
+            Some(in_flight),
+            probe,
+            latency,
+            tokens,
+            failure,
+        );
+        match outcome {
+            Ok(Opened::Complete(response, usage)) => {
+                let item =
+                    self.completion_item(&f, admitted, &deployment, target.group, &usage, false)?;
+                let body = serde_json::to_value(&response)
+                    .map_err(|_| AppError::Internal("a line's response cannot be encoded"))?;
+                Ok(LineEnd {
+                    result: LineResult::Response { body },
+                    item,
+                    tokens,
+                })
+            }
+            Ok(Opened::Stream(_)) => self.unserved(
+                &f,
+                admitted,
+                &deployment,
+                CallEnd::NoEvidence,
+                &AppError::Internal("an upstream streamed to a batch line"),
+            ),
+            Err(error) => {
+                let proven_zero = self.proven_zero(&deployment, target.captured.as_deref());
+                let item = self.end_item(
+                    &f,
+                    &target,
+                    &deployment,
+                    false,
+                    admitted,
+                    failed(&error, &proven_zero),
+                )?;
+                Ok(LineEnd {
+                    result: LineResult::Failed {
+                        status: failure_status(&error),
+                        body: failure_body(&AppError::Upstream(error)),
+                    },
+                    item,
+                    tokens: 0,
+                })
+            }
+        }
+    }
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> FrozenLine for Line<E, A> {
+    fn facts(&self) -> &LineFacts {
+        &self.facts
+    }
+
+    fn run(self: Box<Self>, op: LineOp) -> BoxFuture<'static, Result<LineEnd, AppError>> {
+        Box::pin(async move {
+            let Line {
+                pipeline, frozen, ..
+            } = *self;
+            pipeline.run_line(frozen, op).await
+        })
+    }
+
+    fn give_up(self: Box<Self>, op: LineOp) -> Result<SettleItem, AppError> {
+        let deployment = self.pipeline.line_deployment(&self.frozen)?;
+        let admitted = Admitted {
+            op: op.id,
+            key: op.key,
+            event_at: op.event_at,
+            dispatched: None,
+            first_token: None,
+        };
+        self.pipeline.end_item(
+            &self.frozen,
+            &self.frozen.requested,
+            &deployment,
+            false,
+            admitted,
+            CallEnd::NotInvoked,
+        )
     }
 }

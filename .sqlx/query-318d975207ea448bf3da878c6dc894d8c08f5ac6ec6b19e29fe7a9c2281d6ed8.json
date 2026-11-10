@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE async_jobs SET state = 'finalizing' WHERE job_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "318d975207ea448bf3da878c6dc894d8c08f5ac6ec6b19e29fe7a9c2281d6ed8"
+}

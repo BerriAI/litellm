@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH live AS ( SELECT DISTINCT r.team_id, h.hash FROM responses r CROSS JOIN LATERAL jsonb_array_elements_text(r.input_snapshot || r.output_items) AS h(hash) WHERE r.deleted_at IS NULL AND (r.status IN ('queued', 'in_progress') OR r.expires_at > timestamptz 'epoch' + $3::bigint * interval '1 microsecond')), doomed AS ( SELECT i.team_id, i.content_hash FROM response_items i WHERE i.created_at < timestamptz 'epoch' + $3::bigint * interval '1 microsecond' - $2::bigint * interval '1 microsecond' AND NOT EXISTS (SELECT 1 FROM live WHERE live.team_id = i.team_id AND live.hash = encode(i.content_hash, 'hex')) ORDER BY i.created_at LIMIT $1 FOR UPDATE OF i SKIP LOCKED) DELETE FROM response_items d USING doomed WHERE d.team_id = doomed.team_id AND d.content_hash = doomed.content_hash",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9a01ebebfdac3246f1400b5f1f06e86e4174ba395a9e544d20e4e4aa89fa00bc"
+}

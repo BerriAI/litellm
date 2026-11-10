@@ -81,6 +81,7 @@ async fn settle(repo: &PgBillingRepo, lease: Lease, item: SettleItem) {
         release: Vec::new(),
         lease: Some(lease),
         items: vec![item],
+        effects: Vec::new(),
     })
     .await
     .unwrap();
