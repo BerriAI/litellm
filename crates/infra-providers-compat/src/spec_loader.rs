@@ -143,13 +143,8 @@ fn read_text(path: &Path) -> Result<String, Unreadable> {
 
 fn parse_failure_line(text: &str) -> Option<usize> {
     let span = toml::from_str::<ProviderSpec>(text).err()?.span()?;
-    Some(
-        text.as_bytes()[..span.start]
-            .iter()
-            .filter(|b| **b == b'\n')
-            .count()
-            + 1,
-    )
+    let head = text.as_bytes().get(..span.start)?;
+    Some(head.iter().filter(|b| **b == b'\n').count() + 1)
 }
 
 fn declared_id(text: &str) -> Option<String> {
