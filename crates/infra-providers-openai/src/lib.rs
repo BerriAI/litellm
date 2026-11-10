@@ -94,3 +94,18 @@ impl AzureOpenAiAdapter {
         AzureOpenAiAdapter::new(deps, &QUIRKS)
     }
 }
+
+/// OpenAI and Azure OpenAI: the chat shape of each and the endpoint families of each.
+pub fn all(
+    deps: &litellm_infra_providers_core::adapter::CompatDeps,
+    families: OpenAiDeps,
+) -> Result<Vec<litellm_ports::provider::ProviderPorts>, BuildError> {
+    Ok(vec![
+        OpenAiAdapter::openai(deps)?
+            .ports()
+            .join(OpenAiFamilies::new(Flavor::OpenAi, families.clone()).ports()),
+        AzureOpenAiAdapter::azure(deps)?
+            .ports()
+            .join(OpenAiFamilies::new(Flavor::Azure, families).ports()),
+    ])
+}

@@ -1,7 +1,6 @@
 //! The providers the gateway serves with and the plaintext credentials of a call (plan Task 26,
-//! design §7.3, §8.13). Part A registers the adapters of the built-in OpenAI-compatible specs;
-//! the native adapters (ollama, Task 32) and the endpoint family adapters of P4 (OpenAI and Azure
-//! OpenAI, Gemini, Anthropic skills; Task 27) are added to [`build`].
+//! design §7.3, §8.13). Each adapter family crate assembles its own adapters in `all`, so a new
+//! provider is registered in its crate and not here.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -19,22 +18,16 @@ use litellm_domain::secret_ref::SecretField;
 use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_cloud_auth::aws::AwsAuthConfig;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
-use litellm_infra_providers_anthropic::{
-    AnthropicAdapter, AnthropicDeps, BetaPolicy, SkillsAdapter, SkillsDeps,
-};
+use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, PROVIDER_ID as BEDROCK_ID};
-use litellm_infra_providers_azure_ai::{AzureAiAdapter, PROVIDER_ID as AZURE_AI_ID};
-use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps, UnregisteredQuirk};
+use litellm_infra_providers_azure_ai::PROVIDER_ID as AZURE_AI_ID;
+use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::validate::SpecSet;
-use litellm_infra_providers_google::gemini::GeminiAdapter;
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
-use litellm_infra_providers_google::{GoogleAdapter, GoogleDeps, GoogleNativeDeps};
-use litellm_infra_providers_native::cohere::{CohereAdapter, CohereDeps};
-use litellm_infra_providers_native::ollama::{OllamaAdapter, OllamaDeps};
-use litellm_infra_providers_openai::{
-    AZURE_ID, AzureOpenAiAdapter, BuildError, Flavor, OpenAiAdapter, OpenAiDeps, OpenAiFamilies,
-    azure,
-};
+use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
+use litellm_infra_providers_native::cohere::CohereDeps;
+use litellm_infra_providers_native::ollama::OllamaDeps;
+use litellm_infra_providers_openai::{AZURE_ID, BuildError, OpenAiDeps, azure};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::passthrough::{CredentialRefusal, PassthroughCredentials};
@@ -131,28 +124,16 @@ pub(crate) fn build(
     } = native;
     let google = google_deps(deps, &ollama);
     let bedrock = bedrock_deps(deps, &ollama);
-    let mut ports = vec![
-        OllamaAdapter::new(ollama.clone()).ports(),
-        AnthropicAdapter::new(anthropic_deps(deps, &anthropic_betas))
-            .ports()
-            .join(SkillsAdapter::new(skills).ports()),
-        OpenAiAdapter::openai(deps)?
-            .ports()
-            .join(OpenAiFamilies::new(Flavor::OpenAi, openai.clone()).ports()),
-        AzureOpenAiAdapter::azure(deps)?
-            .ports()
-            .join(OpenAiFamilies::new(Flavor::Azure, openai).ports()),
-        GeminiAdapter::new(google.clone())
-            .ports()
-            .join(GoogleAdapter::new(google_native).ports()),
-        VertexAdapter::new(google.clone()).ports(),
-        BedrockAdapter::new(bedrock.clone()).ports(),
-        AzureAiAdapter::new(deps)?.ports(),
-        CohereAdapter::new(cohere_deps(deps)).ports(),
-    ];
-    for spec in specs.iter() {
-        ports.push(CompatAdapter::new(deps.clone(), Arc::clone(spec))?.ports());
-    }
+    let ports = [
+        litellm_infra_providers_native::all(ollama, cohere_deps(deps)),
+        litellm_infra_providers_anthropic::all(anthropic_deps(deps, &anthropic_betas), skills),
+        litellm_infra_providers_openai::all(deps, openai)?,
+        litellm_infra_providers_google::all(google.clone(), google_native),
+        litellm_infra_providers_aws::all(bedrock),
+        litellm_infra_providers_azure_ai::all(deps)?,
+        litellm_infra_providers_compat::all(deps, specs)?,
+    ]
+    .concat();
     Ok(Providers {
         registry: Arc::new(ProviderRegistry::new(ports)?),
         vertex: VertexAdapter::new(google),

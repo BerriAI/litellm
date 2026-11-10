@@ -585,3 +585,16 @@ pub(crate) fn messages_params(req: &messages::Request) -> Vec<String> {
     .chain(req.extra.keys().cloned())
     .collect()
 }
+
+/// Gemini with its endpoint families, and Vertex AI.
+pub fn all(
+    deps: GoogleDeps,
+    native: GoogleNativeDeps,
+) -> Vec<litellm_ports::provider::ProviderPorts> {
+    vec![
+        gemini::GeminiAdapter::new(deps.clone())
+            .ports()
+            .join(GoogleAdapter::new(native).ports()),
+        vertex::VertexAdapter::new(deps).ports(),
+    ]
+}

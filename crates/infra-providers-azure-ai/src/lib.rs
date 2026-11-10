@@ -391,3 +391,7 @@ impl CostBoundProvider for AzureAiAdapter {
         self.inner(d).bound(d, req, price)
     }
 }
+
+pub fn all(deps: &CompatDeps) -> Result<Vec<ProviderPorts>, BuildError> {
+    Ok(vec![AzureAiAdapter::new(deps)?.ports()])
+}
