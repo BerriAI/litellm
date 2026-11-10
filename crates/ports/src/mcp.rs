@@ -17,13 +17,13 @@ use futures_util::Stream;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::ids::{InstanceId, McpServerId, OrgId, TeamId, UserId};
+use litellm_domain::mcp::ServerEvent;
 use litellm_domain::mcp::event_id::EventId;
+use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::server::McpServerDef;
 use litellm_domain::mcp::session::{
     McpSessionRecord, OwnedSession, OwnerFp, SessionCaps, SessionId, UpstreamRef,
 };
-use litellm_domain::mcp::ServerEvent;
-use litellm_domain::mcp::pin::ToolDef;
 use litellm_util::secret::SecretValue;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -201,7 +201,7 @@ pub type ReplayStream =
     Pin<Box<dyn Stream<Item = Result<(EventId, ServerEvent), ReplayError>> + Send>>;
 
 /// A message between gateway instances.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum InstanceMsg {
     NewEvents(SessionId),
     Revoke {
@@ -213,6 +213,19 @@ pub enum InstanceMsg {
         rpc_id: String,
         body: Value,
     },
+}
+
+impl fmt::Debug for InstanceMsg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InstanceMsg::NewEvents(_) => f.write_str("NewEvents"),
+            InstanceMsg::Revoke { epoch, .. } => f
+                .debug_struct("Revoke")
+                .field("epoch", epoch)
+                .finish_non_exhaustive(),
+            InstanceMsg::ClientResponse { .. } => f.write_str("ClientResponse"),
+        }
+    }
 }
 
 pub type InstanceStream = Pin<Box<dyn Stream<Item = InstanceMsg> + Send>>;

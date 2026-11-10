@@ -15,8 +15,8 @@ use litellm_domain::mcp::event_id::{
 };
 use litellm_domain::mcp::server::ProtocolVersion;
 use litellm_domain::mcp::session::{
-    DownstreamTransport, EvictPlan, McpSessionRecord, OwnedSession, RouteScope, SessionCaps,
-    SessionId, evict_plan, idle_expired, owner_fingerprint,
+    DownstreamTransport, EvictPlan, McpSessionRecord, OwnedSession, OwnerFp, RouteScope,
+    SessionCaps, SessionId, SessionMeta, evict_plan, idle_expired, owner_fingerprint,
 };
 use litellm_domain::state::mcp_session::McpSessionState;
 use serde_json::json;
@@ -269,6 +269,13 @@ fn record(last_seen: i64) -> McpSessionRecord {
         last_seen: at(last_seen),
         state: McpSessionState::Active,
         transport: DownstreamTransport::StreamableHttp,
+        meta: SessionMeta {
+            org: None,
+            user: None,
+            team: None,
+            key_alias: Some("secret-alias".into()),
+            client_ip: "192.0.2.1".parse().unwrap(),
+        },
     }
 }
 
@@ -478,4 +485,30 @@ fn cursor_survives_a_json_roundtrip() {
     let body = cursor(7);
     let back: CursorBody = serde_json::from_str(&serde_json::to_string(&body).unwrap()).unwrap();
     assert_eq!(back, body);
+}
+
+#[test]
+fn owner_fp_parse_accepts_only_its_own_output() {
+    let fp = owner_fingerprint(Some("key_1"), None, &RouteScope::Aggregate, None).unwrap();
+    assert_eq!(OwnerFp::parse(fp.as_str()), Some(fp.clone()));
+    assert_eq!(OwnerFp::parse(&fp.as_str().to_uppercase()), None);
+    assert_eq!(OwnerFp::parse(&fp.as_str()[1..]), None);
+    assert_eq!(OwnerFp::parse(&format!("{}0", fp.as_str())), None);
+    assert_eq!(OwnerFp::parse(&"g".repeat(64)), None);
+}
+
+#[test]
+fn session_record_debug_prints_no_payload_or_identity() {
+    let mut rec = record(0);
+    rec.client_info = json!({"name": "payload-marker"});
+    rec.principal_ref = "principal-marker".into();
+    let shown = format!("{rec:?}");
+    for marker in [
+        "payload-marker",
+        "principal-marker",
+        "secret-alias",
+        "192.0.2.1",
+    ] {
+        assert!(!shown.contains(marker), "{marker} leaked in {shown}");
+    }
 }

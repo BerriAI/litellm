@@ -19,8 +19,16 @@ pub mod stdio;
 pub mod variable;
 
 /// A server-to-client JSON-RPC notification or request carried on a session stream.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ServerEvent {
     pub method: String,
     pub params: serde_json::Value,
+}
+
+impl std::fmt::Debug for ServerEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerEvent")
+            .field("method", &self.method)
+            .finish_non_exhaustive()
+    }
 }
