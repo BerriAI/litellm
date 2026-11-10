@@ -78,7 +78,10 @@ fn alias_colliding_with_an_id_is_rejected() {
         declared("other", &[], &[]),
     ]);
     assert_eq!(with_id.err(), Some(AliasError::IsId("other".to_owned())));
+}
 
+#[test]
+fn alias_declared_by_two_adapters_is_rejected() {
     let twice = AliasTable::from_adapters([
         declared("acme", &["shared"], &[]),
         declared("other", &["shared"], &[]),
@@ -87,7 +90,10 @@ fn alias_colliding_with_an_id_is_rejected() {
         twice.err(),
         Some(AliasError::Duplicate("shared".to_owned()))
     );
+}
 
+#[test]
+fn alias_of_an_unregistered_provider_is_rejected() {
     let unknown =
         registry(&["acme"]).with_aliases(BTreeMap::from([("ghost".to_owned(), pid("missing"))]));
     assert!(matches!(

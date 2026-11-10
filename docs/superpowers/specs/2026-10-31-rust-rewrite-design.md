@@ -841,7 +841,7 @@ JSON 的端点标志不能直接作为 provider 能力：
 
 旧系统用不同 provider 名表达同一上游的不同路由（`cohere_chat`、`ai21_chat`、`ollama_chat`、`sagemaker_chat`、`sagemaker_nova`、`anthropic_text`、`azure_text`、`watsonx_text`、`text-completion-openai`、`text-completion-codestral`、`text-completion-inception`、`vertex_ai_beta`、`databricks_agent`、`qwencloud`、`qwen_ai_platform`），以及同一上游的两个登记名（`nanogpt`/`nano-gpt`、`venice`/`veniceai`），另有传输层变体 `aiohttp_openai`、通用别名 `custom_openai`。
 
-**[设计方决定]** 新系统中 `ProviderId` 只对应一个适配器，变体表达为 deployment 的 `protocol` 字段（选择该适配器的哪个原生协议）或适配器内的 `variant` 枚举；别名只存在于 provider 别名表（用于管理 API 输入与 `/v1/models` 展示），不产生第二个适配器。附录 A.1 仍为每个变体保留一行，验收内容是"该变体的路由在父适配器中可用"。
+**[设计方决定]** 新系统中 `ProviderId` 只对应一个适配器，变体表达为 deployment 的 `protocol` 字段（选择该适配器的哪个原生协议）或适配器内的 `variant` 枚举；别名只存在于 provider 别名表（用于管理 API 输入与 `/v1/models` 展示），不产生第二个适配器。附录 A.1 仍为每个变体保留一行，验收内容是"该变体的路由在父适配器中可用"。**实现期回写（P5 Task 13，E-P5T13-1）**：别名表是 `app::providers::aliases::AliasTable`，由各适配器声明的 `Declared { provider, aliases, variants }` 构建（`from_adapters`），别名与任一 provider id 相同或被两个适配器同时声明时拒绝；`variants` 把变体名映射到父适配器的原生 `Protocol`，查询用 `AliasTable::target`。`ProviderRegistry::with_aliases` 接收表的 `providers()` 并拒绝与 id 相同的别名或指向未注册 provider 的别名，`ProviderRegistry::resolve` 先按 id 再按别名取父适配器的端口，别名从不产生注册项。内置 spec 目前没有声明任何别名（`alias_rows_resolve_through_the_alias_table` 随第一个别名行出现时加入台账测试，现在写出来只会是空转断言）。
 
 #### 7.3.5 非常规鉴权的凭证类型扩展 **[设计方决定]**
 

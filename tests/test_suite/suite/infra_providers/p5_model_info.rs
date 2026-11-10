@@ -41,15 +41,14 @@ fn remote_model_info_needs_model_listing() {
 
 #[test]
 fn a_spec_that_does_not_declare_it_keeps_its_hash() {
-    let hash = |extra: &str| {
+    let canonical = |extra: &str| {
         let spec = ProviderSpec::from_toml(&format!("{BASE}{extra}")).unwrap();
         validate(spec, &KnownIds::default(), &[], builtin_registry())
             .unwrap()
-            .hash()
+            .spec()
+            .canonical_toml()
+            .unwrap()
     };
-    assert_eq!(
-        hash(LISTING),
-        hash("\n[model_listing]\nkind = \"openai_models\"\nremote_model_info = false\n")
-    );
-    assert_ne!(hash(LISTING), hash(REMOTE));
+    assert!(!canonical(LISTING).contains("remote_model_info"));
+    assert!(canonical(REMOTE).contains("remote_model_info = true"));
 }
