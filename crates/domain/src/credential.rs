@@ -1,14 +1,14 @@
 //! Credential kinds, payload structure validation, scope rules (design §7.3.5, §8.13).
 
-use std::{collections::BTreeMap, net::IpAddr, str::FromStr};
+use std::{collections::BTreeMap, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use url::{Host, Url};
+use url::Url;
 
 use crate::{
     UnknownVariant,
     ids::{CredentialId, UserId},
-    net::is_internal_ip,
+    net::is_internal_host_literal,
     scope::ConfigScope,
     secret_ref::SecretField,
 };
@@ -31,10 +31,11 @@ pub enum CredentialKind {
     DatabricksOauth,
     IdentitySecret,
     SamlSpKeypair,
+    OauthPrivateKey,
 }
 
 impl CredentialKind {
-    pub const ALL: [CredentialKind; 16] = [
+    pub const ALL: [CredentialKind; 17] = [
         Self::ApiKey,
         Self::Aws,
         Self::GcpServiceAccount,
@@ -51,6 +52,7 @@ impl CredentialKind {
         Self::DatabricksOauth,
         Self::IdentitySecret,
         Self::SamlSpKeypair,
+        Self::OauthPrivateKey,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -71,6 +73,7 @@ impl CredentialKind {
             Self::DatabricksOauth => "databricks_oauth",
             Self::IdentitySecret => "identity_secret",
             Self::SamlSpKeypair => "saml_sp_keypair",
+            Self::OauthPrivateKey => "oauth_private_key",
         }
     }
 }
@@ -219,6 +222,13 @@ pub struct SamlSpKeypairPayload {
     pub certificate_chain_pem: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OauthPrivateKeyPayload {
+    pub private_key_pem: SecretField,
+    pub key_id: Option<String>,
+}
+
 /// Decrypted credential content; one variant per [`CredentialKind`]. Deserialize-only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialPayload {
@@ -238,6 +248,7 @@ pub enum CredentialPayload {
     DatabricksOauth(DatabricksOauthPayload),
     IdentitySecret(IdentitySecretPayload),
     SamlSpKeypair(SamlSpKeypairPayload),
+    OauthPrivateKey(OauthPrivateKeyPayload),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -292,12 +303,6 @@ fn require_https(url: &Url, field: &'static str) -> Result<(), CredentialError> 
         return Err(CredentialError::UrlHasCredentials { field });
     }
     Ok(())
-}
-
-/// `localhost` and `*.localhost` always resolve to loopback (RFC 6761).
-fn is_localhost_name(name: &str) -> bool {
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    name == "localhost" || name.ends_with(".localhost")
 }
 
 /// Parses `json` as the payload of `kind` and checks its structure (https URLs, AWS key pair,
@@ -366,6 +371,7 @@ pub fn parse_payload(
             }
             CredentialPayload::SamlSpKeypair(p)
         }
+        CredentialKind::OauthPrivateKey => CredentialPayload::OauthPrivateKey(from_json(json)?),
     };
     Ok(payload)
 }
@@ -392,6 +398,7 @@ impl CredentialPayload {
             Self::DatabricksOauth(p) => vec![&p.client_secret],
             Self::IdentitySecret(p) => vec![&p.secret],
             Self::SamlSpKeypair(p) => vec![&p.private_key_pem],
+            Self::OauthPrivateKey(p) => vec![&p.private_key_pem],
         }
     }
 
@@ -443,12 +450,7 @@ pub fn validate_scope(
             for (field, url) in p.urls() {
                 // Every payload URL is https, so it has a host. Names other than `localhost` are
                 // not resolved here; connect-time policy enforces them.
-                let internal = url.host().is_some_and(|host| match host {
-                    Host::Ipv4(ip) => is_internal_ip(IpAddr::V4(ip)),
-                    Host::Ipv6(ip) => is_internal_ip(IpAddr::V6(ip)),
-                    Host::Domain(name) => is_localhost_name(name),
-                });
-                if internal {
+                if is_internal_host_literal(url) {
                     return Err(CredentialError::InternalAddress { field });
                 }
             }

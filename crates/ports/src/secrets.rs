@@ -6,7 +6,7 @@ use std::time::Duration;
 use std::{fmt, future::Future};
 
 use litellm_domain::UnknownVariant;
-use litellm_domain::ids::{CredentialId, TeamId};
+use litellm_domain::ids::{CredentialId, OrgId, TeamId};
 use litellm_domain::secret_ref::SecretRef;
 use litellm_util::secret::SecretValue;
 
@@ -468,6 +468,7 @@ pub trait KekStore: Send + Sync {
 pub enum DekRowId {
     Credential(CredentialId),
     TeamDek(TeamId),
+    OrgDek(OrgId),
 }
 
 /// The wrapped data key of one row, as read.

@@ -957,6 +957,47 @@ async fn global_resource_with_grant_is_409() {
 }
 
 #[tokio::test]
+async fn model_group_grant_paths_ignore_mcp_grants() {
+    bounded(async {
+        let h = harness("cascade_mcp_grants").await;
+        let org = h.org("acme").await;
+        let user = h.user("ops@example.test", None).await;
+        let group = h.insert_group(None, "global").await;
+        let server = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO mcp_servers (id, name, transport, url, auth)
+             VALUES ($1, 'files', 'http', 'https://mcp.example.test/mcp', '{}')",
+            to_uuid(server)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let mcp_grant = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO grants (id, mcp_server_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+            to_uuid(mcp_grant),
+            to_uuid(server),
+            to_uuid(org.ulid()),
+            to_uuid(user.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let mcp_grant = GrantId::new(mcp_grant);
+
+        assert_eq!(
+            h.tenancy.revoke_grant(&h.root, mcp_grant).await,
+            Err(TenancyError::NotFound)
+        );
+        assert_eq!(grant_count(&h.pool, mcp_grant).await, 1);
+
+        h.tenancy.delete_model_group(&h.root, group).await.unwrap();
+        assert_eq!(grant_count(&h.pool, mcp_grant).await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn credential_referenced_by_deployment_is_409() {
     bounded(async {
         let h = harness("cascade_credential_in_use").await;
