@@ -274,7 +274,9 @@ pub(super) fn frozen(body: FrozenBody) -> FrozenRequest {
 
 #[test]
 fn service_without_evidence_is_unboundable_under_hard_budget() {
-    let adapter = adapter(&with(RERANK));
+    let native = with("\n[services.rerank]\nunits = \"search_units\"\nnative = \"acme_rerank\"\n")
+        .replace("trust = \"unverified\"", "trust = \"builtin\"");
+    let adapter = adapter(&native);
     let target = Target::new("mistral", "https://api.acme.test/v1", "codestral-latest");
     let view = target.view();
     let rerank: rerank::Request = serde_json::from_value(
