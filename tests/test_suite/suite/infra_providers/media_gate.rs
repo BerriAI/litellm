@@ -79,6 +79,7 @@ fn compat_deps() -> CompatDeps {
         prices: Arc::new(NoPrices),
         clock: Arc::new(EpochClock),
         estimate_margin_permille: 100,
+        ids: Arc::new(litellm_app::UlidGen),
     }
 }
 

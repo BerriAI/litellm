@@ -11,9 +11,10 @@ use std::time::Instant;
 
 use crate::deadline::{attempt_deadline, complete_by, stream_by};
 use crate::error::{classify, transport_error};
+use crate::form::MAX_UPLOAD_BYTES;
 use crate::retry_after::retry_after;
 use crate::stream::{Frame, ndjson_frames, sse_frames};
-use crate::transport::{PodRoute, Transport};
+use crate::transport::{Outgoing, PodRoute, Transport};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream};
@@ -27,8 +28,8 @@ use litellm_domain::usage::normalize::{
     XaiChatUsage, XaiResponsesUsage,
 };
 use litellm_domain::usage::{ServiceTier, Usage, UsageSource};
-use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
-use litellm_ports::clock::Clock;
+use litellm_infra_http::{HttpClients, OutboundResponse, UploadBody, UploadSource, UrlPolicy};
+use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{
     AudioProvider, Call, CallResult, Capabilities, ChatProvider, CompletionProvider,
     CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts,
@@ -45,6 +46,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::bound::{Exposure, SpecCostBound};
@@ -54,8 +56,8 @@ use crate::quirks::{
     UpstreamResponse,
 };
 use crate::spec::{
-    AuthKind, KEY_PLACEHOLDER, ModelListingKind, ProtocolsSpec, SpecProtocol, StreamFormat,
-    StreamUsage, UsageSourceSpec, ValidatedSpec, model_of,
+    AuthKind, KEY_PLACEHOLDER, ModelListingKind, ProtocolsSpec, SpecProtocol, SpecService,
+    StreamFormat, StreamUsage, UsageSourceSpec, ValidatedSpec, model_of,
 };
 
 /// Largest successful non-streaming response body read.
@@ -66,8 +68,19 @@ const DEFAULT_DONE_MARKER: &str = "[DONE]";
 const DEFAULT_RETRY_AFTER: &str = "retry-after";
 const JSON: &str = "application/json";
 const EVENT_STREAM: &str = "text/event-stream";
+const ANY_CONTENT: &str = "*/*";
 const COUNT_TOKENS_QUIRK: &str = "count_tokens";
 const MEDIA_GATE: &str = "compat";
+
+/// The payload of a service call: JSON, or a multipart form with its `Content-Type`.
+pub(crate) enum ServiceBody {
+    Json(Bytes),
+    Upload {
+        content_type: HeaderValue,
+        source: UploadSource,
+        cancel: CancellationToken,
+    },
+}
 
 /// What every adapter of one gateway shares.
 #[derive(Clone)]
@@ -80,6 +93,8 @@ pub struct CompatDeps {
     pub clock: Arc<dyn Clock>,
     /// `cost_bound.estimate_margin_permille` (E-T10-1 ①).
     pub estimate_margin_permille: u32,
+    /// Makes the boundary of a multipart request.
+    pub ids: Arc<dyn IdGen>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -93,6 +108,7 @@ pub struct CompatAdapter {
     http: HttpClients,
     global_policy: UrlPolicy,
     clock: Arc<dyn Clock>,
+    pub(crate) ids: Arc<dyn IdGen>,
     bound: SpecCostBound,
     upstream: Upstream,
 }
@@ -131,6 +147,7 @@ impl CompatAdapter {
             http: deps.http,
             global_policy: deps.global_policy,
             clock: deps.clock,
+            ids: deps.ids,
             bound,
             upstream: Upstream { spec, hook },
         })
@@ -256,8 +273,68 @@ impl CompatAdapter {
         let transport = Transport::new(self.http.clone(), self.global_policy.clone(), d, route)?;
         Ok(Outbound {
             transport,
-            request,
+            request: request.into(),
             model,
+            streaming,
+        })
+    }
+
+    /// The upstream request of one service call: the spec's declared path, its auth and the
+    /// payload the service implementation built.
+    pub(crate) fn service_outbound(
+        &self,
+        d: &DeploymentView<'_>,
+        credentials: &ResolvedCredentials,
+        route: PodRoute<'_>,
+        service: SpecService,
+        body: ServiceBody,
+        streaming: bool,
+    ) -> Result<Outbound, UpstreamError> {
+        let spec = &self.upstream.spec;
+        let declared = spec
+            .spec()
+            .services
+            .get(&service)
+            .ok_or_else(|| refused(UpstreamErrorClass::BadRequest))?;
+        if streaming && !declared.stream {
+            return Err(refused(UpstreamErrorClass::BadRequest));
+        }
+        if declared.native.is_some() {
+            return Err(self.unserved_error(service));
+        }
+        let path = service
+            .path(&spec.spec().endpoint.paths)
+            .ok_or_else(|| self.unserved_error(service))?;
+        let base = spec.base_url(d.base_url).map_err(|_| {
+            tracing::error!(deployment = %d.row.id, spec = %spec.spec().id, "compat_base_url_override_refused");
+            refused(UpstreamErrorClass::Server)
+        })?;
+        let mut url = self.upstream.join(path, base);
+        let accept = match (streaming, service) {
+            (true, _) => EVENT_STREAM,
+            (false, SpecService::AudioSpeech) => ANY_CONTENT,
+            (false, _) => JSON,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static(accept));
+        let content_type = match &body {
+            ServiceBody::Json(_) => HeaderValue::from_static(JSON),
+            ServiceBody::Upload { content_type, .. } => content_type.clone(),
+        };
+        headers.insert(CONTENT_TYPE, content_type);
+        self.authorize(&mut headers, &mut url, credentials, None)?;
+        let request = match body {
+            ServiceBody::Json(bytes) => Outgoing::from(build(Method::POST, &url, headers, bytes)?),
+            ServiceBody::Upload { source, cancel, .. } => {
+                let upload = UploadBody::new(source, MAX_UPLOAD_BYTES as u64, cancel);
+                Outgoing::from(build(Method::POST, &url, headers, upload)?)
+            }
+        };
+        let transport = Transport::new(self.http.clone(), self.global_policy.clone(), d, route)?;
+        Ok(Outbound {
+            transport,
+            request,
+            model: model_of(d).into_owned(),
             streaming,
         })
     }
@@ -319,10 +396,10 @@ impl CompatAdapter {
     }
 
     /// One non-streaming exchange within `total_non_stream`: the body of a 2xx response.
-    async fn exchange(
+    pub(crate) async fn exchange(
         &self,
         out: Outbound,
-        protocol: SpecProtocol,
+        protocol: Protocol,
         timeouts: &Timeouts,
         budget: Instant,
     ) -> Result<Bytes, UpstreamError> {
@@ -339,10 +416,10 @@ impl CompatAdapter {
     }
 
     /// The response when its status is 2xx, else its classified failure.
-    async fn success(
+    pub(crate) async fn success(
         &self,
         response: OutboundResponse,
-        protocol: SpecProtocol,
+        protocol: Protocol,
         model: &str,
     ) -> Result<OutboundResponse, UpstreamError> {
         if response.status.is_success() {
@@ -357,7 +434,7 @@ impl CompatAdapter {
         let spec = &self.upstream.spec;
         let cx = QuirkCx {
             spec,
-            protocol: protocol.protocol(),
+            protocol,
             model,
         };
         let class = self
@@ -389,7 +466,12 @@ impl CompatAdapter {
         let out = self.outbound(call.request, call.deployment, call.credentials, route)?;
         let model = out.model.clone();
         let bytes = self
-            .exchange(out, W::PROTOCOL, &call.timeouts, call.request_budget)
+            .exchange(
+                out,
+                W::PROTOCOL.protocol(),
+                &call.timeouts,
+                call.request_budget,
+            )
             .await?;
         self.upstream.parse::<W>(&bytes, &model)
     }
@@ -411,14 +493,24 @@ impl CompatAdapter {
             }
             (false, false) => {
                 let bytes = self
-                    .exchange(out, W::PROTOCOL, &call.timeouts, call.request_budget)
+                    .exchange(
+                        out,
+                        W::PROTOCOL.protocol(),
+                        &call.timeouts,
+                        call.request_budget,
+                    )
                     .await?;
                 let (resp, usage) = self.upstream.parse::<W>(&bytes, &model)?;
                 Ok(Outcome::Complete(resp, usage))
             }
             (true, false) => {
                 let bytes = self
-                    .exchange(out, W::PROTOCOL, &call.timeouts, call.request_budget)
+                    .exchange(
+                        out,
+                        W::PROTOCOL.protocol(),
+                        &call.timeouts,
+                        call.request_budget,
+                    )
                     .await?;
                 let (resp, usage) = self.upstream.parse::<W>(&bytes, &model)?;
                 let chunks = W::as_chunks(resp).ok_or_else(|| {
@@ -437,7 +529,8 @@ impl CompatAdapter {
                 let timeouts = call.timeouts;
                 let opened = async {
                     let sent = out.transport.send(out.request, &timeouts).await?;
-                    self.success(sent.response, W::PROTOCOL, &model).await
+                    self.success(sent.response, W::PROTOCOL.protocol(), &model)
+                        .await
                 };
                 let response = complete_by(opened, first_by).await?;
                 let events = self.upstream.clone().events::<W>(response, model);
@@ -499,11 +592,13 @@ impl CompatAdapter {
         let transport = Transport::new(self.http.clone(), self.global_policy.clone(), d, route)?;
         let out = Outbound {
             transport,
-            request,
+            request: request.into(),
             model,
             streaming: false,
         };
-        let bytes = self.exchange(out, protocol, &timeouts, budget).await?;
+        let bytes = self
+            .exchange(out, protocol.protocol(), &timeouts, budget)
+            .await?;
         serde_json::from_slice(&bytes).map_err(|_| malformed())
     }
 
@@ -546,12 +641,12 @@ impl CompatAdapter {
             .unwrap_or(started);
         let out = Outbound {
             transport,
-            request,
+            request: request.into(),
             model,
             streaming: false,
         };
         let bytes = self
-            .exchange(out, SpecProtocol::Chat, &timeouts, budget)
+            .exchange(out, Protocol::Chat, &timeouts, budget)
             .await?;
         let list: models::ModelList = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
         Ok(list
@@ -566,11 +661,11 @@ impl CompatAdapter {
     }
 }
 
-struct Outbound {
-    transport: Transport,
-    request: http::Request<Bytes>,
-    model: String,
-    streaming: bool,
+pub(crate) struct Outbound {
+    pub(crate) transport: Transport,
+    pub(crate) request: Outgoing,
+    pub(crate) model: String,
+    pub(crate) streaming: bool,
 }
 
 impl Upstream {
@@ -631,6 +726,11 @@ impl Upstream {
         if let Some(url) = self.hook.and_then(|hook| hook.resolve_url(cx, endpoint)) {
             return url;
         }
+        self.join(path, base)
+    }
+
+    /// `base` + `path`, with the spec's fixed query.
+    fn join(&self, path: &str, base: &Url) -> Url {
         let mut url = base.clone();
         url.set_path(&format!("{}{path}", base.path().trim_end_matches('/')));
         let query = &self.spec.spec().endpoint.query;
@@ -1046,12 +1146,12 @@ fn provider_code(body: &[u8], class: UpstreamErrorClass) -> Option<String> {
     code.map(|code| bounded_code(code, class))
 }
 
-fn build(
+fn build<B>(
     method: Method,
     url: &Url,
     headers: HeaderMap,
-    body: Bytes,
-) -> Result<http::Request<Bytes>, UpstreamError> {
+    body: B,
+) -> Result<http::Request<B>, UpstreamError> {
     let mut request = http::Request::builder()
         .method(method)
         .uri(url.as_str())

@@ -22,7 +22,7 @@ use serde_json::json;
 
 use super::wire::{FixedClock, RealCatalog, Target, http, loopback, price};
 
-const BASE: &str = r#"
+pub(super) const BASE: &str = r#"
 schema_version = 1
 id = "mistral"
 family = "compat_config"
@@ -93,10 +93,11 @@ fn deps() -> CompatDeps {
         prices: Arc::new(RealCatalog),
         clock: Arc::new(FixedClock),
         estimate_margin_permille: 100,
+        ids: Arc::new(litellm_app::UlidGen),
     }
 }
 
-fn adapter(text: &str) -> CompatAdapter {
+pub(super) fn adapter(text: &str) -> CompatAdapter {
     CompatAdapter::new(deps(), Arc::new(check(text).unwrap())).unwrap()
 }
 
@@ -258,7 +259,7 @@ fn a_native_implementation_is_for_built_in_specs_only() {
     );
 }
 
-fn frozen(body: FrozenBody) -> FrozenRequest {
+pub(super) fn frozen(body: FrozenBody) -> FrozenRequest {
     FrozenRequest {
         body,
         raw: Bytes::new(),

@@ -672,6 +672,7 @@ fn provider_services(
         prices: Arc::clone(&prices),
         clock: Arc::clone(&clock),
         estimate_margin_permille: cfg.cost_bound.estimate_margin_permille,
+        ids: Arc::new(UlidGen),
     };
     let sockets: Arc<dyn SocketDialer> = Arc::new(
         HttpSocketDialer::new(
