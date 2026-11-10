@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, project_id, state,\n                                   owner_user_id, owner_service_account_id, bound_role, name,\n                                   key_hash, key_prefix, issued_at, scopes, allowed_models,\n                                   allowed_tags, default_tags, limit_policy, expires_at,\n                                   rotation_interval_s, next_rotation_at, allowed_cidrs,\n                                   allowed_routes)\n             VALUES ($1, $1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10,\n                     timestamptz 'epoch' + $11::bigint * interval '1 microsecond',\n                     $12, $13, $14, $15, $16,\n                     timestamptz 'epoch' + $17::bigint * interval '1 microsecond', $18,\n                     timestamptz 'epoch' + $11::bigint * interval '1 microsecond'\n                       + $18::bigint * interval '1 second',\n                     $19::text[]::cidr[], $20)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Bytea",
+        "Text",
+        "Int8",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Jsonb",
+        "Int8",
+        "Int8",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "66e75b90cbd205144c43ee0d1362224ccd5939ae7963e99701326331bb13fb26"
+}

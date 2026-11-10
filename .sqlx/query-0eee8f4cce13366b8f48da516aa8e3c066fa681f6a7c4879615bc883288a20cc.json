@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM memberships m JOIN users u ON u.id = m.user_id\n                WHERE u.email = 'race@acme.test'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0eee8f4cce13366b8f48da516aa8e3c066fa681f6a7c4879615bc883288a20cc"
+}

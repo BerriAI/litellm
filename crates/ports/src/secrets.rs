@@ -141,6 +141,15 @@ pub trait SecretResolver: Send + Sync {
     ) -> impl Future<Output = Result<SecretValue, SecretError>> + Send;
 }
 
+impl<T: SecretResolver> SecretResolver for std::sync::Arc<T> {
+    fn resolve(
+        &self,
+        r: &SecretRef,
+    ) -> impl Future<Output = Result<SecretValue, SecretError>> + Send {
+        (**self).resolve(r)
+    }
+}
+
 /// Why an envelope operation failed. No variant carries key material or plaintext.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EnvelopeError {
@@ -157,6 +166,47 @@ pub enum EnvelopeError {
     Decrypt,
     #[error("kek could not be resolved: {0}")]
     Resolve(SecretError),
+}
+
+/// What a subkey derived from a KEK is used for; each purpose yields an independent key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SubkeyPurpose {
+    SourceEncoding,
+    McpCursor,
+    BridgeEnvelope,
+    UiPluginToken,
+    Onboarding,
+}
+
+impl SubkeyPurpose {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::SourceEncoding => "source_encoding",
+            Self::McpCursor => "mcp_cursor",
+            Self::BridgeEnvelope => "bridge_envelope",
+            Self::UiPluginToken => "ui_plugin_token",
+            Self::Onboarding => "onboarding",
+        }
+    }
+}
+
+/// The subkeys of the KEKs a short-lived token may be sealed or opened with: the first entry
+/// belongs to the active KEK (tokens are sealed with it), the next to the rotation target when
+/// there is one (tokens sealed under either open).
+pub trait SubkeySource: Send + Sync {
+    fn subkeys(
+        &self,
+        purpose: SubkeyPurpose,
+    ) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>, EnvelopeError>;
+}
+
+impl<T: SubkeySource> SubkeySource for std::sync::Arc<T> {
+    fn subkeys(
+        &self,
+        purpose: SubkeyPurpose,
+    ) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>, EnvelopeError> {
+        (**self).subkeys(purpose)
+    }
 }
 
 /// Envelope encryption: each record is sealed under its own random data key (DEK), which is

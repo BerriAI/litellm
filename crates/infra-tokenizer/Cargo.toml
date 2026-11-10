@@ -11,4 +11,7 @@ workspace = true
 
 [dependencies]
 tiktoken-rs.workspace = true
+tokenizers.workspace = true
+sha2.workspace = true
+hex.workspace = true
 litellm-ports.workspace = true

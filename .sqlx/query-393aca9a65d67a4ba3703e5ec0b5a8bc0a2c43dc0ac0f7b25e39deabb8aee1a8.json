@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE invitations SET revoked_at = now()\n          WHERE email = (SELECT lower(email) FROM users WHERE id = $1)\n            AND accepted_at IS NULL AND revoked_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "393aca9a65d67a4ba3703e5ec0b5a8bc0a2c43dc0ac0f7b25e39deabb8aee1a8"
+}

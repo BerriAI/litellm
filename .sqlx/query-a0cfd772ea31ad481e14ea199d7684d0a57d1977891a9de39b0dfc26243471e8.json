@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g.display_name, t.org_id AS \"org_id?\", t.id AS \"team_id?\"\n                 FROM scim_group_members m\n                 JOIN scim_groups g ON g.id = m.group_id AND g.provider_id = $2\n                                   AND g.deleted_at IS NULL\n                 LEFT JOIN teams t ON t.id = g.team_id AND t.deleted_at IS NULL AND NOT t.is_system\n                WHERE m.user_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "display_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_id?",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a0cfd772ea31ad481e14ea199d7684d0a57d1977891a9de39b0dfc26243471e8"
+}

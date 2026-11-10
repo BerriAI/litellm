@@ -13,13 +13,13 @@ use litellm_ports::provider::{
     CostBoundProvider, DeploymentView, FrozenBody, FrozenRequest, Provider, upstream_model_of,
 };
 
-use crate::adapter::OpenAiAdapter;
+use crate::families::OpenAiFamilies;
 
 const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
     Unboundable { unit, reason }
 }
 
-impl CostBoundProvider for OpenAiAdapter {
+impl CostBoundProvider for OpenAiFamilies {
     fn bound(
         &self,
         d: &DeploymentView<'_>,
@@ -78,7 +78,7 @@ impl CostBoundProvider for OpenAiAdapter {
     }
 }
 
-impl OpenAiAdapter {
+impl OpenAiFamilies {
     fn pricing(&self, price: &PriceVersion) -> PricingContext {
         PricingContext {
             at: self.deps.clock.now(),

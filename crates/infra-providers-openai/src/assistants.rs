@@ -12,7 +12,7 @@ use litellm_ports::provider::{
 };
 use litellm_protocol::assistants::{self, RunStage};
 
-use crate::adapter::{Ctx, OpenAiAdapter, Spec, created, nested_ref, split_ref};
+use crate::families::{Ctx, OpenAiFamilies, Spec, created, nested_ref, split_ref};
 use crate::usage::{requested, run};
 
 const ASSISTANTS: &str = "assistants";
@@ -32,7 +32,7 @@ fn phase(run: assistants::Run) -> JobPoll<assistants::Run> {
     }
 }
 
-impl AssistantsProvider for OpenAiAdapter {
+impl AssistantsProvider for OpenAiFamilies {
     fn create_assistant_on<'a>(
         &'a self,
         call: Call<'a, assistants::CreateAssistantRequest>,

@@ -4,6 +4,8 @@
 use litellm_infra_tokenizer::{Encoding, TiktokenTokenizer};
 use litellm_ports::tokenizer::Tokenizer;
 
+mod p5_hf;
+
 fn assert_fixture_counts(encoding: Encoding, fixture: &str) {
     let tokenizer = TiktokenTokenizer::new(encoding).unwrap();
     let text = std::fs::read_to_string(litellm_test_suite::fixture_path(fixture)).unwrap();

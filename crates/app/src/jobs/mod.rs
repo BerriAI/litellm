@@ -20,6 +20,7 @@ use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::idempotency::IdempotencyRepo;
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::keys::KeyError;
+use litellm_ports::license::LicenseRepoError;
 use litellm_ports::ops::RegistryError;
 use litellm_ports::secrets::{DekRepoError, KekStoreError};
 
@@ -139,6 +140,17 @@ impl From<RegistryError> for RunFailure {
     fn from(error: RegistryError) -> Self {
         match error {
             RegistryError::Fenced(fenced @ JobError::Fenced { .. }) => Self::Fenced(fenced),
+            other => Self::failed(other),
+        }
+    }
+}
+
+impl From<LicenseRepoError> for RunFailure {
+    fn from(error: LicenseRepoError) -> Self {
+        match error {
+            LicenseRepoError::Fenced { mine, current } => {
+                Self::Fenced(JobError::Fenced { mine, current })
+            }
             other => Self::failed(other),
         }
     }

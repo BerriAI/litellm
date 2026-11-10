@@ -35,8 +35,6 @@ use litellm_ports::session::{RealtimeProvider, SocketDialer};
 use litellm_protocol::generate_content::{self, Invocation};
 use url::Url;
 
-pub const GEMINI: &str = "gemini";
-
 const API_VERSION: &str = "v1beta";
 const JSON: &str = "application/json";
 const EVENT_STREAM: &str = "text/event-stream";
@@ -44,7 +42,7 @@ const MODEL_PREFIX: &str = "models/";
 const PROVEN_ZERO: [u16; 5] = [400, 401, 403, 404, 429];
 
 #[derive(Clone)]
-pub struct GoogleDeps {
+pub struct GoogleNativeDeps {
     pub http: HttpClients,
     /// The URL policy of gateway-wide deployments.
     pub global_policy: UrlPolicy,
@@ -54,11 +52,11 @@ pub struct GoogleDeps {
 }
 
 pub struct GoogleAdapter {
-    pub(crate) deps: GoogleDeps,
+    pub(crate) deps: GoogleNativeDeps,
 }
 
 impl GoogleAdapter {
-    pub fn new(deps: GoogleDeps) -> GoogleAdapter {
+    pub fn new(deps: GoogleNativeDeps) -> GoogleAdapter {
         GoogleAdapter { deps }
     }
 
@@ -179,7 +177,7 @@ fn event(data: &str) -> Result<Parsed<generate_content::Chunk>, UpstreamError> {
 
 impl Provider for GoogleAdapter {
     fn id(&self) -> ProviderId {
-        ProviderId(GEMINI.to_owned())
+        ProviderId(crate::gemini::PROVIDER_ID.to_owned())
     }
 
     fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {

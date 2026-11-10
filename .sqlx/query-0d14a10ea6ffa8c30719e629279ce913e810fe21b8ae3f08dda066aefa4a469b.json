@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO jwt_key_mappings (id, provider_id, claim_name, claim_value, key_id, created_by)\n             VALUES ($1, $2, $3, $4, $5, 'test')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0d14a10ea6ffa8c30719e629279ce913e810fe21b8ae3f08dda066aefa4a469b"
+}

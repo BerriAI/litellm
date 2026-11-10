@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO org_email_domains\n               (id, domain, org_id, status, challenge_token, requested_by_user_id)\n             SELECT $1, $2, o.id, 'pending', $4, $5\n               FROM organizations o WHERE o.id = $3 AND o.deleted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "184483dc13a041cc3dedc822fdb504324f5e6564807cb31ccb7cb9ace2d87a2b"
+}

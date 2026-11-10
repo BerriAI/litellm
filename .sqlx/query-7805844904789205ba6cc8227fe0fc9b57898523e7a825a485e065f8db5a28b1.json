@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM teams\n          WHERE id = $1 AND deleted_at IS NULL AND NOT is_system\n            AND ($2::uuid IS NULL OR org_id = $2)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7805844904789205ba6cc8227fe0fc9b57898523e7a825a485e065f8db5a28b1"
+}

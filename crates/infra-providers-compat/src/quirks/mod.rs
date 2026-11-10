@@ -1,20 +1,13 @@
-//! Difference hooks of the "OpenAI compatible, with differences" providers (§7.4.4). A hook only
-//! rewrites the protocol layer; it never touches billing, limits or routing, never adds a
-//! parameter outside the support table (the parameter check runs again after it), never changes
-//! the meaning of normalized usage and never bypasses `UrlPolicy`. Request rewrites are Task 11b,
-//! response rewrites Task 39.
+//! The hooks of the built-in `compat_quirks` specs (§7.3.8 #8, #10–14) and the helpers they share.
+//! The hook trait and its types live in `infra-providers-core`.
 
-use std::collections::BTreeMap;
-
-use http::HeaderMap;
 use litellm_domain::router::UpstreamErrorClass;
-use litellm_domain::router::policy::Endpoint;
-use litellm_ports::provider::{FrozenBody, Protocol, ProtocolSet};
-use litellm_protocol::{Extra, Nullable, chat, completions, embeddings, messages, responses};
+use litellm_ports::provider::FrozenBody;
+use litellm_protocol::{Extra, Nullable, chat};
+use serde_json::Value;
 use serde_json::value::RawValue;
-use url::Url;
 
-use crate::spec::ValidatedSpec;
+pub use litellm_infra_providers_core::quirks::*;
 
 mod deepseek;
 mod fireworks_ai;
@@ -24,120 +17,6 @@ mod together_ai;
 mod xai;
 
 pub use mistral::MAGISTRAL_REASONING_PROMPT;
-
-/// The compile-time hook table, keyed by the id a spec's `quirks` names.
-pub type QuirkRegistry = phf::Map<&'static str, &'static dyn CompatQuirks>;
-
-/// What a hook sees of the call.
-#[derive(Debug, Clone, Copy)]
-pub struct QuirkCx<'a> {
-    pub spec: &'a ValidatedSpec,
-    pub protocol: Protocol,
-    pub model: &'a str,
-}
-
-/// The upstream request after the parameter matrix.
-pub struct UpstreamRequest {
-    pub body: FrozenBody,
-    pub headers: HeaderMap,
-}
-
-pub enum UpstreamResponse {
-    Chat(chat::Response),
-    Messages(messages::Response),
-    Responses(responses::Response),
-    Completions(completions::Response),
-    Embeddings(embeddings::Response),
-}
-
-pub enum UpstreamChunk {
-    Chat(chat::Chunk),
-    Messages(messages::StreamEvent),
-    Responses(responses::StreamEvent),
-    Completions(completions::Chunk),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChunkAction {
-    Keep,
-    Drop,
-}
-
-/// The fields a hook rewrote, written to the trace; lossy ones feed the lossy counter.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct QuirkReport {
-    pub rewritten: Vec<&'static str>,
-    pub lossy: Vec<&'static str>,
-}
-
-impl QuirkReport {
-    pub const NONE: QuirkReport = QuirkReport {
-        rewritten: Vec::new(),
-        lossy: Vec::new(),
-    };
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("quirk hook `{quirk}` failed: {reason}")]
-pub struct QuirkError {
-    pub quirk: &'static str,
-    pub reason: String,
-}
-
-/// Provider-specific usage fields named by the spec's `usage.extras` (ADR-001).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UsageExtras {
-    pub counts: BTreeMap<String, u64>,
-}
-
-pub trait CompatQuirks: Send + Sync {
-    fn id(&self) -> &'static str;
-    fn protocols(&self) -> ProtocolSet;
-
-    fn rewrite_request(
-        &self,
-        _cx: &QuirkCx<'_>,
-        _req: &mut UpstreamRequest,
-    ) -> Result<QuirkReport, QuirkError> {
-        Ok(QuirkReport::NONE)
-    }
-
-    fn rewrite_response(
-        &self,
-        _cx: &QuirkCx<'_>,
-        _resp: &mut UpstreamResponse,
-    ) -> Result<QuirkReport, QuirkError> {
-        Ok(QuirkReport::NONE)
-    }
-
-    fn rewrite_chunk(
-        &self,
-        _cx: &QuirkCx<'_>,
-        _chunk: &mut UpstreamChunk,
-    ) -> Result<ChunkAction, QuirkError> {
-        Ok(ChunkAction::Keep)
-    }
-
-    /// Runs before the spec's `errors.rules`; `None` falls back to them.
-    fn classify_error(
-        &self,
-        _cx: &QuirkCx<'_>,
-        _status: u16,
-        _headers: &HeaderMap,
-        _body: &[u8],
-    ) -> Option<UpstreamErrorClass> {
-        None
-    }
-
-    fn usage_extras(&self, _raw: &RawValue) -> Result<UsageExtras, QuirkError> {
-        Ok(UsageExtras::default())
-    }
-
-    /// A per-model URL; the result still goes through `UrlPolicy` and the credential origin.
-    fn resolve_url(&self, _cx: &QuirkCx<'_>, _endpoint: &Endpoint) -> Option<Url> {
-        None
-    }
-}
 
 /// The hooks of the built-in `compat_quirks` specs (§7.3.8 #8, #10–14).
 pub static BUILTIN_QUIRKS: QuirkRegistry = phf::phf_map! {
@@ -217,9 +96,8 @@ fn without_strict(tools: Option<&mut [chat::Tool]>) -> bool {
     })
 }
 
-/// The tool a response format is sent as to an upstream that cannot take one (`json_tool_call`,
-/// the reference's `RESPONSE_FORMAT_TOOL_NAME`).
-const JSON_TOOL: &str = "json_tool_call";
+/// The reserved name of the tool a response format is sent as to an upstream that cannot take one.
+const JSON_TOOL: &str = "litellm_json_response";
 
 fn json_tool(schema: Box<RawValue>) -> chat::Tool {
     chat::Tool {
@@ -233,4 +111,125 @@ fn json_tool(schema: Box<RawValue>) -> chat::Tool {
         }),
         extra: Extra::new(),
     }
+}
+
+/// The chat response of an upstream response, if it is one.
+fn chat_response(resp: &mut UpstreamResponse) -> Option<&mut chat::Response> {
+    match resp {
+        UpstreamResponse::Chat(resp) => Some(resp),
+        _ => None,
+    }
+}
+
+fn chat_chunk(chunk: &mut UpstreamChunk) -> Option<&mut chat::Chunk> {
+    match chunk {
+        UpstreamChunk::Chat(chunk) => Some(chunk),
+        _ => None,
+    }
+}
+
+const CONTEXT_MARKERS: [&str; 3] = [
+    "maximum context length",
+    "`inputs` tokens + `max_new_tokens` must be",
+    "exceeds the available context size",
+];
+
+/// `ContextWindow` for a 400, 413 or 422 whose error names the context limit by code or by one of
+/// the known phrases. Only the class leaves this function, nothing of the body does.
+fn context_window_class(status: u16, body: &[u8]) -> Option<UpstreamErrorClass> {
+    if !matches!(status, 400 | 413 | 422) {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let error = value.get("error")?;
+    let code = error.get("code").and_then(Value::as_str);
+    let message = error
+        .as_str()
+        .or_else(|| error.get("message").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let overflow = code == Some("context_length_exceeded")
+        || CONTEXT_MARKERS
+            .iter()
+            .any(|marker| message.contains(marker));
+    overflow.then_some(UpstreamErrorClass::ContextWindow)
+}
+
+/// A schema sent as the `litellm_json_response` tool comes back as that tool's call. When it is a
+/// choice's only call, its arguments are the message content again.
+fn restore_json_tool(resp: &mut chat::Response) -> bool {
+    let mut restored = false;
+    for choice in &mut resp.choices {
+        let only_json_tool = matches!(
+            choice.message.tool_calls.as_deref(),
+            Some([call]) if call.function.name == JSON_TOOL
+        );
+        if !only_json_tool {
+            continue;
+        }
+        let Some(call) = choice
+            .message
+            .tool_calls
+            .take()
+            .and_then(|calls| calls.into_iter().next())
+        else {
+            continue;
+        };
+        choice.message.content = Nullable::Value(call.function.arguments);
+        if choice
+            .finish_reason
+            .value()
+            .is_some_and(|reason| reason == "tool_calls")
+        {
+            choice.finish_reason = Nullable::Value("stop".to_owned());
+        }
+        restored = true;
+    }
+    restored
+}
+
+/// Moves a string `reasoning` field of a message or delta to `reasoning_content`.
+fn reasoning_to_content(extra: &mut Extra, reasoning_content: &mut Option<String>) -> bool {
+    let Some(Value::String(text)) = extra.remove("reasoning") else {
+        return false;
+    };
+    if reasoning_content.is_none() {
+        *reasoning_content = Some(text);
+    }
+    true
+}
+
+/// Removes the named upstream-only fields; whether any was there.
+fn strip_fields(extra: &mut Extra, names: &[&str]) -> bool {
+    names
+        .iter()
+        .filter(|name| extra.remove(**name).is_some())
+        .count()
+        > 0
+}
+
+fn value_mut<T>(field: &mut Nullable<T>) -> Option<&mut T> {
+    match field {
+        Nullable::Value(value) => Some(value),
+        Nullable::Absent | Nullable::Null => None,
+    }
+}
+
+/// A request that already uses the reserved response-format tool name is refused, so a response
+/// carrying that tool is always the gateway's own.
+fn refuse_reserved_tool(
+    quirk: &'static str,
+    tools: Option<&[chat::Tool]>,
+) -> Result<(), QuirkError> {
+    let taken = tools
+        .into_iter()
+        .flatten()
+        .any(|tool| tool.function.as_ref().is_some_and(|f| f.name == JSON_TOOL));
+    if taken {
+        return Err(QuirkError {
+            quirk,
+            reason: format!("`{JSON_TOOL}` is reserved for the response format"),
+        });
+    }
+    Ok(())
 }

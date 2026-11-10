@@ -14,7 +14,7 @@ use litellm_ports::provider::{
 use litellm_protocol::video;
 use rust_decimal::Decimal;
 
-use crate::adapter::{Ctx, OpenAiAdapter, Spec};
+use crate::families::{Ctx, OpenAiFamilies, Spec};
 use crate::status;
 use crate::usage::requested;
 
@@ -30,7 +30,7 @@ fn resolution(size: Option<&str>) -> VideoResolution {
     VideoResolution::new(&label)
 }
 
-impl VideoProvider for OpenAiAdapter {
+impl VideoProvider for OpenAiFamilies {
     fn submit<'a>(&'a self, call: Call<'a, VideoRequest>) -> ProviderFuture<'a, ProviderJobRef> {
         Box::pin(async move {
             let ctx = Ctx::of(&call);

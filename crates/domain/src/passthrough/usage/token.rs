@@ -245,11 +245,11 @@ fn openai_usage(route: OpenaiRoute, usage: Option<&Value>) -> Result<Usage, Unpa
     match route {
         OpenaiRoute::Chat => {
             let usage: OpenAiChatUsage = wire(usage)?;
-            normalized(usage.normalize())
+            normalized(usage.normalize(None))
         }
         OpenaiRoute::Responses => {
             let usage: OpenAiResponsesUsage = wire(usage)?;
-            normalized(usage.normalize())
+            normalized(usage.normalize(None))
         }
         OpenaiRoute::Embeddings => {
             let tokens = usage
@@ -639,7 +639,7 @@ fn raw_facts(ex: &Exchange<'_>, body: &[u8]) -> Result<Facts, Unparsed> {
         return Ok(Facts::priced(model, usage));
     }
     let usage: OpenAiChatUsage = wire(doc.get("usage"))?;
-    Ok(Facts::priced(model, normalized(usage.normalize())?))
+    Ok(Facts::priced(model, normalized(usage.normalize(None))?))
 }
 
 fn search_facts() -> Facts {

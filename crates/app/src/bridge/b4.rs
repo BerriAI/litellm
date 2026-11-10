@@ -1,13 +1,18 @@
 //! B4: messages → responses (§7.5.3).
 
+use futures_util::Stream;
 use litellm_protocol::{ContentSource, Extra, messages, responses};
 use serde_json::{Value, json};
 
 use super::{
     BridgeCx, BridgeError, LossyReport, Recorder,
     b3::{
-        block_field, custom_tool_parts, parallel_tool_calls, search_result_text, system_texts,
-        text_extra, thinking_effort, unsupported_params, user_id,
+        MessagesWriter, block_field, custom_tool_parts, messages_response, parallel_tool_calls,
+        search_result_text, system_texts, text_extra, thinking_effort, unsupported_params, user_id,
+    },
+    b7::{
+        ReplyCx, ResponseError, ResponsesReader, StreamFault, Streamed, drive,
+        reply_from_responses, respond,
     },
     data_url_of, from_raw, malformed, to_raw,
 };
@@ -429,4 +434,32 @@ fn tool_choice(
         }
     };
     Ok((converted, parallel))
+}
+
+/// A Responses response as the Anthropic message the client asked for (§7.5.3 B4, response
+/// rows). Reasoning text becomes an unsigned thinking block. OpenAI `encrypted_content` and an
+/// Anthropic `signature` cannot be converted into each other, so the encrypted value never
+/// reaches a messages client: it is reported `Lossy` (`reasoning.encrypted_content`).
+pub fn response(
+    dst: responses::Response,
+    cx: &ReplyCx<'_>,
+) -> Result<(messages::Response, LossyReport), ResponseError> {
+    respond(dst, cx, reply_from_responses, messages_response)
+}
+
+/// A Responses stream as messages events (§7.5.3 B4). A fault ends the stream with `Err` after
+/// the lossy report; the caller writes the client's `error` event from its fixed text.
+pub fn stream<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+) -> impl Stream<Item = Result<Streamed<messages::StreamEvent>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<responses::StreamEvent, StreamFault>>,
+{
+    drive(
+        dst,
+        ResponsesReader::new(cx.ids),
+        MessagesWriter::new(),
+        cx.bridge.unsupported,
+    )
 }

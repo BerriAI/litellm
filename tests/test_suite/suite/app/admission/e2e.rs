@@ -18,6 +18,7 @@ use litellm_app::admission::{
 };
 use litellm_app::auth::{AuthConfig, KeyAdmission, Principal};
 use litellm_app::end_users::EndUserCache;
+use litellm_app::license::RuntimeGate;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::scopes::AllowedModels;
 use litellm_domain::authz::{AuthMethod, Caller, KeyScope};
@@ -74,6 +75,7 @@ use super::super::keys::{Fx, body, fixture, request};
 use crate::infra_postgres::billing::{
     activate_embedded_catalog, counted, money, monthly, statement_counts,
 };
+use crate::support::license_kit::LicenseKit;
 use crate::support::{LogBuf, bounded, capture_logs, logged_times, wait_for_lock_waiters};
 
 /// Upper bound of one test operation.
@@ -126,6 +128,8 @@ pub(crate) struct Setup {
     pub(crate) team_allowed_tags: Vec<String>,
     /// Tags of the organization: `(name, policy)`.
     pub(crate) tags: Vec<(String, Option<LimitPolicy>)>,
+    /// Whether a license grants `priority_reservation` (a real signed license is imported).
+    pub(crate) licensed: bool,
 }
 
 impl Default for Setup {
@@ -151,6 +155,7 @@ impl Default for Setup {
             key_class: None,
             team_allowed_tags: Vec::new(),
             tags: Vec::new(),
+            licensed: true,
         }
     }
 }
@@ -218,6 +223,8 @@ pub(crate) struct Stack {
     pub(in crate::app) end_users: Arc<EndUserCache<PgEndUserRepo>>,
     pub(in crate::app) backlog: BacklogGuard,
     pub(in crate::app) service: Service,
+    pub(in crate::app) licensing: LicenseKit,
+    pub(in crate::app) gate: Arc<dyn RuntimeGate>,
     pub(in crate::app) cfg: AdmissionConfig,
     pub(in crate::app) price: PriceVersion,
     pub(in crate::app) group: ModelGroupId,
@@ -394,8 +401,17 @@ impl Stack {
             fail_open: s.fail_open,
             per_scope_headers: true,
         };
+        let licensing = LicenseKit::new(&fx.h.pools, &fx.h.pool, fx.h.root.clone());
+        if s.licensed {
+            licensing.grant(&["priority_reservation"]).await;
+        }
+        let gate = licensing.runtime_gate();
         Stack {
-            service: service_over(&repo, &limiter, &end_users, &backlog, &running, &fx, cfg),
+            service: service_over(
+                &repo, &limiter, &end_users, &backlog, &running, &fx, &gate, cfg,
+            ),
+            licensing,
+            gate,
             fx,
             running,
             redis,
@@ -424,6 +440,7 @@ impl Stack {
             &self.backlog,
             &self.running,
             &self.fx,
+            &self.gate,
             cfg,
         )
     }
@@ -447,6 +464,7 @@ impl Stack {
             &self.backlog,
             &self.running,
             &self.fx,
+            &self.gate,
             AdmissionConfig {
                 fail_open,
                 ..self.cfg
@@ -559,6 +577,7 @@ impl Stack {
             },
             evidence: None,
             meta: Default::default(),
+            free_quota: None,
         }
     }
 
@@ -749,6 +768,7 @@ impl Stack {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn service_over(
     repo: &PgBillingRepo,
     limiter: &Arc<RedisLimiter>,
@@ -756,6 +776,7 @@ fn service_over(
     backlog: &BacklogGuard,
     running: &Running,
     fx: &Fx,
+    gate: &Arc<dyn RuntimeGate>,
     cfg: AdmissionConfig,
 ) -> Service {
     let (_, live) = watch::channel(1_u32);
@@ -770,6 +791,7 @@ fn service_over(
             snapshot: running.handle.clone(),
             clock: fx.clock.clone(),
             ids: UlidGen,
+            gate: Arc::clone(gate),
         },
         cfg,
     )
@@ -2981,6 +3003,7 @@ async fn unconfirmed_settlement_keeps_the_ticket_for_a_retry() {
             &s.backlog,
             &s.running,
             &s.fx,
+            &s.gate,
             s.cfg,
         );
         let p = s.principal().await;
@@ -3277,6 +3300,7 @@ async fn settle_retry_keeps_attached_effects() {
             &s.backlog,
             &s.running,
             &s.fx,
+            &s.gate,
             s.cfg,
         );
         let p = s.principal().await;
@@ -3563,6 +3587,7 @@ async fn abandon_with_the_ledger_down_still_gives_the_limiter_back() {
             &s.backlog,
             &s.running,
             &s.fx,
+            &s.gate,
             s.cfg,
         );
         let p = s.principal().await;

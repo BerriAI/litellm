@@ -205,6 +205,9 @@ fn service_meter(unit: &ServiceUnit) -> Meter {
         ServiceUnit::ProvisionedSeconds => Meter::WallClockSecond,
         ServiceUnit::DbuTokensIn => Meter::Feature(Feature::DbuTokenIn),
         ServiceUnit::DbuTokensOut => Meter::Feature(Feature::DbuTokenOut),
+        ServiceUnit::TextCharsIn => Meter::Input(InputUnit::Character),
+        ServiceUnit::ImageInCount => Meter::Input(InputUnit::Image),
+        ServiceUnit::ImageOutPixels => Meter::Output(OutputUnit::Pixel),
     }
 }
 

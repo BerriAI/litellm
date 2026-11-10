@@ -71,7 +71,7 @@ pub fn signing_input(format: &str, payload: &[u8]) -> Vec<u8> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Envelope {
-    pub format: String,
+    pub purpose: KeyPurpose,
     pub key_id: String,
     pub payload: Vec<u8>,
     pub signature: [u8; 64],
@@ -91,15 +91,13 @@ fn json_error(e: &serde_json::Error) -> DocError {
 
 pub fn parse_envelope(bytes: &[u8]) -> Result<Envelope, DocError> {
     let raw: RawEnvelope = serde_json::from_slice(bytes).map_err(|e| json_error(&e))?;
-    if KeyPurpose::from_format(&raw.format).is_none() {
-        return Err(DocError::Format);
-    }
+    let purpose = KeyPurpose::from_format(&raw.format).ok_or(DocError::Format)?;
     let decode = |s: &str| URL_SAFE_NO_PAD.decode(s).map_err(|_| DocError::BadBase64);
     let payload = decode(&raw.payload)?;
     let signature = <[u8; 64]>::try_from(decode(&raw.signature)?.as_slice())
         .map_err(|_| DocError::BadSignatureLength)?;
     Ok(Envelope {
-        format: raw.format,
+        purpose,
         key_id: raw.key_id,
         payload,
         signature,

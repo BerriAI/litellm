@@ -91,6 +91,19 @@ pub enum WriteClass {
     Delete,
 }
 
+impl WriteClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WriteClass::Create => "create",
+            WriteClass::Expand => "expand",
+            WriteClass::Neutral => "neutral",
+            WriteClass::Narrow => "narrow",
+            WriteClass::Disable => "disable",
+            WriteClass::Delete => "delete",
+        }
+    }
+}
+
 /// Classifies a write for gating. Anything that cannot be proven not to widen the configuration
 /// is `Expand` (§8.17.5). The rules depend only on the shape of the config, not on the feature.
 pub fn classify_write(

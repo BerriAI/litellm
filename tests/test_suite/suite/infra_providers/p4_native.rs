@@ -12,7 +12,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use litellm_domain::router::UpstreamErrorClass;
-use litellm_infra_providers_openai::{Flavor, OpenAiAdapter};
+use litellm_infra_providers_openai::{Flavor, OpenAiFamilies};
 use litellm_ports::passthrough::{FaultKind, SocketMessage, UpstreamFault};
 use litellm_ports::provider::{
     AssistantsProvider, CancelAck, ContainersProvider, DeleteOutcome, EvalsProvider,
@@ -32,18 +32,20 @@ use super::wire::{
 };
 
 fn google_adapter(sockets: Arc<ScriptedDialer>) -> litellm_infra_providers_google::GoogleAdapter {
-    litellm_infra_providers_google::GoogleAdapter::new(litellm_infra_providers_google::GoogleDeps {
-        http: http(),
-        global_policy: loopback(),
-        sockets,
-        prices: Arc::new(RealCatalog),
-        clock: Arc::new(FixedClock),
-    })
+    litellm_infra_providers_google::GoogleAdapter::new(
+        litellm_infra_providers_google::GoogleNativeDeps {
+            http: http(),
+            global_policy: loopback(),
+            sockets,
+            prices: Arc::new(RealCatalog),
+            clock: Arc::new(FixedClock),
+        },
+    )
 }
 
 fn anthropic_adapter() -> litellm_infra_providers_anthropic::SkillsAdapter {
     litellm_infra_providers_anthropic::SkillsAdapter::new(
-        litellm_infra_providers_anthropic::AnthropicDeps {
+        litellm_infra_providers_anthropic::SkillsDeps {
             http: http(),
             global_policy: loopback(),
             clock: Arc::new(FixedClock),
@@ -63,7 +65,7 @@ fn no_sockets() -> Arc<ScriptedDialer> {
 struct Rig {
     server: RecordingServer,
     target: Target,
-    adapter: OpenAiAdapter,
+    adapter: OpenAiFamilies,
     creds: ResolvedCredentials,
 }
 

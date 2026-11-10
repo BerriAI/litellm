@@ -151,6 +151,7 @@ define_ulid_id!(
     InvitationId,
     ScimGroupId,
     EmailDomainClaimId,
+    JwtKeyMappingId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).

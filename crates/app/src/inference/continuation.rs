@@ -79,11 +79,13 @@ impl Seam {
     }
 }
 
-/// The id and creation time the client's stream opened with; the continuation's chunks carry them.
+/// The id, creation time and model the client's stream opened with; the chunks of a continuation
+/// and a closing usage chunk carry them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub id: String,
     pub created: u64,
+    pub model: Option<String>,
 }
 
 /// The tokens the attempts before a continuation were settled at, which its usage chunk adds up

@@ -54,6 +54,10 @@ pub struct BoundInputs {
     /// The provider's maximum audio duration.
     pub audio_max_seconds: Option<Decimal>,
     pub tts_chars: Option<u64>,
+    /// Characters of the request text a character-priced chat model reads.
+    pub text_chars: Option<u64>,
+    /// Images the request sends in (edit and variation inputs).
+    pub image_in_n: Option<u64>,
     pub video_out_seconds: Option<Decimal>,
     pub ocr_pages: Option<u64>,
     pub ocr_max_credit_per_page: Option<Decimal>,
@@ -121,6 +125,9 @@ pub enum BoundUnit {
     ComputerUseTokensOut,
     DbuTokensIn,
     DbuTokensOut,
+    TextCharsIn,
+    ImageInCount,
+    ImageOutPixels,
     Requests,
 }
 
@@ -169,6 +176,9 @@ impl BoundUnit {
             BoundUnit::ComputerUseTokensOut => "computer_use_tokens_out",
             BoundUnit::DbuTokensIn => "dbu_tokens_in",
             BoundUnit::DbuTokensOut => "dbu_tokens_out",
+            BoundUnit::TextCharsIn => "text_chars_in",
+            BoundUnit::ImageInCount => "image_in_count",
+            BoundUnit::ImageOutPixels => "image_out_pixels",
             BoundUnit::Requests => "requests",
         }
     }
@@ -219,13 +229,15 @@ pub fn unit_upper_bound(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, 
         | BoundUnit::DbuTokensIn
         | BoundUnit::DbuTokensOut => Err(unit.fail("no_rule")),
         BoundUnit::ImageCount => count(u64::from(unit.need(inp.image_n)?)),
-        BoundUnit::ImagePixels => {
+        BoundUnit::ImagePixels | BoundUnit::ImageOutPixels => {
             let (width, height) = unit.need(inp.image_pixels)?;
             let pixels = unit.mul(u64::from(width), u64::from(height))?;
             count(unit.mul(u64::from(unit.need(inp.image_n)?), pixels)?)
         }
         BoundUnit::AudioInSeconds => audio_seconds(unit, inp),
         BoundUnit::TtsCharacters => count(unit.need(inp.tts_chars)?),
+        BoundUnit::TextCharsIn => count(unit.need(inp.text_chars)?),
+        BoundUnit::ImageInCount => count(unit.need(inp.image_in_n)?),
         BoundUnit::VideoOutSeconds => unit.decimal(unit.need(inp.video_out_seconds)?),
         BoundUnit::OcrPages | BoundUnit::OcrAnnotationPages => count(unit.need(inp.ocr_pages)?),
         BoundUnit::OcrCredits => {

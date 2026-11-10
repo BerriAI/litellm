@@ -6,13 +6,13 @@ use litellm_ports::provider::{
 };
 use litellm_protocol::vector_stores;
 
-use crate::adapter::{Ctx, OpenAiAdapter, Spec, created};
+use crate::families::{Ctx, OpenAiFamilies, Spec, created};
 use crate::usage::requested;
 
 const STORES: &str = "vector_stores";
 const FILES: &str = "files";
 
-impl VectorStoresProvider for OpenAiAdapter {
+impl VectorStoresProvider for OpenAiFamilies {
     fn create_on<'a>(
         &'a self,
         call: Call<'a, vector_stores::CreateRequest>,

@@ -15,7 +15,7 @@ use litellm_protocol::batches;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::adapter::{Ctx, OpenAiAdapter, Spec};
+use crate::families::{Ctx, OpenAiFamilies, Spec};
 use crate::{status, usage};
 
 const OK: u64 = 200;
@@ -31,7 +31,7 @@ struct RowResponse {
     body: Option<Value>,
 }
 
-impl OpenAiAdapter {
+impl OpenAiFamilies {
     /// Adds the usage of the 2xx rows of one batch file.
     async fn sum_file(
         &self,
@@ -72,7 +72,7 @@ impl OpenAiAdapter {
     }
 }
 
-impl BatchesProvider for OpenAiAdapter {
+impl BatchesProvider for OpenAiFamilies {
     fn submit<'a>(
         &'a self,
         call: Call<'a, batches::CreateRequest>,

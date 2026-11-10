@@ -31,6 +31,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use ulid::Ulid;
 
+mod cloud_credentials;
+
 use super::config::check_config;
 use super::{Fixture, STARTUP, is_step, set, str_field};
 
@@ -38,6 +40,17 @@ const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
 const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
 pub(crate) const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
+const NATIVE_PROVIDERS: [&str; 9] = [
+    "ollama",
+    "anthropic",
+    "openai",
+    "azure",
+    "gemini",
+    "vertex_ai",
+    "bedrock",
+    "azure_ai",
+    "cohere",
+];
 const COMPLETION: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"mistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
 const REQUEST_BODY: &str =
     r#"{"model":"chat-main","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#;
@@ -321,6 +334,18 @@ impl Gateway {
         policy: Option<LimitPolicy>,
         tune: fn(&mut toml::Table),
     ) -> Gateway {
+        let seed = seed_text(upstream_base, upstream_model);
+        Gateway::open_seeded(case, &seed, policy, tune).await
+    }
+
+    /// Starts a server over a fresh database seeded with `seed`, which must define the group
+    /// `chat-main`.
+    pub(crate) async fn open_seeded(
+        case: &str,
+        seed_text: &str,
+        policy: Option<LimitPolicy>,
+        tune: fn(&mut toml::Table),
+    ) -> Gateway {
         let fx = Fixture::new(case);
         let pool = fx.db.pool().await.unwrap();
         let key = test_key();
@@ -338,7 +363,7 @@ impl Gateway {
             .unwrap();
         }
         let seed = dist_dir(&format!("{case}_seed")).unwrap().join("seed.toml");
-        std::fs::write(&seed, seed_text(upstream_base, upstream_model)).unwrap();
+        std::fs::write(&seed, seed_text).unwrap();
         let mut config = fx.config();
         set(&mut config, "seed.path", text(seed.to_str().unwrap()));
         set(
@@ -516,8 +541,8 @@ async fn inference_request_is_served_through_the_real_serve_path() {
     assert_eq!(ready["fields"]["capability_source"], true);
     assert_eq!(
         ready["fields"]["providers"],
-        litellm_infra_providers_compat::BUILTIN_SPECS.len() + 5,
-        "the built-in specs, ollama, openai, azure, gemini and the anthropic skills adapter"
+        litellm_infra_providers_compat::quirks::builtin_registry().len() + NATIVE_PROVIDERS.len(),
+        "the compat specs and the native adapters"
     );
 }
 
@@ -1092,6 +1117,21 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             toml::Value::Integer(100),
             "estimate_margin_permille",
         ),
+        (
+            "providers.anthropic.betas",
+            toml::Value::Array(vec![text("web-search-2025-03-05,other")]),
+            "must be lowercase",
+        ),
+        (
+            "providers.anthropic.betas",
+            toml::Value::Array(vec![text("")]),
+            "must be lowercase",
+        ),
+        (
+            "providers.anthropic.unknown",
+            toml::Value::Boolean(true),
+            "unknown",
+        ),
         ("http.record.dir", text("/tmp/recordings"), "not wired"),
         (
             "http.egress.allow_private_cidrs",
@@ -1231,6 +1271,14 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             config,
             "cost_bound.estimate_margin_permille",
             toml::Value::Integer(1000),
+        );
+        set(
+            config,
+            "providers.anthropic.betas",
+            toml::Value::Array(vec![
+                text("web-search-2025-03-05"),
+                text("context-management-2025-06-27"),
+            ]),
         );
         set(
             config,

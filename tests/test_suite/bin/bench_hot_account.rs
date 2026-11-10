@@ -832,6 +832,7 @@ fn settlement(data: &Dataset, p: &Plan, op: OperationId) -> Result<SettleItem, S
         },
         evidence: None,
         meta: Default::default(),
+        free_quota: None,
     })
 }
 

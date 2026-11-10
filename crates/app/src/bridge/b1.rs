@@ -3,14 +3,21 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use litellm_protocol::{ContentSource, Extra, chat, messages};
-use serde_json::json;
+use futures_util::Stream;
+use litellm_protocol::{ContentSource, Extra, Nullable, chat, messages};
 use serde_json::value::RawValue;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    BridgeCx, BridgeError, EffortRequest, LossyReport, Recorder, SchemaFormat, b7::Named, data_url,
-    effort_request, from_value, is_http_url, malformed, required_output_cap, to_raw, type_name,
+    BridgeCx, BridgeError, EffortRequest, LossyReport, Recorder, SchemaFormat,
+    b7::{
+        Ev, Finish, MessagesReader, Named, Out, Reader, Reply, ReplyChoice, ReplyCx, ResponseError,
+        Sealed, StreamFault, Streamed, Tier, Writer, carry_tier, chat_usage, drive,
+        reply_from_messages, respond,
+    },
+    data_url, effort_request, from_value, is_http_url, malformed, required_output_cap, to_raw,
+    type_name,
 };
 
 /// The forced tool that carries a JSON-schema answer when the target has no native structured
@@ -1295,4 +1302,462 @@ pub(super) fn capped_stop(sequences: Vec<String>, field: &str, rec: &mut Recorde
     }
     rec.mapped(field);
     sequences
+}
+
+/// Whether the request carried a JSON-schema answer on the forced tool (E-T12-1, §7.5.3 B1),
+/// so the response direction turns the tool call back into `content`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JsonAnswer(bool);
+
+impl JsonAnswer {
+    pub fn of(src: &chat::Request, sent: &messages::Request) -> JsonAnswer {
+        let asked = src
+            .response_format
+            .as_ref()
+            .is_some_and(|format| format.kind == "json_schema");
+        let forced = sent.tool_choice.as_ref().is_some_and(|choice| {
+            choice.kind == "tool" && choice.name.as_deref() == Some(RESPONSE_FORMAT_TOOL)
+        });
+        JsonAnswer(asked && forced)
+    }
+}
+
+fn json_answer(reply: Reply, rec: &mut Recorder) -> Reply {
+    let choices = reply
+        .choices
+        .into_iter()
+        .map(|choice| {
+            let hit = choice
+                .parts
+                .iter()
+                .any(|part| matches!(part, Out::Call { name, .. } if name == RESPONSE_FORMAT_TOOL));
+            if !hit {
+                return choice;
+            }
+            rec.lossy("response_format");
+            ReplyChoice {
+                index: choice.index,
+                parts: choice
+                    .parts
+                    .into_iter()
+                    .map(|part| match part {
+                        Out::Call {
+                            name, arguments, ..
+                        } if name == RESPONSE_FORMAT_TOOL => Out::Text(arguments),
+                        other => other,
+                    })
+                    .collect(),
+                finish: match choice.finish {
+                    Finish::ToolCalls => Finish::Stop,
+                    other => other,
+                },
+            }
+        })
+        .collect();
+    Reply { choices, ..reply }
+}
+
+pub(super) fn finish_reason(finish: Finish) -> &'static str {
+    match finish {
+        Finish::Stop | Finish::Other => "stop",
+        Finish::Length => "length",
+        Finish::ToolCalls => "tool_calls",
+        Finish::ContentFilter => "content_filter",
+    }
+}
+
+/// A reasoning item that holds opaque state, in the shape the request direction replays. Only
+/// the replayable fields are kept, so the continuity wrapper seals `encrypted_content`.
+pub(super) fn reasoning_item(id: Option<&str>, summary: &str, encrypted: &str) -> Value {
+    let parts: Vec<Value> = (!summary.is_empty())
+        .then(|| json!({"type": "summary_text", "text": summary}))
+        .into_iter()
+        .collect();
+    let mut item = json!({"type": "reasoning", "summary": parts, "encrypted_content": encrypted});
+    if let (Some(id), Some(object)) = (id, item.as_object_mut()) {
+        object.insert("id".to_owned(), Value::String(id.to_owned()));
+    }
+    item
+}
+
+fn chat_message(parts: Vec<Out>) -> chat::AssistantMessage {
+    let mut text = String::new();
+    let mut refusal = String::new();
+    let mut reasoning = Vec::new();
+    let mut blocks = Vec::new();
+    let mut items = Vec::new();
+    let mut calls = Vec::new();
+    let mut thought = String::new();
+    for part in parts {
+        match part {
+            Out::Text(piece) => text.push_str(&piece),
+            Out::Refusal(piece) => refusal.push_str(&piece),
+            Out::Thought(piece) => {
+                reasoning.push(piece.clone());
+                thought = piece;
+            }
+            Out::Sealed(Sealed::Signature(signature)) if !signature.is_empty() => {
+                blocks.push(chat::ThinkingBlock::Thinking {
+                    thinking: Some(std::mem::take(&mut thought)),
+                    signature: Some(signature),
+                    cache_control: None,
+                    extra: Extra::new(),
+                });
+            }
+            Out::Sealed(Sealed::Signature(_)) => {}
+            Out::Sealed(Sealed::Redacted(data)) => {
+                blocks.push(chat::ThinkingBlock::RedactedThinking {
+                    data: Some(data),
+                    cache_control: None,
+                    extra: Extra::new(),
+                });
+            }
+            Out::Sealed(Sealed::Encrypted { id, value }) => {
+                items.push(reasoning_item(
+                    id.as_deref(),
+                    &std::mem::take(&mut thought),
+                    &value,
+                ));
+            }
+            Out::Call {
+                id,
+                name,
+                arguments,
+            } => calls.push(chat::ToolCall {
+                id,
+                kind: "function".to_owned(),
+                function: chat::FunctionCall {
+                    name,
+                    arguments,
+                    extra: Extra::new(),
+                },
+                extra: Extra::new(),
+            }),
+        }
+    }
+    let reasoning: Vec<String> = reasoning.into_iter().filter(|r| !r.is_empty()).collect();
+    let mut extra = Extra::new();
+    if !items.is_empty() {
+        extra.insert("reasoning_items".to_owned(), Value::Array(items));
+    }
+    chat::AssistantMessage {
+        role: "assistant".to_owned(),
+        content: match (text.is_empty(), calls.is_empty() && refusal.is_empty()) {
+            (true, false) => Nullable::Null,
+            _ => Nullable::Value(text),
+        },
+        refusal: match refusal.is_empty() {
+            true => Nullable::Absent,
+            false => Nullable::Value(refusal),
+        },
+        tool_calls: (!calls.is_empty()).then_some(calls),
+        reasoning_content: (!reasoning.is_empty()).then(|| reasoning.join("\n\n")),
+        thinking_blocks: (!blocks.is_empty()).then_some(blocks),
+        extra,
+    }
+}
+
+/// The chat completion every chat source (B1, B2) answers with. Thinking signatures and
+/// redacted data go to `thinking_blocks` and encrypted reasoning to `reasoning_items`, both of
+/// which the continuity wrapper seals (§8.15); the upstream's own item ids never appear.
+pub(super) fn chat_response(
+    reply: Reply,
+    cx: &ReplyCx<'_>,
+    rec: &mut Recorder,
+) -> Result<chat::Response, ResponseError> {
+    let usage = reply.usage.as_ref().map(|tokens| chat_usage(tokens, rec));
+    let tier = reply
+        .usage
+        .as_ref()
+        .and_then(|tokens| carry_tier(tokens, Tier::openai_name, rec));
+    let choices = reply
+        .choices
+        .into_iter()
+        .map(|choice| chat::Choice {
+            index: choice.index,
+            message: chat_message(choice.parts),
+            finish_reason: Nullable::Value(finish_reason(choice.finish).to_owned()),
+            logprobs: Nullable::Null,
+            extra: Extra::new(),
+        })
+        .collect();
+    Ok(chat::Response {
+        id: reply.id,
+        object: "chat.completion".to_owned(),
+        created: cx.created,
+        model: reply.model,
+        choices,
+        usage: usage.map_or(Nullable::Absent, Nullable::Value),
+        system_fingerprint: Nullable::Absent,
+        service_tier: tier.map_or(Nullable::Absent, |name| Nullable::Value(name.to_owned())),
+        extra: Extra::new(),
+    })
+}
+
+/// A messages response as the chat completion the client asked for (§7.5.3 B1, response rows).
+pub fn response(
+    dst: messages::Response,
+    cx: &ReplyCx<'_>,
+    answer: JsonAnswer,
+) -> Result<(chat::Response, LossyReport), ResponseError> {
+    respond(
+        dst,
+        cx,
+        |dst, cx, rec| {
+            let reply = reply_from_messages(dst, cx, rec)?;
+            Ok(match answer.0 {
+                true => json_answer(reply, rec),
+                false => reply,
+            })
+        },
+        chat_response,
+    )
+}
+
+/// Renders chat chunks: a role chunk, deltas, one finish chunk per choice, then the usage chunk.
+pub(super) struct ChatWriter {
+    created: u64,
+    id: String,
+    model: String,
+    thought: String,
+}
+
+impl ChatWriter {
+    pub(super) fn new(created: u64) -> ChatWriter {
+        ChatWriter {
+            created,
+            id: String::new(),
+            model: String::new(),
+            thought: String::new(),
+        }
+    }
+
+    fn chunk(&self, choice: u32, delta: chat::Delta, finish: Option<&str>) -> chat::Chunk {
+        chat::Chunk {
+            id: Some(self.id.clone()),
+            object: Some("chat.completion.chunk".to_owned()),
+            created: Some(self.created),
+            model: Some(self.model.clone()),
+            choices: vec![chat::ChunkChoice {
+                index: choice,
+                delta,
+                finish_reason: finish
+                    .map_or(Nullable::Null, |reason| Nullable::Value(reason.to_owned())),
+                logprobs: Nullable::Absent,
+                extra: Extra::new(),
+            }],
+            usage: Nullable::Absent,
+            system_fingerprint: Nullable::Absent,
+            service_tier: Nullable::Absent,
+            extra: Extra::new(),
+        }
+    }
+
+    fn sealed(&mut self, state: Sealed) -> chat::Delta {
+        match state {
+            Sealed::Signature(signature) if !signature.is_empty() => chat::Delta {
+                thinking_blocks: Some(vec![chat::ThinkingBlock::Thinking {
+                    thinking: Some(std::mem::take(&mut self.thought)),
+                    signature: Some(signature),
+                    cache_control: None,
+                    extra: Extra::new(),
+                }]),
+                ..chat::Delta::default()
+            },
+            Sealed::Signature(_) => chat::Delta::default(),
+            Sealed::Redacted(data) => chat::Delta {
+                thinking_blocks: Some(vec![chat::ThinkingBlock::RedactedThinking {
+                    data: Some(data),
+                    cache_control: None,
+                    extra: Extra::new(),
+                }]),
+                ..chat::Delta::default()
+            },
+            Sealed::Encrypted { id, value } => {
+                let mut delta = chat::Delta::default();
+                let item =
+                    reasoning_item(id.as_deref(), &std::mem::take(&mut self.thought), &value);
+                delta
+                    .extra
+                    .insert("reasoning_items".to_owned(), Value::Array(vec![item]));
+                delta
+            }
+        }
+    }
+}
+
+impl Writer for ChatWriter {
+    type Event = chat::Chunk;
+
+    fn push(&mut self, ev: Ev, rec: &mut Recorder) -> Result<Vec<chat::Chunk>, StreamFault> {
+        let one = |writer: &ChatWriter, choice: u32, delta: chat::Delta| {
+            vec![writer.chunk(choice, delta, None)]
+        };
+        Ok(match ev {
+            Ev::Start { id, model } => {
+                self.id = id;
+                self.model = model;
+                let delta = chat::Delta {
+                    role: Nullable::Value("assistant".to_owned()),
+                    content: Nullable::Value(String::new()),
+                    ..chat::Delta::default()
+                };
+                one(self, 0, delta)
+            }
+            Ev::Text { choice, text } => {
+                let delta = chat::Delta {
+                    content: Nullable::Value(text),
+                    ..chat::Delta::default()
+                };
+                one(self, choice, delta)
+            }
+            Ev::Refusal { choice, text } => {
+                let delta = chat::Delta {
+                    refusal: Nullable::Value(text),
+                    ..chat::Delta::default()
+                };
+                one(self, choice, delta)
+            }
+            Ev::Thought { text, .. } if text.is_empty() => Vec::new(),
+            Ev::Thought { choice, text } => {
+                self.thought.push_str(&text);
+                let delta = chat::Delta {
+                    reasoning_content: Some(text),
+                    ..chat::Delta::default()
+                };
+                one(self, choice, delta)
+            }
+            Ev::Sealed { choice, state } => {
+                let delta = self.sealed(state);
+                match delta.thinking_blocks.is_some() || !delta.extra.is_empty() {
+                    true => one(self, choice, delta),
+                    false => Vec::new(),
+                }
+            }
+            Ev::ToolStart {
+                choice,
+                slot,
+                id,
+                name,
+            } => {
+                let delta = chat::Delta {
+                    tool_calls: Some(vec![chat::ToolCallDelta {
+                        index: slot,
+                        id: Some(id),
+                        kind: Some("function".to_owned()),
+                        function: Some(chat::FunctionCallDelta {
+                            name: Some(name),
+                            arguments: Some(String::new()),
+                            extra: Extra::new(),
+                        }),
+                        extra: Extra::new(),
+                    }]),
+                    ..chat::Delta::default()
+                };
+                one(self, choice, delta)
+            }
+            Ev::ToolArgs { choice, slot, json } => {
+                let delta = chat::Delta {
+                    tool_calls: Some(vec![chat::ToolCallDelta {
+                        index: slot,
+                        id: None,
+                        kind: None,
+                        function: Some(chat::FunctionCallDelta {
+                            name: None,
+                            arguments: Some(json),
+                            extra: Extra::new(),
+                        }),
+                        extra: Extra::new(),
+                    }]),
+                    ..chat::Delta::default()
+                };
+                one(self, choice, delta)
+            }
+            Ev::Finish { choice, finish } => {
+                vec![self.chunk(choice, chat::Delta::default(), Some(finish_reason(finish)))]
+            }
+            Ev::Usage(tokens) => {
+                let mut chunk = self.chunk(0, chat::Delta::default(), None);
+                chunk.choices.clear();
+                chunk.usage = Nullable::Value(chat_usage(&tokens, rec));
+                chunk.service_tier = carry_tier(&tokens, Tier::openai_name, rec)
+                    .map_or(Nullable::Absent, |name| Nullable::Value(name.to_owned()));
+                vec![chunk]
+            }
+            Ev::End => Vec::new(),
+        })
+    }
+}
+
+/// Reads a messages stream, turning the forced JSON-schema tool back into content when the
+/// request used it.
+struct JsonToolReader {
+    inner: MessagesReader,
+    enabled: bool,
+    slots: BTreeSet<(u32, u32)>,
+}
+
+impl Reader for JsonToolReader {
+    type Event = messages::StreamEvent;
+
+    fn push(
+        &mut self,
+        event: messages::StreamEvent,
+        rec: &mut Recorder,
+    ) -> Result<Vec<Ev>, StreamFault> {
+        let evs = self.inner.push(event, rec)?;
+        if !self.enabled {
+            return Ok(evs);
+        }
+        Ok(evs
+            .into_iter()
+            .filter_map(|ev| match ev {
+                Ev::ToolStart {
+                    choice, slot, name, ..
+                } if name == RESPONSE_FORMAT_TOOL => {
+                    self.slots.insert((choice, slot));
+                    rec.lossy("response_format");
+                    None
+                }
+                Ev::ToolArgs { choice, slot, json } if self.slots.contains(&(choice, slot)) => {
+                    Some(Ev::Text { choice, text: json })
+                }
+                Ev::Finish {
+                    choice,
+                    finish: Finish::ToolCalls,
+                } if self.slots.iter().any(|(seen, _)| *seen == choice) => Some(Ev::Finish {
+                    choice,
+                    finish: Finish::Stop,
+                }),
+                other => Some(other),
+            })
+            .collect())
+    }
+
+    fn finish(&mut self) -> Result<Vec<Ev>, StreamFault> {
+        self.inner.finish()
+    }
+}
+
+/// A messages stream as chat chunks (§7.5.3 B1). A fault ends the stream with `Err` after the
+/// lossy report; the caller writes the client's in-band error from its fixed text.
+pub fn stream<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+    answer: JsonAnswer,
+) -> impl Stream<Item = Result<Streamed<chat::Chunk>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<messages::StreamEvent, StreamFault>>,
+{
+    let reader = JsonToolReader {
+        inner: MessagesReader::new(cx.ids),
+        enabled: answer.0,
+        slots: BTreeSet::new(),
+    };
+    drive(
+        dst,
+        reader,
+        ChatWriter::new(cx.created),
+        cx.bridge.unsupported,
+    )
 }

@@ -30,7 +30,7 @@ use litellm_util::secret::SecretValue;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::config::DeploymentRow;
+use crate::config::{CredentialRow, DeploymentRow};
 use crate::media::MediaBody;
 use crate::session::RealtimeProvider;
 
@@ -194,6 +194,22 @@ pub trait AwsCredentials: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("aws request signing failed: {0}")]
 pub struct SigningError(pub String);
+
+/// Why a credential could not be turned into request credentials. The text is fixed and carries
+/// no secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct TokenSourceError(pub &'static str);
+
+/// Turns a stored credential of one kind into the credentials a call sends (a signing identity or
+/// an access token). One source serves one `CredentialKind`.
+pub trait TokenSource: Send + Sync {
+    fn resolve<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+        d: &'a DeploymentRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>>;
+}
 
 /// Plaintext credentials of one call, decrypted through the credential plaintext cache.
 #[derive(Clone)]
@@ -388,6 +404,15 @@ pub enum Outcome<R, C> {
     Stream(BoxStream<'static, Result<StreamItem<C>, UpstreamError>>),
 }
 
+/// The few values a client chooses that a deployment may let through to its upstream: the Azure
+/// `api-version` and the `anthropic-beta` header, and nothing else. Empty by default, and an
+/// adapter still checks each value against the deployment's own allowlist.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientHeaders {
+    pub api_version: Option<String>,
+    pub anthropic_beta: Option<String>,
+}
+
 /// One attempt against one deployment.
 pub struct Call<'a, Req> {
     pub request: Req,
@@ -401,6 +426,7 @@ pub struct Call<'a, Req> {
     pub attempt_index: u16,
     /// The caller's session id (never a generated one): it picks the pod of a K8s Service endpoint.
     pub session_id: Option<&'a str>,
+    pub client_headers: ClientHeaders,
 }
 
 pub type CallResult<'a, R, C> = BoxFuture<'a, Result<Outcome<R, C>, UpstreamError>>;
@@ -408,6 +434,22 @@ pub type CallResult<'a, R, C> = BoxFuture<'a, Result<Outcome<R, C>, UpstreamErro
 pub trait Provider: Send + Sync {
     fn id(&self) -> ProviderId;
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities;
+
+    /// `key` as this adapter sends a plain API key; `None` when the adapter takes no such key or
+    /// the key is malformed.
+    fn credentials_for(&self, _key: &SecretValue) -> Option<ResolvedCredentials> {
+        None
+    }
+
+    /// The host's own cloud identity for a deployment that carries no credential. `None` when the
+    /// adapter has no host identity. A caller consults it only for a gateway-wide deployment
+    /// without a credential row and without a client key.
+    fn host_credentials<'a>(
+        &'a self,
+        _d: &'a DeploymentRow,
+    ) -> Option<BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>>> {
+        None
+    }
 
     /// The HTTP statuses this adapter's contract declares as not billed when received before the
     /// commit point (design §8.7.1 `ProvenZero`). A status outside the set cannot prove zero.
@@ -1254,6 +1296,125 @@ impl ProviderPorts {
     }
 }
 
+/// One provider served by two adapters: the first holds the chat-shaped ports and their cost
+/// bound, the second the endpoint families. A protocol is bounded and described by the adapter
+/// that serves it.
+struct JoinedProvider {
+    base: Arc<dyn CostBoundProvider>,
+    families: Arc<dyn CostBoundProvider>,
+}
+
+impl JoinedProvider {
+    fn base_serves(body: &FrozenBody) -> bool {
+        matches!(
+            body,
+            FrozenBody::Chat(_)
+                | FrozenBody::Messages(_)
+                | FrozenBody::Completions(_)
+                | FrozenBody::Embeddings(_)
+                | FrozenBody::Responses(_)
+        )
+    }
+}
+
+impl Provider for JoinedProvider {
+    fn id(&self) -> ProviderId {
+        self.base.id()
+    }
+
+    fn credentials_for(&self, key: &SecretValue) -> Option<ResolvedCredentials> {
+        self.base.credentials_for(key)
+    }
+
+    fn host_credentials<'a>(
+        &'a self,
+        d: &'a DeploymentRow,
+    ) -> Option<BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>>> {
+        self.base.host_credentials(d)
+    }
+
+    fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
+        let mut caps = self.base.capabilities(d);
+        let extra = self.families.capabilities(d);
+        caps.native = extra
+            .native
+            .iter()
+            .fold(caps.native, |native, protocol| native.with(protocol));
+        for (protocol, source) in extra.usage_source {
+            caps.usage_source.entry(protocol).or_insert(source);
+        }
+        caps
+    }
+
+    fn proven_zero_statuses(&self, d: &DeploymentView<'_>) -> BTreeSet<u16> {
+        let mut statuses = self.base.proven_zero_statuses(d);
+        statuses.extend(self.families.proven_zero_statuses(d));
+        statuses
+    }
+}
+
+impl CostBoundProvider for JoinedProvider {
+    fn bound(
+        &self,
+        d: &DeploymentView<'_>,
+        req: &FrozenRequest,
+        price: &PriceVersion,
+    ) -> Result<UpperBound, Unboundable> {
+        if Self::base_serves(&req.body) {
+            self.base.bound(d, req, price)
+        } else {
+            self.families.bound(d, req, price)
+        }
+    }
+}
+
+impl FamilyPorts {
+    fn or(self, other: FamilyPorts) -> FamilyPorts {
+        FamilyPorts {
+            images: self.images.or(other.images),
+            audio: self.audio.or(other.audio),
+            moderations: self.moderations.or(other.moderations),
+            rerank: self.rerank.or(other.rerank),
+            ocr: self.ocr.or(other.ocr),
+            video: self.video.or(other.video),
+            realtime: self.realtime.or(other.realtime),
+            files: self.files.or(other.files),
+            batches: self.batches.or(other.batches),
+            fine_tuning: self.fine_tuning.or(other.fine_tuning),
+            assistants: self.assistants.or(other.assistants),
+            containers: self.containers.or(other.containers),
+            evals: self.evals.or(other.evals),
+            vector_stores: self.vector_stores.or(other.vector_stores),
+            skills: self.skills.or(other.skills),
+            interactions: self.interactions.or(other.interactions),
+            gemini_generate: self.gemini_generate.or(other.gemini_generate),
+            compact: self.compact.or(other.compact),
+        }
+    }
+}
+
+impl ProviderPorts {
+    /// This adapter's ports together with the endpoint families another adapter of the same
+    /// provider serves. A port both hold stays this adapter's.
+    pub fn join(self, families: ProviderPorts) -> ProviderPorts {
+        let bound: Arc<dyn CostBoundProvider> = Arc::new(JoinedProvider {
+            base: self.bound,
+            families: families.bound,
+        });
+        ProviderPorts {
+            chat: self.chat.or(families.chat),
+            messages: self.messages.or(families.messages),
+            responses: self.responses.or(families.responses),
+            completions: self.completions.or(families.completions),
+            embeddings: self.embeddings.or(families.embeddings),
+            count_tokens: self.count_tokens.or(families.count_tokens),
+            models: self.models.or(families.models),
+            families: self.families.or(families.families),
+            bound,
+        }
+    }
+}
+
 /// Why a set of adapters cannot form a registry.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RegistryError {
@@ -1298,5 +1459,9 @@ impl ProviderRegistry {
 
     pub fn get(&self, id: &ProviderId) -> Option<&ProviderPorts> {
         self.ports.get(id)
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &ProviderId> {
+        self.ports.keys()
     }
 }

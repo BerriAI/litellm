@@ -1512,3 +1512,40 @@ async fn a_continued_stream_is_one_request_with_the_tokens_and_spend_of_every_at
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn out_of_band_usage_sums_both_attempts() {
+    bounded(async {
+        let mut rig = Rig::open("cont_usage_out_of_band", Setup::default()).await;
+        stub_group(&rig, "summed", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        let mut second = answer(&["Hello wor", "ld"], 30, 5);
+        second.retain(|step| !matches!(step, Scripted::Chunk(chunk) if chunk["usage"].is_object()));
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([cut_after("Hello wor"), second]);
+        let mut body = streamed("summed");
+        body["stream_options"] = json!({"include_usage": true});
+        let frames = all_frames(body_of(rig.call(body, &[]).await.unwrap())).await;
+        let items = written(&rig);
+        assert_eq!(items.len(), 2);
+        let first = usage_of(&items[0]);
+        let last = usage_of(&items[1]);
+        let prompt = first.prompt_total().unwrap() + last.prompt_total().unwrap();
+        let output = first.output_text + first.output_reasoning + last.output_text;
+        let chunks = payloads(&frames);
+        let usage: Vec<&Value> = chunks
+            .iter()
+            .map(|chunk| &chunk["usage"])
+            .filter(|usage| usage.is_object())
+            .collect();
+        assert_eq!(usage.len(), 1, "{frames:?}");
+        assert_eq!(usage[0]["prompt_tokens"], prompt);
+        assert_eq!(usage[0]["completion_tokens"], output);
+        rig.close().await;
+    })
+    .await;
+}

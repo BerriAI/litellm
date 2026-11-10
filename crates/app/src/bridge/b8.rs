@@ -1,17 +1,22 @@
 //! B8: generateContent → chat / messages / responses (§7.5.3). The stream flag comes from the
 //! endpoint (`streamGenerateContent`), not the body.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
+use futures_util::Stream;
 use litellm_protocol::{Extra, chat, generate_content as gc, messages, responses};
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::{
     BridgeCx, BridgeError, LossyReport, Recorder, SchemaFormat,
     b7::{
-        Dialog, Format, FunctionTool, Media, MediaData, Named, Piece, Reasoning, Role, ToolMode,
-        Turn, chat_request, messages_request, responses_request,
+        ChatReader, Dialog, Ev, Finish, Format, FunctionTool, Media, MediaData, MessagesReader,
+        Named, Out, Piece, Reasoning, Reply, ReplyCx, ResponseError, ResponsesReader, Role,
+        StreamFault, Streamed, Tokens, ToolMode, Turn, Writer, chat_request, drive, lose_tier,
+        messages_request, reply_from_chat, reply_from_messages, reply_from_responses, respond,
+        responses_request,
     },
     from_raw, from_value, is_http_url, malformed, to_raw,
 };
@@ -539,4 +544,313 @@ fn reasoning(
         ))),
         (None, None) => Ok(None),
     }
+}
+
+fn gemini_finish(finish: Finish) -> &'static str {
+    match finish {
+        Finish::Stop | Finish::ToolCalls => "STOP",
+        Finish::Length => "MAX_TOKENS",
+        Finish::ContentFilter => "SAFETY",
+        Finish::Other => "OTHER",
+    }
+}
+
+/// `candidatesTokenCount` leaves out thoughts, which `thoughtsTokenCount` carries, so the three
+/// counts still add up to the total.
+fn gemini_usage(tokens: &Tokens, rec: &mut Recorder) -> gc::UsageMetadata {
+    lose_tier(tokens, rec);
+    if tokens.cache_write > 0 {
+        rec.lossy("usageMetadata.cache_creation_input_tokens");
+    }
+    if tokens.audio_in > 0 || tokens.audio_out > 0 {
+        rec.lossy("usageMetadata.audio_tokens");
+    }
+    gc::UsageMetadata {
+        prompt_token_count: Some(tokens.input),
+        candidates_token_count: Some(tokens.output.saturating_sub(tokens.reasoning)),
+        cached_content_token_count: (tokens.cache_read > 0).then_some(tokens.cache_read),
+        thoughts_token_count: (tokens.reasoning > 0).then_some(tokens.reasoning),
+        tool_use_prompt_token_count: None,
+        total_token_count: Some(tokens.total()),
+        extra: Extra::new(),
+    }
+}
+
+fn call_args(arguments: &str) -> Result<Box<RawValue>, BridgeError> {
+    let text = match arguments.trim() {
+        "" => "{}",
+        text => text,
+    };
+    let value: Value = serde_json::from_str(text).map_err(|_| malformed("tool_calls.arguments"))?;
+    if !value.is_object() {
+        return Err(malformed("tool_calls.arguments"));
+    }
+    to_raw(&value, "tool_calls.arguments")
+}
+
+fn text_part(text: String, thought: bool) -> gc::Part {
+    gc::Part {
+        text: Some(text),
+        thought: thought.then_some(true),
+        ..gc::Part::default()
+    }
+}
+
+fn call_part(id: String, name: String, arguments: &str) -> Result<gc::Part, BridgeError> {
+    Ok(gc::Part {
+        function_call: Some(gc::FunctionCall {
+            id: Some(id),
+            name,
+            args: Some(call_args(arguments)?),
+            extra: Extra::new(),
+        }),
+        ..gc::Part::default()
+    })
+}
+
+fn gemini_parts(parts: Vec<Out>, rec: &mut Recorder) -> Result<Vec<gc::Part>, BridgeError> {
+    let mut out = Vec::new();
+    for part in parts {
+        match part {
+            Out::Text(text) => out.push(text_part(text, false)),
+            Out::Refusal(text) => {
+                rec.lossy("refusal");
+                out.push(text_part(text, false));
+            }
+            Out::Thought(text) if text.is_empty() => {}
+            Out::Thought(text) => out.push(text_part(text, true)),
+            Out::Sealed(state) => rec.lossy(state.lost()),
+            Out::Call {
+                id,
+                name,
+                arguments,
+            } => out.push(call_part(id, name, &arguments)?),
+        }
+    }
+    Ok(out)
+}
+
+fn content_of(parts: Vec<gc::Part>) -> gc::Content {
+    gc::Content {
+        role: Some("model".to_owned()),
+        parts: Some(parts),
+        extra: Extra::new(),
+    }
+}
+
+fn gemini_response(
+    reply: Reply,
+    _cx: &ReplyCx<'_>,
+    rec: &mut Recorder,
+) -> Result<gc::Response, ResponseError> {
+    let usage = reply.usage.as_ref().map(|tokens| gemini_usage(tokens, rec));
+    let mut candidates = Vec::new();
+    for choice in reply.choices {
+        candidates.push(gc::Candidate {
+            content: Some(content_of(gemini_parts(choice.parts, rec)?)),
+            finish_reason: Some(gemini_finish(choice.finish).to_owned()),
+            index: Some(choice.index),
+            extra: Extra::new(),
+        });
+    }
+    Ok(gc::Response {
+        candidates: Some(candidates),
+        usage_metadata: usage,
+        model_version: Some(reply.model),
+        response_id: Some(reply.id),
+        extra: Extra::new(),
+    })
+}
+
+pub fn from_chat(
+    dst: chat::Response,
+    cx: &ReplyCx<'_>,
+) -> Result<(gc::Response, LossyReport), ResponseError> {
+    respond(dst, cx, reply_from_chat, gemini_response)
+}
+
+pub fn from_messages(
+    dst: messages::Response,
+    cx: &ReplyCx<'_>,
+) -> Result<(gc::Response, LossyReport), ResponseError> {
+    respond(dst, cx, reply_from_messages, gemini_response)
+}
+
+pub fn from_responses(
+    dst: responses::Response,
+    cx: &ReplyCx<'_>,
+) -> Result<(gc::Response, LossyReport), ResponseError> {
+    respond(dst, cx, reply_from_responses, gemini_response)
+}
+
+struct PendingCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// Gemini sends a function call whole, so calls are held until the stream ends.
+pub(super) struct GeminiWriter {
+    id: String,
+    model: String,
+    calls: BTreeMap<(u32, u32), PendingCall>,
+    finishes: BTreeMap<u32, Finish>,
+    usage: Option<Tokens>,
+}
+
+impl GeminiWriter {
+    pub(super) fn new() -> GeminiWriter {
+        GeminiWriter {
+            id: String::new(),
+            model: String::new(),
+            calls: BTreeMap::new(),
+            finishes: BTreeMap::new(),
+            usage: None,
+        }
+    }
+
+    fn chunk(&self, candidates: Vec<gc::Candidate>, usage: Option<gc::UsageMetadata>) -> gc::Chunk {
+        gc::Chunk {
+            candidates: Some(candidates),
+            usage_metadata: usage,
+            model_version: Some(self.model.clone()),
+            response_id: Some(self.id.clone()),
+            extra: Extra::new(),
+        }
+    }
+
+    fn delta(&self, choice: u32, part: gc::Part) -> gc::Chunk {
+        let candidate = gc::Candidate {
+            content: Some(content_of(vec![part])),
+            finish_reason: None,
+            index: Some(choice),
+            extra: Extra::new(),
+        };
+        self.chunk(vec![candidate], None)
+    }
+
+    fn last(&mut self, rec: &mut Recorder) -> Result<gc::Chunk, StreamFault> {
+        let mut finishes = std::mem::take(&mut self.finishes);
+        if finishes.is_empty() {
+            finishes.insert(0, Finish::Stop);
+        }
+        let mut candidates = Vec::new();
+        for (choice, finish) in finishes {
+            let mut parts = Vec::new();
+            for ((_, _), call) in self.calls.iter().filter(|((c, _), _)| *c == choice) {
+                let part = call_part(call.id.clone(), call.name.clone(), &call.arguments)
+                    .map_err(|_| StreamFault::Malformed)?;
+                parts.push(part);
+            }
+            candidates.push(gc::Candidate {
+                content: (!parts.is_empty()).then(|| content_of(parts)),
+                finish_reason: Some(gemini_finish(finish).to_owned()),
+                index: Some(choice),
+                extra: Extra::new(),
+            });
+        }
+        let usage = self.usage.take().map(|tokens| gemini_usage(&tokens, rec));
+        Ok(self.chunk(candidates, usage))
+    }
+}
+
+impl Writer for GeminiWriter {
+    type Event = gc::Chunk;
+
+    fn push(&mut self, ev: Ev, rec: &mut Recorder) -> Result<Vec<gc::Chunk>, StreamFault> {
+        match ev {
+            Ev::Start { id, model } => {
+                self.id = id;
+                self.model = model;
+                Ok(Vec::new())
+            }
+            Ev::Text { choice, text } => Ok(vec![self.delta(choice, text_part(text, false))]),
+            Ev::Refusal { choice, text } => {
+                rec.lossy("refusal");
+                Ok(vec![self.delta(choice, text_part(text, false))])
+            }
+            Ev::Thought { text, .. } if text.is_empty() => Ok(Vec::new()),
+            Ev::Thought { choice, text } => Ok(vec![self.delta(choice, text_part(text, true))]),
+            Ev::Sealed { state, .. } => {
+                rec.lossy(state.lost());
+                Ok(Vec::new())
+            }
+            Ev::ToolStart {
+                choice,
+                slot,
+                id,
+                name,
+            } => {
+                let call = PendingCall {
+                    id,
+                    name,
+                    arguments: String::new(),
+                };
+                self.calls.insert((choice, slot), call);
+                Ok(Vec::new())
+            }
+            Ev::ToolArgs { choice, slot, json } => {
+                let call = self
+                    .calls
+                    .get_mut(&(choice, slot))
+                    .ok_or(StreamFault::Malformed)?;
+                call.arguments.push_str(&json);
+                Ok(Vec::new())
+            }
+            Ev::Finish { choice, finish } => {
+                self.finishes.insert(choice, finish);
+                Ok(Vec::new())
+            }
+            Ev::Usage(tokens) => {
+                self.usage = Some(tokens);
+                Ok(Vec::new())
+            }
+            Ev::End => Ok(vec![self.last(rec)?]),
+        }
+    }
+}
+
+pub fn stream_from_chat<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+) -> impl Stream<Item = Result<Streamed<gc::Chunk>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<chat::Chunk, StreamFault>>,
+{
+    drive(
+        dst,
+        ChatReader::new(cx.ids),
+        GeminiWriter::new(),
+        cx.bridge.unsupported,
+    )
+}
+
+pub fn stream_from_messages<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+) -> impl Stream<Item = Result<Streamed<gc::Chunk>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<messages::StreamEvent, StreamFault>>,
+{
+    drive(
+        dst,
+        MessagesReader::new(cx.ids),
+        GeminiWriter::new(),
+        cx.bridge.unsupported,
+    )
+}
+
+pub fn stream_from_responses<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+) -> impl Stream<Item = Result<Streamed<gc::Chunk>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<responses::StreamEvent, StreamFault>>,
+{
+    drive(
+        dst,
+        ResponsesReader::new(cx.ids),
+        GeminiWriter::new(),
+        cx.bridge.unsupported,
+    )
 }

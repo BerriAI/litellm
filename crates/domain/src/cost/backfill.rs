@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::cost::apply::{CostBreakdown, CostError, CostLine, PricingContext, apply};
-use crate::cost::lower::{LoweredEntry, PriceError, lower_entry};
+use crate::cost::lower::{LoweredEntry, PriceError, lower_override_entry};
 use crate::cost::meter::{CacheReadMode, Meter, TokenKind};
 use crate::money::Money;
 use crate::usage::detail::UsageDetail;
@@ -34,6 +34,13 @@ impl ModelPrices {
         self.entries
             .get(model)
             .or_else(|| self.entries.get(&format!("{provider}/{model}")))
+    }
+
+    /// Every model the version prices, with its lowered entry.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &LoweredEntry)> {
+        self.entries
+            .iter()
+            .map(|(model, entry)| (model.as_str(), entry))
     }
 
     pub fn len(&self) -> usize {
@@ -67,7 +74,7 @@ pub fn parse_model_prices(content: &Value) -> Result<ParsedOverrides, OverrideEr
     let mut parsed = ParsedOverrides::default();
     for (model, entry) in models {
         let lowered = match entry {
-            Value::Object(fields) => lower_entry(fields),
+            Value::Object(fields) => lower_override_entry(fields),
             _ => Err(PriceError::InvalidShape {
                 field: model.clone(),
             }),

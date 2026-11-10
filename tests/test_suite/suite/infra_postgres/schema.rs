@@ -354,8 +354,8 @@ async fn insert_invitation(
     role: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query!(
-        "INSERT INTO invitations (id, org_id, team_id, user_id, role, token_sha256, expires_at, created_by) \
-         VALUES ($1, $2, $3, $4, $5, sha256(gen_random_uuid()::text::bytea), now() + interval '7 days', 'test')",
+        "INSERT INTO invitations (id, org_id, team_id, email, role, token_sha256, expires_at, created_by) \
+         VALUES ($1, $2, $3, (SELECT lower(email) FROM users WHERE id = $4), $5, sha256(gen_random_uuid()::text::bytea), now() + interval '7 days', 'test')",
         to_uuid(Ulid::new()),
         to_uuid(t.org),
         team.map(to_uuid),

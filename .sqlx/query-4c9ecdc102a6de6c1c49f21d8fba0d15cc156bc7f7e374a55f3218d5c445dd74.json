@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM scim_external_ids WHERE resource_id = $1)\n                    + (SELECT count(*) FROM scim_group_members WHERE user_id = $1) AS \"n!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4c9ecdc102a6de6c1c49f21d8fba0d15cc156bc7f7e374a55f3218d5c445dd74"
+}

@@ -145,6 +145,9 @@ pub enum ServiceUnit {
     ProvisionedSeconds,
     DbuTokensIn,
     DbuTokensOut,
+    TextCharsIn,
+    ImageInCount,
+    ImageOutPixels,
 }
 
 /// Disjoint metering fields: any token is counted in exactly one field.

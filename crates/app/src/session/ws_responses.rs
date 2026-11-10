@@ -363,6 +363,7 @@ impl<A: ApiAuthentication + 'static> WsResponsesEndpoint<A> {
             creds: live.creds.clone(),
             ctx: live.ctx.clone(),
             headers: Vec::new(),
+            api_version: None,
             body: Bytes::from(encoded),
             request_id: request,
             cancel: live.cancel.child_token(),

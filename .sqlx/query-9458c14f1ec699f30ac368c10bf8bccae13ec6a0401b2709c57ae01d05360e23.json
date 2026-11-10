@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE jwt_key_mappings SET\n               claim_name = COALESCE($2, claim_name), claim_value = COALESCE($3, claim_value),\n               key_id = COALESCE($4, key_id), version = version + 1\n             WHERE id = $1 RETURNING version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9458c14f1ec699f30ac368c10bf8bccae13ec6a0401b2709c57ae01d05360e23"
+}

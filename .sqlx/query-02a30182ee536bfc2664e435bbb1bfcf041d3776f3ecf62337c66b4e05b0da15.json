@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO scim_tokens (id, provider_id, token_hash, token_prefix, expires_at, created_by)\n             VALUES ($1, $2, $3, 'abcd1234', now() + interval '1 day', 'test')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "02a30182ee536bfc2664e435bbb1bfcf041d3776f3ecf62337c66b4e05b0da15"
+}

@@ -19,7 +19,7 @@ use litellm_ports::session::{
 use litellm_util::secret::SecretValue;
 use url::Url;
 
-use crate::adapter::{Ctx, OpenAiAdapter, Spec};
+use crate::families::{Ctx, OpenAiFamilies, Spec};
 
 const REALTIME: &str = "realtime";
 const AUTHORIZATION: &str = "authorization";
@@ -35,7 +35,7 @@ fn socket_scheme(base: &Url) -> Option<&'static str> {
     }
 }
 
-impl OpenAiAdapter {
+impl OpenAiFamilies {
     fn session_url(
         &self,
         d: &DeploymentView<'_>,
@@ -101,7 +101,7 @@ pub(crate) fn scope_of(d: &DeploymentView<'_>) -> UpstreamScope {
     }
 }
 
-impl RealtimeProvider for OpenAiAdapter {
+impl RealtimeProvider for OpenAiFamilies {
     fn connect<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,

@@ -24,6 +24,7 @@ use litellm_ports::telemetry::{RoutingEvent, Surface};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use super::bridged::ChatBridge;
 use super::continuation::Resume;
 use super::continuity::{carries_opaque, strip_opaque, wrap_response};
 use super::controls::{byok, injected_fault, unsupported_policy};
@@ -38,6 +39,7 @@ use super::settle::{
 use super::stream::{LiveAttempt, StreamSuccess, UpstreamStream};
 use super::{CallEndpoint, CallResponse, ResponseBody, Terminal};
 use crate::admission::Ticket;
+use crate::billing::free_quota::claim_for;
 use crate::billing::settle_item_for_end;
 use crate::cache::{CacheProvenance, CachedResponse};
 use crate::catalog::lookup;
@@ -361,7 +363,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     .route_with_affinity(&request, affinity.take())
                     .await?
             };
-            if decision.bridge.is_none() {
+            if decision.bridge.is_none_or(E::serves_bridge) {
                 return Ok(decision);
             }
             st.bridged = Some(decision.target_protocol);
@@ -723,6 +725,75 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
     }
 
+    /// The chat request of an attempt whose adapter does not serve the endpoint's protocol but
+    /// chat (§7.5): the endpoint's request converted for the deployment's model under the
+    /// attempt's unsupported-parameter policy. `None` when the adapter serves the protocol itself
+    /// or the endpoint has no bridge to chat. A request the bridge refuses is the client's error.
+    fn chat_bridge(
+        &self,
+        f: &Frozen<E>,
+        row: &DeploymentRow,
+        base: &url::Url,
+        target: &ResolvedModel,
+        request: &E::Req,
+    ) -> Result<Option<ChatBridge>, AppError> {
+        let svc = &*self.svc;
+        let Some(ports) = svc.providers.get(&ProviderId(row.provider.clone())) else {
+            return Ok(None);
+        };
+        let view = DeploymentView {
+            row,
+            captured_model: target.captured.as_deref(),
+            base_url: base,
+            provider_params: &row.params.provider,
+        };
+        if ports
+            .provider()
+            .capabilities(&view)
+            .native
+            .contains(E::PROTOCOL)
+        {
+            return Ok(None);
+        }
+        let Some(bridge) = crate::bridge::Bridge::between(E::PROTOCOL, Protocol::Chat)
+            .filter(|bridge| E::serves_bridge(*bridge))
+        else {
+            return Ok(None);
+        };
+        let model = upstream_model_of(row, target.captured.as_deref()).into_owned();
+        let entry = f
+            .snapshot
+            .catalog
+            .as_deref()
+            .and_then(|catalog| lookup(catalog, &row.provider, &model));
+        let caps = entry.map_or_else(Default::default, |entry| {
+            crate::bridge::ModelCaps::of_catalog(&entry.capabilities)
+        });
+        let catalog_max_output = entry.and_then(|entry| entry.capabilities.max_output_tokens);
+        let cx = crate::bridge::BridgeCx {
+            target_model: &model,
+            target_model_caps: caps,
+            same_provider_family: false,
+            unsupported: row.params.unsupported_params,
+            catalog_max_output,
+            effort_table: &svc.effort,
+        };
+        let converted = E::to_chat(request, &cx)
+            .ok_or(AppError::Internal("the endpoint has no bridge to chat"))?;
+        let (converted, report) = converted?;
+        report.record(bridge, &*svc.metrics);
+        Ok(Some(ChatBridge {
+            bridge,
+            request: converted,
+            ids: crate::bridge::b7::IdRestore::default(),
+            target_model: model,
+            caps,
+            unsupported: row.params.unsupported_params,
+            catalog_max_output,
+            created: u64::try_from(svc.clock.now().as_second()).unwrap_or(0),
+        }))
+    }
+
     /// The deployment row the adapter sees (the client's `drop_params` applied), its URL and
     /// credentials, and the request of this attempt (the opaque state a stripped continuity
     /// constraint left behind removed, §8.3).
@@ -767,12 +838,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             E::set_output_cap(&mut request, self.output_cap_for(f, target)?, param);
         }
         let family = family_of(&row, &base, f.requested.captured.as_deref());
+        let bridge = self.chat_bridge(f, &row, &base, target, &request)?;
         Ok(Prepared {
             row,
             base,
             credentials,
             request,
             family,
+            bridge,
         })
     }
 
@@ -845,6 +918,27 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             "gen_ai.usage.input_tokens" = tracing::field::Empty,
             "gen_ai.usage.output_tokens" = tracing::field::Empty,
         );
+        if let Some(bridge) = &prepared.bridge {
+            let port = svc
+                .providers
+                .get(&ProviderId(prepared.row.provider.clone()))
+                .and_then(|ports| ports.chat.as_ref())
+                .ok_or_else(internal_failure)?;
+            let chat_call = Call {
+                request: bridge.request.clone(),
+                deployment: &view,
+                credentials: &prepared.credentials,
+                timeouts: f.policy.timeouts,
+                request_budget: f.deadline,
+                cancel: cancel.clone(),
+                span: &span,
+                attempt_index: attempt,
+                session_id: f.controls.session_id.as_deref(),
+                client_headers: f.client_headers.clone(),
+            };
+            let outcome = port.chat(chat_call).await?;
+            return bridge.open::<E>(outcome, f.streaming, &svc.effort, &svc.metrics);
+        }
         let call = Call {
             request,
             deployment: &view,
@@ -855,6 +949,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             span: &span,
             attempt_index: attempt,
             session_id: f.controls.session_id.as_deref(),
+            client_headers: f.client_headers.clone(),
         };
         let invoked = svc
             .providers
@@ -1254,6 +1349,8 @@ pub(super) struct Prepared<E: CallEndpoint> {
     credentials: litellm_ports::provider::ResolvedCredentials,
     pub(super) request: E::Req,
     pub(super) family: String,
+    /// The chat request this attempt sends, when the adapter serves chat only (§7.5).
+    pub(super) bridge: Option<ChatBridge>,
 }
 
 fn family_of(row: &DeploymentRow, base: &url::Url, captured: Option<&str>) -> String {
@@ -1445,6 +1542,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let mut item = settle_item_for_end(admitted.op, completed(usage), detail, &pricing.view())
             .map_err(|_| AppError::Internal("the completed call cannot be settled"))?;
         item.meta = self.event_meta(f, deployment, served, admitted.key.attempt_index, fallback);
+        let own_credential = matches!(byok(&f.controls, deployment), Ok(None));
+        item.free_quota = own_credential
+            .then(|| {
+                claim_for(
+                    pricing.view().prices,
+                    usage,
+                    deployment.credential_id,
+                    &upstream_model_of(deployment, f.requested.captured.as_deref()),
+                    admitted.event_at,
+                )
+            })
+            .flatten();
         Ok(item)
     }
 }

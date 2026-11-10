@@ -21,6 +21,15 @@ pub enum UsageError {
     CacheWriteMismatch { total: u64, five_m: u64, one_h: u64 },
     #[error("provider did not report required field `{0}`")]
     MissingField(&'static str),
+    #[error(
+        "xai total {total} matches neither input {prompt} + output {output} nor that plus reasoning {reasoning}"
+    )]
+    XaiTotalMismatch {
+        prompt: u64,
+        output: u64,
+        reasoning: u64,
+        total: u64,
+    },
     #[error("token count overflow")]
     Overflow,
 }
@@ -35,6 +44,7 @@ pub enum UsageMapping {
     Gemini,
     BedrockConverse,
     DeepSeek,
+    Xai,
     CohereV2,
 }
 
@@ -45,6 +55,7 @@ persisted_names!(UsageMapping, id, {
     Gemini => "gemini",
     BedrockConverse => "bedrock_converse",
     DeepSeek => "deepseek",
+    Xai => "xai",
     CohereV2 => "cohere_v2",
 });
 
@@ -68,11 +79,13 @@ fn required(value: Option<u64>, field: &'static str) -> Result<u64, UsageError> 
     value.ok_or(UsageError::MissingField(field))
 }
 
-/// Absent means Standard; an unrecognized tier would be billed at the wrong price.
-fn service_tier(raw: Option<&str>) -> Result<ServiceTier, UsageError> {
+/// The one place a wire `service_tier` becomes a [`ServiceTier`]. Absent, `standard`, `default` and
+/// `auto` are Standard and `fast` is Priority; an unrecognized tier would be billed at the wrong
+/// price, so it is an error.
+pub fn service_tier(raw: Option<&str>) -> Result<ServiceTier, UsageError> {
     match raw {
-        None | Some("standard") => Ok(ServiceTier::Standard),
-        Some("priority") => Ok(ServiceTier::Priority),
+        None | Some("standard" | "default" | "auto") => Ok(ServiceTier::Standard),
+        Some("priority" | "fast") => Ok(ServiceTier::Priority),
         Some("batch") => Ok(ServiceTier::Batch),
         Some("flex") => Ok(ServiceTier::Flex),
         Some(other) => Err(UsageError::UnknownServiceTier(other.to_owned())),
@@ -100,6 +113,7 @@ fn openai_style(
     cached: u64,
     completion: u64,
     reasoning: u64,
+    tier: ServiceTier,
 ) -> Result<Usage, UsageError> {
     let input_uncached = uncached(prompt, cached)?;
     let output_text = text_output(completion, reasoning)?;
@@ -108,6 +122,7 @@ fn openai_style(
         u.cache_read = cached;
         u.output_text = output_text;
         u.output_reasoning = reasoning;
+        u.service_tier = tier;
     }))
 }
 
@@ -198,12 +213,14 @@ pub struct OpenAiChatUsage {
 }
 
 impl OpenAiChatUsage {
-    pub fn normalize(&self) -> Result<Usage, UsageError> {
+    /// `tier` is the `service_tier` of the response body, which is not part of `usage`.
+    pub fn normalize(&self, tier: Option<&str>) -> Result<Usage, UsageError> {
         openai_style(
             required(self.prompt_tokens, "prompt_tokens")?,
             cached_of(&self.prompt_tokens_details),
             required(self.completion_tokens, "completion_tokens")?,
             reasoning_of(&self.completion_tokens_details),
+            service_tier(tier)?,
         )
     }
 }
@@ -218,12 +235,14 @@ pub struct OpenAiResponsesUsage {
 }
 
 impl OpenAiResponsesUsage {
-    pub fn normalize(&self) -> Result<Usage, UsageError> {
+    /// `tier` is the `service_tier` of the response, which is not part of `usage`.
+    pub fn normalize(&self, tier: Option<&str>) -> Result<Usage, UsageError> {
         openai_style(
             required(self.input_tokens, "input_tokens")?,
             cached_of(&self.input_tokens_details),
             required(self.output_tokens, "output_tokens")?,
             reasoning_of(&self.output_tokens_details),
+            service_tier(tier)?,
         )
     }
 }
@@ -315,6 +334,79 @@ impl DeepSeekUsage {
             u.output_text = output_text;
             u.output_reasoning = reasoning;
         }))
+    }
+}
+
+/// xAI counts reasoning tokens beside the output: `completion_tokens` (`output_tokens`) is the
+/// visible text only and `total_tokens` is input + output + reasoning, while the OpenAI shape
+/// counts reasoning inside the output. A total that matches neither is not guessed at.
+fn xai_style(
+    prompt: u64,
+    cached: u64,
+    output: u64,
+    reasoning: u64,
+    total: Option<u64>,
+) -> Result<Usage, UsageError> {
+    let visible = prompt.checked_add(output).ok_or(UsageError::Overflow)?;
+    let separate = visible.checked_add(reasoning).ok_or(UsageError::Overflow)?;
+    let folded = reasoning > 0 && total == Some(visible);
+    if reasoning > 0 && !folded && total.is_some_and(|total| total != separate) {
+        return Err(UsageError::XaiTotalMismatch {
+            prompt,
+            output,
+            reasoning,
+            total: total.unwrap_or_default(),
+        });
+    }
+    let completion = if folded {
+        output
+    } else {
+        output.checked_add(reasoning).ok_or(UsageError::Overflow)?
+    };
+    openai_style(prompt, cached, completion, reasoning, ServiceTier::Standard)
+}
+
+/// xAI chat usage.
+#[derive(Debug, Clone, Deserialize)]
+pub struct XaiChatUsage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+impl XaiChatUsage {
+    pub fn normalize(&self) -> Result<Usage, UsageError> {
+        xai_style(
+            required(self.prompt_tokens, "prompt_tokens")?,
+            cached_of(&self.prompt_tokens_details),
+            required(self.completion_tokens, "completion_tokens")?,
+            reasoning_of(&self.completion_tokens_details),
+            self.total_tokens,
+        )
+    }
+}
+
+/// xAI Responses usage, with the same reasoning accounting as chat.
+#[derive(Debug, Clone, Deserialize)]
+pub struct XaiResponsesUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    input_tokens_details: Option<PromptTokensDetails>,
+    output_tokens_details: Option<CompletionTokensDetails>,
+}
+
+impl XaiResponsesUsage {
+    pub fn normalize(&self) -> Result<Usage, UsageError> {
+        xai_style(
+            required(self.input_tokens, "input_tokens")?,
+            cached_of(&self.input_tokens_details),
+            required(self.output_tokens, "output_tokens")?,
+            reasoning_of(&self.output_tokens_details),
+            self.total_tokens,
+        )
     }
 }
 

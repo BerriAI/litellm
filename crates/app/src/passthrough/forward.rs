@@ -246,6 +246,7 @@ impl Ledger {
                 .unwrap_or_else(|| cost_of(self.version, outcome.amount)),
             evidence: outcome.evidence,
             meta: EventMeta::default(),
+            free_quota: None,
         }
     }
 

@@ -4,7 +4,7 @@
 //! secret resolver, which reads backend credentials from the environment (a failure there also
 //! exits 2). Errors name the key path and never echo a value.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -17,13 +17,16 @@ use ipnet::IpNet;
 use jiff::SignedDuration;
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inbound::{BodyLimitExemption, InboundConfig};
+use litellm_api_http::session::CookieConfig;
 use litellm_app::admission::backlog::BacklogConfig;
 use litellm_app::auth::{AuthConfig, MASTER_KEY_MIN_CHARS};
 use litellm_app::billing::{
     ConfigError as LeaseConfigError, LeaseSettings, RecoveryConfig, validate as validate_lease,
 };
+use litellm_app::bridge::{EffortBudgets, EffortTable};
 use litellm_app::config::ReloadConfig;
 use litellm_app::config::seed::{parse_seed, validate};
+use litellm_app::identity::sso::same_origin_path;
 use litellm_app::inference::{InferenceConfig, LEASE_TTL_BOUND_MULTIPLE, pre_dispatch_bound};
 use litellm_app::jobs::async_jobs::JobsConfig;
 use litellm_app::jobs::{
@@ -224,6 +227,14 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
     #[serde(default)]
+    pub(crate) session: SessionSection,
+    #[serde(default)]
+    pub(crate) license: LicenseSection,
+    #[serde(default)]
+    pub(crate) identity: IdentitySection,
+    #[serde(default)]
+    pub(crate) providers: ProvidersSection,
+    #[serde(default)]
     pub(crate) responses: ResponsesSection,
     #[serde(default)]
     pub(crate) realtime: RealtimeSection,
@@ -235,6 +246,10 @@ pub(crate) struct BootstrapConfig {
     pub(crate) passthrough: PassthroughSection,
     #[serde(default)]
     pub(crate) uploads: UploadsSection,
+    #[serde(default)]
+    pub(crate) bridge: BridgeSection,
+    #[serde(default)]
+    pub(crate) tokenizers: TokenizersSection,
 }
 
 impl BootstrapConfig {
@@ -311,6 +326,8 @@ impl BootstrapConfig {
             check_master_key(master_key)?;
         }
         self.billing.check()?;
+        self.session.check(self.server.public_base_url())?;
+        self.license.check()?;
         self.uploads.body_limits()?;
         if self.http.record.is_some() {
             return Err(invalid(
@@ -1679,6 +1696,131 @@ impl Default for RatelimitSection {
     }
 }
 
+/// `[session]` (plan Task 31, D12): the attributes of the console's cookies.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SessionSection {
+    #[serde(deserialize_with = "de_cookie_domain")]
+    cookie_domain: Option<String>,
+    /// `false` is for plain-http development on this machine only.
+    secure: bool,
+}
+
+impl Default for SessionSection {
+    fn default() -> Self {
+        SessionSection {
+            cookie_domain: None,
+            secure: true,
+        }
+    }
+}
+
+impl SessionSection {
+    pub(crate) fn cookies(&self) -> CookieConfig {
+        CookieConfig {
+            secure: self.secure,
+            domain: self.cookie_domain.clone(),
+        }
+    }
+
+    /// `secure = false` is accepted only for a gateway reached at `http://localhost` or
+    /// `http://127.0.0.1`; a gateway whose address is unknown or public must keep cookies Secure.
+    fn check(&self, public_base_url: Option<&Url>) -> Result<(), ConfigError> {
+        if self.secure {
+            return Ok(());
+        }
+        let local = public_base_url.is_some_and(|url| {
+            url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+        });
+        if local {
+            return Ok(());
+        }
+        Err(invalid(
+            "session.secure",
+            "false is allowed only when server.public_base_url is http://localhost or http://127.0.0.1",
+        ))
+    }
+}
+
+fn de_cookie_domain<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let domain = String::deserialize(d)?;
+    if domain.is_empty() {
+        return Ok(None);
+    }
+    let well_formed = domain
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.');
+    if !well_formed {
+        return Err(de::Error::custom("must be a host name or empty"));
+    }
+    Ok(Some(domain))
+}
+
+/// `[license]` (plan Task 31, §8.17.6): the one-time import of a license file, given by path or by
+/// a secret reference to its content. The database stays the source of truth afterwards.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct LicenseSection {
+    #[serde(deserialize_with = "de_empty_path")]
+    pub(crate) import_file: Option<PathBuf>,
+    #[serde(deserialize_with = "de_empty_secret_ref")]
+    pub(crate) import_secret_ref: Option<SecretRef>,
+}
+
+impl LicenseSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        if self.import_file.is_some() && self.import_secret_ref.is_some() {
+            return Err(invalid(
+                "license.import_secret_ref",
+                "set either license.import_file or license.import_secret_ref, not both",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn de_empty_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PathBuf>, D::Error> {
+    let path = String::deserialize(d)?;
+    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+}
+
+fn de_empty_secret_ref<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SecretRef>, D::Error> {
+    let reference = String::deserialize(d)?;
+    if reference.is_empty() {
+        return Ok(None);
+    }
+    SecretRef::from_str(&reference)
+        .map(Some)
+        .map_err(|_| de::Error::custom("must be a secret:// reference or empty"))
+}
+
+/// `[identity]` (plan Task 31).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct IdentitySection {
+    /// Where a console login that named no path ends.
+    #[serde(deserialize_with = "de_return_path")]
+    pub(crate) login_return_default: String,
+}
+
+impl Default for IdentitySection {
+    fn default() -> Self {
+        IdentitySection {
+            login_return_default: "/ui".to_owned(),
+        }
+    }
+}
+
+fn de_return_path<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let path = String::deserialize(d)?;
+    if !same_origin_path(&path) {
+        return Err(de::Error::custom("must be a path of this origin"));
+    }
+    Ok(path)
+}
+
 /// Hard caps of the `[inference]` limits that bound one request's upstream work.
 const MAX_EMBEDDINGS_INPUTS: u32 = 8192;
 const MAX_PART_CONCURRENCY: usize = 64;
@@ -1795,6 +1937,38 @@ fn de_capabilities<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeSet<Capabilit
                 "unknown capability (mock, deployment_pin, byok_request, redaction_opt_out)",
             )
         })
+}
+
+/// `[providers]`: settings of the provider adapters that belong to the process, not to a
+/// deployment.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct ProvidersSection {
+    pub(crate) anthropic: AnthropicSection,
+}
+
+/// `[providers.anthropic]` (plan Task 35): the `anthropic-beta` values the gateway may send. An
+/// empty list, the default, sends none.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AnthropicSection {
+    #[serde(deserialize_with = "de_betas")]
+    pub(crate) betas: BTreeSet<String>,
+}
+
+fn de_betas<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeSet<String>, D::Error> {
+    let betas = Vec::<String>::deserialize(d)?;
+    if let Some(bad) = betas.iter().find(|beta| {
+        beta.is_empty()
+            || !beta
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    }) {
+        return Err(de::Error::custom(format!(
+            "beta `{bad}` must be lowercase letters, digits, `-` and `_`"
+        )));
+    }
+    Ok(betas.into_iter().collect())
 }
 
 /// `[cost_bound]` (E-T10-1): the margin added to a `count_tokens` estimate when a call is bounded.
@@ -2206,4 +2380,50 @@ impl UploadsSection {
 
 fn de_route_reload_seconds<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     bounded(d, 3600, "route_reload_seconds")
+}
+
+/// `[bridge]` (design §7.1, §7.5): how reasoning effort tiers and thinking budgets convert when a
+/// call goes through a protocol bridge. `effort_budgets` are the thinking tokens of
+/// `[minimal, low, medium, high, xhigh]`, positive and non-decreasing; `models` overrides them
+/// per upstream model id. Without the section the reference gateway's tiers apply.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct BridgeSection {
+    #[serde(deserialize_with = "de_default_budgets")]
+    pub(crate) effort_budgets: Option<EffortBudgets>,
+    #[serde(deserialize_with = "de_model_budgets")]
+    pub(crate) models: BTreeMap<String, EffortBudgets>,
+}
+
+/// `[tokenizers]` (plan P5 Task 6): where the pinned Hugging Face `tokenizer.json` files are read from.
+/// A pinned tokenizer whose file is missing or does not match its SHA-256 is not served.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TokenizersSection {
+    pub(crate) dir: Option<PathBuf>,
+}
+
+impl BridgeSection {
+    pub(crate) fn effort_table(&self) -> EffortTable {
+        EffortTable::new(self.effort_budgets.unwrap_or_default(), self.models.clone())
+    }
+}
+
+fn budgets_of<E: de::Error>(raw: [u32; 5]) -> Result<EffortBudgets, E> {
+    EffortBudgets::new(raw).map_err(E::custom)
+}
+
+fn de_default_budgets<'de, D: Deserializer<'de>>(d: D) -> Result<Option<EffortBudgets>, D::Error> {
+    Option::<[u32; 5]>::deserialize(d)?
+        .map(budgets_of)
+        .transpose()
+}
+
+fn de_model_budgets<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, EffortBudgets>, D::Error> {
+    BTreeMap::<String, [u32; 5]>::deserialize(d)?
+        .into_iter()
+        .map(|(model, raw)| Ok((model, budgets_of(raw)?)))
+        .collect()
 }

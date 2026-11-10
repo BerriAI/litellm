@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "crates/api-http", "crates/protocol", "crates/infra-providers-core", "crates/infra-providers-openai", "crates/infra-providers-compat", "crates/infra-providers-anthropic", "crates/infra-providers-aws", "crates/infra-providers-google", "crates/infra-providers-azure-ai", "crates/infra-providers-native", "crates/infra-cache-memory", "crates/infra-license", "crates/server", "xtask", "tests/test_suite"]
+members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "crates/api-http", "crates/protocol", "crates/infra-providers-core", "crates/infra-providers-openai", "crates/infra-providers-compat", "crates/infra-providers-anthropic", "crates/infra-providers-aws", "crates/infra-providers-google", "crates/infra-providers-azure-ai", "crates/infra-providers-native", "crates/infra-cache-memory", "crates/infra-license", "crates/infra-identity", "crates/license-signer", "crates/server", "xtask", "tests/test_suite"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -34,6 +35,8 @@ litellm-infra-providers-azure-ai = { path = "crates/infra-providers-azure-ai" }
 litellm-infra-providers-native = { path = "crates/infra-providers-native" }
 litellm-infra-cache-memory = { path = "crates/infra-cache-memory" }
 litellm-infra-license = { path = "crates/infra-license" }
+litellm-infra-identity = { path = "crates/infra-identity" }
+litellm-license-signer = { path = "crates/license-signer" }
 xtask = { path = "xtask" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip", "arbitrary_precision", "raw_value"] }
@@ -91,10 +94,18 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 tiktoken-rs = "0.12.0"
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 rand = "0.8"
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 hkdf = "0.12.4"
 zeroize = "1.8"
+pem-rfc7468 = { version = "0.7", features = ["alloc"] }
+pkcs8 = { version = "0.10", default-features = false }
+pkcs1 = { version = "0.7", default-features = false, features = ["alloc"] }
+rsa = { version = "0.9", features = ["pem"] }
+p256 = "0.13"
+p384 = "0.13"
+p521 = "0.13"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 http-body = "1"
 tower-http = { version = "0.6", default-features = false, features = ["cors", "limit"] }
@@ -106,6 +117,15 @@ hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-auto",
 hdrhistogram = { version = "7", default-features = false }
 http-body-util = "0.1"
 ed25519-dalek = "2.2"
+cryptoki = "=0.12.1"
+argon2 = "0.5"
+sha1 = "0.10"
+bergshamra-dsig = { version = "=0.11.1", default-features = false, features = ["rustcrypto"] }
+bergshamra-keys = { version = "=0.11.1", default-features = false, features = ["rustcrypto"] }
+uppsala = "=0.12.0"
+x509-cert = "=0.2.5"
+der = "0.7"
+cookie = { version = "0.18", default-features = false }
 multer = { version = "3.1", default-features = false }
 
 [workspace.lints.rust]
@@ -139,3 +159,11 @@ codegen-units = 16
 incremental = true
 debug-assertions = false
 overflow-checks = false
+
+[patch.crates-io]
+bergshamra-dsig = { path = "vendor/bergshamra-dsig" }
+bergshamra-keys = { path = "vendor/bergshamra-keys" }
+bergshamra-xml = { path = "vendor/bergshamra-xml" }
+bergshamra-c14n = { path = "vendor/bergshamra-c14n" }
+uppsala = { path = "vendor/uppsala" }
+kryptering = { path = "vendor/kryptering" }

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE licenses SET removed_at = NULL, removed_by = NULL WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "af1322ba00fb5be6b9f01a7edef17f03c660e436257548b8dab8f8ca5f416376"
+}

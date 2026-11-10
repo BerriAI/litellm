@@ -9,7 +9,7 @@ use litellm_ports::provider::{
 use litellm_protocol::files;
 use serde_json::{Map, Value};
 
-use crate::adapter::{Ctx, MAX_UPLOAD_BYTES, OpenAiAdapter, Spec, created};
+use crate::families::{Ctx, MAX_UPLOAD_BYTES, OpenAiFamilies, Spec, created};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_infra_providers_core::exchange::refused;
 use litellm_ports::provider::{Call, UpstreamError};
@@ -33,7 +33,7 @@ fn text_fields(request: &files::CreateRequest) -> Result<Value, UpstreamError> {
     Ok(Value::Object(fields))
 }
 
-impl FilesProvider for OpenAiAdapter {
+impl FilesProvider for OpenAiFamilies {
     fn create_on<'a>(
         &'a self,
         call: Call<'a, Upload<files::CreateRequest>>,
