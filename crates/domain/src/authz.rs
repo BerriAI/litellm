@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use crate::ids::{ApiKeyId, IdentityProviderId, OrgId, ProjectId, TeamId, UserId};
+use crate::ids::{ApiKeyId, IdentityProviderId, OAuthGrantId, OrgId, ProjectId, TeamId, UserId};
+use crate::oauth::scope::OAuthScope;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Role {
@@ -87,10 +88,22 @@ pub enum Caller {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthMethod {
     VirtualKey,
-    Jwt { provider: IdentityProviderId },
-    Introspection { provider: IdentityProviderId },
-    Webhook { provider: IdentityProviderId },
-    TrustedHeader { provider: IdentityProviderId },
+    Jwt {
+        provider: IdentityProviderId,
+    },
+    Introspection {
+        provider: IdentityProviderId,
+    },
+    Webhook {
+        provider: IdentityProviderId,
+    },
+    TrustedHeader {
+        provider: IdentityProviderId,
+    },
+    /// A gateway-issued OAuth access token (§8.10.12): no provider, the grant is its identity.
+    GatewayOAuth {
+        grant: OAuthGrantId,
+    },
 }
 
 /// `grants` are the owner user's current roles, or the roles bound to a ServiceAccount at creation.
@@ -136,6 +149,21 @@ pub enum AdminResource {
     DeploymentIdentity,
     /// Configurations that use an unlicensed feature (§8.17.15); read-only.
     GatedConfigs,
+    McpOpenapiSpecs,
+    McpStdioSpecs,
+    McpToolsets,
+    McpAccessGroups,
+    McpGrants,
+    McpSubmissions,
+    McpSessions,
+    McpUserCredentials,
+    McpPermissions,
+    McpToolPrices,
+    McpSettings,
+    McpCatalog,
+    Tools,
+    OauthClients,
+    SandboxInstances,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -155,6 +183,13 @@ pub enum Action {
     ReadEntitlements,
     /// `identity-providers/{id}/debug-login` (§8.21.14).
     DebugLogin,
+    McpPin,
+    McpMakePublic,
+    McpSubmit,
+    McpReviewSubmission,
+    McpTerminateSession,
+    McpRevokeUserCredential,
+    ManageOwnMcpCredential,
 }
 
 /// `org = None` denotes a global resource.
@@ -337,6 +372,7 @@ fn self_service_allows(
         },
         Action::Read(AdminResource::UserIdentities | AdminResource::Sessions)
         | Action::Write(AdminResource::Sessions) => own,
+        Action::ManageOwnMcpCredential => own,
         Action::Inference
         | Action::Mcp
         | Action::Read(_)
@@ -349,7 +385,13 @@ fn self_service_allows(
         | Action::ApproveScimGuard
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
-        | Action::DebugLogin => false,
+        | Action::DebugLogin
+        | Action::McpPin
+        | Action::McpMakePublic
+        | Action::McpSubmit
+        | Action::McpReviewSubmission
+        | Action::McpTerminateSession
+        | Action::McpRevokeUserCredential => false,
     }
 }
 
@@ -358,6 +400,7 @@ fn required_scope(action: &Action) -> KeyScope {
     match action {
         Action::Inference => KeyScope::Inference,
         Action::Mcp => KeyScope::Mcp,
+        Action::ManageOwnMcpCredential => KeyScope::Mcp,
         Action::Read(_) | Action::ReadEntitlements => KeyScope::AdminRead,
         Action::Write(_)
         | Action::RotateKey
@@ -368,7 +411,13 @@ fn required_scope(action: &Action) -> KeyScope {
         | Action::ApproveScimGuard
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
-        | Action::DebugLogin => KeyScope::AdminWrite,
+        | Action::DebugLogin
+        | Action::McpPin
+        | Action::McpMakePublic
+        | Action::McpSubmit
+        | Action::McpReviewSubmission
+        | Action::McpTerminateSession
+        | Action::McpRevokeUserCredential => KeyScope::AdminWrite,
     }
 }
 
@@ -432,10 +481,12 @@ fn grant_reaches(grant: &RoleGrant, target: &Target) -> bool {
 
 fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target) -> bool {
     match role {
-        Role::PlatformAdmin => !matches!(
-            action,
-            Action::Inference | Action::Mcp | Action::Write(AdminResource::GatedConfigs)
-        ),
+        Role::PlatformAdmin => {
+            !matches!(
+                action,
+                Action::Inference | Action::Mcp | Action::Write(AdminResource::GatedConfigs)
+            ) && !(matches!(action, Action::McpMakePublic) && target.org.is_some())
+        }
         Role::PlatformViewer => matches!(
             action,
             Action::Read(r) if !matches!(r, AdminResource::Sessions | AdminResource::DeploymentIdentity)
@@ -470,7 +521,16 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::Deployments
         | AdminResource::Credentials
         | AdminResource::McpServers
-        | AdminResource::Plugins => true,
+        | AdminResource::Plugins
+        | AdminResource::McpOpenapiSpecs
+        | AdminResource::McpToolsets
+        | AdminResource::McpAccessGroups
+        | AdminResource::McpGrants
+        | AdminResource::McpSubmissions
+        | AdminResource::McpSessions
+        | AdminResource::McpUserCredentials
+        | AdminResource::McpPermissions
+        | AdminResource::McpToolPrices => true,
         AdminResource::EmailDomains
         | AdminResource::AuthPolicy
         | AdminResource::Sessions
@@ -483,7 +543,13 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::AuthSettings
         | AdminResource::License
         | AdminResource::DeploymentIdentity
-        | AdminResource::GatedConfigs => false,
+        | AdminResource::GatedConfigs
+        | AdminResource::McpStdioSpecs
+        | AdminResource::McpSettings
+        | AdminResource::McpCatalog
+        | AdminResource::Tools
+        | AdminResource::OauthClients
+        | AdminResource::SandboxInstances => false,
         // Provider-bound: decided by `org_admin_provider_allows`.
         AdminResource::IdentityProviders
         | AdminResource::RoleMappings
@@ -504,11 +570,20 @@ fn within_owner_ceiling(action: &Action, target: &Target) -> bool {
     );
     match action {
         Action::Read(
-            AdminResource::Sessions | AdminResource::UserIdentities | AdminResource::JwtKeyMappings,
-        ) => owner_within,
+            AdminResource::Sessions
+            | AdminResource::UserIdentities
+            | AdminResource::JwtKeyMappings
+            | AdminResource::McpSessions
+            | AdminResource::McpUserCredentials,
+        )
+        | Action::McpRevokeUserCredential => owner_within,
         Action::Write(
-            AdminResource::Sessions | AdminResource::UserIdentities | AdminResource::JwtKeyMappings,
-        ) => target.owner_reach == Some(OwnerReach::OrgOnly),
+            AdminResource::Sessions
+            | AdminResource::UserIdentities
+            | AdminResource::JwtKeyMappings
+            | AdminResource::McpSessions,
+        )
+        | Action::McpTerminateSession => target.owner_reach == Some(OwnerReach::OrgOnly),
         Action::Inference
         | Action::Mcp
         | Action::Read(_)
@@ -522,7 +597,12 @@ fn within_owner_ceiling(action: &Action, target: &Target) -> bool {
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
-        | Action::DebugLogin => true,
+        | Action::DebugLogin
+        | Action::McpPin
+        | Action::McpMakePublic
+        | Action::McpSubmit
+        | Action::McpReviewSubmission
+        | Action::ManageOwnMcpCredential => true,
     }
 }
 
@@ -555,7 +635,14 @@ fn org_admin_provider_allows(action: &Action, target: &Target) -> bool {
             | Action::MergeUsers
             | Action::ConfirmPlatformRoleMapping
             | Action::ReadEntitlements
-            | Action::DebugLogin => false,
+            | Action::DebugLogin
+            | Action::McpPin
+            | Action::McpMakePublic
+            | Action::McpSubmit
+            | Action::McpReviewSubmission
+            | Action::McpTerminateSession
+            | Action::McpRevokeUserCredential
+            | Action::ManageOwnMcpCredential => false,
         }
 }
 
@@ -572,10 +659,15 @@ fn org_admin_allows(action: &Action) -> bool {
                         | AdminResource::GatedConfigs
                 )
         }
+        Action::Write(AdminResource::McpUserCredentials) => false,
         Action::Write(r) => org_manages(*r),
         // Claiming issues a key, so it follows `keys:write` (ruling D27-a).
         Action::ClaimKey => org_manages(AdminResource::Keys),
-        Action::RotateKey => true,
+        Action::RotateKey
+        | Action::McpPin
+        | Action::McpReviewSubmission
+        | Action::McpTerminateSession
+        | Action::McpRevokeUserCredential => true,
         Action::Inference
         | Action::Mcp
         | Action::ResolveBilling
@@ -585,7 +677,10 @@ fn org_admin_allows(action: &Action) -> bool {
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
-        | Action::DebugLogin => false,
+        | Action::DebugLogin
+        | Action::McpMakePublic
+        | Action::McpSubmit
+        | Action::ManageOwnMcpCredential => false,
     }
 }
 
@@ -604,7 +699,7 @@ fn team_admin_allows(action: &Action) -> bool {
             r,
             AdminResource::Memberships | AdminResource::Keys | AdminResource::Invitations
         ),
-        Action::RotateKey | Action::ClaimKey => true,
+        Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
         Action::Inference
         | Action::Mcp
         | Action::ResolveBilling
@@ -614,7 +709,13 @@ fn team_admin_allows(action: &Action) -> bool {
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
-        | Action::DebugLogin => false,
+        | Action::DebugLogin
+        | Action::McpPin
+        | Action::McpMakePublic
+        | Action::McpReviewSubmission
+        | Action::McpTerminateSession
+        | Action::McpRevokeUserCredential
+        | Action::ManageOwnMcpCredential => false,
     }
 }
 
@@ -633,7 +734,14 @@ fn project_admin_allows(action: &Action) -> bool {
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
-        | Action::DebugLogin => false,
+        | Action::DebugLogin
+        | Action::McpSubmit
+        | Action::McpPin
+        | Action::McpMakePublic
+        | Action::McpReviewSubmission
+        | Action::McpTerminateSession
+        | Action::McpRevokeUserCredential
+        | Action::ManageOwnMcpCredential => false,
     }
 }
 
@@ -642,7 +750,7 @@ fn member_allows(action: &Action) -> bool {
         Action::Read(r) => matches!(r, AdminResource::Keys | AdminResource::Spend),
         Action::Write(r) => matches!(r, AdminResource::Keys),
         // Only on the member's own keys (`role_allows` checks the owner): the owner claims (D27-a).
-        Action::RotateKey | Action::ClaimKey => true,
+        Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
         Action::Inference
         | Action::Mcp
         | Action::ResolveBilling
@@ -652,7 +760,13 @@ fn member_allows(action: &Action) -> bool {
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
-        | Action::DebugLogin => false,
+        | Action::DebugLogin
+        | Action::McpPin
+        | Action::McpMakePublic
+        | Action::McpReviewSubmission
+        | Action::McpTerminateSession
+        | Action::McpRevokeUserCredential
+        | Action::ManageOwnMcpCredential => false,
     }
 }
 
@@ -678,7 +792,14 @@ fn viewer_allows(action: &Action) -> bool {
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
-        | Action::DebugLogin => false,
+        | Action::DebugLogin
+        | Action::McpSubmit
+        | Action::McpPin
+        | Action::McpMakePublic
+        | Action::McpReviewSubmission
+        | Action::McpTerminateSession
+        | Action::McpRevokeUserCredential
+        | Action::ManageOwnMcpCredential => false,
     }
 }
 
@@ -804,4 +925,21 @@ fn level_of(scope: RoleScope, at: &Target) -> Target {
             ..Target::default()
         },
     }
+}
+
+/// The key scopes a gateway OAuth token carries (§8.10.12): `mcp` style scopes open the MCP
+/// routes, only `litellm:llm` opens inference, and an upstream-incremental scope opens nothing.
+pub fn gateway_token_key_scopes(scopes: &BTreeSet<OAuthScope>) -> BTreeSet<KeyScope> {
+    scopes
+        .iter()
+        .filter_map(|scope| match scope {
+            OAuthScope::Mcp | OAuthScope::LitellmMcp | OAuthScope::McpByok(_) => {
+                Some(KeyScope::Mcp)
+            }
+            OAuthScope::LitellmLlm => Some(KeyScope::Inference),
+            OAuthScope::AdminRead => Some(KeyScope::AdminRead),
+            OAuthScope::AdminWrite => Some(KeyScope::AdminWrite),
+            OAuthScope::UpstreamIncremental(..) => None,
+        })
+        .collect()
 }
