@@ -1155,3 +1155,128 @@ fn removing_a_definition_or_a_legacy_function_call_works_and_keeps_the_rest() {
     assert_eq!(names, ["keep", "keep2"]);
     assert!(body["messages"][0].get("function_call").is_none());
 }
+
+#[test]
+fn mcp_locations_are_extracted_exactly_as_the_request_wrote_them() {
+    let responses = json!({
+        "tools": [
+            {"type": "mcp", "server_label": "a", "server_url": "https://one.test/mcp"},
+            {"type": "mcp", "server_label": "b", "connector_id": "connector_x"},
+            {"type": "mcp", "server_label": "c", "server_url": {"nested": 1}},
+            {"type": "mcp", "server_label": "d", "server_url": null}
+        ]
+    });
+    let input = request(Protocol::Responses, &responses);
+    let found: Vec<_> = input
+        .tools
+        .iter()
+        .map(|t| (t.url.as_deref(), t.connector_id.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (Some("https://one.test/mcp"), None),
+            (None, Some("connector_x")),
+            (Some("{\"nested\":1}"), None),
+            (None, None),
+        ]
+    );
+}
+
+#[test]
+fn messages_mcp_servers_are_definitions_the_drivers_can_inspect() {
+    let body = json!({
+        "mcp_servers": [
+            {"type": "url", "url": "https://one.test/mcp", "name": "files", "authorization_token": "t"},
+            {"type": "url", "url": "https://two.test/mcp"},
+            "not an object"
+        ],
+        "tools": [
+            {"name": "calc", "input_schema": {}},
+            {"type": "mcp_toolset", "mcp_server_name": "files"}
+        ]
+    });
+    let input = request(Protocol::Messages, &body);
+    let defs: Vec<_> = input
+        .tools
+        .iter()
+        .map(|t| {
+            (
+                t.name.as_str(),
+                t.kind.as_deref(),
+                t.server.as_deref(),
+                t.url.as_deref(),
+                t.path.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        defs,
+        vec![
+            ("calc", Some("function"), None, None, "/tools/0"),
+            ("mcp", Some("mcp"), Some("files"), None, "/tools/1"),
+            (
+                "mcp",
+                Some("mcp"),
+                Some("files"),
+                Some("https://one.test/mcp"),
+                "/mcp_servers/0"
+            ),
+            (
+                "mcp",
+                Some("mcp"),
+                None,
+                Some("https://two.test/mcp"),
+                "/mcp_servers/1"
+            ),
+            ("mcp", Some("mcp"), None, None, "/mcp_servers/2"),
+        ]
+    );
+}
+
+#[test]
+fn dropping_an_mcp_server_definition_removes_only_that_entry() {
+    let mut body = json!({
+        "mcp_servers": [{"name": "a", "url": "u0"}, {"name": "b", "url": "u1"}],
+        "tools": [{"name": "calc", "input_schema": {}}]
+    });
+    let view = view(Protocol::Messages);
+    let edits = AppliedEdits {
+        texts: Vec::new(),
+        dropped: vec![path("/mcp_servers/0")],
+    };
+    view.apply(&mut body, &edits).unwrap();
+    assert_eq!(body["mcp_servers"], json!([{"name": "b", "url": "u1"}]));
+    assert_eq!(body["tools"][0]["name"], "calc");
+}
+
+#[test]
+fn only_function_and_custom_tools_are_named_by_the_client() {
+    let responses = json!({"tools": [
+        {"type": "web_search", "name": "calc"},
+        {"type": "mcp", "name": "calc", "server_label": "s"},
+        {"type": "function", "name": "calc"},
+        {"type": "custom", "name": "grammar"},
+        {"type": "function"}
+    ]});
+    let input = request(Protocol::Responses, &responses);
+    let names: Vec<_> = input.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["web_search", "mcp", "calc", "grammar", "function"]);
+
+    let messages = json!({"tools": [
+        {"type": "web_search_20250305", "name": "calc"},
+        {"type": "custom", "name": "calc", "input_schema": {}},
+        {"name": "calc", "input_schema": {}}
+    ]});
+    let input = request(Protocol::Messages, &messages);
+    let names: Vec<_> = input.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["web_search_20250305", "calc", "calc"]);
+
+    let chat = json!({"tools": [
+        {"type": "computer", "function": {"name": "calc", "parameters": {}}},
+        {"type": "function", "function": {"name": "calc", "parameters": {}}}
+    ]});
+    let input = request(Protocol::Chat, &chat);
+    let names: Vec<_> = input.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["computer", "calc"]);
+}

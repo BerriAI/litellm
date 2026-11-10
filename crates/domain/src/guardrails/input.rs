@@ -59,6 +59,10 @@ pub struct ToolDef {
     pub kind: Option<String>,
     /// The MCP server the tool belongs to, when it names one.
     pub server: Option<String>,
+    /// Where the MCP server is, as the request wrote it (`server_url`, `mcp_servers[].url`).
+    pub url: Option<String>,
+    /// The connector the MCP server is reached through, as the request wrote it.
+    pub connector_id: Option<String>,
     /// The JSON pointer of the definition in the body, so that it can be removed.
     pub path: TextPath,
 }

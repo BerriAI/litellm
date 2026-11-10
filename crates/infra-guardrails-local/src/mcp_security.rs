@@ -1,16 +1,20 @@
 //! `mcp_security` (§8.20.11): every MCP server a request's tool definitions refer to has to be
-//! one the operator registered. The label is compared exactly as the request wrote it against
-//! the registered labels, which are themselves refused at configuration when they carry
-//! surrounding whitespace or control characters, so case, whitespace, zero-width and prefix
-//! variants of a label never count as the registered one. A tool of an MCP type that names no
-//! server, and a tool that declares no type at all, cannot be told apart from an unregistered
-//! reference, so both count as violations (the check fails closed).
+//! one the operator registered. A registered server is its label together with its location (a
+//! normalised URL, a connector id, or both), the identity of `mcp_servers` in design §8.10. The
+//! label is compared exactly as the request wrote it, so case, whitespace, zero-width and prefix
+//! variants never count as the registered one, and a request that names a registered label while
+//! pointing `server_url`, `connector_id` or `mcp_servers[].url` somewhere else is a violation. A
+//! tool that names no location refers to its server by label only, which is how an Anthropic
+//! `mcp_toolset` points at an `mcp_servers` entry that is checked on its own. A tool of an MCP
+//! type that names no server, and a tool that declares no type at all, cannot be told apart from
+//! an unregistered reference, so both count as violations (the check fails closed).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
+use litellm_domain::guardrails::input::ToolDef;
 use litellm_domain::guardrails::verdict::{
     BlockPresentation, BlockStatus, Blocked, Detection, DetectionLabel, EntityCount, Verdict,
 };
@@ -19,6 +23,7 @@ use litellm_ports::guardrail::{
 };
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
+use url::Url;
 
 use crate::config::{invalid, parse};
 
@@ -37,12 +42,25 @@ enum Violation {
 #[serde(deny_unknown_fields)]
 struct Wire {
     #[serde(default)]
-    registered_servers: Vec<String>,
+    registered_servers: Vec<ServerWire>,
     on_violation: Option<Violation>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerWire {
+    label: String,
+    url: Option<String>,
+    connector_id: Option<String>,
+}
+
+struct Server {
+    url: Option<String>,
+    connector_id: Option<String>,
+}
+
 struct Settings {
-    registered: BTreeSet<String>,
+    registered: BTreeMap<String, Server>,
     on_violation: Violation,
 }
 
@@ -53,15 +71,52 @@ fn canonical(label: &str) -> bool {
         && label.chars().all(|c| c.is_ascii_graphic())
 }
 
+fn identity(location: &str) -> Option<String> {
+    match Url::parse(location) {
+        Ok(url) => {
+            let web = matches!(url.scheme(), "http" | "https") && url.host_str().is_some();
+            let bare = url.username().is_empty() && url.password().is_none();
+            (web && bare && url.fragment().is_none()).then(|| url.to_string())
+        }
+        Err(_) => canonical(location).then(|| location.to_owned()),
+    }
+}
+
+fn registered_server(wire: ServerWire) -> Option<(String, Server)> {
+    if !canonical(&wire.label) || (wire.url.is_none() && wire.connector_id.is_none()) {
+        return None;
+    }
+    let url = match wire.url {
+        Some(location) => Some(identity(&location)?),
+        None => None,
+    };
+    if wire
+        .connector_id
+        .as_deref()
+        .is_some_and(|id| !canonical(id))
+    {
+        return None;
+    }
+    Some((
+        wire.label,
+        Server {
+            url,
+            connector_id: wire.connector_id,
+        },
+    ))
+}
+
 fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
     let wire: Wire = parse(cfg)?;
     if wire.registered_servers.len() > MAX_SERVERS {
         return Err(invalid("registered_servers"));
     }
-    let mut registered = BTreeSet::new();
-    for (index, label) in wire.registered_servers.into_iter().enumerate() {
-        if !canonical(&label) || !registered.insert(label) {
-            return Err(invalid(&format!("registered_servers.{index}")));
+    let mut registered = BTreeMap::new();
+    for (index, entry) in wire.registered_servers.into_iter().enumerate() {
+        let refused = || invalid(&format!("registered_servers.{index}"));
+        let (label, server) = registered_server(entry).ok_or_else(refused)?;
+        if registered.insert(label, server).is_some() {
+            return Err(refused());
         }
     }
     Ok(Settings {
@@ -72,6 +127,29 @@ fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
 
 fn names_mcp(kind: &str) -> bool {
     kind.to_ascii_lowercase().contains("mcp")
+}
+
+fn at_registered_location(tool: &ToolDef, server: &Server) -> bool {
+    let url_ok = tool.url.as_deref().is_none_or(|url| {
+        identity(url).is_some_and(|found| server.url.as_deref() == Some(found.as_str()))
+    });
+    let connector_ok = tool
+        .connector_id
+        .as_deref()
+        .is_none_or(|id| server.connector_id.as_deref() == Some(id));
+    url_ok && connector_ok
+}
+
+fn violates(tool: &ToolDef, settings: &Settings) -> bool {
+    match tool.kind.as_deref() {
+        None => true,
+        Some(kind) if names_mcp(kind) => tool
+            .server
+            .as_deref()
+            .and_then(|label| settings.registered.get(label))
+            .is_none_or(|server| !at_registered_location(tool, server)),
+        Some(_) => false,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -110,14 +188,7 @@ impl GuardrailDriver for McpSecurityDriver {
                 .input
                 .tools
                 .iter()
-                .filter(|tool| match tool.kind.as_deref() {
-                    None => true,
-                    Some(kind) if names_mcp(kind) => tool
-                        .server
-                        .as_deref()
-                        .is_none_or(|server| !settings.registered.contains(server)),
-                    Some(_) => false,
-                })
+                .filter(|tool| violates(tool, &settings))
                 .count();
             if violations == 0 {
                 return Ok(Verdict::Allow);
