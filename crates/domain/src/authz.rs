@@ -235,6 +235,7 @@ pub enum OwnerReach {
 ///   `org` = that provider's org, `owner_reach` = `owner_reach(user grants, org)`
 /// - `Sessions`: `owner_user` = session user, `org` = the acting org admin's org,
 ///   `owner_reach` = `owner_reach(user grants, org)`
+/// - `McpRevokeUserCredential`: `org` = the credential server's `owner_org` (`None` for a global server, so only a platform admin revokes it), `owner_user` = the credential owner, `owner_reach` = `owner_reach(owner grants, org)`; the handler also checks the credential row's `org_id` equals `org`
 /// - list endpoints judge each row with its own `owner_reach` and drop denied rows; a list-level
 ///   Target without an owner is denied
 /// - `GatedConfigs`: `org` = the row's `owner_org`, `None` for global rows (org admins cannot see
@@ -400,7 +401,7 @@ fn required_scope(action: &Action) -> KeyScope {
     match action {
         Action::Inference => KeyScope::Inference,
         Action::Mcp => KeyScope::Mcp,
-        Action::ManageOwnMcpCredential => KeyScope::Mcp,
+        Action::ManageOwnMcpCredential => KeyScope::AdminWrite,
         Action::Read(_) | Action::ReadEntitlements => KeyScope::AdminRead,
         Action::Write(_)
         | Action::RotateKey
@@ -489,7 +490,13 @@ fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target)
         }
         Role::PlatformViewer => matches!(
             action,
-            Action::Read(r) if !matches!(r, AdminResource::Sessions | AdminResource::DeploymentIdentity)
+            Action::Read(r) if !matches!(
+                r,
+                AdminResource::Sessions
+                    | AdminResource::DeploymentIdentity
+                    | AdminResource::McpUserCredentials
+                    | AdminResource::OauthClients
+            )
         ),
         Role::BillingAdmin => matches!(
             action,
@@ -575,15 +582,15 @@ fn within_owner_ceiling(action: &Action, target: &Target) -> bool {
             | AdminResource::JwtKeyMappings
             | AdminResource::McpSessions
             | AdminResource::McpUserCredentials,
-        )
-        | Action::McpRevokeUserCredential => owner_within,
+        ) => owner_within,
         Action::Write(
             AdminResource::Sessions
             | AdminResource::UserIdentities
             | AdminResource::JwtKeyMappings
             | AdminResource::McpSessions,
         )
-        | Action::McpTerminateSession => target.owner_reach == Some(OwnerReach::OrgOnly),
+        | Action::McpTerminateSession
+        | Action::McpRevokeUserCredential => target.owner_reach == Some(OwnerReach::OrgOnly),
         Action::Inference
         | Action::Mcp
         | Action::Read(_)
