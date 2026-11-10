@@ -45,6 +45,7 @@ pub mod managed;
 pub mod mcp;
 pub mod money;
 pub mod net;
+pub mod oauth;
 pub mod passthrough;
 pub mod ratelimit;
 pub mod resource;

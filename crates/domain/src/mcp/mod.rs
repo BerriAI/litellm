@@ -3,6 +3,9 @@
 //! functions, no I/O.
 
 pub mod auth;
+pub mod continuation;
+pub mod cursor;
+pub mod event_id;
 pub mod exposure;
 pub mod filter;
 pub mod name;
@@ -11,3 +14,4 @@ pub mod permission;
 pub mod pin;
 pub mod price;
 pub mod server;
+pub mod session;
