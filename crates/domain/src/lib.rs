@@ -42,6 +42,7 @@ pub mod keys;
 pub mod license;
 pub mod limits;
 pub mod managed;
+pub mod mcp;
 pub mod money;
 pub mod net;
 pub mod passthrough;

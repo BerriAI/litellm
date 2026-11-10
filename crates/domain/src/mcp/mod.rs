@@ -1,0 +1,13 @@
+//! MCP gateway domain rules (design §8.10): tool name coding, server definitions, upstream
+//! authentication variants, permission merge, filter chain, pinning, outcomes and prices. Pure
+//! functions, no I/O.
+
+pub mod auth;
+pub mod exposure;
+pub mod filter;
+pub mod name;
+pub mod outcome;
+pub mod permission;
+pub mod pin;
+pub mod price;
+pub mod server;

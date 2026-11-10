@@ -20,6 +20,7 @@ mod keys;
 mod license;
 mod limits;
 mod managed;
+mod mcp;
 mod models;
 mod money;
 mod net;

@@ -502,3 +502,9 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | 事项 | 说明 |
 |---|---|
 | 存量日子无 org_team 行 | 用户裁定（2026-11-09）不回填，也不建重建任务。本变更之前已结算的日子在 `spend_rollups` 没有 `org_team` 行，所以 FOCUS 导出（P8 Task 30）的团队列对这些日子为空。项目未上线，没有受影响的生产数据 |
+
+## 28. P7 Task 1 登记（sandbox 数据库角色权限）
+
+| 事项 | 说明 |
+|---|---|
+| `infra_postgres::schema::sandbox_privileges_split_between_runner_and_gateway_roles` | 需要测试账号具备 `CREATEROLE`（或超级用户）。用例创建名带随机后缀的一次性角色，重放 `schema.sql` 末尾的授权块，断言 runner 角色读 `credentials` 被拒、网关角色写 `sandbox.instances` 与读底表被拒、只读视图可读。本机测试账号不具备，local 模式 skip 并写 `skipped.tsv`，release 与 record 模式失败。OD-14 |
