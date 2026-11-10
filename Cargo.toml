@@ -94,6 +94,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 tiktoken-rs = "0.12.0"
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 rand = "0.8"
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 hkdf = "0.12.4"

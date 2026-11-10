@@ -248,6 +248,8 @@ pub(crate) struct BootstrapConfig {
     pub(crate) uploads: UploadsSection,
     #[serde(default)]
     pub(crate) bridge: BridgeSection,
+    #[serde(default)]
+    pub(crate) tokenizers: TokenizersSection,
 }
 
 impl BootstrapConfig {
@@ -2391,6 +2393,14 @@ pub(crate) struct BridgeSection {
     pub(crate) effort_budgets: Option<EffortBudgets>,
     #[serde(deserialize_with = "de_model_budgets")]
     pub(crate) models: BTreeMap<String, EffortBudgets>,
+}
+
+/// `[tokenizers]` (plan P5 Task 6): where the pinned Hugging Face `tokenizer.json` files are read from.
+/// A pinned tokenizer whose file is missing or does not match its SHA-256 is not served.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TokenizersSection {
+    pub(crate) dir: Option<PathBuf>,
 }
 
 impl BridgeSection {

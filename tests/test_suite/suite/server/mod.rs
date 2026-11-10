@@ -5,6 +5,7 @@ mod config;
 mod p2_wiring;
 pub(crate) mod p3_wiring;
 mod p4_wiring;
+mod p5_tokenizer_wiring;
 mod p6_wiring;
 mod roles;
 mod seed;
