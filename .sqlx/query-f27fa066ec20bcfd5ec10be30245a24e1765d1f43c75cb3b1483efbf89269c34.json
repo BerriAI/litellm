@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO audit_log (id, actor_kind, actor_id, action, target_kind, target_id, details)\n             VALUES ($1, 'user', $2, 'provider_spec.attested', 'provider_spec', $3, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f27fa066ec20bcfd5ec10be30245a24e1765d1f43c75cb3b1483efbf89269c34"
+}
