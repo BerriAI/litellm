@@ -14,6 +14,7 @@ litellm-config-load = { path = "crates/config-load" }
 litellm-error = { path = "crates/error" }
 litellm-router-types = { path = "crates/router-types" }
 litellm-router-core = { path = "crates/router-core" }
+litellm-policy-engine = { path = "crates/policy-engine" }
 litellm-tracing = { path = "crates/tracing" }
 litellm-redaction = { path = "crates/redaction" }
 litellm-spend-clickhouse = { path = "crates/spend-clickhouse" }
