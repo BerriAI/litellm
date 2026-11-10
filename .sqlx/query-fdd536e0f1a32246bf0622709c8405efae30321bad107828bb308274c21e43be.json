@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH revoked AS (\n                 UPDATE oauth_grants SET revoked_at = now()\n                  WHERE user_id = $1 AND revoked_at IS NULL RETURNING family_id)\n               SELECT count(DISTINCT family_id) AS \"families!\" FROM revoked",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "families!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fdd536e0f1a32246bf0622709c8405efae30321bad107828bb308274c21e43be"
+}

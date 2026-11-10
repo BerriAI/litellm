@@ -9,10 +9,13 @@ use litellm_domain::admission::priority::{DeploymentCapacity, GroupAdmission};
 use litellm_domain::cache::CachePolicy;
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
-    CredentialId, DeploymentId, GrantId, InstanceId, ModelGroupId, OrgId, ProjectId, TagId, TeamId,
-    UserId,
+    CredentialId, DeploymentId, GrantId, InstanceId, McpServerId, McpToolsetId, ModelGroupId, OrgId,
+    ProjectId, TagId, TeamId, UserId,
 };
 use litellm_domain::limits::LimitPolicy;
+use litellm_domain::mcp::permission::{McpPermissionSet, ToolsetDef};
+use litellm_domain::mcp::price::ToolPrice;
+use litellm_domain::mcp::server::McpServerDef;
 use litellm_domain::responses::StorePolicy;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
 use rust_decimal::Decimal;
@@ -278,6 +281,58 @@ pub struct GrantRow {
     pub grantee: Grantee,
 }
 
+/// A live MCP server as the snapshot carries it. Secrets never live in this table, so the row
+/// holds no credential material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerRow {
+    pub id: McpServerId,
+    pub def: McpServerDef,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpToolsetRow {
+    pub id: McpToolsetId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub tools: ToolsetDef,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpGrantTarget {
+    Server(McpServerId),
+    Toolset(McpToolsetId),
+}
+
+/// Access to an MCP server or toolset granted to an organization, team or project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpGrantRow {
+    pub id: GrantId,
+    pub target: McpGrantTarget,
+    pub grantee: Grantee,
+}
+
+/// A permission layer of an organization, team or project. Layers of keys, users and end users
+/// are not configuration snapshot data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpPermissionRow {
+    pub grantee: Grantee,
+    pub permissions: McpPermissionSet,
+    pub version: u64,
+}
+
+/// The MCP part of one scope: servers and toolsets the scope owns, prices of those servers, and
+/// (organization scopes only) the grants and permission layers of the organization's grantees.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpConfig {
+    pub servers: Vec<McpServerRow>,
+    pub toolsets: Vec<McpToolsetRow>,
+    pub prices: Vec<ToolPrice>,
+    pub grants: Vec<McpGrantRow>,
+    pub permissions: Vec<McpPermissionRow>,
+}
+
 /// Gateway-wide configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlobalConfig {
@@ -291,6 +346,7 @@ pub struct GlobalConfig {
     /// The content of that revision (`None` for revision 0), read in the same snapshot, which the
     /// reloader lays over the catalog so that admission prices under the overrides too (§8.8).
     pub price_overrides: Option<serde_json::Value>,
+    pub mcp: McpConfig,
 }
 
 /// Configuration of one organization.
@@ -306,6 +362,7 @@ pub struct OrgConfig {
     /// Grants whose grantee belongs to this organization, including grants of gateway-wide
     /// model groups (§6.3 "已授权给调用方").
     pub grants: Vec<GrantRow>,
+    pub mcp: McpConfig,
 }
 
 /// Every scope, read in one consistent snapshot together with its revision vector.

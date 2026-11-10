@@ -4,7 +4,8 @@
 use std::future::Future;
 use std::time::Duration;
 
-use litellm_domain::ids::{InstanceId, McpStdioSpecId, OrgId};
+use jiff::Timestamp;
+use litellm_domain::ids::{InstanceId, McpServerId, McpStdioSpecId, OrgId, UserId};
 use litellm_domain::sandbox::instance::InstanceState;
 use litellm_domain::sandbox::spec::InstanceKey;
 use litellm_util::secret::SecretValue;
@@ -96,4 +97,36 @@ pub trait SandboxRunner: Send + Sync {
         &self,
         instance: &InstanceId,
     ) -> impl Future<Output = Result<BridgeEndpoint, RunnerError>> + Send;
+}
+
+/// One runner instance as the gateway sees it through the read-only database view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceViewRow {
+    pub instance_id: InstanceId,
+    pub server: McpServerId,
+    pub org: Option<OrgId>,
+    pub user: Option<UserId>,
+    pub spec_version: u32,
+    pub isolation_key: String,
+    pub state: InstanceState,
+    pub backend: String,
+    pub created_at: Timestamp,
+    pub last_used_at: Timestamp,
+    pub expires_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InstanceViewError {
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// The gateway's only database access to runner state: reads of `sandbox.instances_view`. There
+/// is no write path.
+pub trait SandboxInstanceView: Send + Sync {
+    /// Live and past instances, newest first; `org` narrows to one organization.
+    fn list(
+        &self,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<InstanceViewRow>, InstanceViewError>> + Send;
 }

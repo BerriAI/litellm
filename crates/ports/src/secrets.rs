@@ -263,6 +263,20 @@ pub trait Envelope: Send + Sync {
         aad: &[u8],
         sealed: &[u8],
     ) -> Result<zeroize::Zeroizing<Vec<u8>>, EnvelopeError>;
+    /// A fresh random row key and its wrapping under the data key `parent`, bound to `aad`, so a
+    /// row key is only recoverable through the key that wraps it.
+    fn new_row_key(
+        &self,
+        parent: &Self::DataKey,
+        aad: &[u8],
+    ) -> Result<(Self::DataKey, Vec<u8>), EnvelopeError>;
+    /// The row key wrapped by [`Envelope::new_row_key`] under `parent` with the same `aad`.
+    fn unwrap_row_key(
+        &self,
+        parent: &Self::DataKey,
+        aad: &[u8],
+        wrapped: &[u8],
+    ) -> Result<Self::DataKey, EnvelopeError>;
 }
 
 /// A data key as stored: wrapped by the KEK `kek_id`.
@@ -361,6 +375,51 @@ pub trait OrgDekRepo: Send + Sync {
         W: FnOnce() -> Result<SealedDek, EnvelopeError> + Send;
 }
 
+/// A row sealed under its own key, which an organization data key wraps. Rotating the KEK
+/// rewraps only the organization key, so these bytes never change.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UserSealed {
+    pub ciphertext: Vec<u8>,
+    pub dek_wrapped: Vec<u8>,
+}
+
+impl std::fmt::Debug for UserSealed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UserSealed(..)")
+    }
+}
+
+/// Why a row could not be sealed or opened under an organization key. No variant carries key
+/// material or plaintext.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OrgSealError {
+    /// The configuration snapshot knows no active KEK, so an organization key cannot be created.
+    #[error("no active kek is known")]
+    NoActiveKek,
+    #[error("organization data key unavailable: {0}")]
+    Dek(#[from] OrgDekError),
+    #[error("organization data key cannot be used: {0}")]
+    Envelope(#[from] EnvelopeError),
+}
+
+/// Seals rows under the data key of their organization; an organization's rows are only ever
+/// sealed and opened with that organization's key.
+pub trait OrgRowSealer: Send + Sync {
+    fn seal(
+        &self,
+        org: OrgId,
+        aad: &[u8],
+        plain: &[u8],
+    ) -> impl Future<Output = Result<UserSealed, OrgSealError>> + Send;
+
+    fn open(
+        &self,
+        org: OrgId,
+        aad: &[u8],
+        sealed: &UserSealed,
+    ) -> impl Future<Output = Result<zeroize::Zeroizing<Vec<u8>>, OrgSealError>> + Send;
+}
+
 /// A borrowed or shared envelope is an envelope, so one key ring can serve several users.
 macro_rules! envelope_through_pointer {
     ($pointer:ty) => {
@@ -421,6 +480,23 @@ macro_rules! envelope_through_pointer {
                 sealed: &[u8],
             ) -> Result<zeroize::Zeroizing<Vec<u8>>, EnvelopeError> {
                 (**self).open_with_data_key(dek, aad, sealed)
+            }
+
+            fn new_row_key(
+                &self,
+                parent: &Self::DataKey,
+                aad: &[u8],
+            ) -> Result<(Self::DataKey, Vec<u8>), EnvelopeError> {
+                (**self).new_row_key(parent, aad)
+            }
+
+            fn unwrap_row_key(
+                &self,
+                parent: &Self::DataKey,
+                aad: &[u8],
+                wrapped: &[u8],
+            ) -> Result<Self::DataKey, EnvelopeError> {
+                (**self).unwrap_row_key(parent, aad, wrapped)
             }
         }
     };

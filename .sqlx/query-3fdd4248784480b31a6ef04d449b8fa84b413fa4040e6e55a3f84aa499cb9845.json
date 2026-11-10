@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE mcp_user_credentials\n                SET org_id = $4, ciphertext = $5, dek_wrapped = $6,\n                    expires_at = timestamptz 'epoch' + $7::bigint * interval '1 microsecond',\n                    scopes = $8, issuer = $9, subject = $10, binding_proof = $11,\n                    version = $12, updated_at = now()\n              WHERE user_id = $1 AND server_id = $2 AND kind = $3 AND version = $13",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Bytea",
+        "Bytea",
+        "Int8",
+        "TextArray",
+        "Text",
+        "Text",
+        "Bytea",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3fdd4248784480b31a6ef04d449b8fa84b413fa4040e6e55a3f84aa499cb9845"
+}
