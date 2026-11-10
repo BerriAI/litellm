@@ -430,6 +430,8 @@
 
 ### Task 12: 运行时追加 spec 与 `unverified`/`attested` 信任（§7.4.6，ADR-032，OD-8，两个提交 a、b，各自评审）
 
+**状态**：已实现（E-P5T12-1 至 E-P5T12-4，已回写设计 §7.4.6）。加载器落在 `infra-providers-compat/src/spec_loader.rs` 而不是 `app`（`app` 不依赖适配器 crate），`app` 只放 `providers/attestation.rs`。`attest`、`is_attested`、`flag_breach` 之外端口增加 `attested_hashes`（加载器的校验回调是同步的）。违约暂停复用 R8 的 `deployment_contract_pauses`，不另建机制。`providers.spec_dirs` 的 `server` 接线不在本任务：见 progress 台账。
+
 **Files:**
 - Create: `crates/app/src/providers/{spec_loader.rs, attestation.rs}`、`crates/ports/src/spec_attestation.rs`、`crates/infra-postgres/src/spec_attestations.rs`
 - Modify: `crates/infra-providers-compat/src/{spec.rs, validate.rs}`（追加模式的限制）、`crates/server/src/{config.rs, startup.rs}`（`providers.spec_dirs`，在 P4 Task 27 之后串行）
