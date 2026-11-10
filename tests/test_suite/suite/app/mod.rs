@@ -21,6 +21,7 @@ mod p4_ports;
 pub(crate) mod passthrough;
 mod plugins;
 mod pricing;
+mod providers;
 mod resources;
 pub(crate) mod responses;
 pub(crate) mod router;

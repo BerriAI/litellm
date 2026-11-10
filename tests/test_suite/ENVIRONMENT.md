@@ -143,3 +143,11 @@ them, `LITELLM_TEST_MODE=local` skips the case and records it in `skipped.tsv`; 
 exception): its replies are written by the tests, to drive the adapter's mapping and bounds, the
 pipeline's settlement and the process's drain through a real socket. It claims nothing about the
 bytes a real Ollama sends.
+
+## Pinned Hugging Face tokenizers (plan P5 Task 6)
+
+`infra_tokenizer::p5_hf` reads `gpt2/tokenizer.json` from the directory named by
+`LITELLM_TEST_HF_TOKENIZER_DIR`. The file is not in the tree: download it from the pinned URL in
+`fixtures/tokenizer/hf/gpt2/SOURCE.md` into a new empty directory outside the tree and check the
+SHA-256 recorded there. Without the variable, `LITELLM_TEST_MODE=local` skips the cases and records
+them in `skipped.tsv`, `release` and `record` fail them.
