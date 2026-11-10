@@ -760,6 +760,7 @@ microsoft_365_copilot_models: Set[str] = set()
 chatgpt_models: Set[str] = set()
 minimax_models: Set[str] = set()
 aws_polly_models: Set[str] = set()
+speechify_models: Set[str] = set()  # mutable-ok: filled from the price map at import, like the sibling provider sets
 transcribe_models: Set[str] = set()
 gigachat_models: Set[str] = set()
 llamagate_models: Set[str] = set()
@@ -941,6 +942,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "chatgpt": chatgpt_models,
             "minimax": minimax_models,
             "aws_polly": aws_polly_models,
+            "speechify": speechify_models,
             "transcribe": transcribe_models,
             "gigachat": gigachat_models,
             "llamagate": llamagate_models,
@@ -1390,6 +1392,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "chatgpt": chatgpt_models,
         "minimax": minimax_models,
         "aws_polly": aws_polly_models,
+        "speechify": speechify_models,
         "transcribe": transcribe_models,
         "gigachat": gigachat_models,
         "llamagate": llamagate_models,
