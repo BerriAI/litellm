@@ -1287,7 +1287,7 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | §8.10.5 GET 流、回放窗口、持有权、订阅、SIGTERM | 9、16、23、40、42 |
 | §8.10.5 旧式 SSE | 22 |
 | §8.10.5 MRTR 与状态密钥环 | 4、22、40 |
-| §8.10.5 会话管理 API | 32 |
+| §8.10.5 会话管理 API | 9（列表数据，E-T9-1）、32 |
 | §8.10.6 名称编码、展示名、过滤顺序、pin、描述扫描、目录缓存、分页、部分失败 | 2、3、17 |
 | §8.10.7 资源可见性、权限合并、toolset 作用域、网络暴露、客户端白名单、管理员视图、managed agent、RBAC 表 | 3、6、18、31、32 |
 | §8.10.8 工具调用管道十步与超时重试 | 19、20 |
@@ -1337,7 +1337,7 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | 6 | §8.10.7 RBAC 表、§6.2 |
 | 7 | §5.2 trait 全表、§8.10.3 |
 | 8 | §8.10.4、§8.10.9 凭证存储与刷新协调、§8.13 org DEK |
-| 9 | §8.10.5 会话记录与 GET 流、§8.10.12 多实例 |
+| 9 | §8.10.5 会话记录与 GET 流、§8.10.5 会话管理 API 的列表数据（E-T9-1）、§8.10.12 多实例 |
 | 10 | §8.10.9 传输、§8.10.20 SSRF |
 | 11 | §8.10.9 变体表与凭证不外泄、§8.10.20 头注入 |
 | 12 | §8.10.9 OAuth 校验规则与刷新协调 |
@@ -1490,3 +1490,6 @@ P7 新增的 `FeatureId`：无（`McpIdpTokenExchange` 与 `AdminMcp` 已存在�
 | E-T8-4 | 配置快照 MCP 段：`ports::config::McpConfig { servers, toolsets, prices, grants, permissions }` 挂在 `GlobalConfig.mcp` 与 `OrgConfig.mcp`。全局段为 owner_org 为空的 server、toolset 与其价格，组织段为本组织拥有的 server、toolset、价格，加上被授予方属于本组织的 MCP 授权与权限层。`McpServerRow` 现在只带 `McpServerDef` 与 `version`，其余列（timeout、byok、variables 等）由后续用到它们的任务以加法扩展。权限层只有 org、team、project 三种主体，key、user、end_user、agent 层不是快照数据，由 Task 18 按请求读取。`mcp_permissions` 中空数组与空对象表示继承（`None`），因此"空白名单"无法表达，**[设计方决定]**，Task 43 回写。jsonb 形态：`tool_allow = {"<server id>": ["tool", ...]}`，`tool_block = [{"server": "<server id>", "tool": "<name>"}]`，Task 31 写入路径必须产生同一形态。授权的 server 或 toolset 若属于另一个组织（既非全局也非被授予方所在组织）在快照中被丢弃，写入路径之外再设一道 fail closed。解码失败的 server 行被隔离（不进快照，ERROR 日志），其余照常加载；`UpstreamAuth::from_json` 在读取时同样拒绝含密钥字段的 `auth` | Task 8、14、18、31 | 设计 §8.12、§8.10.7 |
 | E-T8-5 | 网关读取 runner 状态的视图端口：`ports::sandbox::SandboxInstanceView::list(org)` 与 `InstanceViewRow`（视图列，没有 `env_fingerprint`，所以不复用缺这些字段的 `InstanceInfo`），实现 `SandboxInstancesView` 只读 `sandbox.instances_view`，类型上没有写入方法 | Task 8、31、36 | 设计 §8.10.13 |
 | E-T8-6 | 健康写入 `McpRepo::record_health` 不递增 `config_revision`，`insert_server` 在同一事务内递增所属范围（全局或该组织）的 revision；`HealthStatus`、`HealthErrorClass`、`McpRepoError` 暂定义在 `infra-postgres/src/mcp.rs`，待 Task 31 抽出管理端口时迁入 `ports` | Task 8、31 | 无 |
+| E-T9-1 | 用户裁定：`McpSessionRecord` 增加 `meta: SessionMeta { org: Option<OrgId>, user: Option<UserId>, team: Option<TeamId>, key_alias: Option<String>, client_ip: IpAddr }`（`org` 为空的会话，例如无组织的 master key，不进 `{g:org}` 索引）。`McpSessionStore::create(sid, rec, init)` 与 `list_by_org` 因此都可实现：`{g:org}` 索引成员只是 sid（分数为创建时间，游标为 `分数:sid`），`SessionSummary` 在读取时由记录（`client_info` 的 `name`、`version`、`meta`、`last_seen`）、租约数（`in_flight`）与实例（流持有者加租约持有者）组装，索引里没有任何身份数据。记录、事件流、租约、待答请求都在同一 `{s:sid}` 槽并随空闲 TTL 或 `terminate` 一起删除（`terminate` 同时 `ZREM` 两个索引条目）。索引是建议性的：读取发现记录已消失就 `ZREM` 修复，索引键 TTL 随 `touch` 与写入延长；`touch` 对两个索引做 `ZADD NX`，因此索引整体丢失后会话在下一次 `touch` 自愈。属主不匹配或 `meta.org` 与索引组织不一致的条目一律丢弃（防跨组织泄漏）。`SessionMeta` 与 `McpSessionRecord` 的 `Debug` 不输出任何字段内容，`ServerEvent` 与 `InstanceMsg` 的 `Debug` 不输出 `params` 与 `body`。`OwnerFp::parse` 只接受自身输出的 64 位小写十六进制。原样写入的 `initialize` 请求存在记录的 `init` 字段，`load` 不读回它 | Task 9、16、21、32 | 设计 §8.10.5 会话记录与会话管理 API 的列表数据、§8.13 |
+| E-T9-2 | redis-rs 1.8.1 的 `PubSub` 没有 `ssubscribe`，分片发布订阅不可用。实例消息复用既有的经典 `PUBLISH` 与 `subscribe`（集群模式下经典发布订阅会广播到所有节点），频道为 `mcp:{i:<instance>}:ch`。**偏离计划**：计划写的 `RedisClient::{ssubscribe, spublish}` 不落地。代价是集群内每条实例消息广播到全部节点，规模上限低于分片发布订阅，当前消息量（`Revoke`、`NewEvents`、`ClientResponse`）可接受，redis-rs 支持 `ssubscribe` 后再替换 | Task 9、16、42 | 设计 §8.10.5 多实例 |
+| E-T9-3 | 相对计划的实现偏差，均不改语义：(1) `xadd_maxlen` 不作为客户端方法，`XADD MAXLEN ~` 与 `EXPIRE` 在 `mcp_append.lua` 内与记录存在性检查原子完成（计划本就要求 append 是 Lua）。(2) `xread_block` 在专用连接 `BlockingReader` 上执行（复用 `Shared::connect`，单机与集群都适用），阻塞读不占用复用连接，等待上限取响应超时的一半。(3) `McpRedisConfig { idle_ttl, replay_window, max_stream_len, tail_block }` 由接线处配置，`create` 的初始 TTL、墓碑与事件 TTL、回放窗口都来自它。(4) 事件流条目带 `e`（写入时的 stream_epoch）、`st`（stream_id）、`m`、`p` 字段；`replay_after` 只重放与 `Last-Event-ID` 同一 stream 的事件并要求该 stream 已 `bind_stream`，窗口外按计划返回整窗（含所有 stream）并在流首插入 `notifications/message` 警告（沿用被请求的事件 id）。(5) `owner_index_repairs()` 计数器（`litellm_mcp_owner_index_repairs_total`）以访问器暴露，指标注册在 Task 38。(6) `create` 后 owner 索引 `ZADD` 失败的 sid 进入进程内待修复队列，下一次该属主的 `enforce_cap` 校验后回填并计数，持续失败 WARN；进程重启丢失队列，由 `touch` 的 `ZADD NX` 兜底。(7) `enforce_cap` 单次最多读取 4096 个索引成员。(8) `McpStoreError::Fenced` 同时表示"会话已不存在"（`claim_stream`、`lease_in_flight`、`record_upstream`、`register_pending`、`bind_stream`、`append` 作用于不存在或已终止的会话）与"会话 id 已存在或有墓碑"（`create`）。(9) 单个会话的待答请求数没有上限（受会话 TTL 约束），由 Task 16 调用方限制 | Task 9、16、38 | 设计 §8.10.5 |

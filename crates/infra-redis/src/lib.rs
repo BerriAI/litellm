@@ -14,6 +14,7 @@ pub mod health;
 pub mod keys;
 pub mod limiter;
 pub mod login_throttle;
+pub mod mcp;
 pub mod script;
 pub mod sessions;
 
@@ -27,5 +28,6 @@ pub use health::RedisHealthStore;
 pub use keys::KeySpace;
 pub use limiter::RedisLimiter;
 pub use login_throttle::RedisLoginThrottle;
+pub use mcp::{McpRedisConfig, RedisMcpEvents, RedisMcpSessions};
 pub use script::Script;
 pub use sessions::RedisSessionStore;

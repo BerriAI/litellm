@@ -1,6 +1,8 @@
 //! Downstream MCP session records, owner fingerprints and the per-owner cap (design §8.10.5).
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -8,7 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::server::ProtocolVersion;
-use crate::ids::{InstanceId, McpServerId};
+use crate::ids::{InstanceId, McpServerId, OrgId, TeamId, UserId};
 use crate::state::mcp_session::McpSessionState;
 
 pub const DEFAULT_PER_OWNER_SESSIONS: u32 = 100;
@@ -55,6 +57,11 @@ pub struct OwnerFp(String);
 impl OwnerFp {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub fn parse(raw: &str) -> Option<OwnerFp> {
+        let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        (raw.len() == 64 && raw.bytes().all(lower_hex)).then(|| OwnerFp(raw.to_owned()))
     }
 }
 
@@ -108,7 +115,24 @@ pub struct UpstreamRef {
     pub config_version: u64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Who a session belongs to, for the organization index and the admin listing. Stored in the
+/// session record only, so it lives and dies with the session. `Debug` prints no field.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionMeta {
+    pub org: Option<OrgId>,
+    pub user: Option<UserId>,
+    pub team: Option<TeamId>,
+    pub key_alias: Option<String>,
+    pub client_ip: IpAddr,
+}
+
+impl fmt::Debug for SessionMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SessionMeta(..)")
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct McpSessionRecord {
     pub owner_fp: OwnerFp,
     pub principal_ref: String,
@@ -124,6 +148,17 @@ pub struct McpSessionRecord {
     pub last_seen: Timestamp,
     pub state: McpSessionState,
     pub transport: DownstreamTransport,
+    pub meta: SessionMeta,
+}
+
+impl fmt::Debug for McpSessionRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpSessionRecord")
+            .field("scope", &self.scope)
+            .field("state", &self.state)
+            .field("stream_epoch", &self.stream_epoch)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A session with requests in flight never idles out. A `last_seen` in the future (clock skew

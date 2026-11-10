@@ -508,3 +508,9 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | 事项 | 说明 |
 |---|---|
 | `infra_postgres::schema::sandbox_privileges_split_between_runner_and_gateway_roles` | 需要测试账号具备 `CREATEROLE`（或超级用户）。用例创建名带随机后缀的一次性角色，重放 `schema.sql` 末尾的授权块，断言 runner 角色读 `credentials` 被拒、网关角色写 `sandbox.instances` 与读底表被拒、只读视图可读。本机测试账号不具备，local 模式 skip 并写 `skipped.tsv`，release 与 record 模式失败。OD-14 |
+
+## 29. P7 Task 9 登记（MCP 会话的 Redis Cluster 用例）
+
+| 事项 | 说明 |
+|---|---|
+| `infra_redis::mcp::{cluster_claim_publish_and_index_steps_do_not_crossslot,cluster_create_append_and_enforce_cap_run_on_three_slots}` | 需要 `LITELLM_TEST_REDIS_CLUSTER_URLS`（G7）。用例在集群客户端上跑会话创建、`claim_stream`、经典发布订阅的 `Revoke`、事件追加、按组织列表与 `enforce_cap`，断言没有 `CROSSSLOT`。local 模式 skip 并写 `skipped.tsv`，release 与 record 模式失败。E-T9-2：分片发布订阅在 redis-rs 1.8.1 不可用，实例消息走经典发布订阅，集群消息广播代价在该环境首次运行时一并核对 |
