@@ -948,11 +948,20 @@ async fn pending_server_requests_expire_and_name_their_instance() {
         r.sessions.pending_owner(&s, "elicit-1").await.unwrap(),
         Some(home)
     );
+    let durable = instance();
+    r.sessions
+        .register_pending(&s, "durable", &durable, Duration::from_secs(30))
+        .await
+        .unwrap();
     assert_eq!(r.sessions.pending_owner(&s, "other").await.unwrap(), None);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         r.sessions.pending_owner(&s, "elicit-1").await.unwrap(),
         None
+    );
+    assert_eq!(
+        r.sessions.pending_owner(&s, "durable").await.unwrap(),
+        Some(durable)
     );
 }
 
