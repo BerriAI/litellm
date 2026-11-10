@@ -242,7 +242,7 @@ fn check_url(def: &McpServerDef) -> Result<(), ServerInvalid> {
     Ok(())
 }
 
-fn forbidden_header(lower: &str) -> bool {
+pub(crate) fn forbidden_header(lower: &str) -> bool {
     client_floor(lower) || lower.starts_with("x-litellm-")
 }
 

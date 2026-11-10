@@ -51,6 +51,7 @@ pub mod ratelimit;
 pub mod resource;
 pub mod responses;
 pub mod router;
+pub mod sandbox;
 pub mod scope;
 pub mod secret_ref;
 mod serde_pairs;
