@@ -274,11 +274,7 @@ fn frozen(body: FrozenBody) -> FrozenRequest {
 #[test]
 fn service_without_evidence_is_unboundable_under_hard_budget() {
     let adapter = adapter(&with(RERANK));
-    let target = Target::new(
-        "mistral",
-        "https://api.acme.test/v1",
-        "codestral-latest",
-    );
+    let target = Target::new("mistral", "https://api.acme.test/v1", "codestral-latest");
     let view = target.view();
     let rerank: rerank::Request = serde_json::from_value(
         json!({"model": "codestral-latest", "query": "q", "documents": ["a", "b"]}),
