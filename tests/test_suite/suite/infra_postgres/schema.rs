@@ -624,7 +624,16 @@ async fn p7_tables_exist_with_constraints() {
         "two global servers with one name",
     );
     assert_sqlstate(
-        insert_mcp_server(&pool, Some(t.org), "other", Some("files"), "http", https, None).await,
+        insert_mcp_server(
+            &pool,
+            Some(t.org),
+            "other",
+            Some("files"),
+            "http",
+            https,
+            None,
+        )
+        .await,
         "23505",
         "short prefix is global",
     );
@@ -671,7 +680,11 @@ async fn p7_tables_exist_with_constraints() {
             .await
         }
     };
-    assert_sqlstate(grant(None, None, None).await, "23514", "grant without a resource");
+    assert_sqlstate(
+        grant(None, None, None).await,
+        "23514",
+        "grant without a resource",
+    );
     assert_sqlstate(
         grant(Some(group), Some(global), None).await,
         "23514",
@@ -890,7 +903,8 @@ async fn sandbox_privileges_split_between_runner_and_gateway_roles() {
     if !can_create {
         let mode = litellm_test_suite::live::mode().unwrap();
         let log = litellm_test_suite::live::skip_log().unwrap();
-        let name = "infra_postgres::schema::sandbox_privileges_split_between_runner_and_gateway_roles";
+        let name =
+            "infra_postgres::schema::sandbox_privileges_split_between_runner_and_gateway_roles";
         litellm_test_suite::live::evaluate(mode, name, &["test account with CREATEROLE"], log)
             .unwrap();
         return;
@@ -918,18 +932,26 @@ async fn sandbox_privileges_split_between_runner_and_gateway_roles() {
                 .await
                 .unwrap();
             let outcome = sqlx::raw_sql(statement).execute(&mut *conn).await;
-            sqlx::raw_sql("RESET ROLE").execute(&mut *conn).await.unwrap();
+            sqlx::raw_sql("RESET ROLE")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
             outcome.err().and_then(sqlstate)
         }
     };
     let insert = "INSERT INTO sandbox.instances (id, server_id, spec_version, isolation_key, env_fingerprint, state, backend, expires_at)
                   VALUES (gen_random_uuid(), gen_random_uuid(), 1, 'k', decode(repeat('00', 32), 'hex'), 'starting', 'local', now())";
     assert_eq!(
-        denied(runner.clone(), "SELECT count(*) FROM credentials").await.as_deref(),
+        denied(runner.clone(), "SELECT count(*) FROM credentials")
+            .await
+            .as_deref(),
         Some("42501")
     );
     assert_eq!(denied(runner.clone(), insert).await, None);
-    assert_eq!(denied(gateway.clone(), insert).await.as_deref(), Some("42501"));
+    assert_eq!(
+        denied(gateway.clone(), insert).await.as_deref(),
+        Some("42501")
+    );
     assert_eq!(
         denied(gateway.clone(), "SELECT count(*) FROM sandbox.instances")
             .await
@@ -937,7 +959,11 @@ async fn sandbox_privileges_split_between_runner_and_gateway_roles() {
         Some("42501")
     );
     assert_eq!(
-        denied(gateway.clone(), "SELECT count(*) FROM sandbox.instances_view").await,
+        denied(
+            gateway.clone(),
+            "SELECT count(*) FROM sandbox.instances_view"
+        )
+        .await,
         None
     );
 
