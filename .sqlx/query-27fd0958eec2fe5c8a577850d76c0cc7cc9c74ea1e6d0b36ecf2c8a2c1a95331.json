@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT kek_id AS \"kek_id!\" FROM credentials UNION ALL SELECT kek_id AS \"kek_id!\" FROM team_deks",
+  "query": "SELECT kek_id AS \"kek_id!\" FROM credentials UNION SELECT kek_id FROM team_deks UNION SELECT kek_id FROM org_deks",
   "describe": {
     "columns": [
       {
@@ -16,5 +16,5 @@
       null
     ]
   },
-  "hash": "0ef34e93522cbec79722dd92c15b4244dfbbe492ef9abc8069eb22d5c65ffcc2"
+  "hash": "27fd0958eec2fe5c8a577850d76c0cc7cc9c74ea1e6d0b36ecf2c8a2c1a95331"
 }

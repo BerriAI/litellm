@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM credentials WHERE kek_id <> $1) OR EXISTS (SELECT 1 FROM team_deks WHERE kek_id <> $1) OR EXISTS (SELECT 1 FROM org_deks WHERE kek_id <> $1) AS \"remaining!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "remaining!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "17c38ec0d5825c1f6b35ce9803fdddd6987e35f02f586bcb9b36e53558a3af4a"
+}

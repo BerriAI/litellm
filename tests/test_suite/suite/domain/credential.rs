@@ -227,6 +227,7 @@ fn credential_kind_names_round_trip_and_serde() {
         "databricks_oauth",
         "identity_secret",
         "saml_sp_keypair",
+        "oauth_private_key",
     ];
     assert_eq!(CredentialKind::ALL.len(), names.len());
     for (kind, name) in CredentialKind::ALL.iter().zip(names) {
@@ -246,7 +247,7 @@ fn credential_kind_names_round_trip_and_serde() {
     assert!(serde_json::from_str::<CredentialKind>("\"nope\"").is_err());
 }
 
-const MINIMAL: [(CredentialKind, &str); 15] = [
+const MINIMAL: [(CredentialKind, &str); 16] = [
     (CredentialKind::ApiKey, r#"{"api_key":"sk-inline-1"}"#),
     (
         CredentialKind::Aws,
@@ -295,6 +296,10 @@ const MINIMAL: [(CredentialKind, &str); 15] = [
         r#"{"host":"https://dbc.example","client_id":"c","client_secret":"cs-1"}"#,
     ),
     (CredentialKind::IdentitySecret, r#"{"secret":"ids-1"}"#),
+    (
+        CredentialKind::OauthPrivateKey,
+        r#"{"private_key_pem":"opk-1","key_id":"k1"}"#,
+    ),
 ];
 
 #[test]
@@ -351,6 +356,10 @@ fn each_kind_parses_minimal_payload() {
                 | (
                     CredentialPayload::SamlSpKeypair(_),
                     CredentialKind::SamlSpKeypair
+                )
+                | (
+                    CredentialPayload::OauthPrivateKey(_),
+                    CredentialKind::OauthPrivateKey
                 )
         );
         assert!(
@@ -698,6 +707,7 @@ fn payload_debug_never_contains_planted_secrets() {
         "key-1",
         "tok-1",
         "ids-1",
+        "opk-1",
     ];
     for (kind, json) in MINIMAL {
         let debug = format!("{:?}", parse(kind, json).unwrap());
