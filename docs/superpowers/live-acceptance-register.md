@@ -486,3 +486,11 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | 事项 | 说明 |
 |---|---|
 | 存量日子无 org_team 行 | 用户裁定（2026-11-09）不回填，也不建重建任务。本变更之前已结算的日子在 `spend_rollups` 没有 `org_team` 行，所以 FOCUS 导出（P8 Task 30）的团队列对这些日子为空。项目未上线，没有受影响的生产数据 |
+
+## 27. P5 Task 9b 登记（multipart 流式上传）
+
+| 事项 | 说明 |
+|---|---|
+| E-LIVE-1：multipart 以未知长度分块发送 | Task 9a-bis 之后图片与音频的 multipart 请求体以 chunked 传输、不带 Content-Length 发出。部分上游可能拒绝分块的 multipart，只有真实录制能确认。未验收，留在 live 组 |
+| 后续：OpenAI 音频与图片适配器仍整体缓冲 | OpenAI 家族的 audio 与 images 适配器仍通过 `read_parts` 把文件 part 整体读入内存，没有迁到流式请求体 |
+| 后续：超限上传的适配器级映射无用例 | 适配器层对超限上传映射为 BadRequest 且 `sent = true` 没有用例（需要 512 MiB 上传），`upload_error` 的变异会存活 |
