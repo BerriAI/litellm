@@ -9,13 +9,13 @@ use litellm_ports::provider::{
 };
 use litellm_protocol::containers;
 
-use crate::adapter::{Ctx, MAX_UPLOAD_BYTES, OpenAiAdapter, Spec, created};
+use crate::families::{Ctx, MAX_UPLOAD_BYTES, OpenAiFamilies, Spec, created};
 
 const CONTAINERS: &str = "containers";
 const FILES: &str = "files";
 const FILE_FIELD: &str = "file";
 
-impl ContainersProvider for OpenAiAdapter {
+impl ContainersProvider for OpenAiFamilies {
     fn create_on<'a>(
         &'a self,
         call: Call<'a, containers::CreateRequest>,

@@ -7,6 +7,7 @@
 
 use std::str::FromStr;
 
+use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::authz::Role;
 use litellm_domain::authz::Target;
@@ -18,8 +19,8 @@ use litellm_domain::state::api_key::{
 use litellm_ports::idempotency::{IdempotencyKey, RETENTION};
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::keys::{
-    DueKey, IssuedSecret, KeyError, KeyOwner, KeyRepo, KeyWrite, NewKey, ServiceAccountInfo,
-    StoredKey, TeamTags,
+    DueKey, IssuedSecret, KeyError, KeyNetworkUse, KeyOwner, KeyRepo, KeyWrite, NewKey,
+    ServiceAccountInfo, StoredKey, TeamTags,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -157,6 +158,8 @@ struct KeyRow {
     state: ApiKeyState,
     allowed_tags: Vec<String>,
     default_tags: Vec<String>,
+    allowed_cidrs: Option<Vec<IpNet>>,
+    allowed_routes: Option<Vec<String>>,
 }
 
 impl KeyRow {
@@ -189,7 +192,8 @@ fn owner_cols(user: Option<Uuid>, sa: Option<Uuid>) -> Result<OwnerCols, KeyErro
 async fn key_row(conn: &mut PgConnection, id: ApiKeyId) -> Result<KeyRow, KeyError> {
     let r = sqlx::query!(
         "SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id, bound_role,
-                predecessor_key_id, state, block_reasons, allowed_tags, default_tags
+                predecessor_key_id, state, block_reasons, allowed_tags, default_tags,
+                allowed_cidrs::text[] AS \"allowed_cidrs?\", allowed_routes AS \"allowed_routes?\"
            FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
         to_uuid(id.ulid())
     )
@@ -209,6 +213,15 @@ async fn key_row(conn: &mut PgConnection, id: ApiKeyId) -> Result<KeyRow, KeyErr
         state: key_state(&r.state, &r.block_reasons)?,
         allowed_tags: r.allowed_tags,
         default_tags: r.default_tags,
+        allowed_cidrs: r
+            .allowed_cidrs
+            .map(|nets| {
+                nets.iter()
+                    .map(|n| n.parse::<IpNet>().map_err(persistence))
+                    .collect()
+            })
+            .transpose()?,
+        allowed_routes: r.allowed_routes,
     })
 }
 
@@ -458,7 +471,8 @@ async fn insert_successor(
                                key_hash, key_prefix, issued_at, scopes, allowed_models,
                                allowed_tags, default_tags, end_user_sources, priority_class, kind,
                                origin, expires_at, predecessor_key_id, claim_expires_at,
-                               rotation_interval_s, next_rotation_at)
+                               rotation_interval_s, next_rotation_at, allowed_cidrs,
+                               allowed_routes)
          SELECT $1, lineage_root_id, org_id, team_id, project_id,
                 CASE WHEN $4::bigint IS NULL THEN 'pending_claim' ELSE 'active' END,
                 owner_user_id, owner_service_account_id, bound_role, name, $2, $3,
@@ -467,7 +481,8 @@ async fn insert_successor(
                 priority_class, kind, origin, expires_at, id,
                 timestamptz 'epoch' + $5::bigint * interval '1 microsecond', rotation_interval_s,
                 timestamptz 'epoch' + $4::bigint * interval '1 microsecond'
-                  + rotation_interval_s * interval '1 second'
+                  + rotation_interval_s * interval '1 second',
+                allowed_cidrs, allowed_routes
            FROM api_keys WHERE id = $6
          ON CONFLICT (predecessor_key_id) WHERE state = 'pending_claim' DO NOTHING
          RETURNING id",
@@ -485,6 +500,32 @@ async fn insert_successor(
 }
 
 impl KeyRepo for PgKeyRepo {
+    async fn gated_networks(&self, org: Option<OrgId>) -> Result<Vec<KeyNetworkUse>, KeyError> {
+        let rows = sqlx::query!(
+            r#"SELECT id, org_id,
+                      coalesce(cardinality(allowed_cidrs) > 0, false) AS "cidrs!",
+                      coalesce(cardinality(allowed_routes) > 0, false) AS "routes!"
+                 FROM api_keys
+                WHERE deleted_at IS NULL AND state NOT IN ('revoked', 'expired')
+                  AND ($1::uuid IS NULL OR org_id = $1)
+                  AND (cardinality(allowed_cidrs) > 0 OR cardinality(allowed_routes) > 0)
+                ORDER BY id"#,
+            org.map(|o| to_uuid(o.ulid()))
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| KeyNetworkUse {
+                key: key_id(r.id),
+                org: OrgId::new(from_uuid(r.org_id)),
+                cidrs: r.cidrs,
+                routes: r.routes,
+            })
+            .collect())
+    }
+
     async fn load(&self, id: ApiKeyId) -> Result<StoredKey, KeyError> {
         let mut conn = self.pool.acquire().await.map_err(persistence)?;
         let row = key_row(&mut conn, id).await?;
@@ -510,6 +551,8 @@ impl KeyRepo for PgKeyRepo {
             state: row.state,
             allowed_tags: row.allowed_tags,
             default_tags: row.default_tags,
+            allowed_cidrs: row.allowed_cidrs,
+            allowed_routes: row.allowed_routes,
         })
     }
 
@@ -694,18 +737,24 @@ impl KeyRepo for PgKeyRepo {
             .map(|d| i64::try_from(d.as_secs()))
             .transpose()
             .map_err(persistence)?;
+        let allowed_cidrs: Option<Vec<String>> = k
+            .allowed_cidrs
+            .as_ref()
+            .map(|nets| nets.iter().map(|net| net.trunc().to_string()).collect());
         sqlx::query!(
             "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, project_id, state,
                                    owner_user_id, owner_service_account_id, bound_role, name,
                                    key_hash, key_prefix, issued_at, scopes, allowed_models,
                                    allowed_tags, default_tags, limit_policy, expires_at,
-                                   rotation_interval_s, next_rotation_at)
+                                   rotation_interval_s, next_rotation_at, allowed_cidrs,
+                                   allowed_routes)
              VALUES ($1, $1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10,
                      timestamptz 'epoch' + $11::bigint * interval '1 microsecond',
                      $12, $13, $14, $15, $16,
                      timestamptz 'epoch' + $17::bigint * interval '1 microsecond', $18,
                      timestamptz 'epoch' + $11::bigint * interval '1 microsecond'
-                       + $18::bigint * interval '1 second')",
+                       + $18::bigint * interval '1 second',
+                     $19::text[]::cidr[], $20)",
             to_uuid(k.id.ulid()),
             p.org,
             p.team,
@@ -723,7 +772,9 @@ impl KeyRepo for PgKeyRepo {
             &k.default_tags,
             policy,
             k.expires_at.map(ts_to_micros),
-            interval
+            interval,
+            allowed_cidrs.as_deref(),
+            k.allowed_routes.as_deref()
         )
         .execute(&mut *tx)
         .await

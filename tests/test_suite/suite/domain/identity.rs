@@ -103,7 +103,7 @@ mod network_session_tokens {
     };
     use litellm_domain::identity::network::{
         CidrLayers, DeniedLayer, admin_route_permitted, allowed, allowlist_entry_valid,
-        route_allowed, route_pattern_valid,
+        cidrs_within, route_allowed, route_pattern_valid, route_pattern_within,
     };
     use litellm_domain::identity::password::{
         PasswordPolicy, PasswordRejection, check_password, validate_policy,
@@ -150,6 +150,26 @@ mod network_session_tokens {
             assert_eq!(allowed(ip(addr), &layers), expected, "{addr}");
         }
 
+        let wide_key = CidrLayers {
+            platform: Some(nets(&["10.0.0.0/8"])),
+            key: Some(nets(&["0.0.0.0/0"])),
+            ..CidrLayers::default()
+        };
+        assert_eq!(
+            allowed(ip("192.168.1.1"), &wide_key),
+            Err(DeniedLayer::Platform)
+        );
+        let narrow_org = CidrLayers {
+            org: Some(nets(&["10.1.0.0/16"])),
+            key: Some(nets(&["10.0.0.0/8"])),
+            ..CidrLayers::default()
+        };
+        assert_eq!(allowed(ip("10.2.0.1"), &narrow_org), Err(DeniedLayer::Org));
+        assert_eq!(
+            allowed(ip("::ffff:10.2.0.1"), &narrow_org),
+            Err(DeniedLayer::Org)
+        );
+
         let empty_org = CidrLayers {
             org: Some(Vec::new()),
             ..layers.clone()
@@ -176,6 +196,57 @@ mod network_session_tokens {
         assert_eq!(allowed(ip("2001:db8:1:ffff::1"), &v6), Ok(()));
         assert_eq!(allowed(ip("2001:db8:2::1"), &v6), Err(DeniedLayer::Key));
         assert_eq!(allowed(ip("10.0.0.1"), &v6), Err(DeniedLayer::Key));
+    }
+
+    #[test]
+    fn cidrs_within_an_issuers_allowlist() {
+        let issuer = nets(&["10.1.0.0/16", "2001:db8::/32"]);
+        for (requested, within) in [
+            (vec!["10.1.0.0/16"], true),
+            (vec!["10.1.2.0/24", "10.1.9.9/32"], true),
+            (vec!["2001:db8:1::/48"], true),
+            (vec!["10.1.0.0/16", "2001:db8::/32"], true),
+            (vec!["10.0.0.0/8"], false),
+            (vec!["0.0.0.0/0"], false),
+            (vec!["10.2.0.0/16"], false),
+            (vec!["10.1.2.0/24", "10.2.0.0/24"], false),
+            (vec!["::/0"], false),
+            (vec!["2001:db8::/16"], false),
+            (vec!["::ffff:10.1.2.0/120"], false),
+        ] {
+            assert_eq!(
+                cidrs_within(&nets(&requested), &issuer),
+                within,
+                "{requested:?}"
+            );
+        }
+        assert!(cidrs_within(&[], &issuer));
+        assert!(!cidrs_within(&nets(&["10.1.2.0/24"]), &[]));
+        assert!(!cidrs_within(
+            &nets(&["2001:db8::1/128"]),
+            &nets(&["10.0.0.0/8"])
+        ));
+    }
+
+    #[test]
+    fn route_patterns_within_a_callers_acl() {
+        let caller = routes(&["/v1/embeddings", "/v1/chat/*"]);
+        for (pattern, within) in [
+            ("/v1/embeddings", true),
+            ("/v1/chat", true),
+            ("/v1/chat/completions", true),
+            ("/v1/chat/*", true),
+            ("/v1/chat/x/*", true),
+            ("/v1/embeddings/*", false),
+            ("/v1/*", false),
+            ("/*", false),
+            ("/v1/models", false),
+            ("/v1/chatty", false),
+        ] {
+            assert_eq!(route_pattern_within(pattern, &caller), within, "{pattern}");
+        }
+        assert!(!route_pattern_within("/v1/embeddings", &[]));
+        assert!(route_pattern_within("/v1/x", &routes(&["/*"])));
     }
 
     #[test]
@@ -362,6 +433,92 @@ mod network_session_tokens {
             PasswordRejection::TooShort { min: 12 }
         );
         assert!(!rendered.contains("aaaa"));
+    }
+
+    #[test]
+    fn login_names_are_trimmed_lowercased_and_capped() {
+        use litellm_domain::identity::login::{MAX_LOGIN_NAME_CHARS, normalize_login_name};
+        assert_eq!(
+            normalize_login_name("  Alice@Example.COM\t"),
+            "alice@example.com"
+        );
+        assert_eq!(normalize_login_name(""), "");
+        let long = "A".repeat(MAX_LOGIN_NAME_CHARS + 50);
+        assert_eq!(
+            normalize_login_name(&long).chars().count(),
+            MAX_LOGIN_NAME_CHARS
+        );
+        assert_eq!(
+            normalize_login_name(&long),
+            normalize_login_name(&format!("{long}x"))
+        );
+    }
+
+    #[test]
+    fn invited_addresses_are_normalized_and_never_placeholders() {
+        use litellm_domain::identity::login::{
+            InviteEmailRejection, MAX_LOGIN_NAME_CHARS, invite_email,
+        };
+        assert_eq!(
+            invite_email("  Alice@Example.COM "),
+            Ok("alice@example.com".to_owned())
+        );
+        for malformed in [
+            "",
+            "alice",
+            "@example.com",
+            "alice@",
+            "a b@example.com",
+            "a@b@example.com",
+            "alice@localhost",
+            "alice@1.2.3.4",
+            "alice@example.com.",
+            "j\u{fc}rgen@example.com",
+        ] {
+            assert_eq!(
+                invite_email(malformed),
+                Err(InviteEmailRejection::Malformed),
+                "{malformed:?}"
+            );
+        }
+        assert_eq!(
+            invite_email(&format!("{}@example.com", "a".repeat(MAX_LOGIN_NAME_CHARS))),
+            Err(InviteEmailRejection::Malformed)
+        );
+        for placeholder in ["01j9zk@jit.invalid", "x@JIT.INVALID", " x@Jit.Invalid "] {
+            assert_eq!(
+                invite_email(placeholder),
+                Err(InviteEmailRejection::Placeholder),
+                "{placeholder:?}"
+            );
+        }
+        assert!(invite_email("x@sub.jit.invalid").is_ok());
+    }
+
+    #[test]
+    fn invitations_grant_only_organization_and_team_roles() {
+        use litellm_domain::authz::Role;
+        use litellm_domain::identity::login::invitable_role;
+        for role in [Role::OrgAdmin, Role::TeamAdmin, Role::Member, Role::Viewer] {
+            assert!(invitable_role(role), "{role:?}");
+        }
+        for role in [
+            Role::PlatformAdmin,
+            Role::PlatformViewer,
+            Role::BillingAdmin,
+            Role::ProjectAdmin,
+        ] {
+            assert!(!invitable_role(role), "{role:?}");
+        }
+    }
+
+    #[test]
+    fn throttle_source_is_built_from_an_address() {
+        use litellm_domain::identity::throttle::ThrottleSource;
+        assert_eq!(
+            ThrottleSource::of(ip("2001:db8:1:2:aaaa::1")).as_str(),
+            "2001:db8:1:2::/64"
+        );
     }
 
     #[test]
@@ -1044,7 +1201,9 @@ mod providers_mapping_login {
         Unregistered, WebhookMode, allowed_scope, check_team_refs, required_features,
         validate_config,
     };
-    use litellm_domain::ids::{IdentityProviderId, OrgId, RoleMappingId, TeamId, UserId};
+    use litellm_domain::ids::{
+        IdentityProviderId, InvitationId, OrgId, RoleMappingId, TeamId, UserId,
+    };
     use litellm_domain::license::feature::FeatureId;
     use rust_decimal::Decimal;
     use serde_json::{Value, json};
@@ -1401,6 +1560,21 @@ mod providers_mapping_login {
             validate_config(ProviderKind::Oidc, PLATFORM, &no_openid).map(|_| ()),
             Err(invalid("scopes", "missing_openid"))
         );
+        for stable in ["sub", "oid"] {
+            let ok = with(oidc(), "claim_map", json!({"subject": stable}));
+            assert!(
+                validate_config(ProviderKind::Oidc, PLATFORM, &ok).is_ok(),
+                "{stable}"
+            );
+        }
+        for mutable in ["email", "preferred_username", "name", "upn"] {
+            let bad = with(oidc(), "claim_map", json!({"subject": mutable}));
+            assert_eq!(
+                validate_config(ProviderKind::Oidc, PLATFORM, &bad).map(|_| ()),
+                Err(invalid("claim_map.subject", "not_a_stable_identifier")),
+                "{mutable}"
+            );
+        }
         let loopback = with(oidc(), "issuer", json!("http://127.0.0.1:8080/realms/acme"));
         assert!(validate_config(ProviderKind::Oidc, PLATFORM, &loopback).is_ok());
         assert_eq!(
@@ -1479,7 +1653,7 @@ mod providers_mapping_login {
         let ta = [grant(TeamAdmin, RoleScope::Team(t1))];
         let os = ProviderScope::Org(o1);
         let ps = ProviderScope::Platform;
-        let cases: [CeilingCase<'_>; 21] = [
+        let cases: [CeilingCase<'_>; 22] = [
             (T::Org(o1, OrgAdmin), os, OrgAdmin, &oa, false, Ok(())),
             (T::Team(o1, t1, TeamAdmin), os, OrgAdmin, &oa, false, Ok(())),
             (T::Team(o1, t1, Viewer), os, Member, &oa, false, Ok(())),
@@ -1588,6 +1762,14 @@ mod providers_mapping_login {
                 Err(E::AboveProviderMax),
             ),
             (T::Team(o1, t1, Viewer), ps, Member, &pa, false, Ok(())),
+            (
+                T::Team(o1, t1, Member),
+                ps,
+                ProjectAdmin,
+                &pa,
+                false,
+                Err(E::AboveProviderMax),
+            ),
             (
                 T::Org(o1, OrgAdmin),
                 os,
@@ -1828,6 +2010,7 @@ mod providers_mapping_login {
     }
 
     const NONE: &[String] = &[];
+    const NO_INVITATIONS: &[InvitationMatch] = &[];
     static NO_POLICIES: BTreeMap<OrgId, OrgAuthPolicy> = BTreeMap::new();
     static OPEN_POLICIES: LazyLock<BTreeMap<OrgId, OrgAuthPolicy>> = LazyLock::new(|| {
         let open = OrgAuthPolicy {
@@ -1845,13 +2028,22 @@ mod providers_mapping_login {
             email: Some("dev@acme.example"),
             email_trusted: true,
             verified_domain_org: None,
-            invitation: None,
+            invitations: NO_INVITATIONS,
+            invitable_email: false,
             allowed_email_domains: NONE,
             required_groups: NONE,
             groups: NONE,
             org_policies: &OPEN_POLICIES,
             user_is_platform_admin: false,
         }
+    }
+
+    #[test]
+    fn a_password_login_never_provisions_a_user() {
+        assert_eq!(
+            decide_login(&facts(LoginMethod::LocalPassword)),
+            Err(LoginDenied::NotProvisioned)
+        );
     }
 
     #[test]
@@ -1875,13 +2067,6 @@ mod providers_mapping_login {
             })
         };
         let active = linked(UserStatus::Active, Some(o1));
-        let invite = |org, user_home_org| {
-            Some(InvitationMatch {
-                user: user(8),
-                org,
-                user_home_org,
-            })
-        };
         let untrusted = email_trusted(
             EmailTrust::VerifiedClaim,
             &VerifiedAssertion {
@@ -1911,7 +2096,6 @@ mod providers_mapping_login {
         let o1_enforced_any = BTreeMap::from([(o1, enforced_any)]);
         let o1_open_o2_enforced_p3 =
             BTreeMap::from([(o1, OPEN_POLICIES[&o1].clone()), (o2, enforced_p3.clone())]);
-        let o2_enforced_p3 = BTreeMap::from([(o2, enforced_p3)]);
 
         let cases: Vec<(&str, LoginFacts<'_>, Result<LoginPlan, LoginDenied>)> = vec![
             (
@@ -1947,87 +2131,6 @@ mod providers_mapping_login {
                     ..facts(org_sso)
                 },
                 Err(D::Disabled),
-            ),
-            // Invitation linking on an organization IdP (§8.21.2 ③, E-T5-1 ③).
-            (
-                "org invite all bound to the provider org",
-                LoginFacts {
-                    invitation: invite(o1, Some(o1)),
-                    verified_domain_org: Some(o1),
-                    ..facts(org_sso)
-                },
-                Ok(P::LinkInvited(user(8))),
-            ),
-            (
-                "org invite issued by another org",
-                LoginFacts {
-                    invitation: invite(o2, Some(o1)),
-                    verified_domain_org: Some(o1),
-                    ..facts(org_sso)
-                },
-                Err(D::NotProvisioned),
-            ),
-            (
-                "org invite with unverified domain",
-                LoginFacts {
-                    invitation: invite(o1, Some(o1)),
-                    ..facts(org_sso)
-                },
-                Err(D::NotProvisioned),
-            ),
-            (
-                "org invite with domain verified for another org",
-                LoginFacts {
-                    invitation: invite(o1, Some(o1)),
-                    verified_domain_org: Some(o2),
-                    ..facts(org_sso)
-                },
-                Err(D::NotProvisioned),
-            ),
-            (
-                "org invite of a user homed in another org",
-                LoginFacts {
-                    invitation: invite(o1, Some(o2)),
-                    verified_domain_org: Some(o1),
-                    ..facts(org_sso)
-                },
-                Err(D::NotProvisioned),
-            ),
-            (
-                "org invite of a user without home org",
-                LoginFacts {
-                    invitation: invite(o1, None),
-                    verified_domain_org: Some(o1),
-                    ..facts(org_sso)
-                },
-                Err(D::NotProvisioned),
-            ),
-            (
-                "org invite needs trusted email",
-                LoginFacts {
-                    invitation: invite(o1, Some(o1)),
-                    verified_domain_org: Some(o1),
-                    email_trusted: false,
-                    ..facts(org_sso)
-                },
-                Err(D::NotProvisioned),
-            ),
-            (
-                "platform invite of any org with trusted email",
-                LoginFacts {
-                    invitation: invite(o2, Some(o2)),
-                    ..facts(platform)
-                },
-                Ok(P::LinkInvited(user(8))),
-            ),
-            (
-                "platform invite needs trusted email",
-                LoginFacts {
-                    invitation: invite(o2, Some(o2)),
-                    email_trusted: false,
-                    ..facts(platform)
-                },
-                Err(D::NotProvisioned),
             ),
             (
                 "platform jit without trusted email",
@@ -2236,25 +2339,6 @@ mod providers_mapping_login {
                 Err(D::PolicyUnavailable),
             ),
             (
-                "invitation link with no loaded policy",
-                LoginFacts {
-                    invitation: invite(o2, Some(o2)),
-                    org_policies: &NO_POLICIES,
-                    ..facts(platform)
-                },
-                Err(D::PolicyUnavailable),
-            ),
-            (
-                "org invitation link with no loaded policy",
-                LoginFacts {
-                    invitation: invite(o1, Some(o1)),
-                    verified_domain_org: Some(o1),
-                    org_policies: &NO_POLICIES,
-                    ..facts(org_sso)
-                },
-                Err(D::PolicyUnavailable),
-            ),
-            (
                 "org jit with no loaded policy",
                 LoginFacts {
                     jit_enabled: true,
@@ -2342,24 +2426,6 @@ mod providers_mapping_login {
                 Ok(P::JitPlatform),
             ),
             (
-                "invited user without home org takes the invitation org's policy",
-                LoginFacts {
-                    invitation: invite(o1, None),
-                    org_policies: &o1_enforced_p3,
-                    ..facts(platform)
-                },
-                Err(D::PolicyRequiresOtherProvider),
-            ),
-            (
-                "invited user takes the home org's policy",
-                LoginFacts {
-                    invitation: invite(o1, Some(o2)),
-                    org_policies: &o2_enforced_p3,
-                    ..facts(platform)
-                },
-                Err(D::PolicyRequiresOtherProvider),
-            ),
-            (
                 "platform admin ignores org policy on sso",
                 LoginFacts {
                     linked_user: active,
@@ -2398,15 +2464,6 @@ mod providers_mapping_login {
                 Ok(P::Existing(user(7))),
             ),
             (
-                "local password never provisions",
-                LoginFacts {
-                    jit_enabled: true,
-                    invitation: invite(o1, Some(o1)),
-                    ..facts(LoginMethod::LocalPassword)
-                },
-                Err(D::NotProvisioned),
-            ),
-            (
                 "disabled local user",
                 LoginFacts {
                     linked_user: linked(UserStatus::Disabled, Some(o1)),
@@ -2418,6 +2475,205 @@ mod providers_mapping_login {
         for (name, f, want) in cases {
             assert_eq!(decide_login(&f), want, "{name}");
         }
+    }
+
+    #[test]
+    fn decide_login_consumes_an_invitation_only_on_a_vouched_verified_email() {
+        use LoginDenied as D;
+        use LoginPlan as P;
+        let (o1, o2) = (org(1), org(2));
+        static ENFORCED_P3: LazyLock<BTreeMap<OrgId, OrgAuthPolicy>> = LazyLock::new(|| {
+            let policy = OrgAuthPolicy {
+                sso_enforced: true,
+                allowed_providers: vec![provider(3)],
+            };
+            BTreeMap::from([(org(1), policy)])
+        });
+        static STAFF: LazyLock<[String; 1]> = LazyLock::new(|| ["staff".to_owned()]);
+        static INV1: LazyLock<[InvitationMatch; 1]> = LazyLock::new(|| [pending(11, org(1))]);
+        static INV2: LazyLock<[InvitationMatch; 2]> =
+            LazyLock::new(|| [pending(12, org(2)), pending(11, org(1))]);
+        fn pending(n: u128, o: OrgId) -> InvitationMatch {
+            InvitationMatch {
+                id: InvitationId::new(u(n)),
+                org: o,
+            }
+        }
+        let platform = LoginMethod::Sso {
+            provider: provider(1),
+            scope: ProviderScope::Platform,
+        };
+        let org_sso = |o| LoginMethod::Sso {
+            provider: provider(2),
+            scope: ProviderScope::Org(o),
+        };
+        let invited = |f: LoginFacts<'static>| LoginFacts {
+            invitations: &*INV1,
+            invitable_email: true,
+            verified_domain_org: f.verified_domain_org.or(Some(o1)),
+            ..f
+        };
+        let consumed = Ok(P::InvitedJit {
+            invitation: InvitationId::new(u(11)),
+            org: o1,
+        });
+
+        let cases: Vec<(&str, LoginFacts<'_>, Result<LoginPlan, LoginDenied>)> = vec![
+            (
+                "platform idp, domain verified by the inviting org",
+                invited(LoginFacts {
+                    verified_domain_org: Some(o1),
+                    ..facts(platform)
+                }),
+                consumed,
+            ),
+            (
+                "platform idp consumes without jit enabled",
+                invited(LoginFacts {
+                    verified_domain_org: Some(o1),
+                    jit_enabled: false,
+                    ..facts(platform)
+                }),
+                consumed,
+            ),
+            (
+                "platform idp, domain not verified: the invitation is not consumed",
+                LoginFacts {
+                    invitations: &*INV1,
+                    invitable_email: true,
+                    jit_enabled: true,
+                    ..facts(platform)
+                },
+                Ok(P::JitPlatform),
+            ),
+            (
+                "platform idp, domain verified by another org",
+                invited(LoginFacts {
+                    verified_domain_org: Some(o2),
+                    ..facts(platform)
+                }),
+                Err(D::NotProvisioned),
+            ),
+            (
+                "the inviting org's own idp, domain verified, jit off",
+                invited(facts(org_sso(o1))),
+                consumed,
+            ),
+            (
+                "the inviting org's own idp, domain not verified: a tenant cannot claim a third party address",
+                LoginFacts {
+                    invitations: &*INV1,
+                    invitable_email: true,
+                    ..facts(org_sso(o1))
+                },
+                Err(D::NotProvisioned),
+            ),
+            (
+                "the inviting org's own idp, domain verified by another org",
+                invited(LoginFacts {
+                    verified_domain_org: Some(o2),
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::NotProvisioned),
+            ),
+            (
+                "another org's idp never consumes the invitation",
+                invited(LoginFacts {
+                    verified_domain_org: Some(o1),
+                    ..facts(org_sso(o2))
+                }),
+                Err(D::NotProvisioned),
+            ),
+            (
+                "the invitation of the idp's own org is chosen among several",
+                LoginFacts {
+                    invitations: &*INV2,
+                    invitable_email: true,
+                    verified_domain_org: Some(o1),
+                    ..facts(org_sso(o1))
+                },
+                consumed,
+            ),
+            (
+                "email not trusted",
+                invited(LoginFacts {
+                    email_trusted: false,
+                    verified_domain_org: Some(o1),
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::NotProvisioned),
+            ),
+            (
+                "email not asserted verified or not ascii",
+                LoginFacts {
+                    invitations: &*INV1,
+                    invitable_email: false,
+                    verified_domain_org: Some(o1),
+                    ..facts(org_sso(o1))
+                },
+                Err(D::NotProvisioned),
+            ),
+            (
+                "placeholder address",
+                invited(LoginFacts {
+                    email: Some("01hxyz@jit.invalid"),
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::NotProvisioned),
+            ),
+            (
+                "any .invalid address",
+                invited(LoginFacts {
+                    email: Some("dev@corp.invalid"),
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::NotProvisioned),
+            ),
+            (
+                "no email",
+                invited(LoginFacts {
+                    email: None,
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::NotProvisioned),
+            ),
+            (
+                "a linked user is never replaced by an invitation",
+                invited(LoginFacts {
+                    linked_user: Some(LinkedUser {
+                        id: user(7),
+                        status: UserStatus::Active,
+                        home_org: Some(o1),
+                    }),
+                    ..facts(org_sso(o1))
+                }),
+                Ok(P::Existing(user(7))),
+            ),
+            (
+                "the inviting org's policy gates the invited user",
+                invited(LoginFacts {
+                    org_policies: &ENFORCED_P3,
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::PolicyRequiresOtherProvider),
+            ),
+            (
+                "provider gates still apply",
+                invited(LoginFacts {
+                    required_groups: &*STAFF,
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::MissingRequiredGroup),
+            ),
+        ];
+        let wrong: Vec<String> = cases
+            .into_iter()
+            .filter_map(|(name, f, want)| {
+                let got = decide_login(&f);
+                (got != want).then(|| format!("{name}: {got:?}, expected {want:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
@@ -2839,5 +3095,773 @@ mod providers_mapping_login {
             assert_eq!(status.name(), name);
             assert_eq!(name.parse::<UserStatus>(), Ok(status));
         }
+    }
+}
+
+#[test]
+fn display_names_are_sanitized() {
+    use litellm_domain::identity::login::{MAX_DISPLAY_NAME_CHARS, sanitize_display_name};
+
+    assert_eq!(
+        sanitize_display_name("  Omar\u{7} O\n"),
+        Some("Omar O".to_owned())
+    );
+    assert_eq!(sanitize_display_name("\u{0}\u{1b}  \t"), None);
+    assert_eq!(sanitize_display_name(""), None);
+    let long = "é".repeat(MAX_DISPLAY_NAME_CHARS + 40);
+    let cut = sanitize_display_name(&long).unwrap();
+    assert_eq!(cut.chars().count(), MAX_DISPLAY_NAME_CHARS);
+}
+
+mod scim {
+    use std::collections::BTreeSet;
+
+    use jiff::{SignedDuration, Timestamp};
+    use litellm_domain::authz::Role;
+    use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleMapping};
+    use litellm_domain::identity::provider::{GuardConfig, ProviderScope};
+    use litellm_domain::identity::scim::{
+        DEFAULT_TOKEN_TTL, GroupChange, GroupFacts, GuardDecision, GuardWindow, MAX_TOKEN_TTL,
+        PatchKind, ScimChange, ScimError, ScimFilter, ScimUser, ScimUserChange, apply_group_patch,
+        apply_user_patch, destructive_count, diff_group, diff_user, guard_admit, guard_threshold,
+        parse_filter, parse_group, parse_patch, parse_token, parse_user, parse_user_with,
+        render_token, scim_desired_grants, token_expires_at, validate_user_name,
+    };
+    use litellm_domain::ids::{IdentityProviderId, OrgId, RoleMappingId, TeamId, UserId};
+    use litellm_domain::keys::{parse_key, render_key};
+    use litellm_test_suite::{fixture_path, read_json};
+    use rust_decimal::Decimal;
+    use serde_json::{Value, json};
+    use ulid::Ulid;
+
+    fn fixtures(dir: &str) -> Vec<(String, Value)> {
+        let mut files: Vec<_> = std::fs::read_dir(fixture_path(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        files.sort();
+        files
+            .into_iter()
+            .map(|p| (p.display().to_string(), read_json(&p).unwrap()))
+            .collect()
+    }
+
+    fn user_of(v: &Value) -> ScimUser {
+        ScimUser {
+            user_name: v["userName"].as_str().unwrap().to_owned(),
+            external_id: v["externalId"].as_str().map(str::to_owned),
+            display_name: v["displayName"].as_str().map(str::to_owned),
+            active: v["active"].as_bool().unwrap(),
+        }
+    }
+
+    fn change_json(c: &ScimUserChange) -> Value {
+        let mut out = serde_json::Map::new();
+        if let Some(v) = &c.user_name {
+            out.insert("userName".into(), json!(v));
+        }
+        if let Some(v) = &c.external_id {
+            out.insert("externalId".into(), json!(v));
+        }
+        if let Some(v) = &c.display_name {
+            out.insert("displayName".into(), json!(v));
+        }
+        if let Some(v) = c.active {
+            out.insert("active".into(), json!(v));
+        }
+        Value::Object(out)
+    }
+
+    fn ids(list: &Value) -> BTreeSet<UserId> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    fn id_strings(set: &BTreeSet<UserId>) -> Value {
+        json!(set.iter().map(ToString::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn scim_filter_and_patch() {
+        for dir in ["scim/rfc7644", "scim/okta_docs", "scim/entra_docs"] {
+            for (name, fx) in fixtures(dir) {
+                let Some(resource) = fx.get("resource").and_then(Value::as_str) else {
+                    continue;
+                };
+                let ops = parse_patch(&fx["patch"]).unwrap();
+                match resource {
+                    "user" => {
+                        let change = apply_user_patch(&user_of(&fx["current"]), &ops).unwrap();
+                        assert_eq!(change_json(&change), fx["expect"], "{name}");
+                    }
+                    _ => {
+                        let current = ids(&fx["current_members"]);
+                        let change = apply_group_patch(&current, &ops).unwrap();
+                        assert_eq!(id_strings(&change.add), fx["expect"]["add"], "{name}");
+                        assert_eq!(id_strings(&change.remove), fx["expect"]["remove"], "{name}");
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            parse_filter(r#"userName eq "bjensen@example.com""#),
+            Ok(ScimFilter::UserNameEq("bjensen@example.com".to_owned()))
+        );
+        assert_eq!(
+            parse_filter(r#"  EXTERNALID   EQ   "a\"b" "#),
+            Ok(ScimFilter::ExternalIdEq("a\"b".to_owned()))
+        );
+        assert_eq!(
+            parse_filter(r#"displayName eq "Eng""#),
+            Ok(ScimFilter::DisplayNameEq("Eng".to_owned()))
+        );
+        for unsupported in [
+            r#"emails co "x""#,
+            r#"userName ne "x""#,
+            r#"userName eq x"#,
+            r#"userName eq "x" and active eq true"#,
+            r#"active eq true"#,
+            r#"userName eq"#,
+            "",
+        ] {
+            assert_eq!(
+                parse_filter(unsupported),
+                Err(ScimError::InvalidFilter),
+                "{unsupported}"
+            );
+        }
+        assert_eq!(ScimError::InvalidFilter.scim_type(), "invalidFilter");
+        assert_eq!(ScimError::Uniqueness.scim_type(), "uniqueness");
+        assert_eq!(ScimError::Mutability.scim_type(), "mutability");
+        assert_eq!(ScimError::NoTarget.scim_type(), "noTarget");
+        assert_eq!(ScimError::InvalidPath.scim_type(), "invalidPath");
+        assert_eq!(ScimError::InvalidValue.scim_type(), "invalidValue");
+        assert_eq!(ScimError::TooMany.scim_type(), "tooMany");
+    }
+
+    #[test]
+    fn scim_patch_rejects_malformed_operations() {
+        let patch = |ops: Value| {
+            parse_patch(&json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": ops
+            }))
+        };
+        assert_eq!(
+            parse_patch(&json!({"Operations": [{"op": "add"}]})),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(patch(json!([])), Err(ScimError::InvalidValue));
+        assert_eq!(
+            patch(json!([{"op": "move", "path": "a"}])),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(
+            patch(json!([{"op": "add", "path": "a;b"}])),
+            Err(ScimError::InvalidPath)
+        );
+        assert_eq!(
+            patch(json!(vec![
+                json!({"op": "remove", "path": "displayName"});
+                1001
+            ])),
+            Err(ScimError::TooMany)
+        );
+        let ok = patch(json!([{"op": "ADD", "path": "displayName", "value": "x"}])).unwrap();
+        assert_eq!(ok[0].op, PatchKind::Add);
+
+        let user = ScimUser {
+            user_name: "a@example.com".to_owned(),
+            external_id: None,
+            display_name: None,
+            active: true,
+        };
+        let apply = |ops: Value| apply_user_patch(&user, &patch(ops).unwrap());
+        assert_eq!(apply(json!([{"op": "remove"}])), Err(ScimError::NoTarget));
+        assert_eq!(
+            apply(json!([{"op": "remove", "path": "userName"}])),
+            Err(ScimError::Mutability)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "id", "value": "x"}])),
+            Err(ScimError::Mutability)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "groups", "value": []}])),
+            Err(ScimError::Mutability)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "active", "value": "maybe"}])),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "active"}])),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "userName", "value": "not-an-email"}])),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "value": "x"}])),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "active", "value": "TRUE"}])),
+            Ok(ScimUserChange::default())
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "active", "value": "false"}]))
+                .unwrap()
+                .active,
+            Some(false)
+        );
+        assert_eq!(
+            apply(json!([{"op": "add", "path": "externalId", "value": "e-1"}]))
+                .unwrap()
+                .external_id,
+            Some(Some("e-1".to_owned()))
+        );
+        assert_eq!(
+            apply(json!([{"op": "add", "path": "externalId", "value": ""}])),
+            Err(ScimError::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn scim_group_patch_forms_and_member_replacement() {
+        let a: UserId = "01HZX3K9M2N4P5Q6R7S8T9V0W1".parse().unwrap();
+        let b: UserId = "01HZX3K9M2N4P5Q6R7S8T9V0W2".parse().unwrap();
+        let current = BTreeSet::from([a, b]);
+        let patch = |ops: Value| {
+            parse_patch(&json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": ops
+            }))
+            .unwrap()
+        };
+        let none = apply_group_patch(
+            &current,
+            &patch(json!([{"op": "replace", "path": "members", "value": []}])),
+        )
+        .unwrap();
+        assert_eq!(none.remove, current);
+        assert_eq!(destructive_count(ScimChange::Group(&none)), 2);
+
+        let rename = apply_group_patch(
+            &current,
+            &patch(json!([{"op": "replace", "path": "displayName", "value": " Platform "}])),
+        )
+        .unwrap();
+        assert_eq!(rename.display_name.as_deref(), Some("Platform"));
+        assert_eq!(destructive_count(ScimChange::Group(&rename)), 0);
+
+        let object_form = apply_group_patch(
+            &current,
+            &patch(json!([{"op": "replace", "value": {"displayName": "Ops", "members": [{"value": a.to_string()}]}}])),
+        )
+        .unwrap();
+        assert_eq!(object_form.display_name.as_deref(), Some("Ops"));
+        assert_eq!(object_form.remove, BTreeSet::from([b]));
+
+        let bad_id = apply_group_patch(
+            &current,
+            &patch(json!([{"op": "add", "path": "members", "value": [{"value": "not-an-id"}]}])),
+        );
+        assert_eq!(bad_id, Err(ScimError::InvalidValue));
+        let bad_selector = apply_group_patch(
+            &current,
+            &patch(json!([{"op": "remove", "path": "members[display eq \"x\"]"}])),
+        );
+        assert_eq!(bad_selector, Err(ScimError::InvalidPath));
+        let add_selector = apply_group_patch(
+            &current,
+            &patch(
+                json!([{"op": "add", "path": format!("members[value eq \"{a}\"]"), "value": []}]),
+            ),
+        );
+        assert_eq!(add_selector, Err(ScimError::InvalidPath));
+
+        assert_eq!(
+            diff_group(&current, &BTreeSet::from([b]), None),
+            GroupChange {
+                add: BTreeSet::new(),
+                remove: BTreeSet::from([a]),
+                display_name: None
+            }
+        );
+        let group = parse_group(&json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+            "displayName": "Eng", "externalId": "g-1", "members": [{"value": a.to_string()}]
+        }))
+        .unwrap();
+        assert_eq!(
+            (group.display_name.as_str(), group.members),
+            ("Eng", BTreeSet::from([a]))
+        );
+        assert_eq!(
+            parse_group(&json!({"displayName": "Eng"})),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(
+            parse_group(
+                &json!({"schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"], "displayName": ""})
+            ),
+            Err(ScimError::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn scim_user_resources_and_destructive_counts() {
+        let body = json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+            "userName": "  Isaac.Brock@Example.com ",
+            "name": {"givenName": "Isaac", "familyName": "Brock"},
+            "externalId": "ext-1"
+        });
+        let user = parse_user(&body).unwrap();
+        assert!(
+            !parse_user_with(&body, false).unwrap().active,
+            "an absent active keeps the default"
+        );
+        let explicit = json!({"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": "a@example.com", "active": true});
+        assert!(parse_user_with(&explicit, false).unwrap().active);
+        assert_eq!(user.user_name, "isaac.brock@example.com");
+        assert_eq!(user.display_name.as_deref(), Some("Isaac Brock"));
+        assert!(user.active, "active defaults to true");
+        assert_eq!(
+            parse_user(&json!({"userName": "a@example.com"})),
+            Err(ScimError::InvalidValue)
+        );
+
+        for bad in [
+            "plain",
+            "a@b",
+            "a b@example.com",
+            "@example.com",
+            "x@jit.invalid",
+            "x@a.b.INVALID",
+            "01J8Z6Y2T4N5Q7R9S1V3W5X7Z9@jit.invalid",
+        ] {
+            assert_eq!(
+                validate_user_name(bad),
+                Err(ScimError::InvalidValue),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            validate_user_name("Ok@Example.Com").as_deref(),
+            Ok("ok@example.com")
+        );
+
+        let deactivate = ScimUserChange {
+            active: Some(false),
+            ..ScimUserChange::default()
+        };
+        let reactivate = ScimUserChange {
+            active: Some(true),
+            ..ScimUserChange::default()
+        };
+        let rename = ScimUserChange {
+            display_name: Some(None),
+            ..ScimUserChange::default()
+        };
+        assert_eq!(destructive_count(ScimChange::User(&deactivate)), 1);
+        assert_eq!(destructive_count(ScimChange::User(&reactivate)), 0);
+        assert_eq!(destructive_count(ScimChange::User(&rename)), 0);
+
+        let new = ScimUser {
+            active: false,
+            ..user.clone()
+        };
+        assert_eq!(diff_user(&user, &new), deactivate);
+        assert!(diff_user(&user, &user).is_empty());
+    }
+
+    fn cfg() -> GuardConfig {
+        GuardConfig::default()
+    }
+
+    #[test]
+    fn guard_threshold_and_window() {
+        assert_eq!(guard_threshold(&cfg(), 300), 50);
+        assert_eq!(guard_threshold(&cfg(), 1000), 100);
+        assert_eq!(
+            guard_threshold(&cfg(), 1001),
+            101,
+            "the proportional part rounds up"
+        );
+        assert_eq!(guard_threshold(&cfg(), 0), 50);
+        let custom = GuardConfig {
+            threshold_min: 5,
+            threshold_pct: Decimal::new(50, 2),
+            window_s: 300,
+        };
+        assert_eq!(guard_threshold(&custom, 20), 10);
+
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+        let minute = now.as_second() / 60;
+        let mut window = GuardWindow::default();
+        assert_eq!(
+            guard_admit(&mut window, minute, 50, 300, &cfg(), None, now),
+            GuardDecision::Proceed
+        );
+        let tripped = guard_admit(&mut window, minute, 1, 300, &cfg(), None, now);
+        assert!(
+            matches!(tripped, GuardDecision::Trip { retry_after_s } if (1..=900).contains(&retry_after_s)),
+            "{tripped:?}"
+        );
+        assert_eq!(
+            window.buckets.values().sum::<u64>(),
+            50,
+            "a tripped request is not counted"
+        );
+
+        let GuardDecision::Trip { retry_after_s } = tripped else {
+            return;
+        };
+        assert_eq!(
+            retry_after_s, 900,
+            "the oldest bucket leaves the window 15 minutes after its minute"
+        );
+
+        let mut later = window.clone();
+        assert_eq!(
+            guard_admit(
+                &mut later,
+                minute + 14,
+                1,
+                300,
+                &cfg(),
+                None,
+                now.checked_add(SignedDuration::from_mins(14)).unwrap()
+            ),
+            GuardDecision::Trip { retry_after_s: 60 },
+            "still inside the window"
+        );
+        let mut slid = window.clone();
+        let after = now.checked_add(SignedDuration::from_mins(15)).unwrap();
+        assert_eq!(
+            guard_admit(&mut slid, minute + 15, 1, 300, &cfg(), None, after),
+            GuardDecision::Proceed
+        );
+        assert_eq!(slid.buckets.len(), 1, "the old bucket slid out");
+
+        let approved = now.checked_add(SignedDuration::from_mins(5)).unwrap();
+        let mut under_approval = window.clone();
+        assert_eq!(
+            guard_admit(
+                &mut under_approval,
+                minute,
+                500,
+                300,
+                &cfg(),
+                Some(approved),
+                now
+            ),
+            GuardDecision::Proceed
+        );
+        assert_eq!(
+            under_approval.buckets.values().sum::<u64>(),
+            550,
+            "an approved change still counts"
+        );
+        let mut expired = window.clone();
+        assert!(
+            matches!(
+                guard_admit(&mut expired, minute, 1, 300, &cfg(), Some(now), now),
+                GuardDecision::Trip { .. }
+            ),
+            "approved_until is exclusive"
+        );
+
+        let mut big = GuardWindow::default();
+        assert_eq!(
+            guard_admit(&mut big, minute, 51, 300, &cfg(), None, now),
+            GuardDecision::Trip { retry_after_s: 900 },
+            "a request larger than the threshold waits a whole window"
+        );
+        let mut idle = GuardWindow::default();
+        assert_eq!(
+            guard_admit(&mut idle, minute, 0, 300, &cfg(), None, now),
+            GuardDecision::Proceed
+        );
+        assert!(idle.buckets.is_empty());
+
+        let stored: GuardWindow =
+            serde_json::from_value(serde_json::to_value(&window).unwrap()).unwrap();
+        assert_eq!(stored, window, "the jsonb form round-trips");
+    }
+
+    #[test]
+    fn scim_token_format_and_lifetime() {
+        let (token, prefix) = render_token(&[7u8; 64], &[9u8; 96]).unwrap();
+        let text = token.expose();
+        assert!(text.starts_with("scim-"));
+        assert_eq!(text.len(), "scim-".len() + 8 + 1 + 32);
+        assert_eq!(prefix.to_string(), &text[5..13]);
+        let parsed = parse_token(text).unwrap();
+        assert_eq!(parsed.prefix, prefix);
+        assert!(
+            parse_key(text).is_err(),
+            "a SCIM token is never a virtual key"
+        );
+        let (key, _) = render_key(&[7u8; 64], &[9u8; 96]).unwrap();
+        assert!(
+            parse_token(key.expose()).is_err(),
+            "a virtual key is never a SCIM token"
+        );
+        for bad in [
+            "scim-short",
+            "scim-12345678-tooshort",
+            &format!("{text}x"),
+            &text.replace("scim-", "sk-"),
+        ] {
+            assert!(parse_token(bad).is_err(), "{bad}");
+        }
+
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+        assert_eq!(
+            token_expires_at(now, None),
+            now.checked_add(DEFAULT_TOKEN_TTL).ok()
+        );
+        assert_eq!(
+            token_expires_at(now, Some(MAX_TOKEN_TTL)),
+            now.checked_add(MAX_TOKEN_TTL).ok()
+        );
+        assert_eq!(
+            token_expires_at(now, Some(MAX_TOKEN_TTL + SignedDuration::from_secs(1))),
+            None
+        );
+        assert_eq!(token_expires_at(now, Some(SignedDuration::ZERO)), None);
+        assert_eq!(
+            token_expires_at(now, Some(SignedDuration::from_secs(-5))),
+            None
+        );
+    }
+
+    fn mapping(group: &str, target: MappingTarget, confirm: bool) -> RoleMapping {
+        RoleMapping {
+            id: RoleMappingId::new(Ulid::new()),
+            match_: MappingMatch::ScimGroup(group.to_owned()),
+            target,
+            confirm_platform_role: confirm,
+        }
+    }
+
+    #[test]
+    fn scim_desired_grants_follow_the_provider_ceiling() {
+        let (org, other) = (OrgId::new(Ulid::new()), OrgId::new(Ulid::new()));
+        let team = TeamId::new(Ulid::new());
+        let provider = IdentityProviderId::new(Ulid::new());
+        let groups = [
+            GroupFacts {
+                name: "eng".to_owned(),
+                team: Some((org, team)),
+            },
+            GroupFacts {
+                name: "admins".to_owned(),
+                team: None,
+            },
+        ];
+        let maps = [
+            mapping("admins", MappingTarget::Org(org, Role::OrgAdmin), false),
+            mapping(
+                "eng",
+                MappingTarget::Team(org, team, Role::TeamAdmin),
+                false,
+            ),
+            mapping("admins", MappingTarget::Platform(Role::PlatformAdmin), true),
+            mapping("admins", MappingTarget::Org(other, Role::OrgAdmin), false),
+        ];
+        let granted = |scope, max| scim_desired_grants(provider, scope, max, &maps, &groups);
+
+        assert_eq!(
+            granted(ProviderScope::Org(org), Role::OrgAdmin),
+            BTreeSet::from([
+                MappingTarget::Org(org, Role::OrgAdmin),
+                MappingTarget::Team(org, team, Role::TeamAdmin),
+            ]),
+            "an org provider drops platform and foreign-org targets; the higher team role wins over member"
+        );
+        assert_eq!(
+            granted(ProviderScope::Org(org), Role::Member),
+            BTreeSet::from([MappingTarget::Team(org, team, Role::Member)]),
+            "max_role member lets only the default member grant through"
+        );
+        assert_eq!(
+            granted(ProviderScope::Org(org), Role::Viewer),
+            BTreeSet::new(),
+            "a viewer provider cannot grant member"
+        );
+        let platform = granted(ProviderScope::Platform, Role::PlatformAdmin);
+        assert!(platform.contains(&MappingTarget::Platform(Role::PlatformAdmin)));
+        assert!(platform.contains(&MappingTarget::Org(org, Role::OrgAdmin)));
+        assert_eq!(
+            scim_desired_grants(
+                provider,
+                ProviderScope::Platform,
+                Role::PlatformAdmin,
+                &[],
+                &[groups[1].clone()]
+            ),
+            BTreeSet::new(),
+            "a group without team or mapping grants nothing"
+        );
+    }
+
+    const PATCH_OP_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
+
+    fn patch_ops(ops: Value) -> Vec<litellm_domain::identity::scim::PatchOp> {
+        parse_patch(&json!({"schemas": [PATCH_OP_SCHEMA], "Operations": ops})).unwrap()
+    }
+
+    fn scim_user() -> ScimUser {
+        ScimUser {
+            user_name: "dev@acme.example".to_owned(),
+            external_id: Some("ext-1".to_owned()),
+            display_name: Some("Dev".to_owned()),
+            active: true,
+        }
+    }
+
+    #[test]
+    fn scim_filters_refuse_unknown_attributes_and_oversized_values() {
+        assert_eq!(
+            parse_filter(r#"emails eq "x""#),
+            Err(ScimError::InvalidFilter)
+        );
+        let huge = "a".repeat(10_000);
+        assert_eq!(
+            parse_filter(&format!(r#"userName eq "{huge}""#)),
+            Err(ScimError::InvalidFilter)
+        );
+    }
+
+    #[test]
+    fn scim_patch_refuses_a_path_that_is_not_a_string() {
+        assert_eq!(
+            parse_patch(&json!({
+                "schemas": [PATCH_OP_SCHEMA],
+                "Operations": [{"op": "add", "path": 5, "value": "x"}]
+            })),
+            Err(ScimError::InvalidPath)
+        );
+    }
+
+    #[test]
+    fn a_user_patch_without_a_path_applies_every_field_of_its_value() {
+        let change = apply_user_patch(
+            &scim_user(),
+            &patch_ops(json!([{
+                "op": "replace",
+                "value": {"active": false, "externalId": "ext-2", "displayName": "Dev Two"}
+            }])),
+        )
+        .unwrap();
+        assert_eq!(change.active, Some(false));
+        assert_eq!(change.external_id, Some(Some("ext-2".to_owned())));
+        assert_eq!(change.display_name, Some(Some("Dev Two".to_owned())));
+        assert_eq!(change.user_name, None);
+    }
+
+    #[test]
+    fn a_user_patch_can_replace_and_remove_the_external_id() {
+        let replaced = apply_user_patch(
+            &scim_user(),
+            &patch_ops(json!([{"op": "replace", "path": "externalId", "value": "ext-9"}])),
+        )
+        .unwrap();
+        assert_eq!(replaced.external_id, Some(Some("ext-9".to_owned())));
+        let removed = apply_user_patch(
+            &scim_user(),
+            &patch_ops(json!([{"op": "remove", "path": "externalId"}])),
+        )
+        .unwrap();
+        assert_eq!(removed.external_id, Some(None));
+        assert_eq!(
+            apply_user_patch(
+                &scim_user(),
+                &patch_ops(json!([{"op": "replace", "path": "externalId", "value": ""}])),
+            ),
+            Err(ScimError::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn a_display_name_made_of_control_characters_is_refused() {
+        assert_eq!(
+            apply_user_patch(
+                &scim_user(),
+                &patch_ops(
+                    json!([{"op": "replace", "path": "displayName", "value": "\u{7}\u{1b}"}])
+                ),
+            ),
+            Err(ScimError::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn a_group_with_too_many_members_is_refused() {
+        let members: Vec<Value> = (0..10_001_u128)
+            .map(|n| {
+                json!({"value": UserId::new(Ulid::from_parts(1_793_491_200_000, n)).to_string()})
+            })
+            .collect();
+        assert_eq!(
+            parse_group(&json!({
+                "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+                "displayName": "Eng",
+                "members": members
+            })),
+            Err(ScimError::TooMany)
+        );
+    }
+
+    #[test]
+    fn a_group_patch_without_a_path_needs_an_object_and_ignores_unknown_attributes() {
+        let current = BTreeSet::new();
+        assert_eq!(
+            apply_group_patch(
+                &current,
+                &patch_ops(json!([{"op": "add", "value": "just text"}]))
+            ),
+            Err(ScimError::InvalidValue)
+        );
+        let ignored = apply_group_patch(
+            &current,
+            &patch_ops(json!([{"op": "replace", "path": "description", "value": "x"}])),
+        )
+        .unwrap();
+        assert!(ignored.is_empty());
+        let added = BTreeSet::from([UserId::new(Ulid::from_parts(1, 1))]);
+        assert!(
+            !GroupChange {
+                add: added,
+                ..GroupChange::default()
+            }
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_trip_always_asks_for_at_least_one_second() {
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+        let minute = now.as_second() / 60;
+        let mut window = GuardWindow::default();
+        assert_eq!(
+            guard_admit(&mut window, minute, 50, 300, &cfg(), None, now),
+            GuardDecision::Proceed
+        );
+        let later = Timestamp::from_second(now.as_second() + 3_600).unwrap();
+        assert_eq!(
+            guard_admit(&mut window, minute, 1, 300, &cfg(), None, later),
+            GuardDecision::Trip { retry_after_s: 1 }
+        );
     }
 }

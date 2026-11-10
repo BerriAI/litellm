@@ -11,7 +11,7 @@ pub mod provenance;
 mod resolver;
 
 pub use cache::ReadCache;
-pub use keyring::{KekConfig, KeyRing, SubkeyPurpose};
+pub use keyring::{KekConfig, KeyRing, KeyRingSubkeys, SubkeyPurpose};
 pub use resolver::{
     AwsSecretsConfig, AzureSecretsConfig, BackendOverrides, CyberArkConfig, GcpSecretsConfig,
     Resolver, SecretsConfig, VaultAuth, VaultConfig,

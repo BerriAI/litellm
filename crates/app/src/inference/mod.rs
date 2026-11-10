@@ -5,6 +5,7 @@
 mod attached;
 mod attempt;
 pub mod audio;
+mod bridged;
 mod chat;
 mod compact;
 mod completions;
@@ -38,6 +39,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use futures_util::stream::BoxStream;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::billing::PartialEvidence;
@@ -51,13 +53,15 @@ use litellm_domain::router::policy::DeploymentParams;
 use litellm_domain::usage::Usage;
 use litellm_ports::billing::{AdmitEffect, SettleEffect};
 use litellm_ports::provider::{
-    Call, CallResult, Capabilities, FrozenBody, Protocol, ProviderPorts,
+    Call, CallResult, Capabilities, ClientHeaders, FrozenBody, Protocol, ProviderPorts,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Credentials, Principal, RequestContext};
+use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
+use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 
@@ -190,6 +194,42 @@ pub trait CallEndpoint: Send + Sync + 'static {
     fn inject_usage(req: &mut Self::Req);
     /// The chunk without the usage the client did not ask for; `None` when nothing is left of it.
     fn strip_usage(chunk: Self::Chunk) -> Option<Self::Chunk>;
+    /// Whether a chunk carries the usage figure of the stream.
+    fn carries_usage(_chunk: &Self::Chunk) -> bool {
+        false
+    }
+    /// The closing chunk that reports `usage` to a client that asked for it, for an upstream that
+    /// reported it out of band; `None` for a protocol without such a chunk.
+    fn usage_chunk(_identity: Option<&Identity>, _usage: &Usage) -> Option<Self::Chunk> {
+        None
+    }
+
+    /// Whether the router's choice of `bridge` is one this endpoint serves: its request goes to a
+    /// chat deployment as a chat request and the chat response comes back as its own.
+    fn serves_bridge(_bridge: Bridge) -> bool {
+        false
+    }
+    /// The request as a chat request; `None` for an endpoint that has no such bridge.
+    fn to_chat(
+        _req: &Self::Req,
+        _cx: &BridgeCx<'_>,
+    ) -> Option<Result<(litellm_protocol::chat::Request, LossyReport), BridgeError>> {
+        None
+    }
+    /// A chat response as this endpoint's response.
+    fn from_chat_response(
+        _resp: litellm_protocol::chat::Response,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<Result<(Self::Resp, LossyReport), ResponseError>> {
+        None
+    }
+    /// A chat stream as this endpoint's events.
+    fn from_chat_stream(
+        _stream: BoxStream<'static, Result<litellm_protocol::chat::Chunk, StreamFault>>,
+        _cx: &ReplyCx<'_>,
+    ) -> Option<BoxStream<'static, Result<Streamed<Self::Chunk>, StreamFault>>> {
+        None
+    }
 
     /// Step 2 for an endpoint that keeps state (§8.15): the request as it goes upstream, and what
     /// the admission and the settlement need of that state. Reads, takes no lock and opens no
@@ -385,9 +425,28 @@ pub struct Inbound {
     pub creds: Option<Credentials>,
     pub ctx: RequestContext,
     pub headers: Vec<(String, String)>,
+    /// The `api-version` query parameter of an Azure style route.
+    pub api_version: Option<String>,
     pub body: Bytes,
     pub request_id: RequestId,
     pub cancel: CancellationToken,
+}
+
+impl Inbound {
+    /// The client-chosen values an adapter may let through; each is still checked against the
+    /// deployment's own allowlist.
+    pub(crate) fn client_headers(&self) -> ClientHeaders {
+        let betas: Vec<&str> = self
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        ClientHeaders {
+            api_version: self.api_version.clone(),
+            anthropic_beta: (!betas.is_empty()).then(|| betas.join(",")),
+        }
+    }
 }
 
 /// The gateway headers of a response (§4.3).

@@ -1,14 +1,20 @@
 //! B9: Gemini Interactions → chat / messages / responses (§7.5.3).
 
+use std::collections::BTreeMap;
+
+use futures_util::Stream;
 use litellm_protocol::{Extra, chat, interactions, messages, responses};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
     BridgeCx, BridgeError, LossyReport, Recorder, SchemaFormat,
     b7::{
-        Dialog, Format, FunctionTool, Media, MediaData, Named, Piece, Reasoning, Role, ToolMode,
-        Turn, chat_request, messages_request, responses_request,
+        ChatReader, Dialog, Ev, Finish, Format, FunctionTool, Media, MediaData, MessagesReader,
+        Named, Out, Piece, Reasoning, Reply, ReplyCx, ResponseError, ResponsesReader, Role,
+        StreamFault, Streamed, Tokens, ToolMode, Turn, Writer, chat_request, drive, lose_tier,
+        messages_request, only_choice, reply_from_chat, reply_from_messages, reply_from_responses,
+        respond, responses_request,
     },
     from_raw, from_value, is_http_url, malformed, to_raw, type_name,
 };
@@ -421,4 +427,353 @@ fn format(
             Ok(None)
         }
     }
+}
+
+fn interaction_status(finish: Finish) -> &'static str {
+    match finish {
+        Finish::Stop | Finish::Other => "completed",
+        Finish::ToolCalls => "requires_action",
+        Finish::Length => "incomplete",
+        Finish::ContentFilter => "failed",
+    }
+}
+
+/// `total_output_tokens` leaves out thoughts, which `total_thought_tokens` carries, so the
+/// counts add up to `total_tokens`.
+fn interactions_usage(tokens: &Tokens, rec: &mut Recorder) -> interactions::Usage {
+    lose_tier(tokens, rec);
+    if tokens.cache_write > 0 {
+        rec.lossy("usage.cache_creation_input_tokens");
+    }
+    if tokens.audio_in > 0 || tokens.audio_out > 0 {
+        rec.lossy("usage.audio_tokens");
+    }
+    interactions::Usage {
+        total_input_tokens: Some(tokens.input),
+        total_output_tokens: Some(tokens.output.saturating_sub(tokens.reasoning)),
+        total_cached_tokens: Some(tokens.cache_read),
+        total_reasoning_tokens: None,
+        total_thought_tokens: Some(tokens.reasoning),
+        total_tool_use_tokens: None,
+        total_tokens: Some(tokens.total()),
+        extra: Extra::new(),
+    }
+}
+
+fn arguments_value(arguments: &str) -> Result<Value, BridgeError> {
+    match arguments.trim() {
+        "" => Ok(json!({})),
+        text => serde_json::from_str(text).map_err(|_| malformed("tool_calls.arguments")),
+    }
+}
+
+fn output_content(parts: Vec<Out>, rec: &mut Recorder) -> Result<Vec<Value>, BridgeError> {
+    let mut out = Vec::new();
+    for part in parts {
+        match part {
+            Out::Text(text) => out.push(json!({"type": "text", "text": text})),
+            Out::Refusal(text) => {
+                rec.lossy("refusal");
+                out.push(json!({"type": "text", "text": text}));
+            }
+            Out::Thought(text) if text.is_empty() => {}
+            Out::Thought(text) => {
+                out.push(json!({"type": "thought", "summary": [{"type": "text", "text": text}]}));
+            }
+            Out::Sealed(state) => rec.lossy(state.lost()),
+            Out::Call { id, name, arguments } => out.push(
+                json!({"type": "function_call", "id": id, "name": name, "arguments": arguments_value(&arguments)?}),
+            ),
+        }
+    }
+    Ok(out)
+}
+
+fn iso(created: u64) -> Option<String> {
+    let seconds = i64::try_from(created).ok()?;
+    jiff::Timestamp::from_second(seconds)
+        .ok()
+        .map(|at| at.to_string())
+}
+
+fn interactions_response(
+    reply: Reply,
+    cx: &ReplyCx<'_>,
+    rec: &mut Recorder,
+) -> Result<interactions::Response, ResponseError> {
+    let usage = reply
+        .usage
+        .as_ref()
+        .map(|tokens| interactions_usage(tokens, rec));
+    let choice = only_choice(reply.choices, rec)?;
+    let outputs = output_content(choice.parts, rec)?;
+    Ok(interactions::Response {
+        id: reply.id,
+        object: Some("interaction".to_owned()),
+        model: Some(reply.model),
+        agent: None,
+        status: interaction_status(choice.finish).to_owned(),
+        created: iso(cx.created),
+        updated: None,
+        outputs: Some(to_raw(&outputs, "outputs")?),
+        usage,
+        previous_interaction_id: None,
+        extra: Extra::new(),
+    })
+}
+
+pub fn from_chat(
+    dst: chat::Response,
+    cx: &ReplyCx<'_>,
+) -> Result<(interactions::Response, LossyReport), ResponseError> {
+    respond(dst, cx, reply_from_chat, interactions_response)
+}
+
+pub fn from_messages(
+    dst: messages::Response,
+    cx: &ReplyCx<'_>,
+) -> Result<(interactions::Response, LossyReport), ResponseError> {
+    respond(dst, cx, reply_from_messages, interactions_response)
+}
+
+pub fn from_responses(
+    dst: responses::Response,
+    cx: &ReplyCx<'_>,
+) -> Result<(interactions::Response, LossyReport), ResponseError> {
+    respond(dst, cx, reply_from_responses, interactions_response)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepKind {
+    Text,
+    Thought,
+}
+
+struct PendingCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// Renders a stream as interaction events: `step.*` for text and thoughts, with function calls
+/// whole at the end (an interaction names a call by its complete arguments).
+pub(super) struct InteractionsWriter {
+    created: u64,
+    id: String,
+    model: String,
+    step: Option<StepKind>,
+    index: u64,
+    calls: BTreeMap<(u32, u32), PendingCall>,
+    finish: Finish,
+    usage: Option<Tokens>,
+}
+
+impl InteractionsWriter {
+    pub(super) fn new(created: u64) -> InteractionsWriter {
+        InteractionsWriter {
+            created,
+            id: String::new(),
+            model: String::new(),
+            step: None,
+            index: 0,
+            calls: BTreeMap::new(),
+            finish: Finish::Stop,
+            usage: None,
+        }
+    }
+
+    fn event(&self, kind: &str, status: Option<&str>, body: Value) -> interactions::StreamEvent {
+        let extra: Extra = match body {
+            Value::Object(map) => map.into_iter().collect(),
+            _ => Extra::new(),
+        };
+        interactions::StreamEvent {
+            kind: kind.to_owned(),
+            event_id: None,
+            interaction_id: Some(self.id.clone()),
+            status: status.map(str::to_owned),
+            usage: None,
+            extra,
+        }
+    }
+
+    fn close_step(&mut self, out: &mut Vec<interactions::StreamEvent>) {
+        if self.step.take().is_some() {
+            out.push(self.event("step.stop", None, json!({"index": self.index})));
+            self.index += 1;
+        }
+    }
+
+    fn step(&mut self, kind: StepKind, delta: Value, out: &mut Vec<interactions::StreamEvent>) {
+        if self.step != Some(kind) {
+            self.close_step(out);
+            let name = if kind == StepKind::Text {
+                "text"
+            } else {
+                "thought"
+            };
+            out.push(self.event(
+                "step.start",
+                None,
+                json!({"index": self.index, "step": {"type": name}}),
+            ));
+            self.step = Some(kind);
+        }
+        out.push(self.event(
+            "step.delta",
+            None,
+            json!({"index": self.index, "delta": delta}),
+        ));
+    }
+
+    fn finish_events(
+        &mut self,
+        out: &mut Vec<interactions::StreamEvent>,
+        rec: &mut Recorder,
+    ) -> Result<(), StreamFault> {
+        self.close_step(out);
+        let calls = std::mem::take(&mut self.calls);
+        for call in calls.into_values() {
+            let arguments = arguments_value(&call.arguments).map_err(|_| StreamFault::Malformed)?;
+            let step = json!({"type": "function_call", "id": call.id, "name": call.name, "arguments": arguments});
+            out.push(self.event(
+                "step.start",
+                None,
+                json!({"index": self.index, "step": step}),
+            ));
+            out.push(self.event("step.stop", None, json!({"index": self.index})));
+            self.index += 1;
+        }
+        let status = interaction_status(self.finish);
+        let usage = self
+            .usage
+            .take()
+            .map(|tokens| interactions_usage(&tokens, rec));
+        let interaction =
+            json!({"id": self.id, "object": "interaction", "status": status, "model": self.model});
+        let mut done = self.event(
+            "interaction.completed",
+            Some(status),
+            json!({"interaction": interaction}),
+        );
+        done.usage = usage;
+        out.push(done);
+        Ok(())
+    }
+}
+
+impl Writer for InteractionsWriter {
+    type Event = interactions::StreamEvent;
+
+    fn push(
+        &mut self,
+        ev: Ev,
+        rec: &mut Recorder,
+    ) -> Result<Vec<interactions::StreamEvent>, StreamFault> {
+        let mut out = Vec::new();
+        match ev {
+            Ev::Start { id, model } => {
+                self.id = id;
+                self.model = model;
+                let interaction = json!({
+                    "id": self.id, "object": "interaction", "status": "in_progress",
+                    "model": self.model, "created": iso(self.created),
+                });
+                out.push(self.event(
+                    "interaction.created",
+                    Some("in_progress"),
+                    json!({"interaction": interaction}),
+                ));
+            }
+            Ev::Text { text, .. } => self.step(
+                StepKind::Text,
+                json!({"type": "text", "text": text}),
+                &mut out,
+            ),
+            Ev::Refusal { text, .. } => {
+                rec.lossy("refusal");
+                self.step(
+                    StepKind::Text,
+                    json!({"type": "text", "text": text}),
+                    &mut out,
+                );
+            }
+            Ev::Thought { text, .. } if text.is_empty() => {}
+            Ev::Thought { text, .. } => self.step(
+                StepKind::Thought,
+                json!({"type": "thought_summary", "content": {"type": "text", "text": text}}),
+                &mut out,
+            ),
+            Ev::Sealed { state, .. } => rec.lossy(state.lost()),
+            Ev::ToolStart {
+                choice,
+                slot,
+                id,
+                name,
+            } => {
+                let call = PendingCall {
+                    id,
+                    name,
+                    arguments: String::new(),
+                };
+                self.calls.insert((choice, slot), call);
+            }
+            Ev::ToolArgs { choice, slot, json } => {
+                let call = self
+                    .calls
+                    .get_mut(&(choice, slot))
+                    .ok_or(StreamFault::Malformed)?;
+                call.arguments.push_str(&json);
+            }
+            Ev::Finish { finish, .. } => self.finish = finish,
+            Ev::Usage(tokens) => self.usage = Some(tokens),
+            Ev::End => self.finish_events(&mut out, rec)?,
+        }
+        Ok(out)
+    }
+}
+
+pub fn stream_from_chat<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+) -> impl Stream<Item = Result<Streamed<interactions::StreamEvent>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<chat::Chunk, StreamFault>>,
+{
+    drive(
+        dst,
+        ChatReader::new(cx.ids),
+        InteractionsWriter::new(cx.created),
+        cx.bridge.unsupported,
+    )
+}
+
+pub fn stream_from_messages<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+) -> impl Stream<Item = Result<Streamed<interactions::StreamEvent>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<messages::StreamEvent, StreamFault>>,
+{
+    drive(
+        dst,
+        MessagesReader::new(cx.ids),
+        InteractionsWriter::new(cx.created),
+        cx.bridge.unsupported,
+    )
+}
+
+pub fn stream_from_responses<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+) -> impl Stream<Item = Result<Streamed<interactions::StreamEvent>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<responses::StreamEvent, StreamFault>>,
+{
+    drive(
+        dst,
+        ResponsesReader::new(cx.ids),
+        InteractionsWriter::new(cx.created),
+        cx.bridge.unsupported,
+    )
 }

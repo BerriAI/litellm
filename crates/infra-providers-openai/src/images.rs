@@ -12,7 +12,7 @@ use litellm_ports::provider::{
 use litellm_protocol::images;
 use serde::Deserialize;
 
-use crate::adapter::{Ctx, MAX_UPLOAD_BYTES, OpenAiAdapter, Spec};
+use crate::families::{Ctx, MAX_UPLOAD_BYTES, OpenAiFamilies, Spec};
 use crate::usage;
 use litellm_infra_providers_core::events::Parsed;
 
@@ -51,7 +51,7 @@ fn parse_event(data: &str) -> Result<Parsed<ImageStreamEvent>, UpstreamError> {
     Ok(Parsed::Skip)
 }
 
-impl OpenAiAdapter {
+impl OpenAiFamilies {
     async fn image_outcome(
         &self,
         ctx: &Ctx<'_>,
@@ -67,7 +67,7 @@ impl OpenAiAdapter {
     }
 }
 
-impl ImagesProvider for OpenAiAdapter {
+impl ImagesProvider for OpenAiFamilies {
     fn generate<'a>(
         &'a self,
         call: Call<'a, images::GenerateRequest>,

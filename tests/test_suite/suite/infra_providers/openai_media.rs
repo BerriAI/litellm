@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use litellm_domain::cost::bound::Unboundable;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{ServiceUnit, Usage};
-use litellm_infra_providers_openai::{Flavor, OpenAiAdapter};
+use litellm_infra_providers_openai::{Flavor, OpenAiFamilies};
 use litellm_ports::media::{MediaBody, Staged, StagedFile};
 use litellm_ports::passthrough::{FaultKind, UpstreamFault};
 use litellm_ports::provider::{
@@ -29,7 +29,7 @@ use super::wire::{SECRET, ScriptedDialer, Target, bearer, call, openai_adapter, 
 struct Rig {
     server: RecordingServer,
     target: Target,
-    adapter: OpenAiAdapter,
+    adapter: OpenAiFamilies,
     creds: ResolvedCredentials,
 }
 

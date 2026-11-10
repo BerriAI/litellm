@@ -203,7 +203,7 @@ impl Kind {
 /// the variant by [`render`].
 pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
     match error {
-        AppError::Auth(e) => auth(e),
+        AppError::Auth(e) => auth_status_and_code(e),
         AppError::Control(_) => (StatusCode::BAD_REQUEST, "invalid_control"),
         AppError::InvalidRequest { .. } => (StatusCode::BAD_REQUEST, "invalid_request"),
         AppError::Admission(failure) => (admission_status(failure), failure.code()),
@@ -244,7 +244,9 @@ pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
     }
 }
 
-fn auth(error: &AuthError) -> (StatusCode, &'static str) {
+/// The HTTP status and the error code of an authentication failure; the management envelope
+/// reads them from here too.
+pub(crate) fn auth_status_and_code(error: &AuthError) -> (StatusCode, &'static str) {
     match error {
         AuthError::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
         AuthError::Throttled { .. } => (StatusCode::TOO_MANY_REQUESTS, "auth_throttled"),

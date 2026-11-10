@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch from (now() - last_checked_at)) * 1000000)::bigint AS since_us\n                 FROM org_email_domains WHERE id = $1 AND status = 'pending' FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "since_us",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "55b1e8d4561897731cb05810aac0d9767a4bac780b4cc26269924e0fc70e7fc5"
+}

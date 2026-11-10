@@ -327,6 +327,8 @@ pub(crate) async fn principal_of(rig: &Rig, secret: &SecretValue) -> Arc<Princip
                 route: "/pt".to_owned(),
                 trusted_peer: false,
                 identity_headers: std::collections::BTreeMap::new(),
+                method: "POST".to_owned(),
+                webhook_headers: std::collections::BTreeMap::new(),
             },
         )
         .await

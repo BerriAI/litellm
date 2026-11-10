@@ -91,7 +91,13 @@ type Window = Arc<Mutex<Option<(Instant, Instant)>>>;
 
 fn spec_set() -> &'static SpecSet {
     static SET: std::sync::OnceLock<SpecSet> = std::sync::OnceLock::new();
-    SET.get_or_init(|| SpecSet::builtin(&[]).unwrap())
+    SET.get_or_init(|| {
+        SpecSet::builtin(
+            &litellm_infra_providers_openai::adapter::TOKENIZERS,
+            &litellm_infra_providers_openai::QUIRKS,
+        )
+        .unwrap()
+    })
 }
 
 fn adapter(id: &str, snapshot: &SnapshotHandle) -> CompatAdapter {
@@ -771,6 +777,7 @@ impl Rig {
             rng: Arc::new(Zero),
             capabilities: caps.clone(),
             credentials,
+            effort: Arc::new(litellm_app::bridge::EffortTable::default()),
             responses,
             resources,
             jobs,
@@ -923,14 +930,17 @@ impl Rig {
             ctx: RequestContext {
                 peer: [127, 0, 0, 1].into(),
                 client_ip: [127, 0, 0, 1].into(),
+                method: "POST".to_owned(),
                 route: "/v1/chat/completions".to_owned(),
                 trusted_peer: false,
                 identity_headers: BTreeMap::new(),
+                webhook_headers: BTreeMap::new(),
             },
             headers: headers
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect(),
+            api_version: None,
             body: Bytes::from(body.to_string()),
             request_id: RequestId::from_ulid(Ulid::new()),
             cancel: tokio_util::sync::CancellationToken::new(),
@@ -949,6 +959,8 @@ impl Rig {
                 route: "/v1/realtime".to_owned(),
                 trusted_peer: false,
                 identity_headers: BTreeMap::new(),
+                method: "POST".to_owned(),
+                webhook_headers: BTreeMap::new(),
             },
             query: query
                 .iter()
@@ -1131,6 +1143,8 @@ pub(crate) struct StubChat {
     pub(in crate::app) seen: Mutex<Vec<litellm_protocol::chat::Request>>,
     /// The frozen request bytes the cost bound was asked about.
     pub(in crate::app) raws: Mutex<Vec<bytes::Bytes>>,
+    /// The client headers each call carried.
+    pub(crate) client_headers: Mutex<Vec<litellm_ports::provider::ClientHeaders>>,
     /// Return a usage whose prompt total overflows (the call then cannot be priced).
     pub(in crate::app) overflow: AtomicBool,
     /// Hold the next call until `release` (after announcing itself on `entered`).
@@ -1222,6 +1236,7 @@ impl Default for StubChat {
             fail: Mutex::new(None),
             seen: Mutex::new(Vec::new()),
             raws: Mutex::new(Vec::new()),
+            client_headers: Mutex::new(Vec::new()),
             overflow: AtomicBool::new(false),
             pause: AtomicBool::new(false),
             entered: tokio::sync::Notify::new(),
@@ -1423,6 +1438,10 @@ impl litellm_ports::provider::ChatProvider for StubChat {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(call.request.clone());
+        self.client_headers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(call.client_headers.clone());
         let failure = self
             .fail
             .lock()
@@ -1557,50 +1576,30 @@ impl Rig {
 }
 
 impl Rig {
-    /// Activates the embedded price catalog with `field` set to `value` on `model` and reloads the
-    /// snapshot.
-    pub(in crate::app) async fn swap_catalog_with(
+    /// Publishes a price-override version that sets `field` to `value` on `model` and reloads the
+    /// snapshot, the way an operator's override reaches admission.
+    pub(in crate::app) async fn publish_price_override(
         &self,
         model: &str,
         field: &str,
         value: serde_json::Value,
     ) {
-        let bytes = crate::support::catalog_with(model, field, value);
-        let doc = litellm_domain::cost::catalog::parse_document(&bytes).unwrap();
-        let outcome = litellm_infra_postgres::catalog::PgCatalogStore::new(
-            &self.stack.fx.h.pools,
-            Arc::new(UlidGen),
-        )
-        .upsert_embedded(
-            litellm_ports::catalog::DocKind::PriceCatalog,
-            &bytes,
-            &doc,
-            &[],
-        )
-        .await
-        .unwrap();
+        let content = serde_json::json!({ "model_price_overrides": { model: { field: value } } });
         let mut tx = self.stack.fx.h.pool.begin().await.unwrap();
-        sqlx::query!("UPDATE catalog_versions SET is_active = false WHERE is_active")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        sqlx::query!(
-            "UPDATE catalog_versions SET is_active = true WHERE id = $1",
-            to_uuid(outcome.id.ulid())
+        let revision = sqlx::query_scalar!(
+            r#"INSERT INTO price_override_versions (revision, content)
+               SELECT COALESCE(max(revision), 0) + 1, $1 FROM price_override_versions
+               RETURNING revision AS "revision!""#,
+            content
         )
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .unwrap();
         bump(&mut tx, &ConfigScope::Global).await.unwrap();
         tx.commit().await.unwrap();
         let handle = self.stack.running.handle.clone();
-        while handle
-            .load()
-            .global
-            .active_catalog
-            .as_ref()
-            .is_none_or(|active| active.id != outcome.id)
-        {
+        let revision = u64::try_from(revision).unwrap();
+        while handle.load().global.overrides_revision != revision {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }

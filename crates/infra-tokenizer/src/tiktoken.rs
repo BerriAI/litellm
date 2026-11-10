@@ -11,7 +11,9 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    fn name(self) -> &'static str {
+    pub(crate) const ALL: [Encoding; 2] = [Self::O200kBase, Self::Cl100kBase];
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::O200kBase => "o200k_base",
             Self::Cl100kBase => "cl100k_base",

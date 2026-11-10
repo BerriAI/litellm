@@ -314,6 +314,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub rng: Arc<dyn RandomDraw>,
     pub capabilities: Arc<dyn CapabilitySource>,
     pub credentials: Arc<dyn CredentialResolver>,
+    /// The effort tier to thinking budget table the bridges convert with (§7.1).
+    pub effort: Arc<crate::bridge::EffortTable>,
     /// The stored Responses of the Responses endpoint (§8.15).
     pub responses: ResponsesService,
     /// The managed resources the endpoints reference and own (§8.18.7).

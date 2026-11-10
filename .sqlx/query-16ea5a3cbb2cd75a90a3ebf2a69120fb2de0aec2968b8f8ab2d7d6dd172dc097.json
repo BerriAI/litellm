@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE scim_groups SET updated_at = now(), version = version + 1 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "16ea5a3cbb2cd75a90a3ebf2a69120fb2de0aec2968b8f8ab2d7d6dd172dc097"
+}

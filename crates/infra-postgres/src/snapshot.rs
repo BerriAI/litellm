@@ -254,13 +254,15 @@ async fn load_entities(
             r.owner_org
         });
     let global = if want_global {
+        let (overrides_revision, price_overrides) = fetch_overrides(conn).await?;
         Some(GlobalConfig {
             model_groups: g_groups,
             deployments: g_deps,
             credentials: g_creds,
             active_catalog: fetch_active_meta(conn, DocKind::PriceCatalog).await?,
             kek: fetch_kek(conn).await?,
-            overrides_revision: fetch_overrides_revision(conn).await?,
+            overrides_revision,
+            price_overrides,
         })
     } else {
         None
@@ -753,14 +755,22 @@ async fn fetch_kek(conn: &mut PgConnection) -> Result<Option<KekState>, Snapshot
     .transpose()
 }
 
-/// The newest price-override revision (the one the pricing of a new operation uses).
-async fn fetch_overrides_revision(conn: &mut PgConnection) -> Result<u64, SnapshotError> {
-    let revision = sqlx::query_scalar!(
-        r#"SELECT COALESCE(max(revision), 0) AS "revision!" FROM price_override_versions"#
+/// The newest price-override revision (the one the pricing of a new operation uses) with its
+/// content; revision 0 is the empty one and has none. Read on the snapshot's connection, so the
+/// content is that of the revision the snapshot names.
+async fn fetch_overrides(
+    conn: &mut PgConnection,
+) -> Result<(u64, Option<serde_json::Value>), SnapshotError> {
+    let row = sqlx::query!(
+        "SELECT revision, content FROM price_override_versions ORDER BY revision DESC LIMIT 1"
     )
-    .fetch_one(conn)
+    .fetch_optional(conn)
     .await
     .map_err(db)?;
-    u64::try_from(revision)
-        .map_err(|_| decode("price_override_versions", 0, "negative revision".to_owned()))
+    let Some(row) = row else {
+        return Ok((0, None));
+    };
+    let revision = u64::try_from(row.revision)
+        .map_err(|_| decode("price_override_versions", 0, "negative revision".to_owned()))?;
+    Ok((revision, (revision > 0).then_some(row.content)))
 }

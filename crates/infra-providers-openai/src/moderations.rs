@@ -3,10 +3,10 @@
 use litellm_ports::provider::{Call, ModerationsProvider, UnaryResult, upstream_model_of};
 use litellm_protocol::moderations;
 
-use crate::adapter::{Ctx, OpenAiAdapter, Spec};
+use crate::families::{Ctx, OpenAiFamilies, Spec};
 use crate::usage::requested;
 
-impl ModerationsProvider for OpenAiAdapter {
+impl ModerationsProvider for OpenAiFamilies {
     fn moderate<'a>(
         &'a self,
         call: Call<'a, moderations::Request>,

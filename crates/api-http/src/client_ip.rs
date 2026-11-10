@@ -20,7 +20,8 @@ pub struct TrustedProxies {
     pub xff_hops: u8,
 }
 
-/// The context of the request in `parts` from TCP `peer`, matched to `route`. A value of
+/// The context of the request in `parts` from TCP `peer`, matched to `route`. The webhook headers
+/// are collected from any peer, the identity headers only from a trusted one. A value of
 /// `X-Forwarded-For` that is not visible ASCII counts as an unparsable entry.
 pub fn request_context(
     parts: &Parts,
@@ -28,6 +29,7 @@ pub fn request_context(
     tp: &TrustedProxies,
     route: &str,
     identity_header_names: &[String],
+    webhook_header_names: &[String],
 ) -> RequestContext {
     let peer = peer.ip().to_canonical();
     let xff: Vec<&str> = parts
@@ -40,19 +42,21 @@ pub fn request_context(
     RequestContext {
         peer,
         client_ip: client_ip(peer, &xff, &tp.cidrs, tp.xff_hops),
+        method: parts.method.to_string(),
         route: route.to_owned(),
         trusted_peer,
         identity_headers: if trusted_peer {
-            identity_headers(&parts.headers, identity_header_names)
+            single_valued_headers(&parts.headers, identity_header_names)
         } else {
             BTreeMap::new()
         },
+        webhook_headers: single_valued_headers(&parts.headers, webhook_header_names),
     }
 }
 
 /// The configured headers sent exactly once with a visible-ASCII value; a header sent twice is
 /// ambiguous and left out.
-fn identity_headers(headers: &HeaderMap, names: &[String]) -> BTreeMap<String, String> {
+fn single_valued_headers(headers: &HeaderMap, names: &[String]) -> BTreeMap<String, String> {
     names
         .iter()
         .map(|name| name.to_ascii_lowercase())

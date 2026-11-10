@@ -4,6 +4,8 @@
 mod audio_speech;
 mod b1_b6;
 mod b7_b10;
+mod recorded_b1_b5;
+mod recorded_b6_b10;
 mod select;
 
 use litellm_app::bridge::{BridgeCx, BridgeError, EffortTable, Fidelity, LossyReport, ModelCaps};

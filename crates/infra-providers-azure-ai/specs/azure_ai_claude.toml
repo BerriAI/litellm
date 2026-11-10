@@ -1,0 +1,75 @@
+# Azure AI Foundry, Claude models (design section 7.3.8 row 3, cost-bound matrix row
+# "azure_ai . msg / ct", evidence A2 = Anthropic token counting lists Foundry and declares it free,
+# A10 = Foundry troubleshooting). Messages and `count_tokens` are native and take the Anthropic
+# shape under `/anthropic`. The key goes in `x-api-key` with `anthropic-version`, an Azure AD token
+# is a bearer (the adapter maps it).
+schema_version = 1
+id = "azure_ai"
+display_name = "Azure AI Foundry (Claude)"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://resource-name.services.ai.azure.com"
+base_url_override = "deployment"
+
+[endpoint.paths]
+messages = "/anthropic/v1/messages"
+count_tokens = "/anthropic/v1/messages/count_tokens"
+
+[auth]
+kind = "header"
+header = "x-api-key"
+format = "{key}"
+
+[auth.messages]
+header = "x-api-key"
+static_headers = { "anthropic-version" = "2023-06-01" }
+
+[protocols.messages]
+stream = true
+stream_usage = "always"
+
+[params.messages]
+supported = [
+  "stop_sequences", "stream", "temperature", "top_p", "top_k", "thinking", "tools", "tool_choice",
+  "metadata",
+]
+
+[usage]
+source = "upstream"
+mapping = "anthropic"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[[errors.rules]]
+status = 400
+body_contains = "prompt is too long"
+class = "ContextWindow"
+
+[[errors.rules]]
+status = 400
+body_contains = "exceed context limit"
+class = "ContextWindow"
+
+[settlement]
+proven_zero = [400, 401, 402, 403, 404, 409, 413, 429]
+
+# count_tokens is an estimate with no stated error figure (matrix note 1), so the bound widens it
+# by the safety margin. Server tools, MCP connectors and containers cannot be bounded.
+[cost_bound]
+input = "count_tokens"
+output_cap_enforced = true
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "tokenizer"
+reasoning_in_cap = true
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+vision = true
+tools = true
+reasoning = true
+prompt_caching = true

@@ -269,6 +269,7 @@ impl ResourceEndpoint for FilesEndpoint {
                 span: &span,
                 attempt_index: 0,
                 session_id: None,
+                client_headers: litellm_ports::provider::ClientHeaders::default(),
             };
             port.create_on(call).await
         })
@@ -422,6 +423,7 @@ impl FilesEndpoint {
                 span: &span,
                 attempt_index: 0,
                 session_id: None,
+                client_headers: litellm_ports::provider::ClientHeaders::default(),
             })
             .await?;
         match fanout.take_end() {

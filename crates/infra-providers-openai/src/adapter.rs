@@ -1,533 +1,384 @@
-//! `OpenAiAdapter`: the OpenAI wire for the endpoint families beyond chat, on OpenAI itself and on
-//! Azure OpenAI's v1 surface (`{resource}/openai/v1/...`, optional `api-version`). Every request
-//! goes through `Transport` (§8.14). A call without credentials is refused, never sent with the
-//! host's identity.
+//! The OpenAI and Azure OpenAI adapters: the compat adapter of the provider's spec (request
+//! matrix, wire parsing, usage normalization, cost bound) behind the provider's addressing, its
+//! credential forms and the `service_tier` the upstream billed under.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::future::ready;
 use std::sync::Arc;
-use std::time::Instant;
 
-use bytes::Bytes;
 use futures_util::StreamExt;
-use futures_util::stream::BoxStream;
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
-use http::{HeaderMap, HeaderName, HeaderValue, Method};
-use litellm_domain::router::{Timeouts, UpstreamErrorClass};
-use litellm_domain::usage::UsageSource;
-use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
-use litellm_infra_providers_core::deadline::stream_by;
-use litellm_infra_providers_core::events::{Parsed, sse_items};
-use litellm_infra_providers_core::exchange::{
-    after_send, body_of, build_request, open_stream, parse_json, refused,
-};
-use litellm_infra_providers_core::form::{FilePart, Form};
-use litellm_infra_providers_core::transport::{PodRoute, Transport};
-use litellm_ports::clock::{Clock, IdGen};
+use futures_util::future::BoxFuture;
+use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::version::PriceVersion;
+use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::usage::{ServiceTier, Usage};
+pub use litellm_infra_providers_core::adapter::BuildError;
+use litellm_infra_providers_core::adapter::{CompatAdapter, CompatDeps, build_builtin};
+use litellm_infra_providers_core::quirks::QuirkRegistry;
 use litellm_ports::provider::{
-    AssistantsProvider, AudioProvider, BatchesProvider, Call, CancelAck, Capabilities,
-    ContainersProvider, Created, DeleteOutcome, DeploymentView, EvalsProvider, FamilyPorts,
-    FilesProvider, FineTuningProvider, ImagesProvider, JobPoll, ModerationsProvider, ParamMatrix,
-    PriceLookup, Protocol, ProtocolSet, Provider, ProviderId, ProviderJobRef, ProviderPorts,
-    ProviderResourceRef, ResolvedCredentials, StreamItem, UpstreamError, VectorStoresProvider,
-    VideoProvider,
+    Call, CallResult, Capabilities, ChatProvider, CompletionProvider, CostBoundProvider,
+    DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest, ListedModel,
+    ModelListingProvider, Outcome, Provider, ProviderId, ProviderPorts, ResolvedCredentials,
+    ResponsesProvider, StreamItem, UpstreamError, upstream_model_of,
 };
-use litellm_ports::session::{RealtimeProvider, SocketDialer};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+use litellm_protocol::{Nullable, chat, completions, embeddings, responses};
+use litellm_util::secret::SecretValue;
 use url::Url;
 
-pub const OPENAI: &str = "openai";
-pub const AZURE: &str = "azure";
+use crate::azure::{self, Target};
 
-const AZURE_PREFIX: [&str; 2] = ["openai", "v1"];
-const API_VERSION_PARAM: &str = "api_version";
-const API_VERSION_QUERY: &str = "api-version";
-const JSON: &str = "application/json";
-const EVENT_STREAM: &str = "text/event-stream";
-const BETA_HEADER: &str = "openai-beta";
-const ASSISTANTS_BETA: &str = "assistants=v2";
+pub const TOKENIZERS: [&str; 2] = ["o200k_base", "cl100k_base"];
+const OPENAI_SPEC: &str = include_str!("../specs/openai.toml");
+const AZURE_SPEC: &str = include_str!("../specs/azure.toml");
 
-/// Statuses OpenAI rejects before any work is done, so a request answered with one is not billed.
-const PROVEN_ZERO: [u16; 7] = [400, 401, 403, 404, 409, 422, 429];
+/// How one provider addresses a call and formats credentials.
+pub trait Scheme: Send + Sync + 'static {
+    const SPEC: &'static str;
 
-/// Which wire an adapter speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Flavor {
-    OpenAi,
-    Azure,
+    fn base_url(
+        d: &DeploymentView<'_>,
+        target: Target,
+        credentials: &ResolvedCredentials,
+        client_version: Option<&str>,
+    ) -> Result<Url, UpstreamError>;
+
+    /// The credentials the compat adapter sends in place of `credentials`, when they differ.
+    fn credentials(credentials: &ResolvedCredentials) -> Option<ResolvedCredentials>;
 }
 
-impl Flavor {
-    pub fn id(self) -> &'static str {
-        match self {
-            Flavor::OpenAi => OPENAI,
-            Flavor::Azure => AZURE,
+pub struct OpenAi;
+
+impl Scheme for OpenAi {
+    const SPEC: &'static str = OPENAI_SPEC;
+
+    fn base_url(
+        d: &DeploymentView<'_>,
+        _target: Target,
+        _credentials: &ResolvedCredentials,
+        _client_version: Option<&str>,
+    ) -> Result<Url, UpstreamError> {
+        Ok(d.base_url.clone())
+    }
+
+    fn credentials(_credentials: &ResolvedCredentials) -> Option<ResolvedCredentials> {
+        None
+    }
+}
+
+pub struct Azure;
+
+impl Scheme for Azure {
+    const SPEC: &'static str = AZURE_SPEC;
+
+    fn base_url(
+        d: &DeploymentView<'_>,
+        target: Target,
+        credentials: &ResolvedCredentials,
+        client_version: Option<&str>,
+    ) -> Result<Url, UpstreamError> {
+        azure::base_url(d, target, credentials, client_version)
+    }
+
+    fn credentials(credentials: &ResolvedCredentials) -> Option<ResolvedCredentials> {
+        match credentials {
+            ResolvedCredentials::AzureAd(token) => Some(azure::bearer(token)),
+            _ => None,
         }
     }
 }
 
-/// What every adapter of one gateway shares.
-#[derive(Clone)]
-pub struct OpenAiDeps {
-    pub http: HttpClients,
-    /// The URL policy of gateway-wide deployments.
-    pub global_policy: UrlPolicy,
-    pub sockets: Arc<dyn SocketDialer>,
-    pub prices: Arc<dyn PriceLookup>,
-    pub clock: Arc<dyn Clock>,
-    pub ids: Arc<dyn IdGen>,
+pub type OpenAiAdapter = Adapter<OpenAi>;
+pub type AzureOpenAiAdapter = Adapter<Azure>;
+
+pub struct Adapter<S: Scheme> {
+    inner: Arc<CompatAdapter>,
+    scheme: std::marker::PhantomData<fn() -> S>,
 }
 
-pub struct OpenAiAdapter {
-    pub(crate) flavor: Flavor,
-    pub(crate) deps: OpenAiDeps,
-}
-
-impl OpenAiAdapter {
-    pub fn new(flavor: Flavor, deps: OpenAiDeps) -> OpenAiAdapter {
-        OpenAiAdapter { flavor, deps }
+impl<S: Scheme> Adapter<S> {
+    pub fn new(
+        deps: &CompatDeps,
+        quirks: &'static QuirkRegistry,
+    ) -> Result<Adapter<S>, BuildError> {
+        Ok(Adapter {
+            inner: Arc::new(build_builtin(S::SPEC, &TOKENIZERS, deps, quirks)?),
+            scheme: std::marker::PhantomData,
+        })
     }
 
-    pub(crate) fn boundary(&self) -> String {
-        format!("litellm-{}", self.deps.ids.ulid())
+    /// `key` as the provider's api-key credential.
+    pub fn credentials_for(&self, key: &SecretValue) -> Option<ResolvedCredentials> {
+        self.inner.credentials_for(None, key)
     }
 
-    /// Every family this adapter serves. Chat, messages, responses, completions and embeddings
-    /// are not served here: a call of those on a deployment of this provider is not routable.
     pub fn ports(self) -> ProviderPorts {
         let adapter = Arc::new(self);
         ProviderPorts {
-            chat: None,
+            chat: Some(Arc::clone(&adapter) as Arc<dyn ChatProvider>),
             messages: None,
-            responses: None,
-            completions: None,
-            embeddings: None,
+            responses: Some(Arc::clone(&adapter) as Arc<dyn ResponsesProvider>),
+            completions: Some(Arc::clone(&adapter) as Arc<dyn CompletionProvider>),
+            embeddings: Some(Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
             count_tokens: None,
-            models: None,
-            families: FamilyPorts {
-                images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
-                audio: Some(Arc::clone(&adapter) as Arc<dyn AudioProvider>),
-                moderations: Some(Arc::clone(&adapter) as Arc<dyn ModerationsProvider>),
-                video: Some(Arc::clone(&adapter) as Arc<dyn VideoProvider>),
-                realtime: Some(Arc::clone(&adapter) as Arc<dyn RealtimeProvider>),
-                files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),
-                batches: Some(Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
-                fine_tuning: Some(Arc::clone(&adapter) as Arc<dyn FineTuningProvider>),
-                assistants: Some(Arc::clone(&adapter) as Arc<dyn AssistantsProvider>),
-                containers: Some(Arc::clone(&adapter) as Arc<dyn ContainersProvider>),
-                evals: Some(Arc::clone(&adapter) as Arc<dyn EvalsProvider>),
-                vector_stores: Some(Arc::clone(&adapter) as Arc<dyn VectorStoresProvider>),
-                ..FamilyPorts::default()
-            },
+            models: Some(Arc::clone(&adapter) as Arc<dyn ModelListingProvider>),
+            families: FamilyPorts::default(),
             bound: adapter,
         }
     }
 }
 
-impl Provider for OpenAiAdapter {
-    fn id(&self) -> ProviderId {
-        ProviderId(self.flavor.id().to_owned())
-    }
-
-    fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {
-        let native: ProtocolSet = [
-            Protocol::ImageGeneration,
-            Protocol::ImageEdit,
-            Protocol::ImageVariation,
-            Protocol::Transcription,
-            Protocol::Translation,
-            Protocol::Speech,
-            Protocol::Moderations,
-        ]
-        .into_iter()
-        .collect();
-        let usage_source: BTreeMap<Protocol, UsageSource> = native
-            .iter()
-            .map(|protocol| (protocol, UsageSource::Upstream))
-            .collect();
-        Capabilities {
-            native,
-            params: ParamMatrix::default(),
-            usage_source,
-            max_batch: None,
-            tokenizer: None,
-            count_tokens_native: false,
-            assistant_prefill: false,
-        }
-    }
-
-    fn proven_zero_statuses(&self, _: &DeploymentView<'_>) -> BTreeSet<u16> {
-        PROVEN_ZERO.into_iter().collect()
-    }
-}
-
-/// What one call needs besides its request.
-#[derive(Clone, Copy)]
-pub(crate) struct Ctx<'a> {
-    pub d: &'a DeploymentView<'a>,
-    pub credentials: &'a ResolvedCredentials,
-    pub route: PodRoute<'a>,
-    pub timeouts: Timeouts,
-    pub budget: Instant,
-}
-
-impl<'a> Ctx<'a> {
-    pub fn of<R>(call: &Call<'a, R>) -> Ctx<'a> {
-        Ctx {
-            d: call.deployment,
-            credentials: call.credentials,
-            route: PodRoute::of(call),
-            timeouts: call.timeouts,
-            budget: call.request_budget,
-        }
-    }
-
-    /// A call that is not an attempt of a request: default limits and no session.
-    pub fn bare(d: &'a DeploymentView<'a>, credentials: &'a ResolvedCredentials) -> Ctx<'a> {
-        let timeouts = Timeouts::default();
-        Ctx {
-            d,
+macro_rules! retarget {
+    ($adapter:ident, $call:ident, $target:expr, $method:ident) => {{
+        let Call {
+            request,
+            deployment,
             credentials,
-            route: PodRoute {
-                session: None,
-                attempt_index: 0,
-            },
             timeouts,
-            budget: Instant::now()
-                .checked_add(timeouts.total_non_stream)
-                .unwrap_or_else(Instant::now),
-        }
-    }
-}
-
-pub(crate) enum Payload {
-    Empty,
-    Json(Bytes),
-    Form(HeaderValue, Bytes),
-}
-
-/// One request below the API root.
-pub(crate) struct Spec {
-    method: Method,
-    segments: Vec<String>,
-    query: Vec<(&'static str, String)>,
-    payload: Payload,
-    accept: &'static str,
-}
-
-impl Spec {
-    fn new(method: Method, segments: &[&str]) -> Spec {
-        Spec {
-            method,
-            segments: segments.iter().map(|s| (*s).to_owned()).collect(),
-            query: Vec::new(),
-            payload: Payload::Empty,
-            accept: JSON,
-        }
-    }
-
-    pub fn get(segments: &[&str]) -> Spec {
-        Spec::new(Method::GET, segments)
-    }
-
-    pub fn post(segments: &[&str]) -> Spec {
-        Spec::new(Method::POST, segments)
-    }
-
-    pub fn delete(segments: &[&str]) -> Spec {
-        Spec::new(Method::DELETE, segments)
-    }
-
-    pub fn json<T: Serialize>(mut self, body: &T) -> Result<Spec, UpstreamError> {
-        let bytes = serde_json::to_vec(body).map_err(|_| refused(UpstreamErrorClass::Server))?;
-        self.payload = Payload::Json(Bytes::from(bytes));
-        Ok(self)
-    }
-
-    pub fn form(mut self, content_type: HeaderValue, body: Bytes) -> Spec {
-        self.payload = Payload::Form(content_type, body);
-        self
-    }
-
-    pub fn query(mut self, name: &'static str, value: impl Into<String>) -> Spec {
-        self.query.push((name, value.into()));
-        self
-    }
-
-    fn is_assistants_beta(&self) -> bool {
-        matches!(
-            self.segments.first().map(String::as_str),
-            Some("assistants" | "threads")
-        )
-    }
-
-    pub fn events(mut self) -> Spec {
-        self.accept = EVENT_STREAM;
-        self
-    }
-
-    pub fn any_content(mut self) -> Spec {
-        self.accept = "*/*";
-        self
-    }
-}
-
-impl OpenAiAdapter {
-    /// The API root of a deployment: its base URL, and below it `openai/v1` on Azure.
-    pub(crate) fn root(&self, d: &DeploymentView<'_>) -> Result<Url, UpstreamError> {
-        let mut url = d.base_url.clone();
-        url.set_query(None);
-        url.set_fragment(None);
-        {
-            let mut path = url
-                .path_segments_mut()
-                .map_err(|()| refused(UpstreamErrorClass::Server))?;
-            path.pop_if_empty();
-            if self.flavor == Flavor::Azure {
-                path.extend(AZURE_PREFIX);
-            }
-        }
-        Ok(url)
-    }
-
-    fn url(&self, ctx: &Ctx<'_>, spec: &Spec) -> Result<Url, UpstreamError> {
-        let mut url = self.root(ctx.d)?;
-        url.path_segments_mut()
-            .map_err(|()| refused(UpstreamErrorClass::Server))?
-            .extend(&spec.segments);
-        {
-            let mut query = url.query_pairs_mut();
-            if self.flavor == Flavor::Azure
-                && let Some(version) = ctx.d.provider_params.get(API_VERSION_PARAM)
-            {
-                query.append_pair(API_VERSION_QUERY, version);
-            }
-            for (name, value) in &spec.query {
-                query.append_pair(name, value);
-            }
-        }
-        if url.query() == Some("") {
-            url.set_query(None);
-        }
-        Ok(url)
-    }
-
-    pub(crate) fn authorize(
-        headers: &mut HeaderMap,
-        url: &mut Url,
-        credentials: &ResolvedCredentials,
-    ) -> Result<(), UpstreamError> {
-        match credentials {
-            ResolvedCredentials::Header { name, value } => {
-                let mut value = HeaderValue::from_str(value.expose())
-                    .map_err(|_| refused(UpstreamErrorClass::Auth))?;
-                value.set_sensitive(true);
-                headers.insert(name.clone(), value);
-            }
-            ResolvedCredentials::AzureAd(token) => {
-                let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
-                    .map_err(|_| refused(UpstreamErrorClass::Auth))?;
-                value.set_sensitive(true);
-                headers.insert(AUTHORIZATION, value);
-            }
-            ResolvedCredentials::Query { name, value } => {
-                url.query_pairs_mut().append_pair(name, value.expose());
-            }
-            ResolvedCredentials::AwsSigV4(_)
-            | ResolvedCredentials::GcpToken(_)
-            | ResolvedCredentials::None => return Err(refused(UpstreamErrorClass::Auth)),
-        }
-        Ok(())
-    }
-
-    fn prepare(
-        &self,
-        ctx: &Ctx<'_>,
-        spec: Spec,
-    ) -> Result<(Transport, http::Request<Bytes>), UpstreamError> {
-        let mut url = self.url(ctx, &spec)?;
-        let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT, HeaderValue::from_static(spec.accept));
-        if spec.is_assistants_beta() {
-            headers.insert(
-                HeaderName::from_static(BETA_HEADER),
-                HeaderValue::from_static(ASSISTANTS_BETA),
-            );
-        }
-        let body = match spec.payload {
-            Payload::Empty => Bytes::new(),
-            Payload::Json(bytes) => {
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
-                bytes
-            }
-            Payload::Form(content_type, bytes) => {
-                headers.insert(CONTENT_TYPE, content_type);
-                bytes
-            }
-        };
-        Self::authorize(&mut headers, &mut url, ctx.credentials)?;
-        let request = build_request(spec.method, &url, headers, body)?;
-        let transport = Transport::new(
-            self.deps.http.clone(),
-            self.deps.global_policy.clone(),
-            ctx.d,
-            ctx.route,
+            request_budget,
+            cancel,
+            span,
+            attempt_index,
+            session_id,
+            client_headers,
+        } = $call;
+        let base = S::base_url(
+            deployment,
+            $target,
+            credentials,
+            client_headers.api_version.as_deref(),
         )?;
-        Ok((transport, request))
+        let view = DeploymentView {
+            base_url: &base,
+            ..*deployment
+        };
+        let mapped = S::credentials(credentials);
+        $adapter
+            .inner
+            .$method(Call {
+                request,
+                deployment: &view,
+                credentials: mapped.as_ref().unwrap_or(credentials),
+                timeouts,
+                request_budget,
+                cancel,
+                span,
+                attempt_index,
+                session_id,
+                client_headers,
+            })
+            .await
+    }};
+}
+
+/// The tokenizer that counts a model's input (matrix note O11); a model outside the mapping is
+/// bounded by its context window instead.
+pub fn tokenizer_for(model: &str) -> Option<&'static str> {
+    const O200K: [&str; 8] = [
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-4.5",
+        "gpt-5",
+        "chatgpt-4o",
+        "o1",
+        "o3",
+        "o4",
+    ];
+    const CL100K: [&str; 3] = ["gpt-4", "gpt-3.5", "text-embedding-"];
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| model.starts_with(prefix));
+    if starts(&O200K) {
+        Some(TOKENIZERS[0])
+    } else if starts(&CL100K) {
+        Some(TOKENIZERS[1])
+    } else {
+        None
+    }
+}
+
+impl<S: Scheme> Provider for Adapter<S> {
+    fn credentials_for(
+        &self,
+        key: &litellm_util::secret::SecretValue,
+    ) -> Option<litellm_ports::provider::ResolvedCredentials> {
+        self.inner.credentials_for(None, key)
     }
 
-    pub(crate) async fn bytes(
-        &self,
-        ctx: &Ctx<'_>,
-        spec: Spec,
-    ) -> Result<(HeaderMap, Bytes), UpstreamError> {
-        let (transport, request) = self.prepare(ctx, spec)?;
-        body_of(
-            &transport,
-            request,
-            &ctx.timeouts,
-            ctx.budget,
-            self.deps.clock.now(),
-            &[],
-        )
-        .await
+    fn id(&self) -> ProviderId {
+        self.inner.id()
     }
 
-    pub(crate) async fn json<R: DeserializeOwned>(
-        &self,
-        ctx: &Ctx<'_>,
-        spec: Spec,
-    ) -> Result<R, UpstreamError> {
-        let (_, body) = self.bytes(ctx, spec).await?;
-        parse_json(&body)
-    }
-
-    pub(crate) async fn open(
-        &self,
-        ctx: &Ctx<'_>,
-        spec: Spec,
-    ) -> Result<(OutboundResponse, Instant), UpstreamError> {
-        let (transport, request) = self.prepare(ctx, spec)?;
-        open_stream(
-            &transport,
-            request,
-            &ctx.timeouts,
-            ctx.budget,
-            self.deps.clock.now(),
-            &[],
-        )
-        .await
-    }
-
-    /// A 404 on a delete means the resource is already gone.
-    pub(crate) async fn remove(
-        &self,
-        ctx: &Ctx<'_>,
-        segments: &[&str],
-    ) -> Result<DeleteOutcome, UpstreamError> {
-        match self.bytes(ctx, Spec::delete(segments)).await {
-            Ok(_) => Ok(DeleteOutcome::Deleted),
-            Err(err) if err.status == Some(404) => Ok(DeleteOutcome::AlreadyGone),
-            Err(err) => Err(err),
+    fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
+        Capabilities {
+            tokenizer: tokenizer_for(&upstream_model_of(d.row, d.captured_model)),
+            ..self.inner.capabilities(d)
         }
     }
 
-    /// A 409 on a cancel means the job already ended.
-    pub(crate) async fn abort(
-        &self,
-        ctx: &Ctx<'_>,
-        segments: &[&str],
-    ) -> Result<CancelAck, UpstreamError> {
-        match self.bytes(ctx, Spec::post(segments)).await {
-            Ok(_) => Ok(CancelAck::Accepted),
-            Err(err) if err.status == Some(409) => Ok(CancelAck::AlreadyTerminal),
-            Err(err) => Err(err),
+    fn proven_zero_statuses(&self, d: &DeploymentView<'_>) -> BTreeSet<u16> {
+        self.inner.proven_zero_statuses(d)
+    }
+}
+
+fn malformed_tier(tier: &str) -> UpstreamError {
+    tracing::warn!(tier, "openai_unknown_service_tier");
+    UpstreamError {
+        class: UpstreamErrorClass::Server,
+        status: None,
+        provider_code: None,
+        retry_after: None,
+        sent: true,
+    }
+}
+
+/// The tier the upstream reports. An unlisted tier would be billed at the wrong price.
+pub fn service_tier(raw: Option<&str>) -> Result<ServiceTier, UpstreamError> {
+    match raw {
+        None | Some("default" | "standard") => Ok(ServiceTier::Standard),
+        Some("flex") => Ok(ServiceTier::Flex),
+        Some("priority") => Ok(ServiceTier::Priority),
+        Some("batch") => Ok(ServiceTier::Batch),
+        Some(other) => Err(malformed_tier(other)),
+    }
+}
+
+fn with_tier<R, C>(
+    outcome: Outcome<R, C>,
+    of_response: fn(&R) -> Option<&str>,
+    of_chunk: fn(&C) -> Option<String>,
+) -> Result<Outcome<R, C>, UpstreamError>
+where
+    R: Send + 'static,
+    C: Send + 'static,
+{
+    match outcome {
+        Outcome::Complete(response, usage) => {
+            let usage = Usage {
+                service_tier: service_tier(of_response(&response))?,
+                ..usage
+            };
+            Ok(Outcome::Complete(response, usage))
         }
+        Outcome::Stream(stream) => Ok(Outcome::Stream(
+            stream
+                .scan(None::<String>, move |seen, item| {
+                    ready(Some(match item {
+                        Ok(StreamItem::Event(chunk)) => {
+                            if let Some(tier) = of_chunk(&chunk) {
+                                *seen = Some(tier);
+                            }
+                            Ok(StreamItem::Event(chunk))
+                        }
+                        Ok(StreamItem::Usage(usage)) => {
+                            service_tier(seen.as_deref()).map(|service_tier| {
+                                StreamItem::Usage(Usage {
+                                    service_tier,
+                                    ..usage
+                                })
+                            })
+                        }
+                        Err(err) => Err(err),
+                    }))
+                })
+                .boxed(),
+        )),
     }
+}
 
-    /// A 404 on a poll means the upstream no longer has the job.
-    pub(crate) async fn poll<S: DeserializeOwned>(
-        &self,
-        ctx: &Ctx<'_>,
-        segments: &[&str],
-        phase: fn(S) -> JobPoll<S>,
-    ) -> Result<JobPoll<S>, UpstreamError> {
-        match self.json::<S>(ctx, Spec::get(segments)).await {
-            Ok(status) => Ok(phase(status)),
-            Err(err) if err.status == Some(404) => Ok(JobPoll::NotFound),
-            Err(err) => Err(err),
-        }
+fn chat_response_tier(response: &chat::Response) -> Option<&str> {
+    match &response.service_tier {
+        Nullable::Value(tier) => Some(tier),
+        Nullable::Absent | Nullable::Null => None,
     }
+}
 
-    /// The body of a download, streamed as it arrives.
-    pub(crate) async fn download(
-        &self,
-        ctx: &Ctx<'_>,
-        spec: Spec,
-    ) -> Result<BoxStream<'static, Result<Bytes, UpstreamError>>, UpstreamError> {
-        let (response, first_by) = self.open(ctx, spec.any_content()).await?;
-        let chunks = response
-            .into_stream()
-            .map(|chunk| chunk.map_err(|err| after_send(&err)));
-        Ok(stream_by(chunks, first_by, ctx.timeouts.idle, |_| true).boxed())
+fn chat_chunk_tier(chunk: &chat::Chunk) -> Option<String> {
+    match &chunk.service_tier {
+        Nullable::Value(tier) => Some(tier.clone()),
+        Nullable::Absent | Nullable::Null => None,
     }
+}
 
-    /// A server-sent stream whose events `parse` reads. The stream ends with the usage of its
-    /// terminal event; one that ends without a terminal event was cut.
-    pub(crate) async fn sse<C: Send + 'static>(
-        &self,
-        ctx: &Ctx<'_>,
-        spec: Spec,
-        parse: fn(&str) -> Result<Parsed<C>, UpstreamError>,
-    ) -> Result<BoxStream<'static, Result<StreamItem<C>, UpstreamError>>, UpstreamError> {
-        let (response, first_by) = self.open(ctx, spec.events()).await?;
-        let events = sse_items(response, parse);
-        Ok(stream_by(events, first_by, ctx.timeouts.idle, |item| {
-            matches!(item, StreamItem::Event(_))
+fn responses_response_tier(response: &responses::Response) -> Option<&str> {
+    response.extra.get("service_tier")?.as_str()
+}
+
+fn responses_event_tier(event: &responses::StreamEvent) -> Option<String> {
+    event
+        .data
+        .get("response")?
+        .get("service_tier")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+impl<S: Scheme> ChatProvider for Adapter<S> {
+    fn chat<'a>(
+        &'a self,
+        call: Call<'a, chat::Request>,
+    ) -> CallResult<'a, chat::Response, chat::Chunk> {
+        Box::pin(async move {
+            let outcome = retarget!(self, call, Target::Deployment, chat)?;
+            with_tier(outcome, chat_response_tier, chat_chunk_tier)
         })
-        .boxed())
     }
 }
 
-/// The largest multipart request body an adapter assembles (OpenAI's file size limit).
-pub(crate) const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+impl<S: Scheme> CompletionProvider for Adapter<S> {
+    fn complete<'a>(
+        &'a self,
+        call: Call<'a, completions::Request>,
+    ) -> CallResult<'a, completions::Response, completions::Chunk> {
+        Box::pin(async move { retarget!(self, call, Target::Deployment, complete) })
+    }
+}
 
-impl OpenAiAdapter {
-    /// A multipart request: `fields` as text fields, then the file parts.
-    pub(crate) fn multipart<T: Serialize>(
+impl<S: Scheme> ResponsesProvider for Adapter<S> {
+    fn responses<'a>(
+        &'a self,
+        call: Call<'a, responses::Request>,
+    ) -> CallResult<'a, responses::Response, responses::StreamEvent> {
+        Box::pin(async move {
+            let outcome = retarget!(self, call, Target::Responses, responses)?;
+            with_tier(outcome, responses_response_tier, responses_event_tier)
+        })
+    }
+}
+
+impl<S: Scheme> EmbeddingsProvider for Adapter<S> {
+    fn embed<'a>(
+        &'a self,
+        call: Call<'a, embeddings::Request>,
+    ) -> BoxFuture<'a, Result<(embeddings::Response, Usage), UpstreamError>> {
+        Box::pin(async move { retarget!(self, call, Target::Deployment, embed) })
+    }
+}
+
+impl<S: Scheme> ModelListingProvider for Adapter<S> {
+    fn list_models<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+    ) -> BoxFuture<'a, Result<Vec<ListedModel>, UpstreamError>> {
+        Box::pin(async move {
+            let base = S::base_url(d, Target::Resource, c, None)?;
+            let view = DeploymentView {
+                base_url: &base,
+                ..*d
+            };
+            let mapped = S::credentials(c);
+            self.inner
+                .list_models(&view, mapped.as_ref().unwrap_or(c))
+                .await
+        })
+    }
+}
+
+impl<S: Scheme> CostBoundProvider for Adapter<S> {
+    fn bound(
         &self,
-        segments: &[&str],
-        fields: &T,
-        parts: &[FilePart],
-    ) -> Result<Spec, UpstreamError> {
-        let form = Form::new(&self.boundary())
-            .fields(fields)
-            .map_err(|_| refused(UpstreamErrorClass::Server))?;
-        let (content_type, body) = parts
-            .iter()
-            .fold(form, |form, part| form.file(part))
-            .finish()?;
-        Ok(Spec::post(segments).form(content_type, body))
+        d: &DeploymentView<'_>,
+        req: &FrozenRequest,
+        price: &PriceVersion,
+    ) -> Result<UpperBound, Unboundable> {
+        self.inner.bound(d, req, price)
     }
 }
-
-pub(crate) fn created<V>(id: &str, view: V) -> Created<V> {
-    Created {
-        reference: ProviderResourceRef::new(id),
-        view,
-    }
-}
-
-/// A job reference that carries its parent: `{parent}:{child}`. The ids are the upstream's own
-/// and never contain `:`.
-pub(crate) fn nested_ref(parent: &str, child: &str) -> ProviderJobRef {
-    ProviderJobRef::new(format!("{parent}{NESTED_SEPARATOR}{child}"))
-}
-
-pub(crate) fn split_ref(job: &ProviderJobRef) -> Result<(&str, &str), UpstreamError> {
-    job.expose()
-        .split_once(NESTED_SEPARATOR)
-        .ok_or_else(|| refused(UpstreamErrorClass::Server))
-}
-
-const NESTED_SEPARATOR: char = ':';

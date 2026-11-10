@@ -5,11 +5,16 @@
 //! `max_tokens` with the context length, so it is always sent as `error`. A `json_schema`
 //! response format is the upstream's own shape and is sent as it is.
 
+use http::HeaderMap;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_ports::provider::{FrozenBody, Protocol, ProtocolSet};
 use litellm_protocol::Extra;
 use serde_json::{Value, json};
 
-use super::{CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamRequest};
+use super::{
+    ChunkAction, CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamChunk, UpstreamRequest,
+    UpstreamResponse, chat_chunk, chat_response, context_window_class, reasoning_to_content,
+};
 
 const ID: &str = "together_ai";
 const OVERFLOW_FIELD: &str = "context_length_exceeded_behavior";
@@ -71,7 +76,56 @@ impl CompatQuirks for TogetherAi {
         }
         Ok(report)
     }
+
+    fn rewrite_response(
+        &self,
+        _cx: &QuirkCx<'_>,
+        resp: &mut UpstreamResponse,
+    ) -> Result<QuirkReport, QuirkError> {
+        let Some(resp) = chat_response(resp) else {
+            return Ok(QuirkReport::NONE);
+        };
+        let renamed = resp.choices.iter_mut().fold(false, |renamed, choice| {
+            let message = &mut choice.message;
+            reasoning_to_content(&mut message.extra, &mut message.reasoning_content) || renamed
+        });
+        let mut report = QuirkReport::default();
+        if renamed {
+            report.rewritten.push("reasoning_content");
+        }
+        Ok(report)
+    }
+
+    fn rewrite_chunk(
+        &self,
+        _cx: &QuirkCx<'_>,
+        chunk: &mut UpstreamChunk,
+    ) -> Result<ChunkAction, QuirkError> {
+        let Some(chunk) = chat_chunk(chunk) else {
+            return Ok(ChunkAction::Keep);
+        };
+        for choice in &mut chunk.choices {
+            let delta = &mut choice.delta;
+            reasoning_to_content(&mut delta.extra, &mut delta.reasoning_content);
+        }
+        Ok(ChunkAction::Keep)
+    }
+
+    fn classify_error(
+        &self,
+        _cx: &QuirkCx<'_>,
+        status: u16,
+        _headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<UpstreamErrorClass> {
+        if status == GATEWAY_TIMEOUT {
+            return Some(UpstreamErrorClass::Timeout);
+        }
+        context_window_class(status, body)
+    }
 }
+
+const GATEWAY_TIMEOUT: u16 = 524;
 
 fn pin_overflow_error(extra: &mut Extra) -> bool {
     let pinned = Value::String(OVERFLOW_ERROR.to_owned());

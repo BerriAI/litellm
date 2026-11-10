@@ -145,6 +145,20 @@ impl CrateGraph {
         }
         Ok(graph)
     }
+
+    /// Every package reachable from `root` through dependency edges.
+    pub fn closure(&self, root: &str) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            for next in self.edges.get(node).into_iter().flatten() {
+                if seen.insert(next.clone()) {
+                    pending.push(next);
+                }
+            }
+        }
+        seen
+    }
 }
 
 fn package_name(package: &serde_json::Value) -> Result<&str, XtaskError> {

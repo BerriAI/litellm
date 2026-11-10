@@ -57,6 +57,7 @@ fn gpt4o_settlement(l: &Ledger, op: OperationId, event_at: Timestamp) -> SettleI
         cost,
         evidence: None,
         meta: Default::default(),
+        free_quota: None,
     }
 }
 
@@ -391,8 +392,8 @@ async fn dispatch_then_settle_authoritative() {
         .unwrap();
         assert_eq!(held, Some(2));
 
-        // key, team, org + membership, tag; each by day and month.
-        assert_eq!(l.count(Table::Rollups).await, (3 + 2) * 2);
+        // key, team, org, org_team + membership, tag; each by day and month.
+        assert_eq!(l.count(Table::Rollups).await, (4 + 2) * 2);
         for (scope_type, scope_id) in [
             ("tag", tag.to_string()),
             ("membership", membership.to_string()),
@@ -477,7 +478,7 @@ async fn duplicate_settle_is_existing() {
             ],
             counts
         );
-        assert_eq!(counts, [1, 3 * 2, 1]);
+        assert_eq!(counts, [1, 4 * 2, 1]);
         let accounts = l
             .accounts(ScopeKind::Team, &l.scope(ScopeKind::Team).id)
             .await;

@@ -212,6 +212,7 @@ impl BatchOutput for ProviderOutput {
                 span: &span,
                 attempt_index: 0,
                 session_id: None,
+                client_headers: litellm_ports::provider::ClientHeaders::default(),
             };
             port.create_on(call).await.map(|created| created.reference)
         })

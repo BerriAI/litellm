@@ -22,7 +22,7 @@ use litellm_domain::ids::{ModelGroupId, OperationId, RequestId};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{OperationKey, SettleItem};
 use litellm_ports::config::DeploymentRow;
-use litellm_ports::provider::{DeploymentView, ProviderId, UpstreamError};
+use litellm_ports::provider::{ClientHeaders, DeploymentView, ProviderId, UpstreamError};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -717,7 +717,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let provenance = unwrap_request(&*self.svc.sealer, principal.team, &mut body);
         let (frozen, _) = self
             .freeze(
-                (request_id, &CancellationToken::new()),
+                (
+                    request_id,
+                    &CancellationToken::new(),
+                    ClientHeaders::default(),
+                ),
                 Instant::now(),
                 principal,
                 Source::Json(body),

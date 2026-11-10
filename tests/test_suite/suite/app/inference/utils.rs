@@ -172,6 +172,8 @@ async fn principal(rig: &Rig) -> Arc<Principal> {
             route: "/utils/model_info".to_owned(),
             trusted_peer: false,
             identity_headers: std::collections::BTreeMap::new(),
+            method: "POST".to_owned(),
+            webhook_headers: std::collections::BTreeMap::new(),
         },
     )
     .await

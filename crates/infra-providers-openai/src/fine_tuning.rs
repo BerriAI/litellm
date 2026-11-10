@@ -6,13 +6,13 @@ use litellm_ports::provider::{
 };
 use litellm_protocol::fine_tuning;
 
-use crate::adapter::{Ctx, OpenAiAdapter, Spec};
+use crate::families::{Ctx, OpenAiFamilies, Spec};
 use crate::status;
 
 const BASE: [&str; 2] = ["fine_tuning", "jobs"];
 const NOT_STARTED: [&str; 2] = ["validating_files", "queued"];
 
-impl FineTuningProvider for OpenAiAdapter {
+impl FineTuningProvider for OpenAiFamilies {
     fn submit<'a>(
         &'a self,
         call: Call<'a, fine_tuning::CreateRequest>,

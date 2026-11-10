@@ -21,16 +21,6 @@ impl Limits {
         Self::MAX_TEAMS,
         Self::MAX_IDP_USERS,
     ];
-
-    fn cap(&self, counter: &LimitCounter) -> Option<u64> {
-        match counter {
-            LimitCounter::Users => self.max_users,
-            LimitCounter::Orgs => self.max_orgs,
-            LimitCounter::Teams => self.max_teams,
-            LimitCounter::IdpUsers => self.max_idp_users,
-            LimitCounter::AutoRouter(_) => None,
-        }
-    }
 }
 
 /// A `license_usage` row.
@@ -83,10 +73,10 @@ impl LimitPoint {
             | Self::ControlledJit
             | Self::JwtUpsert
             | Self::NewControlledLink
+            | Self::InviteUser
             | Self::CreateTeamScim
             | Self::AutoRouterCreate { .. } => true,
             Self::AdminCreateUser
-            | Self::InviteUser
             | Self::PlatformOidcJit
             | Self::CreateOrg
             | Self::CreateTeamAdmin => false,
@@ -147,6 +137,23 @@ impl UsageAfter {
     }
 }
 
+/// The most `counter` may reach; `None` is unlimited.
+pub fn counter_cap(
+    counter: &LimitCounter,
+    limits: Option<&Limits>,
+    auto_router_entitled: bool,
+) -> Option<u64> {
+    match counter {
+        LimitCounter::AutoRouter(_) => {
+            (!auto_router_entitled).then_some(UNLICENSED_AUTO_ROUTER_CAP)
+        }
+        LimitCounter::Users => limits.and_then(|l| l.max_users),
+        LimitCounter::Orgs => limits.and_then(|l| l.max_orgs),
+        LimitCounter::Teams => limits.and_then(|l| l.max_teams),
+        LimitCounter::IdpUsers => limits.and_then(|l| l.max_idp_users),
+    }
+}
+
 /// `limits = None` is community: no limits apply except the unlicensed auto-router cap.
 pub fn limit_outcome(
     point: &LimitPoint,
@@ -154,15 +161,10 @@ pub fn limit_outcome(
     limits: Option<&Limits>,
     auto_router_entitled: bool,
 ) -> LimitOutcome {
-    let cap_of = |c: &LimitCounter| match c {
-        LimitCounter::AutoRouter(_) => {
-            (!auto_router_entitled).then_some(UNLICENSED_AUTO_ROUTER_CAP)
-        }
-        _ => limits.and_then(|l| l.cap(c)),
-    };
-    let exceeded = counters_for(point)
-        .into_iter()
-        .find(|c| cap_of(c).is_some_and(|cap| after.value(c).is_none_or(|v| v > cap)));
+    let exceeded = counters_for(point).into_iter().find(|c| {
+        counter_cap(c, limits, auto_router_entitled)
+            .is_some_and(|cap| after.value(c).is_none_or(|v| v > cap))
+    });
     match exceeded {
         None => LimitOutcome::Allow,
         Some(counter) if point.hard() => LimitOutcome::Reject { counter },

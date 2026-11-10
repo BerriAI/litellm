@@ -1,3 +1,8 @@
+pub(crate) mod fake_idp;
+pub(crate) mod license_kit;
+pub(crate) mod saml_idp;
+pub(crate) mod scim_replay;
+
 use std::sync::{Arc, Mutex, PoisonError};
 use std::{error::Error, io};
 
@@ -184,17 +189,4 @@ pub async fn logged_times(logs: &LogBuf, needle: &str, count: usize) {
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-}
-
-/// The embedded real price catalog with `field` set to `value` on `model`: a valid, distinct
-/// derivative.
-pub fn catalog_with(model: &str, field: &str, value: serde_json::Value) -> Vec<u8> {
-    let mut entries: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG).unwrap();
-    let entry = entries
-        .get_mut(model)
-        .and_then(serde_json::Value::as_object_mut)
-        .unwrap_or_else(|| panic!("{model} is not in the embedded catalog"));
-    entry.insert(field.to_owned(), value);
-    serde_json::to_vec(&entries).unwrap()
 }

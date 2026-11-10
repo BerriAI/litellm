@@ -682,6 +682,22 @@ fn viewer_allows(action: &Action) -> bool {
     }
 }
 
+/// Privilege order used where two roles compete for one membership (account merge): a smaller
+/// value is the higher role. `BillingAdmin` sits outside the hierarchy, so it is ranked below
+/// `OrgAdmin` and above every team-level role to keep it from losing to a lower row.
+pub fn role_rank(role: Role) -> u8 {
+    match role {
+        Role::PlatformAdmin => 0,
+        Role::PlatformViewer => 1,
+        Role::OrgAdmin => 2,
+        Role::BillingAdmin => 3,
+        Role::TeamAdmin => 4,
+        Role::ProjectAdmin => 5,
+        Role::Member => 6,
+        Role::Viewer => 7,
+    }
+}
+
 /// Position in `PlatformAdmin > OrgAdmin > TeamAdmin > ProjectAdmin > Member > Viewer`
 /// (0 is highest); the platform-only roles sit outside the hierarchy.
 fn hierarchy_rank(role: Role) -> Option<u8> {

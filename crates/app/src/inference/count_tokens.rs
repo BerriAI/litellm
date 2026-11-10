@@ -456,6 +456,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
             span: &span,
             attempt_index: 0,
             session_id: None,
+            client_headers: inbound.client_headers(),
         })
         .await
         .map_err(AppError::Upstream)

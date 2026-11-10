@@ -1,5 +1,6 @@
 mod attached;
 mod audio;
+mod bridged;
 mod continuation;
 mod controls;
 mod count_tokens;

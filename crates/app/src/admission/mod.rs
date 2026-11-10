@@ -52,6 +52,7 @@ use litellm_domain::billing::{
 use litellm_domain::cost::bound::{Unboundable, UpperBound, output_cap};
 use litellm_domain::error::DomainError;
 use litellm_domain::ids::{DeploymentId, InstanceId, ModelGroupId, OperationId, TagId};
+use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::{LimitScope, RateLimits, ScopeKind, TpmBasis};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::ratelimit::{InputTokens, RetryAfter, reserved_tokens};
@@ -74,6 +75,7 @@ use crate::auth::{KeyAdmission, Principal};
 use crate::billing::{LeaseKeeper, LeaseKeeperHandle, lease_renewal, to_port_batch};
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::end_users::{EndUserCache, EndUserResolution, effective_policy};
+use crate::license::{RuntimeDecision, RuntimeGate};
 use backlog::{BacklogBlocked, BacklogGuard};
 use degrade::{DegradedAlarm, LocalLimiter};
 
@@ -601,6 +603,8 @@ pub struct AdmissionParts<B, L, E: EndUserRepo, C, G> {
     pub snapshot: SnapshotHandle,
     pub clock: C,
     pub ids: G,
+    /// The license gate of the request path; an unlicensed `priority_reservation` is skipped.
+    pub gate: Arc<dyn RuntimeGate>,
 }
 
 /// Where a request's limits were counted.
@@ -974,6 +978,7 @@ pub struct AdmissionService<
     snapshot: SnapshotHandle,
     clock: C,
     ids: G,
+    gate: Arc<dyn RuntimeGate>,
     cfg: AdmissionConfig,
     alarm: DegradedAlarm,
 }
@@ -997,6 +1002,7 @@ where
             snapshot: parts.snapshot,
             clock: parts.clock,
             ids: parts.ids,
+            gate: parts.gate,
             cfg,
             alarm: DegradedAlarm::default(),
         }
@@ -1110,7 +1116,7 @@ where
         }
         let token = self.ids.ulid().to_string();
         let priority = if shape.billable {
-            priority_scope(&plan, team, &p.key_admission, &group)?
+            priority_scope(&plan, team, &p.key_admission, &group, self.gate.as_ref())?
         } else {
             None
         };
@@ -1793,16 +1799,22 @@ fn check_ptu(
 /// The group's priority-share scope (D14): counted under the effective class — the team's class,
 /// else the key's, lowered (never raised) by the requested class among the group's classes; a
 /// class without a share is the default class — and enforced once the group is saturated;
-/// `None` when the group's capacity is unknown in both dimensions.
+/// `None` when the group's capacity is unknown in both dimensions, and while `priority_reservation`
+/// is not licensed (D-P4): the group then runs on the fair share, with one counted alert per hour.
 fn priority_scope(
     plan: &CallPlan,
     team: &TeamRow,
     key: &KeyAdmission,
     group: &Group<'_>,
+    gate: &dyn RuntimeGate,
 ) -> Result<Option<ScopeRequest>, AdmissionFailure> {
     let capacity_rpm = group_capacity(&group.deployments, CapacityDim::Rpm);
     let capacity_tpm = group_capacity(&group.deployments, CapacityDim::Tpm);
     if capacity_rpm.is_none() && capacity_tpm.is_none() {
+        return Ok(None);
+    }
+    let scope_key = format!("model_group:{}", plan.served_group);
+    if gate.runtime(FeatureId::PriorityReservation, &scope_key) != RuntimeDecision::Allowed {
         return Ok(None);
     }
     let admission = group.admission.cloned().unwrap_or_default();

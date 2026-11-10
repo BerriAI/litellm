@@ -26,8 +26,6 @@ use litellm_ports::provider::{
 use litellm_protocol::skills;
 use url::Url;
 
-pub const ANTHROPIC: &str = "anthropic";
-
 const VERSION_HEADER: &str = "anthropic-version";
 const VERSION_PARAM: &str = "anthropic_version";
 const DEFAULT_VERSION: &str = "2023-06-01";
@@ -37,7 +35,7 @@ const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 const PROVEN_ZERO: [u16; 5] = [400, 401, 403, 404, 429];
 
 #[derive(Clone)]
-pub struct AnthropicDeps {
+pub struct SkillsDeps {
     pub http: HttpClients,
     /// The URL policy of gateway-wide deployments.
     pub global_policy: UrlPolicy,
@@ -46,11 +44,11 @@ pub struct AnthropicDeps {
 }
 
 pub struct SkillsAdapter {
-    deps: AnthropicDeps,
+    deps: SkillsDeps,
 }
 
 impl SkillsAdapter {
-    pub fn new(deps: AnthropicDeps) -> SkillsAdapter {
+    pub fn new(deps: SkillsDeps) -> SkillsAdapter {
         SkillsAdapter { deps }
     }
 
@@ -175,7 +173,7 @@ impl Attempt<'_> {
 
 impl Provider for SkillsAdapter {
     fn id(&self) -> ProviderId {
-        ProviderId(ANTHROPIC.to_owned())
+        ProviderId(crate::PROVIDER_ID.to_owned())
     }
 
     fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {

@@ -24,7 +24,9 @@ use litellm_domain::usage::Usage;
 use litellm_ports::billing::OperationKey;
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::plugin::{CallContextView, PrincipalSummary, ResponseView};
-use litellm_ports::provider::{DeploymentView, FrozenRequest, ProviderId, upstream_model_of};
+use litellm_ports::provider::{
+    ClientHeaders, DeploymentView, FrozenRequest, ProviderId, upstream_model_of,
+};
 use litellm_ports::telemetry::{RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -77,6 +79,7 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) principal: Arc<Principal>,
     pub(super) request_id: RequestId,
     pub(super) controls: RequestControls,
+    pub(super) client_headers: ClientHeaders,
     pub(super) policy: CallPolicy,
     pub(super) requested: ResolvedModel,
     pub(super) requested_name: String,
@@ -287,7 +290,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         };
         let (frozen, row) = self
             .freeze(
-                (inbound.request_id, &inbound.cancel),
+                (
+                    inbound.request_id,
+                    &inbound.cancel,
+                    inbound.client_headers(),
+                ),
                 started,
                 principal,
                 source,
@@ -338,7 +345,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// request and its bound (§4.2, §8.4).
     pub(super) async fn freeze(
         &self,
-        origin: (RequestId, &CancellationToken),
+        origin: (RequestId, &CancellationToken, ClientHeaders),
         started: Instant,
         principal: Arc<Principal>,
         source: Source<E::Req>,
@@ -416,6 +423,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             attached,
             spent: Arc::default(),
             meta,
+            client_headers: origin.2,
             request_id: origin.0,
             identities: identities::<E>(&req, &controls),
             routing: RoutingControls {

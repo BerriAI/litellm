@@ -526,6 +526,7 @@ pub(super) fn upload_call<'a, F>(call: Call<'a, Staged<F>>) -> Call<'a, Upload<F
         span: call.span,
         attempt_index: call.attempt_index,
         session_id: call.session_id,
+        client_headers: call.client_headers,
     }
 }
 

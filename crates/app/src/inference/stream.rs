@@ -686,6 +686,8 @@ struct Run<E: CallEndpoint> {
     emitted: Emitted,
     /// The id and creation time the client's stream opened with.
     identity: Option<Identity>,
+    /// Whether a chunk with the stream's usage has gone to the client.
+    usage_seen: bool,
     /// How this attempt's chunks join the client's stream; none for the first attempt.
     join: Option<Join>,
     /// What the attempts before this one were settled at.
@@ -725,6 +727,7 @@ impl<E: CallEndpoint> Run<E> {
         if self.identity.is_none() {
             self.identity = E::identity(chunk);
         }
+        self.usage_seen |= E::carries_usage(chunk);
         if let Some(text) = E::answer_text(chunk) {
             self.emitted.text.push_str(text);
         }
@@ -888,6 +891,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             ttft,
             emitted: Emitted::default(),
             identity: None,
+            usage_seen: false,
             join: None,
             carried: Carried::default(),
             continuations: 0,
@@ -954,6 +958,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     if let Some(end) = self.drain_seam(run, &mut due).await {
                         return end;
                     }
+                    if let Some(end) = self.close_with_usage(run, &mut due).await {
+                        return end;
+                    }
                     return match run.f.chain.await_during().await {
                         Ok(()) => End::Upstream,
                         Err(rejection) => End::Cut(Cut::Stopped(plugin_error(rejection))),
@@ -979,6 +986,22 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             joined.extend(E::join(chunk, join));
         }
         joined
+    }
+
+    /// Sends the closing usage chunk to a client that asked for usage when the upstream reported it
+    /// out of band, with the figure the ledger settles on; `Some` when the stream can go no further.
+    async fn close_with_usage(
+        &self,
+        run: &mut Run<E>,
+        due: &mut Option<tokio::time::Instant>,
+    ) -> Option<End> {
+        if !run.f.client_usage || run.usage_seen {
+            return None;
+        }
+        let usage = run.feed.usage.as_ref()?;
+        let chunk = E::usage_chunk(run.identity.as_ref(), usage)?;
+        let chunks = self.stitched(run, vec![chunk]);
+        self.forward(run, chunks, due).await
     }
 
     /// Sends the text a finished continuation still held; `Some` when the stream can go no further.

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.user_id FROM scim_group_members m\n           JOIN users u ON u.id = m.user_id AND u.managed_by_provider_id = $2\n                       AND u.deleted_at IS NULL\n          WHERE m.group_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2307461ed1bd032b85ffe903d1732e2f3391edec92d0ebdac74945ad8270857b"
+}

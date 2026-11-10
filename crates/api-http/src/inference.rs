@@ -71,6 +71,15 @@ const WITHHELD: [&str; 9] = [
     TRACESTATE,
 ];
 
+/// The request headers the authentication methods read besides the credentials: those a trusted
+/// proxy sets to identify the caller, and those the custom authentication webhook may receive.
+/// Both come from the identity providers' configuration, which changes while the gateway runs.
+pub trait AuthHeaderNames: Send + Sync {
+    fn identity(&self) -> Vec<String>;
+
+    fn webhook(&self) -> Vec<String>;
+}
+
 /// What the HTTP edge needs besides the pipeline's services.
 pub struct Edge {
     pub models: Arc<dyn ModelListing>,
@@ -78,8 +87,8 @@ pub struct Edge {
     pub shared_status: Arc<SharedStatus>,
     pub drain: Arc<DrainState>,
     pub trusted_proxies: TrustedProxies,
-    /// Headers a trusted proxy may set to identify the caller (`[server.trusted_proxies]`).
-    pub identity_header_names: Vec<String>,
+    /// The headers the authentication methods read besides the credentials.
+    pub auth_headers: Arc<dyn AuthHeaderNames>,
     /// Largest accepted request body (32 MiB by default).
     pub max_body_bytes: usize,
     /// Longest a request body may stay silent before the read is abandoned (408).
@@ -140,7 +149,8 @@ impl<A: ApiAuthentication + 'static> Http<A> {
             peer,
             &self.edge.trusted_proxies,
             route,
-            &self.edge.identity_header_names,
+            &self.edge.auth_headers.identity(),
+            &self.edge.auth_headers.webhook(),
         ))
     }
 }
@@ -619,6 +629,12 @@ fn with_path_binding(raw: Bytes, binding: &PathBinding) -> Result<Bytes, AppErro
         .map_err(|_| AppError::Internal("request encoding"))
 }
 
+pub(crate) fn api_version(parts: &Parts) -> Option<String> {
+    url::form_urlencoded::parse(parts.uri.query()?.as_bytes())
+        .find(|(name, _)| name == "api-version")
+        .map(|(_, value)| value.into_owned())
+}
+
 fn forwarded(headers: &HeaderMap, ids: &ClientIds) -> Vec<(String, String)> {
     let trace = [
         (TRACEPARENT, ids.traceparent.as_ref()),
@@ -696,6 +712,7 @@ async fn arrive<A: ApiAuthentication + 'static>(
             creds: Some(creds),
             ctx,
             headers: forwarded(&parts.headers, &entry.ids),
+            api_version: api_version(parts),
             body: raw,
             request_id: entry.request_id,
             cancel,

@@ -4,14 +4,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use http::HeaderMap;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_ports::provider::{Protocol, ProtocolSet};
 use litellm_protocol::chat::{self, Content, ContentPart};
 use litellm_protocol::{Extra, Nullable};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::{
     CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamRequest, chat_mut, content_of,
-    is_falsy_content, set_content,
+    context_window_class, is_falsy_content, set_content,
 };
 
 const ID: &str = "mistral";
@@ -71,6 +73,34 @@ impl CompatQuirks for Mistral {
             report.rewritten.push("messages");
         }
         Ok(report)
+    }
+
+    fn classify_error(
+        &self,
+        _cx: &QuirkCx<'_>,
+        status: u16,
+        _headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<UpstreamErrorClass> {
+        context_window_class(status, body)
+    }
+
+    fn rewrites_raw(&self, cx: &QuirkCx<'_>) -> bool {
+        cx.protocol == Protocol::Chat
+    }
+
+    fn rewrite_raw(&self, _cx: &QuirkCx<'_>, body: &mut Value) -> Result<(), QuirkError> {
+        let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) else {
+            return Ok(());
+        };
+        for choice in choices {
+            for key in ["message", "delta"] {
+                if let Some(message) = choice.get_mut(key).and_then(Value::as_object_mut) {
+                    fold_content_parts(message)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -257,4 +287,53 @@ fn drop_empty_messages(messages: &mut Vec<chat::Message>) -> Result<bool, QuirkE
         }
     }
     Ok(dropped || filled)
+}
+
+fn raw_error(reason: &str) -> QuirkError {
+    QuirkError {
+        quirk: ID,
+        reason: reason.to_owned(),
+    }
+}
+
+/// The text of a `{"type": "text", "text": ...}` item.
+fn text_of(item: &Value) -> Result<&str, QuirkError> {
+    match (item.get("type").and_then(Value::as_str), item.get("text")) {
+        (Some("text"), Some(Value::String(text))) => Ok(text),
+        _ => Err(raw_error("a text item is not `{type: text, text: string}`")),
+    }
+}
+
+/// A message whose `content` is a list of parts (Magistral) gets its text parts joined into the
+/// content string and its thinking parts into `reasoning_content`. Any other part type, or a part
+/// of the wrong shape, is refused.
+fn fold_content_parts(message: &mut Map<String, Value>) -> Result<(), QuirkError> {
+    let Some(Value::Array(parts)) = message.get("content") else {
+        return Ok(());
+    };
+    let (mut text, mut thinking) = (String::new(), String::new());
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => text.push_str(text_of(part)?),
+            Some("thinking") => {
+                let Some(Value::Array(items)) = part.get("thinking") else {
+                    return Err(raw_error("a thinking part has no list of text items"));
+                };
+                for item in items {
+                    thinking.push_str(text_of(item)?);
+                }
+            }
+            _ => return Err(raw_error("a content part is neither text nor thinking")),
+        }
+    }
+    message.insert("content".to_owned(), Value::String(text));
+    if thinking.is_empty() {
+        return Ok(());
+    }
+    let joined = match message.get("reasoning_content") {
+        Some(Value::String(own)) => format!("{own}{thinking}"),
+        _ => thinking,
+    };
+    message.insert("reasoning_content".to_owned(), Value::String(joined));
+    Ok(())
 }

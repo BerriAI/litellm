@@ -9,7 +9,7 @@ use litellm_ports::provider::{
 };
 use litellm_protocol::evals::{self, RunPhase};
 
-use crate::adapter::{Ctx, OpenAiAdapter, Spec, created, nested_ref, split_ref};
+use crate::families::{Ctx, OpenAiFamilies, Spec, created, nested_ref, split_ref};
 use crate::usage::eval_run;
 
 const EVALS: &str = "evals";
@@ -24,7 +24,7 @@ fn phase(run: evals::EvalRun) -> JobPoll<evals::EvalRun> {
     }
 }
 
-impl EvalsProvider for OpenAiAdapter {
+impl EvalsProvider for OpenAiFamilies {
     fn create_on<'a>(
         &'a self,
         call: Call<'a, evals::CreateRequest>,

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO scim_groups (id, provider_id, display_name) VALUES ($1, $2, 'eng')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0158fca9d46a743eeaf67eb09a12597713fc7249ffe783afe108081adc296daa"
+}

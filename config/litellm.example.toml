@@ -380,3 +380,19 @@ total_timeout = "1h"
 # audio_transcription, audio_translation, image_edit, image_variation, ocr, rag_ingest, videos,
 # container_files, vector_store_files, passthrough.
 # files_create = 536870912
+
+[bridge]
+# Thinking tokens of the reasoning effort tiers [minimal, low, medium, high, xhigh], used when a
+# Messages or Responses call goes to a chat deployment. Positive and non-decreasing. Without this
+# key the reference gateway's tiers apply.
+# effort_budgets = [1024, 1024, 2048, 4096, 8192]
+
+# [bridge.models]
+# Tiers of one upstream model id, instead of effort_budgets.
+# "some-model-id" = [2048, 2048, 4096, 8192, 16384]
+
+[tokenizers]
+# Directory of the pinned Hugging Face tokenizer.json files, one `<name>/tokenizer.json` each
+# (see infra-tokenizer HF_TOKENIZERS for the names and SHA-256 pins). A file that is missing or
+# does not match its pin is logged at ERROR and that tokenizer is not served.
+# dir = "/var/lib/litellm/tokenizers"

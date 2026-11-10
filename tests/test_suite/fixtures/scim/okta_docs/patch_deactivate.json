@@ -1,0 +1,10 @@
+{
+  "source": "Okta SCIM 2.0 documentation, deactivate user",
+  "resource": "user",
+  "current": {"userName": "isaac.brock@example.com", "externalId": null, "displayName": "Isaac Brock", "active": true},
+  "patch": {
+    "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+    "Operations": [{"op": "replace", "value": {"active": false}}]
+  },
+  "expect": {"active": false}
+}

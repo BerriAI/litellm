@@ -16,6 +16,7 @@ mod policy;
 pub mod record;
 mod resolver;
 mod stream;
+mod txt;
 pub mod ws;
 
 pub use client::{
@@ -26,3 +27,4 @@ pub use documents::HttpDocumentFetcher;
 pub use error::{HttpError, PolicyViolation};
 pub use policy::UrlPolicy;
 pub use resolver::{Lookup, NameResolver, SystemResolver};
+pub use txt::TxtResolver;

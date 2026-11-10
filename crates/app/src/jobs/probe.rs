@@ -51,9 +51,9 @@ use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::health::{HealthKey, HealthReport, HealthStore, ProbeResult};
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::provider::{
-    Call, ChatProvider, DeploymentView, EmbeddingsProvider, FrozenBody, FrozenRequest, Outcome,
-    ProviderId, ProviderPorts, ProviderRegistry, ResolvedCredentials, UpstreamError,
-    upstream_model_of,
+    Call, ChatProvider, ClientHeaders, DeploymentView, EmbeddingsProvider, FrozenBody,
+    FrozenRequest, Outcome, ProviderId, ProviderPorts, ProviderRegistry, ResolvedCredentials,
+    UpstreamError, upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings};
 use serde_json::json;
@@ -257,6 +257,7 @@ impl<'a> CallCx<'a> {
             span: self.span,
             attempt_index: 0,
             session_id: None,
+            client_headers: ClientHeaders::default(),
         }
     }
 }

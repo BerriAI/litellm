@@ -701,6 +701,7 @@ impl<P: ?Sized> Upstream<P> {
             span: &self.span,
             attempt_index: 0,
             session_id: None,
+            client_headers: litellm_ports::provider::ClientHeaders::default(),
         }
     }
 }

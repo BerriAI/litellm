@@ -4,17 +4,27 @@
 //! text. Chat takes function tools only (others are dropped). The Anthropic-shaped endpoint refuses
 //! the explicit custom-tool discriminator `type: "custom"`.
 
+use std::collections::BTreeMap;
+
+use http::HeaderMap;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_ports::provider::{FrozenBody, Protocol, ProtocolSet};
 use litellm_protocol::chat::{self, Content, ContentPart, MediaUrl, ToolChoice};
 use litellm_protocol::messages;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use super::{
-    CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamRequest, content_of, part_type,
-    set_content,
+    CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamRequest, UsageExtras, content_of,
+    context_window_class, part_type, set_content,
 };
 
 const ID: &str = "deepseek";
+/// The cache counters of the usage object and the meters they set, `hit + miss = prompt_tokens`.
+const CACHE_METERS: [(&str, &str); 2] = [
+    ("prompt_cache_hit_tokens", "cache_read"),
+    ("prompt_cache_miss_tokens", "input_uncached"),
+];
 const EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 const PSF: &str = "provider_specific_fields";
 /// The shortest `reasoning_content` the API accepts for a turn whose reasoning was not kept.
@@ -64,6 +74,43 @@ impl CompatQuirks for DeepSeek {
             report.rewritten.push("messages");
         }
         Ok(report)
+    }
+
+    fn classify_error(
+        &self,
+        _cx: &QuirkCx<'_>,
+        status: u16,
+        _headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<UpstreamErrorClass> {
+        context_window_class(status, body)
+    }
+
+    fn usage_extras(&self, raw: &RawValue) -> Result<UsageExtras, QuirkError> {
+        let fields: BTreeMap<String, Value> =
+            serde_json::from_str(raw.get()).map_err(|_| QuirkError {
+                quirk: ID,
+                reason: "the usage is not an object".to_owned(),
+            })?;
+        let counts = CACHE_METERS
+            .iter()
+            .map(|(field, meter)| {
+                fields
+                    .get(*field)
+                    .map(|value| {
+                        value
+                            .as_u64()
+                            .map(|count| ((*meter).to_owned(), count))
+                            .ok_or_else(|| QuirkError {
+                                quirk: ID,
+                                reason: format!("`{field}` is not a token count"),
+                            })
+                    })
+                    .transpose()
+            })
+            .collect::<Result<Option<_>, _>>()?
+            .unwrap_or_default();
+        Ok(UsageExtras { counts })
     }
 }
 

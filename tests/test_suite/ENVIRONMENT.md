@@ -27,6 +27,13 @@ entry point: `cargo test --profile release-fast --test test_suite`.
 | `LITELLM_TEST_PG_FAILOVER_CMD` | P2 live: command that triggers the PostgreSQL failover/restart for that disposable instance. |
 | `LITELLM_TEST_REDIS_FAILOVER_CMD` | P2 live: command that triggers the Redis primary switch of a disposable Redis (never the shared one). |
 | `LITELLM_BENCH_*` | P2 live (Task 9, 11): benchmark driver parameters (`billing_probe`, `bench_hot_account`); see each task. |
+| `LITELLM_TEST_PKCS11_MODULE` | P6 live (Task 11): path of the PKCS#11 module (for example `libsofthsm2.so`). |
+| `LITELLM_TEST_PKCS11_TOKEN_LABEL` | P6 live: label of the token holding the Ed25519 test key. |
+| `LITELLM_TEST_PKCS11_PIN` | P6 live: user PIN of that token. |
+| `LITELLM_TEST_PKCS11_KEY_LABEL` | P6 live: `CKA_LABEL` of the Ed25519 key pair (non-extractable, sensitive private key). |
+| `LITELLM_TEST_KEYCLOAK_URL` | P6 live (Task 1, 20, 21, 23, 28, 30): base URL of a locally running Keycloak 26.x (JDK 21), for example `http://127.0.0.1:8180`. Used by `keycloak::KeycloakAdmin`. |
+| `LITELLM_TEST_KEYCLOAK_ADMIN_USER` | P6 live: administrator of the `master` realm (admin REST, `admin-cli` password grant). |
+| `LITELLM_TEST_KEYCLOAK_ADMIN_PASSWORD` | P6 live: password of that administrator. Never printed or logged. |
 
 Missing PG or Redis variables fail the test. Missing live (cloud credential) variables skip the
 test in `local` mode and fail it in `release`/`record` mode.
@@ -107,6 +114,22 @@ test's Redis key prefix and a free loopback port; it is killed and reaped when i
   `with_default`: it pins a process-wide dispatcher so a callsite first hit on another test
   thread cannot cache `never` interest and drop the capture's events.
 
+## Keycloak realm and browser rules (P6)
+
+- `KeycloakAdmin::connect(case)` returns `None` and records `case` in `skipped.tsv` when the three
+  Keycloak variables are missing in `local` mode; in `release`/`record` mode it fails.
+- Every case works in its own realm `lgwtest-<workspace tag>-<case>` (case lowercased, every
+  character outside `[a-z0-9]` replaced by `-`) and ends with an explicit `Realm::delete().await`.
+  A `Realm` dropped undeleted only logs a WARN with the realm name left behind. Only realms with
+  that prefix are ever created or deleted; the `master` realm is only read for the admin token.
+- Keycloak is reached only on loopback (`127.0.0.0/8`, `::1`); `UrlPolicy` refuses every other
+  internal address.
+- `browser::Browser` follows redirects by hand (at most 10 hops), keeps cookies per host and can
+  reach only the networks passed to `Browser::new`. Pages and downloads are untrusted data and are
+  capped at 4 MiB.
+- License test keys (`fixtures/license/test_keys.toml`) are test-only and public. They are never
+  referenced from `crates/` or `xtask/` and `TrustedKeys::embedded()` must not contain them
+  (`harness::test_keys_sign_and_verify`, `xtask license-keys --check`).
 ## Ollama (plan Task 32, E-LIVE-1)
 
 The `*_live` cases of `infra_providers::ollama` and `e2e::ollama` run against a real Ollama named
@@ -120,3 +143,11 @@ them, `LITELLM_TEST_MODE=local` skips the case and records it in `skipped.tsv`; 
 exception): its replies are written by the tests, to drive the adapter's mapping and bounds, the
 pipeline's settlement and the process's drain through a real socket. It claims nothing about the
 bytes a real Ollama sends.
+
+## Pinned Hugging Face tokenizers (plan P5 Task 6)
+
+`infra_tokenizer::p5_hf` reads `gpt2/tokenizer.json` from the directory named by
+`LITELLM_TEST_HF_TOKENIZER_DIR`. The file is not in the tree: download it from the pinned URL in
+`fixtures/tokenizer/hf/gpt2/SOURCE.md` into a new empty directory outside the tree and check the
+SHA-256 recorded there. Without the variable, `LITELLM_TEST_MODE=local` skips the cases and records
+them in `skipped.tsv`, `release` and `record` fail them.

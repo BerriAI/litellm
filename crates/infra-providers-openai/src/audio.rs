@@ -13,7 +13,7 @@ use litellm_protocol::audio;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::adapter::{Ctx, MAX_UPLOAD_BYTES, OpenAiAdapter, Spec};
+use crate::families::{Ctx, MAX_UPLOAD_BYTES, OpenAiFamilies, Spec};
 use crate::usage;
 use litellm_infra_providers_core::events::Parsed;
 
@@ -55,7 +55,7 @@ fn speech_event(data: &str) -> Result<Parsed<Bytes>, UpstreamError> {
     })
 }
 
-impl AudioProvider for OpenAiAdapter {
+impl AudioProvider for OpenAiFamilies {
     fn transcribe<'a>(
         &'a self,
         call: Call<'a, Upload<audio::TranscriptionRequest>>,

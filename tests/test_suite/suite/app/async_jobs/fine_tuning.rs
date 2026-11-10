@@ -196,7 +196,7 @@ async fn tune_world(case: &str, priced: bool) -> Tune {
     let w = world_limited(case, hard("100"), None).await;
     if priced {
         w.rig
-            .swap_catalog_with(UPSTREAM_MODEL, PRICE_FIELD, json!(0.00001))
+            .publish_price_override(UPSTREAM_MODEL, PRICE_FIELD, json!(0.00001))
             .await;
     }
     let stub = StubTuning::new();

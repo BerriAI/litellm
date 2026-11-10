@@ -94,9 +94,20 @@ fn deps(quirks: &'static QuirkRegistry) -> CompatDeps {
     }
 }
 
+const TOKENIZERS: [&str; 2] = litellm_infra_providers_openai::adapter::TOKENIZERS;
+static NATIVE_QUIRKS: &QuirkRegistry = &litellm_infra_providers_openai::QUIRKS;
+
+fn registry_of(id: &str) -> &'static QuirkRegistry {
+    if builtin_registry().contains_key(id) {
+        builtin_registry()
+    } else {
+        NATIVE_QUIRKS
+    }
+}
+
 fn builtins() -> &'static SpecSet {
     static SET: OnceLock<SpecSet> = OnceLock::new();
-    SET.get_or_init(|| SpecSet::builtin(&[]).unwrap())
+    SET.get_or_init(|| SpecSet::builtin(&TOKENIZERS, NATIVE_QUIRKS).unwrap())
 }
 
 fn builtin(id: &str) -> Arc<ValidatedSpec> {
@@ -183,6 +194,7 @@ fn call<'a, R>(
         span,
         attempt_index: 0,
         session_id: None,
+        client_headers: litellm_ports::provider::ClientHeaders::default(),
     }
 }
 
@@ -299,7 +311,7 @@ async fn refused(id: &str, model: &str, body: Body) -> UpstreamError {
 
 #[test]
 fn builtin_specs_validate() {
-    let set = SpecSet::builtin(&[]).unwrap();
+    let set = builtins();
     let ids: BTreeSet<&str> = set.iter().map(|s| s.spec().id.as_str()).collect();
     assert_eq!(ids, BTreeSet::from(IDS));
     assert_eq!(builtin_registry().len(), IDS.len());
@@ -312,16 +324,16 @@ fn builtin_specs_validate() {
         let again = validate(
             ProviderSpec::from_toml(text).unwrap(),
             &KnownIds::default(),
-            &[],
-            builtin_registry(),
+            &TOKENIZERS,
+            registry_of(id),
         )
         .unwrap();
         assert_eq!(again.hash(), spec.hash(), "{id}: the hash is stable");
         let reparsed = validate(
             ProviderSpec::from_toml(&canonical).unwrap(),
             &KnownIds::default(),
-            &[],
-            builtin_registry(),
+            &TOKENIZERS,
+            registry_of(id),
         )
         .unwrap();
         assert_eq!(
@@ -329,10 +341,10 @@ fn builtin_specs_validate() {
             spec.hash(),
             "{id}: the canonical text hashes the same"
         );
-        assert!(!spec.unboundable(), "{id}");
+        assert!(IDS.contains(id) <= !spec.unboundable(), "{id}");
     }
     let stored = set.stored();
-    assert_eq!(stored.len(), IDS.len());
+    assert_eq!(stored.len(), BUILTIN_SPECS.len());
     for row in &stored {
         assert_eq!(row.spec_hash, set.get(&row.spec_id).unwrap().hash());
     }
@@ -961,11 +973,11 @@ async fn groq_quirk_response_format_tool() {
     assert!(request.body.get("response_format").is_none());
     assert_eq!(
         request.body["tools"],
-        json!([{"type": "function", "function": {"name": "json_tool_call", "parameters": schema}}])
+        json!([{"type": "function", "function": {"name": "litellm_json_response", "parameters": schema}}])
     );
     assert_eq!(
         request.body["tool_choice"],
-        json!({"type": "function", "function": {"name": "json_tool_call"}})
+        json!({"type": "function", "function": {"name": "litellm_json_response"}})
     );
     let native = sent("groq", "openai/gpt-oss-120b", body()).await;
     assert_eq!(native.body["response_format"], format);
@@ -1484,7 +1496,7 @@ async fn fireworks_quirk_response_format_beside_tools() {
     assert!(request.body.get("response_format").is_none());
     assert_eq!(
         request.body["tools"],
-        json!([function, {"type": "function", "function": {"name": "json_tool_call", "parameters": schema}}])
+        json!([function, {"type": "function", "function": {"name": "litellm_json_response", "parameters": schema}}])
     );
     assert!(
         request.body.get("tool_choice").is_none(),
@@ -2188,4 +2200,42 @@ async fn a_responses_stream_needs_a_terminal_event() {
         json!({"type": "response.completed", "response": {"id": "r", "status": "completed"}}),
     ));
     assert!(cut_error(&responses_stream(completed).await).is_none());
+}
+
+#[test]
+fn bound_prices_the_highest_tier_the_request_may_resolve_to() {
+    // `writer.palmyra-vision-7b` carries distinct flex and priority rates in the embedded catalog
+    // (checked 2026-11-09); only the order of the bounds is asserted, never an amount.
+    let adapter = adapter("mistral");
+    let model = "writer.palmyra-vision-7b";
+    let row = row(
+        "mistral",
+        "https://api.mistral.ai",
+        model,
+        DeploymentParams::default(),
+    );
+    let base = base_of(&row);
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let bound = |tier: Option<&str>| {
+        let mut body = json!({"model": model, "messages": [], "max_tokens": 40});
+        if let Some(tier) = tier {
+            body["service_tier"] = json!(tier);
+        }
+        let chat: chat::Request = serde_json::from_value(body).unwrap();
+        adapter
+            .bound(&view, &frozen(FrozenBody::Chat(chat)), &price_version())
+            .unwrap()
+            .amount
+    };
+    let standard = bound(None);
+    let priority = bound(Some("priority"));
+    assert!(priority > standard);
+    assert_eq!(bound(Some("auto")), priority);
+    assert_eq!(bound(Some("fast")), priority);
+    assert!(bound(Some("flex")) < standard);
 }

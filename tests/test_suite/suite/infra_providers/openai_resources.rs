@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::DeploymentParams;
 use litellm_domain::usage::ServiceTier;
-use litellm_infra_providers_openai::{Flavor, OpenAiAdapter};
+use litellm_infra_providers_openai::{Flavor, OpenAiFamilies};
 use litellm_ports::passthrough::{FaultKind, UpstreamFault};
 use litellm_ports::provider::{
     BatchesProvider, CancelAck, DeleteOutcome, FilesProvider, FineTuningProvider, JobPoll,
@@ -25,7 +25,7 @@ use super::wire::{SECRET, ScriptedDialer, Target, bearer, call, header, openai_a
 struct Rig {
     server: RecordingServer,
     target: Target,
-    adapter: OpenAiAdapter,
+    adapter: OpenAiFamilies,
     creds: ResolvedCredentials,
 }
 

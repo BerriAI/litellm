@@ -346,9 +346,9 @@ fn with_edited_spec(specs: &[StoredSpec], id: &str, from: &str, to: &str) -> Vec
 async fn catalog_activation_pins_specs() {
     bounded(async {
         let h = harness("catalog_pins_specs", 2).await;
-        let builtin = SpecSet::builtin(&[]).unwrap();
+        let builtin = SpecSet::builtin(&litellm_infra_providers_openai::adapter::TOKENIZERS, &litellm_infra_providers_openai::QUIRKS).unwrap();
         let specs = builtin.stored();
-        assert_eq!(specs.len(), 6);
+        assert_eq!(specs.len(), litellm_infra_providers_compat::BUILTIN_SPECS.len());
 
         let first = h.upsert_pinned(EMBEDDED_PRICE_CATALOG, &specs).await;
         assert!(first.activated);
@@ -356,7 +356,13 @@ async fn catalog_activation_pins_specs() {
         assert_eq!(pinned, specs);
         for spec in &pinned {
             let parsed = ProviderSpec::from_toml(&spec.content).unwrap();
-            let valid = validate(parsed, &KnownIds::default(), &[], builtin_registry()).unwrap();
+            let registry = if builtin_registry().contains_key(spec.spec_id.as_str()) {
+                builtin_registry()
+            } else {
+                &litellm_infra_providers_openai::QUIRKS
+            };
+            let tokenizers = litellm_infra_providers_openai::adapter::TOKENIZERS;
+            let valid = validate(parsed, &KnownIds::default(), &tokenizers, registry).unwrap();
             assert_eq!(spec.spec_hash, valid.hash(), "{}", spec.spec_id);
             assert_eq!(spec.spec_hash, builtin.get(&spec.spec_id).unwrap().hash());
         }

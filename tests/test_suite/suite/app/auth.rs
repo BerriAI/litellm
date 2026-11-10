@@ -18,11 +18,12 @@ use litellm_domain::authz::{
     Action, AdminResource, Caller, Decision, KeyScope, Role, RoleGrant, RoleScope, Target,
     authorize,
 };
-use litellm_domain::ids::{EventId, OrgId, UserId};
+use litellm_domain::ids::{ApiKeyId, EventId, OrgId, ServiceAccountId, UserId};
 use litellm_domain::keys::KeyHash;
 use litellm_domain::limits::{Budget, BudgetPeriod, LimitPolicy, LimitScope, ScopeKind};
 use litellm_domain::money::Money;
 use litellm_domain::state::api_key::ApiKeyEvent;
+use litellm_infra_identity::Argon2Hasher;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::to_uuid;
@@ -30,7 +31,9 @@ use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_infra_postgres::revision::{bump, read_all};
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisLimiter, RedisMode};
-use litellm_ports::auth::{AuthRepoError, PrincipalRecord, PrincipalRepo};
+use litellm_ports::auth::{
+    AuthRepoError, ExternalServiceAccount, ExternalUser, PrincipalRecord, PrincipalRepo,
+};
 use litellm_ports::clock::Clock;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::keys::{Issued, KeyRepo};
@@ -54,6 +57,14 @@ use crate::support::bounded;
 const DEADLINE: Duration = Duration::from_secs(120);
 /// 37 characters, not shaped like a virtual key.
 const MASTER: &str = "master-break-glass-test-key-000000001";
+/// The initial password of the bootstrapped administrator.
+const ADMIN_PASSWORD: &str = "initial-admin-password";
+/// A stored hash for tests that call the repository directly.
+const PASSWORD_HASH: &str = litellm_domain::identity::password::DUMMY_PHC;
+
+fn admin_password() -> SecretValue {
+    SecretValue::new(ADMIN_PASSWORD)
+}
 
 /// The real repository, counting `by_hash` round trips (the lookups that reach PostgreSQL).
 #[derive(Clone)]
@@ -68,6 +79,21 @@ impl PrincipalRepo for CountingRepo {
         self.inner.by_hash(h).await
     }
 
+    async fn by_key_id(&self, id: ApiKeyId) -> Result<Option<PrincipalRecord>, AuthRepoError> {
+        self.inner.by_key_id(id).await
+    }
+
+    async fn external_user(&self, id: UserId) -> Result<Option<ExternalUser>, AuthRepoError> {
+        self.inner.external_user(id).await
+    }
+
+    async fn external_service_account(
+        &self,
+        id: ServiceAccountId,
+    ) -> Result<Option<ExternalServiceAccount>, AuthRepoError> {
+        self.inner.external_service_account(id).await
+    }
+
     async fn bootstrap_state(&self) -> Result<BootstrapState, AuthRepoError> {
         self.inner.bootstrap_state().await
     }
@@ -77,11 +103,19 @@ impl PrincipalRepo for CountingRepo {
         audit: &AuditEntry,
         user: UserId,
         email: &str,
+        password_hash: &str,
         platform_org: OrgId,
         platform_team: litellm_domain::ids::TeamId,
     ) -> Result<(), AuthRepoError> {
         self.inner
-            .bootstrap(audit, user, email, platform_org, platform_team)
+            .bootstrap(
+                audit,
+                user,
+                email,
+                password_hash,
+                platform_org,
+                platform_team,
+            )
             .await
     }
 
@@ -663,7 +697,8 @@ async fn admin_role_follows_current_user_role() {
             .auth
             .authenticate_key_admin(&creds, ip(1))
             .await
-            .unwrap();
+            .unwrap()
+            .actor;
         assert_eq!(actor.audit_id, key.key.to_string());
         assert!(actor.subject.grants.contains(&RoleGrant {
             role: Role::OrgAdmin,
@@ -686,7 +721,8 @@ async fn admin_role_follows_current_user_role() {
             .auth
             .authenticate_key_admin(&creds, ip(1))
             .await
-            .unwrap();
+            .unwrap()
+            .actor;
         assert_eq!(
             actor.subject.grants,
             vec![RoleGrant {
@@ -723,7 +759,8 @@ async fn admin_role_follows_current_user_role() {
             .auth
             .authenticate_key_admin(&Credentials::Bearer(sa_key.secret.clone()), ip(1))
             .await
-            .unwrap();
+            .unwrap()
+            .actor;
         assert_eq!(
             actor.subject.grants,
             vec![RoleGrant {
@@ -763,13 +800,42 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
         );
         assert_eq!(
             run.auth
-                .bootstrap(&SecretValue::new("sk-wrong"), "admin@example.com", ip(1))
+                .bootstrap(
+                    &SecretValue::new("sk-wrong"),
+                    "admin@example.com",
+                    &admin_password(),
+                    &Argon2Hasher::new(),
+                    ip(1),
+                )
                 .await,
             Err(AuthError::Unauthenticated)
         );
+        assert!(matches!(
+            run.auth
+                .bootstrap(
+                    &master,
+                    "admin@example.com",
+                    &SecretValue::new("short"),
+                    &Argon2Hasher::new(),
+                    ip(1),
+                )
+                .await,
+            Err(AuthError::Validation(_))
+        ));
+        assert_eq!(
+            run.auth.bootstrap_state().await.unwrap(),
+            BootstrapState::Uninitialized,
+            "a rejected password creates nothing"
+        );
         let admin = run
             .auth
-            .bootstrap(&master, "admin@example.com", ip(1))
+            .bootstrap(
+                &master,
+                "admin@example.com",
+                &admin_password(),
+                &Argon2Hasher::new(),
+                ip(1),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -788,12 +854,31 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
         .await
         .unwrap();
         assert_eq!(row.platform_role.as_deref(), Some("platform_admin"));
+        let stored = sqlx::query_scalar!(
+            "SELECT password_hash FROM users WHERE id = $1",
+            to_uuid(admin.ulid())
+        )
+        .fetch_one(&fx.h.pool)
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            stored.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
+            "{stored}"
+        );
+        assert!(!stored.contains(ADMIN_PASSWORD));
         assert_eq!(row.initialized_by_user_id, to_uuid(admin.ulid()));
         assert_eq!(row.system, 1);
         assert_eq!(master_audit_rows(&fx).await, 1, "bootstrap is audited");
         assert_eq!(
             run.auth
-                .bootstrap(&master, "second@example.com", ip(1))
+                .bootstrap(
+                    &master,
+                    "second@example.com",
+                    &admin_password(),
+                    &Argon2Hasher::new(),
+                    ip(1),
+                )
                 .await,
             Err(AuthError::Conflict)
         );
@@ -803,7 +888,8 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
             .auth
             .authenticate_key_admin(&as_master, ip(1))
             .await
-            .unwrap();
+            .unwrap()
+            .actor;
         assert_eq!(actor.subject.caller, Caller::MasterKey);
         assert_eq!(
             authorize(
@@ -944,7 +1030,13 @@ async fn master_key_guessing_is_throttled_and_not_an_oracle() {
         for n in 1..=20 {
             assert_eq!(
                 run.auth
-                    .bootstrap(&guess(n), "admin@example.com", ip(8))
+                    .bootstrap(
+                        &guess(n),
+                        "admin@example.com",
+                        &admin_password(),
+                        &Argon2Hasher::new(),
+                        ip(8),
+                    )
                     .await,
                 Err(AuthError::Unauthenticated),
                 "guess {n}"
@@ -952,7 +1044,15 @@ async fn master_key_guessing_is_throttled_and_not_an_oracle() {
         }
         for key in [guess(21), master.clone()] {
             assert!(matches!(
-                run.auth.bootstrap(&key, "admin@example.com", ip(8)).await,
+                run.auth
+                    .bootstrap(
+                        &key,
+                        "admin@example.com",
+                        &admin_password(),
+                        &Argon2Hasher::new(),
+                        ip(8),
+                    )
+                    .await,
                 Err(AuthError::Throttled { .. })
             ));
         }
@@ -991,7 +1091,8 @@ async fn key_without_inference_scope_is_forbidden_for_inference() {
             .auth
             .authenticate_key_admin(&Credentials::Bearer(admin_only.secret.clone()), ip(1))
             .await
-            .unwrap();
+            .unwrap()
+            .actor;
         assert_eq!(actor.audit_id, admin_only.key.to_string());
         run.stop().await;
     })
@@ -1102,6 +1203,7 @@ async fn concurrent_bootstraps_conflict() {
                     &audit,
                     UserId::new(Ulid::new()),
                     "admin@example.com",
+                    PASSWORD_HASH,
                     OrgId::new(Ulid::new()),
                     litellm_domain::ids::TeamId::new(Ulid::new()),
                 )

@@ -1,12 +1,21 @@
 //! B3: messages → chat (§7.5.3). Also the messages-source pieces B4 shares.
 
+use std::collections::HashMap;
+
+use futures_util::Stream;
 use litellm_protocol::{ContentSource, Extra, Nullable, chat, messages};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::{
-    BridgeCx, BridgeError, LossyReport, Recorder, data_url_of, from_raw, malformed, to_raw,
-    type_name,
+    BridgeCx, BridgeError, LossyReport, Recorder,
+    b1::{text_block, tool_input},
+    b7::{
+        ChatReader, Ev, Finish, Out, Reply, ReplyCx, ResponseError, Sealed, StreamFault, Streamed,
+        Tier, Tokens, Writer, carry_tier, drive, only_choice, refuse_stream, reply_from_chat,
+        respond,
+    },
+    data_url_of, from_raw, malformed, to_raw, type_name,
 };
 
 pub fn request(
@@ -652,4 +661,453 @@ fn reasoning_effort(
     rec: &mut Recorder,
 ) -> Result<Option<String>, BridgeError> {
     Ok(thinking_effort(thinking, cx, rec)?.map(str::to_owned))
+}
+
+/// Messages usage: `input_tokens` excludes cache reads and writes, which have their own fields.
+/// Reasoning and audio tokens stay inside the totals and only their breakdown is lost.
+fn messages_usage(tokens: &Tokens, rec: &mut Recorder) -> Result<messages::Usage, BridgeError> {
+    if tokens.reasoning > 0 {
+        rec.lossy("usage.reasoning_tokens");
+    }
+    if tokens.audio_in > 0 || tokens.audio_out > 0 {
+        rec.lossy("usage.audio_tokens");
+    }
+    let cached = tokens
+        .cache_read
+        .checked_add(tokens.cache_write)
+        .ok_or_else(|| malformed("usage"))?;
+    let fresh = tokens
+        .input
+        .checked_sub(cached)
+        .ok_or_else(|| malformed("usage"))?;
+    let count = |value: u64| match value {
+        0 => Nullable::Absent,
+        value => Nullable::Value(value),
+    };
+    let mut extra = Extra::new();
+    if let Some(name) = carry_tier(tokens, Tier::anthropic_name, rec) {
+        extra.insert("service_tier".to_owned(), name.into());
+    }
+    Ok(messages::Usage {
+        input_tokens: Nullable::Value(fresh),
+        output_tokens: Some(tokens.output),
+        cache_creation_input_tokens: count(tokens.cache_write),
+        cache_read_input_tokens: count(tokens.cache_read),
+        extra,
+    })
+}
+
+fn stop_reason(finish: Finish, refused: bool) -> &'static str {
+    match (finish, refused) {
+        (Finish::Length, _) => "max_tokens",
+        (Finish::ContentFilter, _) | (Finish::Stop, true) => "refusal",
+        (Finish::ToolCalls, _) => "tool_use",
+        (Finish::Stop | Finish::Other, _) => "end_turn",
+    }
+}
+
+fn thinking_block(text: String) -> messages::ContentBlock {
+    messages::ContentBlock::Thinking(messages::ThinkingBlock {
+        thinking: text,
+        signature: Some(String::new()),
+        extra: Extra::new(),
+    })
+}
+
+/// The Anthropic message every messages source (B3, B4) answers with. Reasoning text becomes a
+/// thinking block that carries a signature only when the upstream gave one (an unsigned block
+/// has an empty signature, never an invented one); OpenAI `encrypted_content` is not a
+/// signature and never reaches a messages client, it is reported lost.
+pub(super) fn messages_response(
+    reply: Reply,
+    _cx: &ReplyCx<'_>,
+    rec: &mut Recorder,
+) -> Result<messages::Response, ResponseError> {
+    let usage = reply
+        .usage
+        .as_ref()
+        .map(|tokens| messages_usage(tokens, rec))
+        .transpose()?;
+    let choice = only_choice(reply.choices, rec)?;
+    let refused = choice
+        .parts
+        .iter()
+        .any(|part| matches!(part, Out::Refusal(_)));
+    let mut content: Vec<messages::ContentBlock> = Vec::new();
+    for part in choice.parts {
+        match part {
+            Out::Text(text) | Out::Refusal(text) => {
+                content.push(messages::ContentBlock::Text(text_block(text, None)));
+            }
+            Out::Thought(text) if text.is_empty() => {}
+            Out::Thought(text) => content.push(thinking_block(text)),
+            Out::Sealed(Sealed::Signature(signature)) => {
+                if let Some(messages::ContentBlock::Thinking(block)) = content.last_mut() {
+                    block.signature = Some(signature);
+                }
+            }
+            Out::Sealed(Sealed::Redacted(data)) => content.push(
+                messages::ContentBlock::RedactedThinking(messages::RedactedThinkingBlock {
+                    data,
+                    extra: Extra::new(),
+                }),
+            ),
+            Out::Sealed(state @ Sealed::Encrypted { .. }) => rec.lossy(state.lost()),
+            Out::Call {
+                id,
+                name,
+                arguments,
+            } => content.push(messages::ContentBlock::ToolUse(messages::ToolUseBlock {
+                id,
+                name,
+                input: tool_input(&arguments)?,
+                cache_control: None,
+                extra: Extra::new(),
+            })),
+        }
+    }
+    Ok(messages::Response {
+        id: reply.id,
+        kind: "message".to_owned(),
+        role: "assistant".to_owned(),
+        model: reply.model,
+        content,
+        stop_reason: Nullable::Value(stop_reason(choice.finish, refused).to_owned()),
+        stop_sequence: Nullable::Null,
+        usage: usage.map_or(Nullable::Absent, Nullable::Value),
+        extra: Extra::new(),
+    })
+}
+
+/// A chat completion as the Anthropic message the client asked for (§7.5.3 B3, response rows).
+pub fn response(
+    dst: chat::Response,
+    cx: &ReplyCx<'_>,
+) -> Result<(messages::Response, LossyReport), ResponseError> {
+    respond(dst, cx, reply_from_chat, messages_response)
+}
+
+fn empty_input() -> Option<Box<RawValue>> {
+    RawValue::from_string("{}".to_owned()).ok()
+}
+
+/// Renders messages stream events with Anthropic's block discipline: text and thinking blocks
+/// open on demand and close when another kind starts, tool blocks stay open until the message
+/// ends so interleaved argument deltas still find them. Usage arrives last on the target
+/// stream, so `message_start` carries zero counts and the totals ride on `message_delta`.
+pub(super) struct MessagesWriter {
+    next: u64,
+    open: Vec<u64>,
+    text: Option<u64>,
+    thinking: Option<u64>,
+    tools: HashMap<u32, u64>,
+    finish: Finish,
+    refused: bool,
+    usage: Option<Tokens>,
+}
+
+impl MessagesWriter {
+    pub(super) fn new() -> MessagesWriter {
+        MessagesWriter {
+            next: 0,
+            open: Vec::new(),
+            text: None,
+            thinking: None,
+            tools: HashMap::new(),
+            finish: Finish::Stop,
+            refused: false,
+            usage: None,
+        }
+    }
+
+    fn start(&mut self, id: String, model: String) -> messages::StreamEvent {
+        messages::StreamEvent::MessageStart(messages::MessageStartEvent {
+            message: messages::Response {
+                id,
+                kind: "message".to_owned(),
+                role: "assistant".to_owned(),
+                model,
+                content: Vec::new(),
+                stop_reason: Nullable::Null,
+                stop_sequence: Nullable::Null,
+                usage: Nullable::Value(messages::Usage {
+                    input_tokens: Nullable::Value(0),
+                    output_tokens: Some(0),
+                    ..messages::Usage::default()
+                }),
+                extra: Extra::new(),
+            },
+            extra: Extra::new(),
+        })
+    }
+
+    fn block_start(&mut self, block: messages::ContentBlock) -> (u64, messages::StreamEvent) {
+        let index = self.next;
+        self.next += 1;
+        self.open.push(index);
+        (
+            index,
+            messages::StreamEvent::ContentBlockStart(messages::ContentBlockStartEvent {
+                index,
+                content_block: block,
+                extra: Extra::new(),
+            }),
+        )
+    }
+
+    fn block_stop(&mut self, index: u64) -> messages::StreamEvent {
+        self.open.retain(|open| *open != index);
+        messages::StreamEvent::ContentBlockStop(messages::ContentBlockStopEvent {
+            index,
+            extra: Extra::new(),
+        })
+    }
+
+    fn delta(index: u64, delta: messages::Delta) -> messages::StreamEvent {
+        messages::StreamEvent::ContentBlockDelta(messages::ContentBlockDeltaEvent {
+            index,
+            delta,
+            extra: Extra::new(),
+        })
+    }
+
+    fn close_text(&mut self) -> Vec<messages::StreamEvent> {
+        match self.text.take() {
+            Some(index) => vec![self.block_stop(index)],
+            None => Vec::new(),
+        }
+    }
+
+    fn close_thinking(&mut self) -> Vec<messages::StreamEvent> {
+        match self.thinking.take() {
+            Some(index) => vec![self.block_stop(index)],
+            None => Vec::new(),
+        }
+    }
+
+    fn text(&mut self, text: String) -> Vec<messages::StreamEvent> {
+        let mut out = self.close_thinking();
+        let index = match self.text {
+            Some(index) => index,
+            None => {
+                let (index, start) = self.block_start(messages::ContentBlock::Text(text_block(
+                    String::new(),
+                    None,
+                )));
+                self.text = Some(index);
+                out.push(start);
+                index
+            }
+        };
+        out.push(MessagesWriter::delta(
+            index,
+            messages::Delta::Text(messages::TextDelta {
+                text,
+                extra: Extra::new(),
+            }),
+        ));
+        out
+    }
+
+    fn thinking_index(&mut self, out: &mut Vec<messages::StreamEvent>) -> u64 {
+        out.extend(self.close_text());
+        if let Some(index) = self.thinking {
+            return index;
+        }
+        let (index, start) = self.block_start(thinking_block(String::new()));
+        self.thinking = Some(index);
+        out.push(start);
+        index
+    }
+
+    fn thinking(&mut self, thinking: String) -> Vec<messages::StreamEvent> {
+        let mut out = Vec::new();
+        let index = self.thinking_index(&mut out);
+        out.push(MessagesWriter::delta(
+            index,
+            messages::Delta::Thinking(messages::ThinkingDelta {
+                thinking,
+                extra: Extra::new(),
+            }),
+        ));
+        out
+    }
+
+    fn signature(&mut self, signature: String) -> Vec<messages::StreamEvent> {
+        let mut out = Vec::new();
+        let index = self.thinking_index(&mut out);
+        out.push(MessagesWriter::delta(
+            index,
+            messages::Delta::Signature(messages::SignatureDelta {
+                signature,
+                extra: Extra::new(),
+            }),
+        ));
+        out
+    }
+
+    fn redacted(&mut self, data: String) -> Vec<messages::StreamEvent> {
+        let mut out = self.close_thinking();
+        out.extend(self.close_text());
+        let (index, start) = self.block_start(messages::ContentBlock::RedactedThinking(
+            messages::RedactedThinkingBlock {
+                data,
+                extra: Extra::new(),
+            },
+        ));
+        out.push(start);
+        out.push(self.block_stop(index));
+        out
+    }
+
+    fn tool(
+        &mut self,
+        slot: u32,
+        id: String,
+        name: String,
+    ) -> Result<Vec<messages::StreamEvent>, StreamFault> {
+        let input = empty_input().ok_or(StreamFault::Malformed)?;
+        let mut out = self.close_thinking();
+        out.extend(self.close_text());
+        let (index, start) =
+            self.block_start(messages::ContentBlock::ToolUse(messages::ToolUseBlock {
+                id,
+                name,
+                input,
+                cache_control: None,
+                extra: Extra::new(),
+            }));
+        self.tools.insert(slot, index);
+        out.push(start);
+        Ok(out)
+    }
+
+    fn end(&mut self, rec: &mut Recorder) -> Result<Vec<messages::StreamEvent>, StreamFault> {
+        let usage = self
+            .usage
+            .as_ref()
+            .map(|tokens| messages_usage(tokens, rec))
+            .transpose()
+            .map_err(|_| StreamFault::Malformed)?;
+        let open = std::mem::take(&mut self.open);
+        self.text = None;
+        self.thinking = None;
+        let mut out: Vec<messages::StreamEvent> = open
+            .into_iter()
+            .map(|index| {
+                messages::StreamEvent::ContentBlockStop(messages::ContentBlockStopEvent {
+                    index,
+                    extra: Extra::new(),
+                })
+            })
+            .collect();
+        out.push(messages::StreamEvent::MessageDelta(
+            messages::MessageDeltaEvent {
+                delta: messages::MessageDelta {
+                    stop_reason: Nullable::Value(stop_reason(self.finish, self.refused).to_owned()),
+                    stop_sequence: Nullable::Null,
+                    extra: Extra::new(),
+                },
+                usage,
+                extra: Extra::new(),
+            },
+        ));
+        out.push(messages::StreamEvent::MessageStop(
+            messages::MessageStopEvent {
+                usage: None,
+                extra: Extra::new(),
+            },
+        ));
+        Ok(out)
+    }
+}
+
+fn choice_of(ev: &Ev) -> Option<u32> {
+    match ev {
+        Ev::Text { choice, .. }
+        | Ev::Thought { choice, .. }
+        | Ev::Sealed { choice, .. }
+        | Ev::Refusal { choice, .. }
+        | Ev::ToolStart { choice, .. }
+        | Ev::ToolArgs { choice, .. }
+        | Ev::Finish { choice, .. } => Some(*choice),
+        Ev::Start { .. } | Ev::Usage(_) | Ev::End => None,
+    }
+}
+
+impl Writer for MessagesWriter {
+    type Event = messages::StreamEvent;
+
+    fn push(
+        &mut self,
+        ev: Ev,
+        rec: &mut Recorder,
+    ) -> Result<Vec<messages::StreamEvent>, StreamFault> {
+        if choice_of(&ev).is_some_and(|choice| choice > 0) {
+            refuse_stream(rec, "choices")?;
+            return Ok(Vec::new());
+        }
+        Ok(match ev {
+            Ev::Start { id, model } => vec![self.start(id, model)],
+            Ev::Text { text, .. } => self.text(text),
+            Ev::Refusal { text, .. } => {
+                self.refused = true;
+                self.text(text)
+            }
+            Ev::Thought { text, .. } if text.is_empty() => Vec::new(),
+            Ev::Thought { text, .. } => self.thinking(text),
+            Ev::Sealed {
+                state: Sealed::Signature(signature),
+                ..
+            } => match signature.is_empty() {
+                true => Vec::new(),
+                false => self.signature(signature),
+            },
+            Ev::Sealed {
+                state: Sealed::Redacted(data),
+                ..
+            } => self.redacted(data),
+            Ev::Sealed { state, .. } => {
+                rec.lossy(state.lost());
+                Vec::new()
+            }
+            Ev::ToolStart { slot, id, name, .. } => self.tool(slot, id, name)?,
+            Ev::ToolArgs { slot, json, .. } => {
+                let index = self.tools.get(&slot).ok_or(StreamFault::Malformed)?;
+                vec![MessagesWriter::delta(
+                    *index,
+                    messages::Delta::InputJson(messages::InputJsonDelta {
+                        partial_json: json,
+                        extra: Extra::new(),
+                    }),
+                )]
+            }
+            Ev::Finish { finish, .. } => {
+                self.finish = finish;
+                Vec::new()
+            }
+            Ev::Usage(tokens) => {
+                self.usage = Some(tokens);
+                Vec::new()
+            }
+            Ev::End => self.end(rec)?,
+        })
+    }
+}
+
+/// A chat stream as messages events (§7.5.3 B3). A fault ends the stream with `Err` after the
+/// lossy report; the caller writes the client's `error` event from its fixed text.
+pub fn stream<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+) -> impl Stream<Item = Result<Streamed<messages::StreamEvent>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<chat::Chunk, StreamFault>>,
+{
+    drive(
+        dst,
+        ChatReader::new(cx.ids),
+        MessagesWriter::new(),
+        cx.bridge.unsupported,
+    )
 }

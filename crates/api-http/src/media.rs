@@ -201,6 +201,7 @@ impl Admitted {
             creds: Some(self.creds),
             ctx: self.ctx,
             headers: entry.forwarded_headers(&parts.headers),
+            api_version: crate::inference::api_version(parts),
             body,
             request_id: entry.request_id(),
             cancel: self.cancel,

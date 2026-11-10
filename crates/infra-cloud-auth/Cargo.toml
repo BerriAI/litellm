@@ -23,4 +23,6 @@ tokio.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+moka.workspace = true
+sha2.workspace = true
 litellm-util.workspace = true

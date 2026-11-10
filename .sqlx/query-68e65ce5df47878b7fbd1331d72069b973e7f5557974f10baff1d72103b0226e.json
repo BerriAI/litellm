@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT u.id FROM users u\n                WHERE u.managed_by_provider_id = $1 AND u.deleted_at IS NULL\n                  AND u.home_org_id IS NOT DISTINCT FROM $2\n                  AND ($3::text IS NULL OR lower(u.email) = lower($3))\n                  AND ($5::text IS NULL OR u.display_name = $5)\n                  AND ($4::text IS NULL OR EXISTS (\n                        SELECT 1 FROM scim_external_ids e\n                         WHERE e.provider_id = $1 AND e.resource_type = 'User'\n                           AND e.resource_id = u.id AND e.external_id = $4))\n                ORDER BY u.id OFFSET $6 LIMIT $7",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "68e65ce5df47878b7fbd1331d72069b973e7f5557974f10baff1d72103b0226e"
+}

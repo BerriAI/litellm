@@ -170,6 +170,7 @@ pub(crate) fn call<'a, R>(
         span,
         attempt_index: 0,
         session_id: None,
+        client_headers: litellm_ports::provider::ClientHeaders::default(),
     }
 }
 
@@ -218,8 +219,8 @@ impl SocketDialer for ScriptedDialer {
 pub(crate) fn openai_adapter(
     flavor: litellm_infra_providers_openai::Flavor,
     sockets: Arc<ScriptedDialer>,
-) -> litellm_infra_providers_openai::OpenAiAdapter {
-    litellm_infra_providers_openai::OpenAiAdapter::new(
+) -> litellm_infra_providers_openai::OpenAiFamilies {
+    litellm_infra_providers_openai::OpenAiFamilies::new(
         flavor,
         litellm_infra_providers_openai::OpenAiDeps {
             http: http(),

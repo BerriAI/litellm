@@ -1,13 +1,19 @@
 //! B5: responses → chat (§7.5.3). Also the responses-source pieces B6 shares.
 
+use futures_util::Stream;
 use litellm_protocol::{Extra, Nullable, chat, responses};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::{
     BridgeCx, BridgeError, LossyReport, OUTPUT_TEXT_ARTIFACTS, Recorder, ResponsesContent,
-    ResponsesPart, ResponsesText, SchemaFormat, b3::usage_in_stream, from_raw, from_value,
-    gated_effort, malformed, to_raw, type_name,
+    ResponsesPart, ResponsesText, SchemaFormat,
+    b3::usage_in_stream,
+    b6::{ResponsesWriter, responses_response},
+    b7::{
+        ChatReader, ReplyCx, ResponseError, StreamFault, Streamed, drive, reply_from_chat, respond,
+    },
+    from_raw, from_value, gated_effort, malformed, to_raw, type_name,
 };
 
 pub fn request(
@@ -516,4 +522,32 @@ fn text(
         }
     });
     Ok((response_format, extra))
+}
+
+/// A chat completion as the Responses response the client asked for (§7.5.3 B5, response
+/// rows). Item ids the chat upstream never had are derived from the response id, tool call ids
+/// become `call_id` unchanged, and thinking signatures are reported lost: Responses has nowhere
+/// a later request could replay them from.
+pub fn response(
+    dst: chat::Response,
+    cx: &ReplyCx<'_>,
+) -> Result<(responses::Response, LossyReport), ResponseError> {
+    respond(dst, cx, reply_from_chat, responses_response)
+}
+
+/// A chat stream as Responses events (§7.5.3 B5). A fault ends the stream with `Err` after the
+/// lossy report; the caller writes the client's `response.failed` from its fixed text.
+pub fn stream<S>(
+    dst: S,
+    cx: &ReplyCx<'_>,
+) -> impl Stream<Item = Result<Streamed<responses::StreamEvent>, StreamFault>> + use<S>
+where
+    S: Stream<Item = Result<chat::Chunk, StreamFault>>,
+{
+    drive(
+        dst,
+        ChatReader::new(cx.ids),
+        ResponsesWriter::new(cx.created),
+        cx.bridge.unsupported,
+    )
 }
