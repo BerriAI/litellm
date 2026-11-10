@@ -1,0 +1,804 @@
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use litellm_domain::guardrails::Mode;
+use litellm_domain::guardrails::input::{
+    Direction, GuardrailInput, TextPath, TextRef, ToolCall, ToolDef,
+};
+use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Verdict};
+use litellm_domain::ids::{GuardrailId, ModelGroupId};
+use litellm_infra_guardrails_local::block_code::BlockCodeExecutionDriver;
+use litellm_infra_guardrails_local::hide_secrets::HideSecretsDriver;
+use litellm_infra_guardrails_local::mcp_security::McpSecurityDriver;
+use litellm_infra_guardrails_local::tool_permission::ToolPermissionDriver;
+use litellm_ports::egress::{Egress, EgressError, EgressResponse};
+use litellm_ports::guardrail::{
+    GuardrailCx, GuardrailDriver, ModelCallError, ModelCallReply, ModelCallRequest, ModelCaller,
+    ResolvedGuardrail,
+};
+use litellm_ports::integration::ConfigError;
+use serde_json::{Value, json};
+use ulid::Ulid;
+
+use crate::support::capture_logs;
+
+const SCRIPT: &str = "py\u{74}hon";
+
+struct NoEgress;
+
+impl Egress for NoEgress {
+    fn send<'a>(
+        &'a self,
+        _req: http::Request<Bytes>,
+    ) -> BoxFuture<'a, Result<EgressResponse, EgressError>> {
+        Box::pin(async { Err(EgressError::Policy) })
+    }
+}
+
+struct NoModels;
+
+impl ModelCaller for NoModels {
+    fn call<'a>(
+        &'a self,
+        _group: &'a str,
+        _req: ModelCallRequest,
+    ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>> {
+        Box::pin(async { Err(ModelCallError::Unavailable) })
+    }
+}
+
+fn cfg(config: Value) -> ResolvedGuardrail {
+    ResolvedGuardrail {
+        id: GuardrailId::new(Ulid::from_parts(1, 1)),
+        driver: "local".to_owned(),
+        config,
+        secrets: BTreeMap::new(),
+    }
+}
+
+fn input(texts: &[&str]) -> GuardrailInput {
+    GuardrailInput {
+        direction: Direction::Request,
+        texts: texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| TextRef {
+                path: TextPath::new(format!("/messages/{i}/content")),
+                text: (*text).to_owned(),
+            })
+            .collect(),
+        images: Vec::new(),
+        unscannable: Vec::new(),
+        tools: Vec::new(),
+        tool_calls: Vec::new(),
+        structured_messages: None,
+        mcp: None,
+        model: ModelGroupId::new(Ulid::from_parts(1, 1)),
+        stream_holdback_chars: None,
+    }
+}
+
+async fn run(driver: &dyn GuardrailDriver, config: Value, mode: Mode, texts: &[&str]) -> Verdict {
+    let cfg = cfg(config);
+    let input = input(texts);
+    let cx = GuardrailCx {
+        cfg: &cfg,
+        mode,
+        input: &input,
+        egress: &NoEgress,
+        models: &NoModels,
+    };
+    driver.check(&cx).await.unwrap()
+}
+
+fn edits(verdict: Verdict) -> Vec<(String, String)> {
+    match verdict {
+        Verdict::Modify(edits) => edits
+            .texts
+            .into_iter()
+            .map(|edit| (edit.path.as_str().to_owned(), edit.replacement))
+            .collect(),
+        other => panic!("expected an edit, got {other:?}"),
+    }
+}
+
+fn aws() -> String {
+    format!("{}{}", "AKIA", "ABCDEFGH12345678")
+}
+
+fn github() -> String {
+    format!("{}{}{}", "gh", "p_", "a1B2c3".repeat(6))
+}
+
+fn jwt() -> String {
+    format!(
+        "{}{}{}",
+        "eyJhbGciOiJIUzI1NiJ9", ".eyJzdWIiOiIxMjM0NTY3ODkwIn0", ".abcdefghij1234"
+    )
+}
+
+fn stripe() -> String {
+    format!("{}{}{}", "sk", "_live_", "a1B2c3".repeat(4))
+}
+
+fn pem() -> String {
+    let body = "MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu";
+    format!("-----BEGIN RSA PRIVATE KEY-----\n{body}\n{body}\n-----END RSA PRIVATE KEY-----")
+}
+
+#[tokio::test]
+async fn hide_secrets_masks_every_category_and_reports_count() {
+    let (logs, _guard) = capture_logs();
+    let secrets = [aws(), github(), jwt(), stripe(), pem()];
+    let text = format!("keys: {}", secrets.join(" and "));
+    let verdict = run(
+        &HideSecretsDriver::new(),
+        json!({}),
+        Mode::PreCall,
+        &[&text, "no secret here"],
+    )
+    .await;
+    let done = edits(verdict);
+    assert_eq!(done.len(), 1, "only the text with secrets is edited");
+    assert_eq!(done[0].0, "/messages/0/content");
+    for secret in &secrets {
+        assert!(!done[0].1.contains(secret), "{secret} left in the text");
+    }
+    assert_eq!(done[0].1.matches("[REDACTED]").count(), secrets.len());
+    assert!(done[0].1.starts_with("keys: "));
+    let log = logs.text();
+    assert!(log.contains("masked=5"), "{log}");
+    for secret in &secrets {
+        assert!(!log.contains(secret), "the log carries a secret");
+    }
+}
+
+#[tokio::test]
+async fn hide_secrets_catches_split_encoded_and_homoglyph_variants() {
+    use base64::Engine as _;
+    let tail = "ABCDEFGH12345678";
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(format!("the key is {} ok", aws()));
+    let variants = [
+        format!("AK\u{200B}IA{tail}"),
+        format!("A\u{200D}K\u{2060}I\u{FEFF}A{tail}"),
+        format!("\u{FF21}\u{FF2B}\u{FF29}\u{FF21}{tail}"),
+        format!("g\u{200D}h\u{200C}p_{}", "a1B2c3".repeat(6)),
+        format!("payload: {encoded}"),
+    ];
+    for variant in &variants {
+        let verdict = run(
+            &HideSecretsDriver::new(),
+            json!({}),
+            Mode::PreCall,
+            &[variant],
+        )
+        .await;
+        let done = edits(verdict);
+        assert!(
+            done[0].1.contains("[REDACTED]"),
+            "{variant:?} -> {:?}",
+            done[0].1
+        );
+        assert!(!done[0].1.contains(&encoded) && !done[0].1.contains(tail));
+    }
+}
+
+#[tokio::test]
+async fn hide_secrets_lets_clean_text_through_and_never_blocks() {
+    let clean = run(
+        &HideSecretsDriver::new(),
+        json!({}),
+        Mode::PreCall,
+        &["hello", "key = value"],
+    )
+    .await;
+    assert!(matches!(clean, Verdict::Allow), "{clean:?}");
+    let dirty = run(
+        &HideSecretsDriver::new(),
+        json!({}),
+        Mode::PreCall,
+        &[&aws()],
+    )
+    .await;
+    assert!(matches!(dirty, Verdict::Modify(_)), "{dirty:?}");
+}
+
+#[tokio::test]
+async fn hide_secrets_runs_before_the_call_only_and_refuses_unknown_keys() {
+    let driver = HideSecretsDriver::new();
+    assert!(driver.supported_modes().contains(Mode::PreCall));
+    assert!(!driver.supported_modes().contains(Mode::PostCall));
+    assert_eq!(driver.validate(&cfg(json!({}))).await, Ok(()));
+    assert!(
+        driver
+            .validate(&cfg(json!({ "surprise": 1 })))
+            .await
+            .is_err()
+    );
+}
+
+fn fenced(tag: &str, body: &str) -> String {
+    format!("```{tag}\n{body}\n```")
+}
+
+#[tokio::test]
+async fn block_code_respects_language_list_and_threshold() {
+    let driver = BlockCodeExecutionDriver::new();
+    let script = format!(
+        "run this:\n{}",
+        fenced(SCRIPT, "import os\nprint(os.getcwd())")
+    );
+    let bash = fenced("bash", "echo hello\nsudo rm -rf /tmp/x");
+    let listed = json!({ "blocked_languages": [SCRIPT] });
+
+    let blocked = run(&driver, listed.clone(), Mode::PreCall, &[&script]).await;
+    let Verdict::Block(block) = blocked else {
+        panic!("the listed language is blocked");
+    };
+    assert_eq!(
+        block.presentation,
+        BlockPresentation::Error {
+            status: BlockStatus::BadRequest
+        }
+    );
+    assert_eq!(
+        block
+            .categories
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>(),
+        vec!["code_execution"]
+    );
+
+    let allowed = run(&driver, listed, Mode::PreCall, &[&bash]).await;
+    assert!(
+        matches!(allowed, Verdict::Allow),
+        "a bash block is not in the list: {allowed:?}"
+    );
+
+    let any = run(&driver, json!({}), Mode::PreCall, &[&bash]).await;
+    assert!(
+        matches!(any, Verdict::Block(_)),
+        "no list means every language: {any:?}"
+    );
+
+    let prose = run(
+        &driver,
+        json!({}),
+        Mode::PreCall,
+        &["no fences, only prose"],
+    )
+    .await;
+    assert!(matches!(prose, Verdict::Allow));
+
+    let untagged = fenced("", "hello world");
+    let strict = json!({ "blocked_languages": [SCRIPT], "confidence_threshold": 0.9 });
+    let low = run(&driver, strict, Mode::PreCall, &[&untagged]).await;
+    assert!(matches!(low, Verdict::Allow), "{low:?}");
+}
+
+#[tokio::test]
+async fn block_code_mask_replaces_only_the_blocks() {
+    let driver = BlockCodeExecutionDriver::new();
+    let first = fenced(SCRIPT, "import os\nprint(1)");
+    let second = fenced(SCRIPT, "def f():\n    return 2");
+    let text = format!("before\n{first}\nmiddle\n{second}\nafter");
+    let config = json!({ "blocked_languages": [SCRIPT], "action": "mask" });
+    let done = edits(run(&driver, config.clone(), Mode::PostCall, &[&text, "plain"]).await);
+    assert_eq!(done.len(), 1);
+    assert_eq!(
+        done[0].1,
+        "before\n[CODE_BLOCK_REDACTED]\nmiddle\n[CODE_BLOCK_REDACTED]\nafter"
+    );
+
+    let during = run(&driver, config, Mode::DuringCall, &[&text]).await;
+    assert!(
+        matches!(during, Verdict::Flag(_)),
+        "a during_call check cannot rewrite, it reports: {during:?}"
+    );
+}
+
+#[tokio::test]
+async fn block_code_refuses_a_bad_configuration_by_key_path() {
+    let driver = BlockCodeExecutionDriver::new();
+    for bad in [
+        json!({ "confidence_threshold": 1.5 }),
+        json!({ "confidence_threshold": -0.1 }),
+        json!({ "blocked_languages": [" "] }),
+        json!({ "action": "delete" }),
+        json!({ "surprise": true }),
+    ] {
+        assert!(driver.validate(&cfg(bad.clone())).await.is_err(), "{bad}");
+    }
+    assert_eq!(
+        driver
+            .validate(&cfg(json!({ "confidence_threshold": 1.5 })))
+            .await,
+        Err(ConfigError::InvalidField {
+            path: "confidence_threshold".to_owned()
+        })
+    );
+    let fine =
+        json!({ "blocked_languages": [SCRIPT], "action": "mask", "confidence_threshold": 0.7 });
+    assert_eq!(driver.validate(&cfg(fine)).await, Ok(()));
+    for mode in [Mode::PreCall, Mode::PostCall, Mode::DuringCall] {
+        assert!(driver.supported_modes().contains(mode));
+    }
+    assert!(!driver.supported_modes().contains(Mode::LoggingOnly));
+}
+
+fn def(name: &str, kind: Option<&str>, server: Option<&str>, at: &str) -> ToolDef {
+    ToolDef {
+        name: name.to_owned(),
+        description: None,
+        parameters: None,
+        kind: kind.map(str::to_owned),
+        server: server.map(str::to_owned),
+        path: TextPath::new(at.to_owned()),
+    }
+}
+
+fn call(name: &str, kind: Option<&str>, arguments: Value, at: &str) -> ToolCall {
+    ToolCall {
+        id: None,
+        name: name.to_owned(),
+        arguments,
+        kind: kind.map(str::to_owned),
+        server: None,
+        path: TextPath::new(at.to_owned()),
+    }
+}
+
+async fn run_tools(
+    driver: &dyn GuardrailDriver,
+    config: Value,
+    mode: Mode,
+    tools: Vec<ToolDef>,
+    calls: Vec<ToolCall>,
+) -> Verdict {
+    let cfg = cfg(config);
+    let mut input = input(&[]);
+    input.tools = tools;
+    input.tool_calls = calls;
+    let cx = GuardrailCx {
+        cfg: &cfg,
+        mode,
+        input: &input,
+        egress: &NoEgress,
+        models: &NoModels,
+    };
+    driver.check(&cx).await.unwrap()
+}
+
+fn dropped(verdict: Verdict) -> Vec<String> {
+    match verdict {
+        Verdict::Modify(edits) => edits
+            .drop_tool_calls
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+        other => panic!("expected a removal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn tool_permission_first_match_wins_and_default_is_deny() {
+    let driver = ToolPermissionDriver::new();
+    let rules = json!([
+        { "id": "weather", "tool_name": "get_weather", "decision": "allow" },
+        { "id": "weather-again", "tool_name": "get_weather", "decision": "deny" },
+        { "id": "no-functions", "tool_type": "function", "decision": "deny" },
+    ]);
+    let calls = |name: &str, kind: &str| vec![call(name, Some(kind), json!({}), "/c/0")];
+
+    let first = run_tools(
+        &driver,
+        json!({ "rules": rules }),
+        Mode::PreCall,
+        vec![],
+        calls("get_weather", "function"),
+    )
+    .await;
+    assert!(
+        matches!(first, Verdict::Allow),
+        "the first matching rule allows: {first:?}"
+    );
+
+    let denied = run_tools(
+        &driver,
+        json!({ "rules": rules }),
+        Mode::PreCall,
+        vec![],
+        calls("delete_all", "function"),
+    )
+    .await;
+    let Verdict::Block(block) = denied else {
+        panic!("a later deny rule blocks");
+    };
+    assert_eq!(
+        block.presentation,
+        BlockPresentation::Error {
+            status: BlockStatus::Forbidden
+        }
+    );
+    assert!(
+        !block.reason.contains("delete_all"),
+        "the tool name is request content"
+    );
+
+    let unmatched = run_tools(
+        &driver,
+        json!({ "rules": rules }),
+        Mode::PreCall,
+        vec![],
+        calls("search", "web_search"),
+    )
+    .await;
+    assert!(
+        matches!(unmatched, Verdict::Block(_)),
+        "no rule matches, default deny: {unmatched:?}"
+    );
+
+    let open = json!({ "rules": rules, "default_action": "allow" });
+    let allowed = run_tools(
+        &driver,
+        open,
+        Mode::PreCall,
+        vec![],
+        calls("search", "web_search"),
+    )
+    .await;
+    assert!(matches!(allowed, Verdict::Allow), "{allowed:?}");
+
+    let none = run_tools(
+        &driver,
+        json!({}),
+        Mode::PostCall,
+        vec![def("t", Some("function"), None, "/tools/0")],
+        vec![],
+    )
+    .await;
+    assert!(
+        matches!(none, Verdict::Block(_)),
+        "no rules at all denies every tool"
+    );
+    let nothing = run_tools(&driver, json!({}), Mode::PreCall, vec![], vec![]).await;
+    assert!(
+        matches!(nothing, Verdict::Allow),
+        "a request without tools has nothing to refuse"
+    );
+}
+
+#[tokio::test]
+async fn tool_permission_rewrite_removes_the_call_without_touching_others() {
+    let driver = ToolPermissionDriver::new();
+    let config = json!({
+        "rules": [{ "id": "ok", "tool_name": "keep", "decision": "allow" }],
+        "on_disallowed_action": "rewrite",
+    });
+    let calls = vec![
+        call("keep", Some("function"), json!({}), "/m/0"),
+        call("bad", Some("function"), json!({}), "/m/1"),
+        call("keep", Some("function"), json!({}), "/m/2"),
+        call("worse", Some("function"), json!({}), "/m/3"),
+        call("keep", Some("function"), json!({}), "/m/4"),
+    ];
+    let defs = vec![
+        def("keep", Some("function"), None, "/tools/0"),
+        def("bad", Some("function"), None, "/tools/1"),
+    ];
+    let verdict = run_tools(&driver, config, Mode::PreCall, defs, calls).await;
+    assert_eq!(dropped(verdict), ["/tools/1", "/m/1", "/m/3"]);
+}
+
+#[tokio::test]
+async fn tool_permission_fails_closed_when_a_needed_kind_is_missing() {
+    let driver = ToolPermissionDriver::new();
+    let typed = json!({ "rules": [{ "id": "fn", "tool_type": "function", "decision": "allow" }] });
+    let known = run_tools(
+        &driver,
+        typed.clone(),
+        Mode::PreCall,
+        vec![def("a", Some("function"), None, "/t/0")],
+        vec![],
+    )
+    .await;
+    assert!(matches!(known, Verdict::Allow));
+    let unknown = run_tools(
+        &driver,
+        typed.clone(),
+        Mode::PreCall,
+        vec![def("a", None, None, "/t/0")],
+        vec![],
+    )
+    .await;
+    assert!(
+        matches!(unknown, Verdict::Block(_)),
+        "an allow rule cannot confirm an unknown type: {unknown:?}"
+    );
+    let other = run_tools(
+        &driver,
+        typed,
+        Mode::PreCall,
+        vec![def("a", Some("mcp"), None, "/t/0")],
+        vec![],
+    )
+    .await;
+    assert!(
+        matches!(other, Verdict::Block(_)),
+        "a different type falls to the default: {other:?}"
+    );
+
+    let by_name = json!({ "rules": [{ "id": "n", "tool_name": "a", "decision": "allow" }] });
+    let untyped = run_tools(
+        &driver,
+        by_name,
+        Mode::PreCall,
+        vec![def("a", None, None, "/t/0")],
+        vec![],
+    )
+    .await;
+    assert!(
+        matches!(untyped, Verdict::Allow),
+        "a rule that needs no type does not care: {untyped:?}"
+    );
+}
+
+#[tokio::test]
+async fn tool_permission_parameter_patterns_match_the_whole_value() {
+    let driver = ToolPermissionDriver::new();
+    let config = json!({ "rules": [{
+        "id": "weather", "tool_name": "get_weather", "decision": "allow",
+        "allowed_param_patterns": { "city": "[A-Za-z ]{1,32}" }
+    }]});
+    let check = |arguments: Value| {
+        let driver = &driver;
+        let config = config.clone();
+        async move {
+            run_tools(
+                driver,
+                config,
+                Mode::PostCall,
+                vec![],
+                vec![call("get_weather", Some("function"), arguments, "/c/0")],
+            )
+            .await
+        }
+    };
+    assert!(matches!(
+        check(json!({ "city": "Paris" })).await,
+        Verdict::Allow
+    ));
+    assert!(matches!(
+        check(json!({ "city": "Paris; DROP" })).await,
+        Verdict::Block(_)
+    ));
+    assert!(
+        matches!(check(json!({ "city": "Paris12" })).await, Verdict::Block(_)),
+        "a partial match is no match"
+    );
+    assert!(matches!(
+        check(json!({ "city": 42 })).await,
+        Verdict::Block(_)
+    ));
+    assert!(
+        matches!(check(json!({ "unit": "c" })).await, Verdict::Allow),
+        "only the parameters the call carries are checked"
+    );
+}
+
+#[tokio::test]
+async fn tool_permission_refuses_a_bad_configuration_by_key_path() {
+    let driver = ToolPermissionDriver::new();
+    let bad = [
+        (
+            json!({ "rules": [{ "id": "a", "decision": "allow" }, { "id": "a", "decision": "deny" }] }),
+            "rules.1.id",
+        ),
+        (
+            json!({ "rules": [{ "id": "", "decision": "allow" }] }),
+            "rules.0.id",
+        ),
+        (
+            json!({ "rules": [{ "id": "a", "tool_name": " x", "decision": "allow" }] }),
+            "rules.0.tool_name",
+        ),
+        (
+            json!({ "rules": [{ "id": "a", "tool_type": "", "decision": "allow" }] }),
+            "rules.0.tool_type",
+        ),
+        (
+            json!({ "rules": [{ "id": "a", "decision": "deny", "allowed_param_patterns": { "p": "x" } }] }),
+            "rules.0.allowed_param_patterns",
+        ),
+        (
+            json!({ "rules": [{ "id": "a", "decision": "allow", "allowed_param_patterns": { "p": "(" } }] }),
+            "rules.0.allowed_param_patterns",
+        ),
+    ];
+    for (config, path) in bad {
+        assert_eq!(
+            driver.validate(&cfg(config.clone())).await,
+            Err(ConfigError::InvalidField {
+                path: path.to_owned()
+            }),
+            "{config}"
+        );
+    }
+    assert!(
+        driver
+            .validate(&cfg(json!({ "surprise": 1 })))
+            .await
+            .is_err()
+    );
+    assert!(
+        driver
+            .validate(&cfg(json!({ "default_action": "maybe" })))
+            .await
+            .is_err()
+    );
+    assert_eq!(driver.validate(&cfg(json!({}))).await, Ok(()));
+}
+
+fn mcp(server: Option<&str>) -> ToolDef {
+    def("mcp", Some("mcp"), server, "/tools/0")
+}
+
+#[tokio::test]
+async fn mcp_security_blocks_unregistered_server_references() {
+    let driver = McpSecurityDriver::new();
+    let config = json!({ "registered_servers": ["github", "Files"] });
+    let ok = run_tools(
+        &driver,
+        config.clone(),
+        Mode::PreCall,
+        vec![mcp(Some("github")), mcp(Some("Files"))],
+        vec![],
+    )
+    .await;
+    assert!(matches!(ok, Verdict::Allow), "{ok:?}");
+
+    let unregistered = run_tools(
+        &driver,
+        config.clone(),
+        Mode::PreCall,
+        vec![mcp(Some("evil"))],
+        vec![],
+    )
+    .await;
+    let Verdict::Block(block) = unregistered else {
+        panic!("an unregistered server is blocked");
+    };
+    assert_eq!(
+        block.presentation,
+        BlockPresentation::Error {
+            status: BlockStatus::Forbidden
+        }
+    );
+
+    let function = def("f", Some("function"), None, "/tools/0");
+    let plain = run_tools(&driver, config, Mode::PreCall, vec![function], vec![]).await;
+    assert!(
+        matches!(plain, Verdict::Allow),
+        "a tool that names no MCP server is not this driver's concern"
+    );
+}
+
+#[tokio::test]
+async fn mcp_security_never_lets_a_label_pass_by_case_whitespace_or_prefix() {
+    let driver = McpSecurityDriver::new();
+    let config = json!({ "registered_servers": ["github"] });
+    for label in [
+        " github",
+        "github ",
+        "GitHub",
+        "GITHUB",
+        "github2",
+        "gith",
+        "git",
+        "github\u{200b}",
+        "github\n",
+        "github/../x",
+        "xgithub",
+        "g\u{0131}thub",
+        "",
+    ] {
+        let verdict = run_tools(
+            &driver,
+            config.clone(),
+            Mode::PreCall,
+            vec![mcp(Some(label))],
+            vec![],
+        )
+        .await;
+        assert!(
+            matches!(verdict, Verdict::Block(_)),
+            "{label:?} passed: {verdict:?}"
+        );
+    }
+    let exact = run_tools(
+        &driver,
+        config,
+        Mode::PreCall,
+        vec![mcp(Some("github"))],
+        vec![],
+    )
+    .await;
+    assert!(matches!(exact, Verdict::Allow));
+}
+
+#[tokio::test]
+async fn mcp_security_fails_closed_on_a_missing_kind_or_server() {
+    let driver = McpSecurityDriver::new();
+    let config = json!({ "registered_servers": ["github"] });
+    let no_server = run_tools(
+        &driver,
+        config.clone(),
+        Mode::PreCall,
+        vec![mcp(None)],
+        vec![],
+    )
+    .await;
+    assert!(
+        matches!(no_server, Verdict::Block(_)),
+        "an MCP tool without a server: {no_server:?}"
+    );
+    let no_kind = run_tools(
+        &driver,
+        config.clone(),
+        Mode::PreCall,
+        vec![def("x", None, Some("github"), "/tools/0")],
+        vec![],
+    )
+    .await;
+    assert!(
+        matches!(no_kind, Verdict::Block(_)),
+        "a tool of unknown type: {no_kind:?}"
+    );
+    for kind in ["MCP", "mcp_toolset", "Mcp"] {
+        let tool = def("x", Some(kind), Some("evil"), "/tools/0");
+        let verdict = run_tools(&driver, config.clone(), Mode::PreCall, vec![tool], vec![]).await;
+        assert!(matches!(verdict, Verdict::Block(_)), "{kind}: {verdict:?}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_security_alert_reports_and_the_configuration_is_exact() {
+    let driver = McpSecurityDriver::new();
+    let alert = json!({ "registered_servers": ["github"], "on_violation": "alert" });
+    let verdict = run_tools(
+        &driver,
+        alert,
+        Mode::PreCall,
+        vec![mcp(Some("evil")), mcp(Some("worse"))],
+        vec![],
+    )
+    .await;
+    let Verdict::Flag(found) = verdict else {
+        panic!("alert flags");
+    };
+    assert_eq!(found.entities[0].count, 2);
+
+    for bad in [
+        json!({ "registered_servers": [" github"] }),
+        json!({ "registered_servers": ["github", "github"] }),
+        json!({ "registered_servers": [""] }),
+        json!({ "registered_servers": ["g\u{0131}thub"] }),
+        json!({ "on_violation": "ignore" }),
+        json!({ "surprise": 1 }),
+    ] {
+        assert!(driver.validate(&cfg(bad.clone())).await.is_err(), "{bad}");
+    }
+    assert_eq!(
+        driver
+            .validate(&cfg(json!({ "registered_servers": ["a", " b"] })))
+            .await,
+        Err(ConfigError::InvalidField {
+            path: "registered_servers.1".to_owned()
+        })
+    );
+    assert!(driver.supported_modes().contains(Mode::PreCall));
+    assert!(!driver.supported_modes().contains(Mode::PostCall));
+}

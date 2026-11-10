@@ -5,15 +5,30 @@
 pub enum DriverKind {
     McpEndUserPermission,
     McpJwtSigner,
+    HideSecrets,
+    BlockCodeExecution,
+    ToolPermission,
+    McpSecurity,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 2] = [DriverKind::McpEndUserPermission, DriverKind::McpJwtSigner];
+    pub const ALL: [DriverKind; 6] = [
+        DriverKind::McpEndUserPermission,
+        DriverKind::McpJwtSigner,
+        DriverKind::HideSecrets,
+        DriverKind::BlockCodeExecution,
+        DriverKind::ToolPermission,
+        DriverKind::McpSecurity,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             DriverKind::McpEndUserPermission => "mcp_end_user_permission",
             DriverKind::McpJwtSigner => "mcp_jwt_signer",
+            DriverKind::HideSecrets => "hide-secrets",
+            DriverKind::BlockCodeExecution => "block_code_execution",
+            DriverKind::ToolPermission => "tool_permission",
+            DriverKind::McpSecurity => "mcp_security",
         }
     }
 
@@ -21,6 +36,11 @@ impl DriverKind {
         match name {
             "mcp_end_user_permission" => Some(DriverKind::McpEndUserPermission),
             "mcp_jwt_signer" => Some(DriverKind::McpJwtSigner),
+            "hide-secrets" => Some(DriverKind::HideSecrets),
+            "hide_secrets" => Some(DriverKind::HideSecrets),
+            "block_code_execution" => Some(DriverKind::BlockCodeExecution),
+            "tool_permission" => Some(DriverKind::ToolPermission),
+            "mcp_security" => Some(DriverKind::McpSecurity),
             _ => None,
         }
     }

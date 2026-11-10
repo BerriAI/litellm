@@ -55,6 +55,12 @@ pub struct ToolDef {
     pub name: String,
     pub description: Option<String>,
     pub parameters: Option<Value>,
+    /// The `type` the tool declares (`function`, `mcp`, ...); `None` when the view could not tell.
+    pub kind: Option<String>,
+    /// The MCP server the tool belongs to, when it names one.
+    pub server: Option<String>,
+    /// The JSON pointer of the definition in the body, so that it can be removed.
+    pub path: TextPath,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +68,10 @@ pub struct ToolCall {
     pub id: Option<String>,
     pub name: String,
     pub arguments: Value,
+    pub kind: Option<String>,
+    pub server: Option<String>,
+    /// The JSON pointer of the call in the body, so that it can be removed.
+    pub path: TextPath,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
