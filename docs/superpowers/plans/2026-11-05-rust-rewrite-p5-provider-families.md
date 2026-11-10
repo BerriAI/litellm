@@ -447,6 +447,8 @@
 
 ### Task 13: provider 别名表与变体选择（§7.3.4）
 
+**状态**：已实现（E-P5T13-1，已回写设计 §7.3.4）。别名声明由 `Declared` 注入而不是读 spec 的 `aliases`，因为 ports 与 app 不依赖具体适配器 crate，原生适配器的别名同样走 `Declared`。台账测试 `alias_rows_resolve_through_the_alias_table` 未加入：内置 spec 没有别名行，加入即为空转。
+
 **Files:**
 - Create: `crates/app/src/providers/aliases.rs`
 - Modify: `crates/ports/src/provider.rs`（`ProviderRegistry::resolve`）、`tests/test_suite/suite/app/providers/p5_ledger.rs`（启用 `alias_rows_resolve_through_the_alias_table`）
