@@ -1261,6 +1261,14 @@ async fn retire_team(
         "UPDATE teams SET deleted_at = now(), updated_at = now() WHERE id = $1",
         team
     )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    sqlx::query!(
+        "INSERT INTO deferred_effects (kind, team_id) VALUES ('dek_crypto_shred', $1)
+         ON CONFLICT DO NOTHING",
+        team
+    )
     .execute(conn)
     .await
     .map_err(persistence)?;

@@ -8,6 +8,7 @@ mod cascade;
 mod catalog_refresh;
 mod config_reload;
 mod credentials;
+mod dek_shred;
 mod end_users;
 mod identity;
 pub(crate) mod inference;

@@ -128,7 +128,7 @@ async fn catalog_refresh_is_disabled_by_default() {
             .fetch_all(&pool)
             .await
             .unwrap();
-        if ["heartbeat_cleanup", "kek_rewrap"]
+        if ["heartbeat_cleanup", "kek_rewrap", "dek_crypto_shred"]
             .iter()
             .all(|job| jobs.iter().any(|j| j == job))
         {

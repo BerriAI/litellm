@@ -33,13 +33,13 @@ use crate::support::bounded;
 
 /// Who owns a test key.
 #[derive(Debug, Clone, Copy)]
-enum Owner {
+pub(super) enum Owner {
     User(UserId),
     ServiceAccount(ServiceAccountId),
 }
 
 /// Inserts an issued `active` key of `team` (D35 issuance columns).
-async fn insert_key(pool: &PgPool, org: OrgId, team: TeamId, owner: Owner) -> ApiKeyId {
+pub(super) async fn insert_key(pool: &PgPool, org: OrgId, team: TeamId, owner: Owner) -> ApiKeyId {
     let id = Ulid::new();
     let (user, sa) = match owner {
         Owner::User(u) => (Some(to_uuid(u.ulid())), None),
@@ -226,7 +226,13 @@ async fn insert_credential(pool: &PgPool, owner: Option<OrgId>, name: &str) -> C
 
 /// Inserts a billing operation of `team` in `state` (terminal states get `terminal_at`, a
 /// dispatched one its lease, as the schema requires).
-async fn insert_op(pool: &PgPool, catalog: Uuid, org: OrgId, team: TeamId, state: &str) -> Uuid {
+pub(super) async fn insert_op(
+    pool: &PgPool,
+    catalog: Uuid,
+    org: OrgId,
+    team: TeamId,
+    state: &str,
+) -> Uuid {
     let id = to_uuid(Ulid::new());
     sqlx::query!(
         "INSERT INTO billing_operations

@@ -3,6 +3,7 @@
 pub mod credentials;
 pub mod kek;
 mod plaintext_cache;
+pub mod shred;
 mod team_sealer;
 
 pub use credentials::{CredentialService, CredentialServiceError};
