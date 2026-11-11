@@ -11,6 +11,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use litellm_domain::ids::DeploymentId;
 use litellm_ports::provider::{ProviderId, ProviderRegistry};
+use litellm_ports::telemetry::{LoopMetrics, LoopName};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -57,6 +58,7 @@ pub struct ModelInfoRefresh {
     pub providers: Arc<ProviderRegistry>,
     pub credentials: Arc<dyn CredentialResolver>,
     pub cache: Arc<ModelInfoCache>,
+    pub metrics: Arc<dyn LoopMetrics>,
 }
 
 impl ModelInfoRefresh {
@@ -96,6 +98,12 @@ impl ModelInfoRefresh {
             }
         }
         self.cache.entries.store(Arc::new(next));
+        if report.failed == 0 {
+            self.metrics
+                .success(LoopName::ModelInfoRefresh, jiff::Timestamp::now());
+        } else {
+            self.metrics.failure(LoopName::ModelInfoRefresh);
+        }
         report
     }
 

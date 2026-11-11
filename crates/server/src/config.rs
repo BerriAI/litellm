@@ -235,6 +235,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) providers: ProvidersSection,
     #[serde(default)]
+    pub(crate) oauth: OauthSection,
+    #[serde(default)]
     pub(crate) responses: ResponsesSection,
     #[serde(default)]
     pub(crate) realtime: RealtimeSection,
@@ -1954,6 +1956,25 @@ impl Default for ProvidersSection {
         ProvidersSection {
             anthropic: AnthropicSection::default(),
             model_info_refresh: true,
+        }
+    }
+}
+
+/// `[oauth]` (plan P5 Task 16): the leader-elected refresh of provider OAuth access tokens.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct OauthSection {
+    /// Run the refresh job on this instance (it still runs only where it is elected).
+    pub(crate) refresh: bool,
+    /// Where a GitHub token is exchanged for a Copilot token; GitHub.com when unset.
+    pub(crate) copilot_token_url: Option<Url>,
+}
+
+impl Default for OauthSection {
+    fn default() -> Self {
+        OauthSection {
+            refresh: true,
+            copilot_token_url: None,
         }
     }
 }

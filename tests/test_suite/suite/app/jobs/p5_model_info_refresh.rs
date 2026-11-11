@@ -19,6 +19,7 @@ use litellm_infra_providers_compat::spec::{KnownIds, ProviderSpec};
 use litellm_infra_providers_compat::validate::validate;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{ProviderRegistry, ResolvedCredentials};
+use litellm_ports::telemetry::{LoopMetrics, LoopName};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
 use serde_json::json;
@@ -31,6 +32,22 @@ use crate::support::{bounded, capture_logs};
 
 const REMOTE: &str = "\n[model_listing]\nkind = \"openai_models\"\nremote_model_info = true\n";
 const LISTING: &str = "\n[model_listing]\nkind = \"openai_models\"\n";
+
+#[derive(Default)]
+struct RecordedLoops {
+    successes: std::sync::Mutex<Vec<(LoopName, jiff::Timestamp)>>,
+    failures: std::sync::Mutex<Vec<LoopName>>,
+}
+
+impl LoopMetrics for RecordedLoops {
+    fn success(&self, name: LoopName, at: jiff::Timestamp) {
+        self.successes.lock().unwrap().push((name, at));
+    }
+
+    fn failure(&self, name: LoopName) {
+        self.failures.lock().unwrap().push(name);
+    }
+}
 
 struct Fixed;
 
@@ -101,11 +118,21 @@ async fn refresher(
     policy: &UrlPolicy,
     cache: &Arc<ModelInfoCache>,
 ) -> ModelInfoRefresh {
+    refresher_reporting(world, policy, cache, Arc::default()).await
+}
+
+async fn refresher_reporting(
+    world: &World,
+    policy: &UrlPolicy,
+    cache: &Arc<ModelInfoCache>,
+    metrics: Arc<RecordedLoops>,
+) -> ModelInfoRefresh {
     ModelInfoRefresh {
         snapshot: world.publish().await,
         providers: registry(policy),
         credentials: Arc::new(Fixed),
         cache: Arc::clone(cache),
+        metrics,
     }
 }
 
@@ -292,6 +319,83 @@ async fn refresh_job_is_per_instance_not_leader_only() {
         running.await.unwrap();
 
         assert_eq!(ids(&cache, id), Some(vec!["alpha".to_owned()]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pass_without_failures_reports_its_last_success() {
+    bounded(async {
+        let upstream = RecordingServer::start().await.unwrap();
+        upstream.queue(models(&["alpha"]));
+        let mut world = World::new();
+        deployment(&mut world, "acme", &upstream);
+        let metrics = Arc::new(RecordedLoops::default());
+        let job = refresher_reporting(
+            &world,
+            &loopback(),
+            &Default::default(),
+            Arc::clone(&metrics),
+        )
+        .await;
+        let before = jiff::Timestamp::now();
+
+        job.refresh_once().await;
+
+        let successes = metrics.successes.lock().unwrap();
+        assert_eq!(successes.len(), 1);
+        let (name, at) = successes[0];
+        assert_eq!(name, LoopName::ModelInfoRefresh);
+        assert!(before <= at && at <= jiff::Timestamp::now());
+        assert!(metrics.failures.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pass_with_a_failed_listing_reports_a_failure_and_no_success() {
+    bounded(async {
+        let upstream = RecordingServer::start().await.unwrap();
+        upstream.queue(Reply::json(500, &json!({"error": "down"})));
+        let mut world = World::new();
+        deployment(&mut world, "acme", &upstream);
+        let metrics = Arc::new(RecordedLoops::default());
+        let job = refresher_reporting(
+            &world,
+            &loopback(),
+            &Default::default(),
+            Arc::clone(&metrics),
+        )
+        .await;
+
+        job.refresh_once().await;
+
+        assert_eq!(
+            *metrics.failures.lock().unwrap(),
+            vec![LoopName::ModelInfoRefresh]
+        );
+        assert!(metrics.successes.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pass_with_nothing_to_list_is_a_success() {
+    bounded(async {
+        let world = World::new();
+        let metrics = Arc::new(RecordedLoops::default());
+        let job = refresher_reporting(
+            &world,
+            &loopback(),
+            &Default::default(),
+            Arc::clone(&metrics),
+        )
+        .await;
+
+        job.refresh_once().await;
+
+        assert_eq!(metrics.successes.lock().unwrap().len(), 1);
+        assert!(metrics.failures.lock().unwrap().is_empty());
     })
     .await;
 }
