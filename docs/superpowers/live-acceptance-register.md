@@ -513,3 +513,11 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | `e2e::p5_oci_live::chat_roundtrip` | `LITELLM_TEST_OCI_TENANCY_OCID`、`LITELLM_TEST_OCI_USER_OCID`、`LITELLM_TEST_OCI_FINGERPRINT`、`LITELLM_TEST_OCI_PRIVATE_KEY_PEM`、`LITELLM_TEST_OCI_COMPARTMENT_ID` | OCI 是否接受 `rsa-sha256` 签名（含 `x-content-sha256`、`content-length`、`content-type`）的真实字节验收。单元用例只证明签名与公钥一致、覆盖文档规定的头集合 |
+
+## 30. P5 Task 16 登记（OAuth device flow 与令牌刷新）
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| `e2e::p5_device_live::chatgpt` | `LITELLM_TEST_CHATGPT_DEVICE_CLIENT_ID` | device authorization 与 refresh grant 的真实字节验收，需要人工在浏览器确认 user code。单元用例只验证本仓库构造的请求与对应答的解析 |
+| `e2e::p5_device_live::github_copilot` | `LITELLM_TEST_GITHUB_COPILOT_CLIENT_ID` | GitHub device flow 与 `copilot_internal/v2/token` 交换的真实字节验收，含 401、403、404 是否都表示 GitHub 令牌已失效 |
+| `e2e::p5_device_live::xai_oauth` | `LITELLM_TEST_XAI_DEVICE_CLIENT_ID` | xAI OAuth 模式的 device flow 与 refresh grant（含 provider 是否轮换 refresh token）的真实字节验收 |
