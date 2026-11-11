@@ -550,3 +550,21 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | fireworks_ai `rerank` | `LITELLM_TEST_FIREWORKS_AI_API_KEY` | 响应 `data` 与 `usage.prompt_tokens` 的真实字节，`documents` 对象形是否被拒，`task` 字段是否被接受 |
 | mistral `audio/speech` | `LITELLM_TEST_MISTRAL_API_KEY` | `voice_id` 必填性、响应 `audio_data` 的 base64 变体（标准或 URL 安全）与是否带用量，`response_format` 的缺省值 |
 | mistral `moderations` | `LITELLM_TEST_MISTRAL_API_KEY` | 响应是否带 `usage`，类别集合，`input` 为数组时的 `results` 对应关系 |
+
+## 34. P5 Task 19a 登记（mistral 的 OCR、files 与 batches）
+
+线格式取自厂商文档（2026-11-11，文档示例），未用真实凭证录制。缺凭证时 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| mistral `ocr` | `LITELLM_TEST_MISTRAL_API_KEY`、`LITELLM_TEST_MISTRAL_OCR_MODEL` | `usage_info.pages_processed` 与内联 PDF 实际页数的对照，`doc_size_bytes` 的含义 |
+| mistral `files` | `LITELLM_TEST_MISTRAL_API_KEY` | `purpose=batch` 上传的响应（`bytes` 文档示例为 null），`expires_after[...]` 字段是否被忽略或拒绝（上游用 `expiry`），删除不存在文件的状态码，下载内容是否为原始字节 |
+| mistral `batch/jobs` | `LITELLM_TEST_MISTRAL_API_KEY` | `model` 是否必填，`timeout_hours` 取值范围，输出文件的行格式（是否带 `response.status_code` 与 `response.body.usage`，文档未写），取消已结束任务的状态码（实现按 409 读作已结束），`CANCELLATION_REQUESTED` 之后是否总以 CANCELLED 结束 |
+
+## 35. P5 Task 19c 登记（deepseek 的 search，E-P5T19-8）
+
+线格式取自厂商文档（2026-11-11，文档示例），未用真实凭证录制。缺凭证时 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| deepseek `v1/tools/search` | `LITELLM_TEST_DEEPSEEK_API_KEY` | 响应 `results` 的真实字节，空结果是否确实不计费（文档写只有非空结果的 200 计费，对账余额变化确认），`count` 上限 50 与 `query` 128 字符上限的拒绝状态码，`localization` 之外的未知字段是否被忽略 |

@@ -535,3 +535,37 @@ fn the_resource_fields_are_part_of_the_spec_hash_only_when_declared() {
     );
     assert_ne!(plain.hash(), mapped.hash());
 }
+
+#[test]
+fn a_batches_service_needs_a_path_and_a_status_that_completes() {
+    let paths = |extra: &str| {
+        with(extra).replace(
+            "[endpoint.paths]",
+            "[endpoint.paths]\nbatches = \"/batch/jobs\"",
+        )
+    };
+    let ok = "\n[services.batches]\nunits = \"count\"\nstatus_map = { SUCCESS = \"completed\" }\n";
+    assert!(check(&paths(ok)).is_ok());
+    assert_eq!(
+        errors(&with(ok)),
+        [SpecError::ServiceWithoutPath(SpecService::Batches)]
+    );
+    assert_eq!(
+        errors(&paths("\n[services.batches]\nunits = \"count\"\n")),
+        [SpecError::ServiceStatusMapWithoutCompleted]
+    );
+    assert_eq!(
+        errors(&paths(
+            "\n[services.batches]\nunits = \"count\"\nstatus_map = { FAILED = \"failed\" }\n"
+        )),
+        [SpecError::ServiceStatusMapWithoutCompleted]
+    );
+    assert_eq!(
+        errors(&paths(&format!("{ok}content_path = \"/x/{{id}}\"\n"))),
+        [SpecError::ServiceContentPathMisplaced(SpecService::Batches)]
+    );
+    assert_eq!(
+        errors(&paths(&format!("{ok}stream = true\n"))),
+        [SpecError::ServiceNotStreamable(SpecService::Batches)]
+    );
+}

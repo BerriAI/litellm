@@ -1,0 +1,184 @@
+//! The deepseek search service the shipped spec adds (plan P5 Task 19c, design §7.4.2, §8.23.9).
+//! Each call is checked against the spec the gateway ships. The wire comes from
+//! https://api-docs.deepseek.com/guides/search, checked 2026-11-11, doc example, not recorded.
+
+use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::usage::{ServiceUnit, Usage};
+use litellm_infra_providers_compat::BUILTIN_SPECS;
+use litellm_infra_providers_compat::adapter::CompatAdapter;
+use litellm_ports::provider::ResolvedCredentials;
+use litellm_ports::search::SearchProvider;
+use litellm_protocol::search;
+use litellm_test_suite::recording_server::{RecordingServer, Reply};
+use litellm_util::secret::SecretValue;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+use super::p5_services::adapter;
+use super::wire::{SECRET, Target, call};
+
+struct Rig {
+    server: RecordingServer,
+    target: Target,
+    adapter: CompatAdapter,
+    creds: ResolvedCredentials,
+}
+
+impl Rig {
+    async fn new() -> Rig {
+        let server = RecordingServer::start().await.unwrap();
+        let base = server.base_url();
+        let text = BUILTIN_SPECS
+            .iter()
+            .find(|(spec, _)| *spec == "deepseek")
+            .map(|(_, text)| *text)
+            .unwrap();
+        let adapter = adapter(text);
+        let creds = adapter
+            .credentials_for(None, &SecretValue::new(SECRET))
+            .unwrap();
+        Rig {
+            target: Target::new("deepseek", &base, "deepseek-search"),
+            server,
+            adapter,
+            creds,
+        }
+    }
+
+    async fn search(
+        &self,
+        request: Value,
+    ) -> Result<(search::Response, Usage), litellm_ports::provider::UpstreamError> {
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        let request: search::Request = serde_json::from_value(request).unwrap();
+        self.adapter
+            .search(call(request, &view, &self.creds, &span))
+            .await
+    }
+}
+
+fn queries(usage: &Usage) -> Option<Decimal> {
+    usage
+        .service
+        .get(&ServiceUnit::SearchQueries { tier: None })
+        .map(|quantity| quantity.value())
+}
+
+fn hit(url: &str) -> Value {
+    json!({
+        "rerank_score": 2.5, "title": "t", "url": url, "snippet": "s", "summary": "m",
+        "content": "", "site_name": null, "site_icon": null, "date": null, "authority": 3
+    })
+}
+
+#[tokio::test]
+async fn deepseek_search_counts_queries_not_results() {
+    let rig = Rig::new().await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"results": [hit("https://a.test"), hit("https://b.test"), hit("https://c.test")]}),
+    ));
+    let (response, usage) = rig
+        .search(json!({"query": "rust", "max_results": 5}))
+        .await
+        .unwrap();
+    assert_eq!(queries(&usage), Some(Decimal::ONE));
+    let results: Vec<Value> = serde_json::from_str(response.results.get()).unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[1]["url"], "https://b.test");
+}
+
+#[tokio::test]
+async fn deepseek_search_request_matches_declared_service() {
+    let rig = Rig::new().await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"results": [hit("https://a.test")]}),
+    ));
+    rig.search(json!({
+        "query": "rust site:docs.rs", "max_results": 5, "ori_question": "how to rust",
+        "need_content": true
+    }))
+    .await
+    .unwrap();
+    let sent = &rig.server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/v1/tools/search")
+    );
+    assert_eq!(
+        sent.header("authorization"),
+        Some(&*format!("Bearer {SECRET}"))
+    );
+    assert_eq!(
+        sent.json(),
+        json!({
+            "query": "rust site:docs.rs", "count": 5, "ori_question": "how to rust",
+            "need_content": true
+        })
+    );
+}
+
+#[tokio::test]
+async fn deepseek_search_refuses_what_its_wire_cannot_carry_before_sending() {
+    let rig = Rig::new().await;
+    for extra in [
+        json!({"query": ["a", "b"]}),
+        json!({"max_tokens": 100}),
+        json!({"max_tokens_per_page": 100}),
+        json!({"country": "US"}),
+        json!({"search_domain_filter": ["docs.rs"]}),
+        json!({"search_recency_filter": "week"}),
+        json!({"localization": "203.0.113.9"}),
+    ] {
+        let mut body = json!({"query": "rust"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let error = rig.search(body).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false)
+        );
+    }
+    assert!(rig.server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn deepseek_search_without_results_is_not_billed() {
+    let rig = Rig::new().await;
+    rig.server.queue(Reply::json(200, &json!({"results": []})));
+    let (_, usage) = rig.search(json!({"query": "zzzz"})).await.unwrap();
+    assert_eq!(queries(&usage), Some(Decimal::ZERO));
+}
+
+#[tokio::test]
+async fn deepseek_search_with_unreadable_results_settles_at_the_requested_query() {
+    let rig = Rig::new().await;
+    rig.server
+        .queue(Reply::json(200, &json!({"results": {"unexpected": true}})));
+    let (_, usage) = rig.search(json!({"query": "rust"})).await.unwrap();
+    assert_eq!(queries(&usage), Some(Decimal::ONE));
+}
+
+#[tokio::test]
+async fn deepseek_search_error_status_and_malformed_body_are_failures() {
+    let rig = Rig::new().await;
+    rig.server
+        .queue(Reply::json(402, &json!({"error": {"message": "balance"}})));
+    let error = rig.search(json!({"query": "rust"})).await.unwrap_err();
+    assert_eq!(error.status, Some(402));
+    rig.server.queue(Reply::json(200, &json!({"nothing": 1})));
+    assert!(rig.search(json!({"query": "rust"})).await.is_err());
+}
+
+#[test]
+fn the_deepseek_spec_exposes_the_search_port() {
+    let text = BUILTIN_SPECS
+        .iter()
+        .find(|(spec, _)| *spec == "deepseek")
+        .map(|(_, text)| *text)
+        .unwrap();
+    assert!(adapter(text).ports().families.search.is_some());
+}

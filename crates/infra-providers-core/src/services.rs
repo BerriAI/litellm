@@ -13,13 +13,15 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_ports::media::{image_unit, pixels_of};
 use litellm_ports::provider::{
-    AudioProvider, Call, CallResult, CancelAck, Created, DeleteOutcome, DeploymentView,
-    FilesProvider, ImageStreamEvent, ImagesProvider, JobPoll, ModerationsProvider, OcrProvider,
-    Outcome, ProviderFuture, ProviderJobRef, ProviderResourceRef, RerankProvider,
+    AudioProvider, BatchesProvider, Call, CallResult, CancelAck, Created, DeleteOutcome,
+    DeploymentView, FilesProvider, ImageStreamEvent, ImagesProvider, JobPoll, ModerationsProvider,
+    OcrProvider, Outcome, ProviderFuture, ProviderJobRef, ProviderResourceRef, RerankProvider,
     ResolvedCredentials, StreamItem, UnaryResult, Upload, UploadPart, UpstreamError, VideoProvider,
     VideoRequest,
 };
-use litellm_protocol::{audio, files, images, moderations, ocr, rerank, video};
+use litellm_ports::search::SearchProvider;
+use litellm_protocol::{audio, batches, files, images, moderations, ocr, rerank, search, video};
+use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -30,10 +32,11 @@ use crate::adapter::{
 };
 use crate::deadline::{attempt_deadline, complete_by, stream_by};
 use crate::events::{Parsed, sse_items};
-use crate::exchange::{after_send, parse_json};
+use crate::exchange::{after_send, malformed, parse_json, sent_failure};
 use crate::form::Form;
 use crate::native_services::SERVICE_IMPLS;
 use crate::spec::{ServiceUnits, SpecService, model_of};
+use crate::stream::MAX_NDJSON_LINE_BYTES;
 use crate::transport::PodRoute;
 
 const IMAGE_EDIT_FIELDS: [&str; 3] = ["image", "image[]", MASK];
@@ -55,6 +58,10 @@ pub trait ServiceImpl: Send + Sync {
     fn bounded_by_request(&self) -> bool {
         false
     }
+
+    fn billed_queries(&self, requested: u64, _response: &search::Response) -> u64 {
+        requested
+    }
 }
 
 /// Compiled-in service implementations by the id a spec names in `[services.*] native`.
@@ -66,7 +73,7 @@ pub mod wire {
     use bytes::Bytes;
     use litellm_domain::money::Quantity;
     use litellm_domain::router::UpstreamErrorClass;
-    use litellm_domain::usage::{ServiceUnit, Usage, VideoResolution};
+    use litellm_domain::usage::{ServiceTier, ServiceUnit, Usage, VideoResolution};
     use litellm_ports::provider::{ImageStreamEvent, UpstreamError};
     use litellm_protocol::{audio, files, images, video};
     use rust_decimal::Decimal;
@@ -87,6 +94,56 @@ pub mod wire {
             requests: 1,
             ..Usage::default()
         }
+    }
+
+    pub fn searches(queries: u64) -> Usage {
+        let mut usage = requested();
+        usage.service.insert(
+            ServiceUnit::SearchQueries { tier: None },
+            Quantity::from_u64(queries),
+        );
+        usage
+    }
+
+    pub fn batch_total() -> Usage {
+        Usage {
+            service_tier: ServiceTier::Batch,
+            ..Usage::default()
+        }
+    }
+
+    /// Adds the `usage` object of one batch row: `prompt_tokens` and `completion_tokens` (chat) or
+    /// `input_tokens` and `output_tokens` (responses, embeddings), with `cached_tokens` and
+    /// `reasoning_tokens` among their details. `None` when a sum overflows. A row without usage
+    /// counts as one request with no tokens.
+    pub fn add_row(total: &mut Usage, row: &Value) -> Option<()> {
+        let first = |names: &[&str]| names.iter().find_map(|name| row.get(*name)?.as_u64());
+        let prompt = first(&["prompt_tokens", "input_tokens"]).unwrap_or(0);
+        let completion = first(&["completion_tokens", "output_tokens"]).unwrap_or(0);
+        let detail = |names: &[&str], field: &str| {
+            names
+                .iter()
+                .find_map(|name| row.get(*name)?.get(field)?.as_u64())
+                .unwrap_or(0)
+        };
+        let cached = detail(
+            &["prompt_tokens_details", "input_tokens_details"],
+            "cached_tokens",
+        );
+        let reasoning = detail(
+            &["completion_tokens_details", "output_tokens_details"],
+            "reasoning_tokens",
+        );
+        total.input_uncached = total
+            .input_uncached
+            .checked_add(prompt.saturating_sub(cached))?;
+        total.cache_read = total.cache_read.checked_add(cached)?;
+        total.output_text = total
+            .output_text
+            .checked_add(completion.saturating_sub(reasoning))?;
+        total.output_reasoning = total.output_reasoning.checked_add(reasoning)?;
+        total.requests = total.requests.checked_add(1)?;
+        Some(())
     }
 
     pub fn images(usage: Option<&images::Usage>) -> Usage {
@@ -778,6 +835,8 @@ impl OcrProvider for CompatAdapter {
 
 const UNSUPPORTED: u16 = 501;
 const NOT_FOUND: u16 = 404;
+const CONFLICT: u16 = 409;
+const BATCH_MODEL: &str = "model";
 const FILE_FIELD: &str = "file";
 
 impl<'a> Env<'a> {
@@ -884,17 +943,17 @@ impl CompatAdapter {
         Ok(stream_by(chunks, first_by, env.timeouts.idle, |_| true).boxed())
     }
 
-    fn video_phase(&self, video: video::Video) -> JobPoll<video::Video> {
+    fn job_phase<S>(&self, service: SpecService, literal: &str, status: S) -> JobPoll<S> {
         let ended = self
             .spec()
             .spec()
             .services
-            .get(&SpecService::VideoCreate)
-            .and_then(|declared| declared.status_map.get(&video.status))
+            .get(&service)
+            .and_then(|declared| declared.status_map.get(literal))
             .map(|end| end.terminal());
         match ended {
-            Some(terminal) => JobPoll::Terminal(video, terminal),
-            None => JobPoll::Running(video),
+            Some(terminal) => JobPoll::Terminal(status, terminal),
+            None => JobPoll::Running(status),
         }
     }
 }
@@ -1031,7 +1090,10 @@ impl VideoProvider for CompatAdapter {
                 )
                 .await;
             match polled {
-                Ok(status) => Ok(self.video_phase(status)),
+                Ok(status) => {
+                    let literal = status.status.clone();
+                    Ok(self.job_phase(SpecService::VideoCreate, &literal, status))
+                }
                 Err(err) if err.status == Some(NOT_FOUND) => Ok(JobPoll::NotFound),
                 Err(err) => Err(err),
             }
@@ -1069,6 +1131,201 @@ impl VideoProvider for CompatAdapter {
         Box::pin(async move {
             self.resource_content(&Env::bare(d, c), SpecService::VideoCreate, job.expose())
                 .await
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct BatchRow {
+    response: Option<BatchRowResponse>,
+}
+
+#[derive(Deserialize)]
+struct BatchRowResponse {
+    status_code: Option<u64>,
+    body: Option<Value>,
+}
+
+const BATCH_ROW_OK: u64 = 200;
+
+fn add_batch_line(total: &mut Usage, line: &[u8]) -> Result<(), UpstreamError> {
+    if line.trim_ascii().is_empty() {
+        return Ok(());
+    }
+    let row: BatchRow = serde_json::from_slice(line).map_err(|_| malformed())?;
+    let Some(BatchRowResponse {
+        status_code,
+        body: Some(body),
+    }) = row.response
+    else {
+        return Ok(());
+    };
+    if status_code.is_some_and(|code| code != BATCH_ROW_OK) {
+        return Ok(());
+    }
+    wire::add_row(total, body.get("usage").unwrap_or(&Value::Null))
+        .ok_or_else(|| sent_failure(UpstreamErrorClass::Server))
+}
+
+impl CompatAdapter {
+    async fn batch_json(
+        &self,
+        env: &Env<'_>,
+        method: Method,
+        path: ResourcePath<'_>,
+        body: ServiceBody,
+    ) -> Result<batches::Batch, UpstreamError> {
+        let wire = self
+            .resource_bytes(env, SpecService::Batches, method, path, body)
+            .await?;
+        let canonical = match self.native(SpecService::Batches)? {
+            Some(native) => native.response(wire)?,
+            None => wire,
+        };
+        parse_json(&canonical)
+    }
+
+    async fn sum_batch_file(
+        &self,
+        env: &Env<'_>,
+        file: &str,
+        total: &mut Usage,
+    ) -> Result<(), UpstreamError> {
+        let mut chunks = self.resource_content(env, SpecService::Files, file).await?;
+        let mut pending = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            pending.extend_from_slice(&chunk?);
+            while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                add_batch_line(total, &line)?;
+            }
+            if pending.len() > MAX_NDJSON_LINE_BYTES {
+                return Err(malformed());
+            }
+        }
+        add_batch_line(total, &pending)
+    }
+}
+
+impl BatchesProvider for CompatAdapter {
+    fn submit<'a>(
+        &'a self,
+        call: Call<'a, batches::CreateRequest>,
+    ) -> ProviderFuture<'a, ProviderJobRef> {
+        Box::pin(async move {
+            let env = Env::of(&call);
+            let mut request = serde_json::to_value(&call.request)
+                .map_err(|_| refusal(UpstreamErrorClass::Server))?;
+            if self.native(SpecService::Batches)?.is_some()
+                && let Some(fields) = request.as_object_mut()
+            {
+                fields.insert(
+                    BATCH_MODEL.to_owned(),
+                    Value::String(model_of(env.d).into_owned()),
+                );
+            }
+            let body = self.service_body(SpecService::Batches, &request)?;
+            let started = self
+                .batch_json(&env, Method::POST, ResourcePath::Under(&[]), body)
+                .await?;
+            Ok(ProviderJobRef::new(started.id))
+        })
+    }
+
+    fn poll<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, JobPoll<batches::Batch>> {
+        Box::pin(async move {
+            let polled = self
+                .batch_json(
+                    &Env::bare(d, c),
+                    Method::GET,
+                    ResourcePath::Under(&[job.expose()]),
+                    ServiceBody::Empty,
+                )
+                .await;
+            match polled {
+                Ok(status) => {
+                    let literal = status.status.clone();
+                    Ok(self.job_phase(SpecService::Batches, &literal, status))
+                }
+                Err(err) if err.status == Some(NOT_FOUND) => Ok(JobPoll::NotFound),
+                Err(err) => Err(err),
+            }
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, CancelAck> {
+        Box::pin(async move {
+            let path = ResourcePath::Under(&[job.expose(), "cancel"]);
+            match self
+                .resource_bytes(
+                    &Env::bare(d, c),
+                    SpecService::Batches,
+                    Method::POST,
+                    path,
+                    ServiceBody::Empty,
+                )
+                .await
+            {
+                Ok(_) => Ok(CancelAck::Accepted),
+                Err(err) if err.status == Some(CONFLICT) => Ok(CancelAck::AlreadyTerminal),
+                Err(err) => Err(err),
+            }
+        })
+    }
+
+    fn finalize<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        _job: &'a ProviderJobRef,
+        status: &'a batches::Batch,
+    ) -> ProviderFuture<'a, Usage> {
+        Box::pin(async move {
+            let env = Env::bare(d, c);
+            let mut total = wire::batch_total();
+            for file in [&status.output_file_id, &status.error_file_id] {
+                if let Some(file) = file.value() {
+                    self.sum_batch_file(&env, file, &mut total).await?;
+                }
+            }
+            Ok(total)
+        })
+    }
+}
+
+impl SearchProvider for CompatAdapter {
+    fn search<'a>(&'a self, call: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {
+        Box::pin(async move {
+            let env = Env::of(&call);
+            let queries = call.request.query_count();
+            let body = self.service_body(SpecService::Search, &call.request)?;
+            let wire = self
+                .resource_bytes(
+                    &env,
+                    SpecService::Search,
+                    Method::POST,
+                    ResourcePath::Under(&[]),
+                    body,
+                )
+                .await?;
+            let native = self.native(SpecService::Search)?;
+            let canonical = match native {
+                Some(native) => native.response(wire)?,
+                None => wire,
+            };
+            let response: search::Response = parse_json(&canonical)?;
+            let billed = native.map_or(queries, |native| native.billed_queries(queries, &response));
+            Ok((response, wire::searches(billed)))
         })
     }
 }

@@ -594,7 +594,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 ### Task 19: S2 线格式特殊余项（拆为 19a mistral、19b xai、19c deepseek，各自独立评审）
 
-**状态（首批已实现，E-P5T19-1 至 E-P5T19-4，已回写设计 §7.4.2）**：`ServiceImpl` 成为线格式翻译器，`native_services` 落在 `infra-providers-core`，并落地 Task 18 转来的三个端点 `fireworks_ai_rerank`、`mistral_tts`、`mistral_moderations`。19a 的 mistral OCR、batch、files，19b 与 19c 尚未开始。
+**状态（首批已实现，E-P5T19-1 至 E-P5T19-4，已回写设计 §7.4.2）**：`ServiceImpl` 成为线格式翻译器，`native_services` 落在 `infra-providers-core`，并落地 Task 18 转来的三个端点 `fireworks_ai_rerank`、`mistral_tts`、`mistral_moderations`。19a 已实现（E-P5T19-5 至 E-P5T19-7）：mistral OCR 与 files 只需 spec 声明，batches 新增 `SpecService::Batches` 与 `BatchesProvider for CompatAdapter` 加原生翻译器 `mistral_batches`，live 登记 §34；与计划偏差：翻译器与注册表仍在 core，OCR 与 files 无独立 `ServiceImpl`（通用实现已覆盖），测试在 `p5_s2a.rs`。19c 已实现：`SpecService::Search` 与 `SearchProvider for CompatAdapter`，原生翻译器 `deepseek_search`（每次一条 query，空结果不计费）；`deepseek_search_without_evidence_is_unboundable_under_hard_budget` 无法成立，`FrozenBody` 没有搜索请求体，搜索路由与上界归 P9，已改为 `deepseek_search_without_results_is_not_billed` 与未知结果形状按请求 query 数结算两例。19b 未开始，文档证据不足，见交接报告。
 
 共同前置：Task 9 的 `ServiceImpl` 与 `SERVICE_IMPLS`，P4 Task 4 的端口，参考实现 `litellm-rust/crates/llms/src/{mistral,deepseek}`。`native_services/mod.rs` 由 19a 创建，19b、19c 只加注册行。
 

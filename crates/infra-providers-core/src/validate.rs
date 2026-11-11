@@ -190,10 +190,10 @@ fn service_resource_fields(
         .values()
         .any(|end| *end == JobEnd::Completed);
     match service {
-        SpecService::VideoCreate if !completes => {
+        SpecService::VideoCreate | SpecService::Batches if !completes => {
             errors.push(SpecError::ServiceStatusMapWithoutCompleted);
         }
-        SpecService::VideoCreate => {}
+        SpecService::VideoCreate | SpecService::Batches => {}
         _ if !declared.status_map.is_empty() => {
             errors.push(SpecError::ServiceStatusMapMisplaced(service));
         }
