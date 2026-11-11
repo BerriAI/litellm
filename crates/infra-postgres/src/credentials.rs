@@ -1,16 +1,20 @@
 //! Credential writes with the scope's configuration revision bumped in the same transaction
 //! (design §8.13).
 
-use litellm_domain::ids::{CredentialId, OrgId};
-use litellm_ports::config::ConfigScope;
+use litellm_domain::credential::CredentialKind;
+use litellm_domain::ids::{CredentialId, OrgId, UserId};
+use litellm_ports::config::{ConfigScope, CredentialRow};
 use litellm_ports::credentials::{
-    CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential,
+    CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential, OauthCredentialRepo,
+    OauthRepoError,
 };
+use litellm_ports::jobs::LeaderLease;
 use litellm_ports::secrets::{KekId, SealedRecord};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::ids::{from_uuid, to_uuid};
+use crate::jobs::fence;
 use crate::pools::PgPools;
 use crate::revision::bump;
 
@@ -131,7 +135,8 @@ impl CredentialRepo for PgCredentialRepo {
         require_active_kek(&mut tx, sealed).await?;
         let row = sqlx::query!(
             "UPDATE credentials SET ciphertext = $3, wrapped_dek = $4, kek_id = $5, \
-             version = version + 1, updated_at = now() WHERE id = $1 AND version = $2 \
+             version = version + 1, reauth_required = false, updated_at = now() \
+             WHERE id = $1 AND version = $2 \
              AND owner_org IS NOT DISTINCT FROM $6 AND owner_user_id IS NOT DISTINCT FROM $7 \
              AND credential_kind = $8 RETURNING owner_org, version",
             to_uuid(id.ulid()),
@@ -154,5 +159,138 @@ impl CredentialRepo for PgCredentialRepo {
         bump(&mut tx, &scope).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         version(row.version)
+    }
+}
+
+/// The provider OAuth refresh job's reads and fenced writes, through the admin pool.
+#[derive(Debug, Clone)]
+pub struct PgOauthCredentialRepo {
+    pool: PgPool,
+}
+
+impl PgOauthCredentialRepo {
+    pub fn new(pools: &PgPools) -> PgOauthCredentialRepo {
+        PgOauthCredentialRepo {
+            pool: pools.admin().clone(),
+        }
+    }
+}
+
+fn oauth_db(e: impl std::fmt::Display) -> OauthRepoError {
+    OauthRepoError::Db(e.to_string())
+}
+
+fn scope_of(owner_org: Option<Uuid>) -> ConfigScope {
+    match owner_org {
+        None => ConfigScope::Global,
+        Some(org) => ConfigScope::Org(OrgId::new(from_uuid(org))),
+    }
+}
+
+impl OauthCredentialRepo for PgOauthCredentialRepo {
+    async fn ensure_leader(&self, lease: &LeaderLease) -> Result<(), OauthRepoError> {
+        let mut tx = self.pool.begin().await.map_err(oauth_db)?;
+        fence(&mut tx, lease)
+            .await
+            .map_err(OauthRepoError::Fenced)?;
+        tx.commit().await.map_err(oauth_db)
+    }
+
+    async fn refreshable(&self) -> Result<Vec<CredentialRow>, OauthRepoError> {
+        let rows = sqlx::query!(
+            "SELECT id, owner_org, owner_user_id, name, allowed_provider, allowed_origins, \
+             ciphertext, wrapped_dek, kek_id, version FROM credentials \
+             WHERE credential_kind = 'oauth_device' AND NOT reauth_required ORDER BY id"
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(oauth_db)?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(CredentialRow {
+                    id: CredentialId::new(from_uuid(r.id)),
+                    owner_org: r.owner_org.map(|o| OrgId::new(from_uuid(o))),
+                    owner_user_id: r.owner_user_id.map(|u| UserId::new(from_uuid(u))),
+                    name: r.name,
+                    kind: CredentialKind::OauthDevice,
+                    allowed_provider: r.allowed_provider,
+                    allowed_origins: r.allowed_origins,
+                    sealed: SealedRecord {
+                        kek_id: KekId(r.kek_id),
+                        wrapped_dek: r.wrapped_dek,
+                        ciphertext: r.ciphertext,
+                    },
+                    version: u64::try_from(r.version).map_err(|_| {
+                        oauth_db(format!("negative credential version {}", r.version))
+                    })?,
+                })
+            })
+            .collect()
+    }
+
+    async fn rotate(
+        &self,
+        lease: &LeaderLease,
+        id: CredentialId,
+        expected_version: u64,
+        sealed: &SealedRecord,
+    ) -> Result<u64, OauthRepoError> {
+        let expected =
+            i64::try_from(expected_version).map_err(|_| oauth_db("version out of range"))?;
+        let mut tx = self.pool.begin().await.map_err(oauth_db)?;
+        fence(&mut tx, lease)
+            .await
+            .map_err(OauthRepoError::Fenced)?;
+        require_active_kek(&mut tx, sealed)
+            .await
+            .map_err(|e| match e {
+                CredentialRepoError::StaleKek => OauthRepoError::StaleKek,
+                other => oauth_db(other),
+            })?;
+        let row = sqlx::query!(
+            "UPDATE credentials SET ciphertext = $3, wrapped_dek = $4, kek_id = $5, \
+             version = version + 1, updated_at = now() WHERE id = $1 AND version = $2 \
+             AND credential_kind = 'oauth_device' AND NOT reauth_required \
+             RETURNING owner_org, version",
+            to_uuid(id.ulid()),
+            expected,
+            sealed.ciphertext,
+            sealed.wrapped_dek,
+            sealed.kek_id.0
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(oauth_db)?
+        .ok_or(OauthRepoError::VersionConflict)?;
+        bump(&mut tx, &scope_of(row.owner_org))
+            .await
+            .map_err(oauth_db)?;
+        tx.commit().await.map_err(oauth_db)?;
+        u64::try_from(row.version).map_err(|_| oauth_db("negative credential version"))
+    }
+
+    async fn require_reauth(
+        &self,
+        lease: &LeaderLease,
+        id: CredentialId,
+        expected_version: u64,
+    ) -> Result<bool, OauthRepoError> {
+        let expected =
+            i64::try_from(expected_version).map_err(|_| oauth_db("version out of range"))?;
+        let mut tx = self.pool.begin().await.map_err(oauth_db)?;
+        fence(&mut tx, lease)
+            .await
+            .map_err(OauthRepoError::Fenced)?;
+        let updated = sqlx::query!(
+            "UPDATE credentials SET reauth_required = true, updated_at = now() \
+             WHERE id = $1 AND version = $2 AND credential_kind = 'oauth_device' RETURNING id",
+            to_uuid(id.ulid()),
+            expected
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(oauth_db)?;
+        tx.commit().await.map_err(oauth_db)?;
+        Ok(updated.is_some())
     }
 }

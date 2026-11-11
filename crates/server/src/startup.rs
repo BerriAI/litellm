@@ -38,9 +38,10 @@ use litellm_app::inference::{
     Tokenizers,
 };
 use litellm_app::jobs::{
-    ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup,
-    JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery, ModelInfoCache,
-    ModelInfoRefresh, PartitionMaintenance, PriceBackfill, ProbeServices, PtuAccrual,
+    ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, DynJob,
+    IdempotencyCleanup, JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery,
+    ModelInfoCache, ModelInfoRefresh, OauthRefreshJob, PartitionMaintenance, PriceBackfill,
+    ProbeServices, PtuAccrual,
 };
 use litellm_app::license::{GateCounters, LicenseHandle, RuntimeGate};
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
@@ -56,7 +57,7 @@ use litellm_app::responses::{ResponsesService, StoredResponses};
 use litellm_app::router::Router as CallRouter;
 use litellm_app::router::health::HealthView;
 use litellm_app::secrets::kek::KekRewrapJob;
-use litellm_app::secrets::{CredentialService, PlaintextCache, TeamSealer};
+use litellm_app::secrets::{CredentialService, OauthTokenVault, PlaintextCache, TeamSealer};
 use litellm_app::uploads::BodyLimits;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::cost::catalog::IntegrityLimits;
@@ -65,13 +66,17 @@ use litellm_domain::secret_ref::SecretField;
 use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
+use litellm_infra_cloud_auth::device_flow::{
+    COPILOT_TOKEN_URL, CopilotTokenExchange, OauthTokenExchange,
+};
+use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::ws::HttpSocketDialer;
-use litellm_infra_http::{HttpClients, SystemResolver};
+use litellm_infra_http::{Egress, HttpClients, SystemResolver};
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
-use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::credentials::{PgCredentialRepo, PgOauthCredentialRepo};
 use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
@@ -97,7 +102,7 @@ use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_redis::{
     KeySpace, RedisCache, RedisClient, RedisEventWake, RedisHealthStore, RedisLimiter, RedisMode,
-    RedisStatus,
+    RedisOauthTokens, RedisStatus,
 };
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
@@ -463,7 +468,17 @@ async fn start(
     let billing = PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen));
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
     let providers = provider_services(&boot, &secrets, &snapshot, &credential_service)?;
-    model_info_loop(cfg, role, &snapshot, &providers, life.tasks());
+    let metrics = MetricsRegistry::new(BTreeSet::new())
+        .map(Arc::new)
+        .map_err(fail(SCHEDULER, Exit::Other, "metrics_invalid"))?;
+    model_info_loop(
+        cfg,
+        role,
+        &snapshot,
+        &providers,
+        Arc::clone(&metrics),
+        life.tasks(),
+    );
     let team_sealer = Arc::new(TeamSealer::new(
         Arc::clone(&secrets.keyring),
         PgTeamDekRepo::new(&pools),
@@ -487,6 +502,8 @@ async fn start(
             providers: &providers,
             health: Arc::clone(&health_store) as Arc<dyn HealthStore>,
             instance,
+            redis: redis.clone(),
+            keys: keys.clone(),
         },
     )?;
     for job in identity.jobs(&pools)? {
@@ -528,6 +545,7 @@ async fn start(
                 instance,
                 live,
                 readiness: readiness.handle.clone(),
+                metrics,
             })?;
             life.inference = Some(inference.shutdown_handles());
             inference.surface.load_routes().await.map_err(fail(
@@ -641,6 +659,7 @@ struct InferenceParts<'a> {
     instance: InstanceId,
     live: watch::Receiver<u32>,
     readiness: ReadinessHandle,
+    metrics: Arc<MetricsRegistry>,
 }
 
 /// The sealer of team data keys over the PostgreSQL key store.
@@ -748,6 +767,8 @@ struct UpstreamJobs<'a> {
     providers: &'a ProviderServices,
     health: Arc<dyn HealthStore>,
     instance: InstanceId,
+    redis: RedisClient,
+    keys: KeySpace,
 }
 
 fn tokenizers(cfg: &BootstrapConfig) -> Result<Tokenizers, StartupError> {
@@ -785,6 +806,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         instance,
         live,
         readiness,
+        metrics,
     } = parts;
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -861,9 +883,6 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         Exit::Other,
         "provenance_sealer_invalid",
     ))?;
-    let metrics = MetricsRegistry::new(BTreeSet::new())
-        .map(Arc::new)
-        .map_err(fail(SCHEDULER, Exit::Other, "metrics_invalid"))?;
     let capabilities = PlatformCapabilities::new(cfg.inference.capabilities());
     tracing::info!(
         call_resolver = true,
@@ -1453,7 +1472,7 @@ fn scheduler(
         store: PgKekStore::new(pools),
         deks: PgWrappedDekRepo::new(pools),
         registry,
-        envelope: keyring,
+        envelope: Arc::clone(&keyring),
         ttl: cfg.heartbeat.ttl,
         batch: REWRAP_BATCH,
     }));
@@ -1520,7 +1539,12 @@ fn scheduler(
         providers,
         health,
         instance,
+        redis,
+        keys,
     } = upstream;
+    if cfg.oauth.refresh {
+        jobs.register(oauth_refresh_job(boot, pools, &redis, &keys, keyring)?);
+    }
     jobs.register(Box::new(ModelDiscovery {
         snapshot: snapshot.clone(),
         providers: Arc::clone(&providers.registry),
@@ -1572,12 +1596,54 @@ fn billing_loops(
     Some(guard)
 }
 
+/// The provider OAuth token refresh: leader-elected, the only user of refresh tokens.
+fn oauth_refresh_job(
+    boot: &Bootstrap,
+    pools: &PgPools,
+    redis: &RedisClient,
+    keys: &KeySpace,
+    keyring: Arc<KeyRing>,
+) -> Result<Box<dyn DynJob>, StartupError> {
+    let cfg = &boot.loaded.config;
+    let egress = TokenEgress::new(
+        boot.http.clone(),
+        cfg.http.global_url_policy(),
+        Egress::Direct,
+    );
+    let copilot_url = match &cfg.oauth.copilot_token_url {
+        Some(url) => url.clone(),
+        None => {
+            COPILOT_TOKEN_URL
+                .parse()
+                .map_err(fail(SCHEDULER, Exit::Config, "config_invalid"))?
+        }
+    };
+    let copilot = CopilotTokenExchange::new(egress.clone(), copilot_url).map_err(fail(
+        SCHEDULER,
+        Exit::Config,
+        "config_invalid",
+    ))?;
+    let vault = OauthTokenVault::new(
+        RedisOauthTokens::new(redis.clone(), keys.clone()),
+        Arc::clone(&keyring),
+    );
+    Ok(Box::new(OauthRefreshJob::new(
+        PgOauthCredentialRepo::new(pools),
+        OauthTokenExchange::new(egress, copilot),
+        vault,
+        keyring,
+        PgKekStore::new(pools),
+        SystemClock,
+    )))
+}
+
 /// The upstream model info refresh (a local loop of every instance that serves requests, D35).
 fn model_info_loop(
     cfg: &BootstrapConfig,
     role: Role,
     snapshot: &SnapshotHandle,
     providers: &ProviderServices,
+    metrics: Arc<MetricsRegistry>,
     tasks: Tasks<'_>,
 ) {
     if !cfg.providers.model_info_refresh || !matches!(role, Role::All | Role::DataPlane) {
@@ -1589,6 +1655,7 @@ fn model_info_loop(
         providers: Arc::clone(&providers.registry),
         credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
         cache: Arc::new(ModelInfoCache::default()),
+        metrics,
     };
     set.spawn(refresh.run(MODEL_INFO_PERIOD, stop.clone()));
 }
