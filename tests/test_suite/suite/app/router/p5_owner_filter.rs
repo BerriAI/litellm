@@ -6,7 +6,7 @@ use litellm_app::router::{RouterError, group_deployments};
 use litellm_domain::ids::UserId;
 use ulid::Ulid;
 
-use super::fixture::{World, ask, credential_row};
+use super::fixture::{World, ask, credential, credential_row};
 use crate::support::bounded;
 
 fn user() -> UserId {
@@ -138,6 +138,51 @@ async fn credentials_without_an_owner_user_are_open_to_every_key() {
             fx.principal.user = caller;
             assert_eq!(fx.chosen(group).await, deployment);
             assert_eq!(fx.chosen(global_group).await, global_deployment);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_deployment_whose_credential_row_is_absent_from_its_scope_is_refused() {
+    bounded(async {
+        let mut world = World::new();
+        let group = world.private_group(None, "private");
+        let shared = world.deployment(group, "openai");
+        let missing = world.deployment_with(group, "openai", |row| {
+            row.credential_id = Some(credential());
+            row.weight = 1000;
+        });
+        let global_credential = credential_row(None, None);
+        let global_id = global_credential.id;
+        world.credentials.push(global_credential);
+        let in_wrong_scope = world.deployment_with(group, "openai", |row| {
+            row.credential_id = Some(global_id);
+            row.weight = 1000;
+        });
+        let snapshot = world.publish().await;
+        let mut principal = world.principal();
+        let mut fx = world.start("p5_owner_filter_missing").await;
+
+        for caller in [Some(user()), None] {
+            principal.user = caller;
+            fx.principal.user = caller;
+            let seen = group_deployments(&snapshot.load(), &principal, group);
+            assert_eq!(
+                seen.iter().map(|row| row.id).collect::<Vec<_>>(),
+                vec![shared]
+            );
+            for _ in 0..5 {
+                assert_eq!(fx.chosen(group).await, shared);
+            }
+            for refused in [missing, in_wrong_scope] {
+                let mut pinned = ask(group);
+                pinned.controls.deployment_id = Some(refused);
+                assert_eq!(
+                    fx.route(&pinned).await.unwrap_err(),
+                    RouterError::NoAuthorizedCandidate
+                );
+            }
         }
     })
     .await;

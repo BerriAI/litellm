@@ -137,10 +137,14 @@ pub(super) fn credential_owner_allows(
         None => Some(&snapshot.global.credentials),
         Some(org) => snapshot.orgs.get(&org).map(|config| &config.credentials),
     };
-    let owner = credentials
-        .and_then(|rows| rows.iter().find(|candidate| candidate.id == credential))
-        .and_then(|candidate| candidate.owner_user_id);
-    owner.is_none_or(|user| principal.user == Some(user))
+    let Some(found) =
+        credentials.and_then(|rows| rows.iter().find(|candidate| candidate.id == credential))
+    else {
+        return false;
+    };
+    found
+        .owner_user_id
+        .is_none_or(|user| principal.user == Some(user))
 }
 
 /// The deployments of the group that this request may still try, in snapshot order.

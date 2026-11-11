@@ -502,6 +502,13 @@ impl World {
     }
 
     /// Publishes the rows and builds the router over a fresh Redis prefix.
+    pub(crate) fn stored_credential(&mut self) -> CredentialId {
+        let row = credential_row(None, None);
+        let id = row.id;
+        self.credentials.push(row);
+        id
+    }
+
     pub(crate) async fn start(self, case: &str) -> Fx {
         let redis = TestRedis::new(case).unwrap();
         let store = Arc::new(FlakyStore {
