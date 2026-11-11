@@ -34,6 +34,7 @@ pub mod ocr;
 pub mod realtime;
 pub mod rerank;
 pub mod responses;
+pub mod search;
 pub mod skills;
 pub mod sse;
 pub mod utils;
