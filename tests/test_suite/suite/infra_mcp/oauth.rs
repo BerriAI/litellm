@@ -2189,10 +2189,15 @@ async fn identity_binding_audit_mode_records_but_allows() {
         .configure(|c| c.email = Some("bob@example.com".to_owned()));
     env.complete(&client, &t, &alice).await.unwrap();
     let row = env.stored(&t, &alice).await.unwrap();
-    assert_eq!(row.subject.as_deref(), Some("upstream-sub-1"));
-    assert!(row.binding_proof.is_some());
+    assert!(row.subject.is_none() && row.binding_proof.is_none());
     assert!(logged().contains("oauth_principal_mismatch"));
     assert!(client.token(&t.up(), &alice).await.is_ok());
+    let strict = t.with_binding(binding(BindingMode::Enforce));
+    assert_eq!(
+        client.token(&strict.up(), &alice).await.unwrap_err(),
+        ExchangeError::ReauthorizationRequired,
+        "a mismatch kept under audit must not pass once enforce is switched on"
+    );
 
     let quiet = env
         .target("audit_honest", binding(BindingMode::Audit), Vec::new())
@@ -2201,6 +2206,15 @@ async fn identity_binding_audit_mode_records_but_allows() {
     let before = logged().matches("oauth_principal_mismatch").count();
     env.complete(&client, &quiet, &alice).await.unwrap();
     assert_eq!(logged().matches("oauth_principal_mismatch").count(), before);
+    assert!(
+        env.stored(&quiet, &alice)
+            .await
+            .unwrap()
+            .binding_proof
+            .is_some()
+    );
+    let strict = quiet.with_binding(binding(BindingMode::Enforce));
+    assert!(client.token(&strict.up(), &alice).await.is_ok());
 
     let blind = env
         .target("audit_blind", binding(BindingMode::Audit), Vec::new())
