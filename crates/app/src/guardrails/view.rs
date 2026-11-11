@@ -1088,25 +1088,49 @@ fn function_tool_def(
         .unwrap_or_else(|| opaque_tool_def(o.as_object(), path))
 }
 
+const GEMINI_DECLARATIONS: [&str; 2] = ["functionDeclarations", "function_declarations"];
+
+/// A Gemini entry without declarations is a built-in named and typed by its single key. Any other
+/// shape stays opaque.
+fn gemini_built_in_def(o: &Map<String, Value>, path: String) -> ToolDef {
+    let mut keys = o.keys();
+    match (keys.next(), keys.next()) {
+        (Some(key), None) => built_in_def(key, path),
+        _ => opaque_tool_def(None, path),
+    }
+}
+
+fn built_in_def(key: &str, path: String) -> ToolDef {
+    ToolDef {
+        name: key.to_owned(),
+        kind: Some(key.to_owned()),
+        ..opaque_tool_def(None, path)
+    }
+}
+
 fn gemini_tool_defs(i: usize, t: &Value) -> Vec<ToolDef> {
     let base = join_idx("/tools", i);
     let Some(o) = t.as_object() else {
         return vec![opaque_tool_def(None, base)];
     };
-    aliased(o, ["functionDeclarations", "function_declarations"])
-        .flat_map(|(key, declarations)| {
-            let at = join(&base, key);
-            let Some(list) = declarations.as_array() else {
-                return vec![opaque_tool_def(None, at)];
-            };
-            list.iter()
-                .enumerate()
-                .map(|(j, d)| {
-                    function_tool_def(d, Some(d), "parameters", "function", join_idx(&at, j))
-                })
-                .collect()
-        })
-        .collect()
+    if aliased(o, GEMINI_DECLARATIONS).next().is_none() {
+        return vec![gemini_built_in_def(o, base)];
+    }
+    let declared = aliased(o, GEMINI_DECLARATIONS).flat_map(|(key, declarations)| {
+        let at = join(&base, key);
+        let Some(list) = declarations.as_array() else {
+            return vec![opaque_tool_def(None, at)];
+        };
+        list.iter()
+            .enumerate()
+            .map(|(j, d)| function_tool_def(d, Some(d), "parameters", "function", join_idx(&at, j)))
+            .collect()
+    });
+    let built_ins = o
+        .keys()
+        .filter(|key| !GEMINI_DECLARATIONS.contains(&key.as_str()))
+        .map(|key| built_in_def(key, join(&base, key)));
+    declared.chain(built_ins).collect()
 }
 
 fn tool_defs(surface: Surface, body: &Value) -> Vec<ToolDef> {

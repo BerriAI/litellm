@@ -1348,3 +1348,48 @@ fn a_tool_of_unexpected_shape_is_still_shown_on_every_protocol() {
         ]
     );
 }
+
+#[test]
+fn a_gemini_entry_without_declarations_is_named_by_its_single_key() {
+    let gemini = json!({"tools": [
+        {"googleSearch": {}},
+        {"codeExecution": {}},
+        {"googleSearch": {}, "codeExecution": {}},
+        {}
+    ]});
+    assert_eq!(
+        shapes(&request(Protocol::GenerateContent, &gemini)),
+        [
+            ("googleSearch", Some("googleSearch"), "/tools/0"),
+            ("codeExecution", Some("codeExecution"), "/tools/1"),
+            ("", None, "/tools/2"),
+            ("", None, "/tools/3"),
+        ]
+    );
+}
+
+#[test]
+fn a_gemini_built_in_beside_declarations_is_shown_too() {
+    let gemini = json!({"tools": [
+        {"functionDeclarations": [{"name": "ok"}], "googleSearch": {}, "codeExecution": {}}
+    ]});
+    let input = request(Protocol::GenerateContent, &gemini);
+    let mut shown = shapes(&input);
+    shown.sort();
+    assert_eq!(
+        shown,
+        [
+            (
+                "codeExecution",
+                Some("codeExecution"),
+                "/tools/0/codeExecution"
+            ),
+            (
+                "googleSearch",
+                Some("googleSearch"),
+                "/tools/0/googleSearch"
+            ),
+            ("ok", Some("function"), "/tools/0/functionDeclarations/0"),
+        ]
+    );
+}

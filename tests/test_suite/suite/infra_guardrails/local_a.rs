@@ -1008,3 +1008,102 @@ async fn a_tool_of_unreadable_shape_is_denied_and_flagged() {
     let security = mcp_verdict(mcp_config, hosted_mcp).await;
     assert!(matches!(security, Verdict::Block(_)), "{security:?}");
 }
+
+fn gemini_tools(tools: Value) -> Vec<ToolDef> {
+    litellm_app::guardrails::view::view_for(litellm_ports::provider::Protocol::GenerateContent)
+        .unwrap()
+        .extract(
+            &json!({ "tools": tools }),
+            Direction::Request,
+            &ScanScope::default(),
+            ModelGroupId::new(Ulid::from_parts(1, 1)),
+        )
+        .tools
+}
+
+#[tokio::test]
+async fn a_gemini_built_in_is_denied_by_default_and_allowed_when_listed() {
+    for key in ["googleSearch", "codeExecution"] {
+        let tools = gemini_tools(json!([{ key: {} }]));
+        let listed =
+            json!({ "rules": [{ "id": "built-in", "tool_name": key, "decision": "allow" }] });
+        let allowed = run_tools(
+            &ToolPermissionDriver::new(),
+            listed,
+            Mode::PreCall,
+            tools.clone(),
+            vec![],
+        )
+        .await;
+        assert!(matches!(allowed, Verdict::Allow), "{key}: {allowed:?}");
+
+        let refused = run_tools(
+            &ToolPermissionDriver::new(),
+            json!({}),
+            Mode::PreCall,
+            tools,
+            vec![],
+        )
+        .await;
+        assert!(!matches!(refused, Verdict::Allow), "{key}: {refused:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_gemini_entry_of_several_keys_is_not_named_by_any_of_them() {
+    let listed = json!({
+        "rules": [
+            { "id": "a", "tool_name": "googleSearch", "decision": "allow" },
+            { "id": "b", "tool_name": "codeExecution", "decision": "allow" }
+        ]
+    });
+    for entry in [
+        json!({ "googleSearch": {}, "codeExecution": {} }),
+        json!({}),
+    ] {
+        let tools = gemini_tools(json!([entry]));
+        let verdict = run_tools(
+            &ToolPermissionDriver::new(),
+            listed.clone(),
+            Mode::PreCall,
+            tools,
+            vec![],
+        )
+        .await;
+        assert!(!matches!(verdict, Verdict::Allow), "{entry}: {verdict:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_gemini_built_in_beside_declarations_is_denied_by_default_and_allowed_when_listed() {
+    let tools = gemini_tools(json!([
+        { "functionDeclarations": [{ "name": "calc" }], "googleSearch": {} }
+    ]));
+    let calc_only =
+        json!({ "rules": [{ "id": "calc", "tool_name": "calc", "decision": "allow" }] });
+    let refused = run_tools(
+        &ToolPermissionDriver::new(),
+        calc_only,
+        Mode::PreCall,
+        tools.clone(),
+        vec![],
+    )
+    .await;
+    assert!(!matches!(refused, Verdict::Allow), "{refused:?}");
+
+    let both = json!({
+        "rules": [
+            { "id": "calc", "tool_name": "calc", "decision": "allow" },
+            { "id": "search", "tool_name": "googleSearch", "decision": "allow" }
+        ]
+    });
+    let allowed = run_tools(
+        &ToolPermissionDriver::new(),
+        both,
+        Mode::PreCall,
+        tools,
+        vec![],
+    )
+    .await;
+    assert!(matches!(allowed, Verdict::Allow), "{allowed:?}");
+}
