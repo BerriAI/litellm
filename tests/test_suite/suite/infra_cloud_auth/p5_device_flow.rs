@@ -470,3 +470,45 @@ async fn the_copilot_flow_exchanges_the_stored_github_token_and_never_rotates_it
         .await;
     assert_eq!(outcome.unwrap_err(), OauthExchangeError::InvalidGrant);
 }
+
+async fn challenge_for(interval: u64, expires_in: u64) -> (Duration, Duration) {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(started(interval, expires_in));
+    let challenge = flow(&server).start().await.unwrap();
+    (challenge.interval, challenge.expires_in)
+}
+
+#[tokio::test]
+async fn a_poll_interval_is_kept_within_one_to_sixty_seconds() {
+    assert_eq!(challenge_for(0, 600).await.0, Duration::from_secs(1));
+    assert_eq!(challenge_for(3600, 600).await.0, Duration::from_secs(60));
+}
+
+#[tokio::test]
+async fn a_device_code_lifetime_is_capped_at_thirty_minutes() {
+    assert_eq!(challenge_for(5, 99_999).await.1, Duration::from_secs(1800));
+}
+
+#[tokio::test]
+async fn a_zero_device_code_lifetime_falls_back_to_the_default() {
+    assert_eq!(challenge_for(5, 0).await.1, Duration::from_secs(900));
+}
+
+#[tokio::test]
+async fn an_access_token_lifetime_the_provider_names_is_capped_at_a_day() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({ "access_token": "at-1", "expires_in": 31_536_000 }),
+    ));
+    let before = jiff::Timestamp::now();
+
+    let exchange = exchanger(&server)
+        .exchange(&request(&server, OauthFlow::Standard))
+        .await
+        .unwrap();
+
+    let expires_at = exchange.expires_at.unwrap();
+    assert!(expires_at <= jiff::Timestamp::now() + Duration::from_secs(86_401));
+    assert!(expires_at >= before + Duration::from_secs(86_399));
+}
