@@ -521,3 +521,16 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | `e2e::p5_device_live::chatgpt` | `LITELLM_TEST_CHATGPT_DEVICE_CLIENT_ID` | device authorization 与 refresh grant 的真实字节验收，需要人工在浏览器确认 user code。单元用例只验证本仓库构造的请求与对应答的解析 |
 | `e2e::p5_device_live::github_copilot` | `LITELLM_TEST_GITHUB_COPILOT_CLIENT_ID` | GitHub device flow 与 `copilot_internal/v2/token` 交换的真实字节验收，含 401、403、404 是否都表示 GitHub 令牌已失效 |
 | `e2e::p5_device_live::xai_oauth` | `LITELLM_TEST_XAI_DEVICE_CLIENT_ID` | xAI OAuth 模式的 device flow 与 refresh grant（含 provider 是否轮换 refresh token）的真实字节验收 |
+
+## 31. P5 Task 18 登记（S1 样板 spec 的服务余项）
+
+所有线格式取自厂商文档（2026-11-11，文档示例），未用真实凭证录制。缺凭证时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。凭证见 G16。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| groq `audio/transcriptions` 与 `audio/speech` | `LITELLM_TEST_GROQ_API_KEY` | multipart 字段集，默认 `json` 响应无时长与用量，`verbose_json` 才带 `duration`；speech 响应格式文档写 wav 而默认值是 mp3，字节验收确认 |
+| mistral `audio/transcriptions` | `LITELLM_TEST_MISTRAL_API_KEY` | 请求是否为 multipart、响应 `usage.prompt_audio_seconds` 的真实字节，以便决定是否用 hook 读取 |
+| xai `/stt` 与 `images/generations` | `LITELLM_TEST_XAI_API_KEY` | `/stt` 的字段顺序要求（选项字段在 `file` 之前）与 `duration`；图片同步响应是否带用量；目录价缺口见设计 E-P5T18-4 |
+| together_ai `rerank` | `LITELLM_TEST_TOGETHER_AI_API_KEY` | 响应 `usage` 的字段与计费单位（文档未写），决定是否改读 `usage.prompt_tokens` |
+| fireworks_ai `responses` | `LITELLM_TEST_FIREWORKS_AI_API_KEY` | 响应 `usage` 字段名（文档写 `prompt_tokens`，OpenAI 形是 `input_tokens`）、流式事件、`store=false` 是否被接受 |
+| fireworks_ai `rerank`、mistral `tts` 与 `mod` | 无 | 线格式不是引擎的 OpenAI 或 Cohere 形，转 S2（Task 19），随该任务登记 |

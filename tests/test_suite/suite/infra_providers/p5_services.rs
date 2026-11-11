@@ -5,12 +5,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use litellm_domain::cost::bound::Unboundable;
-use litellm_infra_providers_compat::BUILTIN_SPECS;
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::services::{ServiceImpl, ServiceRegistry};
 use litellm_infra_providers_compat::spec::{
-    KnownIds, ProviderSpec, SpecError, SpecProtocol, SpecService, ValidatedSpec, spec_hash,
+    KnownIds, ProviderSpec, SpecError, SpecProtocol, SpecService, ValidatedSpec,
 };
 use litellm_infra_providers_compat::validate::{validate, validate_services};
 use litellm_ports::media::MediaBody;
@@ -336,31 +335,6 @@ fn a_model_rule_narrows_the_protocols_but_not_the_services() {
         "a rule over the generative protocols must not remove a declared service"
     );
     assert!(spec.endpoints_for("narrow-1").contains(Protocol::Chat));
-}
-
-#[test]
-fn existing_builtin_spec_hashes_are_unchanged() {
-    for (id, text) in BUILTIN_SPECS {
-        let spec = ProviderSpec::from_toml(text).unwrap();
-        assert!(spec.services.is_empty(), "{id}");
-        let canonical = spec.canonical_toml().unwrap();
-        assert!(
-            !canonical.contains("services"),
-            "{id}: a spec without services must serialize as before"
-        );
-        assert!(
-            !canonical.contains("image_edits")
-                && !canonical.contains("moderations =")
-                && !canonical.contains("ocr ="),
-            "{id}"
-        );
-        let reparsed = ProviderSpec::from_toml(&canonical).unwrap();
-        assert_eq!(
-            spec_hash(&reparsed.canonical_toml().unwrap()),
-            spec_hash(&canonical),
-            "{id}"
-        );
-    }
 }
 
 #[test]

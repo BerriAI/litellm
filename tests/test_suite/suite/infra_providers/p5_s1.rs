@@ -1,0 +1,407 @@
+//! The services the compat sample specs add (plan P5 Task 18, design §7.4.2): groq audio, together_ai
+//! rerank, fireworks_ai Responses, mistral transcription and xai image generation and speech to
+//! text. Each request is checked against the spec the gateway ships, not a stand-in. Wire facts come
+//! from the vendors' API references (groq console, docs.together.ai, docs.fireworks.ai,
+//! docs.mistral.ai, docs.x.ai), checked 2026-11-11, doc examples, not recorded. Prices come from the
+//! real catalog.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bytes::Bytes;
+use futures_util::StreamExt;
+use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::meter::{InputUnit, Meter, OutputUnit};
+use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::usage::{ServiceUnit, Usage};
+use litellm_infra_providers_compat::BUILTIN_SPECS;
+use litellm_infra_providers_compat::adapter::CompatAdapter;
+use litellm_infra_providers_compat::spec::{ProviderSpec, spec_hash};
+use litellm_ports::media::{MediaBody, Staged, StagedFile};
+use litellm_ports::provider::{
+    AudioProvider, CostBoundProvider, FrozenBody, ImagesProvider, Outcome, RerankProvider,
+    ResolvedCredentials, ResponsesProvider, Upload, UploadPart,
+};
+use litellm_protocol::{audio, images, rerank, responses};
+use litellm_test_suite::recording_server::{RecordingServer, Reply};
+use litellm_util::secret::SecretValue;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+use super::p5_services::{adapter, frozen};
+use super::wire::{SECRET, Target, call, price};
+
+const SERVICES: [(&str, &[&str]); 5] = [
+    ("groq", &["audio_speech", "audio_transcription"]),
+    ("mistral", &["audio_transcription"]),
+    ("together_ai", &["rerank"]),
+    ("xai", &["audio_transcription", "images_generate"]),
+    ("fireworks_ai", &[]),
+];
+
+fn spec_text(id: &str) -> &'static str {
+    BUILTIN_SPECS
+        .iter()
+        .find(|(spec, _)| *spec == id)
+        .map(|(_, text)| *text)
+        .unwrap()
+}
+
+struct Rig {
+    server: RecordingServer,
+    target: Target,
+    adapter: CompatAdapter,
+    creds: ResolvedCredentials,
+}
+
+impl Rig {
+    async fn new(id: &str, model: &str) -> Rig {
+        let server = RecordingServer::start().await.unwrap();
+        let base = format!("{}/v1", server.base_url());
+        let adapter = adapter(spec_text(id));
+        let creds = adapter
+            .credentials_for(None, &SecretValue::new(SECRET))
+            .unwrap();
+        Rig {
+            target: Target::new(id, &base, model),
+            server,
+            adapter,
+            creds,
+        }
+    }
+
+    fn bound(&self, body: MediaBody) -> Result<UpperBound, Unboundable> {
+        self.adapter.bound(
+            &self.target.view(),
+            &frozen(FrozenBody::Media(body)),
+            &price(),
+        )
+    }
+}
+
+fn part(field: &str, data: &'static [u8]) -> UploadPart {
+    UploadPart {
+        field: field.to_owned(),
+        filename: Some("a.wav".to_owned()),
+        content_type: Some("audio/wav".to_owned()),
+        body: futures_util::stream::once(std::future::ready(Ok(Bytes::from_static(data)))).boxed(),
+    }
+}
+
+fn transcription(value: Value) -> audio::TranscriptionRequest {
+    serde_json::from_value(value).unwrap()
+}
+
+async fn transcribe(rig: &Rig, reply: Reply) -> (audio::TranscriptionResponse, Usage) {
+    rig.server.queue(reply);
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let upload = Upload {
+        fields: transcription(json!({"model": "client-name", "language": "en"})),
+        files: vec![part("file", b"RIFFdata")],
+    };
+    match rig
+        .adapter
+        .transcribe(call(upload, &view, &rig.creds, &span))
+        .await
+        .unwrap()
+    {
+        Outcome::Complete(response, usage) => (response, usage),
+        Outcome::Stream(_) => panic!("a response, not a stream"),
+    }
+}
+
+fn seconds(usage: &Usage) -> Option<Decimal> {
+    usage
+        .service
+        .get(&ServiceUnit::AudioInSeconds)
+        .map(|quantity| quantity.value())
+}
+
+fn staged_audio(duration: Option<Decimal>) -> MediaBody {
+    MediaBody::Transcription(Staged {
+        fields: transcription(json!({"model": "m"})),
+        files: vec![StagedFile {
+            field: "file".to_owned(),
+            filename: Some("a.wav".to_owned()),
+            content_type: Some("audio/wav".to_owned()),
+            data: Bytes::from_static(b"x"),
+            duration_seconds: duration,
+            dimensions: None,
+        }],
+    })
+}
+
+fn meter(bound: &UpperBound, wanted: impl Fn(&Meter) -> bool) -> Option<Decimal> {
+    bound
+        .units
+        .iter()
+        .find(|(meter, _)| wanted(meter))
+        .map(|(_, quantity)| quantity.value())
+}
+
+fn is_audio_second(meter: &Meter) -> bool {
+    matches!(
+        meter,
+        Meter::Input(InputUnit::Second | InputUnit::AudioSecond)
+    )
+}
+
+#[test]
+fn existing_spec_hashes_change_only_where_a_service_was_added() {
+    let expected: BTreeMap<&str, BTreeSet<&str>> = SERVICES
+        .iter()
+        .map(|(id, services)| (*id, services.iter().copied().collect()))
+        .collect();
+    for (id, text) in BUILTIN_SPECS {
+        let spec = ProviderSpec::from_toml(text).unwrap();
+        let declared: BTreeSet<&str> = spec.services.keys().map(|service| service.name()).collect();
+        assert_eq!(
+            declared,
+            expected.get(id).cloned().unwrap_or_default(),
+            "{id}"
+        );
+        let canonical = spec.canonical_toml().unwrap();
+        assert_eq!(
+            canonical.contains("[services."),
+            !declared.is_empty(),
+            "{id}"
+        );
+        let reparsed = ProviderSpec::from_toml(&canonical).unwrap();
+        assert_eq!(
+            spec_hash(&reparsed.canonical_toml().unwrap()),
+            spec_hash(&canonical),
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn groq_transcription_request_matches_declared_service() {
+    let rig = Rig::new("groq", "whisper-large-v3").await;
+    let (response, usage) = transcribe(&rig, Reply::json(200, &json!({"text": "hello"}))).await;
+    assert_eq!(response.text, "hello");
+    assert_eq!(
+        seconds(&usage),
+        None,
+        "the default json answer reports no duration"
+    );
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/audio/transcriptions");
+    assert_eq!(
+        sent.header("authorization"),
+        Some(&*format!("Bearer {SECRET}"))
+    );
+    assert!(
+        sent.header("content-type")
+            .is_some_and(|ct| ct.starts_with("multipart/form-data; boundary="))
+    );
+    let body = sent.text();
+    assert!(
+        body.contains("name=\"model\"\r\n\r\nwhisper-large-v3\r\n"),
+        "{body}"
+    );
+    assert!(body.contains("name=\"file\"; filename=\"a.wav\""), "{body}");
+
+    let (_, verbose) = transcribe(
+        &rig,
+        Reply::json(
+            200,
+            &json!({"text": "hi", "duration": 7.5, "x_groq": {"id": "req_1"}}),
+        ),
+    )
+    .await;
+    assert_eq!(seconds(&verbose), Some(Decimal::new(75, 1)));
+}
+
+#[tokio::test]
+async fn groq_speech_bound_uses_character_count() {
+    let rig = Rig::new("groq", "canopylabs/orpheus-v1-english").await;
+    let request: audio::SpeechRequest = serde_json::from_value(
+        json!({"model": "g", "input": "hello", "voice": "austin", "response_format": "wav"}),
+    )
+    .unwrap();
+    let bound = rig.bound(MediaBody::Speech(request.clone())).unwrap();
+    let characters = meter(&bound, |m| {
+        matches!(
+            m,
+            Meter::Input(InputUnit::Character) | Meter::Output(OutputUnit::Character)
+        )
+    });
+    assert_eq!(characters, Some(Decimal::from(5)));
+    assert!(bound.amount.amount() > Decimal::ZERO);
+
+    rig.server.queue(Reply::bytes("audio/wav", b"RIFFaudio"));
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let Outcome::Complete(audio, _) = rig
+        .adapter
+        .speech(call(request, &view, &rig.creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("a response, not a stream");
+    };
+    assert_eq!(&audio[..], b"RIFFaudio");
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/audio/speech");
+    assert_eq!(sent.json()["model"], "canopylabs/orpheus-v1-english");
+    assert_eq!(sent.json()["response_format"], "wav");
+}
+
+#[tokio::test]
+async fn mistral_transcription_settles_at_the_bound_and_speech_is_not_sent() {
+    let rig = Rig::new("mistral", "voxtral-mini-transcribe-3").await;
+    let reply = json!({
+        "text": "hello", "language": "en", "model": "voxtral-mini-latest", "segments": [],
+        "usage": {"prompt_audio_seconds": 203, "prompt_tokens": 4, "completion_tokens": 635, "total_tokens": 3264}
+    });
+    let (response, usage) = transcribe(&rig, Reply::json(200, &reply)).await;
+    assert_eq!(response.text, "hello");
+    assert!(
+        usage.service.is_empty() && usage.audio_in == 0 && usage.input_uncached == 0,
+        "no figure is taken from a usage object the engine does not map"
+    );
+    assert_eq!(rig.server.requests()[0].path, "/v1/audio/transcriptions");
+
+    let bound = rig.bound(staged_audio(Some(Decimal::from(90)))).unwrap();
+    assert_eq!(meter(&bound, is_audio_second), Some(Decimal::from(90)));
+
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let speech: audio::SpeechRequest =
+        serde_json::from_value(json!({"model": "m", "input": "hi", "voice": "alloy"})).unwrap();
+    let Err(error) = rig
+        .adapter
+        .speech(call(speech, &view, &rig.creds, &span))
+        .await
+    else {
+        panic!("mistral speech is not an OpenAI shaped call");
+    };
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, false)
+    );
+    assert_eq!(rig.server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn together_ai_rerank_bills_the_declared_unit() {
+    let rig = Rig::new("together_ai", "Salesforce/Llama-Rank-V1").await;
+    let reply = json!({
+        "object": "rerank", "id": "r1", "model": "Salesforce/Llama-Rank-V1",
+        "results": [{"index": 1, "relevance_score": 0.8, "document": {"text": "b"}}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 0, "total_tokens": 12}
+    });
+    rig.server.queue(Reply::json(200, &reply));
+    let request: rerank::Request = serde_json::from_value(
+        json!({"model": "group", "query": "q", "documents": ["a", "b"], "top_n": 1}),
+    )
+    .unwrap();
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let (response, usage) = rig
+        .adapter
+        .rerank(call(request.clone(), &view, &rig.creds, &span))
+        .await
+        .unwrap();
+    assert_eq!(response.results[0].index, 1);
+    assert!(usage.service.is_empty());
+    assert_eq!(usage.input_uncached, 0, "no billed figure is invented");
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/rerank");
+    assert_eq!(
+        sent.json(),
+        json!({"model": "Salesforce/Llama-Rank-V1", "query": "q", "documents": ["a", "b"], "top_n": 1})
+    );
+
+    let bound = rig.bound(MediaBody::Rerank(request)).unwrap();
+    assert!(bound.amount.amount() > Decimal::ZERO);
+    assert!(
+        meter(&bound, |m| matches!(m, Meter::Input(InputUnit::Token(_)))).is_some(),
+        "a token-priced model is bounded in input tokens"
+    );
+}
+
+#[tokio::test]
+async fn fireworks_ai_responses_forces_store_false() {
+    let rig = Rig::new("fireworks_ai", "qwen3-235b-a22b").await;
+    let reply = json!({
+        "id": "resp_1", "object": "response", "model": "m", "status": "completed",
+        "output": [], "usage": {"input_tokens": 3, "output_tokens": 4, "total_tokens": 7}
+    });
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    for stored in [json!(null), json!(true)] {
+        rig.server.queue(Reply::json(200, &reply));
+        let mut body = json!({"model": "group", "input": "hi"});
+        if !stored.is_null() {
+            body["store"] = stored;
+        }
+        let request: responses::Request = serde_json::from_value(body).unwrap();
+        rig.adapter
+            .responses(call(request, &view, &rig.creds, &span))
+            .await
+            .unwrap();
+    }
+    for sent in rig.server.requests() {
+        assert_eq!(sent.path, "/v1/responses");
+        assert_eq!(sent.json()["store"], json!(false));
+        assert_eq!(
+            sent.json()["model"],
+            "accounts/fireworks/models/qwen3-235b-a22b"
+        );
+    }
+}
+
+#[tokio::test]
+async fn xai_image_generation_counts_the_images_it_returns() {
+    let rig = Rig::new("xai", "grok-imagine-image").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"data": [{"url": "https://x.ai/a.png"}, {"url": "https://x.ai/b.png"}]}),
+    ));
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let request: images::GenerateRequest =
+        serde_json::from_value(json!({"model": "group", "prompt": "a cat", "n": 2})).unwrap();
+    let Outcome::Complete(response, usage) = rig
+        .adapter
+        .generate(call(request, &view, &rig.creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("a response, not a stream");
+    };
+    assert_eq!(response.data.len(), 2);
+    let produced: Decimal = usage
+        .service
+        .iter()
+        .filter(|(unit, _)| matches!(unit, ServiceUnit::ImageCount { .. }))
+        .map(|(_, quantity)| quantity.value())
+        .sum();
+    assert_eq!(produced, Decimal::from(2));
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/images/generations");
+    assert_eq!(
+        sent.json(),
+        json!({"model": "grok-imagine-image", "prompt": "a cat", "n": 2})
+    );
+}
+
+#[tokio::test]
+async fn xai_transcription_goes_to_stt_and_is_metered_by_duration() {
+    let rig = Rig::new("xai", "grok-voice-transcribe-2.0").await;
+    let reply = json!({"text": "hello", "language": "en", "duration": 12.25, "words": []});
+    let (response, usage) = transcribe(&rig, Reply::json(200, &reply)).await;
+    assert_eq!(response.text, "hello");
+    assert_eq!(seconds(&usage), Some(Decimal::new(1225, 2)));
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/stt");
+    let body = sent.text();
+    let model_at = body.find("name=\"model\"").unwrap();
+    let file_at = body.find("name=\"file\"").unwrap();
+    assert!(model_at < file_at, "option fields precede the file: {body}");
+
+    let bound = rig.bound(staged_audio(Some(Decimal::from(60)))).unwrap();
+    assert_eq!(meter(&bound, is_audio_second), Some(Decimal::from(60)));
+}

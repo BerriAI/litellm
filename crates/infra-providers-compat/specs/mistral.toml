@@ -15,6 +15,7 @@ base_url_override = "deployment"
 chat = "/chat/completions"
 embeddings = "/embeddings"
 models = "/models"
+audio_transcriptions = "/audio/transcriptions"
 
 [auth]
 kind = "header"
@@ -63,6 +64,12 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "unbounded"
 file_input = "unbounded"
+
+# M2 = https://docs.mistral.ai/api/endpoint/audio/transcriptions (checked 2026-11-11, doc, not recorded):
+# the response carries `usage.prompt_audio_seconds` and no `duration`, so the call settles at the
+# admission bound until a hook reads it. Streaming uses other events and is not declared.
+[services.audio_transcription]
+units = "seconds"
 
 [capabilities]
 tools = true
