@@ -580,6 +580,7 @@ impl<F: FlowStore, V: IdTokenVerifier, S: UpstreamCredentialStore, L: TokenLock>
                 user = %user.id,
                 "upstream identity differs from the gateway user, the authorization is kept"
             );
+            return Ok(Binding::Unproven);
         }
         let Some(caller) = caller else {
             return Ok(Binding::Unproven);
