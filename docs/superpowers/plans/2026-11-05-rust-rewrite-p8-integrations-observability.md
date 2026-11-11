@@ -953,6 +953,10 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - **E-T38-7**：不支持的协议：`view_for` 对 Interactions 与 A2a 返回 `None`，`require_view` 返回 `GuardrailProtocolUnsupported`（`STATUS = 400`，`CODE = "guardrail_protocol_unsupported"`），映射为 HTTP 错误在 Task 42。
 - **E-T38-8**：chunk 帧是 SSE（`data:` 行，`event:` 等其他行原样保留，CRLF 保留）或单个裸 JSON 对象。含多个带文本的 choice 或 candidate part 的 chunk 以第一个槽位的 index 返回拼接文本，`rewrite_chunk` 把新文本写入第一个槽位并清空其余槽位，不留未检查的文本。没有 `delta.content` 的结束 chat chunk 接受注入文本（给 Task 41 的 holdback 冲刷用）。Messages 的 `message_stop` 与 Responses 的 `response.completed` 不能携带文本，`rewrite_chunk` 对它们返回 `UnknownPosition`。
 
+**实现期裁定（Task 47，用户裁定 A，2026-11-11）**
+
+- **E-T47-1**：`tool_defs` 对形状异常的 `tools` 条目一律产出不透明 `ToolDef`，不再静默跳过（过去 Chat 无 `function` 对象或 function 无名、Responses 与 Messages 的非对象条目、Gemini 的非对象或无名声明都不进入检查，`{"type":"computer_..."}` 这类托管工具因此对 tool_permission 与 mcp_security 不可见）。内置类型条目以类型名作名称与 kind，异常形状名称为空、kind 为 `None`，由 tool_permission 默认拒绝、mcp_security 的缺失 kind 违规捕获。视图仍不返回错误。同口径覆盖 Chat 旧式 `functions` 与非数组的 Gemini 声明列表。`block_code_execution` 只检查文本中的围栏代码块（§8.20.11），没有工具定义检查路径，不受此条影响。未处理项：Gemini 内置工具（`{"googleSearch":{}}`、`{"codeExecution":{}}` 这类没有 `functionDeclarations` 键的对象）仍不产出定义，待用户裁定。
+
 **遗留项（Task 38 转来）**：流式 tool call 参数分片（chat `delta.tool_calls[].function.arguments`、Anthropic `input_json_delta`）不经 `chunk_text` 暴露，Task 41 必须在组装完的响应或缓冲路径上检查工具参数。工具参数与工具结果里的对象键不提取（键无法经 `TextPath` 写回），数字不是文本，不扫描。非图片附件（音频、文件、视频）视图忽略不提取，由 Task 40 运行器按 `skip_unscannable_attachments` 处理（E-T40-5）。`structured_messages` 每个非空片段一条 `Message`（片段内文本以换行连接），Embeddings 为 `None`。
 
 ### Task 39: 挂载解析、授权门控与同意检查（§8.20.3，D21、D34、OD-1、OD-11）
