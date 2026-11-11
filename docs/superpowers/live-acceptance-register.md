@@ -514,3 +514,9 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | 事项 | 说明 |
 |---|---|
 | `infra_redis::mcp::{cluster_claim_publish_and_index_steps_do_not_crossslot,cluster_create_append_and_enforce_cap_run_on_three_slots}` | 需要 `LITELLM_TEST_REDIS_CLUSTER_URLS`（G7）。用例在集群客户端上跑会话创建、`claim_stream`、经典发布订阅的 `Revoke`、事件追加、按组织列表与 `enforce_cap`，断言没有 `CROSSSLOT`。local 模式 skip 并写 `skipped.tsv`，release 与 record 模式失败。E-T9-2：分片发布订阅在 redis-rs 1.8.1 不可用，实例消息走经典发布订阅，集群消息广播代价在该环境首次运行时一并核对 |
+
+## 30. P7 Task 10 登记（上游 MCP 客户端的公共 server 联调）
+
+| 事项 | 说明 |
+|---|---|
+| `infra_mcp::upstream::live_public_server_roundtrip` | 需要 `LITELLM_TEST_MCP_PUBLIC_URL`（一个公共 streamable HTTP MCP server，无需认证）。用例以 `ProtocolPin::Auto` 经 `UrlPolicy::public_only` 连接并 `tools/list`。local 模式 skip 并写 `skipped.tsv`，release 前（E-LIVE-1）必须由用户提供 URL 后跑通。 |
