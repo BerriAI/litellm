@@ -1151,6 +1151,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | §7.4.6 运行时追加 spec | `spec_dirs`、last-good、`unverified`、`attested` | 1、12，OD-8 |
 | §8.16 provider OAuth 令牌刷新 | 按令牌过期时间 | 16 |
 | §8.16 上游模型信息刷新 | `remote_model_info`，300 秒，每实例；`check_extra_endpoints`（§7.3.3） | 11 |
+| §8.9 每实例循环最近成功时间（`LoopMetrics`，`litellm_background_loop_last_success_timestamp_seconds`）| `LoopName::ModelInfoRefresh` 先接入，E-P5T16-5 | 16 |
+| §7.3.5 令牌存放与 `owner_user_id` 候选过滤 | access token 在 Redis（DEK 加密，键含 `version`），调用路径只读，`credential_owner_allows` 四处共用，E-P5T16-1 至 E-P5T16-4 | 16 |
 | §8.18.3 A 表 images、audio、rerank、OCR、moderations 的 provider | Call 形态各族 | 9、18 至 23、38、39 |
 | §8.18.3 A 表 search 的 provider | `SearchProvider` | 17、19、32、40、41、42 |
 | §8.18.3 B 表 realtime 的 provider | 各族 provider 的会话适配器 | 19（xai）、21（bedrock）、33（meta）、39（soniox） |
@@ -1183,7 +1185,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | 11 | §7.3.3 `extra_endpoints`、§8.16 上游模型信息刷新，P3 D35 |
 | 12 | §7.4.6 |
 | 13 | §7.3.4 |
-| 14、15、16 | §7.3.5、§8.16 令牌刷新 |
+| 14、15、16 | §7.3.5、§8.16 令牌刷新，16 另含 §8.9 每实例循环最近成功时间 |
 | 17 | §7.2、§8.18.3 A 表 search、§8.23.9 |
 | 18 至 23 | §7.3.8、A.1 样板行的剩余端点，§8.18.3 各表 |
 | 24 至 29 | §7.3.2 纯配置家族，A.1 对应行 |
