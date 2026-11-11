@@ -65,6 +65,7 @@ pub struct GatewayHttpBackend {
     clients: HttpClients,
     policy: UrlPolicy,
     egress: Egress,
+    origin: String,
     credential: Option<String>,
     headers: Arc<Vec<(HeaderName, HeaderValue)>>,
     signer: Option<Arc<dyn RequestSigner>>,
@@ -86,6 +87,7 @@ impl fmt::Debug for GatewayHttpBackend {
 impl GatewayHttpBackend {
     pub fn new(
         clients: HttpClients,
+        configured: &Url,
         policy: UrlPolicy,
         egress: Egress,
         credential_pool_key: Option<String>,
@@ -107,8 +109,10 @@ impl GatewayHttpBackend {
                 Ok((name, value))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let origin = PoolKey::origin_of(configured).ok_or(BackendError::InvalidHeader)?;
         Ok(GatewayHttpBackend {
             clients,
+            origin,
             policy,
             egress,
             credential: credential_pool_key,
@@ -183,9 +187,15 @@ impl GatewayHttpBackend {
             .map_err(|_| HttpError::Request("upstream url is not absolute".to_owned()))?;
         let origin = PoolKey::origin_of(&url)
             .ok_or_else(|| HttpError::Request("upstream url has no origin".to_owned()))?;
+        if origin != self.origin {
+            return Err(HttpError::OriginMismatch {
+                expected: self.origin.clone(),
+                actual: origin,
+            });
+        }
         let key = PoolKey {
             purpose: PURPOSE.to_owned(),
-            origin,
+            origin: origin.clone(),
             tls: TlsProfile::Default,
             credential: self.credential.clone(),
         };
