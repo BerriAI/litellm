@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::failure::{FailureClass, FailureSlot};
-use crate::http::{BackendLimits, GatewayHttpBackend};
+use crate::http::{BackendCredential, BackendLimits, GatewayHttpBackend};
 use crate::sse::{LegacySseTransport, SseContext, SseError};
 
 const CLIENT_NAME: &str = "litellm-gateway";
@@ -140,9 +140,11 @@ impl McpUpstreamConnector {
                     url,
                     policy,
                     egress,
-                    pool_key,
-                    &cred.headers,
-                    cred.signer.clone(),
+                    BackendCredential {
+                        pool_key,
+                        headers: &cred.headers,
+                        signer: cred.signer.clone(),
+                    },
                     limits,
                 )
                 .map_err(|_| ConnectError::Protocol("unusable credential header".to_owned()))?;

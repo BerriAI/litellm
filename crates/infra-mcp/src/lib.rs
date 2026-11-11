@@ -5,6 +5,7 @@
 pub mod auth;
 pub mod connector;
 pub mod http;
+pub mod oauth;
 pub mod sse;
 
 mod failure;
@@ -16,5 +17,5 @@ pub use auth::{
 };
 pub use connector::{ConnectorConfig, McpUpstreamConnector, credential_fingerprint};
 pub use failure::FailureClass;
-pub use http::{BackendError, BackendLimits, GatewayHttpBackend};
+pub use http::{BackendCredential, BackendError, BackendLimits, GatewayHttpBackend};
 pub use sse::{LegacySseTransport, SseContext, SseError};
