@@ -22,6 +22,7 @@ use litellm_protocol::{rerank, responses};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::native_services::SERVICE_IMPLS;
 use crate::params::ParamTarget;
 use crate::services::{json_bytes, ocr_annotated};
 use crate::spec::{
@@ -174,7 +175,12 @@ impl SpecCostBound {
         let FrozenBody::Media(body) = &req.body else {
             return Err(fail(service.name(), "protocol_not_served"));
         };
-        if declared.native.is_some() {
+        let request_bounded = declared.native.as_deref().is_none_or(|id| {
+            SERVICE_IMPLS
+                .get(id)
+                .is_some_and(|native| native.bounded_by_request())
+        });
+        if !request_bounded {
             return Err(no_evidence);
         }
         let entry = self

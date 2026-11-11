@@ -333,9 +333,6 @@ impl CompatAdapter {
         if streaming && !declared.stream {
             return Err(refused(UpstreamErrorClass::BadRequest));
         }
-        if declared.native.is_some() {
-            return Err(self.unserved_error(service));
-        }
         let path = service
             .path(&spec.spec().endpoint.paths)
             .ok_or_else(|| self.unserved_error(service))?;

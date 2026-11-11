@@ -22,10 +22,11 @@ use litellm_infra_providers_compat::adapter::CompatAdapter;
 use litellm_infra_providers_compat::spec::{ProviderSpec, spec_hash};
 use litellm_ports::media::{MediaBody, Staged, StagedFile};
 use litellm_ports::provider::{
-    AudioProvider, CostBoundProvider, FrozenBody, ImagesProvider, Outcome, PriceLookup, ProviderId,
-    RerankProvider, ResolvedCredentials, ResponsesProvider, Upload, UploadPart,
+    AudioProvider, CostBoundProvider, FrozenBody, ImagesProvider, ModerationsProvider, Outcome,
+    PriceLookup, ProviderId, RerankProvider, ResolvedCredentials, ResponsesProvider, Upload,
+    UploadPart,
 };
-use litellm_protocol::{audio, images, rerank, responses};
+use litellm_protocol::{audio, images, moderations, rerank, responses};
 use litellm_test_suite::pg::TestDb;
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
@@ -37,10 +38,13 @@ use super::wire::{SECRET, Target, call, price};
 
 const SERVICES: [(&str, &[&str]); 5] = [
     ("groq", &["audio_speech", "audio_transcription"]),
-    ("mistral", &["audio_transcription"]),
+    (
+        "mistral",
+        &["audio_speech", "audio_transcription", "moderations"],
+    ),
     ("together_ai", &["rerank"]),
     ("xai", &["audio_transcription", "images_generate"]),
-    ("fireworks_ai", &[]),
+    ("fireworks_ai", &["rerank"]),
 ];
 
 fn spec_text(id: &str) -> &'static str {
@@ -254,7 +258,7 @@ async fn groq_speech_bound_uses_character_count() {
 }
 
 #[tokio::test]
-async fn mistral_transcription_settles_at_the_bound_and_speech_is_not_sent() {
+async fn mistral_transcription_settles_at_the_bound() {
     let rig = Rig::new("mistral", "voxtral-mini-transcribe-3").await;
     let reply = json!({
         "text": "hello", "language": "en", "model": "voxtral-mini-latest", "segments": [],
@@ -270,23 +274,6 @@ async fn mistral_transcription_settles_at_the_bound_and_speech_is_not_sent() {
 
     let bound = rig.bound(staged_audio(Some(Decimal::from(90)))).unwrap();
     assert_eq!(meter(&bound, is_audio_second), Some(Decimal::from(90)));
-
-    let span = tracing::Span::none();
-    let view = rig.target.view();
-    let speech: audio::SpeechRequest =
-        serde_json::from_value(json!({"model": "m", "input": "hi", "voice": "alloy"})).unwrap();
-    let Err(error) = rig
-        .adapter
-        .speech(call(speech, &view, &rig.creds, &span))
-        .await
-    else {
-        panic!("mistral speech is not an OpenAI shaped call");
-    };
-    assert_eq!(
-        (error.class, error.sent),
-        (UpstreamErrorClass::BadRequest, false)
-    );
-    assert_eq!(rig.server.requests().len(), 1);
 }
 
 #[tokio::test]
@@ -475,5 +462,217 @@ async fn xai_image_generation_is_bounded_by_the_seeded_output_rate_and_other_mod
     assert!(
         image_bound(&seeded, "grok-imagine-image-quality", 1).is_err(),
         "a model the override does not price stays unboundable"
+    );
+}
+
+fn unsent(error: &litellm_ports::provider::UpstreamError) -> (UpstreamErrorClass, bool) {
+    (error.class, error.sent)
+}
+
+#[tokio::test]
+async fn fireworks_ai_rerank_reads_results_from_data_and_usage_from_prompt_tokens() {
+    let rig = Rig::new(
+        "fireworks_ai",
+        "accounts/fireworks/models/qwen3-reranker-8b",
+    )
+    .await;
+    let reply = json!({
+        "object": "list", "model": "accounts/fireworks/models/qwen3-reranker-8b",
+        "data": [{"index": 1, "relevance_score": 0.9, "document": "b"}],
+        "usage": {"prompt_tokens": 42, "total_tokens": 42}
+    });
+    rig.server.queue(Reply::json(200, &reply));
+    let request: rerank::Request = serde_json::from_value(json!({
+        "model": "group", "query": "q", "documents": ["a", {"text": "b"}], "top_n": 1,
+        "return_documents": true, "task": "find"
+    }))
+    .unwrap();
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let (response, usage) = rig
+        .adapter
+        .rerank(call(request.clone(), &view, &rig.creds, &span))
+        .await
+        .unwrap();
+    assert_eq!(response.results.len(), 1);
+    assert_eq!(response.results[0].index, 1);
+    assert_eq!(response.results[0].relevance_score, 0.9);
+    assert_eq!(response.results[0].document, Some(json!({"text": "b"})));
+    assert_eq!(usage.input_uncached, 42);
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/rerank");
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "accounts/fireworks/models/qwen3-reranker-8b", "query": "q",
+            "documents": ["a", "b"], "top_n": 1, "return_documents": true, "task": "find"
+        })
+    );
+    assert!(
+        rig.bound(MediaBody::Rerank(request))
+            .unwrap()
+            .amount
+            .amount()
+            > Decimal::ZERO
+    );
+
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"data": [{"index": 0, "relevance_score": 0.1}]}),
+    ));
+    let bare: rerank::Request =
+        serde_json::from_value(json!({"model": "group", "query": "q", "documents": ["a"]}))
+            .unwrap();
+    let (_, unmetered) = rig
+        .adapter
+        .rerank(call(bare, &view, &rig.creds, &span))
+        .await
+        .unwrap();
+    assert_eq!(unmetered.input_uncached, 0, "no billed figure is invented");
+}
+
+#[tokio::test]
+async fn fireworks_ai_rerank_refuses_what_its_wire_cannot_carry_before_sending() {
+    let rig = Rig::new(
+        "fireworks_ai",
+        "accounts/fireworks/models/qwen3-reranker-8b",
+    )
+    .await;
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    for extra in [
+        json!({"rank_fields": ["title"]}),
+        json!({"max_chunks_per_doc": 2}),
+        json!({"max_tokens_per_doc": 100}),
+        json!({"return_metadata": true}),
+        json!({"documents": [{"text": "a", "title": "t"}]}),
+        json!({"documents": [7]}),
+    ] {
+        let mut body = json!({"model": "group", "query": "q", "documents": ["a"]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let request: rerank::Request = serde_json::from_value(body).unwrap();
+        let error = rig
+            .adapter
+            .rerank(call(request, &view, &rig.creds, &span))
+            .await
+            .unwrap_err();
+        assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false));
+    }
+    assert!(rig.server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mistral_tts_sends_voice_id_and_decodes_the_base64_audio() {
+    let rig = Rig::new("mistral", "voxtral-mini-tts-latest").await;
+    let encoded = "SUQzYXVkaW8=";
+    rig.server
+        .queue(Reply::json(200, &json!({"audio_data": encoded})));
+    let request: audio::SpeechRequest = serde_json::from_value(json!({
+        "model": "group", "input": "hello", "voice": {"id": "v1"}, "response_format": "mp3",
+        "prompt_cache_key": "k"
+    }))
+    .unwrap();
+    let bound = rig.bound(MediaBody::Speech(request.clone())).unwrap();
+    assert!(bound.amount.amount() > Decimal::ZERO);
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let Outcome::Complete(audio, usage) = rig
+        .adapter
+        .speech(call(request, &view, &rig.creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("a response, not a stream");
+    };
+    assert_eq!(&audio[..], b"ID3audio");
+    assert!(usage.service.is_empty(), "the response names no usage");
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/audio/speech");
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "voxtral-mini-tts-latest", "input": "hello", "voice_id": "v1",
+            "response_format": "mp3", "prompt_cache_key": "k"
+        })
+    );
+
+    rig.server
+        .queue(Reply::json(200, &json!({"audio_data": "not base64!"})));
+    let request: audio::SpeechRequest =
+        serde_json::from_value(json!({"model": "g", "input": "hi", "voice": "v1"})).unwrap();
+    let error = rig
+        .adapter
+        .speech(call(request, &view, &rig.creds, &span))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(unsent(&error), (UpstreamErrorClass::Server, true));
+}
+
+#[tokio::test]
+async fn mistral_tts_refuses_what_its_wire_cannot_carry_before_sending() {
+    let rig = Rig::new("mistral", "voxtral-mini-tts-latest").await;
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    for extra in [
+        json!({"speed": 1.5}),
+        json!({"instructions": "calm"}),
+        json!({"stream_format": "sse"}),
+        json!({"ref_audio": "https://client.example/a.wav"}),
+        json!({"voice": 3}),
+    ] {
+        let mut body = json!({"model": "group", "input": "hi", "voice": "v1"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let request: audio::SpeechRequest = serde_json::from_value(body).unwrap();
+        let error = rig
+            .adapter
+            .speech(call(request, &view, &rig.creds, &span))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false));
+    }
+    assert!(rig.server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn mistral_moderations_flag_a_result_when_any_category_is_set() {
+    let rig = Rig::new("mistral", "mistral-moderation-2603").await;
+    let reply = json!({
+        "id": "m1", "model": "mistral-moderation-2603",
+        "results": [
+            {"categories": {"sexual": false, "pii": true}, "category_scores": {"sexual": 0.01, "pii": 0.97}},
+            {"categories": {"sexual": false, "pii": false}, "category_scores": {"sexual": 0.0, "pii": 0.02}}
+        ]
+    });
+    rig.server.queue(Reply::json(200, &reply));
+    let request: moderations::Request =
+        serde_json::from_value(json!({"model": "group", "input": ["a", "b"]})).unwrap();
+    assert!(rig.bound(MediaBody::Moderations(request.clone())).is_ok());
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let (response, _) = rig
+        .adapter
+        .moderate(call(request, &view, &rig.creds, &span))
+        .await
+        .unwrap();
+    assert_eq!(
+        response
+            .results
+            .iter()
+            .map(|r| r.flagged)
+            .collect::<Vec<_>>(),
+        vec![true, false]
+    );
+    assert_eq!(response.results[0].category_scores["pii"], 0.97);
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/moderations");
+    assert_eq!(
+        sent.json(),
+        json!({"model": "mistral-moderation-2603", "input": ["a", "b"]})
     );
 }

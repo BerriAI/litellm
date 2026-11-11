@@ -15,6 +15,7 @@ use litellm_infra_providers_compat::validate::{validate, validate_services};
 use litellm_ports::media::MediaBody;
 use litellm_ports::provider::{
     CostBoundProvider, FrozenBody, FrozenRequest, PriceLookup, Protocol, Provider, ProviderPorts,
+    UpstreamError,
 };
 use litellm_protocol::rerank;
 use serde_json::json;
@@ -213,6 +214,14 @@ struct RerankImpl;
 impl ServiceImpl for RerankImpl {
     fn service(&self) -> SpecService {
         SpecService::Rerank
+    }
+
+    fn request(&self, request: serde_json::Value) -> Result<serde_json::Value, UpstreamError> {
+        Ok(request)
+    }
+
+    fn response(&self, wire: Bytes) -> Result<Bytes, UpstreamError> {
+        Ok(wire)
     }
 }
 

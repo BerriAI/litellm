@@ -540,3 +540,13 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | xai `images/generations` 的计费 | `LITELLM_TEST_XAI_API_KEY` | `scripts/schema.sql` 修订 0 的覆盖价 `grok-imagine-image` 0.02、`grok-imagine-image-2.0` 0.04（来源 https://docs.x.ai/docs/models，取数 2026-11-11，页面抓取两次对 `grok-imagine-image` 是否列价的摘要不一致，需人工核对）待核对，并核对目录里 2.0 的 0.06 与官方页面 0.04 哪个是实际扣费。其余 xai 图片模型页面未列价，保持失败关闭 |
+
+## 33. P5 Task 19 登记（首批原生服务：fireworks_ai rerank、mistral tts 与 moderations）
+
+线格式取自厂商文档（2026-11-11，文档示例），未用真实凭证录制。缺凭证时 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| fireworks_ai `rerank` | `LITELLM_TEST_FIREWORKS_AI_API_KEY` | 响应 `data` 与 `usage.prompt_tokens` 的真实字节，`documents` 对象形是否被拒，`task` 字段是否被接受 |
+| mistral `audio/speech` | `LITELLM_TEST_MISTRAL_API_KEY` | `voice_id` 必填性、响应 `audio_data` 的 base64 变体（标准或 URL 安全）与是否带用量，`response_format` 的缺省值 |
+| mistral `moderations` | `LITELLM_TEST_MISTRAL_API_KEY` | 响应是否带 `usage`，类别集合，`input` 为数组时的 `results` 对应关系 |

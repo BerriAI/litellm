@@ -594,6 +594,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 ### Task 19: S2 线格式特殊余项（拆为 19a mistral、19b xai、19c deepseek，各自独立评审）
 
+**状态（首批已实现，E-P5T19-1 至 E-P5T19-4，已回写设计 §7.4.2）**：`ServiceImpl` 成为线格式翻译器，`native_services` 落在 `infra-providers-core`，并落地 Task 18 转来的三个端点 `fireworks_ai_rerank`、`mistral_tts`、`mistral_moderations`。19a 的 mistral OCR、batch、files，19b 与 19c 尚未开始。
+
 共同前置：Task 9 的 `ServiceImpl` 与 `SERVICE_IMPLS`，P4 Task 4 的端口，参考实现 `litellm-rust/crates/llms/src/{mistral,deepseek}`。`native_services/mod.rs` 由 19a 创建，19b、19c 只加注册行。
 
 #### Task 19a: mistral 的 OCR、batch 与 files
