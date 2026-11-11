@@ -452,6 +452,51 @@ pub trait UpstreamClient: Send + Sync {
     fn cancel<'a>(&'a self, request_id: &'a str) -> BoxFuture<'a, Result<(), UpstreamError>>;
 }
 
+/// Proof of holding a [`TokenLock`]; only the holder can release it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LockHolder(String);
+
+impl LockHolder {
+    pub fn new(token: String) -> LockHolder {
+        LockHolder(token)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for LockHolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LockHolder(..)")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TokenLockError {
+    #[error("token lock unavailable")]
+    Unavailable,
+}
+
+/// Single flight of upstream token refreshes across gateway instances. It guards no data and
+/// stores no token: a lock that is lost or expires only costs an extra token request.
+pub trait TokenLock: Send + Sync {
+    /// Takes the lock when it is free; it frees itself after `ttl`.
+    fn try_acquire(
+        &self,
+        key: &str,
+        ttl: Duration,
+    ) -> impl Future<Output = Result<Option<LockHolder>, TokenLockError>> + Send;
+
+    /// Frees the lock only while `holder` still holds it; `false` when it had expired or another
+    /// instance holds it now.
+    fn release(
+        &self,
+        key: &str,
+        holder: &LockHolder,
+    ) -> impl Future<Output = Result<bool, TokenLockError>> + Send;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserCredentialKind {
     ApiKey,

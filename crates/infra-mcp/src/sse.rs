@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::failure::{FailureClass, FailureSlot};
-use crate::http::{BackendError, BackendLimits, GatewayHttpBackend};
+use crate::http::{BackendCredential, BackendError, BackendLimits, GatewayHttpBackend};
 
 const EVENT_STREAM: &str = "text/event-stream";
 const INBOUND_BUFFER: usize = 64;
@@ -60,9 +60,11 @@ impl LegacySseTransport {
             url,
             ctx.policy,
             ctx.egress,
-            ctx.credential_pool_key,
-            &ctx.headers,
-            ctx.signer,
+            BackendCredential {
+                pool_key: ctx.credential_pool_key,
+                headers: &ctx.headers,
+                signer: ctx.signer,
+            },
             ctx.limits,
         )?;
         let failure = backend.failure_slot();

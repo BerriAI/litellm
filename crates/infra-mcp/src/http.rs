@@ -57,6 +57,14 @@ pub enum BackendError {
     InvalidHeader,
 }
 
+/// What a backend sends with every request: the pool key of the credential, its headers and the
+/// request signer.
+pub struct BackendCredential<'a> {
+    pub pool_key: Option<String>,
+    pub headers: &'a OutboundHeaders,
+    pub signer: Option<Arc<dyn RequestSigner>>,
+}
+
 /// The rmcp streamable HTTP client over the single outbound client. Every request passes
 /// `UrlPolicy`, goes to the origin it was built for when it carries credentials, and never
 /// follows a redirect.
@@ -90,11 +98,14 @@ impl GatewayHttpBackend {
         configured: &Url,
         policy: UrlPolicy,
         egress: Egress,
-        credential_pool_key: Option<String>,
-        headers: &OutboundHeaders,
-        signer: Option<Arc<dyn RequestSigner>>,
+        credential: BackendCredential<'_>,
         limits: BackendLimits,
     ) -> Result<GatewayHttpBackend, BackendError> {
+        let BackendCredential {
+            pool_key,
+            headers,
+            signer,
+        } = credential;
         let headers = headers
             .iter()
             .map(|(name, value)| {
@@ -115,7 +126,7 @@ impl GatewayHttpBackend {
             origin,
             policy,
             egress,
-            credential: credential_pool_key,
+            credential: pool_key,
             headers: Arc::new(headers),
             signer,
             limits,

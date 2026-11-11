@@ -3516,7 +3516,9 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
+ "hex",
  "http",
+ "jiff",
  "litellm-domain",
  "litellm-infra-cloud-auth",
  "litellm-infra-http",
@@ -3533,6 +3535,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -3750,6 +3753,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "ulid",
 ]
 
 [[package]]

@@ -2166,7 +2166,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 | `None` | `none` | — | 不加认证头 |
 | `Static{scheme}`，scheme ∈ `api_key`(X-API-Key)、`bearer`、`basic`、`authorization`(原样)、`token`(`Token <v>`) | 同名 | server 级 credential | 按 scheme 生成头；可选 `header_name` 覆盖（旧 `upstream_token_header`） |
 | `AwsSigV4{region, service, role_arn?, session_name?}` | `aws_sigv4` | server 级 aws credential | 每次请求签名，默认 service `bedrock-agentcore`，复用 §8.13 的 `auth-aws` |
-| `OAuth2ClientCredentials{token_url, scopes, audience?, resource?, token_endpoint_auth}` | `oauth2` + `client_credentials` | server 级（client secret 或 private_key_jwt 私钥） | token 存 Redis 缓存（加密），提前刷新 |
+| `OAuth2ClientCredentials{token_url, scopes, audience?, resource?, token_endpoint_auth}` | `oauth2` + `client_credentials` | server 级（client secret 或 private_key_jwt 私钥） | token 缓存与提前刷新（全局 server 仅进程内，组织 server 经密封的 `FlowStore`，见下"凭证存储"） |
 | `OAuth2AuthorizationCode{...}` | `oauth2` + `authorization_code` | **按用户**（`mcp_user_credentials`，kind `oauth`） | 用户经 §8.10.12 的授权流程获得；无 token 时返回 401 + 授权 URL |
 | `OAuth2TokenExchange{endpoint, audience, subject_token_type, profile}` | `oauth2_token_exchange` | 按请求主体：subject token 来自下游提交的 IdP token 或已存的 SSO assertion | RFC 8693；结果按 `(server, subject 摘要)` 缓存至过期前 |
 | `OAuth2IdJag{idp_token_endpoint, resource_token_endpoint, resource, subject_source, resource_client}` | `oauth2_id_jag` | 按用户 | 先向 IdP 换取 ID-JAG，再向资源授权服务器换取 access token |
@@ -2202,9 +2202,9 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 | 按用户凭证（BYOK key、OAuth access/refresh token） | `mcp_user_credentials`：`(user_id, server_id, kind)` 唯一，`ciphertext`、`dek_wrapped`、`expires_at`、`scopes`、`issuer`、`subject`、`version` | 每行 DEK，被 user 所属组织的 org DEK 包裹（删除组织即 crypto-shred）。**[设计方决定]** 用户凭证与 team 无一一对应关系（用户可在多个 team），因此使用组织级 DEK 而非 team DEK |
 | 按用户变量 | `mcp_user_variables`：`(user_id, server_id)` 唯一，加密的 `{name: value}` | 同上 |
 | SSO assertion（token exchange 的 subject 来源） | `mcp_sso_assertions`：`user_id`、`idp_id`、加密 assertion、`expires_at` | 同上 |
-| access token 热缓存 | Redis `lgw:mcp:tok:{server}:{subject_digest}`，值为 team/org DEK 加密的 token，TTL = 过期时间 − 刷新提前量（最小 10s，旧 `MCP_OAUTH2_TOKEN_CACHE_MIN_TTL`） | Redis 不存明文 |
+| access token 热缓存 | 全局 server（`owner_org` 为空）：只在进程内缓存，不写 Redis。组织私有 server：`FlowStore`（`FlowKind::McpCache`，读取用 `peek`），值经 `OrgRowSealer` 以组织 DEK 加密（AAD 绑定组织与缓存键）。TTL = 过期时间 − 刷新提前量（最小 10s，旧 `MCP_OAUTH2_TOKEN_CACHE_MIN_TTL`）**[设计方决定]**，P7 计划裁定 E-T12-1 | Redis 不存任何明文 token |
 
-**刷新协调**：同一 `(server, subject)` 的刷新用 Redis 锁（`SET NX PX` + 持有者 token，释放校验 token）单飞；未取得锁的请求等待锁释放后读缓存，等待上限为 token 端点超时。refresh token 轮换（新 refresh token 替换旧值）写 PG 时校验行 `version`，并发刷新只有一个成功写入，其余重读。刷新失败（`invalid_grant`）删除该用户凭证并返回 401 + 重新授权链接，不无限重试。
+**刷新协调**：同一 `(server, subject)` 的刷新用 Redis 锁（`TokenLock` 端口，`SET NX PX` + 持有者 token，释放校验 token）单飞，锁只做单飞，不存任何 token。组织私有 server 的请求未取得锁时轮询并先读密封缓存，持锁者写入后即命中。全局 server 的缓存是进程本地的，未取得锁的实例在锁释放后自己取 token（各实例对 token 端点串行而非并行）。等待上限为 token 端点超时，超时返回 Busy，锁后端不可用时 fail closed。refresh token 轮换（新 refresh token 替换旧值）写 PG 时校验行 `version`，并发刷新只有一个成功写入，其余重读。刷新失败（`invalid_grant`）删除该用户凭证并返回 401 + 重新授权链接，不无限重试。
 
 **按用户变量与 static_headers**：`mcp_servers.variables` 声明变量 `{name, scope: global|user, secret: bool, description}`；`global` 的值存于 server 级 credential（secret）或 server 行（非 secret）；`user` 的值存 `mcp_user_variables`。`static_headers` 中 `${NAME}` 在出站前插值，合并规则沿用旧系统：非空的 global 值优先于用户值，只采纳当前仍声明为 `user` 的变量。列举路径缺用户变量时保留未插值的服务器（目录仍可见，旧 `raise_on_missing=False`），但**不把含未解析 `${NAME}` 的头发给上游**（与旧系统不同：旧系统列举时会把字面量 `${NAME}` 发出，新系统对该 server 返回 outcome `auth_required`）；调用路径缺失返回 412，响应含缺失变量名与设置 URL。用户变量读取不使用进程内负缓存（旧系统因进程内缓存需要 `force_refresh` 规避跨 worker 不一致），新系统缓存项带 `mcp_user_variables.version`，写入经 §8.12 通知精确驱逐。
 

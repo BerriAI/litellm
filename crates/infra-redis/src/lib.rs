@@ -17,6 +17,7 @@ pub mod login_throttle;
 pub mod mcp;
 pub mod script;
 pub mod sessions;
+pub mod token_lock;
 
 pub use background_wake::RedisEventWake;
 pub use cache::RedisCache;
@@ -31,3 +32,4 @@ pub use login_throttle::RedisLoginThrottle;
 pub use mcp::{McpRedisConfig, RedisMcpEvents, RedisMcpSessions};
 pub use script::Script;
 pub use sessions::RedisSessionStore;
+pub use token_lock::RedisTokenLock;

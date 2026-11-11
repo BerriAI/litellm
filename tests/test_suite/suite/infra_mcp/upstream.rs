@@ -21,7 +21,9 @@ use litellm_domain::mcp::server::{
 use litellm_domain::mcp::session::UpstreamRef;
 use litellm_infra_http::{Egress, HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_mcp::connector::credential_fingerprint;
-use litellm_infra_mcp::{BackendLimits, ConnectorConfig, GatewayHttpBackend, McpUpstreamConnector};
+use litellm_infra_mcp::{
+    BackendCredential, BackendLimits, ConnectorConfig, GatewayHttpBackend, McpUpstreamConnector,
+};
 use litellm_ports::mcp::{
     CallContext, ConnectError, CredentialSource, OutboundHeaders, ResolvedCredential,
     UpstreamClient, UpstreamConnector,
@@ -547,9 +549,11 @@ fn credentialed_backend(
         configured,
         policy,
         Egress::Configured,
-        Some("credential-1".to_owned()),
-        &headers,
-        None,
+        BackendCredential {
+            pool_key: Some("credential-1".to_owned()),
+            headers: &headers,
+            signer: None,
+        },
         limits(),
     )
     .unwrap()
@@ -736,9 +740,11 @@ async fn debug_of_backend_and_errors_never_contains_url_userinfo_or_token() {
         &Url::parse("http://127.0.0.1:9/mcp").unwrap(),
         loopback(),
         Egress::Configured,
-        Some("credential-1".to_owned()),
-        &headers,
-        None,
+        BackendCredential {
+            pool_key: Some("credential-1".to_owned()),
+            headers: &headers,
+            signer: None,
+        },
         limits(),
     )
     .unwrap();
@@ -840,9 +846,11 @@ fn reserved_credential_headers_are_refused() {
             &Url::parse("http://127.0.0.1:9/mcp").unwrap(),
             loopback(),
             Egress::Configured,
-            Some("c".to_owned()),
-            &headers,
-            None,
+            BackendCredential {
+                pool_key: Some("c".to_owned()),
+                headers: &headers,
+                signer: None,
+            },
             limits(),
         );
         assert!(result.is_err(), "{name}");
