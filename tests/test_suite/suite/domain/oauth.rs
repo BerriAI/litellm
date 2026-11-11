@@ -15,7 +15,9 @@ use litellm_domain::oauth::grant::{
     AUTH_CODE_TTL, GrantKind, GrantRow, MANUAL_CODE_TTL, RefreshOutcome, access_ttl,
     classify_refresh, refresh_ttl,
 };
-use litellm_domain::oauth::pkce::{valid_challenge_method, valid_verifier, verify_s256};
+use litellm_domain::oauth::pkce::{
+    challenge_s256, valid_challenge_method, valid_verifier, verify_s256,
+};
 use litellm_domain::oauth::redirect::{
     OriginPattern, RedirectInvalid, RedirectPolicy, exact_match, is_trusted, validate_shape,
 };
@@ -217,6 +219,7 @@ fn pkce_s256_known_vector_and_plain_rejected() {
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
     assert!(verify_s256(verifier, challenge), "RFC 7636 appendix B");
+    assert_eq!(challenge_s256(verifier), challenge);
     assert!(!verify_s256(verifier, verifier), "plain is never accepted");
     assert!(!verify_s256(
         verifier,

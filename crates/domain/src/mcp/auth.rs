@@ -93,6 +93,29 @@ pub struct TokenRule {
     pub expected: String,
 }
 
+impl TokenRule {
+    /// `path` is dot separated: object keys, or an index into an array. A missing node fails.
+    pub fn holds(&self, response: &Value) -> bool {
+        self.path
+            .split('.')
+            .try_fold(response, |node, key| match node {
+                Value::Object(map) => map.get(key),
+                Value::Array(items) => key.parse::<usize>().ok().and_then(|i| items.get(i)),
+                _ => None,
+            })
+            .is_some_and(|found| match found {
+                Value::String(text) => *text == self.expected,
+                Value::Bool(flag) => flag.to_string() == self.expected,
+                Value::Number(number) => number.to_string() == self.expected,
+                _ => false,
+            })
+    }
+}
+
+pub fn token_response_valid(rules: &[TokenRule], response: &Value) -> bool {
+    rules.iter().all(|rule| rule.holds(response))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubjectSource {

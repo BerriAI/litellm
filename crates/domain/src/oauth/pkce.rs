@@ -19,10 +19,14 @@ pub fn valid_challenge_method(method: &str) -> bool {
     method == "S256"
 }
 
+pub fn challenge_s256(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
 pub fn verify_s256(verifier: &str, challenge: &str) -> bool {
     if !valid_verifier(verifier) {
         return false;
     }
-    let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let computed = challenge_s256(verifier);
     computed.as_bytes().ct_eq(challenge.as_bytes()).into()
 }

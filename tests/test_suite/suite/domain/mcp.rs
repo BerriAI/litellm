@@ -9,8 +9,8 @@ use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{McpOpenapiSpecId, McpServerId, McpStdioSpecId, McpToolsetId, OrgId};
 use litellm_domain::mcp::auth::{
     AuthInvalid, AuthWriteContext, ClientAuthMethod, CredentialFacts, DcrMode, DiscoveryMode,
-    ExchangeProfile, IdentityBinding, ResourceClient, StaticScheme, SubjectSource, UpstreamAuth,
-    reject_secret_keys, validate_auth,
+    ExchangeProfile, IdentityBinding, ResourceClient, StaticScheme, SubjectSource, TokenRule,
+    UpstreamAuth, reject_secret_keys, token_response_valid, validate_auth,
 };
 use litellm_domain::mcp::exposure::{
     AllowedClient, ClientAllowlist, ClientDenied, client_allowed, visible_by_network,
@@ -1529,4 +1529,50 @@ fn user_credential_kind_names_roundtrip_and_reject_unknown() {
     assert_eq!(UserCredentialKind::OAuth.name(), "oauth");
     assert_eq!(UserCredentialKind::from_name("OAuth"), None);
     assert_eq!(UserCredentialKind::from_name(""), None);
+}
+
+fn rule(path: &str, expected: &str) -> TokenRule {
+    TokenRule {
+        path: path.to_owned(),
+        expected: expected.to_owned(),
+    }
+}
+
+#[test]
+fn token_rules_match_nested_paths_and_scalar_forms_and_fail_closed() {
+    let response = json!({
+        "access_token": "t",
+        "team": {"id": "t-1", "tier": 3, "active": true, "tags": ["a", "b"], "nothing": null},
+    });
+    for (path, expected) in [
+        ("access_token", "t"),
+        ("team.id", "t-1"),
+        ("team.tier", "3"),
+        ("team.active", "true"),
+        ("team.tags.1", "b"),
+    ] {
+        assert!(rule(path, expected).holds(&response), "{path}");
+    }
+    for (path, expected) in [
+        ("team.id", "t-2"),
+        ("team.tier", "03"),
+        ("team.missing", ""),
+        ("team.nothing", ""),
+        ("team.tags", "a"),
+        ("team.tags.2", "b"),
+        ("team.id.deeper", "t-1"),
+        ("", ""),
+        ("team..id", "t-1"),
+    ] {
+        assert!(!rule(path, expected).holds(&response), "{path}");
+    }
+    assert!(token_response_valid(&[], &response));
+    assert!(token_response_valid(
+        &[rule("team.id", "t-1"), rule("access_token", "t")],
+        &response
+    ));
+    assert!(!token_response_valid(
+        &[rule("team.id", "t-1"), rule("access_token", "other")],
+        &response
+    ));
 }
