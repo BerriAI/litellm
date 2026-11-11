@@ -137,6 +137,7 @@ impl McpUpstreamConnector {
             UpstreamTransport::Http => {
                 let backend = GatewayHttpBackend::new(
                     self.clients.clone(),
+                    url,
                     policy,
                     egress,
                     pool_key,

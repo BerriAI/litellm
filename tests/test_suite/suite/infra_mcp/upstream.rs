@@ -533,42 +533,164 @@ async fn org_private_server_never_uses_platform_credentials() {
     assert_eq!(fake.initialize_count(), 0);
 }
 
-#[tokio::test]
-async fn per_origin_credential_pools_are_not_shared() {
-    let first = FakeMcpUpstream::start(FakeMcpConfig::default())
-        .await
-        .unwrap();
-    let second = FakeMcpUpstream::start(FakeMcpConfig::default())
-        .await
-        .unwrap();
+fn credentialed_backend(
+    configured: &Url,
+    clients: HttpClients,
+    policy: UrlPolicy,
+) -> GatewayHttpBackend {
     let headers = OutboundHeaders::new(BTreeMap::from([(
         "authorization".to_owned(),
         SecretValue::new(SECRET),
     )]));
-    let backend = GatewayHttpBackend::new(
-        HttpClients::new(HttpConfig::default()).unwrap(),
-        loopback(),
+    GatewayHttpBackend::new(
+        clients,
+        configured,
+        policy,
         Egress::Configured,
         Some("credential-1".to_owned()),
         &headers,
         None,
         limits(),
     )
-    .unwrap();
-    let notification: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+    .unwrap()
+}
+
+fn initialized_notification() -> ClientJsonRpcMessage {
+    serde_json::from_value(serde_json::json!({
         "jsonrpc": "2.0",
         "method": "notifications/initialized"
     }))
-    .unwrap();
-    for upstream in [&first, &second] {
-        let uri: Arc<str> = Arc::from(upstream.url().unwrap().as_str());
-        backend
-            .post_message(uri, notification.clone(), None, None, Default::default())
-            .await
-            .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_credentialed_backend_refuses_every_origin_but_its_configured_one() {
+    let first = FakeMcpUpstream::start(FakeMcpConfig::default())
+        .await
+        .unwrap();
+    let second = FakeMcpUpstream::start(FakeMcpConfig::default())
+        .await
+        .unwrap();
+    let (p1, p2) = (
+        first.url().unwrap().port().unwrap(),
+        second.url().unwrap().port().unwrap(),
+    );
+    let backend = credentialed_backend(
+        &first.url().unwrap(),
+        HttpClients::new(HttpConfig::default()).unwrap(),
+        loopback(),
+    );
+    let post = |uri: String| {
+        let backend = backend.clone();
+        async move {
+            let uri: Arc<str> = Arc::from(uri.as_str());
+            backend
+                .post_message(
+                    uri,
+                    initialized_notification(),
+                    None,
+                    None,
+                    Default::default(),
+                )
+                .await
+        }
+    };
+    for foreign in [
+        second.url().unwrap().to_string(),
+        format!("http://127.0.0.1:{p1}@127.0.0.1:{p2}/mcp"),
+        format!("http://localhost:{p1}/mcp"),
+        format!("https://127.0.0.1:{p1}/mcp"),
+        format!("http://127.0.0.1:{}/mcp", p1.wrapping_add(1)),
+    ] {
+        let err = post(foreign.clone()).await.err().unwrap();
+        assert!(
+            matches!(
+                err,
+                rmcp::transport::streamable_http_client::StreamableHttpError::Client(
+                    litellm_infra_mcp::BackendError::Http(
+                        litellm_infra_http::HttpError::OriginMismatch { .. }
+                    )
+                )
+            ),
+            "{foreign}: {err:?}"
+        );
     }
+    assert!(second.authorizations().is_empty());
+    assert!(first.authorizations().is_empty());
+    post(format!("http://127.0.0.1:{p1}/mcp")).await.unwrap();
     assert_eq!(first.authorizations(), [Some(SECRET.to_owned())]);
-    assert_eq!(second.authorizations(), [Some(SECRET.to_owned())]);
+    assert!(second.authorizations().is_empty());
+}
+
+#[tokio::test]
+async fn origin_comparison_ignores_case_and_default_port() {
+    let resolver = StaticResolver::new(&[("example.test", &["10.0.0.5".parse().unwrap()])]);
+    let clients = HttpClients::with_resolver(HttpConfig::default(), Arc::new(resolver)).unwrap();
+    let backend = credentialed_backend(
+        &Url::parse("https://example.test/mcp").unwrap(),
+        clients,
+        UrlPolicy::public_only(),
+    );
+    for same in ["https://EXAMPLE.test:443/x", "HTTPS://example.TEST/mcp?q=1"] {
+        let uri: Arc<str> = Arc::from(same);
+        let err = backend
+            .post_message(
+                uri,
+                initialized_notification(),
+                None,
+                None,
+                Default::default(),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            !matches!(
+                err,
+                rmcp::transport::streamable_http_client::StreamableHttpError::Client(
+                    litellm_infra_mcp::BackendError::Http(
+                        litellm_infra_http::HttpError::OriginMismatch { .. }
+                    )
+                )
+            ),
+            "{same}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_sse_post_never_reaches_a_foreign_origin_even_with_a_same_origin_looking_endpoint() {
+    let (other, hits, _) = counting_router().await;
+    let foreign_port = other.url("/post").unwrap().port().unwrap();
+    let upstream = ServedRouter::start(Router::new().route(
+        "/sse",
+        get(move || {
+            let event = format!(
+                "event: endpoint\ndata: http://127.0.0.1:{foreign_port}@127.0.0.1:{foreign_port}/post\n\n"
+            );
+            async move {
+                is_sse(Body::from_stream(
+                    stream::once(async move { Ok::<_, Infallible>(Bytes::from(event)) })
+                        .chain(stream::pending()),
+                ))
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+    let server = def(
+        upstream.url("/sse").unwrap().as_str(),
+        UpstreamTransport::Sse,
+        pinned(),
+    );
+    let cred = bearer("sse-secret", CredentialSource::Platform);
+    let err = connector(loopback())
+        .connect(&server, &cred, None, &ctx())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err, ConnectError::Blocked);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -611,6 +733,7 @@ async fn debug_of_backend_and_errors_never_contains_url_userinfo_or_token() {
     )]));
     let backend = GatewayHttpBackend::new(
         HttpClients::new(HttpConfig::default()).unwrap(),
+        &Url::parse("http://127.0.0.1:9/mcp").unwrap(),
         loopback(),
         Egress::Configured,
         Some("credential-1".to_owned()),
@@ -714,6 +837,7 @@ fn reserved_credential_headers_are_refused() {
             OutboundHeaders::new(BTreeMap::from([(name.to_owned(), SecretValue::new("x"))]));
         let result = GatewayHttpBackend::new(
             HttpClients::new(HttpConfig::default()).unwrap(),
+            &Url::parse("http://127.0.0.1:9/mcp").unwrap(),
             loopback(),
             Egress::Configured,
             Some("c".to_owned()),

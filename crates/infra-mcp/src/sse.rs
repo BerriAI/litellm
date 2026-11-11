@@ -57,6 +57,7 @@ impl LegacySseTransport {
     pub async fn connect(url: &Url, ctx: SseContext) -> Result<LegacySseTransport, SseError> {
         let backend = GatewayHttpBackend::new(
             ctx.clients,
+            url,
             ctx.policy,
             ctx.egress,
             ctx.credential_pool_key,
