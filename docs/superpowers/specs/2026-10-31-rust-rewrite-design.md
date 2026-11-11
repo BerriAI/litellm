@@ -5147,6 +5147,7 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
   - 被免除的单元在 UsageEvent 中记为 `free_units`，cost 为扣除后的金额；
   - 免除量公式逐字对等：`freed = max(0, min(units, allowance - (total_after - units)))`。
 - 重载：搜索工具属于配置快照（§8.12），不再需要 `reload_search_tools_from_db` 任务。
+- **实现期回写（P5 Task 17，E-P5T17-1、E-P5T17-2）**：① 端口是 `ports::search::SearchProvider::search(Call<search::Request>) -> UnaryResult<search::Response>`，挂在 `FamilyPorts.search`（与 rerank、ocr 等其余家族端口同处，计划原文写作 `ProviderPorts.search`），并入 `port_ids` 与 `join`，`RegistryError::MixedPorts` 同样检查。路由、`search_tools` 资源与 grants 仍归 P9。② 线格式 `protocol::search`：`query` 是字符串或字符串数组（`Query::{One, Many}`），`max_results`、`max_tokens`、`max_tokens_per_page`、`country`、`search_domain_filter`、`search_recency_filter` 为已知字段，其余（如 `search_type`、日期过滤）进 `extra`；响应的 `results` 作 `Box<RawValue>` 原样转发，因为多 query 时的嵌套形态在厂商文档里没有示例。计量单位是请求里的 query 条数（`Request::query_count`，数组按元素数），不是结果条数，适配器据此填 `ServiceUnit::SearchQueries`。字段清单取自 Perplexity API 参考页（2026-11-11 核对），示例体不是录制样本。
 
 ---
 
