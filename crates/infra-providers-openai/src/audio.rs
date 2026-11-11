@@ -31,7 +31,9 @@ impl AudioProvider for OpenAiFamilies {
             }
             fields.model = upstream_model_of(ctx.d.row, ctx.d.captured_model).into_owned();
             let streaming = fields.stream == Some(true);
-            let spec = self.multipart(&["audio", "transcriptions"], &fields, &parts)?;
+            let spec = self
+                .multipart(&["audio", "transcriptions"], &fields, &parts)?
+                .model_scoped();
             if streaming {
                 return Ok(Outcome::Stream(
                     self.sse(&ctx, spec, wire::transcript_event).await?,
@@ -55,7 +57,9 @@ impl AudioProvider for OpenAiFamilies {
                 return Err(refused(UpstreamErrorClass::BadRequest));
             }
             fields.model = upstream_model_of(ctx.d.row, ctx.d.captured_model).into_owned();
-            let spec = self.multipart(&["audio", "translations"], &fields, &parts)?;
+            let spec = self
+                .multipart(&["audio", "translations"], &fields, &parts)?
+                .model_scoped();
             let response: audio::TranscriptionResponse = self.json(&ctx, spec).await?;
             let reported = usage::transcription(response.usage.as_ref());
             Ok((response, reported))
@@ -70,7 +74,8 @@ impl AudioProvider for OpenAiFamilies {
             let streaming = request.stream_format.as_deref() == Some(SSE);
             let spec = Spec::post(&["audio", "speech"])
                 .json(&request)?
-                .any_content();
+                .any_content()
+                .model_scoped();
             if streaming {
                 return Ok(Outcome::Stream(
                     self.sse(&ctx, spec, wire::speech_event).await?,

@@ -111,6 +111,12 @@ impl RealtimeProvider for OpenAiFamilies {
     ) -> BoxFuture<'a, Result<UpstreamSession, UpstreamError>> {
         Box::pin(async move {
             let url = self.session_url(d, &open)?;
+            if matches!(c, ResolvedCredentials::AzureAd(_))
+                && !crate::azure::ad_host_allowed(d.base_url)
+            {
+                tracing::error!(deployment = %d.row.id, "azure_ad_token_host_refused");
+                return Err(refused(UpstreamErrorClass::Server));
+            }
             let (headers, credential_query) = dial_headers(c)?;
             let request = DialRequest {
                 url,

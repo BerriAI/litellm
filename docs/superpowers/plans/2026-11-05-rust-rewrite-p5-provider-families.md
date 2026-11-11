@@ -611,6 +611,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 #### Task 19b: xai 的 realtime、video、batch、files 与 search
 
+**状态**：未开始，等待用户裁定。2026-11-11 文档与五个服务不符（batch 是带计数器、结果分页的另一种模型，video 需要翻译器且失败与过期计费未写，realtime 的 `response.done` 载荷未写，没有独立的搜索端点，files 只有上传与删除），事实登记在 live 登记表 §36。
+
 **Files:** Create `native_services/{xai_realtime.rs, xai_video.rs, xai_batches.rs, xai_files.rs, xai_search.rs}`；Modify `specs/xai.toml`、`native_services/mod.rs`；Test `p5_s2b.rs`。
 **Interfaces:** Produces xai 的 `RealtimeProvider`、`VideoProvider`、`BatchesProvider`、`FilesProvider`、`SearchProvider`（Task 17）。xAI Live Search 与 server-side tools 的次数不可界定，沿用矩阵 `Unboundable`。响应 usage 中的 `cost_in_usd_ticks` 不参与结算（OD-15）。xAI 的 OAuth 模式凭证走 Task 16。
 
@@ -631,6 +633,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 #### Task 20a: azure 的 Azure OpenAI 线格式变体（复用 openai 适配器，不新建 9 个 azure 适配器）
 
+**状态**：已实现（E-P5T20-1，E-P5T20-2）。与计划偏差：没有新建 `azure_wire.rs`，复用 `azure::base_url(Target::Deployment)` 作为唯一实现；模型级端点（images generations 与 edits、audio transcriptions、translations、speech）经 `Spec::model_scoped` 走 `/openai/deployments/{deployment}/...?api-version=`，客户端 `api-version` 受 `client_api_versions` 限制，资源级端点保持 `/openai/v1`。同时补上 families 与 realtime 对 Azure AD 令牌的主机钉死（此前只有 chat 路径检查）。测试在 `p5_s3a.rs`，live 登记 §37。`azure_fine_tuning_without_override_price_is_unboundable` 未写：微调作业不经 `CostBoundProvider`，训练价由 Task 5 与 5b 覆盖。
+
 **Files:** Create `crates/infra-providers-openai/src/azure_wire.rs`；Modify `crates/infra-providers-openai/src/{lib.rs, azure.rs}`；Test `tests/test_suite/suite/infra_providers/p5_s3a.rs`。
 
 **Interfaces:**
@@ -642,6 +646,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 - [ ] **Step 5: 提交** `feat(azure): map the openai adapters onto the azure openai wire`。
 
 #### Task 20b: azure_ai 的 img、imgedit、rerank、ocr、vs、resp
+
+**状态**：未实现。官方文档只写了 Foundry 暴露 Cohere `v2/rerank`，rerank 与 ocr 的路径、请求体与计费字段，img 与 imgedit 的按模型线格式，vs 的 Azure AI Search 形态都没有官方依据，resp 的覆盖范围未写，事实登记在 live 登记表 §37，台账行保持原状。
 
 **Files:** Create `crates/infra-providers-azure-ai/src/{images.rs, rerank.rs, ocr.rs, vector_stores.rs, responses.rs}`；Modify `lib.rs`；Test `p5_s3b.rs`。
 **Interfaces:** Consumes P3 Task 38 的 azure_ai 适配器与 P4 Task 4 端口。Produces 五个端点（agent 型归 Task 36 与 P9）。

@@ -568,3 +568,30 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | deepseek `v1/tools/search` | `LITELLM_TEST_DEEPSEEK_API_KEY` | 响应 `results` 的真实字节，空结果是否确实不计费（文档写只有非空结果的 200 计费，对账余额变化确认），`count` 上限 50 与 `query` 128 字符上限的拒绝状态码，`localization` 之外的未知字段是否被忽略 |
+
+## 36. P5 Task 19b 登记（xai 的 realtime、video、batch、files、search，未实现，等待用户裁定）
+
+厂商文档取自 2026-11-11，与计划写的五个服务不符，下列事实待裁定后再实现，凭证到位后才能 live 核对。
+
+| 事实 | 现状 | 需要的裁定或核对 |
+|---|---|---|
+| batch | 文档是带计数器的另一种模型，结果分页返回，不是 OpenAI 的 `input_file_id` 加输出文件 | 是否新增与 `BatchesProvider` 不同的翻译形态，或不承接 |
+| video | 需要翻译器，失败与过期任务是否计费文档未写 | `xai_video_failed_billing_follows_the_deployment_declaration` 的默认值 |
+| realtime | `response.done` 的 usage 载荷文档未写 | 用 live 抓取的真实帧确定读取位置，之前按准入上界结算 |
+| search | 没有独立的搜索端点，Live Search 与 server-side tools 的次数不可界定 | 是否从计划中删除 xai 的 `SearchProvider` |
+| files | 文档只有上传与删除，没有下载与列表 | 是否只承接两个操作 |
+| 变量 | `LITELLM_TEST_XAI_API_KEY` | 以上各项的真实字节 |
+
+## 37. P5 Task 20 登记（azure 的 deployment 路径，azure_ai 的剩余端点）
+
+azure 的模型级端点（images generations 与 edits、audio transcriptions、translations、speech）改走 `/openai/deployments/{deployment}/...?api-version=`，路径与必填 api-version 取自微软 GA 参考页与 gpt-image 页（2026-11-12，文档示例，未用真实凭证录制）。v1 页（`/openai/v1/`）只展示了 generations 的 `api-version=preview`，没有 edits 的 v1 路径，所以选择 deployment 路径。资源级端点（files、batches、fine_tuning、vector_stores、assistants、containers、evals、video、realtime）保持 `/openai/v1`。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| azure 模型级端点 | `LITELLM_TEST_AZURE_OPENAI_ENDPOINT`、`LITELLM_TEST_AZURE_OPENAI_API_KEY` | 每个端点在 deployment 路径与默认 `api-version` 下的真实状态码，`2025-02-01-preview` 是否被 images 与 audio 接受，speech 的流式格式 |
+| azure Azure AD 主机钉死 | `LITELLM_TEST_AZURE_AD_TOKEN` | `.openai.azure.com`、`.services.ai.azure.com` 之外的主机一律拒绝，真实资源上的 bearer 是否被所有模型级与资源级端点接受 |
+| azure_ai rerank（Task 20b，未实现） | `LITELLM_TEST_AZURE_AI_ENDPOINT`、`LITELLM_TEST_AZURE_AI_API_KEY` | 微软官方页只写 Foundry 暴露 Cohere 的 `v2/rerank`，路径 `/providers/cohere/v2/rerank`、`api-version` 与计费单位 `search_units` 只见于第三方文档，需 live 取得后再实现 |
+| azure_ai ocr（Task 20b，未实现） | 同上 | Mistral Document AI 的路径（第三方称 `/providers/mistral/azure/ocr`）、请求体与 `usage_info.pages_processed` 官方页均未写 |
+| azure_ai img、imgedit（Task 20b，未实现） | 同上 | 随模型而异（gpt-image 走 `/openai/deployments`，flux 与 MAI 各有线格式），需要按模型家族裁定承接范围 |
+| azure_ai vs（Task 20b，未实现） | 同上 | 参考实现是 Azure AI Search 的线格式，官方文档尚未核对，且没有对应的 `SpecService` |
+| azure_ai resp（Task 20b，未实现） | 同上 | 官方 v1 页说 Responses 可用于 Foundry 销售的模型（`/openai/v1/responses`），非 Azure 销售模型的覆盖范围未写 |

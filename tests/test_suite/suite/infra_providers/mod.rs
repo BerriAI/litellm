@@ -16,6 +16,7 @@ mod p4_native;
 mod p5_assembly;
 mod p5_model_info;
 mod p5_resource_services;
+mod p5_s3a;
 mod p5_s1;
 mod p5_s2a;
 mod p5_s2c;
