@@ -4,7 +4,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::input::{
-    Direction, GuardrailInput, TextPath, TextRef, ToolCall, ToolDef,
+    Direction, GuardrailInput, ScanScope, TextPath, TextRef, ToolCall, ToolDef,
 };
 use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Verdict};
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
@@ -929,4 +929,82 @@ async fn mcp_security_registrations_need_a_valid_location() {
     ] {
         assert!(driver.validate(&cfg(bad.clone())).await.is_err(), "{bad}");
     }
+}
+
+fn chat_tools(tools: Value) -> Vec<ToolDef> {
+    litellm_app::guardrails::view::view_for(litellm_ports::provider::Protocol::Chat)
+        .unwrap()
+        .extract(
+            &json!({ "tools": tools }),
+            Direction::Request,
+            &ScanScope::default(),
+            ModelGroupId::new(Ulid::from_parts(1, 1)),
+        )
+        .tools
+}
+
+#[tokio::test]
+async fn a_built_in_tool_without_a_function_key_is_judged_as_the_built_in() {
+    let allow_computer = json!({
+        "rules": [{ "id": "computer", "tool_name": "computer_20250124", "decision": "allow" }]
+    });
+    let built_in = chat_tools(json!([{ "type": "computer_20250124" }]));
+    let allowed = run_tools(
+        &ToolPermissionDriver::new(),
+        allow_computer.clone(),
+        Mode::PreCall,
+        built_in.clone(),
+        vec![],
+    )
+    .await;
+    assert!(matches!(allowed, Verdict::Allow), "{allowed:?}");
+
+    let refused = run_tools(
+        &ToolPermissionDriver::new(),
+        json!({}),
+        Mode::PreCall,
+        built_in.clone(),
+        vec![],
+    )
+    .await;
+    assert!(!matches!(refused, Verdict::Allow), "{refused:?}");
+
+    let mcp_config = json!({ "registered_servers": [github_server()] });
+    let passes = mcp_verdict(mcp_config, built_in).await;
+    assert!(matches!(passes, Verdict::Allow), "{passes:?}");
+}
+
+#[tokio::test]
+async fn a_tool_of_unreadable_shape_is_denied_and_flagged() {
+    let allow_computer = json!({
+        "rules": [{ "id": "computer", "tool_name": "computer_20250124", "decision": "allow" }]
+    });
+    let mcp_config = json!({ "registered_servers": [github_server()] });
+    for shape in [
+        json!({ "function": 5 }),
+        json!({ "type": "function" }),
+        json!(5),
+    ] {
+        let tools = chat_tools(json!([shape]));
+        let permission = run_tools(
+            &ToolPermissionDriver::new(),
+            allow_computer.clone(),
+            Mode::PreCall,
+            tools.clone(),
+            vec![],
+        )
+        .await;
+        assert!(
+            !matches!(permission, Verdict::Allow),
+            "{shape}: {permission:?}"
+        );
+        let security = mcp_verdict(mcp_config.clone(), tools).await;
+        assert!(
+            matches!(security, Verdict::Block(_)),
+            "{shape}: {security:?}"
+        );
+    }
+    let hosted_mcp = chat_tools(json!([{ "type": "mcp" }]));
+    let security = mcp_verdict(mcp_config, hosted_mcp).await;
+    assert!(matches!(security, Verdict::Block(_)), "{security:?}");
 }

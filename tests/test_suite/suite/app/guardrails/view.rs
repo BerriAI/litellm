@@ -1280,3 +1280,71 @@ fn only_function_and_custom_tools_are_named_by_the_client() {
     let names: Vec<_> = input.tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["computer", "calc"]);
 }
+
+fn shapes(input: &GuardrailInput) -> Vec<(&str, Option<&str>, &str)> {
+    input
+        .tools
+        .iter()
+        .map(|t| (t.name.as_str(), t.kind.as_deref(), t.path.as_str()))
+        .collect()
+}
+
+#[test]
+fn a_tool_of_unexpected_shape_is_still_shown_on_every_protocol() {
+    let chat = json!({
+        "tools": [
+            {"type": "computer_20250124"},
+            {"type": "function"},
+            {"function": {"parameters": {}}},
+            5,
+            {"type": "function", "function": {"name": "calc"}}
+        ],
+        "functions": [7, {"name": "legacy"}]
+    });
+    assert_eq!(
+        shapes(&request(Protocol::Chat, &chat)),
+        [
+            ("computer_20250124", Some("computer_20250124"), "/tools/0"),
+            ("", None, "/tools/1"),
+            ("", None, "/tools/2"),
+            ("", None, "/tools/3"),
+            ("calc", Some("function"), "/tools/4"),
+            ("", None, "/functions/0"),
+            ("legacy", Some("function"), "/functions/1"),
+        ]
+    );
+
+    let responses = json!({"tools": [9, {"type": "web_search"}]});
+    assert_eq!(
+        shapes(&request(Protocol::Responses, &responses)),
+        [
+            ("", None, "/tools/0"),
+            ("web_search", Some("web_search"), "/tools/1")
+        ]
+    );
+
+    let messages = json!({"tools": [null, {"type": "bash_20250124"}]});
+    assert_eq!(
+        shapes(&request(Protocol::Messages, &messages)),
+        [
+            ("", None, "/tools/0"),
+            ("bash_20250124", Some("bash_20250124"), "/tools/1")
+        ]
+    );
+
+    let gemini = json!({"tools": [
+        3,
+        {"functionDeclarations": [1, {"description": "x"}, {"name": "ok"}]},
+        {"function_declarations": "nope"}
+    ]});
+    assert_eq!(
+        shapes(&request(Protocol::GenerateContent, &gemini)),
+        [
+            ("", None, "/tools/0"),
+            ("", None, "/tools/1/functionDeclarations/0"),
+            ("", None, "/tools/1/functionDeclarations/1"),
+            ("ok", Some("function"), "/tools/1/functionDeclarations/2"),
+            ("", None, "/tools/2/function_declarations"),
+        ]
+    );
+}

@@ -1043,42 +1043,95 @@ fn hosted_tool_def(
     kind: &str,
     mcp: Mcp<'_>,
     path: String,
-) -> Option<ToolDef> {
+) -> ToolDef {
     let mut named = o.clone();
     if !named.get("name").is_some_and(Value::is_string) {
         named.insert("name".to_owned(), Value::String(kind.to_owned()));
     }
-    tool_def(&named, schema_key, Some(kind), mcp, path)
+    tool_def(&named, schema_key, Some(kind), mcp, path.clone())
+        .unwrap_or_else(|| opaque_tool_def(Some(o), path))
+}
+
+/// A definition whose shape the view cannot read is still shown to the rules. A built-in type
+/// is named and typed after itself. Anything else has no name and no type, so an allowlist
+/// refuses it and a rule that needs the type fails closed.
+fn opaque_tool_def(o: Option<&Map<String, Value>>, path: String) -> ToolDef {
+    let kind = o
+        .and_then(declared_type)
+        .filter(|kind| !matches!(*kind, "function" | "custom"));
+    ToolDef {
+        name: kind.unwrap_or_default().to_owned(),
+        description: None,
+        parameters: None,
+        kind: kind.map(str::to_owned),
+        server: None,
+        url: None,
+        connector_id: None,
+        path: TextPath::new(path),
+    }
 }
 
 fn declared_type(o: &Map<String, Value>) -> Option<&str> {
     o.get("type").and_then(Value::as_str)
 }
 
+fn function_tool_def(
+    o: &Value,
+    function: Option<&Value>,
+    schema_key: &str,
+    kind: &str,
+    path: String,
+) -> ToolDef {
+    let declared = function.and_then(Value::as_object);
+    declared
+        .and_then(|f| tool_def(f, schema_key, Some(kind), Mcp::default(), path.clone()))
+        .unwrap_or_else(|| opaque_tool_def(o.as_object(), path))
+}
+
+fn gemini_tool_defs(i: usize, t: &Value) -> Vec<ToolDef> {
+    let base = join_idx("/tools", i);
+    let Some(o) = t.as_object() else {
+        return vec![opaque_tool_def(None, base)];
+    };
+    aliased(o, ["functionDeclarations", "function_declarations"])
+        .flat_map(|(key, declarations)| {
+            let at = join(&base, key);
+            let Some(list) = declarations.as_array() else {
+                return vec![opaque_tool_def(None, at)];
+            };
+            list.iter()
+                .enumerate()
+                .map(|(j, d)| {
+                    function_tool_def(d, Some(d), "parameters", "function", join_idx(&at, j))
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn tool_defs(surface: Surface, body: &Value) -> Vec<ToolDef> {
     let tools = array_of(body, "tools");
     match surface {
         Surface::Chat => {
-            let declared = tools.iter().enumerate().filter_map(|(i, t)| {
-                let function = t.get("function")?.as_object()?;
+            let declared = tools.iter().enumerate().map(|(i, t)| {
                 let kind = t.get("type").and_then(Value::as_str).unwrap_or("function");
-                tool_def(
-                    function,
+                function_tool_def(
+                    t,
+                    t.get("function"),
                     "parameters",
-                    Some(kind),
-                    Mcp::default(),
+                    kind,
                     join_idx("/tools", i),
                 )
             });
             let legacy = array_of(body, "functions")
                 .iter()
                 .enumerate()
-                .filter_map(|(i, f)| {
-                    tool_def(
-                        f.as_object()?,
+                .map(|(i, f)| {
+                    function_tool_def(
+                        f,
+                        Some(f),
                         "parameters",
-                        Some("function"),
-                        Mcp::default(),
+                        "function",
                         join_idx("/functions", i),
                     )
                 });
@@ -1087,20 +1140,26 @@ fn tool_defs(surface: Surface, body: &Value) -> Vec<ToolDef> {
         Surface::Responses => tools
             .iter()
             .enumerate()
-            .filter_map(|(i, t)| {
-                let o = t.as_object()?;
+            .map(|(i, t)| {
+                let path = join_idx("/tools", i);
+                let Some(o) = t.as_object() else {
+                    return opaque_tool_def(None, path);
+                };
                 let kind = declared_type(o).unwrap_or("function");
                 let mcp = Mcp {
                     server: o.get("server_label").and_then(Value::as_str),
                     url: written(o, "server_url"),
                     connector_id: written(o, "connector_id"),
                 };
-                hosted_tool_def(o, "parameters", kind, mcp, join_idx("/tools", i))
+                hosted_tool_def(o, "parameters", kind, mcp, path)
             })
             .collect(),
         Surface::Messages => {
-            let declared = tools.iter().enumerate().filter_map(|(i, t)| {
-                let o = t.as_object()?;
+            let declared = tools.iter().enumerate().map(|(i, t)| {
+                let path = join_idx("/tools", i);
+                let Some(o) = t.as_object() else {
+                    return opaque_tool_def(None, path);
+                };
                 let (kind, server) = match declared_type(o) {
                     None | Some("custom") => ("function", None),
                     Some("mcp_toolset") => {
@@ -1112,12 +1171,12 @@ fn tool_defs(surface: Surface, body: &Value) -> Vec<ToolDef> {
                     server,
                     ..Mcp::default()
                 };
-                hosted_tool_def(o, "input_schema", kind, mcp, join_idx("/tools", i))
+                hosted_tool_def(o, "input_schema", kind, mcp, path)
             });
             let servers = array_of(body, "mcp_servers")
                 .iter()
                 .enumerate()
-                .filter_map(|(i, s)| {
+                .map(|(i, s)| {
                     let o = s.as_object();
                     let field = |key: &str| o.and_then(|o| written(o, key));
                     let mcp = Mcp {
@@ -1138,28 +1197,7 @@ fn tool_defs(surface: Surface, body: &Value) -> Vec<ToolDef> {
         Surface::GenerateContent => tools
             .iter()
             .enumerate()
-            .filter_map(|(i, t)| Some((i, t.as_object()?)))
-            .flat_map(|(i, t)| {
-                aliased(t, ["functionDeclarations", "function_declarations"]).map(
-                    move |(key, declarations)| (join(&join_idx("/tools", i), key), declarations),
-                )
-            })
-            .filter_map(|(base, declarations)| Some((base, declarations.as_array()?)))
-            .flat_map(|(base, declarations)| {
-                declarations
-                    .iter()
-                    .enumerate()
-                    .map(move |(j, d)| (join_idx(&base, j), d))
-            })
-            .filter_map(|(path, d)| {
-                tool_def(
-                    d.as_object()?,
-                    "parameters",
-                    Some("function"),
-                    Mcp::default(),
-                    path,
-                )
-            })
+            .flat_map(|(i, t)| gemini_tool_defs(i, t))
             .collect(),
         Surface::TextCompletion | Surface::Embeddings => Vec::new(),
     }
