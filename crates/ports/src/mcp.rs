@@ -315,10 +315,26 @@ pub enum CredentialSource {
     Passthrough,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("request signing failed")]
+pub struct SignError;
+
+/// Signs each outgoing request (AWS SigV4). `identity` names the signing identity without any
+/// secret, so it can take part in the credential fingerprint.
+pub trait RequestSigner: Send + Sync + fmt::Debug {
+    fn identity(&self) -> String;
+
+    fn sign<'a>(
+        &'a self,
+        req: &'a mut http::Request<bytes::Bytes>,
+    ) -> BoxFuture<'a, Result<(), SignError>>;
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedCredential {
     pub headers: OutboundHeaders,
     pub kind: CredentialSource,
+    pub signer: Option<Arc<dyn RequestSigner>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -2157,7 +2157,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 | `stdio` | 经 sandbox-runner 桥（§8.10.13），网关侧视为一个 runner 提供的 streamable HTTP 端点 | 网关不 spawn 进程 |
 | `openapi` | 网关内的 OpenAPI 执行器（§8.10.14） | 每个工具调用是一次 HTTP 请求 |
 
-**上游会话复用**：有状态网关会话内，每个 `(server, 凭证指纹)` 复用一个上游会话（旧 `PersistentMCPSession`）。streamable HTTP 上游会话 id 写入网关会话记录，任一实例可用该 id 继续；上游 SSE 连接与 stdio 桥连接是实例本地的，其他实例需要时新建上游会话（上游看到的是新会话），会话记录中只保存最近一次的。无状态请求每次新建上游会话并在请求结束后关闭；为降低开销，每实例对 `(server, 凭证指纹)` 维护一个有上限的已初始化 HTTP 上游会话池，仅用于不依赖会话状态的操作（`tools/list`、无订阅的 `tools/call`），池项随 `config_version` 与凭证版本失效。
+**上游会话复用**：有状态网关会话内，每个 `(server, 凭证指纹)` 复用一个上游会话（旧 `PersistentMCPSession`）。上游会话是实例本地的存活对象：每实例持有一个进程内池，键为（网关会话对应的上游会话 id, server, 凭证指纹），值为存活的 rmcp 客户端（streamable HTTP、旧式 SSE 与 stdio 桥相同）。池未命中（重启、其他实例收到请求、凭证指纹或 server 定义变化、连接已关闭）时重新 `initialize`，并以 `record_upstream` 把新的上游会话 id、凭证指纹与 `config_version` 写入网关会话记录，上游看到的是新会话；已存的上游会话 id 只是池键的一部分，从不被另一个实例或另一份凭证续用（rmcp 的客户端无法接管一个既有的上游会话 id，**[设计方决定]**，P7 计划裁定 E-T10-1）。会话记录中只保存最近一次的。无状态请求每次新建上游会话并在请求结束后关闭；为降低开销，每实例对 `(server, 凭证指纹)` 维护一个有上限的已初始化 HTTP 上游会话池，仅用于不依赖会话状态的操作（`tools/list`、无订阅的 `tools/call`），池项随 `config_version` 与凭证版本失效。
 
 **认证变体**（`domain::mcp::UpstreamAuth`，每个变体的字段由 domain 校验，secret 一律在 `credentials` 或专用加密表中，`mcp_servers.auth` 只存非 secret 参数）：
 

@@ -26,6 +26,7 @@ mod app;
 mod http_identity;
 mod infra_http;
 mod infra_identity;
+mod infra_mcp;
 mod infra_providers;
 
 mod infra_cloud_auth;
