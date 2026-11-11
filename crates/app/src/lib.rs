@@ -16,6 +16,7 @@ pub mod identity;
 pub mod inference;
 pub mod jobs;
 pub mod license;
+pub mod mcp;
 pub mod ops;
 pub mod passthrough;
 pub mod plugins;

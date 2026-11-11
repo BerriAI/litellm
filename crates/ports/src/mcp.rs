@@ -24,6 +24,7 @@ use litellm_domain::mcp::server::McpServerDef;
 use litellm_domain::mcp::session::{
     McpSessionRecord, OwnedSession, OwnerFp, SessionCaps, SessionId, UpstreamRef,
 };
+use litellm_domain::mcp::variable::Resolved;
 use litellm_util::secret::SecretValue;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -616,6 +617,93 @@ pub trait UpstreamCredentialStore: Send + Sync {
         &self,
         org: OrgId,
     ) -> impl Future<Output = Result<u64, UserCredentialError>> + Send;
+}
+
+/// A user's values for the variables a server declares with scope `user`, sealed under the
+/// organization key. The version is bound into the ciphertext and moves with every write.
+#[derive(Debug, Clone)]
+pub struct StoredUserVariables {
+    pub values: Resolved,
+    pub version: u64,
+}
+
+pub trait UserVariableStore: Send + Sync {
+    fn get(
+        &self,
+        user: UserId,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<Option<StoredUserVariables>, UserCredentialError>> + Send;
+
+    /// Replaces the user's whole set and returns the new version.
+    fn put(
+        &self,
+        user: UserId,
+        org: OrgId,
+        server: McpServerId,
+        values: &Resolved,
+    ) -> impl Future<Output = Result<u64, UserCredentialError>> + Send;
+
+    fn delete(
+        &self,
+        user: UserId,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<bool, UserCredentialError>> + Send;
+}
+
+/// The gateway user a per-user credential belongs to. `Debug` hides the email.
+#[derive(Clone)]
+pub struct CredentialUser {
+    pub id: UserId,
+    pub org: OrgId,
+    pub email: Option<String>,
+}
+
+impl fmt::Debug for CredentialUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialUser")
+            .field("id", &self.id)
+            .field("org", &self.org)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UserOAuthError {
+    /// There is no usable grant, or it was revoked: the user has to authorize again.
+    #[error("the user has to authorize this server again")]
+    ReauthorizationRequired,
+    #[error("the upstream identity is not the gateway user")]
+    PrincipalMismatch,
+    #[error("the upstream identity could not be verified")]
+    IdentityUnverified,
+    #[error("the upstream authorization server or the credential store is unavailable")]
+    Unavailable,
+}
+
+/// A valid access token of the user for a server that authenticates with an authorization code,
+/// refreshed when needed. Implemented over `infra-mcp`'s `AuthorizationCodeClient`.
+pub trait UserOAuth: Send + Sync {
+    fn token(
+        &self,
+        user: &CredentialUser,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<SecretValue, UserOAuthError>> + Send;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CredentialInvalidationError {
+    #[error("credential invalidation channel unavailable")]
+    Unavailable,
+}
+
+/// Tells every gateway instance, and the token hot cache, that the credential or variables of one
+/// (user, server) pair changed, so each drops what it holds for it.
+pub trait CredentialInvalidation: Send + Sync {
+    fn invalidate(
+        &self,
+        user: UserId,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<(), CredentialInvalidationError>> + Send;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
