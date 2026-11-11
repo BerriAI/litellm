@@ -17,6 +17,8 @@ mod p5_assembly;
 mod p5_model_info;
 mod p5_resource_services;
 mod p5_s1;
+mod p5_s2a;
+mod p5_s2c;
 pub(crate) mod p5_services;
 mod p5_services_media;
 mod p5_services_text;

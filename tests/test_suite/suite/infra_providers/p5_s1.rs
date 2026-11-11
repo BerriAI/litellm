@@ -36,11 +36,19 @@ use serde_json::{Value, json};
 use super::p5_services::{adapter, adapter_priced, frozen};
 use super::wire::{SECRET, Target, call, price};
 
-const SERVICES: [(&str, &[&str]); 5] = [
+const SERVICES: [(&str, &[&str]); 6] = [
+    ("deepseek", &["search"]),
     ("groq", &["audio_speech", "audio_transcription"]),
     (
         "mistral",
-        &["audio_speech", "audio_transcription", "moderations"],
+        &[
+            "audio_speech",
+            "audio_transcription",
+            "batches",
+            "files",
+            "moderations",
+            "ocr",
+        ],
     ),
     ("together_ai", &["rerank"]),
     ("xai", &["audio_transcription", "images_generate"]),

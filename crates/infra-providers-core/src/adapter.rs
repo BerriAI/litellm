@@ -31,13 +31,14 @@ use litellm_domain::usage::{ServiceTier, Usage, UsageSource};
 use litellm_infra_http::{HttpClients, OutboundResponse, UploadBody, UploadSource, UrlPolicy};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{
-    AudioProvider, Call, CallResult, Capabilities, ChatProvider, CompletionProvider,
-    CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts,
-    FilesProvider, FrozenBody, FrozenRequest, ImagesProvider, ListedModel, MessagesProvider,
-    ModelListingProvider, ModerationsProvider, OcrProvider, Outcome, ParamMatrix, PriceLookup,
-    Protocol, Provider, ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials,
-    ResponsesProvider, StreamItem, UpstreamError, VideoProvider,
+    AudioProvider, BatchesProvider, Call, CallResult, Capabilities, ChatProvider,
+    CompletionProvider, CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider,
+    FamilyPorts, FilesProvider, FrozenBody, FrozenRequest, ImagesProvider, ListedModel,
+    MessagesProvider, ModelListingProvider, ModerationsProvider, OcrProvider, Outcome, ParamMatrix,
+    PriceLookup, Protocol, Provider, ProviderId, ProviderPorts, RerankProvider,
+    ResolvedCredentials, ResponsesProvider, StreamItem, UpstreamError, VideoProvider,
 };
+use litellm_ports::search::SearchProvider;
 use litellm_protocol::{
     Extra, Nullable, chat, completions, embeddings, messages, models, responses,
 };
@@ -216,6 +217,10 @@ impl CompatAdapter {
                     .then(|| Arc::clone(&adapter) as Arc<dyn FilesProvider>),
                 video: declares(SpecService::VideoCreate)
                     .then(|| Arc::clone(&adapter) as Arc<dyn VideoProvider>),
+                batches: declares(SpecService::Batches)
+                    .then(|| Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
+                search: declares(SpecService::Search)
+                    .then(|| Arc::clone(&adapter) as Arc<dyn SearchProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,

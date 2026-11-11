@@ -146,6 +146,10 @@ pub struct EndpointPaths {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub videos: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batches: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count_tokens: Option<String>,
@@ -181,6 +185,8 @@ impl EndpointPaths {
             ("rerank", &self.rerank),
             ("files", &self.files),
             ("videos", &self.videos),
+            ("batches", &self.batches),
+            ("search", &self.search),
             ("models", &self.models),
             ("count_tokens", &self.count_tokens),
         ]
@@ -203,10 +209,12 @@ pub enum SpecService {
     Ocr,
     Files,
     VideoCreate,
+    Batches,
+    Search,
 }
 
 impl SpecService {
-    pub const ALL: [SpecService; 10] = [
+    pub const ALL: [SpecService; 12] = [
         SpecService::ImagesGenerate,
         SpecService::ImagesEdit,
         SpecService::ImagesVariation,
@@ -217,6 +225,8 @@ impl SpecService {
         SpecService::Ocr,
         SpecService::Files,
         SpecService::VideoCreate,
+        SpecService::Batches,
+        SpecService::Search,
     ];
 
     pub fn name(self) -> &'static str {
@@ -231,6 +241,8 @@ impl SpecService {
             SpecService::Ocr => "ocr",
             SpecService::Files => "files",
             SpecService::VideoCreate => "video_create",
+            SpecService::Batches => "batches",
+            SpecService::Search => "search",
         }
     }
 
@@ -245,6 +257,8 @@ impl SpecService {
             SpecService::Ocr => EndpointFamily::Ocr,
             SpecService::Files => EndpointFamily::Files,
             SpecService::VideoCreate => EndpointFamily::Video,
+            SpecService::Batches => EndpointFamily::Batches,
+            SpecService::Search => EndpointFamily::Search,
         }
     }
 
@@ -258,7 +272,10 @@ impl SpecService {
             SpecService::Rerank => Protocol::Rerank,
             SpecService::Moderations => Protocol::Moderations,
             SpecService::Ocr => Protocol::Ocr,
-            SpecService::Files | SpecService::VideoCreate => return None,
+            SpecService::Files
+            | SpecService::VideoCreate
+            | SpecService::Batches
+            | SpecService::Search => return None,
         })
     }
 
@@ -288,8 +305,9 @@ impl SpecService {
             ],
             SpecService::Moderations => &[ServiceUnits::Tokens],
             SpecService::Ocr => &[ServiceUnits::Pages, ServiceUnits::Credits],
-            SpecService::Files => &[ServiceUnits::Count],
+            SpecService::Files | SpecService::Batches => &[ServiceUnits::Count],
             SpecService::VideoCreate => &[ServiceUnits::Seconds],
+            SpecService::Search => &[ServiceUnits::Queries],
         }
     }
 
@@ -317,6 +335,8 @@ impl SpecService {
             SpecService::Ocr => &paths.ocr,
             SpecService::Files => &paths.files,
             SpecService::VideoCreate => &paths.videos,
+            SpecService::Batches => &paths.batches,
+            SpecService::Search => &paths.search,
         };
         declared.as_deref()
     }
@@ -1391,9 +1411,9 @@ pub enum SpecError {
     ServiceChunkTokensMisplaced(SpecService),
     #[error("service {0} declares chunk_tokens of zero")]
     ServiceChunkTokensZero(SpecService),
-    #[error("service {0} declares a status_map, which only video_create can")]
+    #[error("service {0} declares a status_map, which only video_create and batches can")]
     ServiceStatusMapMisplaced(SpecService),
-    #[error("service video_create declares no status literal that completes a job")]
+    #[error("service video_create or batches declares no status literal that completes a job")]
     ServiceStatusMapWithoutCompleted,
     #[error("service {0} declares a content_path, which only files and video_create can")]
     ServiceContentPathMisplaced(SpecService),
