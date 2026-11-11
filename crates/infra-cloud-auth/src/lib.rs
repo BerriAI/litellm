@@ -16,6 +16,7 @@ pub mod aws;
 pub mod azure;
 pub mod cache;
 pub mod client_credentials;
+pub mod device_flow;
 mod error;
 pub mod gcp;
 pub mod gdch;
