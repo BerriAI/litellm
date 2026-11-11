@@ -29,6 +29,7 @@ pub mod plugin;
 pub mod provider;
 pub mod resources;
 pub mod responses;
+pub mod search;
 pub mod secrets;
 pub mod session;
 pub mod sessions;

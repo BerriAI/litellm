@@ -32,6 +32,7 @@ use url::Url;
 
 use crate::config::{CredentialRow, DeploymentRow};
 use crate::media::MediaBody;
+use crate::search::SearchProvider;
 use crate::session::RealtimeProvider;
 
 /// An API surface a provider can serve natively.
@@ -1242,6 +1243,7 @@ pub struct FamilyPorts {
     pub interactions: Option<Arc<dyn InteractionsProvider>>,
     pub gemini_generate: Option<Arc<dyn GeminiGenerateProvider>>,
     pub compact: Option<Arc<dyn CompactProvider>>,
+    pub search: Option<Arc<dyn SearchProvider>>,
 }
 
 impl FamilyPorts {
@@ -1265,6 +1267,7 @@ impl FamilyPorts {
             self.interactions.as_ref().map(|p| p.id()),
             self.gemini_generate.as_ref().map(|p| p.id()),
             self.compact.as_ref().map(|p| p.id()),
+            self.search.as_ref().map(|p| p.id()),
         ]
         .into_iter()
         .flatten()
@@ -1401,6 +1404,7 @@ impl FamilyPorts {
             interactions: self.interactions.or(other.interactions),
             gemini_generate: self.gemini_generate.or(other.gemini_generate),
             compact: self.compact.or(other.compact),
+            search: self.search.or(other.search),
         }
     }
 }

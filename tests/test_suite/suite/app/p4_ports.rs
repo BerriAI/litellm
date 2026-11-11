@@ -241,20 +241,20 @@ fn provider_refs_never_debug_print_the_upstream_id() {
     assert_eq!(job.expose(), "batch-secret-456");
 }
 
-struct Target {
+pub(super) struct Target {
     row: DeploymentRow,
     base: Url,
 }
 
 impl Target {
-    fn new() -> Target {
+    pub(super) fn new() -> Target {
         Target {
             row: row(),
             base: Url::parse("http://127.0.0.1:1/").unwrap(),
         }
     }
 
-    fn view(&self) -> DeploymentView<'_> {
+    pub(super) fn view(&self) -> DeploymentView<'_> {
         DeploymentView {
             row: &self.row,
             captured_model: None,
