@@ -589,6 +589,9 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_s1 infra_postgres::catalog`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(compat): add services to the compat sample specs`。
 
+**状态**：已实现（E-P5T18-1 至 E-P5T18-4，已回写设计 §7.4.2）。核对后 fireworks_ai 的 `rerank`、mistral 的 `tts` 与 `mod` 线格式不是引擎的 OpenAI 或 Cohere 形，转 S2（Task 19 承接，台账状态不变）。xai 图片的 `xai_image_bound_uses_declared_units` 无法成立：随仓库价格目录里 xai 图片行只有 `input_cost_per_image`，硬预算下 `no_image_tier` 失败关闭，已改为 `xai_image_generation_counts_the_images_it_returns`，缺口待裁定。`mistral_moderations_zero_priced_still_creates_an_operation` 随 `mod` 转 S2 一并移走。`catalog_activation_pins_the_new_spec_hashes` 由已有的 `infra_postgres::catalog` 激活用例覆盖（对全部内置 spec 断言 `catalog_provider_specs.spec_hash` 等于 `spec_hash`）。`existing_builtin_spec_hashes_are_unchanged` 被 `existing_spec_hashes_change_only_where_a_service_was_added` 取代。
+
+
 ### Task 19: S2 线格式特殊余项（拆为 19a mistral、19b xai、19c deepseek，各自独立评审）
 
 共同前置：Task 9 的 `ServiceImpl` 与 `SERVICE_IMPLS`，P4 Task 4 的端口，参考实现 `litellm-rust/crates/llms/src/{mistral,deepseek}`。`native_services/mod.rs` 由 19a 创建，19b、19c 只加注册行。
@@ -1142,6 +1145,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | §7.4.2 与 §8.18.3 A 表：rerank、moderations 与 OCR 的通用服务及其费用上界 | 请求原样转发，用量只取声明的 `units`，OCR 文档只接受内联，标注页另计 | 9c（E-P5T9C-1 至 E-P5T9C-4） |
 | §7.4.2 `[services.rerank] chunk_tokens`：超长文档切块的真上界；`tokens` 计量缺 `billed_units` 时按声明单位估算 | `chunk_tokens` 校验、每文档块数上界、规范化哈希不变；估算由 app 钩子取准入上界的输入 token 量，不取字节数 | 9d（E-P5T9C-4、E-P5T9C-5） |
 | §7.4.2 与 §8.18.3 C、D 表：files 与 video 的通用服务 | `files`、`videos` 路径、`status_map`、`content_path`，流式上传，id 转义与拒绝 | 10（E-P5T10-1 至 E-P5T10-4） |
+| §7.4.2 S1 样板 spec 的服务余项（核对后端点分配） | groq stt、tts，mistral stt，xai stt、img，together_ai rerank，fireworks_ai resp 走 spec；fireworks_ai rerank、mistral tts 与 mod 转 S2，E-P5T18-1 至 E-P5T18-4 | 18 |
 | §7.3.4 变体与别名 | 别名表，变体表达为 `protocol` | 13，24、26、28、35、36、37（变体行） |
 | §7.3.5 非常规鉴权的凭证类型 | `oauth_device`、`oauth_client_credentials`、`ibm_iam`、`oci_api_key`、`gdch_service_account`、`workload_identity` | 8（分发）、14、15、16 |
 | §7.3.6 不适用部分 | vllm 进程内、petals 库模式、custom、deprecated_providers | 31（vllm）、34（petals）、44（A.1 回写） |
