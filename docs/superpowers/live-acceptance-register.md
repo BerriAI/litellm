@@ -534,3 +534,9 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | together_ai `rerank` | `LITELLM_TEST_TOGETHER_AI_API_KEY` | 响应 `usage` 的字段与计费单位（文档未写），决定是否改读 `usage.prompt_tokens` |
 | fireworks_ai `responses` | `LITELLM_TEST_FIREWORKS_AI_API_KEY` | 响应 `usage` 字段名（文档写 `prompt_tokens`，OpenAI 形是 `input_tokens`）、流式事件、`store=false` 是否被接受 |
 | fireworks_ai `rerank`、mistral `tts` 与 `mod` | 无 | 线格式不是引擎的 OpenAI 或 Cohere 形，转 S2（Task 19），随该任务登记 |
+
+## 32. P5 Task 18 登记（xai 图片输出价覆盖，E-P5T18-5）
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| xai `images/generations` 的计费 | `LITELLM_TEST_XAI_API_KEY` | `scripts/schema.sql` 修订 0 的覆盖价 `grok-imagine-image` 0.02、`grok-imagine-image-2.0` 0.04（来源 https://docs.x.ai/docs/models，取数 2026-11-11，页面抓取两次对 `grok-imagine-image` 是否列价的摘要不一致，需人工核对）待核对，并核对目录里 2.0 的 0.06 与官方页面 0.04 哪个是实际扣费。其余 xai 图片模型页面未列价，保持失败关闭 |

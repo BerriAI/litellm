@@ -256,7 +256,8 @@ CREATE TABLE free_quota_counters (
 CREATE TABLE price_override_versions (
   revision bigint PRIMARY KEY CHECK (revision >= 0), content jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
 );
-INSERT INTO price_override_versions (revision, content) VALUES (0, '{}');
+-- P5 Task 18 (E-P5T18-5): xAI image generation output rates from https://docs.x.ai/docs/models, fetched 2026-11-11, pending live verification (live register section 32). The catalog rows carry only input_cost_per_image.
+INSERT INTO price_override_versions (revision, content) VALUES (0, '{"model_price_overrides": {"xai/grok-imagine-image": {"output_cost_per_image": 0.02}, "xai/grok-imagine-image-2.0": {"output_cost_per_image": 0.04}}}');
 -- 补价重算进度（§8.4.2.3，P3 D26）：已处理到的覆盖价版本
 CREATE TABLE price_backfill_state (
   id smallint PRIMARY KEY CHECK (id = 1), overrides_revision bigint NOT NULL DEFAULT 0,

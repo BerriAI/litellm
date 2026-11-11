@@ -6,11 +6,15 @@
 //! real catalog.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
+use litellm_domain::cost::backfill::parse_model_prices;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry, parse_document};
 use litellm_domain::cost::meter::{InputUnit, Meter, OutputUnit};
+use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{ServiceUnit, Usage};
 use litellm_infra_providers_compat::BUILTIN_SPECS;
@@ -18,16 +22,17 @@ use litellm_infra_providers_compat::adapter::CompatAdapter;
 use litellm_infra_providers_compat::spec::{ProviderSpec, spec_hash};
 use litellm_ports::media::{MediaBody, Staged, StagedFile};
 use litellm_ports::provider::{
-    AudioProvider, CostBoundProvider, FrozenBody, ImagesProvider, Outcome, RerankProvider,
-    ResolvedCredentials, ResponsesProvider, Upload, UploadPart,
+    AudioProvider, CostBoundProvider, FrozenBody, ImagesProvider, Outcome, PriceLookup, ProviderId,
+    RerankProvider, ResolvedCredentials, ResponsesProvider, Upload, UploadPart,
 };
 use litellm_protocol::{audio, images, rerank, responses};
+use litellm_test_suite::pg::TestDb;
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use super::p5_services::{adapter, frozen};
+use super::p5_services::{adapter, adapter_priced, frozen};
 use super::wire::{SECRET, Target, call, price};
 
 const SERVICES: [(&str, &[&str]); 5] = [
@@ -404,4 +409,71 @@ async fn xai_transcription_goes_to_stt_and_is_metered_by_duration() {
 
     let bound = rig.bound(staged_audio(Some(Decimal::from(60)))).unwrap();
     assert_eq!(meter(&bound, is_audio_second), Some(Decimal::from(60)));
+}
+
+struct Overlaid(CatalogDocument);
+
+impl PriceLookup for Overlaid {
+    fn model(
+        &self,
+        _: &PriceVersion,
+        provider: &ProviderId,
+        model: &str,
+    ) -> Option<Arc<CatalogEntry>> {
+        litellm_app::catalog::lookup(&self.0, &provider.0, model)
+            .cloned()
+            .map(Arc::new)
+    }
+}
+
+async fn catalog_with_seeded_overrides() -> CatalogDocument {
+    let db = TestDb::fresh("p5_s1_seeded_overrides").unwrap();
+    let pool = db.pool().await.unwrap();
+    let content = sqlx::query_scalar::<_, Value>(
+        "SELECT content FROM price_override_versions WHERE revision = 0",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let parsed = parse_model_prices(&content).unwrap();
+    assert!(parsed.rejected.is_empty(), "{:?}", parsed.rejected);
+    let base = parse_document(&std::fs::read(litellm_test_suite::catalog_path()).unwrap()).unwrap();
+    base.with_price_overrides(&parsed.prices)
+}
+
+fn image_bound(adapter: &CompatAdapter, model: &str, n: u32) -> Result<UpperBound, Unboundable> {
+    let target = Target::new("xai", "https://api.x.ai/v1", model);
+    let request: images::GenerateRequest =
+        serde_json::from_value(json!({"model": model, "prompt": "a cat", "n": n})).unwrap();
+    adapter.bound(
+        &target.view(),
+        &frozen(FrozenBody::Media(MediaBody::ImageGeneration(request))),
+        &price(),
+    )
+}
+
+#[tokio::test]
+async fn xai_image_generation_is_bounded_by_the_seeded_output_rate_and_other_models_fail_closed() {
+    let seeded = adapter_priced(
+        spec_text("xai"),
+        Arc::new(Overlaid(catalog_with_seeded_overrides().await)),
+    );
+    let one = image_bound(&seeded, "grok-imagine-image", 1).unwrap();
+    let three = image_bound(&seeded, "grok-imagine-image", 3).unwrap();
+    assert!(one.amount.amount() > Decimal::ZERO);
+    assert_eq!(
+        three.amount.amount(),
+        one.amount.amount() * Decimal::from(3)
+    );
+    assert!(image_bound(&seeded, "grok-imagine-image-2.0", 1).is_ok());
+
+    let unseeded = adapter(spec_text("xai"));
+    assert!(
+        image_bound(&unseeded, "grok-imagine-image", 1).is_err(),
+        "the catalog alone has no output image rate for xai"
+    );
+    assert!(
+        image_bound(&seeded, "grok-imagine-image-quality", 1).is_err(),
+        "a model the override does not price stays unboundable"
+    );
 }
