@@ -206,3 +206,13 @@ fn oci_invalid_key_error_carries_no_key_material() {
     }
     assert!(OciAuth::new("", USER, FINGERPRINT, &pem()).is_err());
 }
+
+#[test]
+fn two_signatures_over_the_same_request_both_verify() {
+    let mut first = request("POST", "https://inference.acme.test/20231130/chat", "{}");
+    let mut second = request("POST", "https://inference.acme.test/20231130/chat", "{}");
+    auth().sign(&mut first).unwrap();
+    auth().sign(&mut second).unwrap();
+    assert!(verifies(&first));
+    assert!(verifies(&second));
+}

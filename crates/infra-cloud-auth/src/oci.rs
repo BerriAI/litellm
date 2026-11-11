@@ -13,7 +13,8 @@ use rsa::RsaPrivateKey;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::DecodePrivateKey;
-use rsa::signature::{SignatureEncoding, Signer};
+use rsa::rand_core::OsRng;
+use rsa::signature::{RandomizedSigner, SignatureEncoding};
 use sha2::{Digest, Sha256};
 
 use crate::CloudAuthError;
@@ -143,7 +144,9 @@ impl OciSigner for OciAuth {
                 format!("content-type: {kind}"),
             ]);
         }
-        let signature = self.key.sign(lines.join("\n").as_bytes());
+        let signature = self
+            .key
+            .sign_with_rng(&mut OsRng, lines.join("\n").as_bytes());
         let mut authorization = value(&format!(
             "Signature version=\"1\",keyId=\"{}\",algorithm=\"rsa-sha256\",headers=\"{}\",signature=\"{}\"",
             self.key_id,
