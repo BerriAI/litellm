@@ -16,6 +16,8 @@ chat = "/chat/completions"
 embeddings = "/embeddings"
 models = "/models"
 audio_transcriptions = "/audio/transcriptions"
+audio_speech = "/audio/speech"
+moderations = "/moderations"
 
 [auth]
 kind = "header"
@@ -70,6 +72,17 @@ file_input = "unbounded"
 # admission bound until a hook reads it. Streaming uses other events and is not declared.
 [services.audio_transcription]
 units = "seconds"
+
+# M3 = https://docs.mistral.ai/api/endpoint/audio/speech and M4 = https://docs.mistral.ai/api/endpoint/classifiers
+# (checked 2026-11-11, doc, not recorded): speech takes `voice_id` and answers JSON with base64
+# `audio_data` and no usage, moderations answer no `flagged`. The native services map both.
+[services.audio_speech]
+units = "characters"
+native = "mistral_tts"
+
+[services.moderations]
+units = "tokens"
+native = "mistral_moderations"
 
 [capabilities]
 tools = true

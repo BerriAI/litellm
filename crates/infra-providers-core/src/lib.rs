@@ -11,6 +11,7 @@ pub mod events;
 pub mod exchange;
 pub mod form;
 pub mod media;
+pub mod native_services;
 pub mod params;
 pub mod quirks;
 pub mod retry_after;

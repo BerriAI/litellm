@@ -32,6 +32,7 @@ use crate::deadline::{attempt_deadline, complete_by, stream_by};
 use crate::events::{Parsed, sse_items};
 use crate::exchange::{after_send, parse_json};
 use crate::form::Form;
+use crate::native_services::SERVICE_IMPLS;
 use crate::spec::{ServiceUnits, SpecService, model_of};
 use crate::transport::PodRoute;
 
@@ -43,8 +44,17 @@ const SSE: &str = "sse";
 const ANNOTATION_FIELDS: [&str; 2] = ["bbox_annotation_format", "document_annotation_format"];
 
 /// A service implementation compiled in for an upstream whose wire format is not OpenAI shaped.
+/// It translates between the gateway's canonical bodies and the upstream's: `request` maps the
+/// canonical JSON request to the wire request, `response` maps the wire response to the canonical
+/// body (JSON, or the audio bytes of a speech call). `bounded_by_request` says the canonical
+/// request alone bounds the call, as for a declared OpenAI or Cohere shaped service.
 pub trait ServiceImpl: Send + Sync {
     fn service(&self) -> SpecService;
+    fn request(&self, request: Value) -> Result<Value, UpstreamError>;
+    fn response(&self, wire: Bytes) -> Result<Bytes, UpstreamError>;
+    fn bounded_by_request(&self) -> bool {
+        false
+    }
 }
 
 /// Compiled-in service implementations by the id a spec names in `[services.*] native`.
@@ -294,6 +304,33 @@ impl CompatAdapter {
         refusal(UpstreamErrorClass::Server)
     }
 
+    fn native(
+        &self,
+        service: SpecService,
+    ) -> Result<Option<&'static dyn ServiceImpl>, UpstreamError> {
+        let declared = self.spec().spec().services.get(&service);
+        let Some(id) = declared.and_then(|declared| declared.native.as_deref()) else {
+            return Ok(None);
+        };
+        match SERVICE_IMPLS.get(id) {
+            Some(native) => Ok(Some(*native)),
+            None => Err(self.unserved_error(service)),
+        }
+    }
+
+    fn service_body<T: Serialize>(
+        &self,
+        service: SpecService,
+        request: &T,
+    ) -> Result<ServiceBody, UpstreamError> {
+        let Some(native) = self.native(service)? else {
+            return json_body(request);
+        };
+        let canonical =
+            serde_json::to_value(request).map_err(|_| refusal(UpstreamErrorClass::Server))?;
+        json_body(&native.request(canonical)?)
+    }
+
     fn units(&self, service: SpecService) -> Option<ServiceUnits> {
         self.spec()
             .spec()
@@ -327,8 +364,13 @@ impl CompatAdapter {
         body: ServiceBody,
     ) -> Result<Bytes, UpstreamError> {
         let out = self.service_outbound(env.d, env.credentials, env.route, service, body, false)?;
-        self.exchange(out, service.protocol(), &env.timeouts, env.budget)
-            .await
+        let wire = self
+            .exchange(out, service.protocol(), &env.timeouts, env.budget)
+            .await?;
+        match self.native(service)? {
+            Some(native) => native.response(wire),
+            None => Ok(wire),
+        }
     }
 
     async fn events<C: Send + 'static>(
@@ -579,7 +621,7 @@ impl AudioProvider for CompatAdapter {
             let mut request = call.request;
             request.model = model_of(env.d).into_owned();
             let service = SpecService::AudioSpeech;
-            let body = json_body(&request)?;
+            let body = self.service_body(service, &request)?;
             if request.stream_format.as_deref() == Some(SSE) {
                 return Ok(Outcome::Stream(
                     self.events(&env, service, body, wire::speech_event).await?,
@@ -678,7 +720,7 @@ impl CompatAdapter {
         service: SpecService,
         request: &Req,
     ) -> Result<Resp, UpstreamError> {
-        let body = json_body(request)?;
+        let body = self.service_body(service, request)?;
         let bytes = self.unary(env, service, body).await?;
         parse_json(&bytes)
     }

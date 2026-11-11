@@ -17,6 +17,7 @@ chat = "/chat/completions"
 text_completion = "/completions"
 embeddings = "/embeddings"
 responses = "/responses"
+rerank = "/rerank"
 
 [auth]
 kind = "header"
@@ -90,6 +91,12 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "none"
 file_input = "unbounded"
+
+# F1 = https://docs.fireworks.ai/api-reference/rerank-documents (checked 2026-11-11, doc, not recorded):
+# results are in `data` and usage is `usage.prompt_tokens`, which the native service maps.
+[services.rerank]
+units = "tokens"
+native = "fireworks_ai_rerank"
 
 [capabilities]
 tools = true
