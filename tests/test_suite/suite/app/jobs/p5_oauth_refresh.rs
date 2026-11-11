@@ -114,6 +114,43 @@ impl OauthCredentialRepo for Flaky {
     }
 }
 
+struct Dethroned {
+    inner: PgOauthCredentialRepo,
+    lock: PgJobLock,
+}
+
+impl OauthCredentialRepo for Dethroned {
+    async fn ensure_leader(&self, lease: &LeaderLease) -> Result<(), OauthRepoError> {
+        self.inner.ensure_leader(lease).await?;
+        self.lock.release(lease).await.unwrap();
+        self.lock.try_acquire(JOB).await.unwrap().unwrap();
+        Ok(())
+    }
+
+    async fn refreshable(&self) -> Result<Vec<CredentialRow>, OauthRepoError> {
+        self.inner.refreshable().await
+    }
+
+    async fn rotate(
+        &self,
+        lease: &LeaderLease,
+        id: CredentialId,
+        expected_version: u64,
+        sealed: &SealedRecord,
+    ) -> Result<u64, OauthRepoError> {
+        self.inner.rotate(lease, id, expected_version, sealed).await
+    }
+
+    async fn require_reauth(
+        &self,
+        lease: &LeaderLease,
+        id: CredentialId,
+        expected_version: u64,
+    ) -> Result<bool, OauthRepoError> {
+        self.inner.require_reauth(lease, id, expected_version).await
+    }
+}
+
 type Vault = OauthTokenVault<RedisOauthTokens, Arc<KeyRing>>;
 type TestJob<R> =
     OauthRefreshJob<R, Reroute, RedisOauthTokens, Arc<KeyRing>, PgKekStore, SystemClock>;
@@ -718,6 +755,33 @@ async fn two_instances_never_refresh_the_same_credential_concurrently() {
             lock.close().await;
             pools.close().await.unwrap();
         }
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_leader_that_loses_the_lease_during_the_exchange_cannot_persist_the_rotation() {
+    bounded(async {
+        let e = env("p5_oauth_dethroned").await;
+        let id = e.credential("rt-old").await;
+        e.upstream.queue(token_reply(ACCESS, Some("rt-new")));
+        let job = e.job(Dethroned {
+            inner: e.repo(),
+            lock: e.lock.clone(),
+        });
+        let lease = e.lease().await;
+
+        let outcome = job.run_once(&lease).await;
+
+        assert!(matches!(outcome, Err(JobError::Fenced { .. })));
+        let row = e.row(id).await;
+        assert_eq!(row.version, 1);
+        assert_eq!(e.refresh_token_of(&row).await, "rt-old");
+        assert_eq!(
+            e.vault().load(&row).await.unwrap_err(),
+            OauthTokenError::NotStored
+        );
         e.close().await;
     })
     .await;
