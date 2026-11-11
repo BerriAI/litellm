@@ -12,6 +12,7 @@ pub mod http_fixture;
 pub mod keycloak;
 pub mod license_keys;
 pub mod live;
+pub mod mcp_fixture;
 pub mod outbox_injector;
 pub mod pg;
 pub mod process;

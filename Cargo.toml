@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "crates/api-http", "crates/protocol", "crates/infra-providers-core", "crates/infra-providers-openai", "crates/infra-providers-compat", "crates/infra-providers-anthropic", "crates/infra-providers-aws", "crates/infra-providers-google", "crates/infra-providers-azure-ai", "crates/infra-providers-native", "crates/infra-cache-memory", "crates/infra-license", "crates/infra-identity", "crates/license-signer", "crates/server", "xtask", "tests/test_suite"]
+members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "crates/api-http", "crates/protocol", "crates/infra-providers-core", "crates/infra-providers-openai", "crates/infra-providers-compat", "crates/infra-providers-anthropic", "crates/infra-providers-aws", "crates/infra-providers-google", "crates/infra-providers-azure-ai", "crates/infra-providers-native", "crates/infra-cache-memory", "crates/infra-license", "crates/infra-identity", "crates/infra-mcp", "crates/license-signer", "crates/server", "xtask", "tests/test_suite"]
 exclude = ["vendor"]
 
 [workspace.package]
@@ -36,6 +36,7 @@ litellm-infra-providers-native = { path = "crates/infra-providers-native" }
 litellm-infra-cache-memory = { path = "crates/infra-cache-memory" }
 litellm-infra-license = { path = "crates/infra-license" }
 litellm-infra-identity = { path = "crates/infra-identity" }
+litellm-infra-mcp = { path = "crates/infra-mcp" }
 litellm-license-signer = { path = "crates/license-signer" }
 xtask = { path = "xtask" }
 serde = { version = "1.0", features = ["derive"] }
@@ -127,6 +128,8 @@ x509-cert = "=0.2.5"
 der = "0.7"
 cookie = { version = "0.18", default-features = false }
 multer = { version = "3.1", default-features = false }
+rmcp = { version = "=3.8.0", default-features = false, features = ["server", "client", "transport-streamable-http-server", "transport-streamable-http-client", "elicitation"] }
+sse-stream = "=0.2.6"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
