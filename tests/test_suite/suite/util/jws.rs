@@ -172,7 +172,12 @@ fn key_family_is_bound_to_algorithm() {
         );
     }
     assert!(p256_set.has_key_for(Algorithm::Es256, Some("k")));
-    for alg in [Algorithm::Es384, Algorithm::Rs256, Algorithm::EdDsa, Algorithm::Ps256] {
+    for alg in [
+        Algorithm::Es384,
+        Algorithm::Rs256,
+        Algorithm::EdDsa,
+        Algorithm::Ps256,
+    ] {
         assert!(!p256_set.has_key_for(alg, Some("k")), "{alg:?}");
     }
     let ed = ed_key(3);
@@ -258,5 +263,80 @@ fn oversized_token_is_rejected_everywhere() {
 fn signing_key_debug_prints_no_key_material() {
     for key in [ed_key(7), p256_key(9), SigningKey::Rsa(rsa_key().clone())] {
         assert_eq!(format!("{key:?}"), "SigningKey(..)");
+    }
+}
+
+#[test]
+fn signing_key_from_pem_reads_every_family_and_encoding() {
+    use ed25519_dalek::pkcs8::EncodePrivateKey;
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+
+    let lf = rsa::pkcs8::LineEnding::LF;
+    let ed = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let p256_secret = p256::SecretKey::from_slice(&[9; 32]).unwrap();
+    let rsa_private = rsa_key().clone();
+    let originals = [
+        (
+            "ed25519 pkcs8",
+            ed.to_pkcs8_pem(lf).unwrap().to_string(),
+            SigningKey::Ed25519(ed),
+        ),
+        (
+            "p256 pkcs8",
+            p256_secret.to_pkcs8_pem(lf).unwrap().to_string(),
+            SigningKey::P256(p256_secret.clone().into()),
+        ),
+        (
+            "p256 sec1",
+            p256_secret.to_sec1_pem(lf).unwrap().to_string(),
+            SigningKey::P256(p256_secret.into()),
+        ),
+        (
+            "rsa pkcs8",
+            rsa_private.to_pkcs8_pem(lf).unwrap().to_string(),
+            SigningKey::Rsa(rsa_private.clone()),
+        ),
+        (
+            "rsa pkcs1",
+            rsa_private.to_pkcs1_pem(lf).unwrap().to_string(),
+            SigningKey::Rsa(rsa_private),
+        ),
+    ];
+    let failed: Vec<&str> = originals
+        .into_iter()
+        .filter(|(_, pem, original)| {
+            let Some(parsed) = SigningKey::from_pem(pem) else {
+                return true;
+            };
+            let token = sign_compact(&parsed, Some("k"), &claims()).unwrap();
+            let keys = key_set(&[jwk(original, "k")]).unwrap();
+            parsed.algorithm() != original.algorithm()
+                || Jws::parse(&token).unwrap().verify(&keys).is_err()
+        })
+        .map(|(label, ..)| label)
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn signing_key_from_pem_refuses_everything_that_is_not_an_unencrypted_private_key() {
+    use p256::pkcs8::EncodePublicKey;
+
+    let secret = p256::SecretKey::from_slice(&[9; 32]).unwrap();
+    let public = secret
+        .public_key()
+        .to_public_key_pem(p256::pkcs8::LineEnding::LF)
+        .unwrap();
+    let encrypted =
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n";
+    let truncated = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEI";
+    for (label, input) in [
+        ("public key", public.as_str()),
+        ("encrypted", encrypted),
+        ("truncated", truncated),
+        ("not pem", "just some text"),
+        ("empty", ""),
+    ] {
+        assert!(SigningKey::from_pem(input).is_none(), "{label}");
     }
 }

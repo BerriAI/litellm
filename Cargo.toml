@@ -117,7 +117,7 @@ hyper = { version = "1.12", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-auto", "server-graceful", "service", "http1", "http2"] }
 hdrhistogram = { version = "7", default-features = false }
 http-body-util = "0.1"
-ed25519-dalek = "2.2"
+ed25519-dalek = { version = "2.2", features = ["pkcs8", "pem"] }
 cryptoki = "=0.12.1"
 argon2 = "0.5"
 sha1 = "0.10"

@@ -5,7 +5,7 @@ use jiff::Timestamp;
 use litellm_domain::ids::OrgId;
 use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::server::McpServerDef;
-use litellm_ports::clock::Clock;
+use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::mcp::{LockHolder, TokenLock};
 use litellm_ports::secrets::{OrgRowSealer, UserSealed};
 use litellm_ports::sessions::{FlowKind, FlowStore};
@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::client_auth::{ClientAuthError, ClientCreds, apply};
+use super::client_auth::{Assertion, ClientAuthError, ClientCreds, apply};
 use super::{AccessToken, OAuthHttp, OAuthHttpError, OAuthResponse, Purpose, TokenForm};
 
 const KEY_DOMAIN: &[u8] = b"litellm-mcp-client-credentials-token-v1\0";
@@ -138,6 +138,7 @@ pub struct TokenSource<F, S, L> {
     sealer: S,
     lock: L,
     clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGen>,
     cfg: TokenConfig,
     local: Cache<[u8; 32], Cached>,
 }
@@ -149,6 +150,7 @@ impl<F: FlowStore, S: OrgRowSealer, L: TokenLock> TokenSource<F, S, L> {
         sealer: S,
         lock: L,
         clock: Arc<dyn Clock>,
+        ids: Arc<dyn IdGen>,
         cfg: TokenConfig,
     ) -> TokenSource<F, S, L> {
         let local = Cache::builder()
@@ -161,6 +163,7 @@ impl<F: FlowStore, S: OrgRowSealer, L: TokenLock> TokenSource<F, S, L> {
             sealer,
             lock,
             clock,
+            ids,
             cfg,
             local,
         }
@@ -256,7 +259,13 @@ impl<F: FlowStore, S: OrgRowSealer, L: TokenLock> TokenSource<F, S, L> {
         if let Some(resource) = params.resource {
             form.push("resource", resource);
         }
-        let headers = apply(params.method, creds, &mut form)?;
+        let jti = self.ids.ulid().to_string();
+        let assertion = Assertion {
+            audience: params.token_url,
+            now: self.clock.now(),
+            jti: &jti,
+        };
+        let headers = apply(params.method, creds, &assertion, &mut form)?;
         let response = self
             .http
             .post_form(Purpose::Token, params.token_url, headers, &form)

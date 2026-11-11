@@ -21,7 +21,7 @@ mod client_auth;
 mod client_credentials;
 mod discovery;
 
-pub use client_auth::{ClientAuthError, ClientCreds, apply};
+pub use client_auth::{Assertion, ClientAuthError, ClientCreds, apply};
 pub use client_credentials::{TokenConfig, TokenError, TokenSource};
 pub use discovery::{
     AsMetadata, Corroboration, DiscoveryError, discover, protected_resource_servers,
