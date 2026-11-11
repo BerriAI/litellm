@@ -45,7 +45,9 @@ impl ImagesProvider for OpenAiFamilies {
             let mut request = call.request;
             request.model = upstream_model_of(ctx.d.row, ctx.d.captured_model).into_owned();
             let streaming = request.stream == Some(true);
-            let spec = Spec::post(&["images", "generations"]).json(&request)?;
+            let spec = Spec::post(&["images", "generations"])
+                .json(&request)?
+                .model_scoped();
             self.image_outcome(&ctx, spec, streaming).await
         })
     }
@@ -63,7 +65,9 @@ impl ImagesProvider for OpenAiFamilies {
             }
             fields.model = upstream_model_of(ctx.d.row, ctx.d.captured_model).into_owned();
             let streaming = fields.stream == Some(true);
-            let spec = self.multipart(&["images", "edits"], &fields, &parts)?;
+            let spec = self
+                .multipart(&["images", "edits"], &fields, &parts)?
+                .model_scoped();
             self.image_outcome(&ctx, spec, streaming).await
         })
     }
