@@ -54,11 +54,11 @@ impl TokenEgress {
             .map_err(|_| token_error("the token endpoint is refused by the url policy"))
     }
 
-    pub(crate) async fn fetch(
+    pub(crate) async fn send(
         &self,
         purpose: &str,
         request: http::Request<Bytes>,
-    ) -> Result<Fetched<SecretValue>, CloudAuthError> {
+    ) -> Result<TokenReply, CloudAuthError> {
         let url = Url::parse(&request.uri().to_string())
             .map_err(|_| token_error("the token endpoint is not a url"))?;
         self.check_endpoint(&url)?;
@@ -89,6 +89,23 @@ impl TokenEgress {
             .bytes_limited(MAX_RESPONSE_BYTES)
             .await
             .map_err(transport_error)?;
+        Ok(TokenReply {
+            status,
+            body,
+            issued_at,
+        })
+    }
+
+    pub(crate) async fn fetch(
+        &self,
+        purpose: &str,
+        request: http::Request<Bytes>,
+    ) -> Result<Fetched<SecretValue>, CloudAuthError> {
+        let TokenReply {
+            status,
+            body,
+            issued_at,
+        } = self.send(purpose, request).await?;
         if !status.is_success() {
             return Err(token_error(&format!(
                 "the token endpoint answered {}",
@@ -102,12 +119,7 @@ impl TokenEgress {
                 "the token endpoint answered with an empty token",
             ));
         }
-        let lifetime = granted
-            .expires_in
-            .filter(|seconds| *seconds > 0)
-            .and_then(|seconds| i64::try_from(seconds).ok())
-            .map_or(DEFAULT_LIFETIME, SignedDuration::from_secs)
-            .min(MAX_LIFETIME);
+        let lifetime = granted_lifetime(granted.expires_in);
         Ok(Fetched {
             value: SecretValue::new(granted.access_token),
             issued_at,
@@ -116,10 +128,24 @@ impl TokenEgress {
     }
 }
 
+pub(crate) struct TokenReply {
+    pub(crate) status: http::StatusCode,
+    pub(crate) body: Bytes,
+    pub(crate) issued_at: Timestamp,
+}
+
 #[derive(Deserialize)]
 struct Granted {
     access_token: String,
     expires_in: Option<u64>,
+}
+
+pub(crate) fn granted_lifetime(expires_in: Option<u64>) -> SignedDuration {
+    expires_in
+        .filter(|seconds| *seconds > 0)
+        .and_then(|seconds| i64::try_from(seconds).ok())
+        .map_or(DEFAULT_LIFETIME, SignedDuration::from_secs)
+        .min(MAX_LIFETIME)
 }
 
 pub(crate) fn token_error(message: &str) -> CloudAuthError {
