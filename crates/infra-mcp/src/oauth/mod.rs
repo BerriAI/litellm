@@ -17,10 +17,15 @@ use url::Url;
 
 use crate::failure::FailureClass;
 
+mod authorization_code;
 mod client_auth;
 mod client_credentials;
 mod discovery;
 
+pub use authorization_code::{
+    AuthCodeConfig, AuthorizationCodeClient, AuthorizeUrl, ExchangeError, GatewayUser,
+    InsufficientScope, Sources, UpstreamOAuth, UserToken,
+};
 pub use client_auth::{Assertion, ClientAuthError, ClientCreds, apply};
 pub use client_credentials::{TokenConfig, TokenError, TokenSource};
 pub use discovery::{

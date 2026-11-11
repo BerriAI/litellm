@@ -395,7 +395,7 @@ impl<F: FlowStore, S: OrgRowSealer, L: TokenLock> TokenSource<F, S, L> {
     }
 }
 
-fn token_error_of(error: OAuthHttpError) -> TokenError {
+pub(super) fn token_error_of(error: OAuthHttpError) -> TokenError {
     match error {
         OAuthHttpError::Blocked => TokenError::Blocked,
         OAuthHttpError::Timeout => TokenError::Timeout,
@@ -403,7 +403,7 @@ fn token_error_of(error: OAuthHttpError) -> TokenError {
     }
 }
 
-fn error_code(response: &OAuthResponse) -> Option<String> {
+pub(super) fn error_code(response: &OAuthResponse) -> Option<String> {
     response
         .json()?
         .get("error")?
@@ -417,14 +417,14 @@ fn error_code(response: &OAuthResponse) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn lifetime_of(raw: &Value) -> Option<Duration> {
+pub(super) fn lifetime_of(raw: &Value) -> Option<Duration> {
     let seconds = raw
         .as_u64()
         .or_else(|| raw.as_str().and_then(|text| text.parse().ok()))?;
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
-fn is_header_safe(token: &str) -> bool {
+pub(super) fn is_header_safe(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic())
 }
 

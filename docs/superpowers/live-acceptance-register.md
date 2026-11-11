@@ -520,3 +520,15 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | 事项 | 说明 |
 |---|---|
 | `infra_mcp::upstream::live_public_server_roundtrip` | 需要 `LITELLM_TEST_MCP_PUBLIC_URL`（一个公共 streamable HTTP MCP server，无需认证）。用例以 `ProtocolPin::Auto` 经 `UrlPolicy::public_only` 连接并 `tools/list`。local 模式 skip 并写 `skipped.tsv`，release 前（E-LIVE-1）必须由用户提供 URL 后跑通。 |
+
+## 31. P7 Task 12 登记（上游 OAuth client_credentials 的 Keycloak 联调）
+
+| 事项 | 说明 |
+|---|---|
+| `infra_mcp::oauth::keycloak_client_credentials_roundtrip` | 需要 `LITELLM_TEST_KEYCLOAK_URL`、`..._ADMIN_USER`、`..._ADMIN_PASSWORD`（G9）。用例在 `lgwtest-` 前缀的 realm 中创建 confidential client，经 `TokenSource` 取 `client_credentials` 令牌并校验 `token_type`、`expires_in` 与缓存命中。local 模式 skip 并写 `skipped.tsv`，release 前必须在 Keycloak 可用后跑通。 |
+
+## 32. P7 Task 13 登记（上游 OAuth 授权码流程的 Keycloak 联调）
+
+| 事项 | 说明 |
+|---|---|
+| `infra_mcp::oauth::keycloak_authorization_code_with_identity_binding` | 需要 `LITELLM_TEST_KEYCLOAK_URL`、`..._ADMIN_USER`、`..._ADMIN_PASSWORD`（G9）。用例在 `lgwtest-` 前缀的 realm 中创建要求 PKCE 的 confidential client 与用户 alice，经 `Browser` 完成登录，以 `enforce` 绑定走通授权码交换，并断言同一浏览器会话（仍是 alice）为另一个网关用户完成授权时返回 `PrincipalMismatch`。id_token 校验用 `FakeIdTokenVerifier` 加载 realm 的 JWKS（真实校验器见 E-T13-2，落在 Task 25b）。local 模式 skip 并写 `skipped.tsv`，release 前必须在 Keycloak 可用后跑通。 |

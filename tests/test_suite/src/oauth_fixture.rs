@@ -2,7 +2,7 @@
 //! a provider business response). It serves RFC 8414 and RFC 9728 metadata and a `/token`
 //! endpoint for `client_credentials`, and can be told to misbehave.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,13 +10,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use litellm_util::jws::{Jws, KeySet, unverified_payload};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use jiff::Timestamp;
+use litellm_ports::oauth::{IdClaims, IdTokenVerifier, VerifyError};
+use litellm_util::jws::{Jws, KeySet, SigningKey, sign_compact, unverified_payload};
+use litellm_util::secret::SecretValue;
 use serde_json::{Map, Value, json};
 use url::Url;
 
@@ -35,6 +39,16 @@ pub struct FakeOAuthConfig {
     pub metadata_overrides: Map<String, Value>,
     pub resource_overrides: Map<String, Value>,
     pub metadata_missing: bool,
+    pub subject: String,
+    pub email: Option<String>,
+    pub email_verified: bool,
+    pub issue_refresh_token: bool,
+    pub single_use_refresh: bool,
+    pub omit_id_token: bool,
+    pub omit_authorize_iss: bool,
+    pub authorize_iss: Option<String>,
+    pub token_extra: Map<String, Value>,
+    pub id_token_claims: Map<String, Value>,
 }
 
 impl Default for FakeOAuthConfig {
@@ -51,6 +65,16 @@ impl Default for FakeOAuthConfig {
             metadata_overrides: Map::new(),
             resource_overrides: Map::new(),
             metadata_missing: false,
+            subject: "upstream-sub-1".to_owned(),
+            email: Some("alice@example.com".to_owned()),
+            email_verified: true,
+            issue_refresh_token: true,
+            single_use_refresh: false,
+            omit_id_token: false,
+            omit_authorize_iss: false,
+            authorize_iss: None,
+            token_extra: Map::new(),
+            id_token_claims: Map::new(),
         }
     }
 }
@@ -70,13 +94,25 @@ impl RecordedTokenRequest {
     }
 }
 
+struct CodeGrant {
+    challenge: String,
+    redirect_uri: String,
+    nonce: Option<String>,
+    scope: Option<String>,
+}
+
 struct Shared {
     base: String,
     config: Mutex<FakeOAuthConfig>,
     requests: Mutex<Vec<RecordedTokenRequest>>,
     jtis: Mutex<HashSet<String>>,
+    codes: Mutex<HashMap<String, CodeGrant>>,
+    refresh_tokens: Mutex<HashSet<String>>,
+    authorizations: Mutex<Vec<Vec<(String, String)>>>,
+    id_key: ed25519_dalek::SigningKey,
     metadata_hits: AtomicUsize,
     issued: AtomicUsize,
+    refreshed: AtomicUsize,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
 }
@@ -112,8 +148,13 @@ impl FakeOAuthServer {
             config: Mutex::new(config),
             requests: Mutex::new(Vec::new()),
             jtis: Mutex::new(HashSet::new()),
+            codes: Mutex::new(HashMap::new()),
+            refresh_tokens: Mutex::new(HashSet::new()),
+            authorizations: Mutex::new(Vec::new()),
+            id_key: ed25519_dalek::SigningKey::from_bytes(&[5; 32]),
             metadata_hits: AtomicUsize::new(0),
             issued: AtomicUsize::new(0),
+            refreshed: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
         });
@@ -132,6 +173,8 @@ impl FakeOAuthServer {
                 "/.well-known/oauth-protected-resource/{*rest}",
                 get(resource_metadata),
             )
+            .route("/authorize", get(authorize))
+            .route("/jwks", get(jwks))
             .route("/token", post(token))
             .with_state(Arc::clone(&shared));
         let task = tokio::spawn(async move {
@@ -172,6 +215,22 @@ impl FakeOAuthServer {
 
     pub fn max_concurrent_token_requests(&self) -> usize {
         self.shared.max_in_flight.load(Ordering::SeqCst)
+    }
+
+    pub fn jwks(&self) -> String {
+        jwks_document(&self.shared)
+    }
+
+    pub fn authorizations(&self) -> Vec<Vec<(String, String)>> {
+        locked(&self.shared.authorizations).clone()
+    }
+
+    pub fn revoke_refresh_tokens(&self) {
+        locked(&self.shared.refresh_tokens).clear();
+    }
+
+    pub fn refresh_tokens_issued(&self) -> usize {
+        self.shared.refreshed.load(Ordering::SeqCst)
     }
 }
 
@@ -313,25 +372,296 @@ async fn token(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byte
     if !accepted {
         return error_response(StatusCode::UNAUTHORIZED, "invalid_client");
     }
-    let grant = form
-        .iter()
-        .find(|(key, _)| key == "grant_type")
-        .map(|(_, value)| value.as_str());
-    if grant != Some("client_credentials") {
-        return error_response(StatusCode::BAD_REQUEST, "unsupported_grant_type");
+    let field = |name: &str| {
+        form.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    match field("grant_type") {
+        Some("client_credentials") => issue(&shared, &config, "mcp.read", Extras::default()),
+        Some("authorization_code") => authorization_code_grant(&shared, &config, &field),
+        Some("refresh_token") => refresh_grant(&shared, &config, field("refresh_token")),
+        _ => error_response(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
     }
+}
+
+fn query_pairs(raw: Option<String>) -> Vec<(String, String)> {
+    url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect()
+}
+
+async fn authorize(State(shared): State<Arc<Shared>>, RawQuery(raw): RawQuery) -> Response {
+    let params = query_pairs(raw);
+    locked(&shared.authorizations).push(params.clone());
+    let config = locked(&shared.config).clone();
+    let param = |name: &str| {
+        params
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let valid = param("response_type").as_deref() == Some("code")
+        && param("client_id").as_deref() == Some(config.client_id.as_str())
+        && param("code_challenge_method").as_deref() == Some("S256");
+    let (Some(challenge), Some(redirect_uri), Some(state), true) = (
+        param("code_challenge"),
+        param("redirect_uri"),
+        param("state"),
+        valid,
+    ) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let mut raw_code = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw_code);
+    let code = URL_SAFE_NO_PAD.encode(raw_code);
+    locked(&shared.codes).insert(
+        code.clone(),
+        CodeGrant {
+            challenge,
+            redirect_uri,
+            nonce: param("nonce"),
+            scope: param("scope"),
+        },
+    );
+    let mut answer = Map::from_iter([
+        ("code".to_owned(), Value::from(code)),
+        ("state".to_owned(), Value::from(state)),
+    ]);
+    if !config.omit_authorize_iss {
+        let iss = config.authorize_iss.unwrap_or_else(|| shared.base.clone());
+        answer.insert("iss".to_owned(), Value::from(iss));
+    }
+    json_response(StatusCode::OK, &Value::Object(answer))
+}
+
+fn jwks_document(shared: &Shared) -> String {
+    json!({"keys": [{
+        "kty": "OKP", "crv": "Ed25519", "kid": "fake-1",
+        "x": URL_SAFE_NO_PAD.encode(shared.id_key.verifying_key().as_bytes()),
+    }]})
+    .to_string()
+}
+
+async fn jwks(State(shared): State<Arc<Shared>>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        jwks_document(&shared),
+    )
+        .into_response()
+}
+
+fn authorization_code_grant<'a>(
+    shared: &Shared,
+    config: &FakeOAuthConfig,
+    field: &impl Fn(&str) -> Option<&'a str>,
+) -> Response {
+    let Some(grant) = field("code").and_then(|code| locked(&shared.codes).remove(code)) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_grant");
+    };
+    let verified = field("code_verifier").is_some_and(|verifier| {
+        litellm_domain::oauth::pkce::verify_s256(verifier, &grant.challenge)
+    });
+    if !verified || field("redirect_uri") != Some(grant.redirect_uri.as_str()) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_grant");
+    }
+    issue(
+        shared,
+        config,
+        grant.scope.as_deref().unwrap_or("mcp.read"),
+        Extras {
+            nonce: grant.nonce.as_deref(),
+            id_token: true,
+            refresh: true,
+        },
+    )
+}
+
+fn refresh_grant(shared: &Shared, config: &FakeOAuthConfig, presented: Option<&str>) -> Response {
+    let known = presented.is_some_and(|token| {
+        let mut valid = locked(&shared.refresh_tokens);
+        if config.single_use_refresh {
+            valid.remove(token)
+        } else {
+            valid.contains(token)
+        }
+    });
+    if !known {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_grant");
+    }
+    issue(
+        shared,
+        config,
+        "mcp.read",
+        Extras {
+            refresh: true,
+            ..Extras::default()
+        },
+    )
+}
+
+#[derive(Default)]
+struct Extras<'a> {
+    nonce: Option<&'a str>,
+    id_token: bool,
+    refresh: bool,
+}
+
+fn issue(shared: &Shared, config: &FakeOAuthConfig, scope: &str, extras: Extras<'_>) -> Response {
     let issued = shared.issued.fetch_add(1, Ordering::SeqCst) + 1;
     let access_token = config
         .access_token
         .clone()
         .unwrap_or_else(|| format!("fake-access-token-{issued}"));
-    json_response(
-        StatusCode::OK,
-        &json!({
-            "access_token": access_token,
-            "token_type": config.token_type,
-            "expires_in": config.expires_in,
-            "scope": "mcp.read",
-        }),
+    let mut body = Map::from_iter([
+        ("access_token".to_owned(), Value::from(access_token)),
+        (
+            "token_type".to_owned(),
+            Value::from(config.token_type.clone()),
+        ),
+        ("expires_in".to_owned(), config.expires_in.clone()),
+        ("scope".to_owned(), Value::from(scope)),
+    ]);
+    if config.issue_refresh_token && extras.refresh {
+        let sequence = shared.refreshed.fetch_add(1, Ordering::SeqCst) + 1;
+        let refresh = format!("fake-refresh-token-{sequence}");
+        locked(&shared.refresh_tokens).insert(refresh.clone());
+        body.insert("refresh_token".to_owned(), Value::from(refresh));
+    }
+    if extras.id_token && !config.omit_id_token && scope.split(' ').any(|s| s == "openid") {
+        body.insert(
+            "id_token".to_owned(),
+            Value::from(id_token(shared, config, extras.nonce)),
+        );
+    }
+    body.extend(config.token_extra.clone());
+    json_response(StatusCode::OK, &Value::Object(body))
+}
+
+fn id_token(shared: &Shared, config: &FakeOAuthConfig, nonce: Option<&str>) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    let mut claims = Map::from_iter([
+        ("iss".to_owned(), Value::from(shared.base.clone())),
+        ("sub".to_owned(), Value::from(config.subject.clone())),
+        ("aud".to_owned(), Value::from(config.client_id.clone())),
+        ("iat".to_owned(), Value::from(now)),
+        ("exp".to_owned(), Value::from(now + 3600)),
+        (
+            "email_verified".to_owned(),
+            Value::from(config.email_verified),
+        ),
+    ]);
+    if let Some(email) = &config.email {
+        claims.insert("email".to_owned(), Value::from(email.clone()));
+    }
+    if let Some(nonce) = nonce {
+        claims.insert("nonce".to_owned(), Value::from(nonce));
+    }
+    claims.extend(config.id_token_claims.clone());
+    sign_compact(
+        &SigningKey::Ed25519(shared.id_key.clone()),
+        Some("fake-1"),
+        &claims,
     )
+    .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyCall {
+    pub issuer: String,
+    pub jwks_url: Url,
+    pub audiences: Vec<String>,
+    pub nonce: Option<String>,
+}
+
+/// The `IdTokenVerifier` port over a fixed key set, for tests of its consumers: it checks the
+/// signature through `util::jws`, then issuer, audience, expiry and nonce, and records its calls.
+#[derive(Clone)]
+pub struct FakeIdTokenVerifier {
+    keys: Arc<KeySet>,
+    calls: Arc<Mutex<Vec<VerifyCall>>>,
+}
+
+impl FakeIdTokenVerifier {
+    pub fn new(jwks: &str) -> Result<FakeIdTokenVerifier, SupportError> {
+        let keys = KeySet::parse(jwks.as_bytes())
+            .ok_or_else(|| SupportError::Fixture("jwks does not parse".to_owned()))?;
+        Ok(FakeIdTokenVerifier {
+            keys: Arc::new(keys),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    pub fn calls(&self) -> Vec<VerifyCall> {
+        locked(&self.calls).clone()
+    }
+}
+
+impl IdTokenVerifier for FakeIdTokenVerifier {
+    async fn verify(
+        &self,
+        token: &SecretValue,
+        issuer: &str,
+        jwks_url: &Url,
+        audiences: &[String],
+        nonce: Option<&str>,
+        now: Timestamp,
+    ) -> Result<IdClaims, VerifyError> {
+        locked(&self.calls).push(VerifyCall {
+            issuer: issuer.to_owned(),
+            jwks_url: jwks_url.clone(),
+            audiences: audiences.to_vec(),
+            nonce: nonce.map(str::to_owned),
+        });
+        let jws = Jws::parse(token.expose()).map_err(|_| VerifyError::Malformed)?;
+        jws.verify(&self.keys)
+            .map_err(|_| VerifyError::BadSignature)?;
+        let mut claims = jws.claims;
+        let text = |claims: &Map<String, Value>, name: &str| {
+            claims.get(name).and_then(Value::as_str).map(str::to_owned)
+        };
+        if text(&claims, "iss").as_deref() != Some(issuer) {
+            return Err(VerifyError::WrongIssuer);
+        }
+        let audience: Vec<String> = match claims.get("aud") {
+            Some(Value::String(one)) => vec![one.clone()],
+            Some(Value::Array(many)) => many
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !audience.iter().any(|aud| audiences.contains(aud)) {
+            return Err(VerifyError::WrongAudience);
+        }
+        let exp = claims
+            .get("exp")
+            .and_then(Value::as_i64)
+            .and_then(|seconds| Timestamp::from_second(seconds).ok())
+            .ok_or(VerifyError::Malformed)?;
+        if exp <= now {
+            return Err(VerifyError::Expired);
+        }
+        let presented = text(&claims, "nonce");
+        if nonce.is_some() && presented.as_deref() != nonce {
+            return Err(VerifyError::NonceMismatch);
+        }
+        let email_verified = claims.get("email_verified").and_then(Value::as_bool);
+        for name in ["iss", "aud", "exp", "iat", "nonce", "email_verified"] {
+            claims.remove(name);
+        }
+        Ok(IdClaims {
+            issuer: issuer.to_owned(),
+            subject: text(&claims, "sub").ok_or(VerifyError::Malformed)?,
+            email: text(&claims, "email"),
+            email_verified,
+            audience,
+            nonce: presented,
+            exp,
+            extra: claims,
+        })
+    }
 }
