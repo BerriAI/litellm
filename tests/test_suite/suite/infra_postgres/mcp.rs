@@ -11,7 +11,7 @@ use litellm_app::license::LicenseHandle;
 use litellm_app::secrets::OrgSealer;
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{
-    InstanceId, McpServerId, McpToolsetId, OAuthClientId, OAuthGrantId, OrgId, TeamId, UserId,
+    IdentityProviderId, InstanceId, McpServerId, McpToolsetId, OAuthClientId, OAuthGrantId, OrgId, TeamId, UserId,
 };
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::permission::TriState;
@@ -27,7 +27,9 @@ use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::jobs::PgJobLock;
 use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
 use litellm_infra_postgres::mcp::{HealthErrorClass, HealthStatus, McpRepo, McpRepoError};
-use litellm_infra_postgres::mcp_credentials::{PgUpstreamCredentials, PgUserVariables};
+use litellm_infra_postgres::mcp_credentials::{
+    PgSsoAssertions, PgUpstreamCredentials, PgUserVariables,
+};
 use litellm_infra_postgres::oauth::{PgGrants, PgOAuthClients};
 use litellm_infra_postgres::org_dek::PgOrgDeks;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
@@ -40,8 +42,8 @@ use litellm_ports::config::{
 };
 use litellm_ports::jobs::{JobLock, JobName};
 use litellm_ports::mcp::{
-    NewUserCredential, PutOutcome, UpstreamCredentialStore, UserCredentialError,
-    UserCredentialKind, UserVariableStore,
+    NewUserCredential, PutOutcome, SsoAssertion, SsoAssertionStore, StoredSsoAssertion,
+    UpstreamCredentialStore, UserCredentialError, UserCredentialKind, UserVariableStore,
 };
 use litellm_ports::oauth::{GrantRecord, GrantRepo, OAuthClientRepo};
 use litellm_ports::sandbox::SandboxInstanceView;
@@ -1217,6 +1219,100 @@ async fn snapshot_loads_model_group_grants_and_mcp_grants_separately() {
             BTreeSet::from([(global, "write".to_owned())])
         );
         assert_eq!(permission.permissions.tool_search, TriState::Off);
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sso_assertions_are_sealed_and_bound_to_user_and_identity_provider() {
+    bounded(async {
+        let e = env("mcp_sso_assertions").await;
+        let store = PgSsoAssertions::new(&e.pools, sealer(&e.pools, ring(&[(&k1(), &e.material1)]), &k1()).await);
+        let org = e.org("acme").await;
+        let (alice, bob) = (e.user("a@example.test").await, e.user("b@example.test").await);
+        let mut idps = Vec::new();
+        for name in ["one", "two"] {
+            let id = IdentityProviderId::new(Ulid::new());
+            sqlx::query!(
+                "INSERT INTO identity_providers (id, name, kind, config, max_role)
+                 VALUES ($1, $2, 'oidc', '{}'::jsonb, 'member')",
+                to_uuid(id.ulid()),
+                name
+            )
+            .execute(&e.pool)
+            .await
+            .unwrap();
+            idps.push(id);
+        }
+        let (idp, other_idp) = (idps[0], idps[1]);
+        let expires_at = Timestamp::now() + Duration::from_secs(3600);
+        let stored = |user, token: &str, refresh: Option<&str>| StoredSsoAssertion {
+            user,
+            org,
+            idp,
+            assertion: SsoAssertion {
+                subject_token: SecretValue::new(token.to_owned()),
+                refresh_token: refresh.map(|r| SecretValue::new(r.to_owned())),
+                expires_at,
+            },
+        };
+        assert!(store.get(alice, idp).await.unwrap().is_none());
+        store.put(&stored(alice, "alice-id-token", Some("alice-refresh"))).await.unwrap();
+        store.put(&stored(bob, "bob-id-token", None)).await.unwrap();
+        let read = store.get(alice, idp).await.unwrap().unwrap();
+        assert_eq!(read.org, org);
+        assert_eq!(read.assertion.subject_token.expose(), "alice-id-token");
+        assert_eq!(read.assertion.refresh_token.unwrap().expose(), "alice-refresh");
+        assert_eq!(read.assertion.expires_at.as_second(), expires_at.as_second());
+
+        store.put(&stored(alice, "alice-renewed", None)).await.unwrap();
+        let renewed = store.get(alice, idp).await.unwrap().unwrap();
+        assert_eq!(renewed.assertion.subject_token.expose(), "alice-renewed");
+        assert!(renewed.assertion.refresh_token.is_none());
+        let rows = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!" FROM mcp_sso_assertions WHERE user_id = $1"#,
+            to_uuid(alice.ulid())
+        )
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 1, "a renewal replaces the row");
+
+        let raw = sqlx::query_scalar!(
+            "SELECT ciphertext FROM mcp_sso_assertions WHERE user_id = $1",
+            to_uuid(bob.ulid())
+        )
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+        assert!(!raw.windows(12).any(|w| w == b"bob-id-token"));
+
+        sqlx::query!(
+            "UPDATE mcp_sso_assertions t SET ciphertext = f.ciphertext, dek_wrapped = f.dek_wrapped
+               FROM mcp_sso_assertions f WHERE f.user_id = $1 AND t.user_id = $2",
+            to_uuid(alice.ulid()),
+            to_uuid(bob.ulid())
+        )
+        .execute(&e.pool)
+        .await
+        .unwrap();
+        assert_eq!(store.get(bob, idp).await.unwrap_err(), UserCredentialError::Unreadable, "another user");
+        sqlx::query!(
+            "UPDATE mcp_sso_assertions SET idp_id = $1 WHERE user_id = $2",
+            to_uuid(other_idp.ulid()),
+            to_uuid(alice.ulid())
+        )
+        .execute(&e.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            store.get(alice, other_idp).await.unwrap_err(),
+            UserCredentialError::Unreadable,
+            "another identity provider"
+        );
+        assert!(store.delete(bob, idp).await.unwrap());
+        assert!(!store.delete(bob, idp).await.unwrap());
         e.close().await;
     })
     .await;

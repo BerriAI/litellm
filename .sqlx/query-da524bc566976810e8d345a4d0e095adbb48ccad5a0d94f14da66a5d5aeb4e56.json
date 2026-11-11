@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO identity_providers (id, name, kind, config, max_role)\n                 VALUES ($1, $2, 'oidc', '{}'::jsonb, 'member')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "da524bc566976810e8d345a4d0e095adbb48ccad5a0d94f14da66a5d5aeb4e56"
+}

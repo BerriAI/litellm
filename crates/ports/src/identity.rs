@@ -382,6 +382,21 @@ pub struct OidcExchange<'a> {
     pub redirect_uri: &'a Url,
 }
 
+/// The tokens an IdP issued at login, kept for later token exchanges (§8.10.9). `expires_at` is the
+/// id token's `exp`.
+#[derive(Debug, Clone)]
+pub struct IdpTokens {
+    pub id_token: SecretValue,
+    pub refresh_token: Option<SecretValue>,
+    pub expires_at: Timestamp,
+}
+
+#[derive(Debug, Clone)]
+pub struct OidcCompleted {
+    pub assertion: VerifiedAssertion,
+    pub tokens: IdpTokens,
+}
+
 /// The OpenID Connect authorization code flow with PKCE (§8.21.4). Failures carry no token,
 /// code or claim content.
 pub trait OidcClient: Send + Sync {
@@ -401,7 +416,7 @@ pub trait OidcClient: Send + Sync {
         cfg: &OidcConfig,
         client_secret: Option<&SecretValue>,
         exchange: OidcExchange<'_>,
-    ) -> impl Future<Output = Result<VerifiedAssertion, IdpError>> + Send;
+    ) -> impl Future<Output = Result<OidcCompleted, IdpError>> + Send;
 }
 
 /// The client secret of a confidential OIDC provider, opened through the credential service; `None`

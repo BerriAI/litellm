@@ -32,6 +32,7 @@ use litellm_ports::identity::{
     SAML_CLOCK_SKEW_S, SamlCredentials, SamlExpectations, SamlRejection, SamlVerifier, SpKeys,
     SsoWebhookClient, VerifiedSaml,
 };
+use litellm_ports::mcp::{LoginCapture, LoginCaptureSink};
 use litellm_ports::sessions::{FlowKind, FlowStore, ReplayGuard, SessionStore, SessionStoreError};
 use litellm_util::secret::SecretValue;
 use serde::{Deserialize, Serialize};
@@ -181,6 +182,7 @@ pub struct Sso<L, S, C, I, G, W, F, O, K, V, P> {
     callback: Url,
     saml_base: Url,
     default_return_to: String,
+    login_capture: Option<Arc<dyn LoginCaptureSink>>,
 }
 
 /// A provider the sign-in page may offer.
@@ -232,7 +234,14 @@ where
             callback: endpoint(public_base_url, &["auth", "v1", "oidc", "callback"])?,
             saml_base: endpoint(public_base_url, &["auth", "v1", "saml"])?,
             default_return_to: DEFAULT_RETURN_TO.to_owned(),
+            login_capture: None,
         })
+    }
+
+    /// Hands the IdP tokens of every completed OIDC login to `sink`, after the session exists.
+    pub fn with_login_capture(mut self, sink: Arc<dyn LoginCaptureSink>) -> Self {
+        self.login_capture = Some(sink);
+        self
     }
 
     /// Where a login that named no path of its own ends (`[identity] login_return_default`).
@@ -352,7 +361,7 @@ where
             .await
             .map_err(SsoError::Idp)?;
         let nonce = SecretValue::new(record.nonce);
-        let assertion = self
+        let completed = self
             .oidc
             .complete(
                 &loaded.row,
@@ -367,7 +376,18 @@ where
             )
             .await
             .map_err(SsoError::Idp)?;
-        let session = self.login.complete(assertion, ctx).await?;
+        let (user, session) = self
+            .login
+            .complete_with_user(completed.assertion, ctx)
+            .await?;
+        if let Some(sink) = &self.login_capture {
+            sink.capture(LoginCapture {
+                user,
+                provider,
+                tokens: completed.tokens,
+            })
+            .await;
+        }
         Ok((
             session,
             record

@@ -501,6 +501,7 @@ fn every_variant() -> Vec<UpstreamAuth> {
             idp_token_endpoint: url("https://idp.example.test/token"),
             resource_token_endpoint: url("https://as.example.test/token"),
             resource: "https://api.example.test".to_owned(),
+            audience: None,
             subject_source: SubjectSource::StoredAssertion,
             resource_client: ResourceClient {
                 client_id: "c".to_owned(),

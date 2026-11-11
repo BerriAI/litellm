@@ -51,6 +51,13 @@ impl ClientCreds {
             signing: Some(ClientSigning { key, kid }),
         }
     }
+
+    pub fn with_client_id(&self, client_id: String) -> ClientCreds {
+        ClientCreds {
+            client_id,
+            ..self.clone()
+        }
+    }
 }
 
 impl fmt::Debug for ClientCreds {
