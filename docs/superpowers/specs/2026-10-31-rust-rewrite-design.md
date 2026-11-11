@@ -4027,7 +4027,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
   }
   ```
 
-  每个协议（`litellm-protocol`）实现 `GuardrailView`：从请求/响应/chunk 中提取 `GuardrailInput`，并把 `GuardrailEdits` 写回原结构，对应旧 `load_guardrail_translation_mappings`（`P/guardrails/guardrail_hooks/unified_guardrail/unified_guardrail.py:27`）。驱动不接触协议格式。
+  每个协议（`litellm-protocol`）实现 `GuardrailView`：从请求/响应/chunk 中提取 `GuardrailInput`，并把 `GuardrailEdits` 写回原结构，对应旧 `load_guardrail_translation_mappings`（`P/guardrails/guardrail_hooks/unified_guardrail/unified_guardrail.py:27`）。请求里每个 `tools` 条目（以及 Chat 旧式 `functions`、Gemini `functionDeclarations`）都产生一个 `ToolDef`，视图不丢弃形状异常的条目：读不出的条目是不透明定义，内置类型（`type` 不是 function 与 custom，例如 Chat 上没有 `function` 对象的 `{"type":"computer_..."}`）以类型名作名称与 kind，其余（非对象、无名 function、非数组的声明列表）名称为空、kind 为 `None`，使 allowlist 默认拒绝、需要 kind 的规则按 fail-closed 处理。驱动不接触协议格式。
 - **扫描范围参数**（全部驱动通用，来自旧 `BaseLitellmParams`，`types/guardrails.py:1042-1374`）：`latest_role_message_only`、`only_scan_new_messages`、`skip_system_message`、`skip_tool_message`、`scan_only_tool_results`、`inspect_embeddings`、`max_input_chars`、`skip_unscannable_attachments`、`stream_scope`（streaming / non_streaming / both）、`logging_only_scope`（input / output）。
 - **guardrail 不能扩权**：Modify 只能改 `GuardrailInput` 列出的位置；Route 的目标必须通过当前 principal 的授权并重新计算准入上界（§8.2），冻结后的改写（§8.6）按插件规则处理。
 
