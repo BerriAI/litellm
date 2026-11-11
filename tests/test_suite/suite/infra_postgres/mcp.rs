@@ -27,7 +27,7 @@ use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::jobs::PgJobLock;
 use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
 use litellm_infra_postgres::mcp::{HealthErrorClass, HealthStatus, McpRepo, McpRepoError};
-use litellm_infra_postgres::mcp_credentials::PgUpstreamCredentials;
+use litellm_infra_postgres::mcp_credentials::{PgUpstreamCredentials, PgUserVariables};
 use litellm_infra_postgres::oauth::{PgGrants, PgOAuthClients};
 use litellm_infra_postgres::org_dek::PgOrgDeks;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
@@ -41,7 +41,7 @@ use litellm_ports::config::{
 use litellm_ports::jobs::{JobLock, JobName};
 use litellm_ports::mcp::{
     NewUserCredential, PutOutcome, UpstreamCredentialStore, UserCredentialError,
-    UserCredentialKind,
+    UserCredentialKind, UserVariableStore,
 };
 use litellm_ports::oauth::{GrantRecord, GrantRepo, OAuthClientRepo};
 use litellm_ports::sandbox::SandboxInstanceView;
@@ -390,6 +390,68 @@ async fn user_credential_ciphertext_is_bound_to_user_server_kind_version() {
             UserCredentialError::Unreadable,
             "another version"
         );
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn user_variables_replace_whole_and_are_bound_to_user_server_version() {
+    bounded(async {
+        let e = env("mcp_user_variables").await;
+        let vars = PgUserVariables::new(&e.pools, sealer(&e.pools, ring(&[(&k1(), &e.material1)]), &k1()).await);
+        let org = e.org("acme").await;
+        let (alice, bob) = (e.user("a@example.test").await, e.user("b@example.test").await);
+        let (s1, s2) = (e.server(None, "one").await, e.server(None, "two").await);
+        let set = |pairs: &[(&str, &str)]| -> BTreeMap<String, SecretValue> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), SecretValue::new((*v).to_owned())))
+                .collect()
+        };
+        assert!(vars.get(alice, s1).await.unwrap().is_none());
+        assert_eq!(vars.put(alice, org, s1, &set(&[("TEAM", "red"), ("REGION", "eu")])).await.unwrap(), 1);
+        vars.put(bob, org, s1, &set(&[("TEAM", "bob")])).await.unwrap();
+        let stored = vars.get(alice, s1).await.unwrap().unwrap();
+        assert_eq!(stored.version, 1);
+        assert_eq!(stored.values["TEAM"].expose(), "red");
+        assert_eq!(stored.values["REGION"].expose(), "eu");
+        assert_eq!(vars.put(alice, org, s1, &set(&[("TEAM", "blue")])).await.unwrap(), 2);
+        let stored = vars.get(alice, s1).await.unwrap().unwrap();
+        assert_eq!(stored.version, 2);
+        assert_eq!(stored.values.keys().collect::<Vec<_>>(), ["TEAM"]);
+        assert_eq!(stored.values["TEAM"].expose(), "blue");
+
+        sqlx::query!(
+            "UPDATE mcp_user_variables t SET ciphertext = f.ciphertext, dek_wrapped = f.dek_wrapped
+               FROM mcp_user_variables f WHERE f.user_id = $1 AND t.user_id = $2",
+            to_uuid(alice.ulid()),
+            to_uuid(bob.ulid())
+        )
+        .execute(&e.pool)
+        .await
+        .unwrap();
+        assert_eq!(vars.get(bob, s1).await.unwrap_err(), UserCredentialError::Unreadable, "another user");
+        sqlx::query!(
+            "UPDATE mcp_user_variables SET server_id = $1 WHERE user_id = $2",
+            to_uuid(s2.ulid()),
+            to_uuid(alice.ulid())
+        )
+        .execute(&e.pool)
+        .await
+        .unwrap();
+        assert_eq!(vars.get(alice, s2).await.unwrap_err(), UserCredentialError::Unreadable, "another server");
+        sqlx::query!(
+            "UPDATE mcp_user_variables SET server_id = $1, version = version + 1 WHERE user_id = $2",
+            to_uuid(s1.ulid()),
+            to_uuid(alice.ulid())
+        )
+        .execute(&e.pool)
+        .await
+        .unwrap();
+        assert_eq!(vars.get(alice, s1).await.unwrap_err(), UserCredentialError::Unreadable, "another version");
+        assert!(vars.delete(bob, s1).await.unwrap());
+        assert!(!vars.delete(bob, s1).await.unwrap());
         e.close().await;
     })
     .await;

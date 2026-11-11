@@ -1,19 +1,23 @@
 //! Per-user upstream MCP credentials (`mcpuser_credentials`), sealed row by row under the data
 //! key of the user's organization (design §8.10.9, plan P7 D7 and OD-5).
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use jiff::Timestamp;
 use litellm_domain::ids::{McpServerId, OrgId, UserId};
+use litellm_domain::mcp::variable::Resolved;
 use litellm_ports::mcp::{
-    NewUserCredential, PutOutcome, StoredUserCredential, UpstreamCredentialStore,
-    UserCredentialError, UserCredentialKind, UserCredentialMeta,
+    NewUserCredential, PutOutcome, StoredUserCredential, StoredUserVariables,
+    UpstreamCredentialStore, UserCredentialError, UserCredentialKind, UserCredentialMeta,
+    UserVariableStore,
 };
 use litellm_ports::secrets::{OrgDekError, OrgRowSealer, OrgSealError, UserSealed};
 use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
 use ulid::Ulid;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::pools::PgPools;
@@ -301,5 +305,202 @@ impl<S: OrgRowSealer> UpstreamCredentialStore for PgUpstreamCredentials<S> {
         .await
         .map_err(db)?;
         Ok(deleted.rows_affected())
+    }
+}
+
+/// Reads and writes per-user variable sets (`mcp_user_variables`), sealed like credentials.
+pub struct PgUserVariables<S> {
+    pool: PgPool,
+    sealer: S,
+}
+
+impl<S> PgUserVariables<S> {
+    pub fn new(pools: &PgPools, sealer: S) -> PgUserVariables<S> {
+        PgUserVariables {
+            pool: pools.admission().clone(),
+            sealer,
+        }
+    }
+}
+
+impl<S> fmt::Debug for PgUserVariables<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PgUserVariables(..)")
+    }
+}
+
+fn variables_aad(user: UserId, server: McpServerId, version: u64) -> Vec<u8> {
+    format!("lgw-mcp-user-variables-v1|{user}|{server}|{version}").into_bytes()
+}
+
+impl<S: OrgRowSealer> PgUserVariables<S> {
+    async fn sealed(
+        &self,
+        user: UserId,
+        org: OrgId,
+        server: McpServerId,
+        values: &Resolved,
+        version: u64,
+    ) -> Result<UserSealed, UserCredentialError> {
+        let exposed: BTreeMap<&str, &str> = values
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.expose()))
+            .collect();
+        let plain = Zeroizing::new(serde_json::to_vec(&exposed).map_err(db)?);
+        self.sealer
+            .seal(org, &variables_aad(user, server, version), &plain)
+            .await
+            .map_err(seal_failure)
+    }
+
+    async fn current_version(
+        &self,
+        user: UserId,
+        server: McpServerId,
+    ) -> Result<u64, UserCredentialError> {
+        let current = sqlx::query_scalar!(
+            "SELECT version FROM mcp_user_variables WHERE user_id = $1 AND server_id = $2",
+            to_uuid(user.ulid()),
+            to_uuid(server.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        current.map_or(Ok(0), version)
+    }
+
+    async fn insert_first(
+        &self,
+        user: UserId,
+        org: OrgId,
+        server: McpServerId,
+        values: &Resolved,
+    ) -> Result<bool, UserCredentialError> {
+        let sealed = self.sealed(user, org, server, values, 1).await?;
+        let inserted = sqlx::query!(
+            "INSERT INTO mcp_user_variables (id, user_id, org_id, server_id, ciphertext, dek_wrapped)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (user_id, server_id) DO NOTHING",
+            Uuid::from(Ulid::new()),
+            to_uuid(user.ulid()),
+            to_uuid(org.ulid()),
+            to_uuid(server.ulid()),
+            sealed.ciphertext,
+            sealed.dek_wrapped
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(inserted.rows_affected() == 1)
+    }
+
+    async fn update_if_version(
+        &self,
+        user: UserId,
+        org: OrgId,
+        server: McpServerId,
+        values: &Resolved,
+        expected: u64,
+    ) -> Result<Option<u64>, UserCredentialError> {
+        let next = expected
+            .checked_add(1)
+            .ok_or_else(|| db("variables version overflow"))?;
+        let sealed = self.sealed(user, org, server, values, next).await?;
+        let updated = sqlx::query!(
+            "UPDATE mcp_user_variables
+                SET org_id = $3, ciphertext = $4, dek_wrapped = $5, version = $6, updated_at = now()
+              WHERE user_id = $1 AND server_id = $2 AND version = $7",
+            to_uuid(user.ulid()),
+            to_uuid(server.ulid()),
+            to_uuid(org.ulid()),
+            sealed.ciphertext,
+            sealed.dek_wrapped,
+            i64::try_from(next).map_err(|_| db("variables version overflow"))?,
+            i64::try_from(expected).map_err(|_| db("variables version overflow"))?
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok((updated.rows_affected() == 1).then_some(next))
+    }
+}
+
+impl<S: OrgRowSealer> UserVariableStore for PgUserVariables<S> {
+    async fn get(
+        &self,
+        user: UserId,
+        server: McpServerId,
+    ) -> Result<Option<StoredUserVariables>, UserCredentialError> {
+        let row = sqlx::query!(
+            "SELECT org_id, ciphertext, dek_wrapped, version FROM mcp_user_variables
+              WHERE user_id = $1 AND server_id = $2",
+            to_uuid(user.ulid()),
+            to_uuid(server.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let version = version(row.version)?;
+        let plain = self
+            .sealer
+            .open(
+                OrgId::new(from_uuid(row.org_id)),
+                &variables_aad(user, server, version),
+                &UserSealed {
+                    ciphertext: row.ciphertext,
+                    dek_wrapped: row.dek_wrapped,
+                },
+            )
+            .await
+            .map_err(seal_failure)?;
+        let values: BTreeMap<String, String> =
+            serde_json::from_slice(&plain).map_err(|_| UserCredentialError::Unreadable)?;
+        Ok(Some(StoredUserVariables {
+            values: values
+                .into_iter()
+                .map(|(name, value)| (name, SecretValue::new(value)))
+                .collect(),
+            version,
+        }))
+    }
+
+    async fn put(
+        &self,
+        user: UserId,
+        org: OrgId,
+        server: McpServerId,
+        values: &Resolved,
+    ) -> Result<u64, UserCredentialError> {
+        for _ in 0..MAX_PUT_ATTEMPTS {
+            let expected = self.current_version(user, server).await?;
+            if expected == 0 {
+                if self.insert_first(user, org, server, values).await? {
+                    return Ok(1);
+                }
+                continue;
+            }
+            if let Some(next) = self
+                .update_if_version(user, org, server, values, expected)
+                .await?
+            {
+                return Ok(next);
+            }
+        }
+        Err(db("variables row kept changing under concurrent writers"))
+    }
+
+    async fn delete(&self, user: UserId, server: McpServerId) -> Result<bool, UserCredentialError> {
+        let deleted = sqlx::query!(
+            "DELETE FROM mcp_user_variables WHERE user_id = $1 AND server_id = $2",
+            to_uuid(user.ulid()),
+            to_uuid(server.ulid())
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(deleted.rows_affected() > 0)
     }
 }

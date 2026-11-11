@@ -17,6 +17,7 @@ mod jobs_p3;
 mod kek_rotation;
 mod keys;
 mod license;
+mod mcp;
 mod models;
 mod p4_ports;
 pub(crate) mod passthrough;
