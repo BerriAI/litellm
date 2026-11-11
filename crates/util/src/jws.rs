@@ -10,13 +10,16 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rsa::BigUint;
 use rsa::RsaPublicKey;
+use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1v15;
+use rsa::pkcs8::DecodePrivateKey;
 use rsa::pss;
 use rsa::signature::{SignatureEncoding, Signer, Verifier};
 use rsa::traits::PublicKeyParts;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Sha256, Sha384, Sha512};
+use zeroize::Zeroizing;
 
 pub const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const MIN_RSA_BITS: usize = 2048;
@@ -363,6 +366,39 @@ impl SigningKey {
             SigningKey::Rsa(_) => Algorithm::Rs256,
         }
     }
+
+    /// Parses an unencrypted PEM private key: PKCS#8 of any family, SEC1 `EC PRIVATE KEY` (P-256)
+    /// or PKCS#1 `RSA PRIVATE KEY`. `None` for anything else, including public keys.
+    pub fn from_pem(pem: &str) -> Option<SigningKey> {
+        let (label, der) = pem_rfc7468::decode_vec(pem.trim().as_bytes()).ok()?;
+        let der = Zeroizing::new(der);
+        match label {
+            "PRIVATE KEY" => from_pkcs8(&der),
+            "EC PRIVATE KEY" => p256::SecretKey::from_sec1_der(&der)
+                .ok()
+                .map(|secret| SigningKey::P256(secret.into())),
+            "RSA PRIVATE KEY" => rsa::RsaPrivateKey::from_pkcs1_der(&der)
+                .ok()
+                .map(SigningKey::Rsa),
+            _ => None,
+        }
+    }
+}
+
+fn from_pkcs8(der: &[u8]) -> Option<SigningKey> {
+    ed25519_dalek::SigningKey::from_pkcs8_der(der)
+        .ok()
+        .map(SigningKey::Ed25519)
+        .or_else(|| {
+            p256::ecdsa::SigningKey::from_pkcs8_der(der)
+                .ok()
+                .map(SigningKey::P256)
+        })
+        .or_else(|| {
+            rsa::RsaPrivateKey::from_pkcs8_der(der)
+                .ok()
+                .map(SigningKey::Rsa)
+        })
 }
 
 /// Why a token could not be signed.

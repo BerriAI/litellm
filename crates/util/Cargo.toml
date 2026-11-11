@@ -20,6 +20,7 @@ rsa.workspace = true
 p256.workspace = true
 p384.workspace = true
 ed25519-dalek.workspace = true
+pem-rfc7468.workspace = true
 veil.workspace = true
 zeroize.workspace = true
 fancy-regex.workspace = true

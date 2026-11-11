@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use futures_util::future::join_all;
 use jiff::Timestamp;
+use litellm_app::UlidGen;
 use litellm_app::secrets::OrgSealer;
 use litellm_domain::ids::OrgId;
 use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
@@ -19,9 +20,9 @@ use litellm_domain::mcp::server::{
 };
 use litellm_infra_http::{Egress, HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_mcp::oauth::{
-    ClientAuthError, ClientCreds, Corroboration, DiscoveryError, OAuthHttp, OAuthHttpError,
-    OAuthLimits, Purpose, TokenConfig, TokenError, TokenForm, TokenSource, apply, discover,
-    protected_resource_servers,
+    Assertion, ClientAuthError, ClientCreds, Corroboration, DiscoveryError, OAuthHttp,
+    OAuthHttpError, OAuthLimits, Purpose, TokenConfig, TokenError, TokenForm, TokenSource, apply,
+    discover, protected_resource_servers,
 };
 use litellm_infra_redis::{KeySpace, RedisClient, RedisFlowStore, RedisTokenLock};
 use litellm_infra_secrets::KeyRing;
@@ -34,9 +35,11 @@ use litellm_test_suite::keycloak::{KeycloakAdmin, OidcClientSpec};
 use litellm_test_suite::oauth_fixture::{FakeOAuthConfig, FakeOAuthServer};
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::spans::set_thread_default;
+use litellm_util::jws::{Jws, KeySet, SigningKey, unverified_payload};
 use litellm_util::secret::SecretValue;
 use rand::RngCore;
 use rand::rngs::OsRng;
+use rsa::traits::PublicKeyParts;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tracing_subscriber::fmt::MakeWriter;
@@ -82,11 +85,22 @@ fn token_config() -> TokenConfig {
     }
 }
 
+fn apply_test(
+    method: ClientAuthMethod,
+    creds: &ClientCreds,
+    form: &mut TokenForm,
+) -> Result<http::HeaderMap, ClientAuthError> {
+    let audience = Url::parse("https://idp.example/token").unwrap();
+    let assertion = Assertion {
+        audience: &audience,
+        now: Timestamp::from_second(1_800_000_000).unwrap(),
+        jti: "jti-1",
+    };
+    apply(method, creds, &assertion, form)
+}
+
 fn creds() -> ClientCreds {
-    ClientCreds {
-        client_id: CLIENT_ID.to_owned(),
-        secret: Some(SecretValue::new(CLIENT_SECRET)),
-    }
+    ClientCreds::new(CLIENT_ID.to_owned(), Some(SecretValue::new(CLIENT_SECRET)))
 }
 
 fn server(
@@ -269,6 +283,7 @@ impl Rig {
             self.sealer().await,
             lock,
             self.clock.clone(),
+            Arc::new(UlidGen),
             token_config(),
         )
     }
@@ -549,7 +564,7 @@ async fn all_oauth_outbound_calls_pass_url_policy() {
 #[test]
 fn client_auth_methods_build_expected_requests() {
     let mut form = TokenForm::new();
-    let headers = apply(ClientAuthMethod::ClientSecretBasic, &creds(), &mut form).unwrap();
+    let headers = apply_test(ClientAuthMethod::ClientSecretBasic, &creds(), &mut form).unwrap();
     let presented = headers.get("authorization").unwrap().to_str().unwrap();
     let decoded = STANDARD
         .decode(presented.strip_prefix("Basic ").unwrap())
@@ -561,7 +576,7 @@ fn client_auth_methods_build_expected_requests() {
     assert_eq!(form.names().count(), 0);
 
     let mut form = TokenForm::new();
-    let headers = apply(ClientAuthMethod::ClientSecretPost, &creds(), &mut form).unwrap();
+    let headers = apply_test(ClientAuthMethod::ClientSecretPost, &creds(), &mut form).unwrap();
     assert!(headers.is_empty());
     assert_eq!(
         form.names().collect::<Vec<_>>(),
@@ -569,31 +584,28 @@ fn client_auth_methods_build_expected_requests() {
     );
 
     let mut form = TokenForm::new();
-    let headers = apply(ClientAuthMethod::None, &creds(), &mut form).unwrap();
+    let headers = apply_test(ClientAuthMethod::None, &creds(), &mut form).unwrap();
     assert!(headers.is_empty());
     assert_eq!(form.names().collect::<Vec<_>>(), ["client_id"]);
 
-    let no_secret = ClientCreds {
-        client_id: CLIENT_ID.to_owned(),
-        secret: None,
-    };
+    let no_secret = ClientCreds::new(CLIENT_ID.to_owned(), None);
     for method in [
         ClientAuthMethod::ClientSecretBasic,
         ClientAuthMethod::ClientSecretPost,
     ] {
         assert_eq!(
-            apply(method, &no_secret, &mut TokenForm::new()).unwrap_err(),
+            apply_test(method, &no_secret, &mut TokenForm::new()).unwrap_err(),
             ClientAuthError::MissingSecret
         );
     }
     assert_eq!(
-        apply(
+        apply_test(
             ClientAuthMethod::PrivateKeyJwt,
             &creds(),
             &mut TokenForm::new()
         )
         .unwrap_err(),
-        ClientAuthError::Unsupported
+        ClientAuthError::MissingKey
     );
 }
 
@@ -644,10 +656,7 @@ async fn each_client_auth_method_authenticates_against_the_server() {
 
 fn creds_for(method: ClientAuthMethod) -> ClientCreds {
     match method {
-        ClientAuthMethod::None => ClientCreds {
-            client_id: CLIENT_ID.to_owned(),
-            secret: None,
-        },
+        ClientAuthMethod::None => ClientCreds::new(CLIENT_ID.to_owned(), None),
         _ => creds(),
     }
 }
@@ -1027,10 +1036,7 @@ async fn refusals_are_classified_without_echoing_the_server() {
         TokenError::Rejected { error: None }
     );
     fake.configure(|c| c.token_error = None);
-    let wrong = ClientCreds {
-        client_id: CLIENT_ID.to_owned(),
-        secret: Some(SecretValue::new("wrong")),
-    };
+    let wrong = ClientCreds::new(CLIENT_ID.to_owned(), Some(SecretValue::new("wrong")));
     assert_eq!(
         source.token(&srv, &wrong).await.unwrap_err(),
         TokenError::Rejected {
@@ -1100,7 +1106,7 @@ async fn debug_and_logs_carry_no_token_material() {
     let failure = source.token(&srv, &creds()).await.unwrap_err();
 
     let mut form = TokenForm::new();
-    apply(ClientAuthMethod::ClientSecretPost, &creds(), &mut form).unwrap();
+    apply_test(ClientAuthMethod::ClientSecretPost, &creds(), &mut form).unwrap();
     let rendered = [
         format!("{token:?}"),
         format!("{failure:?} {failure}"),
@@ -1149,10 +1155,7 @@ async fn keycloak_client_credentials_roundtrip() {
         &metadata.token_endpoint,
         ClientAuthMethod::ClientSecretBasic,
     );
-    let creds = ClientCreds {
-        client_id: client.client_id.clone(),
-        secret: client.secret.clone(),
-    };
+    let creds = ClientCreds::new(client.client_id.clone(), client.secret.clone());
     let source = rig.source().await;
     let first = source.token(&srv, &creds).await.unwrap();
     assert!(!first.value.expose().is_empty());
@@ -1186,6 +1189,10 @@ async fn token_is_never_served_past_its_expiry() {
         source.token(&srv, &creds()).await.unwrap().value.expose(),
         "fake-access-token-2"
     );
+    fake.configure(|c| c.expires_in = json!(1));
+    let mut one_second = srv.clone();
+    one_second.name = "one-second".to_owned();
+    assert!(source.token(&one_second, &creds()).await.is_ok());
 }
 
 #[tokio::test]
@@ -1249,10 +1256,10 @@ async fn cache_is_keyed_by_client_and_request_parameters() {
         );
     }
 
-    let other_client = ClientCreds {
-        client_id: "another-client".to_owned(),
-        secret: Some(SecretValue::new(CLIENT_SECRET)),
-    };
+    let other_client = ClientCreds::new(
+        "another-client".to_owned(),
+        Some(SecretValue::new(CLIENT_SECRET)),
+    );
     assert_eq!(
         source.token(&base, &other_client).await.unwrap_err(),
         TokenError::Rejected {
@@ -1334,4 +1341,227 @@ async fn oversized_or_slow_token_responses_are_refused_and_not_stored() {
         TokenError::Timeout
     );
     assert!(rig.stored_keys().await.is_empty());
+}
+
+fn b64(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn key_families() -> Vec<(&'static str, Arc<SigningKey>)> {
+    vec![
+        (
+            "EdDSA",
+            Arc::new(SigningKey::Ed25519(ed25519_dalek::SigningKey::from_bytes(
+                &[7; 32],
+            ))),
+        ),
+        (
+            "ES256",
+            Arc::new(SigningKey::P256(
+                p256::ecdsa::SigningKey::from_bytes(&[9; 32].into()).unwrap(),
+            )),
+        ),
+        (
+            "RS256",
+            Arc::new(SigningKey::Rsa(
+                rsa::RsaPrivateKey::new(&mut OsRng, 2048).unwrap(),
+            )),
+        ),
+    ]
+}
+
+fn jwks_of(key: &SigningKey, kid: &str) -> String {
+    let jwk = match key {
+        SigningKey::Ed25519(k) => json!({
+            "kty": "OKP", "crv": "Ed25519", "kid": kid,
+            "x": b64(k.verifying_key().as_bytes()),
+        }),
+        SigningKey::P256(k) => {
+            let point = k.verifying_key().to_encoded_point(false);
+            json!({
+                "kty": "EC", "crv": "P-256", "kid": kid,
+                "x": b64(point.x().unwrap()), "y": b64(point.y().unwrap()),
+            })
+        }
+        SigningKey::Rsa(k) => json!({
+            "kty": "RSA", "kid": kid,
+            "n": b64(&k.n().to_bytes_be()), "e": b64(&k.e().to_bytes_be()),
+        }),
+    };
+    json!({ "keys": [jwk] }).to_string()
+}
+
+async fn jwt_fake(jwks: String) -> FakeOAuthServer {
+    FakeOAuthServer::start(FakeOAuthConfig {
+        client_secret: None,
+        client_jwks: Some(jwks),
+        ..FakeOAuthConfig::default()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn private_key_jwt_assertion_has_required_claims_and_verifies_for_every_key_family() {
+    for (alg, key) in key_families() {
+        let jwks = jwks_of(&key, "key-1");
+        let fake = jwt_fake(jwks.clone()).await;
+        let rig = Rig::new("oauth_pkjwt_claims").await;
+        let srv = server(
+            None,
+            "alpha",
+            &fake.token_url().unwrap(),
+            ClientAuthMethod::PrivateKeyJwt,
+        );
+        let creds =
+            ClientCreds::with_signing_key(CLIENT_ID.to_owned(), key, Some("key-1".to_owned()));
+        let issued_at = rig.clock.now().as_second();
+        rig.source().await.token(&srv, &creds).await.unwrap();
+
+        let sent = &fake.requests()[0];
+        assert_eq!(
+            sent.field("client_assertion_type"),
+            Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+        );
+        assert_eq!(sent.field("client_secret"), None, "{alg}");
+        assert_eq!(sent.authorization, None, "{alg}");
+        let assertion = sent.field("client_assertion").unwrap();
+        let jws = Jws::parse(assertion).unwrap();
+        let claims = unverified_payload(assertion).unwrap();
+        let text = |name: &str| claims.get(name).and_then(|v| v.as_str()).map(str::to_owned);
+        let verified = jws.verify(&KeySet::parse(jwks.as_bytes()).unwrap()).is_ok();
+        let wrong: Vec<&str> = [
+            ("alg", jws.alg.name() == alg),
+            ("kid", jws.kid.as_deref() == Some("key-1")),
+            ("signature", verified),
+            ("iss", text("iss").as_deref() == Some(CLIENT_ID)),
+            ("sub", text("sub").as_deref() == Some(CLIENT_ID)),
+            (
+                "aud",
+                text("aud") == Some(fake.token_url().unwrap().to_string()),
+            ),
+            ("jti", text("jti").is_some_and(|jti| !jti.is_empty())),
+            ("iat", claims["iat"].as_i64() == Some(issued_at)),
+            ("exp", claims["exp"].as_i64() == Some(issued_at + 60)),
+        ]
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(name, _)| name)
+        .collect();
+        assert!(wrong.is_empty(), "{alg}: {wrong:?}");
+    }
+}
+
+#[tokio::test]
+async fn private_key_jwt_jti_is_unique_per_request() {
+    let (_, key) = key_families().remove(0);
+    let fake = jwt_fake(jwks_of(&key, "key-1")).await;
+    let rig = Rig::new("oauth_pkjwt_jti").await;
+    let srv = server(
+        None,
+        "alpha",
+        &fake.token_url().unwrap(),
+        ClientAuthMethod::PrivateKeyJwt,
+    );
+    let creds = ClientCreds::with_signing_key(CLIENT_ID.to_owned(), key, None);
+    let source = rig.source().await;
+    source.token(&srv, &creds).await.unwrap();
+    rig.clock.advance(Duration::from_secs(3541));
+    source.token(&srv, &creds).await.unwrap();
+
+    let jtis: Vec<_> = fake
+        .requests()
+        .iter()
+        .map(|r| {
+            unverified_payload(r.field("client_assertion").unwrap()).unwrap()["jti"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(jtis.len(), 2);
+    assert_ne!(jtis[0], jtis[1]);
+}
+
+#[tokio::test]
+async fn private_key_jwt_without_or_with_a_foreign_key_is_refused() {
+    let mut families = key_families();
+    let (_, trusted) = families.remove(0);
+    let (_, foreign) = families.remove(0);
+    let fake = jwt_fake(jwks_of(&trusted, "key-1")).await;
+    let rig = Rig::new("oauth_pkjwt_refused").await;
+    let srv = server(
+        None,
+        "alpha",
+        &fake.token_url().unwrap(),
+        ClientAuthMethod::PrivateKeyJwt,
+    );
+    let source = rig.source().await;
+    assert_eq!(
+        source.token(&srv, &creds()).await.unwrap_err(),
+        TokenError::ClientAuth(ClientAuthError::MissingKey)
+    );
+    assert_eq!(fake.token_requests(), 0);
+    let forged = ClientCreds::with_signing_key(CLIENT_ID.to_owned(), foreign, None);
+    assert_eq!(
+        source.token(&srv, &forged).await.unwrap_err(),
+        TokenError::Rejected {
+            error: Some("invalid_client".to_owned())
+        }
+    );
+}
+
+#[tokio::test]
+async fn private_key_never_in_logs_spans_or_debug() {
+    use ed25519_dalek::pkcs8::EncodePrivateKey;
+    use rsa::pkcs8::LineEnding;
+
+    let logs = LogBuf::default();
+    let _guard = set_thread_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish(),
+    );
+    let seed = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
+    let pem = seed.to_pkcs8_pem(LineEnding::LF).unwrap();
+    let pem_body = pem.lines().nth(1).unwrap().to_owned();
+    let key = Arc::new(SigningKey::from_pem(&pem).unwrap());
+    let fake = jwt_fake(jwks_of(&key, "key-1")).await;
+    let rig = Rig::new("oauth_pkjwt_no_material").await;
+    let srv = server(
+        Some(OrgId::new(Ulid::new())),
+        "alpha",
+        &fake.token_url().unwrap(),
+        ClientAuthMethod::PrivateKeyJwt,
+    );
+    let creds = ClientCreds::with_signing_key(
+        CLIENT_ID.to_owned(),
+        Arc::clone(&key),
+        Some("key-1".to_owned()),
+    );
+    let source = rig.source().await;
+    source.token(&srv, &creds).await.unwrap();
+    fake.configure(|c| c.token_error = Some("invalid_grant".to_owned()));
+    rig.clock.advance(Duration::from_secs(4000));
+    let failure = source.token(&srv, &creds).await.unwrap_err();
+
+    let assertion = fake.requests()[0]
+        .field("client_assertion")
+        .unwrap()
+        .to_owned();
+    let rendered = [
+        format!("{creds:?}"),
+        format!("{key:?}"),
+        format!("{failure:?} {failure}"),
+        logs.0
+            .lock()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default(),
+    ]
+    .join("\n");
+    for secret in [pem_body.as_str(), assertion.as_str(), FIRST_TOKEN] {
+        assert!(!rendered.contains(secret), "{secret} leaked");
+    }
 }

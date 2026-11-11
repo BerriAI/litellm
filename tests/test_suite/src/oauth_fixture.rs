@@ -2,10 +2,11 @@
 //! a provider business response). It serves RFC 8414 and RFC 9728 metadata and a `/token`
 //! endpoint for `client_credentials`, and can be told to misbehave.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -15,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use litellm_util::jws::{Jws, KeySet, unverified_payload};
 use serde_json::{Map, Value, json};
 use url::Url;
 
@@ -24,6 +26,7 @@ use crate::SupportError;
 pub struct FakeOAuthConfig {
     pub client_id: String,
     pub client_secret: Option<String>,
+    pub client_jwks: Option<String>,
     pub expires_in: Value,
     pub token_type: String,
     pub access_token: Option<String>,
@@ -39,6 +42,7 @@ impl Default for FakeOAuthConfig {
         FakeOAuthConfig {
             client_id: "gateway-client".to_owned(),
             client_secret: Some("s3cret/with+specials".to_owned()),
+            client_jwks: None,
             expires_in: json!(3600),
             token_type: "Bearer".to_owned(),
             access_token: None,
@@ -70,6 +74,7 @@ struct Shared {
     base: String,
     config: Mutex<FakeOAuthConfig>,
     requests: Mutex<Vec<RecordedTokenRequest>>,
+    jtis: Mutex<HashSet<String>>,
     metadata_hits: AtomicUsize,
     issued: AtomicUsize,
     in_flight: AtomicUsize,
@@ -106,6 +111,7 @@ impl FakeOAuthServer {
             base: format!("http://{addr}"),
             config: Mutex::new(config),
             requests: Mutex::new(Vec::new()),
+            jtis: Mutex::new(HashSet::new()),
             metadata_hits: AtomicUsize::new(0),
             issued: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
@@ -242,6 +248,44 @@ fn authenticated(config: &FakeOAuthConfig, headers: &HeaderMap, form: &[(String,
     id.as_deref() == Some(config.client_id.as_str()) && secret == config.client_secret
 }
 
+const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+
+fn assertion_authenticated(
+    shared: &Shared,
+    config: &FakeOAuthConfig,
+    form: &[(String, String)],
+) -> bool {
+    let field = |name: &str| {
+        form.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let (Some(jwks), Some(token)) = (&config.client_jwks, field("client_assertion")) else {
+        return false;
+    };
+    let signed = field("client_assertion_type") == Some(ASSERTION_TYPE)
+        && KeySet::parse(jwks.as_bytes())
+            .zip(Jws::parse(token).ok())
+            .is_some_and(|(keys, jws)| jws.verify(&keys).is_ok());
+    let Some(claims) = unverified_payload(token).filter(|_| signed) else {
+        return false;
+    };
+    let text = |name: &str| claims.get(name).and_then(Value::as_str);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    let audience = format!("{}/token", shared.base);
+    let current = claims
+        .get("exp")
+        .and_then(Value::as_i64)
+        .is_some_and(|exp| exp > now);
+    text("iss") == Some(config.client_id.as_str())
+        && text("sub") == Some(config.client_id.as_str())
+        && text("aud") == Some(audience.as_str())
+        && current
+        && text("jti").is_some_and(|jti| locked(&shared.jtis).insert(jti.to_owned()))
+}
+
 async fn token(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
     let form: Vec<(String, String)> = url::form_urlencoded::parse(&body)
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
@@ -261,7 +305,12 @@ async fn token(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byte
     if let Some(error) = &config.token_error {
         return error_response(StatusCode::BAD_REQUEST, error);
     }
-    if !authenticated(&config, &headers, &form) {
+    let accepted = if config.client_jwks.is_some() {
+        assertion_authenticated(&shared, &config, &form)
+    } else {
+        authenticated(&config, &headers, &form)
+    };
+    if !accepted {
         return error_response(StatusCode::UNAUTHORIZED, "invalid_client");
     }
     let grant = form
