@@ -14,7 +14,7 @@ use litellm_infra_providers_compat::spec::{
 use litellm_infra_providers_compat::validate::{validate, validate_services};
 use litellm_ports::media::MediaBody;
 use litellm_ports::provider::{
-    CostBoundProvider, FrozenBody, FrozenRequest, Protocol, Provider, ProviderPorts,
+    CostBoundProvider, FrozenBody, FrozenRequest, PriceLookup, Protocol, Provider, ProviderPorts,
 };
 use litellm_protocol::rerank;
 use serde_json::json;
@@ -98,6 +98,11 @@ fn deps() -> CompatDeps {
 
 pub(crate) fn adapter(text: &str) -> CompatAdapter {
     CompatAdapter::new(deps(), Arc::new(check(text).unwrap())).unwrap()
+}
+
+pub(crate) fn adapter_priced(text: &str, prices: Arc<dyn PriceLookup>) -> CompatAdapter {
+    let deps = CompatDeps { prices, ..deps() };
+    CompatAdapter::new(deps, Arc::new(check(text).unwrap())).unwrap()
 }
 
 pub(super) fn adapter_of(spec: ValidatedSpec) -> CompatAdapter {
