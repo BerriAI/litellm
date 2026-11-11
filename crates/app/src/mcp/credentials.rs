@@ -5,17 +5,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use litellm_domain::ids::{McpServerId, UserId};
-use litellm_domain::mcp::auth::UpstreamAuth;
+use futures_util::future::BoxFuture;
+use litellm_domain::ids::{IdentityProviderId, McpServerId, UserId};
+use litellm_domain::license::feature::FeatureId;
+use litellm_domain::mcp::auth::{SubjectSource, UpstreamAuth};
+use litellm_domain::mcp::server::McpServerDef;
 use litellm_domain::mcp::variable::{McpVariable, Resolved, VarScope, merge};
+use litellm_ports::clock::Clock;
 use litellm_ports::mcp::{
-    CredentialInvalidation, CredentialUser, NewUserCredential, StoredUserVariables,
-    UpstreamCredentialStore, UserCredentialError, UserCredentialKind, UserOAuth, UserOAuthError,
-    UserVariableStore,
+    AssertionRenewer, CredentialInvalidation, CredentialUser, CredentialUsers, IdJagDirectory,
+    LoginCapture, LoginCaptureSink, NewUserCredential, RenewError, SsoAssertion, SsoAssertionStore,
+    StoredSsoAssertion, StoredUserVariables, SubjectToken, TOKEN_TYPE_ID_TOKEN,
+    TOKEN_TYPE_REFRESH_TOKEN, TokenLock, UpstreamCredentialStore, UserCredentialError,
+    UserCredentialKind, UserOAuth, UserOAuthError, UserVariableStore,
 };
 use litellm_util::secret::SecretValue;
 use moka::future::Cache;
 use url::Url;
+
+use crate::license::{RuntimeDecision, RuntimeGate};
 
 const MAX_BYOK_KEY_LEN: usize = 8192;
 
@@ -75,9 +83,16 @@ pub struct ServerCredentials<'a> {
 #[derive(Debug)]
 pub enum TokenOutcome {
     Token(SecretValue),
-    NeedsAuthorization { url: Url },
-    NeedsVariables { names: Vec<String>, setup_url: Url },
-    NeedsByok { setup_url: Url },
+    NeedsAuthorization {
+        url: Url,
+    },
+    NeedsVariables {
+        names: Vec<String>,
+        setup_url: Url,
+    },
+    NeedsByok {
+        setup_url: Url,
+    },
     /// The server has no per-user credential and every variable it needs is set.
     NoUserCredential,
 }
@@ -183,9 +198,7 @@ where
         }
         match server.auth {
             UpstreamAuth::Byok { .. } => self.byok_token(user, server.id).await,
-            UpstreamAuth::Oauth2AuthorizationCode { .. } => {
-                self.oauth_token(user, server.id).await
-            }
+            UpstreamAuth::Oauth2AuthorizationCode { .. } => self.oauth_token(user, server.id).await,
             _ => Ok(TokenOutcome::NoUserCredential),
         }
     }
@@ -394,5 +407,362 @@ where
             Err(UserOAuthError::IdentityUnverified) => Err(CredError::IdentityUnverified),
             Err(UserOAuthError::Unavailable) => Err(CredError::Unavailable),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AssertionConfig {
+    pub renew_lead: Duration,
+    pub lock_ttl: Duration,
+    pub lock_poll: Duration,
+    pub wait: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AssertionError {
+    #[error("no usable login assertion is stored for the user")]
+    Missing,
+    #[error("the assertion store or the identity provider is unavailable")]
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreOutcome {
+    Stored,
+    NoIdJagServer,
+}
+
+fn assertion_store_failure(error: UserCredentialError) -> AssertionError {
+    match error {
+        UserCredentialError::Unreadable => AssertionError::Missing,
+        UserCredentialError::Db(_) => AssertionError::Unavailable,
+    }
+}
+
+/// Login assertions of users, kept only while an ID-JAG server could use them and renewed with the
+/// IdP refresh token shortly before the id token expires. Only the user an assertion was issued
+/// to can read it: rows are addressed by (user, identity provider).
+pub struct SsoAssertions<S, R, L, D> {
+    store: S,
+    renewer: R,
+    lock: L,
+    directory: D,
+    clock: Arc<dyn Clock>,
+    cfg: AssertionConfig,
+}
+
+impl<S, R, L, D> SsoAssertions<S, R, L, D>
+where
+    S: SsoAssertionStore,
+    R: AssertionRenewer,
+    L: TokenLock,
+    D: IdJagDirectory,
+{
+    pub fn new(
+        store: S,
+        renewer: R,
+        lock: L,
+        directory: D,
+        clock: Arc<dyn Clock>,
+        cfg: AssertionConfig,
+    ) -> SsoAssertions<S, R, L, D> {
+        SsoAssertions {
+            store,
+            renewer,
+            lock,
+            directory,
+            clock,
+            cfg,
+        }
+    }
+
+    pub async fn store(
+        &self,
+        user: &CredentialUser,
+        idp: IdentityProviderId,
+        assertion: SsoAssertion,
+    ) -> Result<StoreOutcome, AssertionError> {
+        if !self.directory.exists_for(user.org) {
+            return Ok(StoreOutcome::NoIdJagServer);
+        }
+        self.store
+            .put(&StoredSsoAssertion {
+                user: user.id,
+                org: user.org,
+                idp,
+                assertion,
+            })
+            .await
+            .map_err(assertion_store_failure)?;
+        Ok(StoreOutcome::Stored)
+    }
+
+    pub async fn get(
+        &self,
+        user: UserId,
+        idp: IdentityProviderId,
+    ) -> Result<SsoAssertion, AssertionError> {
+        let name = format!("sso:{user}:{idp}");
+        let deadline = tokio::time::Instant::now() + self.cfg.wait;
+        loop {
+            let stored = self.read(user, idp).await?;
+            if self.is_fresh(&stored.assertion) {
+                return Ok(stored.assertion);
+            }
+            let Some(refresh) = stored.assertion.refresh_token.clone() else {
+                return self.still_valid(stored.assertion);
+            };
+            match self.lock.try_acquire(&name, self.cfg.lock_ttl).await {
+                Err(_) => return Err(AssertionError::Unavailable),
+                Ok(Some(holder)) => {
+                    let outcome = self.renew_locked(user, idp, &refresh).await;
+                    if self.lock.release(&name, &holder).await.is_err() {
+                        tracing::warn!(
+                            "assertion renewal lock could not be released, it expires on its own"
+                        );
+                    }
+                    return outcome;
+                }
+                Ok(None) if tokio::time::Instant::now() >= deadline => {
+                    return Err(AssertionError::Unavailable);
+                }
+                Ok(None) => tokio::time::sleep(self.cfg.lock_poll).await,
+            }
+        }
+    }
+
+    async fn read(
+        &self,
+        user: UserId,
+        idp: IdentityProviderId,
+    ) -> Result<StoredSsoAssertion, AssertionError> {
+        self.store
+            .get(user, idp)
+            .await
+            .map_err(assertion_store_failure)?
+            .ok_or(AssertionError::Missing)
+    }
+
+    fn is_fresh(&self, assertion: &SsoAssertion) -> bool {
+        let lead = jiff::SignedDuration::try_from(self.cfg.renew_lead).unwrap_or_default();
+        assertion
+            .expires_at
+            .checked_sub(lead)
+            .is_ok_and(|renew_at| renew_at > self.clock.now())
+    }
+
+    fn still_valid(&self, assertion: SsoAssertion) -> Result<SsoAssertion, AssertionError> {
+        if assertion.expires_at > self.clock.now() {
+            Ok(assertion)
+        } else {
+            Err(AssertionError::Missing)
+        }
+    }
+
+    async fn renew_locked(
+        &self,
+        user: UserId,
+        idp: IdentityProviderId,
+        refresh: &SecretValue,
+    ) -> Result<SsoAssertion, AssertionError> {
+        let current = self.read(user, idp).await?;
+        if self.is_fresh(&current.assertion) {
+            return Ok(current.assertion);
+        }
+        match self.renewer.renew(idp, refresh).await {
+            Ok(mut renewed) => {
+                renewed.refresh_token = renewed
+                    .refresh_token
+                    .or_else(|| current.assertion.refresh_token.clone());
+                self.store
+                    .put(&StoredSsoAssertion {
+                        assertion: renewed.clone(),
+                        ..current
+                    })
+                    .await
+                    .map_err(assertion_store_failure)?;
+                Ok(renewed)
+            }
+            Err(RenewError::Rejected) => {
+                self.store
+                    .delete(user, idp)
+                    .await
+                    .map_err(assertion_store_failure)?;
+                Err(AssertionError::Missing)
+            }
+            Err(RenewError::Unavailable) => self
+                .still_valid(current.assertion)
+                .map_err(|_| AssertionError::Unavailable),
+        }
+    }
+}
+
+/// Stores the IdP tokens of a completed login for the user who logged in. A failure is logged and
+/// never fails the login.
+pub struct LoginAssertionCapture<S, R, L, D, U> {
+    assertions: Arc<SsoAssertions<S, R, L, D>>,
+    users: U,
+}
+
+impl<S, R, L, D, U> LoginAssertionCapture<S, R, L, D, U> {
+    pub fn new(
+        assertions: Arc<SsoAssertions<S, R, L, D>>,
+        users: U,
+    ) -> LoginAssertionCapture<S, R, L, D, U> {
+        LoginAssertionCapture { assertions, users }
+    }
+}
+
+impl<S, R, L, D, U> LoginCaptureSink for LoginAssertionCapture<S, R, L, D, U>
+where
+    S: SsoAssertionStore + 'static,
+    R: AssertionRenewer + 'static,
+    L: TokenLock + 'static,
+    D: IdJagDirectory + 'static,
+    U: CredentialUsers + 'static,
+{
+    fn capture<'a>(&'a self, login: LoginCapture) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let user = match self.users.resolve(login.user).await {
+                Ok(Some(user)) => user,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "login assertion not kept: the user could not be resolved");
+                    return;
+                }
+            };
+            let assertion = SsoAssertion {
+                subject_token: login.tokens.id_token,
+                refresh_token: login.tokens.refresh_token,
+                expires_at: login.tokens.expires_at,
+            };
+            if let Err(error) = self
+                .assertions
+                .store(&user, login.provider, assertion)
+                .await
+            {
+                tracing::warn!(%error, "login assertion not kept");
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SubjectError {
+    #[error("the token exchange feature is not licensed")]
+    LicenseRequired,
+    #[error("there is no subject token to exchange")]
+    MissingSubject,
+    #[error("the assertion store or the identity provider is unavailable")]
+    Unavailable,
+    #[error("the server does not authenticate with a token exchange")]
+    NotExchange,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SubjectRequest<'a> {
+    pub server_id: McpServerId,
+    pub server: &'a McpServerDef,
+    pub user: UserId,
+    pub idp: Option<IdentityProviderId>,
+    pub downstream: Option<&'a SecretValue>,
+}
+
+/// Decides which subject token an upstream token exchange presents, after the license gate.
+pub struct SubjectService<G, S, R, L, D> {
+    gate: G,
+    assertions: Arc<SsoAssertions<S, R, L, D>>,
+}
+
+fn is_exchange(auth: &UpstreamAuth) -> bool {
+    matches!(
+        auth,
+        UpstreamAuth::Oauth2TokenExchange { .. } | UpstreamAuth::Oauth2IdJag { .. }
+    )
+}
+
+impl<G, S, R, L, D> SubjectService<G, S, R, L, D>
+where
+    G: RuntimeGate,
+    S: SsoAssertionStore,
+    R: AssertionRenewer,
+    L: TokenLock,
+    D: IdJagDirectory,
+{
+    pub fn new(
+        gate: G,
+        assertions: Arc<SsoAssertions<S, R, L, D>>,
+    ) -> SubjectService<G, S, R, L, D> {
+        SubjectService { gate, assertions }
+    }
+
+    /// Servers that do not exchange tokens are never affected by the license.
+    pub fn ensure_licensed(
+        &self,
+        server_id: McpServerId,
+        server: &McpServerDef,
+    ) -> Result<(), SubjectError> {
+        if !is_exchange(&server.auth) {
+            return Ok(());
+        }
+        let scope = format!("mcp_server:{server_id}");
+        match self.gate.runtime(FeatureId::McpIdpTokenExchange, &scope) {
+            RuntimeDecision::Allowed => Ok(()),
+            RuntimeDecision::Skip | RuntimeDecision::Block => Err(SubjectError::LicenseRequired),
+        }
+    }
+
+    pub async fn subject(
+        &self,
+        request: &SubjectRequest<'_>,
+    ) -> Result<SubjectToken, SubjectError> {
+        self.ensure_licensed(request.server_id, request.server)?;
+        match &request.server.auth {
+            UpstreamAuth::Oauth2TokenExchange {
+                subject_token_type, ..
+            } => match request.downstream {
+                Some(token) => Ok(subject_of(token.clone(), subject_token_type)),
+                None => self.stored_subject(request, false).await,
+            },
+            UpstreamAuth::Oauth2IdJag { subject_source, .. } => match subject_source {
+                SubjectSource::DownstreamToken => request
+                    .downstream
+                    .map(|token| subject_of(token.clone(), TOKEN_TYPE_ID_TOKEN))
+                    .ok_or(SubjectError::MissingSubject),
+                SubjectSource::StoredAssertion => self.stored_subject(request, false).await,
+                SubjectSource::RefreshToken => self.stored_subject(request, true).await,
+            },
+            _ => Err(SubjectError::NotExchange),
+        }
+    }
+
+    async fn stored_subject(
+        &self,
+        request: &SubjectRequest<'_>,
+        refresh: bool,
+    ) -> Result<SubjectToken, SubjectError> {
+        let idp = request.idp.ok_or(SubjectError::MissingSubject)?;
+        let assertion =
+            self.assertions
+                .get(request.user, idp)
+                .await
+                .map_err(|error| match error {
+                    AssertionError::Missing => SubjectError::MissingSubject,
+                    AssertionError::Unavailable => SubjectError::Unavailable,
+                })?;
+        if refresh {
+            return assertion
+                .refresh_token
+                .map(|token| subject_of(token, TOKEN_TYPE_REFRESH_TOKEN))
+                .ok_or(SubjectError::MissingSubject);
+        }
+        Ok(subject_of(assertion.subject_token, TOKEN_TYPE_ID_TOKEN))
+    }
+}
+
+fn subject_of(value: SecretValue, token_type: &str) -> SubjectToken {
+    SubjectToken {
+        value,
+        token_type: token_type.to_owned(),
     }
 }

@@ -21,16 +21,22 @@ mod authorization_code;
 mod client_auth;
 mod client_credentials;
 mod discovery;
+mod exchange;
+mod idjag;
+mod token_cache;
 
 pub use authorization_code::{
     AuthCodeConfig, AuthorizationCodeClient, AuthorizeUrl, ExchangeError, GatewayUser,
     InsufficientScope, Sources, UpstreamOAuth, UserToken,
 };
 pub use client_auth::{Assertion, ClientAuthError, ClientCreds, apply};
-pub use client_credentials::{TokenConfig, TokenError, TokenSource};
+pub use client_credentials::{TokenError, TokenSource};
 pub use discovery::{
     AsMetadata, Corroboration, DiscoveryError, discover, protected_resource_servers,
 };
+pub use exchange::{SubjectExchangeError, TokenExchangeClient};
+pub use idjag::{IdJagClient, user_token_flow_id};
+pub use token_cache::TokenConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {

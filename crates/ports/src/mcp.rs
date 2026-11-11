@@ -1,7 +1,7 @@
 //! MCP gateway contracts (design §8.10, plan P7 Task 7): the Redis-backed session store and event
 //! bus, upstream connectors and clients, per-user upstream credentials and the embedding index.
 //!
-//! Object safety: only [`UpstreamConnector`] and [`UpstreamClient`] return `BoxFuture`, because the
+//! Object safety: only [`UpstreamConnector`], [`UpstreamClient`] and [`LoginCaptureSink`] return `BoxFuture`, because the
 //! transport is chosen at run time and callers hold `Arc<dyn ..>`. Every other trait here uses
 //! `impl Future` and is used through generics, never through `&dyn`.
 
@@ -16,7 +16,7 @@ use std::time::Duration;
 use futures_util::Stream;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_domain::ids::{InstanceId, McpServerId, OrgId, TeamId, UserId};
+use litellm_domain::ids::{IdentityProviderId, InstanceId, McpServerId, OrgId, TeamId, UserId};
 use litellm_domain::mcp::ServerEvent;
 use litellm_domain::mcp::event_id::EventId;
 use litellm_domain::mcp::pin::ToolDef;
@@ -28,6 +28,8 @@ use litellm_domain::mcp::variable::Resolved;
 use litellm_util::secret::SecretValue;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+
+use crate::identity::IdpTokens;
 
 /// Why a session-store or event-bus operation failed. Never carries payloads or session ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -706,6 +708,106 @@ pub trait CredentialInvalidation: Send + Sync {
     ) -> impl Future<Output = Result<(), CredentialInvalidationError>> + Send;
 }
 
+pub const TOKEN_TYPE_ID_TOKEN: &str = "urn:ietf:params:oauth:token-type:id_token";
+pub const TOKEN_TYPE_REFRESH_TOKEN: &str = "urn:ietf:params:oauth:token-type:refresh_token";
+
+/// The identity token an upstream token exchange presents, with its RFC 8693 token type.
+#[derive(Clone)]
+pub struct SubjectToken {
+    pub value: SecretValue,
+    pub token_type: String,
+}
+
+impl fmt::Debug for SubjectToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubjectToken")
+            .field("token_type", &self.token_type)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the IdP issued at a user's login: the id token that serves as subject of exchanges, the
+/// refresh token that renews it, and the id token's expiry.
+#[derive(Debug, Clone)]
+pub struct SsoAssertion {
+    pub subject_token: SecretValue,
+    pub refresh_token: Option<SecretValue>,
+    pub expires_at: Timestamp,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredSsoAssertion {
+    pub user: UserId,
+    pub org: OrgId,
+    pub idp: IdentityProviderId,
+    pub assertion: SsoAssertion,
+}
+
+/// Login assertions sealed under the organization key, one row per (user, identity provider).
+pub trait SsoAssertionStore: Send + Sync {
+    fn get(
+        &self,
+        user: UserId,
+        idp: IdentityProviderId,
+    ) -> impl Future<Output = Result<Option<StoredSsoAssertion>, UserCredentialError>> + Send;
+
+    /// Inserts or replaces the row.
+    fn put(
+        &self,
+        stored: &StoredSsoAssertion,
+    ) -> impl Future<Output = Result<(), UserCredentialError>> + Send;
+
+    fn delete(
+        &self,
+        user: UserId,
+        idp: IdentityProviderId,
+    ) -> impl Future<Output = Result<bool, UserCredentialError>> + Send;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RenewError {
+    /// The IdP refused the refresh token: the user has to sign in again.
+    #[error("the identity provider refused the refresh token")]
+    Rejected,
+    #[error("the identity provider is unavailable")]
+    Unavailable,
+}
+
+/// Renews a login assertion with the IdP refresh token it was issued with.
+pub trait AssertionRenewer: Send + Sync {
+    fn renew(
+        &self,
+        idp: IdentityProviderId,
+        refresh_token: &SecretValue,
+    ) -> impl Future<Output = Result<SsoAssertion, RenewError>> + Send;
+}
+
+/// Whether any ID-JAG server is visible to an organization, which decides whether a login
+/// assertion is worth keeping.
+pub trait IdJagDirectory: Send + Sync {
+    fn exists_for(&self, org: OrgId) -> bool;
+}
+
+/// The gateway user behind a user id, with the organization the user's credentials belong to.
+pub trait CredentialUsers: Send + Sync {
+    fn resolve(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<Option<CredentialUser>, UserCredentialError>> + Send;
+}
+
+#[derive(Debug, Clone)]
+pub struct LoginCapture {
+    pub user: UserId,
+    pub provider: IdentityProviderId,
+    pub tokens: IdpTokens,
+}
+
+/// Told about every completed OIDC login. It cannot fail the login, so it reports nothing back.
+pub trait LoginCaptureSink: Send + Sync {
+    fn capture<'a>(&'a self, login: LoginCapture) -> BoxFuture<'a, ()>;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EmbeddingIndexError {
     #[error("embedding index unavailable")]
@@ -730,3 +832,4 @@ pub trait EmbeddingIndex: Send + Sync {
 
 const _: Option<&dyn UpstreamClient> = None;
 const _: Option<&dyn UpstreamConnector> = None;
+const _: Option<&dyn LoginCaptureSink> = None;

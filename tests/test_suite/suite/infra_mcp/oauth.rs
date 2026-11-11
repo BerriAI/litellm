@@ -15,8 +15,8 @@ use litellm_app::secrets::OrgSealer;
 use litellm_app::{OsSecretRng, UlidGen};
 use litellm_domain::ids::{McpServerId, OrgId, UserId};
 use litellm_domain::mcp::auth::{
-    BindingMode, CallerField, ClientAuthMethod, DcrMode, DiscoveryMode, IdentityBinding, TokenRule,
-    UpstreamAuth,
+    BindingMode, CallerField, ClientAuthMethod, DcrMode, DiscoveryMode, ExchangeProfile,
+    IdentityBinding, ResourceClient, SubjectSource, TokenRule, UpstreamAuth,
 };
 use litellm_domain::mcp::name::Prefix;
 use litellm_domain::mcp::server::{
@@ -25,9 +25,10 @@ use litellm_domain::mcp::server::{
 use litellm_infra_http::{Egress, HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_mcp::oauth::{
     Assertion, AuthCodeConfig, AuthorizationCodeClient, ClientAuthError, ClientCreds,
-    Corroboration, DiscoveryError, ExchangeError, GatewayUser, InsufficientScope, OAuthHttp,
-    OAuthHttpError, OAuthLimits, Purpose, Sources, TokenConfig, TokenError, TokenForm, TokenSource,
-    UpstreamOAuth, UserToken, apply, discover, protected_resource_servers,
+    Corroboration, DiscoveryError, ExchangeError, GatewayUser, IdJagClient, InsufficientScope,
+    OAuthHttp, OAuthHttpError, OAuthLimits, Purpose, Sources, SubjectExchangeError, TokenConfig,
+    TokenError, TokenExchangeClient, TokenForm, TokenSource, UpstreamOAuth, UserToken, apply,
+    discover, protected_resource_servers, user_token_flow_id,
 };
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::kek::PgKekStore;
@@ -39,8 +40,8 @@ use litellm_infra_redis::{KeySpace, RedisClient, RedisFlowStore, RedisTokenLock}
 use litellm_infra_secrets::KeyRing;
 use litellm_ports::clock::Clock;
 use litellm_ports::mcp::{
-    LockHolder, NewUserCredential, StoredUserCredential, TokenLock, TokenLockError,
-    UpstreamCredentialStore, UserCredentialKind,
+    LockHolder, NewUserCredential, StoredUserCredential, SubjectToken, TOKEN_TYPE_ID_TOKEN,
+    TokenLock, TokenLockError, UpstreamCredentialStore, UserCredentialKind,
 };
 use litellm_ports::secrets::{
     EnvelopeError, KekId, KekState, KekStore, OrgDekError, OrgDekRepo, RewrapPhase, SealedDek,
@@ -2795,4 +2796,637 @@ async fn keycloak_authorization_code_with_identity_binding() {
     }
     realm.delete().await.unwrap();
     env.close().await;
+}
+
+type Exchange = TokenExchangeClient<RedisFlowStore, Sealer, Lock>;
+type IdJag = IdJagClient<RedisFlowStore, Sealer, Lock>;
+
+impl Rig {
+    async fn exchange(&self) -> Exchange {
+        TokenExchangeClient::new(
+            http(loopback()),
+            self.flows(),
+            self.sealer().await,
+            Lock::Redis(self.lock()),
+            self.clock.clone(),
+            token_config(),
+        )
+    }
+
+    async fn idjag(&self) -> IdJag {
+        IdJagClient::new(
+            http(loopback()),
+            self.flows(),
+            self.sealer().await,
+            Lock::Redis(self.lock()),
+            self.clock.clone(),
+            Arc::new(UlidGen),
+            token_config(),
+        )
+    }
+}
+
+const RESOURCE_CLIENT_ID: &str = "resource-client";
+
+fn subject(value: &str) -> SubjectToken {
+    SubjectToken {
+        value: SecretValue::new(value),
+        token_type: TOKEN_TYPE_ID_TOKEN.to_owned(),
+    }
+}
+
+fn exchange_server(
+    owner_org: Option<OrgId>,
+    name: &str,
+    endpoint: &Url,
+    audience: &str,
+    profile: ExchangeProfile,
+) -> McpServerDef {
+    McpServerDef {
+        auth: UpstreamAuth::Oauth2TokenExchange {
+            endpoint: endpoint.clone(),
+            audience: audience.to_owned(),
+            subject_token_type: "urn:ietf:params:oauth:token-type:access_token".to_owned(),
+            profile,
+        },
+        ..server(
+            owner_org,
+            name,
+            endpoint,
+            ClientAuthMethod::ClientSecretBasic,
+        )
+    }
+}
+
+fn idjag_server(
+    owner_org: Option<OrgId>,
+    idp: &Url,
+    resource_as: &Url,
+    method: ClientAuthMethod,
+) -> McpServerDef {
+    McpServerDef {
+        auth: UpstreamAuth::Oauth2IdJag {
+            idp_token_endpoint: idp.clone(),
+            resource_token_endpoint: resource_as.clone(),
+            resource: "https://api.example.test".to_owned(),
+            audience: Some("https://as.example.test".to_owned()),
+            subject_source: SubjectSource::StoredAssertion,
+            resource_client: ResourceClient {
+                client_id: RESOURCE_CLIENT_ID.to_owned(),
+                token_endpoint_auth: method,
+            },
+        },
+        ..server(owner_org, "jag", idp, method)
+    }
+}
+
+async fn resource_as() -> FakeOAuthServer {
+    FakeOAuthServer::start(FakeOAuthConfig {
+        client_id: RESOURCE_CLIENT_ID.to_owned(),
+        ..FakeOAuthConfig::default()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn token_exchange_request_matches_rfc8693_form() {
+    let rig = Rig::new("oauth_exchange_form").await;
+    let fake = fake().await;
+    let url = fake.token_url().unwrap();
+    let srv = exchange_server(None, "alpha", &url, "api://mcp", ExchangeProfile::Rfc8693);
+    let client = rig.exchange().await;
+
+    let token = client
+        .token(&srv, &subject("idp-token-1"), Some(&creds()))
+        .await
+        .unwrap();
+    assert_eq!(token.value.expose(), FIRST_TOKEN);
+    let request = &fake.requests()[0];
+    assert_eq!(
+        request.field("grant_type"),
+        Some("urn:ietf:params:oauth:grant-type:token-exchange")
+    );
+    assert_eq!(request.field("subject_token"), Some("idp-token-1"));
+    assert_eq!(
+        request.field("subject_token_type"),
+        Some("urn:ietf:params:oauth:token-type:access_token")
+    );
+    assert_eq!(request.field("audience"), Some("api://mcp"));
+    assert_eq!(request.field("scope"), None);
+    assert_eq!(request.field("client_secret"), None);
+    let basic = format!(
+        "Basic {}",
+        STANDARD.encode(format!("{CLIENT_ID}:s3cret%2Fwith%2Bspecials"))
+    );
+    assert_eq!(request.authorization.as_deref(), Some(basic.as_str()));
+
+    fake.configure(|c| c.require_client_auth = false);
+    let public = ExchangeProfile::Rfc8693;
+    let bare = exchange_server(None, "bare", &url, "", public);
+    client
+        .token(&bare, &subject("idp-token-1"), None)
+        .await
+        .unwrap();
+    let request = &fake.requests()[1];
+    assert_eq!(request.authorization, None);
+    assert_eq!(request.field("client_id"), None);
+    assert_eq!(request.field("audience"), None);
+
+    let id_only = ClientCreds::new(CLIENT_ID.to_owned(), None);
+    let named = exchange_server(None, "named", &url, "api://mcp", public);
+    client
+        .token(&named, &subject("idp-token-1"), Some(&id_only))
+        .await
+        .unwrap();
+    let request = &fake.requests()[2];
+    assert_eq!(request.authorization, None);
+    assert_eq!(request.field("client_id"), Some(CLIENT_ID));
+}
+
+#[tokio::test]
+async fn entra_obo_profile_uses_jwt_bearer_on_behalf_of() {
+    let rig = Rig::new("oauth_exchange_obo").await;
+    let fake = fake().await;
+    let url = fake.token_url().unwrap();
+    let srv = exchange_server(
+        None,
+        "obo",
+        &url,
+        "api://app/.default",
+        ExchangeProfile::EntraObo,
+    );
+    let client = rig.exchange().await;
+    client
+        .token(&srv, &subject("caller-token"), Some(&creds()))
+        .await
+        .unwrap();
+    let request = &fake.requests()[0];
+    assert_eq!(
+        request.field("grant_type"),
+        Some("urn:ietf:params:oauth:grant-type:jwt-bearer")
+    );
+    assert_eq!(request.field("assertion"), Some("caller-token"));
+    assert_eq!(request.field("scope"), Some("api://app/.default"));
+    assert_eq!(request.field("requested_token_use"), Some("on_behalf_of"));
+    assert_eq!(request.field("subject_token"), None);
+    assert_eq!(request.field("audience"), None);
+
+    let no_scope = exchange_server(None, "noscope", &url, "", ExchangeProfile::EntraObo);
+    let refused = client
+        .token(&no_scope, &subject("caller-token"), Some(&creds()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused, SubjectExchangeError::Misconfigured { error: None });
+    assert_eq!(fake.token_requests(), 1);
+}
+
+#[tokio::test]
+async fn exchange_result_is_cached_per_server_and_subject_digest_until_expiry() {
+    let rig = Rig::new("oauth_exchange_cache").await;
+    let fake = fake().await;
+    let url = fake.token_url().unwrap();
+    let org = Some(OrgId::new(Ulid::new()));
+    let alpha = exchange_server(org, "alpha", &url, "api://mcp", ExchangeProfile::Rfc8693);
+    let beta = exchange_server(org, "beta", &url, "api://mcp", ExchangeProfile::Rfc8693);
+    let a = rig.exchange().await;
+
+    let first = a
+        .token(&alpha, &subject("s1"), Some(&creds()))
+        .await
+        .unwrap();
+    assert_eq!(first.value.expose(), FIRST_TOKEN);
+    a.token(&alpha, &subject("s1"), Some(&creds()))
+        .await
+        .unwrap();
+    assert_eq!(fake.token_requests(), 1);
+
+    let rotated = a
+        .token(&alpha, &subject("s2"), Some(&creds()))
+        .await
+        .unwrap();
+    assert_ne!(rotated.value.expose(), FIRST_TOKEN);
+    let other_server = a
+        .token(&beta, &subject("s1"), Some(&creds()))
+        .await
+        .unwrap();
+    assert_ne!(other_server.value.expose(), FIRST_TOKEN);
+    assert_eq!(fake.token_requests(), 3);
+
+    let keys = rig.stored_keys().await;
+    assert_eq!(keys.len(), 3, "one sealed copy per pair: {keys:?}");
+    for key in &keys {
+        let blob = rig.value_of(key).await;
+        assert!(!contains(&blob, FIRST_TOKEN));
+    }
+    let b = rig.exchange().await;
+    let shared = b
+        .token(&alpha, &subject("s1"), Some(&creds()))
+        .await
+        .unwrap();
+    assert_eq!(shared.value.expose(), FIRST_TOKEN);
+    assert_eq!(
+        fake.token_requests(),
+        3,
+        "another instance reads the sealed copy"
+    );
+
+    rig.clock.advance(Duration::from_secs(3541));
+    let renewed = a
+        .token(&alpha, &subject("s1"), Some(&creds()))
+        .await
+        .unwrap();
+    assert_ne!(renewed.value.expose(), FIRST_TOKEN);
+    assert_eq!(fake.token_requests(), 4);
+}
+
+#[tokio::test]
+async fn global_exchange_results_never_reach_redis_and_non_access_tokens_are_refused() {
+    let rig = Rig::new("oauth_exchange_global").await;
+    let fake = fake().await;
+    let url = fake.token_url().unwrap();
+    let srv = exchange_server(None, "alpha", &url, "api://mcp", ExchangeProfile::Rfc8693);
+    let client = rig.exchange().await;
+    client
+        .token(&srv, &subject("s1"), Some(&creds()))
+        .await
+        .unwrap();
+    assert!(rig.stored_keys().await.is_empty());
+
+    fake.configure(|c| {
+        c.token_extra.insert(
+            "issued_token_type".to_owned(),
+            json!("urn:ietf:params:oauth:token-type:refresh_token"),
+        );
+    });
+    let refused = client
+        .token(&srv, &subject("s2"), Some(&creds()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused, SubjectExchangeError::InvalidResponse);
+}
+
+#[tokio::test]
+async fn step_up_insufficient_claims_becomes_downstream_challenge() {
+    let rig = Rig::new("oauth_exchange_stepup").await;
+    let fake = fake().await;
+    let url = fake.token_url().unwrap();
+    let srv = exchange_server(None, "alpha", &url, "api://mcp", ExchangeProfile::Rfc8693);
+    let client = rig.exchange().await;
+    let claims = r#"{"access_token":{"acrs":{"essential":true,"value":"c1"}}}"#;
+
+    fake.configure(|c| {
+        c.token_error = Some("insufficient_claims".to_owned());
+        c.token_error_extra
+            .insert("claims".to_owned(), json!(claims));
+        c.token_error_extra
+            .insert("error_description".to_owned(), json!("leaks idp internals"));
+    });
+    let challenge = client
+        .token(&srv, &subject("s1"), Some(&creds()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        challenge,
+        SubjectExchangeError::StepUp {
+            claims: claims.to_owned()
+        }
+    );
+    assert!(!format!("{challenge:?}{challenge}").contains("leaks idp internals"));
+
+    fake.configure(|c| {
+        c.token_error = Some("interaction_required".to_owned());
+        c.token_error_extra
+            .insert("claims".to_owned(), json!("bad\u{7}claims"));
+    });
+    assert_eq!(
+        client
+            .token(&srv, &subject("s1"), Some(&creds()))
+            .await
+            .unwrap_err(),
+        SubjectExchangeError::SubjectRejected {
+            error: Some("interaction_required".to_owned())
+        },
+        "a claims challenge with control characters is not forwarded"
+    );
+
+    for (code, expected) in [
+        (
+            "invalid_grant",
+            SubjectExchangeError::SubjectRejected {
+                error: Some("invalid_grant".to_owned()),
+            },
+        ),
+        (
+            "invalid_client",
+            SubjectExchangeError::Misconfigured {
+                error: Some("invalid_client".to_owned()),
+            },
+        ),
+        (
+            "invalid_target",
+            SubjectExchangeError::Misconfigured {
+                error: Some("invalid_target".to_owned()),
+            },
+        ),
+    ] {
+        fake.configure(|c| {
+            c.token_error = Some(code.to_owned());
+            c.token_error_extra.clear();
+        });
+        assert_eq!(
+            client
+                .token(&srv, &subject("s1"), Some(&creds()))
+                .await
+                .unwrap_err(),
+            expected
+        );
+    }
+    let before = fake.token_requests();
+    fake.configure(|c| c.token_error = None);
+    client
+        .token(&srv, &subject("s1"), Some(&creds()))
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.token_requests(),
+        before + 1,
+        "a refusal is never cached"
+    );
+}
+
+#[tokio::test]
+async fn idjag_two_step_exchange_against_fake_idp_and_resource_as() {
+    let rig = Rig::new("oauth_idjag").await;
+    let idp = fake().await;
+    let resource = resource_as().await;
+    let org = OrgId::new(Ulid::new());
+    let (user, server_id) = (UserId::new(Ulid::new()), McpServerId::new(Ulid::new()));
+    let srv = idjag_server(
+        Some(org),
+        &idp.token_url().unwrap(),
+        &resource.token_url().unwrap(),
+        ClientAuthMethod::ClientSecretBasic,
+    );
+    let client = rig.idjag().await;
+
+    let token = client
+        .token(user, server_id, &srv, &subject("login-id-token"), &creds())
+        .await
+        .unwrap();
+    assert_eq!(token.value.expose(), FIRST_TOKEN);
+
+    let leg_one = &idp.requests()[0];
+    assert_eq!(
+        leg_one.field("grant_type"),
+        Some("urn:ietf:params:oauth:grant-type:token-exchange")
+    );
+    assert_eq!(
+        leg_one.field("requested_token_type"),
+        Some("urn:ietf:params:oauth:token-type:id-jag")
+    );
+    assert_eq!(leg_one.field("subject_token"), Some("login-id-token"));
+    assert_eq!(
+        leg_one.field("subject_token_type"),
+        Some(TOKEN_TYPE_ID_TOKEN)
+    );
+    assert_eq!(leg_one.field("resource"), Some("https://api.example.test"));
+    assert_eq!(leg_one.field("audience"), Some("https://as.example.test"));
+    let idp_basic = format!(
+        "Basic {}",
+        STANDARD.encode(format!("{CLIENT_ID}:s3cret%2Fwith%2Bspecials"))
+    );
+    assert_eq!(leg_one.authorization.as_deref(), Some(idp_basic.as_str()));
+
+    let leg_two = &resource.requests()[0];
+    assert_eq!(
+        leg_two.field("grant_type"),
+        Some("urn:ietf:params:oauth:grant-type:jwt-bearer")
+    );
+    assert_eq!(leg_two.field("assertion"), Some("idjag-1"));
+    let resource_basic = format!(
+        "Basic {}",
+        STANDARD.encode(format!("{RESOURCE_CLIENT_ID}:s3cret%2Fwith%2Bspecials"))
+    );
+    assert_eq!(
+        leg_two.authorization.as_deref(),
+        Some(resource_basic.as_str())
+    );
+    assert_eq!(leg_two.field("subject_token"), None);
+
+    client
+        .token(user, server_id, &srv, &subject("login-id-token"), &creds())
+        .await
+        .unwrap();
+    assert_eq!((idp.token_requests(), resource.token_requests()), (1, 1));
+
+    let rotated = client
+        .token(
+            user,
+            server_id,
+            &srv,
+            &subject("renewed-id-token"),
+            &creds(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        rotated.value.expose(),
+        FIRST_TOKEN,
+        "a new subject token exchanges again"
+    );
+    assert_eq!((idp.token_requests(), resource.token_requests()), (2, 2));
+}
+
+#[tokio::test]
+async fn idjag_tokens_are_per_user_sealed_and_dropped_by_forget() {
+    let rig = Rig::new("oauth_idjag_forget").await;
+    let (idp, resource) = (fake().await, resource_as().await);
+    let org = OrgId::new(Ulid::new());
+    let (alice, bob) = (UserId::new(Ulid::new()), UserId::new(Ulid::new()));
+    let server_id = McpServerId::new(Ulid::new());
+    let srv = idjag_server(
+        Some(org),
+        &idp.token_url().unwrap(),
+        &resource.token_url().unwrap(),
+        ClientAuthMethod::ClientSecretBasic,
+    );
+    let client = rig.idjag().await;
+
+    let a = client
+        .token(alice, server_id, &srv, &subject("same"), &creds())
+        .await
+        .unwrap();
+    let b = client
+        .token(bob, server_id, &srv, &subject("same"), &creds())
+        .await
+        .unwrap();
+    assert_ne!(
+        a.value.expose(),
+        b.value.expose(),
+        "users never share a token"
+    );
+
+    let id = user_token_flow_id(alice, server_id);
+    let sealed = rig.value_of(&rig.flow_key(&id)).await;
+    assert!(!sealed.is_empty() && !contains(&sealed, a.value.expose()));
+    assert_eq!(rig.stored_keys().await.len(), 2);
+
+    client.forget(alice, server_id).await.unwrap();
+    assert_eq!(rig.stored_keys().await.len(), 1);
+    let after = client
+        .token(alice, server_id, &srv, &subject("same"), &creds())
+        .await
+        .unwrap();
+    assert_ne!(after.value.expose(), a.value.expose());
+    let still = client
+        .token(bob, server_id, &srv, &subject("same"), &creds())
+        .await
+        .unwrap();
+    assert_eq!(still.value.expose(), b.value.expose());
+}
+
+#[tokio::test]
+async fn idjag_refusals_and_malformed_assertions_are_classified_and_not_cached() {
+    let rig = Rig::new("oauth_idjag_refusals").await;
+    let (idp, resource) = (fake().await, resource_as().await);
+    let (user, server_id) = (UserId::new(Ulid::new()), McpServerId::new(Ulid::new()));
+    let srv = idjag_server(
+        None,
+        &idp.token_url().unwrap(),
+        &resource.token_url().unwrap(),
+        ClientAuthMethod::ClientSecretBasic,
+    );
+    let client = rig.idjag().await;
+
+    idp.configure(|c| {
+        c.token_extra.insert(
+            "issued_token_type".to_owned(),
+            json!("urn:ietf:params:oauth:token-type:access_token"),
+        );
+    });
+    assert_eq!(
+        client
+            .token(user, server_id, &srv, &subject("s"), &creds())
+            .await
+            .unwrap_err(),
+        SubjectExchangeError::InvalidResponse
+    );
+    assert_eq!(
+        resource.token_requests(),
+        0,
+        "leg two never sees an assertion of the wrong type"
+    );
+
+    idp.configure(|c| c.token_extra.clear());
+    resource.configure(|c| c.token_error = Some("invalid_client".to_owned()));
+    assert_eq!(
+        client
+            .token(user, server_id, &srv, &subject("s"), &creds())
+            .await
+            .unwrap_err(),
+        SubjectExchangeError::Misconfigured {
+            error: Some("invalid_client".to_owned())
+        }
+    );
+
+    resource.configure(|c| c.token_error = None);
+    idp.configure(|c| c.token_error = Some("invalid_grant".to_owned()));
+    assert_eq!(
+        client
+            .token(user, server_id, &srv, &subject("s"), &creds())
+            .await
+            .unwrap_err(),
+        SubjectExchangeError::SubjectRejected {
+            error: Some("invalid_grant".to_owned())
+        }
+    );
+
+    idp.configure(|c| c.token_error = None);
+    let ok = client
+        .token(user, server_id, &srv, &subject("s"), &creds())
+        .await
+        .unwrap();
+    assert!(!ok.value.expose().is_empty());
+
+    let plain = server(
+        None,
+        "plain",
+        &idp.token_url().unwrap(),
+        ClientAuthMethod::ClientSecretBasic,
+    );
+    assert_eq!(
+        client
+            .token(user, server_id, &plain, &subject("s"), &creds())
+            .await
+            .unwrap_err(),
+        SubjectExchangeError::NotApplicable
+    );
+}
+
+#[tokio::test]
+async fn live_okta_or_entra_token_exchange() {
+    let read = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let (Some(endpoint), Some(client_id), Some(secret), Some(subject_token)) = (
+        read("LITELLM_TEST_IDP_EXCHANGE_URL"),
+        read("LITELLM_TEST_IDP_CLIENT_ID"),
+        read("LITELLM_TEST_IDP_CLIENT_SECRET"),
+        read("LITELLM_TEST_IDP_SUBJECT_TOKEN"),
+    ) else {
+        return;
+    };
+    let rig = Rig::new("oauth_exchange_live").await;
+    let endpoint = Url::parse(&endpoint).unwrap();
+    let audience = read("LITELLM_TEST_IDP_AUDIENCE").unwrap_or_default();
+    let profile = if read("LITELLM_TEST_IDP_PROFILE").as_deref() == Some("entra_obo") {
+        ExchangeProfile::EntraObo
+    } else {
+        ExchangeProfile::Rfc8693
+    };
+    let srv = exchange_server(None, "live", &endpoint, &audience, profile);
+    let client = TokenExchangeClient::new(
+        http_with(UrlPolicy::default(), Duration::from_secs(15)),
+        rig.flows(),
+        rig.sealer().await,
+        Lock::Redis(rig.lock()),
+        rig.clock.clone(),
+        token_config(),
+    );
+    let creds = ClientCreds::new(client_id, Some(SecretValue::new(secret)));
+    let token = client
+        .token(&srv, &subject(&subject_token), Some(&creds))
+        .await
+        .unwrap();
+    assert!(!token.value.expose().is_empty());
+}
+
+#[tokio::test]
+async fn idjag_concurrent_callers_with_different_subjects_never_share_a_token() {
+    let rig = Rig::new("oauth_idjag_concurrent").await;
+    let (idp, resource) = (fake().await, resource_as().await);
+    idp.configure(|c| c.token_delay = Duration::from_millis(150));
+    let (user, server_id) = (UserId::new(Ulid::new()), McpServerId::new(Ulid::new()));
+    let srv = idjag_server(
+        None,
+        &idp.token_url().unwrap(),
+        &resource.token_url().unwrap(),
+        ClientAuthMethod::ClientSecretBasic,
+    );
+    let client = rig.idjag().await;
+    let (first, second) = (subject("subject-one"), subject("subject-two"));
+    let own = creds();
+
+    let (a, b) = tokio::join!(
+        client.token(user, server_id, &srv, &first, &own),
+        client.token(user, server_id, &srv, &second, &own),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a.value.expose(), b.value.expose());
+    let mut presented: Vec<String> = idp
+        .requests()
+        .iter()
+        .filter_map(|r| r.field("subject_token").map(str::to_owned))
+        .collect();
+    presented.sort();
+    assert_eq!(presented, ["subject-one", "subject-two"]);
 }

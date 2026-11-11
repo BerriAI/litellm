@@ -36,6 +36,8 @@ pub struct FakeOAuthConfig {
     pub access_token: Option<String>,
     pub token_delay: Duration,
     pub token_error: Option<String>,
+    pub token_error_extra: Map<String, Value>,
+    pub require_client_auth: bool,
     pub metadata_overrides: Map<String, Value>,
     pub resource_overrides: Map<String, Value>,
     pub metadata_missing: bool,
@@ -62,6 +64,8 @@ impl Default for FakeOAuthConfig {
             access_token: None,
             token_delay: Duration::ZERO,
             token_error: None,
+            token_error_extra: Map::new(),
+            require_client_auth: true,
             metadata_overrides: Map::new(),
             resource_overrides: Map::new(),
             metadata_missing: false,
@@ -308,6 +312,10 @@ fn authenticated(config: &FakeOAuthConfig, headers: &HeaderMap, form: &[(String,
 }
 
 const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+const TOKEN_EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const JWT_BEARER_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+const ID_JAG_TYPE: &str = "urn:ietf:params:oauth:token-type:id-jag";
+const ID_JAG_PREFIX: &str = "idjag-";
 
 fn assertion_authenticated(
     shared: &Shared,
@@ -362,9 +370,13 @@ async fn token(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byte
     tokio::time::sleep(config.token_delay).await;
     shared.in_flight.fetch_sub(1, Ordering::SeqCst);
     if let Some(error) = &config.token_error {
-        return error_response(StatusCode::BAD_REQUEST, error);
+        let mut body = Map::from_iter([("error".to_owned(), Value::from(error.clone()))]);
+        body.extend(config.token_error_extra.clone());
+        return json_response(StatusCode::BAD_REQUEST, &Value::Object(body));
     }
-    let accepted = if config.client_jwks.is_some() {
+    let accepted = if !config.require_client_auth {
+        true
+    } else if config.client_jwks.is_some() {
         assertion_authenticated(&shared, &config, &form)
     } else {
         authenticated(&config, &headers, &form)
@@ -381,6 +393,8 @@ async fn token(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byte
         Some("client_credentials") => issue(&shared, &config, "mcp.read", Extras::default()),
         Some("authorization_code") => authorization_code_grant(&shared, &config, &field),
         Some("refresh_token") => refresh_grant(&shared, &config, field("refresh_token")),
+        Some(TOKEN_EXCHANGE_GRANT) => exchange_grant(&shared, &config, &field),
+        Some(JWT_BEARER_GRANT) => jwt_bearer_grant(&shared, &config, &field),
         _ => error_response(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
     }
 }
@@ -664,4 +678,42 @@ impl IdTokenVerifier for FakeIdTokenVerifier {
             extra: claims,
         })
     }
+}
+
+fn exchange_grant<'a>(
+    shared: &Shared,
+    config: &FakeOAuthConfig,
+    field: &impl Fn(&str) -> Option<&'a str>,
+) -> Response {
+    if field("subject_token").is_none_or(str::is_empty) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    if field("requested_token_type") != Some(ID_JAG_TYPE) {
+        return issue(shared, config, "mcp.read", Extras::default());
+    }
+    let issued = shared.issued.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut body = Map::from_iter([
+        (
+            "access_token".to_owned(),
+            Value::from(format!("{ID_JAG_PREFIX}{issued}")),
+        ),
+        ("issued_token_type".to_owned(), Value::from(ID_JAG_TYPE)),
+        ("token_type".to_owned(), Value::from("N_A")),
+        ("expires_in".to_owned(), Value::from(300)),
+    ]);
+    body.extend(config.token_extra.clone());
+    json_response(StatusCode::OK, &Value::Object(body))
+}
+
+fn jwt_bearer_grant<'a>(
+    shared: &Shared,
+    config: &FakeOAuthConfig,
+    field: &impl Fn(&str) -> Option<&'a str>,
+) -> Response {
+    let on_behalf_of = field("requested_token_use") == Some("on_behalf_of");
+    let id_jag = field("assertion").is_some_and(|assertion| assertion.starts_with(ID_JAG_PREFIX));
+    if !on_behalf_of && !id_jag {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_grant");
+    }
+    issue(shared, config, "mcp.read", Extras::default())
 }

@@ -5,15 +5,16 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use jiff::Timestamp;
-use litellm_domain::ids::{McpServerId, OrgId, UserId};
+use litellm_domain::ids::{IdentityProviderId, McpServerId, OrgId, UserId};
 use litellm_domain::mcp::variable::Resolved;
 use litellm_ports::mcp::{
-    NewUserCredential, PutOutcome, StoredUserCredential, StoredUserVariables,
-    UpstreamCredentialStore, UserCredentialError, UserCredentialKind, UserCredentialMeta,
-    UserVariableStore,
+    NewUserCredential, PutOutcome, SsoAssertion, SsoAssertionStore, StoredSsoAssertion,
+    StoredUserCredential, StoredUserVariables, UpstreamCredentialStore, UserCredentialError,
+    UserCredentialKind, UserCredentialMeta, UserVariableStore,
 };
 use litellm_ports::secrets::{OrgDekError, OrgRowSealer, OrgSealError, UserSealed};
 use litellm_util::secret::SecretValue;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use ulid::Ulid;
 use uuid::Uuid;
@@ -497,6 +498,145 @@ impl<S: OrgRowSealer> UserVariableStore for PgUserVariables<S> {
             "DELETE FROM mcp_user_variables WHERE user_id = $1 AND server_id = $2",
             to_uuid(user.ulid()),
             to_uuid(server.ulid())
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(deleted.rows_affected() > 0)
+    }
+}
+
+/// Reads and writes login assertions (`mcp_sso_assertions`), sealed under the organization key
+/// with the user and identity provider bound into the ciphertext.
+pub struct PgSsoAssertions<S> {
+    pool: PgPool,
+    sealer: S,
+}
+
+impl<S> PgSsoAssertions<S> {
+    pub fn new(pools: &PgPools, sealer: S) -> PgSsoAssertions<S> {
+        PgSsoAssertions {
+            pool: pools.admission().clone(),
+            sealer,
+        }
+    }
+}
+
+impl<S> fmt::Debug for PgSsoAssertions<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PgSsoAssertions(..)")
+    }
+}
+
+fn assertion_aad(user: UserId, idp: IdentityProviderId) -> Vec<u8> {
+    format!("lgw-mcp-sso-assertion-v1|{user}|{idp}").into_bytes()
+}
+
+#[derive(Serialize)]
+struct AssertionPlain<'a> {
+    subject_token: &'a str,
+    refresh_token: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct OpenedAssertion {
+    subject_token: String,
+    refresh_token: Option<String>,
+}
+
+impl<S: OrgRowSealer> SsoAssertionStore for PgSsoAssertions<S> {
+    async fn get(
+        &self,
+        user: UserId,
+        idp: IdentityProviderId,
+    ) -> Result<Option<StoredSsoAssertion>, UserCredentialError> {
+        let row = sqlx::query!(
+            r#"SELECT org_id, ciphertext, dek_wrapped,
+                      (extract(epoch from expires_at) * 1000000)::bigint AS "expires_us!"
+                 FROM mcp_sso_assertions WHERE user_id = $1 AND idp_id = $2"#,
+            to_uuid(user.ulid()),
+            to_uuid(idp.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let org = OrgId::new(from_uuid(row.org_id));
+        let plain = self
+            .sealer
+            .open(
+                org,
+                &assertion_aad(user, idp),
+                &UserSealed {
+                    ciphertext: row.ciphertext,
+                    dek_wrapped: row.dek_wrapped,
+                },
+            )
+            .await
+            .map_err(seal_failure)?;
+        let opened: OpenedAssertion =
+            serde_json::from_slice(&plain).map_err(|_| UserCredentialError::Unreadable)?;
+        Ok(Some(StoredSsoAssertion {
+            user,
+            org,
+            idp,
+            assertion: SsoAssertion {
+                subject_token: SecretValue::new(opened.subject_token),
+                refresh_token: opened.refresh_token.map(SecretValue::new),
+                expires_at: ts_from_micros(row.expires_us).map_err(db)?,
+            },
+        }))
+    }
+
+    async fn put(&self, stored: &StoredSsoAssertion) -> Result<(), UserCredentialError> {
+        let plain = Zeroizing::new(
+            serde_json::to_vec(&AssertionPlain {
+                subject_token: stored.assertion.subject_token.expose(),
+                refresh_token: stored
+                    .assertion
+                    .refresh_token
+                    .as_ref()
+                    .map(SecretValue::expose),
+            })
+            .map_err(db)?,
+        );
+        let sealed = self
+            .sealer
+            .seal(stored.org, &assertion_aad(stored.user, stored.idp), &plain)
+            .await
+            .map_err(seal_failure)?;
+        sqlx::query!(
+            "INSERT INTO mcp_sso_assertions (id, user_id, org_id, idp_id, ciphertext, dek_wrapped, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, timestamptz 'epoch' + $7::bigint * interval '1 microsecond')
+             ON CONFLICT (user_id, idp_id) DO UPDATE
+                SET org_id = EXCLUDED.org_id, ciphertext = EXCLUDED.ciphertext,
+                    dek_wrapped = EXCLUDED.dek_wrapped, expires_at = EXCLUDED.expires_at,
+                    created_at = now()",
+            Uuid::from(Ulid::new()),
+            to_uuid(stored.user.ulid()),
+            to_uuid(stored.org.ulid()),
+            to_uuid(stored.idp.ulid()),
+            sealed.ciphertext,
+            sealed.dek_wrapped,
+            ts_to_micros(stored.assertion.expires_at)
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn delete(
+        &self,
+        user: UserId,
+        idp: IdentityProviderId,
+    ) -> Result<bool, UserCredentialError> {
+        let deleted = sqlx::query!(
+            "DELETE FROM mcp_sso_assertions WHERE user_id = $1 AND idp_id = $2",
+            to_uuid(user.ulid()),
+            to_uuid(idp.ulid())
         )
         .execute(&self.pool)
         .await

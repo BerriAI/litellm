@@ -178,6 +178,8 @@ pub enum UpstreamAuth {
         idp_token_endpoint: Url,
         resource_token_endpoint: Url,
         resource: String,
+        #[serde(default)]
+        audience: Option<String>,
         subject_source: SubjectSource,
         resource_client: ResourceClient,
     },
