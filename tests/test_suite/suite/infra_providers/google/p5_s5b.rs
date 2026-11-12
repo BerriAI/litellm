@@ -1108,7 +1108,7 @@ async fn a_batch_poll_fails_closed_on_what_it_cannot_read_or_trust() {
         format!("{BATCH_ID}|projects/other/locations/us-central1/batchPredictionJobs/77"),
         format!("{BATCH_ID}|projects/proj-1/locations/europe-west4/batchPredictionJobs/77"),
         format!("{BATCH_ID}|projects/proj-1/locations/us-central1/tuningJobs/77"),
-        format!("SHORT|projects/proj-1/locations/us-central1/batchPredictionJobs/77"),
+        "SHORT|projects/proj-1/locations/us-central1/batchPredictionJobs/77".to_owned(),
     ] {
         let error = poll_batch(&target, &ProviderJobRef::new(reference.clone()))
             .await
@@ -1212,7 +1212,7 @@ fn output_routes(rows_by_object: &[(&str, String)]) -> Vec<Route> {
 async fn a_batchs_usage_is_the_sum_of_its_answered_rows() {
     let mut answered_and_failed = answer_row(1, 100, 0, 100, 0, 0, "z");
     answered_and_failed["status"] = json!("boom");
-    let rows = vec![
+    let rows = [
         answer_row(0, 10, 4, 5, 7, 3, "a"),
         failed_row(1),
         answered_and_failed,
