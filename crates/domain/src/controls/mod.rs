@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::admission::priority::effective_class;
+use crate::guardrails::mounts::RequestGuardrails;
 use crate::ids::DeploymentId;
 use crate::router::Timeouts;
 
@@ -70,6 +71,8 @@ pub struct RequestControls {
     pub search_tool: Option<String>,
     #[serde(skip)]
     pub headers: HeaderControls,
+    #[serde(skip)]
+    pub guardrails: RequestGuardrails,
 }
 
 /// Controls that exist only as `x-litellm-*` headers (A.3.13.1).

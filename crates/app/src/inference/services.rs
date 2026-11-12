@@ -38,6 +38,7 @@ use crate::cache::{
 };
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
+use crate::guardrails::binder::GuardrailBinder;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::integrations::CallContent;
 use crate::jobs::async_jobs::AsyncJobService;
@@ -317,6 +318,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub router: Arc<Router>,
     pub cache: Arc<dyn CallCache>,
     pub plugins: Arc<[PluginBinding]>,
+    /// The guardrails of each request, appended to `plugins` when the request is frozen (D8).
+    pub guardrails: Arc<dyn GuardrailBinder>,
     /// The attached operations of a call (§8.18.8): what step 2 freezes and what runs before the
     /// upstream call.
     pub attached: Arc<dyn AttachedRuntime>,

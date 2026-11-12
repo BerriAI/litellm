@@ -12,6 +12,7 @@ use crate::admission::AdmissionFailure;
 use crate::auth::AuthError;
 use crate::bridge::BridgeError;
 use crate::guardrails::errors::PipelineBlocked;
+use crate::guardrails::resolver::GuardrailBindError;
 use crate::guardrails::view::GuardrailProtocolUnsupported;
 use crate::plugins::PluginRejection;
 use crate::router::RouterError;
@@ -109,6 +110,9 @@ pub enum AppError {
     GuardrailProtocolUnsupported(#[from] GuardrailProtocolUnsupported),
     #[error("the team may not modify guardrails")]
     GuardrailModificationForbidden,
+    /// The request names a guardrail it cannot use, or a mounted instance cannot be bound (400, 503).
+    #[error(transparent)]
+    GuardrailBind(GuardrailBindError),
     #[error("internal error: {0}")]
     Internal(&'static str),
 }
@@ -118,6 +122,7 @@ impl AppError {
     /// request metrics use it; the HTTP mapping of plan Task 24 must agree.
     pub fn is_client_fault(&self) -> bool {
         match self {
+            AppError::GuardrailBind(error) => error.status() < 500,
             AppError::Control(_)
             | AppError::InvalidRequest { .. }
             | AppError::ModelNotFound
@@ -177,6 +182,23 @@ impl AppError {
     }
 }
 
+impl From<GuardrailBindError> for AppError {
+    fn from(error: GuardrailBindError) -> AppError {
+        match error {
+            GuardrailBindError::LicenseRequired { feature } => {
+                AppError::Auth(AuthError::LicenseRequired { feature })
+            }
+            GuardrailBindError::ModificationForbidden(_) => {
+                AppError::GuardrailModificationForbidden
+            }
+            GuardrailBindError::ProtocolUnsupported(error) => {
+                AppError::GuardrailProtocolUnsupported(error)
+            }
+            error => AppError::GuardrailBind(error),
+        }
+    }
+}
+
 const INTERNAL_MESSAGE: &str = "internal error";
 const UNAVAILABLE_MESSAGE: &str = "the service is temporarily unavailable";
 const BACKLOG_MESSAGE: &str = "the service is temporarily unable to accept this request";
@@ -220,6 +242,8 @@ impl AppError {
             AppError::GuardrailUnavailable { .. } => GUARDRAIL_UNAVAILABLE_MESSAGE.to_owned(),
             AppError::GuardrailModificationForbidden => MODIFICATION_FORBIDDEN_MESSAGE.to_owned(),
             AppError::GuardrailProtocolUnsupported(e) => e.to_string(),
+            AppError::GuardrailBind(error) if error.status() < 500 => error.to_string(),
+            AppError::GuardrailBind(_) => GUARDRAIL_UNAVAILABLE_MESSAGE.to_owned(),
             AppError::Control(_)
             | AppError::Admission(_)
             | AppError::ModelNotFound

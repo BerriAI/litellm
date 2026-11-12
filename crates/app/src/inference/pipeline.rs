@@ -9,12 +9,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use litellm_domain::admission::end_user::RequestIdentities;
-use litellm_domain::admission::models::{Resolution, ResolvedModel, UnknownModelPolicy};
+use litellm_domain::admission::models::{
+    ModelGroupKind, Resolution, ResolvedModel, UnknownModelPolicy,
+};
 use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
 use litellm_domain::controls::rules::{ControlField, ControlRule};
 use litellm_domain::controls::{ControlError, RequestControls, check_controls, parse_controls};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::guardrails::mounts::RequestGuardrails;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId, ResponseId};
 use litellm_domain::money::Money;
 use litellm_domain::ratelimit::InputTokens;
@@ -48,14 +51,15 @@ use super::{
     CallEndpoint, CallResponse, Inbound, Prepared, PreparedMeta, ResponseBody, ResponseHeaders,
 };
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp, Ticket};
-use crate::auth::{Principal, resolve_requested_model};
+use crate::auth::{AuthError, Principal, resolve_requested_model};
 use crate::billing::settle_item_mock;
 use crate::cache::{CacheDecision, CacheRequest, MissReason};
 use crate::catalog::{lookup, prices_capture};
 use crate::config::Snapshot;
 use crate::error::AppError;
+use crate::guardrails::binder::{BindCtx, BoundGuardrails};
 use crate::identity::api_auth::ApiAuthentication;
-use crate::plugins::PluginChain;
+use crate::plugins::{PluginBinding, PluginChain};
 use crate::resources::ResourceRefSet;
 use crate::responses::background::{BackgroundRun, Close, Stop, close_generating};
 use crate::router::{RoutingControls, group_deployments, group_row};
@@ -125,6 +129,16 @@ pub(super) struct Frozen<E: CallEndpoint> {
     /// The stored-resource state of an endpoint that keeps one (§8.15).
     pub(super) meta: Option<PreparedMeta>,
 }
+
+/// The group a request was routed to: its row, settings, resolution, fallbacks and the controls
+/// it used.
+type RouteTarget = (
+    ModelGroupRow,
+    GroupSettings,
+    ResolvedModel,
+    RequestFallbacks,
+    Vec<String>,
+);
 
 /// Tokens and cost of the parts of a fan-out that were billed although the call failed.
 #[derive(Default)]
@@ -375,8 +389,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .as_object_mut()
             .ok_or_else(|| invalid("the request body must be a JSON object"))?;
         let litellm = object.remove("litellm");
-        let controls = parse_controls(&inbound.headers, litellm.as_ref())
+        let guardrails = RequestGuardrails::take_from(object)
+            .map_err(|_| invalid("the guardrails field of the request is malformed"))?;
+        let mut controls = parse_controls(&inbound.headers, litellm.as_ref())
             .map_err(|error| self.control_refused(error))?;
+        controls.guardrails = guardrails;
         Ok((body, controls))
     }
 
@@ -399,7 +416,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// request and its bound (§4.2, §8.4).
     pub(super) async fn freeze(
         &self,
-        origin: (RequestId, &CancellationToken, ClientHeaders, Option<TraceRef>),
+        origin: (
+            RequestId,
+            &CancellationToken,
+            ClientHeaders,
+            Option<TraceRef>,
+        ),
         started: Instant,
         principal: Arc<Principal>,
         source: Source<E::Req>,
@@ -429,9 +451,28 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         check_wildcard(&snapshot, &principal, &row, &settings, &requested)?;
         let (fallbacks, controls_used) =
             self.judge_controls(&snapshot, &principal, &row, &controls)?;
-        let (chain, view) = self
-            .run_pre_call(&principal, &row, &mut req, &controls)
+        let bound = svc
+            .guardrails
+            .bind(&BindCtx {
+                principal: &principal,
+                group: &row,
+                controls: &controls,
+                protocol: E::PROTOCOL,
+                stream: E::stream(&req),
+            })
             .await?;
+        let (chain, view) = self
+            .run_pre_call(&principal, &row, &mut req, &controls, &bound)
+            .await?;
+        let (row, settings, requested, fallbacks, controls_used) =
+            match bound.route().filter(|decision| decision.group != row.id) {
+                None => (row, settings, requested, fallbacks, controls_used),
+                Some(decision) => {
+                    let target = self.reroute(&snapshot, &principal, &controls, decision.group)?;
+                    bound.pin(&decision).await;
+                    target
+                }
+            };
         let dropped = drop_params(&mut req, &controls)?;
         let Prepared {
             req: prepared,
@@ -524,6 +565,31 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         Ok((frozen, row))
     }
 
+    /// The group a guardrail's `Route` verdict names, authorized for the caller as if the client
+    /// had asked for it, with the controls judged against it again. A target the caller may not
+    /// use, or one that is a wildcard group, is one 403 that does not name the target (§8.20.1).
+    fn reroute(
+        &self,
+        snapshot: &Snapshot,
+        principal: &Principal,
+        controls: &RequestControls,
+        target: ModelGroupId,
+    ) -> Result<RouteTarget, AppError> {
+        let refused = || AppError::Auth(AuthError::Forbidden);
+        let row = group_row(snapshot, principal, target)
+            .filter(|row| row.kind == ModelGroupKind::Exact)
+            .cloned()
+            .ok_or_else(refused)?;
+        let settings = row.settings.clone().ok_or_else(refused)?;
+        let (fallbacks, controls_used) =
+            self.judge_controls(snapshot, principal, &row, controls)?;
+        let requested = ResolvedModel {
+            group: row.id,
+            captured: None,
+        };
+        Ok((row, settings, requested, fallbacks, controls_used))
+    }
+
     /// Judges every set control against the caller and the group (step 1) and resolves the
     /// request's fallback lists to group ids.
     fn judge_controls(
@@ -578,11 +644,17 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         row: &ModelGroupRow,
         req: &mut E::Req,
         controls: &RequestControls,
+        bound: &BoundGuardrails,
     ) -> Result<(PluginChain, CallContextView), AppError> {
+        let bindings: Vec<PluginBinding> = self
+            .svc
+            .plugins
+            .iter()
+            .chain(&bound.bindings)
+            .cloned()
+            .collect();
         if E::stream(req)
-            && self
-                .svc
-                .plugins
+            && bindings
                 .iter()
                 .any(|binding| binding.requires_full_response)
         {
@@ -590,7 +662,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 "a configured plugin needs the complete response, which a stream does not have",
             ));
         }
-        let chain = PluginChain::new(self.svc.plugins.to_vec(), false)
+        let chain = PluginChain::new(bindings.clone(), false)
             .map_err(|_| AppError::Internal("plugin chain"))?;
         let mut view = CallContextView {
             principal: PrincipalSummary {
@@ -614,9 +686,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             if E::model(&changed) != E::model(req) {
                 return Err(AppError::Plugin(
                     crate::plugins::PluginRejection::RequiresReauthorization {
-                        plugin_id: self
-                            .svc
-                            .plugins
+                        plugin_id: bindings
                             .iter()
                             .map(|binding| binding.plugin.id())
                             .collect::<Vec<_>>()

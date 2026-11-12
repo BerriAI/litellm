@@ -21,6 +21,8 @@ use litellm_app::cache::{
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::error::AppError;
+use litellm_app::guardrails::binder::{BindCtx, BoundGuardrails, GuardrailBinder, NoGuardrails};
+use litellm_app::guardrails::resolver::GuardrailBindError;
 use litellm_app::identity::api_auth::ApiAuthenticator;
 use litellm_app::inference::{
     CallAdmission, CallCache, CallPipeline, CapabilitySource, ChatEndpoint, CredentialResolver,
@@ -30,8 +32,8 @@ use litellm_app::plugins::PluginBinding;
 use litellm_app::responses::{ResponsesConfig, ResponsesService, StoredResponses};
 use litellm_app::router::Router;
 use litellm_app::router::health::HealthView;
-use litellm_app::session_summary::SessionSummaries;
 use litellm_app::secrets::TeamSealer;
+use litellm_app::session_summary::SessionSummaries;
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::controls::rules::Capability;
@@ -64,11 +66,11 @@ use litellm_ports::health::{
 };
 use litellm_ports::provider::{ProviderRegistry, ResolvedCredentials};
 use litellm_ports::secrets::KekId;
+use litellm_ports::secrets::KekStore;
 use litellm_ports::session_summary::{
     SessionDelta, SessionKey, SessionSummary, SessionSummaryError, SessionSummaryFallback,
     SessionSummaryStore,
 };
-use litellm_ports::secrets::KekStore;
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::tenant::{GroupPolicy, ModelFixture};
 use litellm_util::secret::SecretValue;
@@ -563,7 +565,27 @@ pub(crate) struct Rig {
     pub(in crate::app) affinity_window: Window,
     pub(in crate::app) sessions_store: Arc<FlakySessions>,
     pub(crate) session_fallback: Arc<ScriptedFallback>,
+    pub(crate) guardrails: Arc<GuardrailSlot>,
     pub(in crate::app) _health: TestRedis,
+}
+
+/// The guardrail binder of the rig: none until a test installs one.
+pub(crate) struct GuardrailSlot(Mutex<Arc<dyn GuardrailBinder>>);
+
+impl GuardrailSlot {
+    pub(crate) fn install(&self, binder: Arc<dyn GuardrailBinder>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = binder;
+    }
+}
+
+impl GuardrailBinder for GuardrailSlot {
+    fn bind<'a>(
+        &'a self,
+        ctx: &'a BindCtx<'a>,
+    ) -> BoxFuture<'a, Result<BoundGuardrails, GuardrailBindError>> {
+        let inner = Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        Box::pin(async move { inner.bind(ctx).await })
+    }
 }
 
 /// A port nothing listens on.
@@ -747,6 +769,7 @@ impl Rig {
         };
         let metrics = Arc::new(MetricsRegistry::with_prometheus(whitelist, prometheus).unwrap());
         let attached = Arc::new(super::attached::ScriptedAttached::default());
+        let guardrails = Arc::new(GuardrailSlot(Mutex::new(Arc::new(NoGuardrails))));
         let plans = Arc::new(Mutex::new(Vec::new()));
         let admit_delay = Arc::new(AtomicU64::new(0));
         let admit_window = Window::default();
@@ -883,6 +906,7 @@ impl Rig {
                 reuse: Arc::clone(&cache_reuse),
             }),
             plugins: Arc::from(plugins),
+            guardrails: Arc::clone(&guardrails) as Arc<dyn GuardrailBinder>,
             attached: Arc::clone(&attached) as Arc<dyn litellm_app::inference::AttachedRuntime>,
             providers,
             snapshot: handle,
@@ -946,6 +970,7 @@ impl Rig {
             affinity_window,
             sessions_store,
             session_fallback,
+            guardrails,
             _health: health_redis,
         }
     }

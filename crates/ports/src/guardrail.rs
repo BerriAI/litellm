@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
@@ -149,4 +150,30 @@ pub struct PolicyAttachment {
 
 pub trait PolicySource: Send + Sync {
     fn attachments<'a>(&'a self, ctx: &'a ResolveCtx) -> BoxFuture<'a, Vec<PolicyAttachment>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RoutePinError {
+    #[error("route pin store unavailable")]
+    Unavailable,
+    #[error("route pin is corrupt")]
+    Corrupt,
+}
+
+/// The model group a `Route` verdict pinned a session to (§8.20.3 `sticky_session_routing`).
+/// Keys are per organization, so one tenant's session id never reaches another's pin.
+pub trait RoutePins: Send + Sync {
+    fn get<'a>(
+        &'a self,
+        org: OrgId,
+        session: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ModelGroupId>, RoutePinError>>;
+
+    fn set<'a>(
+        &'a self,
+        org: OrgId,
+        session: &'a str,
+        group: ModelGroupId,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<(), RoutePinError>>;
 }

@@ -173,6 +173,75 @@ impl Default for ScanScope {
     }
 }
 
+/// A scan parameter of an instance that is present but has the wrong type or an unknown value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("scan parameter `{0}` is invalid")]
+pub struct ScanParamError(pub &'static str);
+
+fn scan_flag(params: &Value, key: &'static str) -> Result<bool, ScanParamError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(ScanParamError(key)),
+    }
+}
+
+fn scan_word<'a>(params: &'a Value, key: &'static str) -> Result<Option<&'a str>, ScanParamError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(word)) => Ok(Some(word)),
+        Some(_) => Err(ScanParamError(key)),
+    }
+}
+
+impl ScanScope {
+    /// The scan parameters every driver shares (§8.20.1), read from an instance's `params`. An
+    /// absent key keeps the default, a malformed one is an error so that a typo never widens or
+    /// narrows what a guardrail sees.
+    pub fn from_params(params: &Value) -> Result<ScanScope, ScanParamError> {
+        let max_input_chars = match params.get("max_input_chars") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .and_then(|chars| usize::try_from(chars).ok())
+                    .ok_or(ScanParamError("max_input_chars"))?,
+            ),
+        };
+        let on_oversize = match scan_word(params, "on_oversize")? {
+            None | Some("fail_closed") => OnOversize::FailClosed,
+            Some("evaluate_prefix") => OnOversize::EvaluatePrefix,
+            Some("skip") => OnOversize::Skip,
+            Some(_) => return Err(ScanParamError("on_oversize")),
+        };
+        let stream_scope = match scan_word(params, "stream_scope")? {
+            None | Some("both") => StreamScope::Both,
+            Some("streaming") => StreamScope::Streaming,
+            Some("non_streaming") => StreamScope::NonStreaming,
+            Some(_) => return Err(ScanParamError("stream_scope")),
+        };
+        let logging_only_scope = match scan_word(params, "logging_only_scope")? {
+            None => None,
+            Some("input") => Some(LoggingScope::Input),
+            Some("output") => Some(LoggingScope::Output),
+            Some(_) => return Err(ScanParamError("logging_only_scope")),
+        };
+        Ok(ScanScope {
+            latest_role_message_only: scan_flag(params, "latest_role_message_only")?,
+            only_scan_new_messages: scan_flag(params, "only_scan_new_messages")?,
+            skip_system_message: scan_flag(params, "skip_system_message")?,
+            skip_tool_message: scan_flag(params, "skip_tool_message")?,
+            scan_only_tool_results: scan_flag(params, "scan_only_tool_results")?,
+            inspect_embeddings: scan_flag(params, "inspect_embeddings")?,
+            max_input_chars,
+            on_oversize,
+            skip_unscannable_attachments: scan_flag(params, "skip_unscannable_attachments")?,
+            stream_scope,
+            logging_only_scope,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum OversizeOutcome {
     Within(GuardrailInput),

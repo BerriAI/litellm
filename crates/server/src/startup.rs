@@ -61,6 +61,7 @@ use litellm_app::router::deployment_metrics::{DeploymentCapacitySource, Deployme
 use litellm_app::router::health::HealthView;
 use litellm_app::secrets::kek::KekRewrapJob;
 use litellm_app::secrets::{CredentialService, PlaintextCache, TeamSealer};
+use litellm_app::guardrails::binder::NoGuardrails;
 use litellm_app::session_summary::SessionSummaries;
 use litellm_app::uploads::BodyLimits;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
@@ -1059,6 +1060,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         router,
         cache: Arc::new(cache),
         plugins: Arc::from(Vec::new()),
+        guardrails: Arc::new(NoGuardrails),
         attached: Arc::new(NoAttached),
         providers: registry,
         snapshot: snapshot.clone(),
