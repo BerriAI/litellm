@@ -693,6 +693,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 #### Task 22b: vertex_ai 的 video、batch、files、ft、vs
 
+**状态（video、files、batch、ft 已实现，E-P5T22-4 至 E-P5T22-6，已回写设计 §7.4.2，live 登记 §41；vs 未实现，E-P5T22-7）**：与计划偏差：`video.rs`、`batches.rs`、`files.rs`、`fine_tuning.rs` 之外新增 `gcs.rs`（Cloud Storage 对象访问与名字语法，部署参数 `gcs_bucket`，用户对 Bedrock 的 S3 裁定在 GCS 上的类推，待用户确认），`vector_stores.rs` 未创建。测试在 `google/p5_s5b.rs`，并扩展了 `google.rs` 的本地上游（按方法与路径路由，记录方法与原始请求体）。`grounding_queries_land_in_server_tool_calls` 与 `tool_use_prompt_tokens_are_counted_not_dropped` 是 chat 用量的既有行为，由批量用量用例覆盖工具提示 tokens，`vertex_fine_tuning_without_override_price_is_unboundable` 属 app 层准入，未改动。
+
 **Files:** Create `crates/infra-providers-google/src/{video.rs, batches.rs, files.rs, fine_tuning.rs, vector_stores.rs}`；Modify `lib.rs`；Test `p5_s5b.rs`。
 - [ ] **Step 1: 核对并写失败测试**：BT-N 通用用例（`s5b`），另加 `vertex_fine_tuning_without_override_price_is_unboundable`、`grounding_queries_land_in_server_tool_calls`、`tool_use_prompt_tokens_are_counted_not_dropped`。agent_engine 与 `ragi/ragq` 归 P9。live：`e2e::p5_s5b_live::*`。
 - [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现与注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_s5b`，期望 PASS。

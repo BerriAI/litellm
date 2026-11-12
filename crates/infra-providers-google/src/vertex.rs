@@ -21,10 +21,11 @@ use litellm_domain::usage::{Usage, UsageSource};
 use litellm_infra_cloud_auth::CloudAuthError;
 use litellm_infra_cloud_auth::gcp::GcpAuth;
 use litellm_ports::provider::{
-    Call, CallResult, Capabilities, ChatProvider, CostBoundProvider, CountTokensProvider,
-    DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenBody, FrozenRequest, ImagesProvider,
-    MessagesProvider, Outcome, ParamMatrix, Protocol, ProtocolSet, Provider, ProviderId,
-    ProviderPorts, RerankProvider, ResolvedCredentials, UpstreamError, upstream_model_of,
+    BatchesProvider, Call, CallResult, Capabilities, ChatProvider, CostBoundProvider,
+    CountTokensProvider, DeploymentView, EmbeddingsProvider, FamilyPorts, FilesProvider,
+    FineTuningProvider, FrozenBody, FrozenRequest, ImagesProvider, MessagesProvider, Outcome,
+    ParamMatrix, Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, RerankProvider,
+    ResolvedCredentials, UpstreamError, VideoProvider, upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings, messages};
 use litellm_util::framer::sse::SseEvent;
@@ -188,6 +189,72 @@ pub(crate) fn model_url(
         method,
     )?;
     Ok(endpoint(d.base_url, &path, query))
+}
+
+/// The project and location the deployment is configured with.
+pub(crate) fn project_location<'a>(
+    d: &'a DeploymentView<'_>,
+) -> Result<(&'a str, &'a str), UpstreamError> {
+    let param = |name: &str, what: &'static str| {
+        d.provider_params
+            .get(name)
+            .map(String::as_str)
+            .ok_or_else(|| misconfigured(what))
+    };
+    let project = param(PARAM_PROJECT, "vertex_project_missing")?;
+    let location = param(PARAM_LOCATION, "vertex_location_missing")?;
+    if !is_path_token(project) {
+        return Err(misconfigured("vertex_project"));
+    }
+    if !is_location(location) {
+        return Err(misconfigured("vertex_location"));
+    }
+    Ok((project, location))
+}
+
+/// The URL of `suffix` below the deployment's project and location.
+pub(crate) fn parent_url(d: &DeploymentView<'_>, suffix: &str) -> Result<Url, UpstreamError> {
+    let (project, location) = project_location(d)?;
+    Ok(endpoint(
+        d.base_url,
+        &format!("/v1/projects/{project}/locations/{location}/{suffix}"),
+        None,
+    ))
+}
+
+/// The URL of a resource name Vertex AI answered with, which must lie in the deployment's own
+/// project and location and name a resource of `collection`.
+pub(crate) fn resource_url(
+    d: &DeploymentView<'_>,
+    name: &str,
+    collection: &str,
+    action: Option<&str>,
+) -> Result<Url, UpstreamError> {
+    let (project, location) = project_location(d)?;
+    let parts: Vec<&str> = name.split('/').collect();
+    let [
+        "projects",
+        found_project,
+        "locations",
+        found_location,
+        found_collection,
+        id,
+    ] = parts.as_slice()
+    else {
+        return Err(misconfigured("resource_name"));
+    };
+    if *found_project != project
+        || *found_location != location
+        || *found_collection != collection
+        || !is_path_token(id)
+    {
+        return Err(misconfigured("resource_name"));
+    }
+    let path = match action {
+        Some(action) => format!("/v1/{name}:{action}"),
+        None => format!("/v1/{name}"),
+    };
+    Ok(endpoint(d.base_url, &path, None))
 }
 
 fn media_protocol(model: &str) -> Option<Protocol> {
@@ -432,6 +499,10 @@ impl VertexAdapter {
             families: FamilyPorts {
                 images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
                 rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
+                video: Some(Arc::clone(&adapter) as Arc<dyn VideoProvider>),
+                files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),
+                batches: Some(Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
+                fine_tuning: Some(Arc::clone(&adapter) as Arc<dyn FineTuningProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,
