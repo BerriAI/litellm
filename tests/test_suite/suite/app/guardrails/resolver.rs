@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures_util::future::BoxFuture;
 use litellm_app::OsRandom;
 use litellm_app::guardrails::resolver::{
-    DriverFacts, DriverRule, GuardrailBindError, ManifestDrivers, NoPolicySource,
-    RequestedGuardrail, ResolveRequest, ResolveStage, ResolvedGuardrails,
+    DriverFacts, DriverRule, GuardrailBindError, ManifestDrivers, NoPolicySource, ResolveRequest,
+    ResolveStage, ResolvedGuardrails,
 };
 use litellm_domain::guardrails::mounts::{
-    MountCandidate, MountSource, RequestGuardrailFields, ResolveOptions, TeamGuardrailFlags,
+    MountCandidate, MountSource, RequestGuardrailFields, RequestedGuardrail, ResolveOptions,
+    TeamGuardrailFlags,
 };
 use litellm_domain::ids::GuardrailId;
 use litellm_domain::integrations::consent::DataCategory;
@@ -910,6 +911,34 @@ async fn an_instance_of_an_unregistered_driver_refuses_the_request() {
             (refused.status(), refused.code()),
             (503, "guardrail_unavailable")
         );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn enforced_global_instance_refuses_an_unconsented_org_and_mounts_for_a_consenting_one() {
+    bounded(async {
+        let mut w = GuardrailWorld::new("gr_resolver_enforced_consent").await;
+        let mut enforced = spec(&w, "enforced", false);
+        enforced.enforced = true;
+        let enforced = insert(&w, enforced).await;
+        GuardrailFixture::consent(&w.pool, w.a.org, enforced, &["content"])
+            .await
+            .unwrap();
+        w.publish().await;
+
+        assert_eq!(names(&resolve_ok(&w, &w.a.ctx()).await), ["enforced"]);
+        let refused = w
+            .resolver()
+            .resolve(&request(&w.b.ctx(), &[]))
+            .await
+            .expect_err("an org that did not consent is refused, not served without the guardrail");
+        assert_eq!(refused, GuardrailBindError::EnforcedConsentRequired);
+        assert_eq!(refused.status(), 403);
+        assert_eq!(refused.code(), "guardrail_consent_required");
+        assert!(!refused.to_string().contains("enforced"));
         w.close().await;
     })
     .await;

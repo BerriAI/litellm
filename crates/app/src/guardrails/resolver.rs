@@ -11,7 +11,8 @@ use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::mounts::{
     FrozenGuardrailSet, InstanceStatus, ModifyForbidden, MountCandidate, MountCandidates,
-    MountSource, RequestGuardrailFields, ResolveOptions, TeamGuardrailFlags, may_modify, resolve,
+    MountSource, RequestGuardrailFields, RequestedGuardrail, ResolveOptions, TeamGuardrailFlags,
+    may_modify, resolve,
 };
 use litellm_domain::ids::{DeploymentId, GuardrailId, OrgId};
 use litellm_domain::integrations::consent::DataCategory;
@@ -22,6 +23,7 @@ use litellm_ports::guardrail::{PolicyAttachment, PolicySource, ResolveCtx};
 use serde_json::{Map, Value};
 
 use crate::config::{Snapshot, SnapshotHandle};
+use crate::guardrails::view::GuardrailProtocolUnsupported;
 use crate::license::{RuntimeDecision, RuntimeGate};
 
 /// Why a request cannot be bound to its guardrails. No variant carries request content or
@@ -41,26 +43,40 @@ pub enum GuardrailBindError {
         guardrail: GuardrailId,
         driver: String,
     },
+    #[error(
+        "a platform-enforced guardrail needs your organization's consent before requests can be served"
+    )]
+    EnforcedConsentRequired,
+    #[error("guardrail {guardrail} has a configuration that cannot be bound")]
+    InvalidInstance { guardrail: GuardrailId },
+    #[error(transparent)]
+    ProtocolUnsupported(#[from] GuardrailProtocolUnsupported),
 }
 
 impl GuardrailBindError {
     pub fn status(&self) -> u16 {
         match self {
-            GuardrailBindError::LicenseRequired { .. } => 403,
+            GuardrailBindError::LicenseRequired { .. }
+            | GuardrailBindError::EnforcedConsentRequired => 403,
             GuardrailBindError::ModificationForbidden(_) => ModifyForbidden::STATUS,
             GuardrailBindError::UnknownGuardrail { .. }
             | GuardrailBindError::NotOverridable { .. } => 400,
-            GuardrailBindError::UnknownDriver { .. } => 503,
+            GuardrailBindError::UnknownDriver { .. }
+            | GuardrailBindError::InvalidInstance { .. } => 503,
+            GuardrailBindError::ProtocolUnsupported(_) => GuardrailProtocolUnsupported::STATUS,
         }
     }
 
     pub fn code(&self) -> &'static str {
         match self {
             GuardrailBindError::LicenseRequired { .. } => "license_required",
+            GuardrailBindError::EnforcedConsentRequired => "guardrail_consent_required",
             GuardrailBindError::ModificationForbidden(_) => ModifyForbidden::CODE,
             GuardrailBindError::UnknownGuardrail { .. } => "unknown_guardrail",
             GuardrailBindError::NotOverridable { .. } => "guardrail_param_not_overridable",
-            GuardrailBindError::UnknownDriver { .. } => "guardrail_unavailable",
+            GuardrailBindError::UnknownDriver { .. }
+            | GuardrailBindError::InvalidInstance { .. } => "guardrail_unavailable",
+            GuardrailBindError::ProtocolUnsupported(_) => GuardrailProtocolUnsupported::CODE,
         }
     }
 }
@@ -71,13 +87,6 @@ impl GuardrailBindError {
 pub enum ResolveStage {
     PreCall,
     PostCall { deployment: DeploymentId },
-}
-
-/// One entry of the request body's `guardrails` field.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RequestedGuardrail {
-    pub name: String,
-    pub extra_body: Option<Map<String, Value>>,
 }
 
 /// `opts` and `team` come from the management plane. A request body reaches the resolver only as
@@ -220,6 +229,13 @@ impl<'a> Library<'a> {
         }
         match row.owner_org {
             Some(owner) => Ok(owner == self.org),
+            None if row.enforced => {
+                if self.consented(row)? {
+                    Ok(true)
+                } else {
+                    Err(GuardrailBindError::EnforcedConsentRequired)
+                }
+            }
             None => self.consented(row),
         }
     }
