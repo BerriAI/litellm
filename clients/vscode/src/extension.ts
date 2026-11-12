@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { GatewayHttpError, streamChat, toWireMessages, type ChatPart, type SourceMessage } from "./chat.ts";
-import { API_KEY_SECRET, endpoint, loadGatewayConfig, type GatewayConfig } from "./config.ts";
+import { API_KEY_SECRET, applicationSetting, BASE_URL_SETTING, encodeStoredKey, endpoint, loadGatewayConfig, parseBaseUrl, type GatewayConfig, type SettingsReader } from "./config.ts";
 import { estimateTokens, GATEWAY_DEFAULT_EFFORT, isChatModel, parseModelList, REASONING_EFFORT_KEY, toModelInformation, type ModelInformation } from "./models.ts";
 
 export const VENDOR = "litellm";
@@ -44,6 +44,11 @@ const toVscodePart = (part: ChatPart): vscode.LanguageModelResponsePart => {
   }
 };
 
+const applicationSettings = (): SettingsReader => {
+  const configuration = vscode.workspace.getConfiguration(VENDOR);
+  return { get: (key) => applicationSetting(configuration.inspect(key)) };
+};
+
 const messageText = (message: string | vscode.LanguageModelChatRequestMessage): string =>
   typeof message === "string"
     ? message
@@ -67,7 +72,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Mod
   }
 
   private config(): Promise<GatewayConfig> {
-    return loadGatewayConfig(vscode.workspace.getConfiguration(VENDOR), this.context.secrets);
+    return loadGatewayConfig(applicationSettings(), this.context.secrets);
   }
 
   async provideLanguageModelChatInformation(options: { readonly silent: boolean }, token: vscode.CancellationToken): Promise<ModelInformation[]> {
@@ -140,7 +145,8 @@ const promptForApiKey = async (context: vscode.ExtensionContext, provider: LiteL
   if (key === undefined || key.trim() === "") {
     return;
   }
-  await context.secrets.store(API_KEY_SECRET, key.trim());
+  const origin = parseBaseUrl(applicationSettings().get(BASE_URL_SETTING)).origin;
+  await context.secrets.store(API_KEY_SECRET, encodeStoredKey(origin, key.trim()));
   provider.refresh();
 };
 
