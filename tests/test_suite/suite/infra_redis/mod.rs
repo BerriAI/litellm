@@ -9,5 +9,5 @@ mod health;
 pub(crate) mod limiter;
 mod limiter_diff;
 mod limiter_equivalence;
-mod mcp;
+pub(crate) mod mcp;
 mod sessions;

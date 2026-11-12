@@ -34,9 +34,9 @@ use ulid::Ulid;
 
 use super::limiter::connect;
 
-const TAG_KEY: [u8; 32] = [7u8; 32];
+pub(crate) const TAG_KEY: [u8; 32] = [7u8; 32];
 
-fn cfg() -> McpRedisConfig {
+pub(crate) fn cfg() -> McpRedisConfig {
     McpRedisConfig {
         idle_ttl: Duration::from_secs(60),
         replay_window: Duration::from_secs(60),
@@ -64,7 +64,7 @@ async fn rig(case: &str, config: McpRedisConfig) -> Rig {
     }
 }
 
-fn sid() -> SessionId {
+pub(crate) fn sid() -> SessionId {
     SessionId::new(format!("S{}", Ulid::new())).unwrap()
 }
 
@@ -80,7 +80,7 @@ fn ms(ms: i64) -> Timestamp {
     Timestamp::from_millisecond(ms).unwrap()
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
 }
 
@@ -88,7 +88,7 @@ fn fp(principal: &str) -> OwnerFp {
     owner_fingerprint(Some(principal), None, &RouteScope::Aggregate, None).unwrap()
 }
 
-fn record(principal: &str, org: Option<OrgId>, last_seen: i64) -> McpSessionRecord {
+pub(crate) fn record(principal: &str, org: Option<OrgId>, last_seen: i64) -> McpSessionRecord {
     McpSessionRecord {
         owner_fp: fp(principal),
         principal_ref: principal.to_owned(),
@@ -452,6 +452,8 @@ async fn every_operation_runs_its_scripts_on_one_hash_tag() {
     let home = instance();
     create(&r, &s, &rec).await;
     r.sessions.touch(&s, Duration::from_secs(60)).await.unwrap();
+    r.sessions.replace_init(&s, b"{}").await.unwrap();
+    r.sessions.load_init(&s).await.unwrap();
     let lease = r
         .sessions
         .lease_in_flight(&s, &home, Duration::from_secs(5))
