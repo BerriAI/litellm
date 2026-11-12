@@ -433,12 +433,14 @@ impl PriceLookup for Overlaid {
 async fn catalog_with_seeded_overrides() -> CatalogDocument {
     let db = TestDb::fresh("p5_s1_seeded_overrides").unwrap();
     let pool = db.pool().await.unwrap();
-    let content = sqlx::query_scalar::<_, Value>(
-        "SELECT content FROM price_override_versions WHERE revision = 0",
+    let seeded = sqlx::query!(
+        "SELECT revision, content FROM price_override_versions ORDER BY revision DESC LIMIT 1"
     )
     .fetch_one(&pool)
     .await
     .unwrap();
+    assert_eq!(seeded.revision, 0);
+    let content = seeded.content;
     let parsed = parse_model_prices(&content).unwrap();
     assert!(parsed.rejected.is_empty(), "{:?}", parsed.rejected);
     let base = parse_document(&std::fs::read(litellm_test_suite::catalog_path()).unwrap()).unwrap();

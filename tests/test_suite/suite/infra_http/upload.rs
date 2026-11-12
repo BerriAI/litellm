@@ -57,9 +57,13 @@ async fn upstream(seen: Arc<Seen>) -> String {
             }
             if tail.ends_with(TERMINATOR) {
                 seen.complete.store(true, Ordering::SeqCst);
-                let _ = socket
+                if socket
                     .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
-                    .await;
+                    .await
+                    .is_err()
+                {
+                    tracing::debug!("upload_test_peer_closed_before_the_answer");
+                }
                 return;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
