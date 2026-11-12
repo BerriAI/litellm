@@ -393,6 +393,15 @@ async fn forged_toolset_header_is_dropped() {
     )];
     let rig = Rig::new("authz_forged_toolset", world).await;
     let principal = rig.keyed();
+    rig.put(
+        "key",
+        key_of(&principal),
+        &McpPermissionSet {
+            toolsets: Some(BTreeSet::from([granted.id, ungranted.id])),
+            ..McpPermissionSet::default()
+        },
+    )
+    .await;
     let forged = headers(&[
         ("x-mcp-toolset-id", &ungranted.id.to_string()),
         ("x-mcp-toolset", "ungranted"),
