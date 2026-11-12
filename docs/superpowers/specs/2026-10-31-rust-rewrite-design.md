@@ -2058,6 +2058,16 @@ PG outbox 只传播已提交事实，不负责财务结算：业务事务只写�
 - **会话持久化失败则 `initialize` 失败**：`initialize_session` 在返回前写入会话记录，写入失败即返回错误、不下发 `Mcp-Session-Id`（rmcp 默认只记 `warn` 并照常返回会话 id，不沿用）。
 - **回放失败必须报错，禁止静默空流**：带 `Last-Event-ID` 的 GET（有状态 resume 与 2026-07-28 无状态路径）由所有权层在交给 rmcp 之前完成事件 id 归属校验并取得回放流；事件 id 不属于当前会话或 principal 返回 404 `foreign_session`，事件存储不可用或 `replay_events_after` 出错返回 503，均不返回 200。响应已开始后回放或 tail 中途失败，先写一条显式错误事件（`notifications/message`，level `error`）再关闭流，客户端据此重连。不沿用 rmcp 在 `resume` 失败时返回空 200 流的行为。窗口外但归属合法的事件 id 仍按下文"回放窗口"补发整窗并先发 `warning`。
 
+**Task 16 落地裁定 E-P7T16-1 至 E-P7T16-6（实现期回写，P7 Task 16）**：
+
+- **E-P7T16-1 所有权层自己提供每一个带 `Last-Event-ID` 的 GET**。rmcp 在无会话路径上只会向 `SessionManager::event_store()` 取回放，而该接口不带会话 id，与 E-T15-1 的"每会话一个事件存储"冲突，因此 `GatewaySessionManager::event_store()` 返回 `None`，rmcp 自己的 2026-07-28 无状态 GET 恒为 405。所有权层对带 `Mcp-Session-Id` 的 `Last-Event-ID` GET 先校验 `owner_fp`、墓碑并 `touch`，再经 `GatewaySessionManager::resume_stream`（先开回放、再 CAS 取得流持有权）自己写出 SSE，rmcp 的 `resume` 空 200 路径因此不可达。不带会话 id 的 `Last-Event-ID` GET 返回 404 `foreign_session`：无状态响应流不落事件存储（`event_store()` 为 `None`），不存在可续传的无状态事件 id，任何此类 id 都是别处的 id。
+- **E-P7T16-2 `Last-Event-ID: 0`**。`event_store()` 为 `None` 时 rmcp 在 standalone GET 前补的 priming 事件 id 是 `0`，客户端断线后会带回它。所有权层把它视为"尚未收到事件"，去掉该头后按普通 standalone GET 处理，而不是当作外来 id 返回 404。
+- **E-P7T16-3 客户端响应的转交在所有权层完成**。rmcp 把 `accept_message` 错误映射为 500，而"等待方已不在"要求 404，所以所有权层对带会话 id 的 JSON-RPC response 先调 `GatewaySessionManager::route_client_response`（查 `pending:{sid}:{rpc_id}`：本实例则交给 rmcp，他处则经实例频道转交并返回 202，不存在则 404 并丢弃）。`accept_message` 本身只委托本地 worker。`pending` 的登记由管理器完成：经过管理器写出泵的每个服务端到客户端 request（elicitation、sampling、roots）在发给客户端前登记，登记失败只记 `warn`，此时响应仅能在本实例处理。
+- **E-P7T16-4 在途租约与流持有**。每个 `create_stream`（POST 请求流）取一个 `lease_in_flight`，泵结束时释放，不续租，`lease_ttl` 取"单个请求的最长时间"；崩溃实例的租约由 TTL 回收。standalone 与 resume 流经 `claim_stream` 取得持有权，旧持有者收到 `Revoke` 后关流；`Revoke` 丢失时，持有者每 `epoch_check_interval` 读一次 `stream_epoch`，epoch 已超过自己或会话已不存在即关流，因此 `Revoke` 只是加速，不是正确性依赖。
+- **E-P7T16-5 身份来自请求扩展**。所有权层要求认证中间件在请求扩展里放入 `SessionOrigin { owner_fp, principal_ref, config_generation, scope, meta }`（Task 18、21、40 提供），管理器在新建会话时据此写记录；缺失时返回 500 `missing_identity` 并记 `error`，不创建会话。对 `initialize` 请求，所有权层去掉客户端自带的 `Mcp-Session-Id` 头（会话固定）并先做 per-owner 上限检查（`enforce_cap`，驱逐的会话在本实例关闭 worker，全部在途返回 429，存储不可用返回 503）。
+- **E-P7T16-6 `restore_session` 不登记实例**。端口没有"登记实例"的方法，管理视图的实例列表来自租约与 `claim_stream`，恢复只重建本地 worker 并带 `SessionRestoreMarker` 重放 `initialize`；恢复重放到达 `initialize_session` 时不再 `create` 记录，只确认记录仍存活，否则关闭本地会话并失败。
+
+
 adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8，其中 S7 跨会话事件 id 被拒绝并返回错误、S8 以 GET/resume 流断言只有一个流持有者；SIGKILL 续传、SIGTERM 排空、并发恢复只留一个持有者、窗口外回放、跨实例 elicitation 回应、Redis 不可用时 `initialize` 失败、无状态跨 principal 事件 id 被拒、`keep_alive` 关闭后从 Redis 恢复且不重复副作用、回放时事件存储故障返回错误或显式错误事件而非空 200 流）是 P7 的退出条件。POST 的响应流（JSON 或 SSE）由接收该 POST 的实例持有，期间上游发起的 sampling/elicitation/roots/progress 通过这条响应流发给客户端，不需要跨实例转交。
 
 **客户端对服务端请求的回应**（JSON-RPC response，例如 elicitation 结果）可能落在另一个实例：等待方实例在 `lgw:mcp:pending:{sid}:{rpc_id}` 写入自身实例 id（TTL = 该请求超时），接收方实例查到等待方后经 Redis sharded pub/sub 频道 `lgw:mcp:inst:{instance_id}` 转交；等待方已不存在时返回 404 并丢弃。转交消息只包含会话 id、rpc id 与响应正文，不含凭证。
