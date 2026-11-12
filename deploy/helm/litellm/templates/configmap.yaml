@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "litellm.fullname" . }}
+  labels:
+    {{- include "litellm.labels" . | nindent 4 }}
+data:
+  litellm.toml: |
+    {{- .Values.config.bootstrap | trimSuffix "\n" | nindent 4 }}

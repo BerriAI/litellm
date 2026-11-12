@@ -1,0 +1,12 @@
+The gateway is running as {{ include "litellm.fullname" . }} with role {{ .Values.role }}.
+
+Reach it inside the cluster at http://{{ include "litellm.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+For a quick local check run
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "litellm.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+and open http://127.0.0.1:{{ .Values.service.port }}/health/ready
+
+Pods get {{ .Values.terminationGracePeriodSeconds }} seconds to stop. The worst case shutdown with these values is {{ include "litellm.minTerminationGrace" . }} seconds.
+{{- if not .Values.drain.enabled }}
+drain.enabled is false, so no preStop hook runs and the gateway only drains through the readiness probe after SIGTERM.
+{{- end }}
+The chart never runs database DDL. An empty database must be initialized once before the first install.
