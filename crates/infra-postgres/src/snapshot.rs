@@ -39,6 +39,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::catalog::fetch_active_meta;
+use crate::guardrails::fetch_guardrails;
 use crate::ids::{from_uuid, to_uuid};
 use crate::kek::kek_state;
 use crate::listener::PgConfigSubscription;
@@ -161,11 +162,11 @@ impl SnapshotSource for PgSnapshotSource {
     }
 }
 
-fn db(error: impl Display) -> SnapshotError {
+pub(crate) fn db(error: impl Display) -> SnapshotError {
     SnapshotError::Db(error.to_string())
 }
 
-fn decode(table: &'static str, id: impl Display, reason: impl Display) -> SnapshotError {
+pub(crate) fn decode(table: &'static str, id: impl Display, reason: impl Display) -> SnapshotError {
     SnapshotError::Decode {
         table,
         id: id.to_string(),
@@ -173,11 +174,11 @@ fn decode(table: &'static str, id: impl Display, reason: impl Display) -> Snapsh
     }
 }
 
-fn org_id(id: Uuid) -> OrgId {
+pub(crate) fn org_id(id: Uuid) -> OrgId {
     OrgId::new(from_uuid(id))
 }
 
-fn version(table: &'static str, id: Uuid, value: i64) -> Result<u64, SnapshotError> {
+pub(crate) fn version(table: &'static str, id: Uuid, value: i64) -> Result<u64, SnapshotError> {
     u64::try_from(value).map_err(|_| decode(table, from_uuid(id), format!("version {value}")))
 }
 
@@ -224,7 +225,7 @@ fn logging_policy(
 }
 
 /// An integer column whose CHECK keeps it non-negative, converted to its unsigned type.
-fn unsigned<S: Copy + Display, T: TryFrom<S>>(
+pub(crate) fn unsigned<S: Copy + Display, T: TryFrom<S>>(
     table: &'static str,
     id: Uuid,
     field: &str,
@@ -233,7 +234,7 @@ fn unsigned<S: Copy + Display, T: TryFrom<S>>(
     T::try_from(value).map_err(|_| decode(table, from_uuid(id), format!("{field} {value}")))
 }
 
-fn unsigned_opt<S: Copy + Display, T: TryFrom<S>>(
+pub(crate) fn unsigned_opt<S: Copy + Display, T: TryFrom<S>>(
     table: &'static str,
     id: Uuid,
     field: &str,
@@ -278,6 +279,7 @@ async fn load_entities(
     let mut projects = fetch_projects(conn, &uuids).await?;
     let mut tags = fetch_tags(conn, &uuids).await?;
     let mut grants = fetch_grants(conn, &uuids).await?;
+    let mut guardrails = fetch_guardrails(conn, want_global, &uuids).await?;
     let (g_groups, mut o_groups) = partition(fetch_groups(conn, want_global, &uuids).await?, |r| {
         r.owner_org
     });
@@ -299,6 +301,7 @@ async fn load_entities(
             kek: fetch_kek(conn).await?,
             overrides_revision,
             price_overrides,
+            guardrails: guardrails.global,
         })
     } else {
         None
@@ -314,6 +317,7 @@ async fn load_entities(
             projects: projects.remove(id).unwrap_or_default(),
             tags: tags.remove(id).unwrap_or_default(),
             grants: grants.remove(id).unwrap_or_default(),
+            guardrails: guardrails.orgs.remove(id).unwrap_or_default(),
         });
         out.insert(*id, config);
     }

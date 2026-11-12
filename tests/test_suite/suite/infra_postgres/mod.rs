@@ -5,6 +5,7 @@ mod catalog;
 mod credentials;
 mod event_log;
 mod export_runs;
+mod guardrails;
 mod identity;
 mod ids;
 mod instances;

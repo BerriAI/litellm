@@ -15,6 +15,11 @@ pub enum OnFail {
     Open,
 }
 
+persisted_names!(OnFail, as_str, {
+    Closed => "fail_closed",
+    Open => "fail_open",
+});
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardrailStatus {
     Success,

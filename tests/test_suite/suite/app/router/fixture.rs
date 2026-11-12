@@ -582,6 +582,7 @@ impl World {
             projects: Vec::new(),
             tags: Vec::new(),
             grants: self.grants.clone(),
+            guardrails: Default::default(),
         };
         let data = ConfigSnapshotData {
             revisions: RevisionVector::default(),
@@ -593,6 +594,7 @@ impl World {
                 kek: self.kek.clone(),
                 overrides_revision: 0,
                 price_overrides: None,
+                guardrails: Default::default(),
             },
             orgs: BTreeMap::from([(self.org, org)]),
         };

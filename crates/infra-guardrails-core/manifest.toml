@@ -48,6 +48,7 @@ config_schema = "HideSecretsConfig"
 secrets = []
 request_overridable = []
 data_categories = ["content"]
+license_feature = "ent_guardrail.secret_detection"
 
 [[driver]]
 id = "block_code_execution"

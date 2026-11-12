@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM guardrail_mounts WHERE scope_kind = $1 AND scope_id = $2 AND guardrail_id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ba60119cbfbc1c9a89c852359765f68a1de088d9731a9f1b2866b17a73dbabdc"
+}

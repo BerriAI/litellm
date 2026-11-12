@@ -94,7 +94,14 @@ fn without_a_p8_driver_no_server_registry_is_generated() {
 
 #[test]
 fn the_manifest_rejects_what_would_generate_a_broken_registry() {
-    let cases: [(&str, String); 6] = [
+    let cases: [(&str, String); 7] = [
+        (
+            "unknown license feature `no.such`",
+            P8_DRIVER.replace(
+                "data_categories = [\"content\"]",
+                "data_categories = [\"content\"]\nlicense_feature = \"no.such\"",
+            ),
+        ),
         (
             "registered twice",
             P8_DRIVER.replace("azure/prompt_shield", "mcp_jwt_signer"),
@@ -135,4 +142,55 @@ fn unknown_manifest_fields_and_bad_ids_are_refused() {
     ));
     let bad_id = P8_DRIVER.replace("azure/prompt_shield", "Azure Shield");
     assert!(rejection(&bad_id).contains("id must be"));
+}
+
+#[test]
+fn the_generated_driver_kind_carries_every_rule_of_its_manifest_entry() {
+    let manifest = parse_manifest(
+        &std::fs::read_to_string(workspace_root().join(GUARDRAIL_MANIFEST)).unwrap(),
+    )
+    .unwrap();
+    for entry in &manifest.driver {
+        let kind = DriverKind::from_name(&entry.id).unwrap();
+        let categories: Vec<&str> = kind.data_categories().iter().map(|c| c.as_str()).collect();
+        assert_eq!(categories, entry.data_categories, "{}", entry.id);
+        assert_eq!(
+            kind.request_overridable(),
+            entry.request_overridable.as_slice(),
+            "{}",
+            entry.id
+        );
+        assert_eq!(
+            kind.license_feature().map(|f| f.id()),
+            entry.license_feature.as_deref(),
+            "{}",
+            entry.id
+        );
+    }
+    assert_eq!(
+        DriverKind::HideSecrets.license_feature().map(|f| f.id()),
+        Some("ent_guardrail.secret_detection")
+    );
+}
+
+#[test]
+fn a_manifest_license_feature_and_overridable_keys_render_into_the_driver_kind() {
+    let entry = P8_DRIVER
+        .replace(
+            "request_overridable = []",
+            "request_overridable = [\"threshold\"]",
+        )
+        .replace(
+            "data_categories = [\"content\"]",
+            "data_categories = [\"content\", \"tools\"]\nlicense_feature = \"ent_guardrail.llm_guard\"",
+        );
+    let files = render(&parse_manifest(&with_entry(&entry)).unwrap());
+    let kind = files.iter().find(|f| f.path == DRIVER_KIND_PATH).unwrap();
+    for line in [
+        "DriverKind::AzurePromptShield => &[DataCategory::Content, DataCategory::Tools],",
+        "DriverKind::AzurePromptShield => &[\"threshold\"],",
+        "DriverKind::AzurePromptShield => Some(FeatureId::EntGuardrailLlmGuard),",
+    ] {
+        assert!(kind.content.contains(line), "{line}");
+    }
 }

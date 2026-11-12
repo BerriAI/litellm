@@ -13,6 +13,7 @@ pub mod end_users;
 pub mod event_log;
 pub mod error;
 pub mod export_runs;
+pub mod guardrails;
 pub mod idempotency;
 pub mod identity;
 pub mod ids;

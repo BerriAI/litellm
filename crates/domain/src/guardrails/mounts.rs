@@ -15,6 +15,7 @@ pub enum MountSource {
     Project,
     Key,
     ModelGroup,
+    Deployment,
     Request,
     Policy,
 }
@@ -28,7 +29,7 @@ impl MountSource {
             MountSource::Team => 2,
             MountSource::Project => 3,
             MountSource::Key => 4,
-            MountSource::ModelGroup => 5,
+            MountSource::ModelGroup | MountSource::Deployment => 5,
             MountSource::Request => 6,
         }
     }
@@ -215,3 +216,18 @@ pub fn may_modify(
         Err(ModifyForbidden { fields })
     }
 }
+
+/// Only an `Active` instance mounts anywhere; a submitted or refused one is invisible to
+/// every resolution, including a request that names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceStatus {
+    Active,
+    PendingReview,
+    Rejected,
+}
+
+persisted_names!(InstanceStatus, as_str, {
+    Active => "active",
+    PendingReview => "pending_review",
+    Rejected => "rejected",
+});

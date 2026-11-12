@@ -97,6 +97,7 @@ impl Shared {
                 kek: None,
                 overrides_revision: 0,
                 price_overrides: None,
+                guardrails: Default::default(),
             }),
             orgs: im::HashMap::new(),
             catalog: None,
