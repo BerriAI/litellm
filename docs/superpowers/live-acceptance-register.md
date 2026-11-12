@@ -590,8 +590,8 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 |---|---|---|
 | azure 模型级端点 | `LITELLM_TEST_AZURE_OPENAI_ENDPOINT`、`LITELLM_TEST_AZURE_OPENAI_API_KEY` | 每个端点在 deployment 路径与默认 `api-version` 下的真实状态码，`2025-02-01-preview` 是否被 images 与 audio 接受，speech 的流式格式 |
 | azure Azure AD 主机钉死 | `LITELLM_TEST_AZURE_AD_TOKEN` | `.openai.azure.com`、`.services.ai.azure.com` 之外的主机一律拒绝，真实资源上的 bearer 是否被所有模型级与资源级端点接受 |
-| azure_ai rerank（Task 20b，未实现） | `LITELLM_TEST_AZURE_AI_ENDPOINT`、`LITELLM_TEST_AZURE_AI_API_KEY` | 微软官方页只写 Foundry 暴露 Cohere 的 `v2/rerank`，路径 `/providers/cohere/v2/rerank`、`api-version` 与计费单位 `search_units` 只见于第三方文档，需 live 取得后再实现 |
-| azure_ai ocr（Task 20b，未实现） | 同上 | Mistral Document AI 的路径（第三方称 `/providers/mistral/azure/ocr`）、请求体与 `usage_info.pages_processed` 官方页均未写 |
-| azure_ai img、imgedit（Task 20b，未实现） | 同上 | 随模型而异（gpt-image 走 `/openai/deployments`，flux 与 MAI 各有线格式），需要按模型家族裁定承接范围 |
-| azure_ai vs（Task 20b，未实现） | 同上 | 参考实现是 Azure AI Search 的线格式，官方文档尚未核对，且没有对应的 `SpecService` |
-| azure_ai resp（Task 20b，未实现） | 同上 | 官方 v1 页说 Responses 可用于 Foundry 销售的模型（`/openai/v1/responses`），非 Azure 销售模型的覆盖范围未写 |
+| azure_ai rerank（Task 20b，已实现，路径待核对） | `LITELLM_TEST_AZURE_AI_ENDPOINT`、`LITELLM_TEST_AZURE_AI_API_KEY` | `cohere-rerank*` 部署发往 `{resource}/providers/cohere/v2/rerank`，微软官方页只写 Foundry 暴露 Cohere 的 `v2/rerank`，路径、是否需要 `api-version`、api-key 头与 `meta.billed_units.search_units` 只见于第三方文档，待 live 核对，读不到用量时按准入上界结算 |
+| azure_ai ocr（Task 20b，已实现，路径待核对） | 同上 | `mistral-document-ai*` 部署发往 `{resource}/providers/mistral/azure/ocr`，路径（第三方称）、请求体与 `usage_info.pages_processed` 官方页均未写，待 live 核对 |
+| azure_ai img、imgedit（Task 20b，仅 gpt-image 已实现） | 同上 | `gpt-image*` 走 `{resource}/openai/deployments/{model}/images/generations 或 edits?api-version=`（默认 `2025-04-01-preview`，微软页示例主机为 `.openai.azure.com`，Foundry 主机 `.services.ai.azure.com` 是否接受该路径待核对）。flux 与 MAI 的线格式未记录，现一律拒绝，variation 无依据，一律拒绝 |
+| azure_ai vs（Task 20b，未实现） | 同上 | 参考实现是 Azure AI Search 的线格式，官方文档未核对，且没有对应的 `SpecService`，不发明，保持未实现 |
+| azure_ai resp（Task 20b，仅 Azure 销售的模型已实现） | 同上 | 路径 `{resource}/openai/v1/responses?api-version=preview`，微软页示例主机为 `.openai.azure.com`，`.services.ai.azure.com` 是否接受、是否需要 `api-version`、usage 字段名待核对。非 Azure 销售的模型（claude、deepseek、llama、gpt-oss 等）一律拒绝 |
