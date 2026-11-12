@@ -52,6 +52,7 @@ use ulid::Ulid;
 use url::Url;
 
 mod p5_s4a;
+mod p5_s4b;
 
 const CLAUDE: &str = "anthropic.claude-3-5-sonnet-20241022-v2:0";
 const NOVA: &str = "amazon.nova-lite-v1:0";
@@ -179,7 +180,9 @@ fn error_reply(status: u16, error_type: &str, body: &str) -> Behavior {
 
 #[derive(Debug, Clone)]
 struct Recorded {
+    method: String,
     path: String,
+    query: Option<String>,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
@@ -256,7 +259,9 @@ async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(Recorded {
+            method: parts.method.to_string(),
             path: parts.uri.path().to_owned(),
+            query: parts.uri.query().map(str::to_owned),
             headers: parts
                 .headers
                 .iter()
