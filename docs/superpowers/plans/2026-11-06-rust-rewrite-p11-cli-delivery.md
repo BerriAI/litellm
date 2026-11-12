@@ -1008,7 +1008,7 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 | 编号 | 裁定 | 来源 | 影响任务 |
 |---|---|---|---|
-| 无 | 无 | 无 | 无 |
+| E-T5-1 | crypto provider：CLI 与 client 强制只用 `ring`（依赖图用例留给 Task 13）。server 本阶段保留 `ring` 与 `aws-lc` 并存。`aws-lc-sys` 的来源只有 `infra-cloud-auth` 下的两条：`aws-config` 默认 HTTPS 客户端（`aws-smithy-http-client` 的 `rustls-aws-lc`）与 `azure_core -> typespec_client_core -> reqwest 0.13.5` 的 `rustls`（固定 `__rustls-aws-lc-rs`）。`quinn-proto` 不是来源。收敛 server 需改 `infra-cloud-auth` 的 HTTP 客户端注入并编译验证，Task 5 的"收敛则改特性并 `cargo check`"分支未执行 | `docs/adrs/adr_043_single_crypto_provider.md`，`cargo tree --offline --locked` 实测（2026-11-12） | 5、13、42a |
 
 ## 匹配性审查与修订记录
 
