@@ -1,4 +1,3 @@
-import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
 export const API_KEY_SECRET = "litellm.apiKey";
@@ -17,11 +16,7 @@ export interface SettingsReader {
   get(key: string): unknown;
 }
 
-export type HostResolver = (host: string) => Promise<readonly string[]>;
-
 export class ConfigError extends Error {}
-
-export const resolveAllAddresses: HostResolver = async (host) => (await lookup(host, { all: true })).map((entry) => entry.address);
 
 const isLoopbackAddress = (address: string): boolean => {
   const mapped = address.toLowerCase().startsWith("::ffff:") ? address.slice(7) : address;
@@ -31,16 +26,12 @@ const isLoopbackAddress = (address: string): boolean => {
   return isIP(mapped) === 6 && mapped === "::1";
 };
 
-const isLoopbackHost = async (hostname: string, resolve: HostResolver): Promise<boolean> => {
+const isLoopbackHost = (hostname: string): boolean => {
   const host = hostname.startsWith("[") ? hostname.slice(1, -1) : hostname;
-  if (isIP(host) !== 0) {
-    return isLoopbackAddress(host);
-  }
-  const addresses = await resolve(host).catch(() => []);
-  return addresses.length > 0 && addresses.every(isLoopbackAddress);
+  return host.toLowerCase() === "localhost" || (isIP(host) !== 0 && isLoopbackAddress(host));
 };
 
-export const parseBaseUrl = async (raw: unknown, resolve: HostResolver): Promise<URL> => {
+export const parseBaseUrl = (raw: unknown): URL => {
   if (typeof raw !== "string" || raw.trim() === "") {
     throw new ConfigError("litellm.baseUrl is not set");
   }
@@ -58,23 +49,48 @@ export const parseBaseUrl = async (raw: unknown, resolve: HostResolver): Promise
   if (url.protocol !== "http:") {
     throw new ConfigError("litellm.baseUrl must use https, or http for a loopback host");
   }
-  if (!(await isLoopbackHost(url.hostname, resolve))) {
+  if (!isLoopbackHost(url.hostname)) {
     throw new ConfigError("litellm.baseUrl uses plain http to a host that is not loopback. Use https");
   }
   return url;
 };
 
-export const loadGatewayConfig = async (
-  settings: SettingsReader,
-  secrets: SecretReader,
-  resolve: HostResolver = resolveAllAddresses,
-): Promise<GatewayConfig> => {
-  const baseUrl = await parseBaseUrl(settings.get(BASE_URL_SETTING), resolve);
-  const apiKey = (await secrets.get(API_KEY_SECRET))?.trim();
-  if (apiKey === undefined || apiKey === "") {
+export interface SettingInspection {
+  readonly defaultValue?: unknown;
+  readonly globalValue?: unknown;
+  readonly workspaceValue?: unknown;
+  readonly workspaceFolderValue?: unknown;
+}
+
+export const applicationSetting = (inspection: SettingInspection | undefined): unknown => inspection?.globalValue ?? inspection?.defaultValue;
+
+export const encodeStoredKey = (origin: string, key: string): string => JSON.stringify({ origin, key });
+
+const decodeStoredKey = (stored: string | undefined): { readonly origin: string; readonly key: string } | undefined => {
+  if (stored === undefined) {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(stored);
+    if (typeof parsed === "object" && parsed !== null && "origin" in parsed && "key" in parsed && typeof parsed.origin === "string" && typeof parsed.key === "string") {
+      return { origin: parsed.origin, key: parsed.key.trim() };
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+};
+
+export const loadGatewayConfig = async (settings: SettingsReader, secrets: SecretReader): Promise<GatewayConfig> => {
+  const baseUrl = parseBaseUrl(settings.get(BASE_URL_SETTING));
+  const stored = decodeStoredKey(await secrets.get(API_KEY_SECRET));
+  if (stored === undefined || stored.key === "") {
     throw new ConfigError('No API key is stored. Run "LiteLLM: Set API Key"');
   }
-  return { baseUrl, apiKey };
+  if (stored.origin !== baseUrl.origin) {
+    throw new ConfigError('The stored API key was entered for a different gateway. Run "LiteLLM: Set API Key"');
+  }
+  return { baseUrl, apiKey: stored.key };
 };
 
 export const endpoint = (config: GatewayConfig, path: string): URL => {

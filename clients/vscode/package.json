@@ -19,6 +19,13 @@
   ],
   "main": "./dist/src/extension.js",
   "activationEvents": [],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "The gateway URL is only read from user settings, never from the workspace.",
+      "restrictedConfigurations": ["litellm.baseUrl"]
+    }
+  },
   "contributes": {
     "languageModelChatProviders": [
       {
@@ -31,6 +38,7 @@
       "properties": {
         "litellm.baseUrl": {
           "type": "string",
+          "scope": "application",
           "default": "http://localhost:4000",
           "markdownDescription": "Base URL of the LiteLLM gateway. Plain http is accepted only for loopback hosts."
         }
