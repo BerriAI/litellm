@@ -64,6 +64,8 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use url::Url;
 
+mod p5_s5a;
+
 const GEMINI_MODEL: &str = "gemini-2.5-flash";
 const CLAUDE_MODEL: &str = "claude-haiku-4-5";
 const EMBED_MODEL: &str = "text-embedding-005";

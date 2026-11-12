@@ -22,9 +22,9 @@ use litellm_infra_cloud_auth::CloudAuthError;
 use litellm_infra_cloud_auth::gcp::GcpAuth;
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, ChatProvider, CostBoundProvider, CountTokensProvider,
-    DeploymentView, EmbeddingsProvider, FrozenRequest, MessagesProvider, Outcome, ParamMatrix,
-    Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, ResolvedCredentials, UpstreamError,
-    upstream_model_of,
+    DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenBody, FrozenRequest, ImagesProvider,
+    MessagesProvider, Outcome, ParamMatrix, Protocol, ProtocolSet, Provider, ProviderId,
+    ProviderPorts, RerankProvider, ResolvedCredentials, UpstreamError, upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings, messages};
 use litellm_util::framer::sse::SseEvent;
@@ -167,7 +167,7 @@ pub fn publisher_path(
 }
 
 /// The URL of `method` on the deployment's model, under its configured project and location.
-fn model_url(
+pub(crate) fn model_url(
     d: &DeploymentView<'_>,
     publisher: &str,
     model: &str,
@@ -188,6 +188,16 @@ fn model_url(
         method,
     )?;
     Ok(endpoint(d.base_url, &path, query))
+}
+
+fn media_protocol(model: &str) -> Option<Protocol> {
+    if crate::rerank::serves(model) {
+        Some(Protocol::Rerank)
+    } else if crate::images::serves(model) {
+        Some(Protocol::ImageGeneration)
+    } else {
+        None
+    }
 }
 
 fn embedding_batch(model: &str) -> u32 {
@@ -376,7 +386,7 @@ impl Decoder for ClaudeDecoder {
 
 #[derive(Clone)]
 pub struct VertexAdapter {
-    sender: Sender,
+    pub(crate) sender: Sender,
     tokens: moka::sync::Cache<[u8; 32], Arc<GcpAuth>>,
 }
 
@@ -393,7 +403,7 @@ impl VertexAdapter {
 
     /// The token goes only to a Google endpoint (or a host the deployment of the gateway names in
     /// `GoogleDeps::extra_token_hosts`).
-    fn pinned(&self, base: &Url) -> Result<(), UpstreamError> {
+    pub(crate) fn pinned(&self, base: &Url) -> Result<(), UpstreamError> {
         let named = base.host_str().is_some_and(|host| {
             self.sender
                 .deps
@@ -419,7 +429,11 @@ impl VertexAdapter {
             embeddings: Some(Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
             count_tokens: Some(Arc::clone(&adapter) as Arc<dyn CountTokensProvider>),
             models: None,
-            families: litellm_ports::provider::FamilyPorts::default(),
+            families: FamilyPorts {
+                images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
+                rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
+                ..FamilyPorts::default()
+            },
             bound: adapter,
         }
     }
@@ -622,6 +636,17 @@ impl Provider for VertexAdapter {
         match publisher_of(d) {
             Publisher::Google => {
                 let model = upstream_model_of(d.row, d.captured_model);
+                if let Some(protocol) = media_protocol(&model) {
+                    return Capabilities {
+                        native: ProtocolSet::EMPTY.with(protocol),
+                        params: ParamMatrix::default(),
+                        usage_source: BTreeMap::from([(protocol, UsageSource::Estimated)]),
+                        max_batch: None,
+                        tokenizer: None,
+                        count_tokens_native: false,
+                        assistant_prefill: false,
+                    };
+                }
                 let native = ProtocolSet::EMPTY
                     .with(Protocol::Chat)
                     .with(Protocol::Embeddings);
@@ -698,6 +723,9 @@ impl CostBoundProvider for VertexAdapter {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable> {
+        if let FrozenBody::Media(body) = &req.body {
+            return crate::media_bound(&self.sender.deps, &self.id(), d, body, price);
+        }
         crate::bound(
             &self.sender.deps,
             &self.id(),

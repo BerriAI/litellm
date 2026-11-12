@@ -618,3 +618,16 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | bedrock batch | `LITELLM_TEST_BEDROCK_*`、`LITELLM_TEST_BEDROCK_BATCH_ROLE_ARN`、`LITELLM_TEST_BEDROCK_S3_BUCKET` | 控制面 `POST /model-invocation-job`（主机 `bedrock.{region}.amazonaws.com`，签名名 `bedrock`），必填 `jobName`、`modelId`、`roleArn`、`inputDataConfig.s3InputDataConfig.s3Uri`、`outputDataConfig.s3OutputDataConfig.s3Uri`，可选 `modelInvocationType`（`InvokeModel` 或 `Converse`）、`timeoutDurationInHours`（24 至 168）、`clientRequestToken`。轮询 `GET /model-invocation-job/{jobIdentifier}`，状态 `Submitted`、`Validating`、`Scheduled`、`InProgress`、`Completed`、`PartiallyCompleted`、`Failed`、`Stopping`、`Stopped`、`Expired`，计数 `totalRecordCount`、`processedRecordCount`、`successRecordCount`、`errorRecordCount`。输入是 S3 上的 `.jsonl`，每行 `{recordId, modelInput}`，`modelInput` 随 `modelInvocationType` 取 InvokeModel 体或 Converse 体，输出在 S3 的 job 目录，行内含 `modelOutput`。待核对：停止作业的路径与状态码，输出文件名与行内 usage 字段（页面未给出，需录制），批量折扣是否在价格目录中，`roleArn` 与桶由谁配置 |
 | bedrock files（未实现） | 同上 | Bedrock 没有 Files API，文件只能是 S3 对象，需要 S3 的 SigV4（签名名 `s3`）PUT、GET、DELETE 与桶配置，且客户端给出的 `s3://` 不得直接发往上游 |
 | bedrock vs（未实现） | 同上 | 没有对应的官方线格式：OpenAI 向量库与 Bedrock 知识库（控制面 CreateKnowledgeBase 需要嵌入模型与存储配置）、S3 Vectors 不是一一映射，不发明 |
+
+## 40. P5 Task 22a 登记（vertex_ai 的 rerank 与 img 已实现，ocr、stt、tts、imgedit、字符计价未实现，E-P5T22-1 至 E-P5T22-3）
+
+下列事实取自 Google Cloud 文档（2026-11-12，`rankingConfigs.rank`、排序 API 概览、Imagen 生成与编辑页，文档示例，未录制）
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| vertex rerank | `LITELLM_TEST_VERTEX_*`，可选 `LITELLM_TEST_VERTEX_RANKING_LOCATION` | `POST https://discoveryengine.googleapis.com/v1/projects/{project}/locations/global/rankingConfigs/default_ranking_config:rank`，模型 `semantic-ranker-default-004`、`semantic-ranker-fast-004` 或 `@latest`。待核对：一个计费 query 对应多少 records（实现按每 100 条一个 query 的保守上界，页面未写，价目页取回为空），项目字段是项目编号还是项目 id 都被接受，`us` 与 `eu` 位置的主机前缀，分数是否恒在 0 到 1 |
+| vertex img | 同上 | `predict` 请求 `instances[{prompt}]`、`parameters{sampleCount 1 至 4, aspectRatio}`，响应 `predictions[{bytesBase64Encoded, mimeType, raiFilteredReason, prompt}]`。待核对：被安全过滤的预测是否计费（实现不计数），`raiFilteredReason` 在默认参数下是否返回（页面说需 `includeRaiReason`，因此全部被过滤时可能只得到空 predictions，实现按 malformed 处理），Imagen 4 的 `imagen-4.0-generate-001` 价格目录条目缺失，需要覆盖价 |
+| vertex imgedit（未实现） | 同上 | `imagen-3.0-capability-001` 的 `referenceImages`（`REFERENCE_TYPE_RAW`、`REFERENCE_TYPE_MASK`）、`editMode`、`editConfig.baseSteps`，文档标注该模型 2026-06-30 下线并建议改用 `gemini-2.5-flash-image`。问题：是否仍为已下线模型实现 predict 编辑，还是把编辑改走 Gemini 图像输出（generateContent，归 Task 22c 的 gemini 形态）。遮罩语义与 Bedrock 同样不能不解码图片就互转 |
+| vertex stt、tts（未实现） | 同上 | Speech-to-Text（`speech.googleapis.com`）与 Text-to-Speech（`texttospeech.googleapis.com`）是独立服务与主机，不在 aiplatform 主机下。问题：主机与项目配额参数如何配置，令牌是否复用 `cloud-platform` 范围，计费分别按 15 秒与字符，响应 `totalBilledTime` 是否可读 |
+| vertex ocr（未实现） | 同上 | Mistral OCR 的 Vertex 页（`partner-models/mistral-ocr`）当前返回 404，无法核对 rawPredict 路径与 `usage_info.pages_processed`，Document AI 是处理器形态（`processors/{id}:process`）。问题：承接哪一种，目录里只有 `vertex_ai/mistral-ocr-2505`（每页 0.0005）与 `deepseek-ocr-maas` |
+| vertex 字符计价聊天（未实现） | 同上 | `TextCharsIn` 在域层与 `apply.rs` 已有，但没有适配器生产它，Vertex 的 `usageMetadata` 没有字符数字段。问题：以请求文本字符数估算（Estimated）还是视为不可界定，选择影响所有按字符计价的老 Gemini 条目 |

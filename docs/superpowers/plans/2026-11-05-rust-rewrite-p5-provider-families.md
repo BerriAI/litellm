@@ -684,6 +684,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 #### Task 22a: vertex_ai 的 Call 形态（img、imgedit、stt、tts、rerank、ocr）与字符计价
 
+**状态（rerank 与 img 已实现，E-P5T22-1、E-P5T22-2，已回写设计 §7.4.2，live 登记 §40；imgedit、stt、tts、ocr、字符计价未实现，E-P5T22-3，各自的问题见登记 §40，待裁定）**：与计划偏差：没有新建 `audio.rs`，`images.rs` 与 `rerank.rs` 只承接 generation 与 Discovery Engine 排序，测试在 `google/p5_s5a.rs`（`google.rs` 的子模块）。`vertex_hosts_are_derived_from_a_validated_location_only` 以 `the_ranking_host_follows_the_ranking_location_not_the_vertex_location` 和位置校验用例代替，`char_priced_chat_models_fill_text_chars_in`、`vertex_ocr_bills_pages_processed`、`gemini_media_resolution_bound_falls_back_to_context_window` 未写。
+
 **Files:** Create `crates/infra-providers-google/src/{images.rs, audio.rs, rerank.rs, ocr.rs}`；Modify `lib.rs`、vertex chat 的 usage 映射（P3 Task 37 的文件，只在字符计价条目处加 `TextCharsIn` 填充）；Test `p5_s5a.rs`。
 - [ ] **Step 1: 核对并写失败测试**：BT-N 通用用例（`s5a`），另加 `vertex_hosts_are_derived_from_a_validated_location_only`、`char_priced_chat_models_fill_text_chars_in`（Task 2 的生产者，用内嵌目录里按字符计价的真实条目，断言 `price_missing` 为空）、`vertex_ocr_bills_pages_processed`、`gemini_media_resolution_bound_falls_back_to_context_window`。live：`e2e::p5_s5a_live::*`。
 - [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现与注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_s5a`，期望 PASS。
