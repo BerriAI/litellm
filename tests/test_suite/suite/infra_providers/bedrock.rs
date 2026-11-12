@@ -51,6 +51,8 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use url::Url;
 
+mod p5_s4a;
+
 const CLAUDE: &str = "anthropic.claude-3-5-sonnet-20241022-v2:0";
 const NOVA: &str = "amazon.nova-lite-v1:0";
 /// AWS Signature V4 test suite credentials
@@ -109,7 +111,9 @@ fn adapter() -> BedrockAdapter {
         prices: Arc::new(RealCatalog),
         clock: Arc::new(FixedClock),
         ids: Arc::new(Ulids),
+        estimate_margin_permille: 0,
     })
+    .unwrap()
 }
 
 fn price() -> PriceVersion {

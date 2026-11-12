@@ -595,3 +595,16 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | azure_ai img、imgedit（Task 20b，仅 gpt-image 已实现） | 同上 | `gpt-image*` 走 `{resource}/openai/deployments/{model}/images/generations 或 edits?api-version=`（默认 `2025-04-01-preview`，微软页示例主机为 `.openai.azure.com`，Foundry 主机 `.services.ai.azure.com` 是否接受该路径待核对）。flux 与 MAI 的线格式未记录，现一律拒绝，variation 无依据，一律拒绝 |
 | azure_ai vs（Task 20b，未实现） | 同上 | 参考实现是 Azure AI Search 的线格式，官方文档未核对，且没有对应的 `SpecService`，不发明，保持未实现 |
 | azure_ai resp（Task 20b，仅 Azure 销售的模型已实现） | 同上 | 路径 `{resource}/openai/v1/responses?api-version=preview`，微软页示例主机为 `.openai.azure.com`，`.services.ai.azure.com` 是否接受、是否需要 `api-version`、usage 字段名待核对。非 Azure 销售的模型（claude、deepseek、llama、gpt-oss 等）一律拒绝 |
+
+## 38. P5 Task 21a 登记（bedrock 的 rerank、img、imgedit、resp 已实现，stt 与 rt 未实现，E-P5T21-1 至 E-P5T21-4）
+
+线格式取自 AWS 文档（2026-11-12，Rerank API 页、Nova Canvas 请求结构页、bedrock-mantle 的 Responses 页、Bedrock 定价页，文档示例，未用真实凭证录制）。缺凭证时 skip，验收行保持"实现中"
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| bedrock rerank | `LITELLM_TEST_BEDROCK_*`（SigV4 或 `AWS_BEARER_TOKEN_BEDROCK`） | 主机 `bedrock-agent-runtime.{region}.amazonaws.com` 与 SigV4 签名名 `bedrock`（文档页未直接写签名名，取自 botocore 的 `signingName`，待核对），`numberOfResults` 是否可省略（实现总是发送），响应是否分页（`nextToken` 现被忽略并记 debug 日志，只返回首页），一个 query 的 100 个文档块与 500 或 512 token 的切块上限（定价页 Cohere 写 500、自管知识库一节写 512，实现取小者 500 作上界），响应没有计费字段所以按请求算出的 query 数结算（Estimated），对账账单确认 |
+| bedrock img | 同上 | Titan Image Generator 与 Nova Canvas 的 `TEXT_IMAGE` 请求体取自 Nova 页（Titan 页未单独核对，实现假定同形），`numberOfImages` 上限、被 RAI 拦截的图是否计费（实现只按返回的图计费），`images` 与 `error` 同时出现时的状态码，Stability 与其他图像模型的线格式未核对，一律拒绝 |
+| bedrock imgedit | 同上 | 只实现 `INPAINTING`，遮罩由非标准字段 `mask_prompt`（`maskPrompt`）给出。OpenAI 的 alpha 遮罩与 Nova 的黑白遮罩不能不解码图片就互转，`mask` 文件一律拒绝。OUTPAINTING、BACKGROUND_REMOVAL、IMAGE_VARIATION、虚拟试穿未实现，variations 端点一律拒绝，待用户裁定遮罩语义 |
+| bedrock resp | 同上（Bedrock API key） | `POST {bedrock-runtime}/openai/v1/responses`，OpenAI 形，Bearer Bedrock API key。SigV4 在文档中支持 HTTP 请求，但共享引擎只承载头部凭证，SigV4 部署现被拒绝（Auth），待裁定是否另写原生 SigV4 路径。`max_output_tokens` 是否被强制执行页面未写，按未强制处理（硬预算下不可界定）。GPT OSS 在 runtime 端点不支持 Responses（页面明示），一律拒绝 |
+| bedrock stt（未实现） | 同上 | 模型参数页（Nova、Titan、Claude、AI21、Cohere、DeepSeek、Luma、Llama、Mistral、OpenAI、Stability、TwelveLabs、Writer）没有语音转写模型，Nova Sonic 是语音到语音的双向流，不是转写端点，没有可依据的线格式，不发明 |
+| bedrock rt（未实现） | 同上 | Nova Sonic 经 `POST /model/{modelId}/invoke-with-bidirectional-stream`（HTTP/2 双向事件流，仅 `amazon.nova-sonic-v1:0`），需要事件流载荷的分块签名与全双工 HTTP/2 客户端，网关现有的 SigV4 只签请求头，Nova 事件与 OpenAI realtime 事件的翻译与 usage 事件字段未核对，待用户裁定 |

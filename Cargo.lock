@@ -3577,6 +3577,7 @@ dependencies = [
  "litellm-ports",
  "litellm-protocol",
  "litellm-util",
+ "phf",
  "serde",
  "serde_json",
  "tracing",
