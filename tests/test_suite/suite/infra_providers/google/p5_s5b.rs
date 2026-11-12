@@ -1210,17 +1210,20 @@ fn output_routes(rows_by_object: &[(&str, String)]) -> Vec<Route> {
 
 #[tokio::test]
 async fn a_batchs_usage_is_the_sum_of_its_answered_rows() {
+    let mut answered_and_failed = answer_row(1, 100, 0, 100, 0, 0, "z");
+    answered_and_failed["status"] = json!("boom");
     let rows = vec![
         answer_row(0, 10, 4, 5, 7, 3, "a"),
         failed_row(1),
+        answered_and_failed,
         answer_row(2, 10, 4, 5, 7, 3, "b"),
         json!({"status": "", "request": {"labels": {"litellm_row": "3"}},
             "response": {"candidates": [{"content": {"role": "model", "parts": [{"text": "c"}]},
                 "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 1, "cachedContentTokenCount": 2}}}),
     ];
     let upstream = Upstream::routed(output_routes(&[
-        ("predictions_00001.jsonl", jsonl(&rows[..2])),
-        ("predictions_00002.jsonl", jsonl(&rows[2..])),
+        ("predictions_00001.jsonl", jsonl(&rows[..3])),
+        ("predictions_00002.jsonl", jsonl(&rows[3..])),
         ("notes.txt", "ignored".to_owned()),
     ]))
     .await;
