@@ -611,7 +611,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 #### Task 19b: xai 的 realtime、video、batch、files 与 search
 
-**状态**：未开始，等待用户裁定。2026-11-11 文档与五个服务不符（batch 是带计数器、结果分页的另一种模型，video 需要翻译器且失败与过期计费未写，realtime 的 `response.done` 载荷未写，没有独立的搜索端点，files 只有上传与删除），事实登记在 live 登记表 §36。
+**状态**：batch、video、files 已实现（E-P5T19-10，已回写设计 §7.4.2，live 登记 §36 待验），realtime 与 search 按用户裁定不实现，两行保持待验。与计划偏差：测试在 `p5_s2b.rs`，原生翻译器是 `xai_batches` 与 `xai_video`（files 只靠 spec 声明），batch 追加请求（`/batches/{id}/requests`）没有对应的规范客户端操作，未实现；files 的 retrieve 与 content 在 2026-11-12 的文档存在，故保留，与用户裁定的"只承接上传与删除"有出入，待用户确认。计划里 `xai_realtime_turn_usage_is_read_from_the_response_done`、`xai_server_side_tools_are_unboundable_under_hard_budget`、`xai_search_counts_queries_not_results` 随 realtime 与 search 不实现而无法写，`xai_upstream_quoted_cost_never_changes_the_settled_amount` 改为 `xai_batch_finalize_reads_every_result_page_and_bills_only_tokens`（结果行带 `cost_in_usd_ticks`，断言只按 token 结算），`xai_video_failed_billing_follows_the_deployment_declaration` 改为 `xai_video_bills_only_a_finished_clip_and_never_fetches_content`（失败与过期不计秒数，文档未写其计费）。
 
 **Files:** Create `native_services/{xai_realtime.rs, xai_video.rs, xai_batches.rs, xai_files.rs, xai_search.rs}`；Modify `specs/xai.toml`、`native_services/mod.rs`；Test `p5_s2b.rs`。
 **Interfaces:** Produces xai 的 `RealtimeProvider`、`VideoProvider`、`BatchesProvider`、`FilesProvider`、`SearchProvider`（Task 17）。xAI Live Search 与 server-side tools 的次数不可界定，沿用矩阵 `Unboundable`。响应 usage 中的 `cost_in_usd_ticks` 不参与结算（OD-15）。xAI 的 OAuth 模式凭证走 Task 16。

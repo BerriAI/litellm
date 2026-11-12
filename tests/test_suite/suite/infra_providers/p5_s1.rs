@@ -51,7 +51,16 @@ const SERVICES: [(&str, &[&str]); 6] = [
         ],
     ),
     ("together_ai", &["rerank"]),
-    ("xai", &["audio_transcription", "images_generate"]),
+    (
+        "xai",
+        &[
+            "audio_transcription",
+            "batches",
+            "files",
+            "images_generate",
+            "video_create",
+        ],
+    ),
     ("fireworks_ai", &["rerank"]),
 ];
 

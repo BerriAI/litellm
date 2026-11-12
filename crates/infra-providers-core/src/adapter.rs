@@ -311,6 +311,7 @@ impl CompatAdapter {
         let target = ResourceRequest {
             method: Method::POST,
             path: ResourcePath::Under(&[]),
+            query: &[],
             accept,
             streaming,
         };
@@ -353,6 +354,9 @@ impl CompatAdapter {
             .map_err(|()| refused(UpstreamErrorClass::Server))?
             .pop_if_empty()
             .extend(segments);
+        if !target.query.is_empty() {
+            url.query_pairs_mut().extend_pairs(target.query);
+        }
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(target.accept));
         match &body {
@@ -1826,6 +1830,7 @@ impl ResourcePath<'_> {
 pub(crate) struct ResourceRequest<'a> {
     pub(crate) method: Method,
     pub(crate) path: ResourcePath<'a>,
+    pub(crate) query: &'a [(&'a str, &'a str)],
     pub(crate) accept: &'static str,
     pub(crate) streaming: bool,
 }
