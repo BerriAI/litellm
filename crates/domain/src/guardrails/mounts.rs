@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::{Map, Value};
+
 use super::verdict::Verdict;
 use crate::ids::{GuardrailId, ModelGroupId};
 
@@ -178,6 +180,96 @@ pub struct RequestGuardrailFields {
     pub policies: bool,
     pub disable_global_guardrails: bool,
     pub opted_out_global_guardrails: bool,
+}
+
+/// One entry of the request body's `guardrails` field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestedGuardrail {
+    pub name: String,
+    pub extra_body: Option<Map<String, Value>>,
+}
+
+/// What a request body asks of the guardrails: the instances it names and which of the
+/// guardrail-controlling fields it carries. The fields never reach the upstream.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestGuardrails {
+    pub fields: RequestGuardrailFields,
+    pub requested: Vec<RequestedGuardrail>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the `guardrails` field of the request is malformed")]
+pub struct MalformedGuardrails;
+
+fn meaningful(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Number(_) => true,
+    }
+}
+
+fn requested_entry(
+    entry: Value,
+    out: &mut Vec<RequestedGuardrail>,
+) -> Result<(), MalformedGuardrails> {
+    match entry {
+        Value::String(name) if !name.is_empty() => out.push(RequestedGuardrail {
+            name,
+            extra_body: None,
+        }),
+        Value::Object(named) => {
+            for (name, params) in named {
+                let extra_body = match params {
+                    Value::Null => None,
+                    Value::Object(mut params) => match params.remove("extra_body") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::Object(body)) => Some(body),
+                        Some(_) => return Err(MalformedGuardrails),
+                    },
+                    _ => return Err(MalformedGuardrails),
+                };
+                out.push(RequestedGuardrail { name, extra_body });
+            }
+        }
+        _ => return Err(MalformedGuardrails),
+    }
+    Ok(())
+}
+
+impl RequestGuardrails {
+    /// Removes `guardrails`, `policies`, `disable_global_guardrails` and
+    /// `opted_out_global_guardrails` from a request body. `policies` is only noted: the policy
+    /// engine reads it (§8.23), and the two opt-out fields carry no meaning from a request
+    /// (§8.20.3), so only their presence is kept for the modification permission.
+    pub fn take_from(
+        body: &mut Map<String, Value>,
+    ) -> Result<RequestGuardrails, MalformedGuardrails> {
+        let named = body.remove("guardrails");
+        let mut requested = Vec::new();
+        match named {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(entries)) => {
+                for entry in entries {
+                    requested_entry(entry, &mut requested)?;
+                }
+            }
+            Some(entry) => requested_entry(entry, &mut requested)?,
+        }
+        let mut present = |key: &str| body.remove(key).is_some_and(|value| meaningful(&value));
+        Ok(RequestGuardrails {
+            fields: RequestGuardrailFields {
+                guardrails: !requested.is_empty(),
+                policies: present("policies"),
+                disable_global_guardrails: present("disable_global_guardrails"),
+                opted_out_global_guardrails: present("opted_out_global_guardrails"),
+            },
+            requested,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -1,0 +1,526 @@
+//! The per-request binder inside the call pipeline over the real snapshot, admission stack and
+//! Redis (plan Task 39b; design §8.20.3, D8): a `Route` verdict is re-authorized and re-bounded
+//! before the request freezes, the first one wins after every guardrail ran, a sticky session is
+//! pinned per organization, and the guardrail plugins run after the static ones.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use jiff::Timestamp;
+use litellm_app::OsRandom;
+use litellm_app::auth::AuthError;
+use litellm_app::error::AppError;
+use litellm_app::guardrails::binder::SnapshotGuardrailBinder;
+use litellm_app::guardrails::resolver::{
+    DriverFacts, DriverRule, GuardrailResolver, NoPolicySource,
+};
+use litellm_app::guardrails::runner::GuardrailRunner;
+use litellm_app::plugins::PluginRejection;
+use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::guardrails::Mode;
+use litellm_domain::guardrails::failure::DriverFailure;
+use litellm_domain::guardrails::verdict::Verdict;
+use litellm_domain::ids::{GuardrailId, ModelGroupId, OrgId};
+use litellm_infra_guardrails_core::StaticGuardrailRegistry;
+use litellm_infra_postgres::revision::bump;
+use litellm_infra_redis::{KeySpace, RedisRoutePins};
+use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
+use litellm_ports::clock::Clock;
+use litellm_ports::config::ConfigScope;
+use litellm_ports::guardrail::{
+    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ModelCallError, ModelCallReply,
+    ModelCallRequest, ModelCaller, ResolvedGuardrail, RoutePins,
+};
+use litellm_ports::integration::ConfigError;
+use litellm_ports::telemetry::NoopServiceMetrics;
+use litellm_test_suite::fake_guardrail_vendor::LoopbackEgressProvider;
+use litellm_test_suite::faults::{Fault, FaultProxy};
+use litellm_test_suite::tenant::{GroupPolicy, GuardrailFixture, InstanceSpec};
+use serde_json::{Value, json};
+use ulid::Ulid;
+
+use crate::app::admission::e2e::Setup;
+use crate::app::inference::rig::{Edit, Rig, base_of, binding, closed_port};
+use crate::support::bounded;
+
+struct RouteDriver {
+    name: &'static str,
+    target: ModelGroupId,
+    marker: Option<&'static str>,
+    calls: Arc<AtomicU64>,
+}
+
+impl GuardrailDriver for RouteDriver {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn supported_modes(&self) -> ModeSet {
+        ModeSet::of(&[Mode::PreCall])
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            route: true,
+            ..Capabilities::default()
+        }
+    }
+
+    fn check<'a>(
+        &'a self,
+        cx: &'a GuardrailCx<'a>,
+    ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let hit = self
+                .marker
+                .is_none_or(|marker| cx.input.texts.iter().any(|text| text.text.contains(marker)));
+            Ok(if hit {
+                Verdict::Route(self.target)
+            } else {
+                Verdict::Allow
+            })
+        })
+    }
+
+    fn validate<'a>(
+        &'a self,
+        _cfg: &'a ResolvedGuardrail,
+    ) -> BoxFuture<'a, Result<(), ConfigError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct AnyDriver;
+
+impl DriverFacts for AnyDriver {
+    fn rule(&self, _driver: &str) -> Option<DriverRule> {
+        Some(DriverRule {
+            data_categories: &[],
+            request_overridable: &[],
+            license_feature: None,
+        })
+    }
+}
+
+struct NoModels;
+
+impl ModelCaller for NoModels {
+    fn call<'a>(
+        &'a self,
+        _group: &'a str,
+        _req: ModelCallRequest,
+    ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>> {
+        Box::pin(async { Err(ModelCallError::Unavailable) })
+    }
+}
+
+struct NoAlerts;
+
+impl OpsAlertWriter for NoAlerts {
+    fn emit<'a>(&'a self, _a: &'a OpsAlert) -> BoxFuture<'a, Result<(), AlertWriteError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_microsecond(1_788_000_000_000_000).unwrap()
+    }
+}
+
+struct Probe {
+    on: ModelGroupId,
+    name: &'static str,
+    target: ModelGroupId,
+    marker: Option<&'static str>,
+    priority: i32,
+}
+
+struct Installed {
+    calls: Vec<Arc<AtomicU64>>,
+    ids: Vec<GuardrailId>,
+    pins: Arc<RedisRoutePins>,
+}
+
+async fn recorder() -> FaultProxy {
+    FaultProxy::start(
+        format!("127.0.0.1:{}", closed_port()).parse().unwrap(),
+        Fault::CaptureThenReset,
+    )
+    .await
+    .unwrap()
+}
+
+async fn serving(rig: &Rig, name: &str, granted: bool) -> (ModelGroupId, FaultProxy) {
+    let group = rig
+        .group_granted(name, ModelGroupKind::Exact, GroupPolicy::default(), granted)
+        .await;
+    let proxy = recorder().await;
+    rig.deployment(
+        group,
+        "mistral",
+        base_of(proxy.addr()),
+        "mistral-small-latest",
+    )
+    .await;
+    (group, proxy)
+}
+
+async fn publish_all(rig: &mut Rig) {
+    let mut tx = rig.pg().begin().await.unwrap();
+    for scope in [ConfigScope::Global, ConfigScope::Org(rig.stack.fx.org)] {
+        bump(&mut tx, &scope).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    rig.stack.running.caught_up(&rig.stack.fx).await;
+}
+
+async fn install(rig: &mut Rig, probes: &[Probe]) -> Installed {
+    let mut registry = StaticGuardrailRegistry::new();
+    let mut calls = Vec::new();
+    let mut ids = Vec::new();
+    for probe in probes {
+        let counter = Arc::new(AtomicU64::new(0));
+        registry = registry
+            .register(
+                &[probe.name],
+                Arc::new(RouteDriver {
+                    name: probe.name,
+                    target: probe.target,
+                    marker: probe.marker,
+                    calls: Arc::clone(&counter),
+                }),
+            )
+            .unwrap();
+        let id = GuardrailFixture::instance(
+            rig.pg(),
+            &InstanceSpec {
+                name: probe.name.to_owned(),
+                driver: probe.name.to_owned(),
+                owner_org: Some(rig.stack.fx.org),
+                group_name: None,
+                default_on: false,
+                enforced: false,
+                priority: probe.priority,
+                weight: 1,
+                status: "active".to_owned(),
+                modes: vec!["pre_call".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+        GuardrailFixture::mount(rig.pg(), "model_group", probe.on.ulid(), id)
+            .await
+            .unwrap();
+        calls.push(counter);
+        ids.push(id);
+    }
+    publish_all(rig).await;
+    let runner = GuardrailRunner::new(
+        Arc::new(registry),
+        Arc::new(LoopbackEgressProvider::new()),
+        Arc::new(NoModels),
+        Arc::new(NoAlerts),
+        Arc::new(NoopServiceMetrics),
+        Arc::new(FixedClock),
+    );
+    let resolver = GuardrailResolver::new(
+        rig.svc.snapshot.clone(),
+        Arc::clone(&rig.stack.gate),
+        Arc::new(NoPolicySource),
+        Arc::new(AnyDriver),
+        Arc::new(OsRandom),
+    );
+    let pins = Arc::new(RedisRoutePins::new(
+        rig.stack.client.clone(),
+        KeySpace::new(rig.stack.redis.prefix()),
+    ));
+    rig.guardrails
+        .install(Arc::new(SnapshotGuardrailBinder::new(
+            Arc::new(resolver),
+            Arc::new(runner),
+            Arc::clone(&pins) as Arc<dyn RoutePins>,
+            Duration::from_secs(3600),
+        )));
+    Installed { calls, ids, pins }
+}
+
+fn body(model: &str, text: &str, session: Option<&str>) -> Value {
+    let mut litellm = json!({ "num_retries": 0 });
+    if let Some(session) = session {
+        litellm["session_id"] = json!(session);
+    }
+    json!({ "model": model, "max_tokens": 5, "litellm": litellm,
+            "messages": [{ "role": "user", "content": text }] })
+}
+
+fn reached_upstream(outcome: &Result<impl std::fmt::Debug, AppError>) -> bool {
+    matches!(outcome, Err(AppError::Upstream(_)))
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn route_verdict_reauthorizes_and_recomputes_the_bound() {
+    bounded(async {
+        let mut rig = Rig::open("binder_route_auth", Setup::default()).await;
+        let (home_open, home_open_proxy) = serving(&rig, "home-open", true).await;
+        let (home_shut, home_shut_proxy) = serving(&rig, "home-shut", true).await;
+        let (open, open_proxy) = serving(&rig, "open-target", true).await;
+        let (shut, shut_proxy) = serving(&rig, "closed-target", false).await;
+        install(
+            &mut rig,
+            &[
+                Probe {
+                    on: home_open,
+                    name: "route_to_open",
+                    target: open,
+                    marker: None,
+                    priority: 0,
+                },
+                Probe {
+                    on: home_shut,
+                    name: "route_to_closed",
+                    target: shut,
+                    marker: None,
+                    priority: 0,
+                },
+            ],
+        )
+        .await;
+
+        let allowed = rig.call(body("home-open", "hi", None), &[]).await;
+        assert!(reached_upstream(&allowed), "{allowed:?}");
+        assert_eq!(open_proxy.captured_requests().len(), 1);
+        assert!(home_open_proxy.captured_requests().is_empty());
+        let plans = rig
+            .plans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(
+            plans[0].served_group, open,
+            "admitted under the target group"
+        );
+
+        let refused = rig.call(body("home-shut", "hi", None), &[]).await;
+        let error = refused.expect_err("a target without a grant is refused");
+        assert!(
+            matches!(error, AppError::Auth(AuthError::Forbidden)),
+            "{error:?}"
+        );
+        assert!(!error.client_message().contains("closed-target"));
+        assert!(shut_proxy.captured_requests().is_empty());
+        assert!(home_shut_proxy.captured_requests().is_empty());
+        assert_eq!(
+            rig.plans
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            1,
+            "nothing was admitted for the refused request"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn route_is_sticky_per_session_and_tenant_isolated() {
+    bounded(async {
+        let mut rig = Rig::open("binder_route_sticky", Setup::default()).await;
+        let (home, home_proxy) = serving(&rig, "home-sticky", true).await;
+        let (secure, secure_proxy) = serving(&rig, "secure-target", true).await;
+        let installed = install(
+            &mut rig,
+            &[Probe {
+                on: home,
+                name: "route_on_marker",
+                target: secure,
+                marker: Some("ROUTE-ME"),
+                priority: 0,
+            }],
+        )
+        .await;
+
+        let first = rig
+            .call(body("home-sticky", "ROUTE-ME please", Some("s-1")), &[])
+            .await;
+        assert!(reached_upstream(&first), "{first:?}");
+        assert_eq!(secure_proxy.captured_requests().len(), 1);
+
+        let follow_up = rig
+            .call(body("home-sticky", "hello again", Some("s-1")), &[])
+            .await;
+        assert!(reached_upstream(&follow_up), "{follow_up:?}");
+        assert_eq!(
+            secure_proxy.captured_requests().len(),
+            2,
+            "the session stays pinned"
+        );
+        assert!(home_proxy.captured_requests().is_empty());
+
+        let other_session = rig
+            .call(body("home-sticky", "hello again", Some("s-2")), &[])
+            .await;
+        assert!(reached_upstream(&other_session), "{other_session:?}");
+        assert_eq!(
+            home_proxy.captured_requests().len(),
+            1,
+            "another session is not pinned"
+        );
+        assert_eq!(secure_proxy.captured_requests().len(), 2);
+
+        let org = rig.stack.fx.org;
+        assert_eq!(installed.pins.get(org, "s-1").await.unwrap(), Some(secure));
+        assert_eq!(installed.pins.get(org, "s-2").await.unwrap(), None);
+        let other_org = OrgId::new(Ulid::new());
+        assert_eq!(installed.pins.get(other_org, "s-1").await.unwrap(), None);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn first_route_wins_and_applies_after_all_guardrails() {
+    bounded(async {
+        let mut rig = Rig::open("binder_route_first", Setup::default()).await;
+        let (home, home_proxy) = serving(&rig, "home-first", true).await;
+        let (first, first_proxy) = serving(&rig, "first-target", true).await;
+        let (second, second_proxy) = serving(&rig, "second-target", true).await;
+        let installed = install(
+            &mut rig,
+            &[
+                Probe {
+                    on: home,
+                    name: "route_second",
+                    target: second,
+                    marker: None,
+                    priority: 2,
+                },
+                Probe {
+                    on: home,
+                    name: "route_first",
+                    target: first,
+                    marker: None,
+                    priority: 1,
+                },
+            ],
+        )
+        .await;
+
+        let outcome = rig.call(body("home-first", "hi", None), &[]).await;
+        assert!(reached_upstream(&outcome), "{outcome:?}");
+        assert_eq!(first_proxy.captured_requests().len(), 1);
+        assert!(second_proxy.captured_requests().is_empty());
+        assert!(home_proxy.captured_requests().is_empty());
+        for calls in &installed.calls {
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "every guardrail ran before the route applied"
+            );
+        }
+        assert_eq!(installed.ids.len(), 2);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn bindings_are_appended_after_static_plugins() {
+    bounded(async {
+        let mut rig = Rig::open_full(
+            "binder_order",
+            Setup::default(),
+            false,
+            vec![binding(Edit::Reject)],
+        )
+        .await;
+        let (home, home_proxy) = serving(&rig, "home-order", true).await;
+        let (target, _target_proxy) = serving(&rig, "order-target", true).await;
+        let installed = install(
+            &mut rig,
+            &[Probe {
+                on: home,
+                name: "route_after_static",
+                target,
+                marker: None,
+                priority: 0,
+            }],
+        )
+        .await;
+
+        let outcome = rig.call(body("home-order", "hi", None), &[]).await;
+        assert!(
+            matches!(
+                &outcome,
+                Err(AppError::Plugin(PluginRejection::Rejected {
+                    status: 451,
+                    ..
+                }))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            installed.calls[0].load(Ordering::SeqCst),
+            0,
+            "the static plugin refused before the guardrail ran"
+        );
+        assert!(home_proxy.captured_requests().is_empty());
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn pipeline_without_guardrails_is_unchanged() {
+    bounded(async {
+        let mut rig = Rig::open("binder_none", Setup::default()).await;
+        let (_home, proxy) = serving(&rig, "home-none", true).await;
+        install(&mut rig, &[]).await;
+
+        let plain = rig.call(body("home-none", "hi", None), &[]).await;
+        assert!(reached_upstream(&plain), "{plain:?}");
+        let captured = proxy.captured_requests();
+        assert_eq!(captured.len(), 1);
+        let raw = String::from_utf8_lossy(&captured[0]).into_owned();
+        assert!(!raw.contains("guardrails"), "{raw}");
+
+        let steering = rig
+            .call(
+                json!({ "model": "home-none", "max_tokens": 5, "guardrails": ["anything"],
+                        "litellm": { "num_retries": 0 },
+                        "messages": [{ "role": "user", "content": "hi" }] }),
+                &[],
+            )
+            .await;
+        assert!(
+            matches!(steering, Err(AppError::GuardrailModificationForbidden)),
+            "{steering:?}"
+        );
+        assert_eq!(
+            proxy.captured_requests().len(),
+            1,
+            "the refused request reached no upstream"
+        );
+        assert_eq!(
+            rig.plans
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            1
+        );
+        rig.close().await;
+    })
+    .await;
+}

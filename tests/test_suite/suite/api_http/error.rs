@@ -776,6 +776,7 @@ fn variants_are_enumerated(e: &AppError) {
         | AppError::GuardrailUnavailable { .. }
         | AppError::GuardrailProtocolUnsupported(_)
         | AppError::GuardrailModificationForbidden
+        | AppError::GuardrailBind(_)
         | AppError::Internal(_) => {}
     }
 }

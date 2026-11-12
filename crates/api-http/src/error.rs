@@ -13,9 +13,9 @@ use litellm_app::admission::AdmissionFailure;
 use litellm_app::auth::AuthError;
 use litellm_app::bridge::BridgeError;
 use litellm_app::error::AppError;
+use litellm_app::error::plugin_text;
 use litellm_app::guardrails::errors::{PipelineBlocked, details_field, guardrail_field};
 use litellm_app::guardrails::view::GuardrailProtocolUnsupported;
-use litellm_app::error::plugin_text;
 use litellm_app::plugins::PluginRejection;
 use litellm_app::router::RouterError;
 use litellm_domain::admission::headers::{RateLimitHeaders, v3_scope_name};
@@ -106,6 +106,9 @@ pub const RESERVED_CODES: &[&str] = &[
     "guardrail_protocol_unsupported",
     "guardrail_modification_forbidden",
     "guardrail_pipeline_blocked",
+    "unknown_guardrail",
+    "guardrail_consent_required",
+    "guardrail_param_not_overridable",
     "not_found",
     "resource_not_ready",
     "job_not_cancellable",
@@ -265,6 +268,10 @@ pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
         AppError::GuardrailModificationForbidden => {
             (StatusCode::FORBIDDEN, "guardrail_modification_forbidden")
         }
+        AppError::GuardrailBind(error) => (
+            StatusCode::from_u16(error.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+            error.code(),
+        ),
         AppError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }
 }
@@ -630,6 +637,9 @@ fn log_internal(error: &AppError) {
         }
         AppError::GuardrailUnavailable { cause, .. } => {
             tracing::warn!(cause = ?cause.cause, "a fail-closed guardrail could not give a verdict");
+        }
+        AppError::GuardrailBind(error) if error.status() >= 500 => {
+            tracing::error!(%error, "a mounted guardrail cannot be bound");
         }
         AppError::Auth(AuthError::Persistence(detail)) => {
             tracing::error!(detail = %detail, "authentication storage failed");

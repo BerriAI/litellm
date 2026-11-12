@@ -354,6 +354,7 @@ impl ErrorFields {
             | AppError::ShuttingDown
             | AppError::GuardrailProtocolUnsupported(_)
             | AppError::GuardrailModificationForbidden
+            | AppError::GuardrailBind(_)
             | AppError::Internal(_) => {
                 ErrorFields::server("internal_error", "the gateway could not finish the stream")
             }

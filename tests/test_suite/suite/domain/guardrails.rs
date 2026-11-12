@@ -692,3 +692,110 @@ fn scan_scope_defaults_are_safe() {
     assert_eq!(scope.max_input_chars, None);
     assert!(!scope.skip_unscannable_attachments);
 }
+
+#[test]
+fn scan_params_read_every_shared_key_and_reject_malformed_ones() {
+    let scope = ScanScope::from_params(&serde_json::json!({
+        "latest_role_message_only": true,
+        "only_scan_new_messages": true,
+        "skip_system_message": true,
+        "skip_tool_message": true,
+        "scan_only_tool_results": true,
+        "inspect_embeddings": true,
+        "max_input_chars": 4096,
+        "on_oversize": "evaluate_prefix",
+        "skip_unscannable_attachments": true,
+        "stream_scope": "non_streaming",
+        "logging_only_scope": "output",
+        "unrelated_driver_key": 7
+    }))
+    .unwrap();
+    assert!(scope.latest_role_message_only && scope.only_scan_new_messages);
+    assert!(scope.skip_system_message && scope.skip_tool_message);
+    assert!(scope.scan_only_tool_results && scope.inspect_embeddings);
+    assert_eq!(scope.max_input_chars, Some(4096));
+    assert_eq!(scope.on_oversize, OnOversize::EvaluatePrefix);
+    assert!(scope.skip_unscannable_attachments);
+    assert_eq!(scope.stream_scope, StreamScope::NonStreaming);
+    assert_eq!(
+        scope.logging_only_scope,
+        Some(litellm_domain::guardrails::input::LoggingScope::Output)
+    );
+    assert_eq!(
+        ScanScope::from_params(&serde_json::json!({})).unwrap(),
+        ScanScope::default()
+    );
+    for (key, value) in [
+        ("latest_role_message_only", serde_json::json!("yes")),
+        ("max_input_chars", serde_json::json!(-1)),
+        ("on_oversize", serde_json::json!("truncate")),
+        ("stream_scope", serde_json::json!("sometimes")),
+        ("logging_only_scope", serde_json::json!(3)),
+    ] {
+        let error = ScanScope::from_params(&serde_json::json!({ key: value })).unwrap_err();
+        assert_eq!(error.0, key);
+    }
+}
+
+#[test]
+fn request_guardrail_fields_are_taken_out_of_the_body_and_flag_the_modification_permission() {
+    use litellm_domain::guardrails::mounts::{MalformedGuardrails, RequestGuardrails};
+    let take = |body: serde_json::Value| {
+        let mut object = body.as_object().unwrap().clone();
+        let taken = RequestGuardrails::take_from(&mut object);
+        (taken, object)
+    };
+
+    let (taken, rest) = take(serde_json::json!({
+        "model": "m",
+        "guardrails": ["plain", { "named": { "extra_body": { "k": 1 } } }, { "bare": null }],
+        "policies": ["p"],
+        "disable_global_guardrails": true,
+        "opted_out_global_guardrails": ["g"]
+    }));
+    let taken = taken.unwrap();
+    assert_eq!(rest.keys().collect::<Vec<_>>(), ["model"]);
+    assert_eq!(
+        taken
+            .requested
+            .iter()
+            .map(|r| (
+                r.name.as_str(),
+                r.extra_body.as_ref().map(|b| b["k"].clone())
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("plain", None),
+            ("named", Some(serde_json::json!(1))),
+            ("bare", None)
+        ]
+    );
+    assert_eq!(
+        taken.fields,
+        RequestGuardrailFields {
+            guardrails: true,
+            policies: true,
+            disable_global_guardrails: true,
+            opted_out_global_guardrails: true,
+        }
+    );
+
+    let (taken, rest) = take(serde_json::json!({
+        "model": "m",
+        "guardrails": null,
+        "policies": [],
+        "disable_global_guardrails": false,
+        "opted_out_global_guardrails": []
+    }));
+    assert_eq!(taken.unwrap(), RequestGuardrails::default());
+    assert_eq!(rest.keys().collect::<Vec<_>>(), ["model"]);
+
+    for body in [
+        serde_json::json!({ "guardrails": [1] }),
+        serde_json::json!({ "guardrails": [{ "x": 5 }] }),
+        serde_json::json!({ "guardrails": [{ "x": { "extra_body": [] } }] }),
+        serde_json::json!({ "guardrails": [""] }),
+    ] {
+        assert_eq!(take(body.clone()).0, Err(MalformedGuardrails), "{body}");
+    }
+}
