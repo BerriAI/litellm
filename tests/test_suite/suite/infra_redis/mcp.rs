@@ -189,7 +189,7 @@ async fn create(r: &Rig, sid: &SessionId, rec: &McpSessionRecord) {
 }
 
 #[derive(Clone, Default)]
-struct LogBuf(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct LogBuf(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for LogBuf {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -214,7 +214,7 @@ impl<'a> MakeWriter<'a> for LogBuf {
 }
 
 impl LogBuf {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
     }
 }

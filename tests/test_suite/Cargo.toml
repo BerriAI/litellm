@@ -31,6 +31,7 @@ name = "billing_probe"
 path = "bin/billing_probe.rs"
 
 [dependencies]
+reqwest.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 xtask.workspace = true
