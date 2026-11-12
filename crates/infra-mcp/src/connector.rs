@@ -508,6 +508,27 @@ impl UpstreamClient for Pooled {
         })
     }
 
+    fn list_resource_templates<'a>(
+        &'a self,
+        cursor: Option<&'a str>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ItemPage, UpstreamError>> {
+        Box::pin(async move {
+            let request = params(json!({ "cursor": cursor }))?;
+            let result = self
+                .run(
+                    cancel,
+                    self.service.peer().list_resource_templates(Some(request)),
+                )
+                .await?;
+            let value = json_of(&result)?;
+            Ok(ItemPage {
+                items: items_of(&value, "resourceTemplates"),
+                next_cursor: next_cursor(&value),
+            })
+        })
+    }
+
     fn read_resource<'a>(
         &'a self,
         uri: &'a str,

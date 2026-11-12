@@ -5,19 +5,23 @@
 //! snapshot reloads. Health writes never bump it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use litellm_domain::ids::{
     GrantId, McpOpenapiSpecId, McpServerId, McpStdioSpecId, McpToolsetId, OrgId, ProjectId, TeamId,
     UserId,
 };
 use litellm_domain::mcp::auth::UpstreamAuth;
+use litellm_domain::mcp::filter::ServerFilter;
 use litellm_domain::mcp::permission::{McpPermissionSet, ToolsetDef, TriState};
+use litellm_domain::mcp::pin::{PinnedCatalog, ToolDef};
 use litellm_domain::mcp::price::{PriceKey, ToolPrice};
 use litellm_domain::mcp::server::{
     McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion, UpstreamTransport, Visibility,
     ApprovalStatus,
 };
 use litellm_domain::money::Money;
+use litellm_ports::mcp::{CatalogAlert, CatalogRepoError, McpCatalogRepo, ToolIdentity};
 use litellm_ports::config::{
     ConfigScope, Grantee, McpConfig, McpGrantRow, McpGrantTarget, McpPermissionRow, McpServerRow,
     McpToolsetRow, SnapshotError,
@@ -77,6 +81,13 @@ struct ServerRecord {
     visibility: String,
     network_exposure: String,
     approval_status: String,
+    allowed_tools: Vec<String>,
+    disallowed_tools: Vec<String>,
+    allowed_params: serde_json::Value,
+    tool_display_names: serde_json::Value,
+    tool_descriptions: serde_json::Value,
+    disabled_capabilities: Vec<String>,
+    timeout_ms: i32,
     version: i64,
 }
 
@@ -105,6 +116,14 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
         .map_err(|e| decode("mcp_servers", r.id, format!("auth: {e}")))?;
     let static_headers: BTreeMap<String, String> = serde_json::from_value(r.static_headers)
         .map_err(|_| decode("mcp_servers", r.id, "static_headers"))?;
+    let allowed_params: BTreeMap<String, Vec<String>> = serde_json::from_value(r.allowed_params)
+        .map_err(|_| decode("mcp_servers", r.id, "allowed_params"))?;
+    let display_names: BTreeMap<String, String> = serde_json::from_value(r.tool_display_names)
+        .map_err(|_| decode("mcp_servers", r.id, "tool_display_names"))?;
+    let descriptions: BTreeMap<String, String> = serde_json::from_value(r.tool_descriptions)
+        .map_err(|_| decode("mcp_servers", r.id, "tool_descriptions"))?;
+    let timeout_ms = u64::try_from(r.timeout_ms)
+        .map_err(|_| decode("mcp_servers", r.id, "timeout_ms"))?;
     Ok(McpServerRow {
         id: McpServerId::new(from_uuid(r.id)),
         def: McpServerDef {
@@ -134,6 +153,16 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
                 &r.approval_status,
             )?,
         },
+        filter: ServerFilter {
+            allowed_tools: r.allowed_tools,
+            disallowed_tools: r.disallowed_tools,
+            allowed_params,
+            display_names,
+            descriptions,
+        },
+        prompts_enabled: !r.disabled_capabilities.iter().any(|c| c == "prompts"),
+        resources_enabled: !r.disabled_capabilities.iter().any(|c| c == "resources"),
+        timeout: Duration::from_millis(timeout_ms),
         version: unsigned("mcp_servers", r.id, r.version)?,
     })
 }
@@ -155,7 +184,9 @@ async fn fetch_servers(
         ServerRecord,
         "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,
                 stdio_spec_id, openapi_spec_id, auth, static_headers, forward_headers,
-                visibility, network_exposure, approval_status, version
+                visibility, network_exposure, approval_status, allowed_tools,
+                disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
+                disabled_capabilities, timeout_ms, version
            FROM mcp_servers
           WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2))
           ORDER BY id",
@@ -610,5 +641,79 @@ impl McpRepo {
             return Err(McpRepoError::UnknownServer);
         }
         Ok(())
+    }
+}
+
+fn catalog_db(e: sqlx::Error) -> CatalogRepoError {
+    CatalogRepoError::Db(e.to_string())
+}
+
+impl McpCatalogRepo for McpRepo {
+    async fn pinned(&self, server: McpServerId) -> Result<Option<PinnedCatalog>, CatalogRepoError> {
+        let rows = sqlx::query!(
+            "SELECT tool_name, description, input_schema FROM mcp_pinned_catalogs
+              WHERE server_id = $1",
+            to_uuid(server.ulid())
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(catalog_db)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let tools = rows
+            .into_iter()
+            .map(|row| {
+                let def = ToolDef {
+                    name: row.tool_name.clone(),
+                    description: row.description,
+                    input_schema: row.input_schema,
+                };
+                (row.tool_name, def)
+            })
+            .collect();
+        Ok(Some(PinnedCatalog { tools }))
+    }
+
+    async fn record_tools(
+        &self,
+        server: McpServerId,
+        tools: &[ToolIdentity],
+    ) -> Result<(), CatalogRepoError> {
+        let ids: Vec<Uuid> = tools.iter().map(|t| to_uuid(t.id.ulid())).collect();
+        let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+        let hashes: Vec<String> = tools.iter().map(|t| t.description_hash.clone()).collect();
+        sqlx::query!(
+            "INSERT INTO mcp_tools (id, server_id, tool_name, last_description_hash)
+             SELECT t.id, $1, t.tool_name, t.description_hash
+               FROM UNNEST($2::uuid[], $3::text[], $4::text[]) AS t(id, tool_name, description_hash)
+             ON CONFLICT (server_id, tool_name) DO UPDATE
+                SET last_seen_at = now(), last_description_hash = EXCLUDED.last_description_hash",
+            to_uuid(server.ulid()),
+            &ids,
+            &names,
+            &hashes
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(catalog_db)?;
+        Ok(())
+    }
+
+    async fn record_alert(&self, alert: &CatalogAlert) -> Result<bool, CatalogRepoError> {
+        let inserted = sqlx::query_scalar!(
+            "INSERT INTO event_outbox (event_id, kind, org_id, metadata, dedup_key)
+             VALUES ($1, 'mcp', $2, $3, $4)
+             ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
+             RETURNING event_id",
+            to_uuid(alert.event_id.ulid()),
+            alert.org.map(|org| to_uuid(org.ulid())),
+            alert.metadata,
+            alert.dedup_key
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(catalog_db)?;
+        Ok(inserted.is_some())
     }
 }

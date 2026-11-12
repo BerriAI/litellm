@@ -350,6 +350,8 @@ pub(crate) struct World {
     pub(crate) draws: Vec<u64>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) kek: Option<KekState>,
+    pub(crate) mcp_global: McpConfig,
+    pub(crate) mcp_org: McpConfig,
 }
 
 impl World {
@@ -373,6 +375,8 @@ impl World {
             draws: vec![0],
             clock: Arc::new(SystemClock),
             kek: None,
+            mcp_global: McpConfig::default(),
+            mcp_org: McpConfig::default(),
         }
     }
 
@@ -576,7 +580,7 @@ impl World {
             projects: Vec::new(),
             tags: Vec::new(),
             grants: self.grants.clone(),
-            mcp: McpConfig::default(),
+            mcp: self.mcp_org.clone(),
         };
         let data = ConfigSnapshotData {
             revisions: RevisionVector::default(),
@@ -588,7 +592,7 @@ impl World {
                 kek: self.kek.clone(),
                 overrides_revision: 0,
                 price_overrides: None,
-                mcp: McpConfig::default(),
+                mcp: self.mcp_global.clone(),
             },
             orgs: BTreeMap::from([(self.org, org)]),
         };

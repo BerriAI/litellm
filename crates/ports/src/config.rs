@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::time::Duration;
 
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
@@ -13,6 +14,7 @@ use litellm_domain::ids::{
     ProjectId, TagId, TeamId, UserId,
 };
 use litellm_domain::limits::LimitPolicy;
+use litellm_domain::mcp::filter::ServerFilter;
 use litellm_domain::mcp::permission::{McpPermissionSet, ToolsetDef};
 use litellm_domain::mcp::price::ToolPrice;
 use litellm_domain::mcp::server::McpServerDef;
@@ -287,6 +289,10 @@ pub struct GrantRow {
 pub struct McpServerRow {
     pub id: McpServerId,
     pub def: McpServerDef,
+    pub filter: ServerFilter,
+    pub prompts_enabled: bool,
+    pub resources_enabled: bool,
+    pub timeout: Duration,
     pub version: u64,
 }
 
