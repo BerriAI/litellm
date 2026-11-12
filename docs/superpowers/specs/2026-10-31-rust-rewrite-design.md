@@ -4080,7 +4080,9 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 
 **与策略引擎的关系**：策略引擎（§8.23）是挂载解析的唯一实现：上述所有来源被归一为策略附件（实体挂载 = 隐式附件，priority 由层级决定），解析器输出有序的 guardrail 集合与 pipeline。`/policies/resolve`、`/policies/attachments/estimate-impact`、`/policies/{id}/resolved-guardrails` 使用同一个解析器，保证"预览 = 实际"。
 
-**实现注记（P8 Task 39，2026-11-12）**：P8 的解析器读配置快照里的 guardrail 行（实例按 owner_org，挂载按被挂载实体所属范围，同意按同意的组织），请求路径无数据库往返。全局实例（含 `enforced`）须经 `plugin_consents` 同意且类别覆盖驱动在 manifest 声明的 `data_categories` 才对组织生效。`scoped_guardrails` 只门控 team、project、key 挂载，`ent_guardrail.*` 经 manifest 的 `license_feature` 门控剩余成员。按名引用不可见的实例统一为 400 `unknown_guardrail`。deployment 级挂载新增来源 `Deployment`，只在 `PostCall { deployment }` 阶段并入。`PolicySource` 的 P8 实现返回空。细节见 P8 计划 E-T39-1 至 E-T39-8。
+**实现注记（P8 Task 39，2026-11-12）**：P8 的解析器读配置快照里的 guardrail 行（实例按 owner_org，挂载按被挂载实体所属范围，同意按同意的组织），请求路径无数据库往返。全局实例（含 `enforced`）须经 `plugin_consents` 同意且类别覆盖驱动在 manifest 声明的 `data_categories` 才对组织生效。`scoped_guardrails` 只门控 team、project、key 挂载，`ent_guardrail.*` 经 manifest 的 `license_feature` 门控剩余成员。按名引用不可见的实例统一为 400 `unknown_guardrail`。deployment 级挂载新增来源 `Deployment`，只在 `PostCall { deployment }` 阶段并入。`PolicySource` 的 P8 实现返回空。细节见 P8 计划 E-T39-1 至 E-T39-9。`enforced` 的全局实例对未同意的组织不是静默不挂载，而是该组织的每个请求 fail closed（403 `guardrail_consent_required`）。
+
+**实现注记（P8 Task 39b，2026-11-12）**：binder 在 `freeze` 里对请求绑定一次，每个挂载实例一个 `GuardrailPlugin`，追加在静态插件之后。`Route` 判决不经 `PluginChain`：pre_call 之后按集合顺序取第一个，对目标组重新授权（无权、通配符组或设置不可读统一为不含目标名的 403）、对目标组重判控制项并重新计算准入上界，授权通过后才按 `sticky_session_routing`（缺省 true）把会话钉选写入 Redis `aff:{org}:<digest>`（TTL 缺省 3600 s）。请求体的 `guardrails`、`policies`、`disable_global_guardrails`、`opted_out_global_guardrails` 在解析时从 body 取出，永不转发上游。细节见 P8 计划 E-T39b-1 至 E-T39b-6。
 
 #### 8.20.4 失败模式
 
