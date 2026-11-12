@@ -353,7 +353,7 @@ fn the_adapter_serves_chat_messages_count_tokens_and_embeddings() {
     let ports = adapter().ports();
     assert!(ports.chat.is_some() && ports.messages.is_some());
     assert!(ports.count_tokens.is_some() && ports.embeddings.is_some());
-    assert!(ports.responses.is_none() && ports.completions.is_none());
+    assert!(ports.responses.is_some() && ports.completions.is_none());
 }
 
 #[test]
