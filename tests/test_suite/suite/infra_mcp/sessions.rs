@@ -1881,7 +1881,12 @@ async fn initialize_session_enforces_the_cap_without_the_layer() {
         message
     };
     let (id, _transport) = a.manager.create_session().await.unwrap();
-    let refused = a.manager.initialize_session(&id, message()).await;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        a.manager.initialize_session(&id, message()),
+    )
+    .await
+    .expect("initialize_session must refuse before the worker handshake");
     assert!(matches!(refused, Err(ManagerError::TooManySessions)));
     let owner = owner_fingerprint(Some("alice"), None, &RouteScope::Aggregate, None).unwrap();
     assert_eq!(
