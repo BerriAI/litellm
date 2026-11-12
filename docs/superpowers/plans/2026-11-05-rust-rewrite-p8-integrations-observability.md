@@ -975,6 +975,19 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite app::guardrails::resolver infra_postgres::guardrails`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): mount resolution with instance groups, deployment mounts and license gating`。
 
+**实现期裁定（Task 39，控制方，2026-11-12）**
+
+- **E-T39-1**：解析输入是 `ResolveRequest { ctx: &ResolveCtx, stage, team, opts, fields, requested }`，不是单个 `ResolveCtx`。`stage` 为 `PreCall` 或 `PostCall { deployment }`（deployment 级挂载只在后者并入，新增 `MountSource::Deployment`，层级同 model group）。`team`（`allow_request_modification`）与 `opts`（`disable_global`、`opted_out`）由管理面提供，请求体只经 `fields` 与 `requested` 进入，因此请求只能添加 guardrail。返回 `ResolvedGuardrails { set, instances, overrides }`，binder（Task 39b）据此构造 `GuardrailInstance`。
+- **E-T39-2**：快照承载 guardrail 行。`GlobalConfig.guardrails` 与 `OrgConfig.guardrails` 是 `GuardrailConfigs { instances, mounts, consents }`：实例按 `owner_org` 落位，挂载落在被挂载实体所属范围（team、project、key 取其 org，model group、deployment 取 `owner_org`，无 org 的为全局，实体已删除的挂载不读入），同意落在同意的组织。写入点（Task 44）必须 bump 对应范围的 revision，挂载写入 bump 实体所属 org 的范围，同意写入 bump 该 org 的范围。
+- **E-T39-3**：可见性。只有 `status = active` 的实例参与任何解析（含请求按名引用）。全局实例须 `plugin_consents` 有该 guardrail 的行且其类别覆盖驱动在 manifest 声明的 `data_categories`，包括 `enforced` 的全局实例（逐字按设计"全局实例只对已同意组织生效"，见保留问题 H-T39-1）。组织私有实例只对属主组织可见，别的组织即使被挂载或按名引用也不生效，按名引用得 `unknown_guardrail`（400，不区分不存在、未同意、未激活与他组织，不泄漏存在性）。同名时组织私有优先于全局。
+- **E-T39-4**：授权门控。`scoped_guardrails` 只在 team、project、key 挂载实际命中请求时判定（设计 §8.17.4 与 §8.20.3），org 与 model group、deployment 挂载不门控，`Block` 为 403 `license_required`，每个命中的范围各用 `guardrail_mount:<kind>:<id>` 作告警键。`ent_guardrail.*` 经 manifest 新增的 `license_feature` 字段（xtask 生成 `DriverKind::license_feature`）在 opt-out 之后对剩余成员判定，`Block` 拒绝请求，`Skip` 丢弃该成员。`guardrail_opt_out` 仅在管理面 opt-out 非空时判定，`Skip` 时整体忽略 opt-out。`guardrail_dynamic_params` 仅在请求带 `extra_body` 时判定，`Skip` 时忽略全部，获准时只允许驱动声明的 `request_overridable` 键，其余键 400 `guardrail_param_not_overridable`。驱动不在注册表里的成员拒绝请求（503 `guardrail_unavailable`），不静默跳过。
+- **E-T39-5**：实例组（D34）按 `group_name` 在候选成员里用 `RandomDraw` 按 `weight` 抽一个，被选中者取代同组其他候选并继承全部来源，权重 0 不会被选中，全 0 取最小 id。`extra_body` 覆盖跟随被选中者。
+- **E-T39-6**：`PolicySource` 的 P8 生产实现是 `NoPolicySource`（返回空）。策略附件里的成员按同样的可见性过滤，来源为 `Policy` 的成员排在最前。
+- **E-T39-7**：驱动元数据经 `DriverFacts` 注入，生产实现 `ManifestDrivers` 读生成的 `DriverKind`，测试可替换以覆盖 `request_overridable` 的接受路径（manifest 里目前没有任何驱动声明可覆盖的键）。
+- **E-T39-8**：`resolution_adds_no_pg_round_trip_per_request` 用确定性证明代替 `pg_stat_database` 计数：发布快照后关闭所有连接池，解析仍然成功。
+- **保留问题 H-T39-1**：`enforced` 的全局实例对未同意的组织是否也要生效？现按设计原文要求同意（隐私优先），其代价是未同意组织下"强制"guardrail 静默不挂载。备选是对未同意组织的每个请求 fail closed。
+- **保留问题 H-T39-2**：`allow_request_modification`、`disable_global_guardrails`、`opted_out_global_guardrails` 在 `schema.sql` 的 teams 与 api_keys 里没有列，快照也没有。解析器按入参接收，持久化位置待决（Task 44 的管理 API 需要先定）。
+
 ### Task 40: 执行器、驱动注册与厂商 HTTP 辅助（§8.20.2 执行顺序、§8.20.4）
 
 **Files:**

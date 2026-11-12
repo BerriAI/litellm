@@ -635,8 +635,12 @@ async fn policy_source_returns_empty_in_p8_and_p9_can_plug_in() {
         let resolved = resolver.resolve(&request(&ctx, &[])).await.unwrap();
         assert_eq!(names(&resolved), ["policy-owned", "default-on"]);
         assert_eq!(sources(&resolved, "policy-owned"), [MountSource::Policy]);
-        let seen = source.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(*seen, [ctx]);
+        let seen = source
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(seen, [ctx]);
         w.close().await;
     })
     .await;
