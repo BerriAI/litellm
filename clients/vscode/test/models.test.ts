@@ -20,7 +20,7 @@ test("parses_x_litellm_and_ignores_unknown_fields", () => {
           input_cost_per_mtok: 2.5,
           output_cost_per_mtok: 10,
           supported_reasoning_efforts: ["low", "high"],
-          capabilities: { supports_vision: true, supports_function_calling: false, ignored: "not-a-boolean" },
+          capabilities: ["vision", "tool_choice"],
           unexpected_nested: 1,
         },
       },
@@ -37,7 +37,7 @@ test("parses_x_litellm_and_ignores_unknown_fields", () => {
       inputCostPerMtok: 2.5,
       outputCostPerMtok: 10,
       supportedReasoningEfforts: ["low", "high"],
-      capabilities: { supports_vision: true, supports_function_calling: false },
+      capabilities: ["vision", "tool_choice"],
     },
   ]);
   const info = toModelInformation(models[0]!);
@@ -67,4 +67,13 @@ test("reasoning_efforts_are_exposed_only_when_supported", () => {
   assert.match(supported.tooltip?.toString() ?? "", /Reasoning effort: low, medium/);
   assert.equal(plain.configurationSchema, undefined);
   assert.doesNotMatch(plain.tooltip?.toString() ?? "", /Reasoning effort/);
+});
+
+test("capabilities_accept_the_catalog_name_list_and_the_flag_map", () => {
+  const fromList = parseModelList({ data: [entry("a", { capabilities: ["vision", "function_calling", 7] })] }).models[0]!;
+  const fromMap = parseModelList({
+    data: [entry("b", { capabilities: { supports_vision: false, supports_function_calling: true, ignored: "yes" } })],
+  }).models[0]!;
+  assert.deepEqual(toModelInformation(fromList).capabilities, { imageInput: true, toolCalling: true });
+  assert.deepEqual(toModelInformation(fromMap).capabilities, { imageInput: false, toolCalling: true });
 });

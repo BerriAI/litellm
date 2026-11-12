@@ -8,7 +8,7 @@ export interface GatewayModel {
   readonly inputCostPerMtok: number | undefined;
   readonly outputCostPerMtok: number | undefined;
   readonly supportedReasoningEfforts: readonly string[];
-  readonly capabilities: Readonly<Record<string, boolean>>;
+  readonly capabilities: readonly string[];
 }
 
 export interface ParsedModelList {
@@ -33,8 +33,9 @@ export type ModelInformation = LanguageModelChatInformation & { readonly configu
 
 export const REASONING_EFFORT_KEY = "reasoningEffort";
 export const GATEWAY_DEFAULT_EFFORT = "default";
-export const VISION_CAPABILITY = "supports_vision";
-export const TOOL_CALLING_CAPABILITY = "supports_function_calling";
+export const VISION_CAPABILITY = "vision";
+export const TOOL_CALLING_CAPABILITY = "function_calling";
+const SUPPORTS_PREFIX = "supports_";
 export const ASSUMED_MAX_INPUT_TOKENS = 128000;
 export const ASSUMED_MAX_OUTPUT_TOKENS = 4096;
 
@@ -44,8 +45,14 @@ const finiteNumber = (value: unknown): number | undefined => (typeof value === "
 
 const stringList = (value: unknown): readonly string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []);
 
-const booleanMap = (value: unknown): Readonly<Record<string, boolean>> =>
-  isRecord(value) ? Object.fromEntries(Object.entries(value).filter((entry): entry is [string, boolean] => typeof entry[1] === "boolean")) : {};
+const capabilityNames = (value: unknown): readonly string[] => {
+  const names = Array.isArray(value)
+    ? stringList(value)
+    : isRecord(value)
+      ? Object.entries(value).filter((entry) => entry[1] === true).map((entry) => entry[0])
+      : [];
+  return names.map((name) => (name.startsWith(SUPPORTS_PREFIX) ? name.slice(SUPPORTS_PREFIX.length) : name));
+};
 
 const parseModel = (entry: unknown): GatewayModel | undefined => {
   if (!isRecord(entry) || typeof entry.id !== "string" || entry.id === "") {
@@ -60,7 +67,7 @@ const parseModel = (entry: unknown): GatewayModel | undefined => {
     inputCostPerMtok: finiteNumber(info.input_cost_per_mtok),
     outputCostPerMtok: finiteNumber(info.output_cost_per_mtok),
     supportedReasoningEfforts: stringList(info.supported_reasoning_efforts),
-    capabilities: booleanMap(info.capabilities),
+    capabilities: capabilityNames(info.capabilities),
   };
 };
 
@@ -116,8 +123,8 @@ export const toModelInformation = (model: GatewayModel): ModelInformation => {
     maxInputTokens: maxInput,
     maxOutputTokens: maxOutput,
     capabilities: {
-      imageInput: model.capabilities[VISION_CAPABILITY] === true,
-      toolCalling: model.capabilities[TOOL_CALLING_CAPABILITY] === true,
+      imageInput: model.capabilities.includes(VISION_CAPABILITY),
+      toolCalling: model.capabilities.includes(TOOL_CALLING_CAPABILITY),
     },
     ...(model.supportedReasoningEfforts.length === 0 ? {} : { configurationSchema: effortSchema(model.supportedReasoningEfforts) }),
   };
