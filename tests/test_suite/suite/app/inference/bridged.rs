@@ -304,7 +304,7 @@ async fn a_request_the_bridge_refuses_is_the_clients_error_and_nothing_is_sent()
     bounded(async {
         let rig = open("bridged_messages_refused").await;
         let body = messages_body(false, json!({"top_k": 5, "litellm": {"drop_params": false}}));
-        let error = messages(&rig, body).await.err().expect("the bridge refuses top_k");
+        let error = messages(&rig, body).await.expect_err("the bridge refuses top_k");
         assert!(
             matches!(&error, AppError::Bridge(BridgeError::Unsupported { field }) if field == "top_k"),
             "{error:?}"
@@ -323,8 +323,7 @@ async fn an_upstream_failure_of_a_bridged_call_is_an_upstream_error() {
         *rig.stub.fail.lock().unwrap() = Some(overloaded());
         let error = messages(&rig, messages_body(false, json!({})))
             .await
-            .err()
-            .expect("the upstream failed");
+            .expect_err("the upstream failed");
         assert!(matches!(error, AppError::Upstream(_)), "{error:?}");
         rig.close().await;
     })
@@ -419,8 +418,7 @@ async fn a_responses_request_the_bridge_refuses_is_the_clients_error() {
         );
         let error = responses(&rig, body)
             .await
-            .err()
-            .expect("the bridge refuses the role");
+            .expect_err("the bridge refuses the role");
         assert!(matches!(&error, AppError::Bridge(_)), "{error:?}");
         assert_eq!(rig.stub.seen.lock().unwrap().len(), 0);
         rig.close().await;
@@ -446,8 +444,7 @@ async fn a_deployment_that_needs_an_unserved_bridge_is_still_unavailable() {
         });
         let error = messages(&rig, body)
             .await
-            .err()
-            .expect("no bridge serves this");
+            .expect_err("no bridge serves this");
         assert!(
             matches!(error, AppError::BridgeUnavailable { .. }),
             "{error:?}"
