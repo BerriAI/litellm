@@ -3,7 +3,7 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_ports::provider::UpstreamError;
 use litellm_protocol::{Extra, video};
 use serde::Deserialize;
-use serde_json::{Number, Value, json};
+use serde_json::{Map, Number, Value, json};
 
 use crate::exchange::{malformed, refused};
 use crate::services::ServiceImpl;
@@ -80,17 +80,17 @@ impl ServiceImpl for XaiVideo {
         if !request.extra.is_empty() {
             return Err(unsupported());
         }
-        let mut wire = json!({"prompt": request.prompt});
+        let mut wire = Map::from_iter([("prompt".to_owned(), Value::String(request.prompt))]);
         if let Some(model) = request.model {
-            wire["model"] = Value::String(model);
+            wire.insert("model".to_owned(), Value::String(model));
         }
         if let Some(seconds) = request.seconds {
-            wire["duration"] = json!(duration(&seconds)?);
+            wire.insert("duration".to_owned(), json!(duration(&seconds)?));
         }
         if let Some(size) = request.size {
-            wire["resolution"] = Value::String(resolution(&size)?);
+            wire.insert("resolution".to_owned(), Value::String(resolution(&size)?));
         }
-        Ok(wire)
+        Ok(Value::Object(wire))
     }
 
     fn response(&self, wire: Bytes) -> Result<Bytes, UpstreamError> {
