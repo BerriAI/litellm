@@ -569,18 +569,18 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 |---|---|---|
 | deepseek `v1/tools/search` | `LITELLM_TEST_DEEPSEEK_API_KEY` | 响应 `results` 的真实字节，空结果是否确实不计费（文档写只有非空结果的 200 计费，对账余额变化确认），`count` 上限 50 与 `query` 128 字符上限的拒绝状态码，`localization` 之外的未知字段是否被忽略 |
 
-## 36. P5 Task 19b 登记（xai 的 realtime、video、batch、files、search，未实现，等待用户裁定）
+## 36. P5 Task 19b 登记（xai 的 batch、video、files 已实现，realtime 与 search 未实现，E-P5T19-10）
 
-厂商文档取自 2026-11-11，与计划写的五个服务不符，下列事实待裁定后再实现，凭证到位后才能 live 核对。
+线格式取自厂商文档（2026-11-12，docs.x.ai 的 batch API、video generation、managing files 页，文档示例，未用真实凭证录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，读不到的用量按准入上界结算（ContractEstimated），未知形状失败关闭。
 
-| 事实 | 现状 | 需要的裁定或核对 |
+| 用例 | 变量 | 说明 |
 |---|---|---|
-| batch | 文档是带计数器的另一种模型，结果分页返回，不是 OpenAI 的 `input_file_id` 加输出文件 | 是否新增与 `BatchesProvider` 不同的翻译形态，或不承接 |
-| video | 需要翻译器，失败与过期任务是否计费文档未写 | `xai_video_failed_billing_follows_the_deployment_declaration` 的默认值 |
-| realtime | `response.done` 的 usage 载荷文档未写 | 用 live 抓取的真实帧确定读取位置，之前按准入上界结算 |
-| search | 没有独立的搜索端点，Live Search 与 server-side tools 的次数不可界定 | 是否从计划中删除 xai 的 `SearchProvider` |
-| files | 文档只有上传与删除，没有下载与列表 | 是否只承接两个操作 |
-| 变量 | `LITELLM_TEST_XAI_API_KEY` | 以上各项的真实字节 |
+| xai batch | `LITELLM_TEST_XAI_API_KEY` | `POST /v1/batches` 带 `input_file_id` 时 JSONL 每行 `custom_id`、`method`、`url`、`body` 是否被接受（文档只在一句话里提到），创建后 `num_requests` 何时从 0 变为真实值（翻译器把 `num_requests == 0` 读作进行中），取消已结束批次的状态码（实现按 409 读作已结束），`:cancel` 之后 `num_cancelled` 是否使状态读作 cancelled，结果行 `batch_result.response` 的键是否恒为一个类型名（`chat_get_completion`、`responses` 等，其余形状不计费），`limit` 上限，`pagination_token` 是否在最后一页缺失或为空 |
+| xai batch 追加请求 | 同上 | 文档的 `POST /batches/{id}/requests`（`batch_requests` 数组）没有对应的规范客户端操作（OpenAI 形的 batch 只有 `input_file_id`），未实现，等到有承接的端点再接 |
+| xai video | 同上 | `POST /v1/videos/generations` 的 `duration` 1 至 15 与 `resolution` 480p、720p、1080p 之外的拒绝状态码，`expired` 是否真的作为 `status` 返回，失败与过期任务是否计费（文档未写，实现不计任何秒数），完成后的 `video.url` 有效期，轮询响应没有分辨率所以计费档位取 `auto`（价格表是否有该档待查），`respect_moderation` 为 false 时是否计费 |
+| xai files | 同上 | 用户裁定写的是只承接上传与删除、拒绝 retrieve 与 content，但 2026-11-12 的 managing files 页写明 `GET /v1/files/{id}` 与 `/content` 存在，实现按文档保留四个操作。`expires_after` 在原始 HTTP 示例是秒数，OpenAI SDK 示例是 anchor 加 seconds 对象，实现沿用括号字段 `expires_after[anchor]`、`expires_after[seconds]`，需实测哪种被接受 |
+| xai realtime（未实现） | 同上 | `response.done` 的 usage 载荷与单位文档未写，用 live 抓取的真实帧确定读取位置，之前不实现 |
+| xai search（未实现） | 同上 | 没有独立的搜索端点，Live Search 与 server-side tools 的次数不可界定，不实现 |
 
 ## 37. P5 Task 20 登记（azure 的 deployment 路径，azure_ai 的剩余端点）
 

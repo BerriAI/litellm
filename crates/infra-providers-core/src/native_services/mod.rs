@@ -6,6 +6,8 @@ mod fireworks_rerank;
 mod mistral_batches;
 mod mistral_moderations;
 mod mistral_tts;
+mod xai_batches;
+mod xai_video;
 
 use crate::services::ServiceRegistry;
 
@@ -15,6 +17,8 @@ static MISTRAL_BATCHES: mistral_batches::MistralBatches = mistral_batches::Mistr
 static MISTRAL_MODERATIONS: mistral_moderations::MistralModerations =
     mistral_moderations::MistralModerations;
 static MISTRAL_TTS: mistral_tts::MistralTts = mistral_tts::MistralTts;
+static XAI_BATCHES: xai_batches::XaiBatches = xai_batches::XaiBatches;
+static XAI_VIDEO: xai_video::XaiVideo = xai_video::XaiVideo;
 
 pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "deepseek_search" => &DEEPSEEK_SEARCH,
@@ -22,4 +26,6 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "mistral_batches" => &MISTRAL_BATCHES,
     "mistral_moderations" => &MISTRAL_MODERATIONS,
     "mistral_tts" => &MISTRAL_TTS,
+    "xai_batches" => &XAI_BATCHES,
+    "xai_video" => &XAI_VIDEO,
 };

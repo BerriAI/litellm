@@ -51,6 +51,9 @@ const ANNOTATION_FIELDS: [&str; 2] = ["bbox_annotation_format", "document_annota
 /// canonical JSON request to the wire request, `response` maps the wire response to the canonical
 /// body (JSON, or the audio bytes of a speech call). `bounded_by_request` says the canonical
 /// request alone bounds the call, as for a declared OpenAI or Cohere shaped service.
+/// A video service maps its job responses with `job_response` (given the job id the caller holds)
+/// and creates below `submit_segments`. A batch service may cancel at `cancel_segments` and list
+/// its results in pages (`paginated_results`, `results_page`) instead of an output file.
 pub trait ServiceImpl: Send + Sync {
     fn service(&self) -> SpecService;
     fn request(&self, request: Value) -> Result<Value, UpstreamError>;
@@ -62,6 +65,33 @@ pub trait ServiceImpl: Send + Sync {
     fn billed_queries(&self, requested: u64, _response: &search::Response) -> u64 {
         requested
     }
+
+    fn job_response(&self, _job: Option<&str>, wire: Bytes) -> Result<Bytes, UpstreamError> {
+        self.response(wire)
+    }
+
+    fn submit_segments(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn cancel_segments(&self, id: &str) -> Vec<String> {
+        vec![id.to_owned(), "cancel".to_owned()]
+    }
+
+    fn paginated_results(&self) -> bool {
+        false
+    }
+
+    fn results_page(&self, _wire: Bytes) -> Result<ResultsPage, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::BadRequest))
+    }
+}
+
+/// One page of a paginated batch result listing: its rows in the OpenAI batch row shape and the
+/// token that asks for the next page, `None` on the last.
+pub struct ResultsPage {
+    pub rows: Vec<Value>,
+    pub next: Option<String>,
 }
 
 /// Compiled-in service implementations by the id a spec names in `[services.*] native`.
@@ -867,9 +897,23 @@ impl CompatAdapter {
         path: ResourcePath<'_>,
         body: ServiceBody,
     ) -> Result<Bytes, UpstreamError> {
+        self.resource_bytes_query(env, service, method, path, &[], body)
+            .await
+    }
+
+    async fn resource_bytes_query(
+        &self,
+        env: &Env<'_>,
+        service: SpecService,
+        method: Method,
+        path: ResourcePath<'_>,
+        query: &[(&str, &str)],
+        body: ServiceBody,
+    ) -> Result<Bytes, UpstreamError> {
         let target = ResourceRequest {
             method,
             path,
+            query,
             accept: JSON,
             streaming: false,
         };
@@ -919,6 +963,7 @@ impl CompatAdapter {
         let target = ResourceRequest {
             method: Method::GET,
             path: ResourcePath::Content { id },
+            query: &[],
             accept: ANY_CONTENT,
             streaming: false,
         };
@@ -1029,16 +1074,44 @@ impl FilesProvider for CompatAdapter {
     }
 }
 
+impl CompatAdapter {
+    async fn video_json(
+        &self,
+        env: &Env<'_>,
+        method: Method,
+        path: ResourcePath<'_>,
+        body: ServiceBody,
+        job: Option<&str>,
+    ) -> Result<video::Video, UpstreamError> {
+        let wire = self
+            .resource_bytes(env, SpecService::VideoCreate, method, path, body)
+            .await?;
+        let canonical = match self.native(SpecService::VideoCreate)? {
+            Some(native) => native.job_response(job, wire)?,
+            None => wire,
+        };
+        parse_json(&canonical)
+    }
+}
+
 impl VideoProvider for CompatAdapter {
     fn submit<'a>(&'a self, call: Call<'a, VideoRequest>) -> ProviderFuture<'a, ProviderJobRef> {
         Box::pin(async move {
             let env = Env::of(&call);
+            let native = self.native(SpecService::VideoCreate)?;
+            if native.is_some() && !matches!(call.request, VideoRequest::Create(_)) {
+                return Err(refusal(UpstreamErrorClass::BadRequest));
+            }
             let (segments, body): (Vec<String>, ServiceBody) = match call.request {
                 VideoRequest::Create(mut request) => {
                     if request.model.is_some() {
                         request.model = Some(model_of(env.d).into_owned());
                     }
-                    (Vec::new(), json_body(&request)?)
+                    let below = native.map_or(&[][..], |native| native.submit_segments());
+                    (
+                        below.iter().map(|segment| (*segment).to_owned()).collect(),
+                        self.service_body(SpecService::VideoCreate, &request)?,
+                    )
                 }
                 VideoRequest::Remix { source, request } => (
                     vec![source.expose().to_owned(), "remix".to_owned()],
@@ -1060,13 +1133,13 @@ impl VideoProvider for CompatAdapter {
                 }
             };
             let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
-            let started: video::Video = self
-                .resource_json(
+            let started = self
+                .video_json(
                     &env,
-                    SpecService::VideoCreate,
                     Method::POST,
                     ResourcePath::Under(&segments),
                     body,
+                    None,
                 )
                 .await?;
             Ok(ProviderJobRef::new(started.id))
@@ -1081,12 +1154,12 @@ impl VideoProvider for CompatAdapter {
     ) -> ProviderFuture<'a, JobPoll<video::Video>> {
         Box::pin(async move {
             let polled = self
-                .resource_json::<video::Video>(
+                .video_json(
                     &Env::bare(d, c),
-                    SpecService::VideoCreate,
                     Method::GET,
                     ResourcePath::Under(&[job.expose()]),
                     ServiceBody::Empty,
+                    Some(job.expose()),
                 )
                 .await;
             match polled {
@@ -1129,6 +1202,9 @@ impl VideoProvider for CompatAdapter {
         job: &'a ProviderJobRef,
     ) -> ProviderFuture<'a, BoxStream<'static, Result<Bytes, UpstreamError>>> {
         Box::pin(async move {
+            if self.native(SpecService::VideoCreate)?.is_some() {
+                return Err(refusal(UpstreamErrorClass::BadRequest));
+            }
             self.resource_content(&Env::bare(d, c), SpecService::VideoCreate, job.expose())
                 .await
         })
@@ -1147,12 +1223,20 @@ struct BatchRowResponse {
 }
 
 const BATCH_ROW_OK: u64 = 200;
+const RESULTS_SEGMENT: &str = "results";
+const RESULTS_PAGE_LIMIT: &str = "100";
+const RESULTS_PAGE_TOKEN: &str = "pagination_token";
+const MAX_RESULT_PAGES: usize = 10_000;
 
 fn add_batch_line(total: &mut Usage, line: &[u8]) -> Result<(), UpstreamError> {
     if line.trim_ascii().is_empty() {
         return Ok(());
     }
     let row: BatchRow = serde_json::from_slice(line).map_err(|_| malformed())?;
+    add_batch_row(total, row)
+}
+
+fn add_batch_row(total: &mut Usage, row: BatchRow) -> Result<(), UpstreamError> {
     let Some(BatchRowResponse {
         status_code,
         body: Some(body),
@@ -1183,6 +1267,42 @@ impl CompatAdapter {
             None => wire,
         };
         parse_json(&canonical)
+    }
+
+    async fn sum_batch_pages(
+        &self,
+        env: &Env<'_>,
+        native: &dyn ServiceImpl,
+        job: &str,
+        total: &mut Usage,
+    ) -> Result<(), UpstreamError> {
+        let mut token: Option<String> = None;
+        for _ in 0..MAX_RESULT_PAGES {
+            let mut query = vec![("limit", RESULTS_PAGE_LIMIT)];
+            if let Some(token) = &token {
+                query.push((RESULTS_PAGE_TOKEN, token));
+            }
+            let wire = self
+                .resource_bytes_query(
+                    env,
+                    SpecService::Batches,
+                    Method::GET,
+                    ResourcePath::Under(&[job, RESULTS_SEGMENT]),
+                    &query,
+                    ServiceBody::Empty,
+                )
+                .await?;
+            let page = native.results_page(wire)?;
+            for row in page.rows {
+                let row: BatchRow = serde_json::from_value(row).map_err(|_| malformed())?;
+                add_batch_row(total, row)?;
+            }
+            match page.next {
+                Some(next) => token = Some(next),
+                None => return Ok(()),
+            }
+        }
+        Err(malformed())
     }
 
     async fn sum_batch_file(
@@ -1265,7 +1385,12 @@ impl BatchesProvider for CompatAdapter {
         job: &'a ProviderJobRef,
     ) -> ProviderFuture<'a, CancelAck> {
         Box::pin(async move {
-            let path = ResourcePath::Under(&[job.expose(), "cancel"]);
+            let segments = match self.native(SpecService::Batches)? {
+                Some(native) => native.cancel_segments(job.expose()),
+                None => vec![job.expose().to_owned(), "cancel".to_owned()],
+            };
+            let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+            let path = ResourcePath::Under(&segments);
             match self
                 .resource_bytes(
                     &Env::bare(d, c),
@@ -1287,12 +1412,20 @@ impl BatchesProvider for CompatAdapter {
         &'a self,
         d: &'a DeploymentView<'a>,
         c: &'a ResolvedCredentials,
-        _job: &'a ProviderJobRef,
+        job: &'a ProviderJobRef,
         status: &'a batches::Batch,
     ) -> ProviderFuture<'a, Usage> {
         Box::pin(async move {
             let env = Env::bare(d, c);
             let mut total = wire::batch_total();
+            if let Some(native) = self
+                .native(SpecService::Batches)?
+                .filter(|native| native.paginated_results())
+            {
+                self.sum_batch_pages(&env, native, job.expose(), &mut total)
+                    .await?;
+                return Ok(total);
+            }
             for file in [&status.output_file_id, &status.error_file_id] {
                 if let Some(file) = file.value() {
                     self.sum_batch_file(&env, file, &mut total).await?;
