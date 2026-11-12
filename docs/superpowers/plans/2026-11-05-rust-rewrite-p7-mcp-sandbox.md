@@ -428,7 +428,7 @@ live 项的变量名在 `tests/test_suite/ENVIRONMENT.md` 登记名称与含义�
 ### Task 12: 上游 OAuth 出站一：元数据发现、client 认证、client_credentials、token 缓存与单飞刷新（§8.10.9 校验规则与刷新协调）
 
 **Files:**
-- Create: `crates/infra-mcp/src/oauth/{mod.rs, discovery.rs, client_auth.rs, client_credentials.rs}`；Modify: `crates/infra-mcp/src/connector.rs`、`tests/test_suite/src/oauth_fixture.rs`（`FakeOAuthServer` 首版）
+- Create: `crates/infra-mcp/src/oauth/{mod.rs, discovery.rs, client_auth.rs, client_credentials.rs, token_cache.rs}`；Modify: `crates/infra-mcp/src/connector.rs`、`tests/test_suite/src/oauth_fixture.rs`（`FakeOAuthServer` 首版）（`token_cache.rs` 为用户裁定保留的独立文件，token 热缓存与单飞刷新协调）
 - Test: `tests/test_suite/suite/infra_mcp/oauth.rs`
 
 **Interfaces:**
