@@ -702,12 +702,16 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 #### Task 22c: gemini 的 img、imgedit、stt、tts、video、files、batch、vs
 
+**状态（files 与 batch 已实现，E-P5T22-8、E-P5T22-9，已回写设计 §7.4.2，live 登记 §42；img、imgedit、stt、tts、video、vs 未实现，E-P5T22-10）**：与计划偏差：Imagen 与 Veo 3.1 Preview 已在 Gemini API 下线，stt、tts、img 的 `generateContent` 线格式文档页未给出，vs 无官方一一映射，均不发明；`gemini_files.rs` 与 `gemini_batches.rs` 之外没有拆文件，文件上传在网关内翻译批量行（Files API 不能读回上传文件），测试在 `google/p5_s5c.rs`。
+
 **Files:** Create `crates/infra-providers-google/src/{gemini_images.rs, gemini_audio.rs, gemini_video.rs, gemini_files.rs, gemini_batches.rs, gemini_vector_stores.rs}`；Modify `lib.rs`；Test `p5_s5c.rs`。context caching 的 `cachedContents` 若 P3 Task 37 未覆盖则本任务补（Step 1 先核对）。
 - [ ] **Step 1: 核对并写失败测试**：BT-N 通用用例（`s5c`），另加 `gemini_batch_goes_through_files_as_declared`、`gemini_explicit_cache_reads_use_the_cached_content_meter`。live：`e2e::p5_s5c_live::*`（T1）。
 - [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现与注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_s5c`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(google): add the remaining gemini endpoints`。
 
 ### Task 23: S6 anthropic 的 batch 与 files，cohere 的 rerank 与 ocr
+
+**状态（anthropic files 与 cohere rerank 已实现，E-P5T23-2、E-P5T23-3，已回写设计 §7.4.2，live 登记 §43；anthropic batch 未实现，缺输入行存储，方案 A、B、C 待裁定，E-P5T23-1；cohere ocr 未实现，官方没有端点，E-P5T23-4）**：与计划偏差：`FilesProvider` 挂在现有的 `SkillsAdapter` 上（共用请求构造，没有新建 `batches.rs`），`cohere_rerank.rs` 作为 `cohere.rs` 的子模块 `cohere/rerank.rs`，没有 `cohere_ocr.rs`，测试在 `p5_s6.rs`（files）与 `cohere/p5_s6.rs`（rerank），`anthropic_batch_results_are_read_line_by_line_with_a_line_cap`、`anthropic_batch_price_tier_is_the_batches_tier` 未写。
 
 **Files:**
 - Create: `crates/infra-providers-anthropic/src/{batches.rs, files.rs}`、`crates/infra-providers-native/src/{cohere_rerank.rs, cohere_ocr.rs}`

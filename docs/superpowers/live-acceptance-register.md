@@ -643,3 +643,36 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | vertex batch | 同上 | 输入行 `{"request": ...}` 与 `request.labels.litellm_row` 是否被接受（`labels` 是 generateContent 的字段，页面没写批量行是否允许），输出行 `request` 是否原样回显 `labels`（实现靠它把输出行配回自定义 id，缺失即失败关闭），输出行 `status` 成功时的取值（实现把空字符串、null、缺失读作成功，非空读作失败），输出目录布局（页面未写，实现假定输出前缀下的时间戳子目录里有 `.jsonl` 对象，并只读 `.jsonl`），输出是否按输入顺序，已结束作业取消的状态码（实现按 400 与 409 读作已结束），`PAUSED` 与 `PARTIALLY_SUCCEEDED` 的语义（实现读作运行中与已完成），失败或过期作业是否对已完成行计费（实现有成功行就给出输出文件并按行用量结算），`completionStats` 计数是否含未完成行，作业 `name` 是否总是 `projects/{p}/locations/{l}/batchPredictionJobs/{id}`，`displayName` 的长度与字符限制，同一部署跨区域的作业，批量折扣在目录里的 `_batches` 档价格键 |
 | vertex ft | 同上 | `tuningJobs` 请求的 `epochCount` 为数字还是 int64 字符串，`hyperParameters` 是否允许只给其一，`trainingDatasetUri` 与 Gemini 3 之后必须用 `rep` 多区域端点（页面写明，实现用部署的基址，运营方需把基址配成对应端点），监督微调数据集的 `systemInstruction` 与 `contents` 形状（页面核对），`totalBillableTokenCount` 是否为单个 epoch 的计费 tokens 以及总计费 tokens 是否等于它乘以 epoch 数（定价口径，文档页没有直接写，实现据此给 `Tokens`），未指定 `epochCount` 时回显的 `supervisedTuningSpec.hyperParameters.epochCount` 是否存在（不存在则作业不结算），`tuningDataStats` 是否只在作业成功后才有，`startTime` 是否标志进入过训练，取消已结束作业的状态码（实现按 400 与 409 读作已结束），`PARTIALLY_SUCCEEDED` 在微调里是否出现（实现读作运行中） |
 | vertex vs（未实现） | 同上 | 没有官方一一映射：OpenAI 向量库与 Vertex 的 RAG Engine（归 P9）和 Vector Search（索引加端点）不是同一种资源，不发明 |
+
+## 42. P5 Task 22c 登记（gemini 的 files 与 batch 已实现，img、imgedit、stt、tts、video、vs 未实现，E-P5T22-8 至 E-P5T22-10）
+
+下列事实取自 Gemini API 文档与 v1beta discovery 文档（2026-11-12，批量模式页、Files API 页、discovery 的 `files`、`batches`、`GenerateContentBatch`、`BatchStats`、`File`，文档示例，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，读不到的用量按准入上界结算，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| gemini files | `LITELLM_TEST_GEMINI_*` | 可续传上传的两步协议（页面写明的头），第一步响应头 `x-goog-upload-url` 的真实形状（实现接受与基址同主机、路径为 `/upload/v1beta/files` 或 `/resumable/upload/v1beta/files` 的绝对或相对地址，其余失败关闭），批量输入文件的 `Content-Type`（实现发 `application/jsonl`，页面的 SDK 示例写 `jsonl`），第二步是否需要 API key 头（页面示例不带，实现带，同主机故无泄漏风险），`File.state` 的 `ACTIVE` 之前创建批次是否被拒，`sizeBytes` 为字符串，`source` 取值 `GENERATED` 是否就是批量结果文件的来源，已删除文件的 get 与 delete 状态码（实现按 404 读作 NotFound 与 AlreadyGone），48 小时保留期到后的行为 |
+| gemini batch | 同上 | `batchGenerateContent` 请求体键名（页面示例 snake_case，实现发 camelCase），输入行 `{"key", "request"}` 中 `generation_config` 与 camelCase 键的混用，应答里批次对象在 `metadata` 还是顶层（页面两处都有），状态前缀 `BATCH_STATE_` 与 `JOB_STATE_`（实现两者都读），结果文件名所在字段（页面写 `response.responsesFile` 与 `dest.fileName`，discovery 写 `output.responsesFile`，实现按 `response.responsesFile`、`response.output.responsesFile`、`output.responsesFile`、顶层 `output.responsesFile` 的顺序取第一个），结果行是否带 `key` 且是否按输入顺序，结果行失败时的键名（实现读 `error`，非空即失败），`batchStats` 的计数是否含未完成行，已结束批次的取消状态码（实现按 400 与 409 读作已结束），取消失败或过期的作业是否仍给出结果文件与对已完成行计费（实现有文件就按行用量结算，没有文件且成功数明确为 0 才结算为零），批次名的字符集与长度（实现按小写字母、数字、`-`，至多 64），批量折扣的 `_batches` 档价格键，下载地址 `/download/v1beta/{name}:download?alt=media` 对批量结果文件的真实行为与体积上限（实现按 256 MiB 读取） |
+| gemini img、imgedit、video（未实现） | 同上 | Imagen 与 Veo 3.1 Preview 已在 Gemini API 下线（2026-11-12 页面），替代路径是 Interactions API 或 `generateContent` 的图像输出，没有核对过的 `generateContent` 请求与用量字段，图像输出按 token 计价，不发明 |
+| gemini stt、tts（未实现） | 同上 | 语音页只给 Interactions API 的写法，`generateContent` 的请求体与响应音频部件未核对，OpenAI 转写与语音接口到 Gemini 的映射待裁定 |
+| gemini vs（未实现） | 同上 | File Search store 不是 OpenAI 向量库的一一等价物，不发明 |
+
+## 43. P5 Task 23 登记（anthropic 的 files 与 cohere 的 rerank 已实现，anthropic 的 batch 与 cohere 的 ocr 未实现，E-P5T23-1 至 E-P5T23-4）
+
+下列事实取自 Anthropic 与 Cohere 文档（2026-11-12，Files API 页、Message Batches 参考页与批量处理页、Cohere v2 rerank 参考页，文档示例，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，读不到的用量按准入上界结算，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| anthropic files | `LITELLM_TEST_ANTHROPIC_*` | `POST /v1/files` 的表单字段 `expires_in_seconds` 与 `file`（页面 curl 示例只有 `file`，参考页写明 `expires_in_seconds`），`Content-Type` 部件头可省（页面写明省略时自动检测），响应 `expires_at` 为 RFC 3339 或 null，`downloadable` 为假的文件下载返回 400（页面写明，实现读作 BadRequest），`content` 请求带 `Accept: application/json` 头是否被接受（实现沿用技能请求的头），过期文件的 404，工作区隔离（同一个 key 能读该工作区的全部文件，归属由网关的文件托管资源决定），OpenAI `purpose` 为 `user_data` 与 `vision` 的映射是设计裁定，待用户确认，64 MiB 缓冲上限与读取上限（Files API 上限 500 MB） |
+| cohere rerank | `LITELLM_TEST_COHERE_*` | v2 请求体字段（`documents` 只收字符串，`top_n`、`max_tokens_per_doc`，页面不写 `return_documents`，网关回填），`meta.billed_units` 中 `search_units` 与 `input_tokens` 是否会同时出现（实现只计 `search_units`），v5 模型是否按 tokens 计价而目录价是 `input_cost_per_query`，search unit 的计数定义（页面未写，旧文档写一个查询最多 100 篇文档且超过 500 tokens 的文档切块计数，实现的上界按 `ceil(documents/100)`），`max_tokens_per_doc` 的截断是否影响计费，`relevant_spans` 与 `priority` 未转发，`rerank-v5.0-*` 的目录价键 |
+| anthropic batch（未实现，待裁定） | 同上 | 批次创建需要内联全部请求，Files API 不能读回上传文件，网关没有输入行存储，见设计 E-P5T23-1 的 A、B、C 三个方案。已核对的线格式：`processing_status` 为 `in_progress`、`canceling`、`ended`，`request_counts` 的五个键，结果 JSONL 行与四种 `result.type`，`results_url` 的形态未核对（实现不跟随，按 id 派生 `/v1/messages/batches/{id}/results`），批次折扣 50% 对应目录的 `_batches` 档 |
+| cohere ocr（未实现） | 同上 | 官方文档站没有 OCR 端点，不发明 |
+
+## 44. P5 Task 21b 登记（bedrock 的 batch 与 files，E-P5T21-6，用户裁定 2026-11-12，vs 不实现）
+
+下列事实取自 AWS 文档（2026-11-12，Format and upload your batch inference data、View the results of a batch inference job、CreateModelInvocationJob、GetModelInvocationJob、StopModelInvocationJob，文档示例，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，读不到的用量按准入上界结算（ContractEstimated），未知形状失败关闭，客户端给出的 `s3://` 地址从不发往上游。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| bedrock s3 files | `LITELLM_TEST_BEDROCK_*`、`LITELLM_TEST_BEDROCK_S3_BUCKET` | 部署参数 `s3_bucket`（不含 `.`）。待核对：SigV4 签名名 `s3` 时路径只编码一次、不规范化、带 `x-amz-content-sha256`（S3 的 SigV4 要求，AWS SDK 的做法，未对真实 S3 验证），virtual-hosted 地址 `{bucket}.s3.{region}.amazonaws.com`（中国区 `.cn`），PutObject、GetObject、DeleteObject、HeadObject 与 ListObjectsV2 的真实状态码与响应头（实现读 `content-length`，缺对象按 404 读作 NotFound 与 AlreadyGone），ListObjectsV2 的 XML 标签 `Key`、`IsTruncated`、`NextContinuationToken`，默认加密为 SSE-KMS 的桶（网关不发 SSE 头），64 MiB 缓冲与读取上限 |
+| bedrock batch | `LITELLM_TEST_BEDROCK_*`、`LITELLM_TEST_BEDROCK_BATCH_ROLE_ARN` | 部署参数 `role_arn`。控制面主机 `bedrock.{region}.amazonaws.com` 的 `POST /model-invocation-job` 请求体键名与 `s3InputFormat: "JSONL"`、`modelInvocationType: "Converse"` 的取值（官方页写 `InvokeModel` 或 `Converse`），`clientRequestToken` 的格式（`[a-zA-Z0-9]{1,256}(-*[a-zA-Z0-9]){0,256}`），响应 `jobArn` 的形态，`recordId` 的取值与长度限制（页面只写 string，示例是 11 字符，实现写 11 位补零行号），输出文件名与目录层级（页面写每个输入文件有一个输出文件，实现读输出前缀下全部以 `.jsonl.out` 结尾的对象，不读 `manifest.json.out`），输出行 `modelOutput` 在 Converse 类型下是否带 `usage`（页面写格式与 Converse 响应体一致），输出顺序不保证，`PartiallyCompleted` 的输出是否完整可读（实现读作已完成），`Stopped` 的输出文件是否存在（实现有成功行才给出），停止已结束作业的状态码（实现按 400 读作已结束），失败或过期作业是否对已完成行计费（实现有成功行就按行用量结算），批量折扣的 `_batches` 档价格键，`jobIdentifier` 用 12 位标识与 ARN 的等价性 |
+| bedrock vs（未实现） | 同上 | 没有官方一一映射，不发明 |
