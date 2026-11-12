@@ -22,12 +22,13 @@ pub mod bootstrap;
 mod cache;
 pub use cache::{FailureThrottle, LOCAL_SCOPES_CAP};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use http::HeaderName;
 use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::admission::end_user::EndUserSource;
@@ -247,6 +248,24 @@ impl Credentials {
     }
 }
 
+/// How the gateway reads the credential headers of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialMode {
+    Standard,
+    /// `x-litellm-api-key` is the gateway credential and `Authorization` belongs to the upstream.
+    OAuthDelegate,
+}
+
+/// What the credential headers of a request carry: the gateway credential, the credential meant
+/// for the upstream (only in [`CredentialMode::OAuthDelegate`]), and every header name the
+/// authentication layer consumed as a gateway credential, which must never be forwarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiCredentials {
+    pub gateway: Option<Credentials>,
+    pub upstream: Option<SecretValue>,
+    pub consumed: HashSet<HeaderName>,
+}
+
 /// Where a request came from, resolved once at the HTTP edge (D4, R-5).
 #[derive(Clone, PartialEq, Eq)]
 pub struct RequestContext {
@@ -385,6 +404,19 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         creds: &Credentials,
         source_ip: IpAddr,
     ) -> Result<Arc<Principal>, AuthError> {
+        self.authenticate_key_for(creds, source_ip, KeyScope::Inference)
+            .await
+    }
+
+    /// The principal of a request that needs `required`; a key without that scope is
+    /// `Forbidden` and never cached. The cache holds the principal itself, so the scope is
+    /// judged after the lookup, on a hit as on a miss.
+    pub async fn authenticate_key_for(
+        &self,
+        creds: &Credentials,
+        source_ip: IpAddr,
+        required: KeyScope,
+    ) -> Result<Arc<Principal>, AuthError> {
         self.check_refused(AuthFailureScope::Ip(source_ip)).await?;
         let parsed = self.parse(creds.token(), source_ip).await?;
         let now = self.clock.now();
@@ -393,15 +425,15 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         }
         self.check_negative(&parsed, source_ip).await?;
         if let Some(principal) = self.cache.get(&parsed.hash, now).await {
-            return inference_allowed(principal, &parsed, source_ip);
+            return scope_allowed(principal, &parsed, source_ip, required);
         }
         self.check_refused(AuthFailureScope::KeyPrefix(parsed.prefix))
             .await?;
         let epoch = self.cache.epoch();
         let record = self.lookup(&parsed, source_ip).await?;
         self.check_usable(&record, now, &parsed, source_ip).await?;
-        if !record.key.scopes.contains(&KeyScope::Inference) {
-            tracing::info!(event = "auth_rejected", reason = "no_inference_scope", prefix = %parsed.prefix, ip = %source_ip);
+        if !record.key.scopes.contains(&required) {
+            tracing::info!(event = "auth_rejected", reason = "missing_scope", scope = ?required, prefix = %parsed.prefix, ip = %source_ip);
             return Err(AuthError::Forbidden);
         }
         let snap = self.snapshot.load();
@@ -437,12 +469,15 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         Ok(key_caller(&record))
     }
 
-    /// The principal of an inference request whose entity an external method selected. An entity
-    /// that is gone, inactive, expired, blocked or without a membership covering its team is
-    /// `Unauthenticated`: the method named it, but it cannot act.
-    pub(crate) async fn select_inference(
+    /// The principal of a request that needs `required`, whose entity an external method
+    /// selected. An entity that is gone, inactive, expired, blocked or without a membership
+    /// covering its team is `Unauthenticated`: the method named it, but it cannot act. A selected
+    /// key needs `required` among its own scopes. A caller without a key gets the scopes its
+    /// method granted, and only an inference request may rely on the method's default.
+    pub(crate) async fn select_for(
         &self,
         selection: &Selection,
+        required: KeyScope,
     ) -> Result<Arc<Principal>, AuthError> {
         let now = self.clock.now();
         if !self.snapshot.is_admissible(now, self.cfg.config_deadline) {
@@ -451,8 +486,8 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         let snap = self.snapshot.load();
         let principal = match self.resolve(selection, &snap, now).await? {
             Resolved::Key(record) => {
-                if !record.key.scopes.contains(&KeyScope::Inference) {
-                    tracing::info!(event = "auth_rejected", reason = "no_inference_scope", method = ?selection.method);
+                if !record.key.scopes.contains(&required) {
+                    tracing::info!(event = "auth_rejected", reason = "missing_scope", scope = ?required, method = ?selection.method);
                     return Err(AuthError::Forbidden);
                 }
                 Principal {
@@ -461,6 +496,10 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
                 }
             }
             Resolved::Keyless { org, team, owner } => {
+                if required != KeyScope::Inference && !selection.scopes.contains(&required) {
+                    tracing::info!(event = "auth_rejected", reason = "missing_scope", scope = ?required, method = ?selection.method);
+                    return Err(AuthError::Forbidden);
+                }
                 assemble_keyless(selection, org, team, &owner, &snap)?
             }
         };
@@ -799,17 +838,18 @@ fn unusable(record: &PrincipalRecord, now: Timestamp) -> Option<(&'static str, A
     Some((reason, AuthError::Unauthenticated))
 }
 
-/// A cached principal, re-checked for the `inference` scope (only such principals are cached,
-/// so this guards the invariant rather than a reachable case).
-fn inference_allowed(
+/// A cached principal, judged for the scope the request needs: it was cached by a request
+/// that needed another scope, so this is a reachable case.
+fn scope_allowed(
     principal: Arc<Principal>,
     parsed: &ParsedKey,
     ip: IpAddr,
+    required: KeyScope,
 ) -> Result<Arc<Principal>, AuthError> {
-    if principal.scopes.contains(&KeyScope::Inference) {
+    if principal.scopes.contains(&required) {
         Ok(principal)
     } else {
-        tracing::info!(event = "auth_rejected", reason = "no_inference_scope", prefix = %parsed.prefix, ip = %ip);
+        tracing::info!(event = "auth_rejected", reason = "missing_scope", scope = ?required, prefix = %parsed.prefix, ip = %ip);
         Err(AuthError::Forbidden)
     }
 }

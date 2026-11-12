@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use litellm_domain::ids::{
-    GrantId, McpOpenapiSpecId, McpServerId, McpStdioSpecId, McpToolsetId, OrgId, ProjectId, TeamId,
-    UserId,
+    AgentId, ApiKeyId, EndUserId, GrantId, McpOpenapiSpecId, McpServerId, McpStdioSpecId,
+    McpToolsetId, OrgId, ProjectId, TeamId, UserId,
 };
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::filter::ServerFilter;
@@ -21,7 +21,10 @@ use litellm_domain::mcp::server::{
     ApprovalStatus,
 };
 use litellm_domain::money::Money;
-use litellm_ports::mcp::{CatalogAlert, CatalogRepoError, McpCatalogRepo, ToolIdentity};
+use litellm_ports::mcp::{
+    CatalogAlert, CatalogRepoError, McpCatalogRepo, McpPermissionRepo, PermissionRepoError,
+    PermissionSubject, ToolIdentity,
+};
 use litellm_ports::config::{
     ConfigScope, Grantee, McpConfig, McpGrantRow, McpGrantTarget, McpPermissionRow, McpServerRow,
     McpToolsetRow, SnapshotError,
@@ -715,5 +718,65 @@ impl McpCatalogRepo for McpRepo {
         .await
         .map_err(catalog_db)?;
         Ok(inserted.is_some())
+    }
+}
+
+fn subject_columns(subject: &PermissionSubject) -> (&'static str, Uuid) {
+    match subject {
+        PermissionSubject::Key(id) => ("key", to_uuid(id.ulid())),
+        PermissionSubject::User(id) => ("user", to_uuid(id.ulid())),
+        PermissionSubject::EndUser(id) => ("end_user", to_uuid(id.ulid())),
+        PermissionSubject::Agent(id) => ("agent", to_uuid(id.ulid())),
+    }
+}
+
+fn subject_of(kind: &str, id: Uuid) -> Option<PermissionSubject> {
+    let ulid = from_uuid(id);
+    match kind {
+        "key" => Some(PermissionSubject::Key(ApiKeyId::new(ulid))),
+        "user" => Some(PermissionSubject::User(UserId::new(ulid))),
+        "end_user" => Some(PermissionSubject::EndUser(EndUserId::new(ulid))),
+        "agent" => Some(PermissionSubject::Agent(AgentId::new(ulid))),
+        _ => None,
+    }
+}
+
+impl McpPermissionRepo for McpRepo {
+    async fn subject_permissions(
+        &self,
+        subjects: &[PermissionSubject],
+    ) -> Result<BTreeMap<PermissionSubject, McpPermissionSet>, PermissionRepoError> {
+        let (kinds, ids): (Vec<String>, Vec<Uuid>) = subjects
+            .iter()
+            .map(subject_columns)
+            .map(|(kind, id)| (kind.to_owned(), id))
+            .unzip();
+        let rows = sqlx::query!(
+            r#"SELECT mp.id, mp.subject_kind, mp.subject_id, mp.servers, mp.toolsets,
+                      mp.tool_allow, mp.tool_block, mp.tool_search_enabled
+                 FROM mcp_permissions mp
+                 JOIN UNNEST($1::text[], $2::uuid[]) AS s(kind, id)
+                   ON mp.subject_kind = s.kind AND mp.subject_id = s.id"#,
+            &kinds,
+            &ids
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| PermissionRepoError::Db(e.to_string()))?;
+        rows.into_iter()
+            .filter_map(|r| {
+                let subject = subject_of(&r.subject_kind, r.subject_id)?;
+                let set = permission_set(
+                    r.id,
+                    r.servers,
+                    r.toolsets,
+                    r.tool_allow,
+                    r.tool_block,
+                    r.tool_search_enabled,
+                )
+                .map_err(|e| PermissionRepoError::Db(e.to_string()));
+                Some(set.map(|set| (subject, set)))
+            })
+            .collect()
     }
 }

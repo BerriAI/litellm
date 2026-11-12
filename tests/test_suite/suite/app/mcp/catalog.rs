@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -621,6 +621,7 @@ impl Rig {
             principal: Arc::new(world.principal()),
             access,
             upstream_credential: None,
+            consumed: HashSet::new(),
         };
         Rig {
             svc,
@@ -649,6 +650,7 @@ impl Rig {
             }),
             access: self.principal.access.clone(),
             upstream_credential: None,
+            consumed: HashSet::new(),
         }
     }
 
