@@ -30,6 +30,7 @@ pub enum Layer {
     Key,
     EndUser,
     User,
+    Agent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

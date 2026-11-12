@@ -203,7 +203,7 @@ fn scope_digest(scope: &RouteScope, kind: Kind) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn names_match(row: &McpServerRow, name: &str) -> bool {
+pub(super) fn names_match(row: &McpServerRow, name: &str) -> bool {
     row.def.alias.as_deref() == Some(name) || row.def.name == name || row.id.to_string() == name
 }
 

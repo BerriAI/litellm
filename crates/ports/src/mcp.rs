@@ -17,10 +17,12 @@ use futures_util::Stream;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::ids::{
-    IdentityProviderId, InstanceId, McpServerId, McpToolId, OrgId, TeamId, UserId,
+    AgentId, ApiKeyId, EndUserId, IdentityProviderId, InstanceId, McpServerId, McpToolId, OrgId,
+    TeamId, UserId,
 };
 use litellm_domain::mcp::ServerEvent;
 use litellm_domain::mcp::event_id::EventId;
+use litellm_domain::mcp::permission::McpPermissionSet;
 use litellm_domain::mcp::pin::{PinnedCatalog, ToolDef};
 use litellm_domain::mcp::server::McpServerDef;
 use litellm_domain::mcp::session::{
@@ -880,6 +882,33 @@ pub trait McpCatalogRepo: Send + Sync {
         &self,
         alert: &CatalogAlert,
     ) -> impl Future<Output = Result<bool, CatalogRepoError>> + Send;
+}
+
+/// A principal whose own `mcp_permissions` row is not configuration snapshot data, so it is read
+/// at every request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PermissionSubject {
+    Key(ApiKeyId),
+    User(UserId),
+    EndUser(EndUserId),
+    Agent(AgentId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PermissionRepoError {
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// The permission rows of keys, users, end users and agents.
+pub trait McpPermissionRepo: Send + Sync {
+    /// The rows that exist for `subjects`; a subject without a row is absent from the result.
+    fn subject_permissions(
+        &self,
+        subjects: &[PermissionSubject],
+    ) -> impl Future<
+        Output = Result<BTreeMap<PermissionSubject, McpPermissionSet>, PermissionRepoError>,
+    > + Send;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
