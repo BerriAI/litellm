@@ -804,6 +804,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 ### Task 40: 部署用 Terraform 模块（GCP）
 
+**状态（2026-11-12）：部分完成，Step 0 已核对并改为 GKE，模块已写，未经 `terraform validate`，外部负载均衡与 db-init 依赖 Task 36，见 E-T40-1。**
+
 **Files:** Create: `deploy/terraform/gcp/{main.tf, variables.tf, outputs.tf, versions.tf, README.md}`；Test: `tests/test_suite/suite/deploy/terraform_modules.rs`（追加）
 
 **Interfaces:**
@@ -1032,6 +1034,7 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 | E-T35-2 | Helm 默认值 `replicaCount: 2`、requests `500m` 与 `512Mi`、limits `2` 与 `1Gi`、secret 键名与 `LITELLM_LICENSE` 环境变量名暂定接受，待 P12 基准后复核，在此之前标记为 provisional | 用户裁定，2026-11-12 | 35、36 |
 | E-T38-1 | Task 38 的 compose。引导 TOML 以 compose `configs` 的 `content` 内联，不增文件（需要 Compose 2.23.1 或更新）。网关端口绑定 `127.0.0.1:4000`（比计划的"只发布 4000"更严）。`.env.example` 的值全部留空并写生成命令，compose 以 `${VAR:?}` 在空值时拒绝启动，比占位文本更强。新增 `stop_grace_period: 150s`（最坏关停 100 秒，开启 drain 为 130 秒，compose 默认 10 秒会在优雅停机中途 SIGKILL）。otel-collector 只带 OTLP 接收与 debug 导出，因 `config.rs` 尚无 `[telemetry.otlp]`，服务端暂不外送。postgres 与 redis 默认主版本标签，摘要钉死未做（离线无法解析）。栈的启动依赖 Task 2、3、32，目前均不存在 | `deploy/compose/` | 38、2、3、32 |
 | E-T39-1 | Task 39 的 AWS 模块。Fargate `stopTimeout` 取值 2 至 120 秒、默认 30、需 Linux 平台 1.3.0 以上（Amazon ECS API 参考 ContainerDefinition，2026-11-12 核对），默认最坏关停 100 秒可容纳，开启 drain 的默认值 130 秒超限，由变量校验拒绝，故 OD-14 保持 ECS Fargate，超过 120 秒的需求走 EKS 加 Helm。数据库用 RDS PostgreSQL Multi-AZ DB 集群（AWS 文档称半同步，至少一个 reader 确认）而不是设计原文的 Aurora，该集群能否通过网关的 `synchronous_standby_names` 与 `pg_stat_replication` 探针未实证，需 live 验证，不通过则 `sync_replication_unavailable` 且保持未就绪（fail closed）。`pg_monitor` 无法由 Terraform 授予，README 给出 SQL。Fargate 无配置文件机制且镜像无 shell，用摘要钉死的 config-writer 边车把引导 TOML 写入共享卷。Terraform 与 AWS provider 的 schema 未验证（无 terraform），Rust 静态用例与 `terraform_validate_passes` 待办（P11-G5） | `deploy/terraform/aws/`，AWS 文档 | 39、43 |
+| E-T40-1 | Task 40 的 Step 0 核对结论（2026-11-12）：Cloud Run 容器契约写明 SIGTERM 后有"10 second period"，未说明可配置，service YAML 参考无任何终止宽限字段，无法覆盖默认最坏关停 100 秒，故不写 Cloud Run 模块，OD-14 的 GCP 目标定为 GKE Autopilot，模块用 `helm_release` 调用 Helm chart，不写 K8s 清单。`termination_grace_period_seconds` 由变量校验对照最坏关停公式，GKE 自身的上限未核对。Cloud SQL HA 的文档称写入同步复制到两个可用区磁盘后才提交，备库是否出现在 `pg_stat_replication` 文档未说明，网关探针能否通过未实证（与 E-T39-1 同一风险，fail closed）。外部 HTTPS 负载均衡未做（chart 在 Task 36 前无 Ingress，裸 `LoadBalancer` 会明文暴露，`service_type` 只允许 `ClusterIP` 与 `NodePort`），db-init 一次性任务依赖 Task 36 的 chart Job，之前由操作者手动执行，网关数据库角色与 `pg_monitor` 授权需手动。Terraform 与 provider schema 未验证，Rust 用例与 live 验证待办（P11-G5） | `deploy/terraform/gcp/`，Google Cloud 文档 | 40、36、43 |
 
 ## 匹配性审查与修订记录
 
