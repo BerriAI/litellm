@@ -1107,3 +1107,135 @@ async fn a_gemini_built_in_beside_declarations_is_denied_by_default_and_allowed_
     .await;
     assert!(matches!(allowed, Verdict::Allow), "{allowed:?}");
 }
+
+mod d21_licensing {
+    use litellm_app::guardrails::resolver::{
+        GuardrailBindError, ResolveRequest, ResolveStage, ResolvedGuardrails,
+    };
+    use litellm_domain::guardrails::mounts::{
+        RequestGuardrailFields, ResolveOptions, TeamGuardrailFlags,
+    };
+    use litellm_domain::license::feature::FeatureId;
+    use litellm_ports::guardrail::ResolveCtx;
+    use litellm_test_suite::tenant::{GuardrailFixture, InstanceSpec};
+
+    use crate::support::bounded;
+    use crate::support::guardrail_world::GuardrailWorld;
+
+    async fn resolve(
+        w: &GuardrailWorld,
+        ctx: &ResolveCtx,
+    ) -> Result<ResolvedGuardrails, GuardrailBindError> {
+        w.resolver()
+            .resolve(&ResolveRequest {
+                ctx,
+                stage: ResolveStage::PreCall,
+                team: TeamGuardrailFlags {
+                    allow_request_modification: false,
+                },
+                opts: ResolveOptions::default(),
+                fields: RequestGuardrailFields::default(),
+                requested: &[],
+            })
+            .await
+    }
+
+    fn secrets_required() -> GuardrailBindError {
+        GuardrailBindError::LicenseRequired {
+            feature: FeatureId::EntGuardrailSecretDetection,
+        }
+    }
+
+    fn member_names(resolved: &ResolvedGuardrails) -> Vec<&str> {
+        resolved
+            .set
+            .members()
+            .iter()
+            .filter_map(|m| resolved.instances.get(&m.guardrail))
+            .map(|row| row.name.as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn unlicensed_hide_secrets_blocks_in_scope_requests_with_403_and_recovers_on_uninstall_or_license()
+     {
+        bounded(async {
+            let mut w = GuardrailWorld::new("gr_d21_hide_secrets").await;
+            let mut platform = InstanceSpec::new("platform-secrets", "hide-secrets", None);
+            platform.default_on = true;
+            let platform = GuardrailFixture::instance(&w.pool, &platform)
+                .await
+                .unwrap();
+            GuardrailFixture::consent(&w.pool, w.a.org, platform, &["content"])
+                .await
+                .unwrap();
+            let scoped = InstanceSpec::new("team-secrets", "hide-secrets", Some(w.b.org));
+            let scoped = GuardrailFixture::instance(&w.pool, &scoped).await.unwrap();
+            GuardrailFixture::mount(&w.pool, "team", w.b.team.ulid(), scoped)
+                .await
+                .unwrap();
+            w.publish().await;
+            let mut b_other = w.b.ctx();
+            b_other.team = Some(w.b.other_team);
+            b_other.project = None;
+            b_other.key = None;
+
+            let refused = resolve(&w, &w.a.ctx()).await.unwrap_err();
+            assert_eq!(refused, secrets_required());
+            assert_eq!(
+                (refused.status(), refused.code()),
+                (403, "license_required")
+            );
+            assert_eq!(
+                resolve(&w, &w.b.ctx()).await,
+                Err(GuardrailBindError::LicenseRequired {
+                    feature: FeatureId::ScopedGuardrails
+                })
+            );
+            assert!(member_names(&resolve(&w, &b_other).await.unwrap()).is_empty());
+
+            w.kit.grant(&["scoped_guardrails"]).await;
+            assert_eq!(resolve(&w, &w.b.ctx()).await, Err(secrets_required()));
+            assert_eq!(resolve(&w, &w.a.ctx()).await, Err(secrets_required()));
+            assert!(member_names(&resolve(&w, &b_other).await.unwrap()).is_empty());
+
+            sqlx::query!(
+                "UPDATE guardrail_configs SET default_on = false WHERE id = $1",
+                litellm_infra_postgres::ids::to_uuid(platform.ulid())
+            )
+            .execute(&w.pool)
+            .await
+            .unwrap();
+            GuardrailFixture::unmount(&w.pool, "team", w.b.team.ulid(), scoped)
+                .await
+                .unwrap();
+            w.publish().await;
+            assert!(member_names(&resolve(&w, &w.a.ctx()).await.unwrap()).is_empty());
+            assert!(member_names(&resolve(&w, &w.b.ctx()).await.unwrap()).is_empty());
+
+            sqlx::query!(
+                "UPDATE guardrail_configs SET default_on = true WHERE id = $1",
+                litellm_infra_postgres::ids::to_uuid(platform.ulid())
+            )
+            .execute(&w.pool)
+            .await
+            .unwrap();
+            GuardrailFixture::mount(&w.pool, "team", w.b.team.ulid(), scoped)
+                .await
+                .unwrap();
+            w.publish().await;
+            assert_eq!(resolve(&w, &w.a.ctx()).await, Err(secrets_required()));
+            assert_eq!(resolve(&w, &w.b.ctx()).await, Err(secrets_required()));
+
+            w.kit
+                .grant(&["scoped_guardrails", "ent_guardrail.secret_detection"])
+                .await;
+            let platform_only = resolve(&w, &w.a.ctx()).await.unwrap();
+            assert_eq!(member_names(&platform_only), ["platform-secrets"]);
+            let team_only = resolve(&w, &w.b.ctx()).await.unwrap();
+            assert_eq!(member_names(&team_only), ["team-secrets"]);
+            w.close().await;
+        })
+        .await;
+    }
+}

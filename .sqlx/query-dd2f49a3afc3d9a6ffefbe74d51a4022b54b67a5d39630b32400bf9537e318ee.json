@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE guardrail_configs SET weight = 1, num_retries = 300 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dd2f49a3afc3d9a6ffefbe74d51a4022b54b67a5d39630b32400bf9537e318ee"
+}

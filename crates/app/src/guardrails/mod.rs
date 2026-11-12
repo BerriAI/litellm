@@ -3,6 +3,7 @@
 pub mod chunk;
 pub mod errors;
 pub mod plugin;
+pub mod resolver;
 pub mod runner;
 mod stage;
 pub mod stream;
