@@ -34,9 +34,9 @@ use litellm_test_suite::spans::set_thread_default;
 use litellm_util::secret::SecretValue;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, InitializeRequestParams,
-    InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
-    ServerJsonRpcMessage,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientJsonRpcMessage, ClientRequest,
+    ContentBlock, InitializeRequestParams, InitializeResult, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerJsonRpcMessage,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::ServerSseMessage;
@@ -667,17 +667,11 @@ impl ServerHandler for ProbeHandler {
     }
 }
 
-async fn identity(mut request: Request, next: Next) -> Response {
-    let who = request
-        .headers()
-        .get("x-principal")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("alice")
-        .to_owned();
-    let fp = owner_fingerprint(Some(&who), None, &RouteScope::Aggregate, None).unwrap();
-    request.extensions_mut().insert(SessionOrigin {
+fn origin_of(who: &str) -> SessionOrigin {
+    let fp = owner_fingerprint(Some(who), None, &RouteScope::Aggregate, None).unwrap();
+    SessionOrigin {
         owner_fp: fp,
-        principal_ref: who,
+        principal_ref: who.to_owned(),
         config_generation: 1,
         scope: RouteScope::Aggregate,
         meta: SessionMeta {
@@ -687,7 +681,17 @@ async fn identity(mut request: Request, next: Next) -> Response {
             key_alias: None,
             client_ip: "127.0.0.1".parse().unwrap(),
         },
-    });
+    }
+}
+
+async fn identity(mut request: Request, next: Next) -> Response {
+    let who = request
+        .headers()
+        .get("x-principal")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("alice")
+        .to_owned();
+    request.extensions_mut().insert(origin_of(&who));
     next.run(request).await
 }
 
@@ -1797,4 +1801,92 @@ async fn oversized_post_body_is_413_before_any_session_work() {
     )
     .await;
     assert_eq!(response.status(), 413);
+}
+
+async fn capped_node_with_busy_alice(m: &Mesh) -> (Node, String, litellm_ports::mcp::Lease) {
+    let a = m
+        .node(
+            "A",
+            NodeCfg {
+                caps: SessionCaps { per_owner: 1 },
+                ..NodeCfg::default()
+            },
+        )
+        .await;
+    let sid = open_session(&a).await;
+    let lease = m
+        .sessions
+        .lease_in_flight(&sid_of(&sid), &a.id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    (a, sid, lease)
+}
+
+#[tokio::test]
+async fn escaped_initialize_method_spelling_is_still_capped() {
+    let m = mesh("mcp_mesh_escaped").await;
+    let (a, _sid, _lease) = capped_node_with_busy_alice(&m).await;
+    let body = initialize_body()
+        .to_string()
+        .replace("\"initialize\"", "\"initiali\\u007ae\"");
+    assert!(body.contains("\\u007a"));
+    let response = a
+        .client
+        .post(&a.base)
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .header("mcp-protocol-version", "2025-06-18")
+        .header("x-principal", "alice")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 429);
+    assert!(response.headers().get("mcp-session-id").is_none());
+}
+
+#[tokio::test]
+async fn batch_containing_initialize_is_refused() {
+    let m = mesh("mcp_mesh_batch").await;
+    let a = m.node("A", NodeCfg::default()).await;
+    let response = post(&a, None, "alice", &json!([initialize_body()])).await;
+    assert_eq!(response.status(), 400);
+    assert!(response.headers().get("mcp-session-id").is_none());
+    let owner = owner_fingerprint(Some("alice"), None, &RouteScope::Aggregate, None).unwrap();
+    assert!(
+        m.sessions
+            .owner_sessions(&owner, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn initialize_session_enforces_the_cap_without_the_layer() {
+    let m = mesh("mcp_mesh_direct_cap").await;
+    let (a, _sid, lease) = capped_node_with_busy_alice(&m).await;
+    let params: InitializeRequestParams =
+        serde_json::from_value(initialize_body()["params"].clone()).unwrap();
+    let message = || {
+        let mut init = rmcp::model::InitializeRequest::default();
+        init.params = params.clone();
+        let mut message = ClientJsonRpcMessage::request(
+            ClientRequest::InitializeRequest(init),
+            rmcp::model::NumberOrString::Number(1),
+        );
+        let (mut parts, ()) = http::Request::new(()).into_parts();
+        parts.extensions.insert(origin_of("alice"));
+        message.insert_extension(parts);
+        message
+    };
+    let (id, _transport) = a.manager.create_session().await.unwrap();
+    let refused = a.manager.initialize_session(&id, message()).await;
+    assert!(matches!(refused, Err(ManagerError::TooManySessions)));
+    let owner = owner_fingerprint(Some("alice"), None, &RouteScope::Aggregate, None).unwrap();
+    assert_eq!(
+        m.sessions.owner_sessions(&owner, 10).await.unwrap().len(),
+        1
+    );
+    m.sessions.release_in_flight(&lease).await.unwrap();
 }

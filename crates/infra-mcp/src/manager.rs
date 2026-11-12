@@ -19,7 +19,7 @@ use litellm_domain::mcp::server::ProtocolVersion;
 use litellm_domain::mcp::session::{DownstreamTransport, McpSessionRecord, SessionCaps, SessionId};
 use litellm_domain::state::mcp_session::McpSessionState;
 use litellm_ports::mcp::{
-    InstanceMsg, Lease, McpEventBus, McpSessionStore, McpStoreError, ReplayError,
+    CapOutcome, InstanceMsg, Lease, McpEventBus, McpSessionStore, McpStoreError, ReplayError,
 };
 use rmcp::model::{
     ClientJsonRpcMessage, ClientRequest, GetExtensions, InitializeRequestParams,
@@ -80,6 +80,8 @@ pub enum ManagerError {
     ForeignEvent,
     #[error("event store unavailable")]
     ReplayUnavailable,
+    #[error("owner holds too many sessions")]
+    TooManySessions,
     #[error(transparent)]
     Store(#[from] McpStoreError),
     #[error(transparent)]
@@ -164,6 +166,23 @@ where
             .get(id)
             .cloned()
             .ok_or(ManagerError::SessionNotFound)
+    }
+
+    async fn admit_owner(&self, origin: &SessionOrigin) -> Result<(), ManagerError> {
+        match self
+            .sessions
+            .enforce_cap(&origin.owner_fp, self.config.caps)
+            .await?
+        {
+            CapOutcome::WithinCap => Ok(()),
+            CapOutcome::Evicted(evicted) => {
+                for sid in &evicted {
+                    self.close_local(sid).await;
+                }
+                Ok(())
+            }
+            CapOutcome::RejectTooMany => Err(ManagerError::TooManySessions),
+        }
     }
 
     pub async fn close_local(&self, sid: &SessionId) {
@@ -452,6 +471,7 @@ where
         let record = session_record(origin, &init.params)?;
         let stored = serde_json::to_vec(&SessionState::new(init.params.clone()))
             .map_err(|_| ManagerError::Unencodable)?;
+        self.admit_owner(origin).await?;
         self.sessions.create(&sid, &record, &stored).await?;
         match local.initialize_session(id, message).await {
             Ok(response) => Ok(response),
