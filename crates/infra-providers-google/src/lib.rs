@@ -8,11 +8,16 @@
 
 pub mod embeddings;
 pub mod gemini;
+mod batches;
+mod files;
+mod fine_tuning;
+pub mod gcs;
 mod images;
 mod live;
 mod native;
 pub mod rerank;
 pub mod vertex;
+mod video;
 
 pub use native::{GoogleAdapter, GoogleNativeDeps};
 
@@ -176,6 +181,26 @@ impl<'a> Attempt<'a> {
             route: PodRoute::of(call),
         }
     }
+
+    /// A call that is not an attempt of a request: default limits and no session.
+    pub(crate) fn bare(
+        deployment: &'a DeploymentView<'a>,
+        credentials: &'a ResolvedCredentials,
+    ) -> Attempt<'a> {
+        let timeouts = Timeouts::default();
+        Attempt {
+            deployment,
+            credentials,
+            timeouts,
+            request_budget: Instant::now()
+                .checked_add(timeouts.total_non_stream)
+                .unwrap_or_else(Instant::now),
+            route: PodRoute {
+                session: None,
+                attempt_index: 0,
+            },
+        }
+    }
 }
 
 pub(crate) struct Outbound {
@@ -247,12 +272,26 @@ impl Sender {
         body: Bytes,
         accept: &'static str,
     ) -> Result<Outbound, UpstreamError> {
+        self.request(attempt, Method::POST, url, body, Some(JSON), accept)
+    }
+
+    pub(crate) fn request(
+        &self,
+        attempt: &Attempt<'_>,
+        method: Method,
+        url: &Url,
+        body: Bytes,
+        content_type: Option<&'static str>,
+        accept: &'static str,
+    ) -> Result<Outbound, UpstreamError> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(accept));
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
+        if let Some(content_type) = content_type {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        }
         authorize(&mut headers, attempt.credentials)?;
         let mut request = http::Request::builder()
-            .method(Method::POST)
+            .method(method)
             .uri(url.as_str())
             .body(body)
             .map_err(|_| refused(UpstreamErrorClass::Server))?;
