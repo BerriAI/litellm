@@ -921,7 +921,7 @@ async fn an_instance_of_an_unregistered_driver_refuses_the_request() {
 async fn enforced_global_instance_refuses_an_unconsented_org_and_mounts_for_a_consenting_one() {
     bounded(async {
         let mut w = GuardrailWorld::new("gr_resolver_enforced_consent").await;
-        let mut enforced = spec(&w, "enforced", false);
+        let mut enforced = spec(&w, "acme-pii-guard", false);
         enforced.enforced = true;
         let enforced = insert(&w, enforced).await;
         GuardrailFixture::consent(&w.pool, w.a.org, enforced, &["content"])
@@ -929,7 +929,10 @@ async fn enforced_global_instance_refuses_an_unconsented_org_and_mounts_for_a_co
             .unwrap();
         w.publish().await;
 
-        assert_eq!(names(&resolve_ok(&w, &w.a.ctx()).await), ["enforced"]);
+        assert_eq!(
+            names(&resolve_ok(&w, &w.a.ctx()).await),
+            ["acme-pii-guard"]
+        );
         let refused = w
             .resolver()
             .resolve(&request(&w.b.ctx(), &[]))
@@ -938,7 +941,7 @@ async fn enforced_global_instance_refuses_an_unconsented_org_and_mounts_for_a_co
         assert_eq!(refused, GuardrailBindError::EnforcedConsentRequired);
         assert_eq!(refused.status(), 403);
         assert_eq!(refused.code(), "guardrail_consent_required");
-        assert!(!refused.to_string().contains("enforced"));
+        assert!(!refused.to_string().contains("acme-pii-guard"));
         w.close().await;
     })
     .await;
