@@ -1009,6 +1009,7 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 | 编号 | 裁定 | 来源 | 影响任务 |
 |---|---|---|---|
 | E-T5-1 | crypto provider：CLI 与 client 强制只用 `ring`（依赖图用例留给 Task 13）。server 本阶段保留 `ring` 与 `aws-lc` 并存。`aws-lc-sys` 的来源只有 `infra-cloud-auth` 下的两条：`aws-config` 默认 HTTPS 客户端（`aws-smithy-http-client` 的 `rustls-aws-lc`）与 `azure_core -> typespec_client_core -> reqwest 0.13.5` 的 `rustls`（固定 `__rustls-aws-lc-rs`）。`quinn-proto` 不是来源。收敛 server 需改 `infra-cloud-auth` 的 HTTP 客户端注入并编译验证，Task 5 的"收敛则改特性并 `cargo check`"分支未执行 | `docs/adrs/adr_043_single_crypto_provider.md`，`cargo tree --offline --locked` 实测（2026-11-12） | 5、13、42a |
+| E-T26-1 | VS Code 扩展的测试用 Node 26 的原生类型剥离直接运行 `.ts`（`node --test test/*.test.ts`，无需 `tsc`、无需 `npm ci`），所以 `client::vscode::node_unit_tests_pass` 的联网门控只作用于 `typecheck` 与 `build`，不作用于 `node --test`。`parseModelList` 返回 `{models, dropped}` 以同时满足"返回条目"与"丢弃并计数"。`x_litellm.capabilities` 的键名设计未定义，暂按 §8.8 目录字段名 `supports_vision`、`supports_function_calling` 读取，待 P3、P10 的 `/v1/models` 生产者落地后核对。API key 只经 `litellm.setApiKey` 命令写入 `SecretStorage`，设置项只有 `litellm.baseUrl`。reasoning effort 的选择入口沿用旧扩展的 `configurationSchema` 与 `modelConfiguration`（旧扩展以 `vscode.proposed.d.ts` 声明，稳定版类型未含），是否依赖该提案 API 待用户确认。`package-lock.json` 的四个条目取自 `main:vscode-extension/package-lock.json`（真实 `integrity`），未经 `npm ci` 验证 | `clients/vscode/`，`main:vscode-extension/src/{models,provider}.ts` | 26、27 |
 
 ## 匹配性审查与修订记录
 
