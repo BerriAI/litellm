@@ -790,6 +790,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 ### Task 39: 部署用 Terraform 模块（AWS）
 
+**状态（2026-11-12）：部分完成，模块已写，未经 `terraform validate`，Rust 用例与 live 验证待办，见 E-T39-1。**
+
 **Files:** Create: `deploy/terraform/aws/{main.tf, variables.tf, outputs.tf, versions.tf, README.md, modules/...}`；Test: `tests/test_suite/suite/deploy/terraform_modules.rs`
 
 **Interfaces:**
@@ -1029,6 +1031,7 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 | E-T26-3 | `x_litellm.capabilities` 的键名已按代码核对：生产者 `crates/app/src/inference/models.rs` 的 `XLitellm.capabilities` 是 `Vec<String>`，值来自 `crates/domain/src/cost/catalog.rs` 的 `supports`（目录里为 `true` 的 `supports_*` 字段去掉前缀），所以线上形态是 `["vision","function_calling",...]`，不是 E-T26-1 假设的 `supports_vision` 键。`crates/protocol/src/models.rs` 的 `LitellmModelInfo.capabilities` 却声明为 `BTreeMap<String, bool>`，两者不一致（见 protocol 与 app 的待裁定项，不在本任务改）。扩展同时接受名称数组与布尔映射，去掉 `supports_` 前缀，取 `vision` 与 `function_calling`。`npm ci --ignore-scripts` 在 `clients/vscode` 成功（4 个包，lockfile 的 integrity 全部通过，无需改 lockfile），`tsc --noEmit` 首次失败：`verbatimModuleSyntax` 与 CommonJS 输出冲突，`findLast` 与 `Promise.withResolvers` 缺 `lib`。修正为去掉 `verbatimModuleSyntax`、`lib` 取 `ES2024`，`tsc --noEmit` 通过，`tsc --noEmit false` 产出 CommonJS，`node --test` 13 个通过 | `clients/vscode/`，上述 crates 只读核对，2026-11-12 | 26、27、43 |
 | E-T35-2 | Helm 默认值 `replicaCount: 2`、requests `500m` 与 `512Mi`、limits `2` 与 `1Gi`、secret 键名与 `LITELLM_LICENSE` 环境变量名暂定接受，待 P12 基准后复核，在此之前标记为 provisional | 用户裁定，2026-11-12 | 35、36 |
 | E-T38-1 | Task 38 的 compose。引导 TOML 以 compose `configs` 的 `content` 内联，不增文件（需要 Compose 2.23.1 或更新）。网关端口绑定 `127.0.0.1:4000`（比计划的"只发布 4000"更严）。`.env.example` 的值全部留空并写生成命令，compose 以 `${VAR:?}` 在空值时拒绝启动，比占位文本更强。新增 `stop_grace_period: 150s`（最坏关停 100 秒，开启 drain 为 130 秒，compose 默认 10 秒会在优雅停机中途 SIGKILL）。otel-collector 只带 OTLP 接收与 debug 导出，因 `config.rs` 尚无 `[telemetry.otlp]`，服务端暂不外送。postgres 与 redis 默认主版本标签，摘要钉死未做（离线无法解析）。栈的启动依赖 Task 2、3、32，目前均不存在 | `deploy/compose/` | 38、2、3、32 |
+| E-T39-1 | Task 39 的 AWS 模块。Fargate `stopTimeout` 取值 2 至 120 秒、默认 30、需 Linux 平台 1.3.0 以上（Amazon ECS API 参考 ContainerDefinition，2026-11-12 核对），默认最坏关停 100 秒可容纳，开启 drain 的默认值 130 秒超限，由变量校验拒绝，故 OD-14 保持 ECS Fargate，超过 120 秒的需求走 EKS 加 Helm。数据库用 RDS PostgreSQL Multi-AZ DB 集群（AWS 文档称半同步，至少一个 reader 确认）而不是设计原文的 Aurora，该集群能否通过网关的 `synchronous_standby_names` 与 `pg_stat_replication` 探针未实证，需 live 验证，不通过则 `sync_replication_unavailable` 且保持未就绪（fail closed）。`pg_monitor` 无法由 Terraform 授予，README 给出 SQL。Fargate 无配置文件机制且镜像无 shell，用摘要钉死的 config-writer 边车把引导 TOML 写入共享卷。Terraform 与 AWS provider 的 schema 未验证（无 terraform），Rust 静态用例与 `terraform_validate_passes` 待办（P11-G5） | `deploy/terraform/aws/`，AWS 文档 | 39、43 |
 
 ## 匹配性审查与修订记录
 
