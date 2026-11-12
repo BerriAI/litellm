@@ -41,7 +41,7 @@ pub enum RouteScope {
 }
 
 impl RouteScope {
-    fn tag(&self) -> String {
+    pub fn tag(&self) -> String {
         match self {
             RouteScope::Aggregate => "aggregate".to_owned(),
             RouteScope::Server(name) => format!("server:{name}"),

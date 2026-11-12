@@ -16,10 +16,12 @@ use std::time::Duration;
 use futures_util::Stream;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_domain::ids::{IdentityProviderId, InstanceId, McpServerId, OrgId, TeamId, UserId};
+use litellm_domain::ids::{
+    IdentityProviderId, InstanceId, McpServerId, McpToolId, OrgId, TeamId, UserId,
+};
 use litellm_domain::mcp::ServerEvent;
 use litellm_domain::mcp::event_id::EventId;
-use litellm_domain::mcp::pin::ToolDef;
+use litellm_domain::mcp::pin::{PinnedCatalog, ToolDef};
 use litellm_domain::mcp::server::McpServerDef;
 use litellm_domain::mcp::session::{
     McpSessionRecord, OwnedSession, OwnerFp, SessionCaps, SessionId, UpstreamRef,
@@ -454,6 +456,12 @@ pub trait UpstreamClient: Send + Sync {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<ItemPage, UpstreamError>>;
 
+    fn list_resource_templates<'a>(
+        &'a self,
+        cursor: Option<&'a str>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ItemPage, UpstreamError>>;
+
     fn read_resource<'a>(
         &'a self,
         uri: &'a str,
@@ -821,6 +829,57 @@ pub struct LoginCapture {
 /// Told about every completed OIDC login. It cannot fail the login, so it reports nothing back.
 pub trait LoginCaptureSink: Send + Sync {
     fn capture<'a>(&'a self, login: LoginCapture) -> BoxFuture<'a, ()>;
+}
+
+/// A catalog alert, written as one `event_outbox` row of kind `mcp`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogAlert {
+    pub event_id: litellm_domain::ids::EventId,
+    pub alert_type: &'static str,
+    pub server: McpServerId,
+    pub org: Option<OrgId>,
+    /// The outbox deduplication key; an alert whose key exists is not written again.
+    pub dedup_key: String,
+    pub metadata: Value,
+}
+
+/// One tool of an upstream catalog as `mcp_tools` records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolIdentity {
+    pub id: McpToolId,
+    pub name: String,
+    pub description_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CatalogRepoError {
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Catalog state kept in PostgreSQL: the admin pins, the tool identity table and the catalog
+/// alerts. None of it is read or written per request: pins and writes happen when a catalog is
+/// refreshed.
+pub trait McpCatalogRepo: Send + Sync {
+    /// The pinned catalog of a server; `None` when the server is not pinned.
+    fn pinned(
+        &self,
+        server: McpServerId,
+    ) -> impl Future<Output = Result<Option<PinnedCatalog>, CatalogRepoError>> + Send;
+
+    /// Inserts the tools not seen before and refreshes `last_seen_at` and the description hash of
+    /// the others, in one statement.
+    fn record_tools(
+        &self,
+        server: McpServerId,
+        tools: &[ToolIdentity],
+    ) -> impl Future<Output = Result<(), CatalogRepoError>> + Send;
+
+    /// Writes one `mcp` outbox alert unless `alert.dedup_key` already exists; `true` when written.
+    fn record_alert(
+        &self,
+        alert: &CatalogAlert,
+    ) -> impl Future<Output = Result<bool, CatalogRepoError>> + Send;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
