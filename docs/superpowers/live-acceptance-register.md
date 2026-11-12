@@ -608,3 +608,13 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | bedrock resp | 同上（Bedrock API key） | `POST {bedrock-runtime}/openai/v1/responses`，OpenAI 形，Bearer Bedrock API key。SigV4 在文档中支持 HTTP 请求，但共享引擎只承载头部凭证，SigV4 部署现被拒绝（Auth），待裁定是否另写原生 SigV4 路径。`max_output_tokens` 是否被强制执行页面未写，按未强制处理（硬预算下不可界定）。GPT OSS 在 runtime 端点不支持 Responses（页面明示），一律拒绝 |
 | bedrock stt（未实现） | 同上 | 模型参数页（Nova、Titan、Claude、AI21、Cohere、DeepSeek、Luma、Llama、Mistral、OpenAI、Stability、TwelveLabs、Writer）没有语音转写模型，Nova Sonic 是语音到语音的双向流，不是转写端点，没有可依据的线格式，不发明 |
 | bedrock rt（未实现） | 同上 | Nova Sonic 经 `POST /model/{modelId}/invoke-with-bidirectional-stream`（HTTP/2 双向事件流，仅 `amazon.nova-sonic-v1:0`），需要事件流载荷的分块签名与全双工 HTTP/2 客户端，网关现有的 SigV4 只签请求头，Nova 事件与 OpenAI realtime 事件的翻译与 usage 事件字段未核对，待用户裁定 |
+
+## 39. P5 Task 21b 登记（bedrock 的 batch、files、vs，设计步骤已做，未实现，E-P5T21-5）
+
+下列事实取自 AWS 文档（2026-11-12，CreateModelInvocationJob、GetModelInvocationJob 与 Format and upload your batch inference data 三页，文档示例，未录制）
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| bedrock batch | `LITELLM_TEST_BEDROCK_*`、`LITELLM_TEST_BEDROCK_BATCH_ROLE_ARN`、`LITELLM_TEST_BEDROCK_S3_BUCKET` | 控制面 `POST /model-invocation-job`（主机 `bedrock.{region}.amazonaws.com`，签名名 `bedrock`），必填 `jobName`、`modelId`、`roleArn`、`inputDataConfig.s3InputDataConfig.s3Uri`、`outputDataConfig.s3OutputDataConfig.s3Uri`，可选 `modelInvocationType`（`InvokeModel` 或 `Converse`）、`timeoutDurationInHours`（24 至 168）、`clientRequestToken`。轮询 `GET /model-invocation-job/{jobIdentifier}`，状态 `Submitted`、`Validating`、`Scheduled`、`InProgress`、`Completed`、`PartiallyCompleted`、`Failed`、`Stopping`、`Stopped`、`Expired`，计数 `totalRecordCount`、`processedRecordCount`、`successRecordCount`、`errorRecordCount`。输入是 S3 上的 `.jsonl`，每行 `{recordId, modelInput}`，`modelInput` 随 `modelInvocationType` 取 InvokeModel 体或 Converse 体，输出在 S3 的 job 目录，行内含 `modelOutput`。待核对：停止作业的路径与状态码，输出文件名与行内 usage 字段（页面未给出，需录制），批量折扣是否在价格目录中，`roleArn` 与桶由谁配置 |
+| bedrock files（未实现） | 同上 | Bedrock 没有 Files API，文件只能是 S3 对象，需要 S3 的 SigV4（签名名 `s3`）PUT、GET、DELETE 与桶配置，且客户端给出的 `s3://` 不得直接发往上游 |
+| bedrock vs（未实现） | 同上 | 没有对应的官方线格式：OpenAI 向量库与 Bedrock 知识库（控制面 CreateKnowledgeBase 需要嵌入模型与存储配置）、S3 Vectors 不是一一映射，不发明 |

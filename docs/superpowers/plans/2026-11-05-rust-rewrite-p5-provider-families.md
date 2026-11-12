@@ -671,6 +671,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 #### Task 21b: bedrock 的 batch、files、vs
 
+**状态（设计步骤完成，未实现，E-P5T21-5，live 登记 §39）**：文件只能是 S3 对象，批量输入需要把 OpenAI 批量行翻译为 `recordId` 与 `modelInput`，vs 没有官方一一映射的线格式，三个裁定见设计 §7.4.2 E-P5T21-5，等待用户确认。
+
 **Files:** Create `crates/infra-providers-aws/src/{batches.rs, files.rs, vector_stores.rs}`；Modify `lib.rs`；Test `p5_s4b.rs`。
 - [ ] **Step 1: 核对并写失败测试**：BT-N 通用用例（`s4b`），另加 `bedrock_batch_and_files_use_the_declared_s3_locations_through_url_policy`、`bedrock_vector_store_names_are_validated_before_use`。live：`e2e::p5_s4b_live::*`（T2）。
 - [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现与注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_s4b`，期望 PASS。

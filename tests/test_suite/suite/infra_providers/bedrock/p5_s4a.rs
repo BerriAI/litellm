@@ -138,7 +138,7 @@ async fn rerank_maps_top_n_object_documents_and_echoed_documents() {
     let target = Target::new(&fake.base, COHERE_RERANK, &REGION);
     let request = serde_json::from_value(json!({
         "model": "client", "query": "q", "top_n": 1, "return_documents": true,
-        "documents": [{"text": "a"}, {"title": "t"}, "c"]
+        "documents": [{"text": "a"}, {"title": "t"}, "c", {"text": "a", "title": "t"}]
     }))
     .unwrap();
     let (response, _) = rerank_call(&target, request, &sigv4()).await.unwrap();
@@ -156,6 +156,10 @@ async fn rerank_maps_top_n_object_documents_and_echoed_documents() {
     assert_eq!(
         body["sources"][1]["inlineDocumentSource"],
         json!({"type": "JSON", "jsonDocument": {"title": "t"}})
+    );
+    assert_eq!(
+        body["sources"][3]["inlineDocumentSource"],
+        json!({"type": "JSON", "jsonDocument": {"text": "a", "title": "t"}})
     );
     let echoed: Vec<Option<Value>> = response
         .results
@@ -245,7 +249,7 @@ async fn rerank_drops_what_the_deployment_lets_it_drop() {
 #[tokio::test]
 async fn rerank_result_index_outside_the_documents_is_a_malformed_answer() {
     let fake = Fake::start(vec![json_reply(
-        &json!({"results": [{"index": 5, "relevanceScore": 0.1}]}),
+        &json!({"results": [{"index": 1, "relevanceScore": 0.1}]}),
     )])
     .await;
     let target = Target::new(&fake.base, RERANK, &REGION);
@@ -694,5 +698,46 @@ fn a_responses_bound_for_a_model_the_endpoint_does_not_serve_fails_closed() {
     assert_eq!(
         (error.unit, error.reason),
         ("output_text", "protocol_not_served")
+    );
+}
+
+#[tokio::test]
+async fn the_model_arn_carries_the_partition_of_the_region() {
+    for (region, partition) in [
+        ("cn-north-1", "aws-cn"),
+        ("us-gov-west-1", "aws-us-gov"),
+        ("eu-west-1", "aws"),
+    ] {
+        let fake = Fake::start(vec![rerank_reply()]).await;
+        let target = Target::new(&fake.base, RERANK, &[("region", region)]);
+        rerank_call(&target, rerank_request(json!(["a"])), &sigv4())
+            .await
+            .unwrap();
+        let body = fake.only().json();
+        assert_eq!(
+            body["rerankingConfiguration"]["bedrockRerankingConfiguration"]["modelConfiguration"]["modelArn"],
+            format!("arn:{partition}:bedrock:{region}::foundation-model/amazon.rerank-v1:0")
+        );
+    }
+}
+
+#[test]
+fn image_endpoints_report_an_estimated_usage_source_and_chat_stays_upstream() {
+    let target = Target::new("http://127.0.0.1:1", CANVAS, &[]);
+    let capabilities = target.adapter.capabilities(&target.view());
+    for protocol in [Protocol::ImageGeneration, Protocol::ImageEdit] {
+        assert_eq!(
+            capabilities.usage_source.get(&protocol),
+            Some(&UsageSource::Estimated),
+            "{protocol:?}"
+        );
+    }
+    let chat = Target::new("http://127.0.0.1:1", GPT, &[]);
+    assert_eq!(
+        chat.adapter
+            .capabilities(&chat.view())
+            .usage_source
+            .get(&Protocol::Chat),
+        Some(&UsageSource::Upstream)
     );
 }
