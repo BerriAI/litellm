@@ -776,6 +776,8 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 
 ### Task 38: docker compose 快速开始
 
+**状态（2026-11-12）：部分完成，文件已写并做了 YAML 解析与 `check-config` 核对，未运行，Rust 用例与真实 `compose up` 待办，见 E-T38-1。**
+
 **Files:** Create: `deploy/compose/{compose.yaml, .env.example, otel-collector.yaml, README.md}`；Test: `tests/test_suite/suite/deploy/compose.rs`
 
 **Interfaces:**
@@ -1026,6 +1028,7 @@ docs/adrs/adr_043_single_crypto_provider.md   # Create（Task 5）；adr_044_del
 | E-T8-1 | 字面量回环规则适用于 client 与 CLI：`127.0.0.0/8`、`::1`、字面名 `localhost` 放行明文 http，其余一律 https，不做 DNS 解析判定，没有 `HostResolver`。OD-11 与 Task 8 的文字已改，Rust 代码在 Task 8 落地。这收紧了 E-T26-2 提出的问题，也让 S4 的行为测试不依赖解析器注入 | 用户裁定，2026-11-12 | 8、13 |
 | E-T26-3 | `x_litellm.capabilities` 的键名已按代码核对：生产者 `crates/app/src/inference/models.rs` 的 `XLitellm.capabilities` 是 `Vec<String>`，值来自 `crates/domain/src/cost/catalog.rs` 的 `supports`（目录里为 `true` 的 `supports_*` 字段去掉前缀），所以线上形态是 `["vision","function_calling",...]`，不是 E-T26-1 假设的 `supports_vision` 键。`crates/protocol/src/models.rs` 的 `LitellmModelInfo.capabilities` 却声明为 `BTreeMap<String, bool>`，两者不一致（见 protocol 与 app 的待裁定项，不在本任务改）。扩展同时接受名称数组与布尔映射，去掉 `supports_` 前缀，取 `vision` 与 `function_calling`。`npm ci --ignore-scripts` 在 `clients/vscode` 成功（4 个包，lockfile 的 integrity 全部通过，无需改 lockfile），`tsc --noEmit` 首次失败：`verbatimModuleSyntax` 与 CommonJS 输出冲突，`findLast` 与 `Promise.withResolvers` 缺 `lib`。修正为去掉 `verbatimModuleSyntax`、`lib` 取 `ES2024`，`tsc --noEmit` 通过，`tsc --noEmit false` 产出 CommonJS，`node --test` 13 个通过 | `clients/vscode/`，上述 crates 只读核对，2026-11-12 | 26、27、43 |
 | E-T35-2 | Helm 默认值 `replicaCount: 2`、requests `500m` 与 `512Mi`、limits `2` 与 `1Gi`、secret 键名与 `LITELLM_LICENSE` 环境变量名暂定接受，待 P12 基准后复核，在此之前标记为 provisional | 用户裁定，2026-11-12 | 35、36 |
+| E-T38-1 | Task 38 的 compose。引导 TOML 以 compose `configs` 的 `content` 内联，不增文件（需要 Compose 2.23.1 或更新）。网关端口绑定 `127.0.0.1:4000`（比计划的"只发布 4000"更严）。`.env.example` 的值全部留空并写生成命令，compose 以 `${VAR:?}` 在空值时拒绝启动，比占位文本更强。新增 `stop_grace_period: 150s`（最坏关停 100 秒，开启 drain 为 130 秒，compose 默认 10 秒会在优雅停机中途 SIGKILL）。otel-collector 只带 OTLP 接收与 debug 导出，因 `config.rs` 尚无 `[telemetry.otlp]`，服务端暂不外送。postgres 与 redis 默认主版本标签，摘要钉死未做（离线无法解析）。栈的启动依赖 Task 2、3、32，目前均不存在 | `deploy/compose/` | 38、2、3、32 |
 
 ## 匹配性审查与修订记录
 
