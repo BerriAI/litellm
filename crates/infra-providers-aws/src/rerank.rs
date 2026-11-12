@@ -42,7 +42,7 @@ pub(crate) fn billed_queries(request: &rerank::Request) -> Result<u64, Unboundab
     Ok(chunks.div_ceil(QUERY_CHUNKS).max(1))
 }
 
-fn partition_of(region: &str) -> &'static str {
+pub(crate) fn partition_of(region: &str) -> &'static str {
     if region.starts_with("cn-") {
         "aws-cn"
     } else if region.starts_with("us-gov-") {

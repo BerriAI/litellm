@@ -49,6 +49,26 @@ pub(crate) struct Attempt<'a> {
 }
 
 impl<'a> Attempt<'a> {
+    /// A call that is not an attempt of a request: default limits and no session.
+    pub(crate) fn bare(
+        deployment: &'a DeploymentView<'a>,
+        credentials: &'a ResolvedCredentials,
+    ) -> Attempt<'a> {
+        let timeouts = Timeouts::default();
+        Attempt {
+            deployment,
+            credentials,
+            timeouts,
+            request_budget: Instant::now()
+                .checked_add(timeouts.total_non_stream)
+                .unwrap_or_else(Instant::now),
+            route: PodRoute {
+                session: None,
+                attempt_index: 0,
+            },
+        }
+    }
+
     pub(crate) fn of<R>(call: &Call<'a, R>) -> Attempt<'a> {
         Attempt {
             deployment: call.deployment,
@@ -60,13 +80,20 @@ impl<'a> Attempt<'a> {
     }
 }
 
+/// The method and headers of a request besides its credentials.
+pub(crate) struct Wire {
+    pub(crate) method: Method,
+    pub(crate) content_type: Option<&'static str>,
+    pub(crate) accept: &'static str,
+}
+
 pub(crate) struct Outbound {
     transport: Transport,
     request: http::Request<Bytes>,
 }
 
 /// `[a-z0-9-]` region of a `bedrock-runtime[-fips].<region>.amazonaws.com[.cn]` host.
-fn region_of_host(host: &str) -> Option<&str> {
+pub(crate) fn region_of_host(host: &str) -> Option<&str> {
     let mut labels = host.split('.');
     let service = labels.next()?;
     if service != "bedrock-runtime" && service != "bedrock-runtime-fips" {
@@ -213,6 +240,25 @@ impl BedrockAdapter {
         body: Bytes,
         accept: &'static str,
     ) -> Result<Outbound, UpstreamError> {
+        let call = Wire {
+            method: Method::POST,
+            content_type: Some(JSON),
+            accept,
+        };
+        self.outbound_wire(attempt, url, service, model, body, call)
+            .await
+    }
+
+    /// A request of any method to `url` under the same endpoint and credential rules.
+    pub(crate) async fn outbound_wire(
+        &self,
+        attempt: &Attempt<'_>,
+        url: &str,
+        service: &'static str,
+        model: &str,
+        body: Bytes,
+        wire: Wire,
+    ) -> Result<Outbound, UpstreamError> {
         if !endpoint_allowed(attempt.deployment) {
             tracing::error!(
                 deployment = %attempt.deployment.row.id,
@@ -221,16 +267,18 @@ impl BedrockAdapter {
             return Err(refused(UpstreamErrorClass::Server));
         }
         let mut request = http::Request::builder()
-            .method(Method::POST)
+            .method(wire.method)
             .uri(url)
             .body(body)
             .map_err(|_| refused(UpstreamErrorClass::Server))?;
         request
             .headers_mut()
-            .insert(ACCEPT, HeaderValue::from_static(accept));
-        request
-            .headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
+            .insert(ACCEPT, HeaderValue::from_static(wire.accept));
+        if let Some(content_type) = wire.content_type {
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        }
         self.authorize(&mut request, attempt, service, model)
             .await?;
         let transport = Transport::new(
@@ -315,6 +363,18 @@ impl BedrockAdapter {
         attempt: &Attempt<'_>,
         max_bytes: usize,
     ) -> Result<Bytes, UpstreamError> {
+        self.exchange_with_headers(out, attempt, max_bytes)
+            .await
+            .map(|(_, body)| body)
+    }
+
+    /// Like `exchange`, with the response headers.
+    pub(crate) async fn exchange_with_headers(
+        &self,
+        out: Outbound,
+        attempt: &Attempt<'_>,
+        max_bytes: usize,
+    ) -> Result<(HeaderMap, Bytes), UpstreamError> {
         let timeouts = attempt.timeouts;
         let deadline = attempt_deadline(
             Instant::now(),
@@ -324,10 +384,12 @@ impl BedrockAdapter {
         let exchange = async {
             let sent = out.transport.send(out.request, &timeouts).await?;
             let response = self.success(sent.response).await?;
-            response
+            let headers = response.headers.clone();
+            let body = response
                 .bytes_limited(max_bytes)
                 .await
-                .map_err(|err| after_send(&err))
+                .map_err(|err| after_send(&err))?;
+            Ok((headers, body))
         };
         complete_by(exchange, deadline).await
     }

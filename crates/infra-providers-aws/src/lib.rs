@@ -12,14 +12,17 @@
 //! Usage comes from the Converse `metadata` event and from Anthropic's `message_start` and
 //! `message_delta` events; a stream that ends without it is an error, never an estimate.
 
+mod batches;
 mod bound;
 mod converse;
 mod count_tokens;
 pub mod event_stream;
+mod files;
 mod images;
 mod invoke;
 mod rerank;
 mod responses;
+mod s3;
 pub mod sigv4;
 mod transport;
 
@@ -36,16 +39,20 @@ pub use litellm_infra_providers_core::adapter::BuildError;
 use litellm_infra_providers_core::adapter::CompatAdapter;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{
-    Call, CallResult, Capabilities, ChatProvider, CountTokensProvider, DeploymentView, FamilyPorts,
-    ImagesProvider, MessagesProvider, ParamMatrix, PriceLookup, Protocol, ProtocolSet, Provider,
-    ProviderId, ProviderPorts, RerankProvider, ResolvedCredentials, ResponsesProvider,
-    UpstreamError, signature_family, upstream_model_of,
+    BatchesProvider, Call, CallResult, Capabilities, ChatProvider, CountTokensProvider,
+    DeploymentView, FamilyPorts, FilesProvider, ImagesProvider, MessagesProvider, ParamMatrix,
+    PriceLookup, Protocol, ProtocolSet, Provider, ProviderId, ProviderPorts, RerankProvider,
+    ResolvedCredentials, ResponsesProvider, UpstreamError, signature_family, upstream_model_of,
 };
 use litellm_protocol::{chat, messages};
 use litellm_util::secret::SecretValue;
 
 use crate::sigv4::SigV4Signer;
 
+pub use crate::batches::PARAM_ROLE_ARN;
+pub use crate::batches::control_url as control_url_of;
+pub use crate::s3::PARAM_S3_BUCKET;
+pub use crate::s3::object_url as s3_object_url;
 pub use crate::transport::{MAX_RESPONSE_BYTES, PARAM_REGION, SERVICE, agent_runtime_url};
 
 pub const PROVIDER_ID: &str = "bedrock";
@@ -101,6 +108,8 @@ impl BedrockAdapter {
             models: None,
             families: FamilyPorts {
                 images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
+                files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),
+                batches: Some(Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
                 rerank: Some(Arc::clone(&adapter) as Arc<dyn RerankProvider>),
                 ..FamilyPorts::default()
             },

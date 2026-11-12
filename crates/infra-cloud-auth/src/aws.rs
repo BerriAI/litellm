@@ -9,7 +9,8 @@ use aws_config::sts::AssumeRoleProvider;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use aws_sigv4::http_request::{
-    SignableBody, SignableRequest, SignatureLocation, SigningParams, SigningSettings, sign,
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SignatureLocation,
+    SigningParams, SigningSettings, UriPathNormalizationMode, sign,
 };
 use aws_sigv4::sign::v4;
 use litellm_util::secret::SecretValue;
@@ -21,6 +22,7 @@ use crate::error::chain_message;
 
 const SESSION_NAME: &str = "litellm-rust";
 const STATIC_KEYS_PROVIDER: &str = "litellm-static-keys";
+const S3_SERVICE: &str = "s3";
 
 /// Inputs of `AwsAuth`.
 ///
@@ -139,6 +141,11 @@ impl AwsAuth {
         }
         let identity = self.credentials().await?.into();
         let mut settings = SigningSettings::default();
+        if service == S3_SERVICE {
+            settings.percent_encoding_mode = PercentEncodingMode::Single;
+            settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+            settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        }
         if let Some(expiry) = presign_expiry {
             settings.signature_location = SignatureLocation::QueryParams;
             settings.expires_in = Some(expiry);
