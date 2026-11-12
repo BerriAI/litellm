@@ -22,6 +22,7 @@ mod p5_s2b;
 mod p5_s2c;
 mod p5_s3a;
 mod p5_s3b;
+mod p5_s6;
 pub(crate) mod p5_services;
 mod p5_services_media;
 mod p5_services_text;

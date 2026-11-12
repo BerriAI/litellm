@@ -3548,6 +3548,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "http",
+ "jiff",
  "litellm-domain",
  "litellm-infra-http",
  "litellm-infra-providers-core",

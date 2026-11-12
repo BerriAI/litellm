@@ -10,6 +10,7 @@
 
 mod chat;
 mod count_tokens;
+mod files;
 mod messages;
 mod skills;
 
