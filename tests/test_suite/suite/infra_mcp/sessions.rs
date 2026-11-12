@@ -1665,6 +1665,7 @@ async fn revoke_alone_closes_the_previous_stream_owner() {
     let sid = open_session(&a).await;
     let mut on_a = Events::new(get(&a, &sid, "alice", None).await);
     assert_eq!(on_a.next().await.unwrap().id.as_deref(), Some("0"));
+    assert!(on_a.stays_open(Duration::from_millis(700)).await);
     let on_b = Events::new(get(&b, &sid, "alice", None).await);
     assert!(on_a.closed_within(Duration::from_secs(5)).await);
     drop(on_b);
@@ -1678,6 +1679,7 @@ async fn lost_revoke_is_covered_by_the_stream_epoch_check() {
     let sid = open_session(&a).await;
     let mut on_a = Events::new(get(&a, &sid, "alice", None).await);
     assert_eq!(on_a.next().await.unwrap().id.as_deref(), Some("0"));
+    assert!(on_a.stays_open(Duration::from_millis(700)).await);
     m.faults.publish_down.store(true, Ordering::SeqCst);
     let on_b = Events::new(get(&b, &sid, "alice", None).await);
     assert!(on_a.closed_within(Duration::from_secs(5)).await);
