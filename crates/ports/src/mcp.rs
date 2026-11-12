@@ -112,6 +112,21 @@ pub trait McpSessionStore: Send + Sync {
         sid: &SessionId,
     ) -> impl Future<Output = Result<Option<McpSessionRecord>, McpStoreError>> + Send;
 
+    /// The original `initialize` request stored with the record; `None` for a missing or terminated
+    /// session.
+    fn load_init(
+        &self,
+        sid: &SessionId,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, McpStoreError>> + Send;
+
+    /// Replaces the stored `initialize` request of a live session; `Fenced` when the session is gone
+    /// (a write never recreates one).
+    fn replace_init(
+        &self,
+        sid: &SessionId,
+        init: &[u8],
+    ) -> impl Future<Output = Result<(), McpStoreError>> + Send;
+
     /// Renews the idle lifetime; `false` when the session is gone (a touch never recreates one).
     fn touch(
         &self,

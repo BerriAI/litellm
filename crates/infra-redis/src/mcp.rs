@@ -416,6 +416,7 @@ fn pair(reply: Value) -> Result<Option<[Value; 2]>, McpStoreError> {
 struct SessionScripts {
     create: Script,
     load: Script,
+    init: Script,
     touch: Script,
     lease: Script,
     claim: Script,
@@ -433,6 +434,7 @@ impl SessionScripts {
         SessionScripts {
             create: Script::new(include_str!("lua/mcp_create.lua")),
             load: Script::new(include_str!("lua/mcp_load.lua")),
+            init: Script::new(include_str!("lua/mcp_init.lua")),
             touch: Script::new(include_str!("lua/mcp_touch.lua")),
             lease: Script::new(include_str!("lua/mcp_lease.lua")),
             claim: Script::new(include_str!("lua/mcp_claim_stream.lua")),
@@ -734,6 +736,33 @@ impl McpSessionStore for RedisMcpSessions {
 
     async fn load(&self, sid: &SessionId) -> Result<Option<McpSessionRecord>, McpStoreError> {
         Ok(self.load_full(sid).await?.map(|loaded| loaded.rec))
+    }
+
+    async fn load_init(&self, sid: &SessionId) -> Result<Option<Vec<u8>>, McpStoreError> {
+        let slot = self.keys.slot(sid);
+        match self
+            .run(&self.scripts.init, &[slot.rec], &[b"get".to_vec()])
+            .await?
+        {
+            Value::Nil => Ok(None),
+            value => bytes(&value).map(Some).ok_or_else(invalid_reply),
+        }
+    }
+
+    async fn replace_init(&self, sid: &SessionId, init: &[u8]) -> Result<(), McpStoreError> {
+        let slot = self.keys.slot(sid);
+        match self
+            .run(
+                &self.scripts.init,
+                &[slot.rec],
+                &[b"set".to_vec(), init.to_vec()],
+            )
+            .await?
+        {
+            Value::Int(1) => Ok(()),
+            Value::Nil => Err(McpStoreError::Fenced),
+            _ => Err(invalid_reply()),
+        }
     }
 
     async fn touch(&self, sid: &SessionId, ttl: Duration) -> Result<bool, McpStoreError> {

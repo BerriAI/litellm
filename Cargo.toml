@@ -11,6 +11,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+async-trait = "0.1"
 litellm-util = { path = "crates/util" }
 litellm-domain = { path = "crates/domain" }
 litellm-ports = { path = "crates/ports" }
