@@ -2150,6 +2150,14 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 | `mcp_user_credential:revoke_any` | `platform_admin`；`org_admin` 限本组织用户与本组织 server |
 | `mcp_tool:call` | key scope `mcp`（§6.2）+ 上述可见性 |
 
+**实现期回写（P7 Task 18，E-P7T18-1 至 6）**：
+- **E-P7T18-1 凭证读取**：`ApiCredentials`、`CredentialMode` 在 `app::auth`（app 不能依赖 api-http），`api_http::auth::credentials_for` 构造，`credentials` 是其 `Standard` 的薄封装。`consumed` 为认证层作为网关凭证读取的全部头名：`Standard` 为出现的 `authorization`、`x-api-key`、`x-litellm-api-key`、`x-goog-api-key`（提取器接受的全部）加 `cookie`；`OAuthDelegate` 有 `x-litellm-api-key` 时只含它及与它相同的镜像头，从不含 `authorization`（上游凭证，非 bearer 或多值不同为 401），无该头时同 `Standard` 但不含 `cookie`。
+- **E-P7T18-2 scope 判定在缓存取出之后**：`authenticate_key_for(creds, ip, required)`，缓存存 principal 本身，命中与未命中都按 `required` 判定，缺 scope 的未命中不入缓存。外部方法选中的实体经 `select_for(selection, required)`：选中的 key 须自带 `required`，无 key 的调用方对非 inference 须在方法授予的 scope 中，inference 保持方法默认。因此 trusted header、webhook 选中的无 key 调用方（只有 inference）访问 MCP 为 403，直到某方法映射自己的 scope（Task 18b 的网关令牌）。
+- **E-P7T18-3 授权接口**：`McpAuthorizer::effective(&Principal, &McpRequest) -> Effective`，`McpRequest` 带 `ctx`、路由作用域、下游头、`agent`、`end_user`、`jwt_client_id`（JWT 调用方的客户端 claim，永不读头）；`authorize(McpAuthenticated, &McpRequest) -> McpPrincipal`，`McpPrincipal` 增加 `consumed`（Task 20 只从这里构造 `InboundHeaders`）。`x-mcp-servers` 只收窄，`x-mcp-toolset-id` 从不读取。
+- **E-P7T18-4 权限层来源**：org、team、project 层来自快照，key、user、end_user、agent 层每次请求经端口 `McpPermissionRepo` 读库（读失败为 `Unavailable`，不放宽）。有 key 的 principal 恒带 key 层（无行为空层），所以 user 层不会作用于有 key 的请求；新增 `Layer::Agent`，恒生效。agent 表归 P9，目前 agent 的"行"即其 `mcp_permissions` 行，没有行拒绝。
+- **E-P7T18-5 可见集合**：组织私有 server 只对本组织（`owner_org` 必须等于 principal 的 org，错放的行也排除）；全局 server 需 `visibility = all_keys` 或覆盖该 principal 的 org、team、project 授权；只取 `active`；`internal_only` 按 `ctx.client_ip` 与 `mcp.internal_cidrs`。toolset 同理，`Effective.toolsets` 在授权后恒为 `Some(授权集合 ∩ 各层白名单)`。数据面不按平台角色放大。
+- **E-P7T18-6 true_passthrough**：从聚合、proxy、toolset 作用域移除，只能经 `Server` 作用域访问；无网关凭证的调用经 `McpAuthorizer::passthrough` 只允许全局、active、网络可见的该类 server，按客户端 IP 限流（`limit_by`）。组织级客户端白名单覆盖暂无配置来源，留给 Task 40 的引导配置。
+
 #### 8.10.8 工具调用管道
 
 适用于 MCP `tools/call`、`/mcp-rest/tools/call`、虚拟工具 `mcp_tool_call`/proxy `call`、LLM tool bridge。`prompts/get`、`resources/read` 走同一管道但无计费步骤。
