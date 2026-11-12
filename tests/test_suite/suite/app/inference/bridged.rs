@@ -506,3 +506,37 @@ async fn a_tool_call_id_survives_a_bridged_round_trip_unchanged() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn lossy_fields_are_counted_once_per_bridged_request() {
+    bounded(async {
+        let rig = open("bridged_lossy_counted").await;
+        let body = messages_body(false, json!({"cache_control": {"type": "ephemeral"}}));
+        messages(&rig, body).await.unwrap();
+        let text = rig.metrics.render();
+        assert!(
+            text.contains(r#"litellm_bridge_lossy_total{bridge="b3",field="cache_control"} 1"#),
+            "{text}"
+        );
+        settled_operations(&rig, 1).await;
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn exact_bridges_do_not_count() {
+    bounded(async {
+        let rig = open("bridged_exact_not_counted").await;
+        messages(&rig, messages_body(false, json!({"temperature": 0.5})))
+            .await
+            .unwrap();
+        let text = rig.metrics.render();
+        assert!(!text.contains("litellm_bridge_lossy_total{"), "{text}");
+        settled_operations(&rig, 1).await;
+        rig.close().await;
+    })
+    .await;
+}
