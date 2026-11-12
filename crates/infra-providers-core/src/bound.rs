@@ -268,7 +268,7 @@ impl SpecCostBound {
 
 /// The documents a rerank is billed as when the upstream splits a document into chunks of
 /// `chunk_tokens` that also carry the query: bytes bound tokens from above, so the count is too.
-fn rerank_billed_documents(
+pub fn rerank_billed_documents(
     request: &rerank::Request,
     chunk_tokens: u64,
 ) -> Result<u64, Unboundable> {

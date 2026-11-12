@@ -118,7 +118,9 @@ fn adapter() -> BedrockAdapter {
         prices: Arc::new(NoPrices),
         clock: Arc::new(ReplayClock),
         ids: Arc::new(Ulids),
+        estimate_margin_permille: 0,
     })
+    .unwrap()
 }
 
 fn credentials() -> ResolvedCredentials {

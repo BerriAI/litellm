@@ -1,0 +1,61 @@
+# Bedrock Responses on the bedrock-runtime endpoint (design section 7.4.2 E-P5T21-3, live register 38).
+# Source: https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-mantle.html (Responses API
+# section, read 2026-11-12, doc, not recorded): `POST {bedrock-runtime}/openai/v1/responses`, the
+# OpenAI Responses request and response format, a Bedrock API key as a bearer token, requests
+# always synchronous, server-side tools unavailable. SigV4 is documented for HTTP requests but the
+# shared engine carries header credentials only, so a SigV4 deployment is refused. The adapter
+# composes the base URL below the deployment's runtime endpoint. The page does not say whether
+# `max_output_tokens` is enforced, so the output cap counts as not enforced.
+schema_version = 1
+id = "bedrock"
+display_name = "Amazon Bedrock (responses)"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+responses = "/responses"
+
+[auth]
+kind = "header"
+header = "authorization"
+format = "Bearer {key}"
+
+[protocols.responses]
+stream = true
+
+[params.responses]
+output_cap = "max_output_tokens"
+supported = [
+  "max_output_tokens", "instructions", "previous_response_id", "tools", "tool_choice",
+  "parallel_tool_calls", "temperature", "top_p", "stream", "store", "reasoning", "text", "include",
+  "truncation", "user",
+]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = [400, 403, 404, 429]
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+vision = true
+tools = true
+reasoning = true

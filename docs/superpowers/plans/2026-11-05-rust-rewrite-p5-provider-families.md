@@ -662,6 +662,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 #### Task 21a: bedrock 的 resp、img、imgedit、rerank、stt、rt
 
+**状态（rerank、img、imgedit、resp 已实现，E-P5T21-1 至 E-P5T21-3，已回写设计 §7.4.2，live 登记 §38；stt 与 rt 未实现，E-P5T21-4）**：与计划偏差：没有新建 `responses.rs` 的原生实现，resp 由第四个内置 spec `bedrock_responses.toml` 的共享引擎承载（只接受 Bedrock API key，SigV4 部署被拒绝），`responses.rs` 只合成基址并过主机检查；`images.rs` 只实现 `TEXT_IMAGE` 与 `INPAINTING`（遮罩用 `mask_prompt`），variations 拒绝；没有 `audio.rs` 与 `realtime.rs`（stt 无线格式，rt 需要事件流分块签名与全双工 HTTP/2，待裁定）。测试在 `bedrock/p5_s4a.rs`（`bedrock.rs` 的子模块，复用其 Fake 上游），`bedrock_guardrail_config_makes_the_bound_unboundable` 与 `bedrock_eventstream_frame_size_is_capped` 未写（前者属 chat，后者已被既有 bedrock 流测试覆盖）。
+
 **Files:** Create `crates/infra-providers-aws/src/{responses.rs, images.rs, rerank.rs, audio.rs, realtime.rs}`；Modify `lib.rs`；Test `p5_s4a.rs`。
 - [ ] **Step 1: 核对并写失败测试**：BT-N 通用用例（`s4a`），另加 `bedrock_requests_are_signed_for_the_declared_service_name_and_region`、`bedrock_host_is_derived_from_a_validated_region_only`（SSRF，非法 region 失败）、`bedrock_guardrail_config_makes_the_bound_unboundable`、`bedrock_rerank_bills_declared_units`、`bedrock_realtime_turn_usage_is_read_from_the_declared_event`、`bedrock_eventstream_frame_size_is_capped`。live：`e2e::p5_s4a_live::*`（T2）。
 - [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现与注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_s4a`，期望 PASS。

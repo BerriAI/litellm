@@ -82,7 +82,7 @@ fn region_of_host(host: &str) -> Option<&str> {
 }
 
 /// The region of an `arn:<partition>:bedrock:<region>:<account>:...` model id.
-fn region_of_arn(model: &str) -> Option<&str> {
+pub(crate) fn region_of_arn(model: &str) -> Option<&str> {
     let mut fields = model.split(':');
     (fields.next()? == "arn").then_some(())?;
     fields.next()?;
@@ -94,7 +94,7 @@ fn region_of_arn(model: &str) -> Option<&str> {
 /// endpoint or a replay upstream). An organization's deployment reaches only an official
 /// `bedrock-runtime` host over https, in the region it names, so its credentials and the request
 /// never go to a host the tenant picked.
-fn endpoint_allowed(d: &DeploymentView<'_>) -> bool {
+pub(crate) fn endpoint_allowed(d: &DeploymentView<'_>) -> bool {
     if d.row.owner_org.is_none() {
         return true;
     }
@@ -141,6 +141,20 @@ pub(crate) fn endpoint(base: &Url, model: &str, action: &str) -> String {
     format!("{base}/model/{}/{action}", encode_segment(model))
 }
 
+/// The Agents for Amazon Bedrock runtime endpoint of the deployment's `bedrock-runtime` one, in
+/// the same region and partition. An endpoint the platform overrode is used as is.
+pub fn agent_runtime_url(base: &Url, action: &str) -> Result<String, UpstreamError> {
+    let mut url = base.clone();
+    if let Some(rest) = base
+        .host_str()
+        .and_then(|host| host.strip_prefix("bedrock-runtime"))
+    {
+        url.set_host(Some(&format!("bedrock-agent-runtime{rest}")))
+            .map_err(|_| refused(UpstreamErrorClass::Server))?;
+    }
+    Ok(format!("{}/{action}", url.as_str().trim_end_matches('/')))
+}
+
 fn error_rules() -> Vec<ErrorRule> {
     vec![
         ErrorRule {
@@ -183,6 +197,22 @@ impl BedrockAdapter {
         body: Bytes,
         accept: &'static str,
     ) -> Result<Outbound, UpstreamError> {
+        let url = endpoint(attempt.deployment.base_url, model, action);
+        self.outbound_to(attempt, &url, SERVICE, model, body, accept)
+            .await
+    }
+
+    /// A signed (or bearer-authorized) POST of `body` to `url`, a URL derived from the
+    /// deployment's endpoint. `model` names the ARN a signing region may come from.
+    pub(crate) async fn outbound_to(
+        &self,
+        attempt: &Attempt<'_>,
+        url: &str,
+        service: &'static str,
+        model: &str,
+        body: Bytes,
+        accept: &'static str,
+    ) -> Result<Outbound, UpstreamError> {
         if !endpoint_allowed(attempt.deployment) {
             tracing::error!(
                 deployment = %attempt.deployment.row.id,
@@ -190,10 +220,9 @@ impl BedrockAdapter {
             );
             return Err(refused(UpstreamErrorClass::Server));
         }
-        let url = endpoint(attempt.deployment.base_url, model, action);
         let mut request = http::Request::builder()
             .method(Method::POST)
-            .uri(url.as_str())
+            .uri(url)
             .body(body)
             .map_err(|_| refused(UpstreamErrorClass::Server))?;
         request
@@ -202,7 +231,8 @@ impl BedrockAdapter {
         request
             .headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
-        self.authorize(&mut request, attempt, model).await?;
+        self.authorize(&mut request, attempt, service, model)
+            .await?;
         let transport = Transport::new(
             self.deps.http.clone(),
             self.deps.global_policy.clone(),
@@ -216,6 +246,7 @@ impl BedrockAdapter {
         &self,
         request: &mut http::Request<Bytes>,
         attempt: &Attempt<'_>,
+        service: &str,
         model: &str,
     ) -> Result<(), UpstreamError> {
         match attempt.credentials {
@@ -244,7 +275,7 @@ impl BedrockAdapter {
                 })?;
                 let at = SystemTime::from(self.deps.clock.now());
                 signer
-                    .sign(request, SERVICE, &region, at)
+                    .sign(request, service, &region, at)
                     .await
                     .map_err(|error| {
                         tracing::error!(%error, "bedrock_signing_failed");
