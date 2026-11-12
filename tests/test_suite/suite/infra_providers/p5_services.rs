@@ -85,7 +85,7 @@ fn errors(text: &str) -> Vec<SpecError> {
     check(text).err().unwrap()
 }
 
-fn deps() -> CompatDeps {
+pub(crate) fn deps() -> CompatDeps {
     CompatDeps {
         http: http(),
         global_policy: loopback(),
@@ -276,7 +276,7 @@ fn a_native_implementation_is_for_built_in_specs_only() {
     );
 }
 
-pub(super) fn frozen(body: FrozenBody) -> FrozenRequest {
+pub(crate) fn frozen(body: FrozenBody) -> FrozenRequest {
     FrozenRequest {
         body,
         raw: Bytes::new(),
