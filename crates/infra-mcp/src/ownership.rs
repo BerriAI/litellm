@@ -165,13 +165,24 @@ enum Kind {
     Sessionless,
 }
 
-fn is_initialize(body: &[u8]) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Peek<'a> {
-        #[serde(borrow)]
-        method: Option<&'a str>,
+enum BodyShape {
+    Initialize,
+    BatchWithInitialize,
+    Other,
+}
+
+fn is_initialize_call(value: &Value) -> bool {
+    value.get("method").and_then(Value::as_str) == Some("initialize")
+}
+
+fn body_shape(body: &[u8]) -> BodyShape {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Array(items)) if items.iter().any(is_initialize_call) => {
+            BodyShape::BatchWithInitialize
+        }
+        Ok(value) if is_initialize_call(&value) => BodyShape::Initialize,
+        _ => BodyShape::Other,
     }
-    serde_json::from_slice::<Peek<'_>>(body).is_ok_and(|peek| peek.method == Some("initialize"))
 }
 
 fn client_response(body: &[u8]) -> Option<(String, Value)> {
@@ -198,8 +209,14 @@ fn header_text<'a>(parts: &'a http::request::Parts, name: &str) -> Option<&'a st
 }
 
 fn classify(parts: &http::request::Parts, body: &[u8]) -> Result<Kind, Refusal> {
-    if parts.method == Method::POST && is_initialize(body) {
-        return Ok(Kind::Initialize);
+    if parts.method == Method::POST {
+        match body_shape(body) {
+            BodyShape::Initialize => return Ok(Kind::Initialize),
+            BodyShape::BatchWithInitialize => {
+                return Err(reply(StatusCode::BAD_REQUEST, "batch_initialize_not_allowed").into());
+            }
+            BodyShape::Other => {}
+        }
     }
     match parts.headers.get(HEADER_SESSION_ID) {
         None => Ok(Kind::Sessionless),
