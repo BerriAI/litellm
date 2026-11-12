@@ -2106,6 +2106,16 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 **部分失败**：聚合列举保留成功的 server，在 `_meta["litellm.ai/server_outcomes"]` 中给出每个 server 的 `ok{tool_count}`、`timeout`、`unreachable`、`upstream_error`、`auth_required`、`internal`（`R/gateway-mcp/src/lib.rs::ServerOutcome` 增加 `auth_required`，对应旧 `faults/` 中 OAuth 未授权的分类）。全部失败时返回错误。outcome 不含上游 URL 与正文。
 
+**Task 17 落地裁定 E-P7T17-1 至 E-P7T17-7（实现期回写，P7 Task 17）**：
+
+- **E-P7T17-1 一个响应只带一页上游，不把多页或多 server 拼成一页**。`nextCursor` 指向下一个"槽"（server 序列加该 server 的上游游标），空槽（页内工具全被过滤链隐藏）被跳过而不是结束列举。游标的 `upstream_revision` 是该 server 整份上游列表的摘要，续页时与当前缓存的列表比对，不一致返回 `CatalogChanged`，不返回错位的页。
+- **E-P7T17-2 `McpServerRow` 增加 `filter: ServerFilter`、`prompts_enabled`、`resources_enabled`、`timeout`**（快照随 server 行带出，`disabled_capabilities` 与 `timeout_ms` 在 `infra-postgres::mcp` 解码，坏行仍按既有规则隔离）。`ports::mcp::UpstreamClient` 增加 `list_resource_templates`，`RouteScope::tag` 改为 `pub`。
+- **E-P7T17-3 上游凭证经 `app::mcp::catalog::CatalogCredentials` 端口解析**：返回 `ServerAccess { scope: Shared | User(id), credential }`，`AuthRequired`（缺用户令牌、缺 BYOK、缺变量）在任何上游请求之前变成该 server 的 `auth_required` outcome，不发送字面占位符。Task 18 与 Task 20 提供真实实现。目录缓存键为 `(server_id, server 行版本, 凭证作用域, 类别)`，按用户凭证的 server 因此按用户分开。
+- **E-P7T17-4 主体过滤后的结果缓存未实现**（设计原文按 `(server 集合版本, principal 授权版本)` 缓存）。过滤链是对已缓存上游目录的纯内存计算，每次请求重算使 grant 与 allowed_tools 变更立即生效，不需要另一层缓存，也就没有第二层的失效面。
+- **E-P7T17-5 pin 与描述扫描随目录刷新读取，随目录缓存存活**：pin 与 unpin 写入后必须调用 `CatalogService::list_changed(server)`（管理接口所属任务接线），否则最长 60 秒后生效。描述扫描失败（guardrail 不可用）使该 server 本次列举为 `internal` outcome，不会列出未经扫描的描述。扫描缓存键 `(server_id, server 行版本, 经 pin 后提供的工具摘要, guardrail 配置版本)`。
+- **E-P7T17-6 `McpCallHooks` 在本任务只含描述扫描**（`description_scan_version`、`scan_descriptions`）。`NoMcpHooks` 表示未配置 guardrail。Task 20 在同一 trait 上增加调用期钩子（freeze、pre、during、post）。
+- **E-P7T17-7 `CatalogService::resolve` 只做名称解码**（前缀最长匹配，作用域只含一个 server 时裸名可解析），`resolve_tool` 是调用管道必须使用的入口，它走与列举相同的过滤链并按展示名反查，所以未列出的工具不能被调用。目录不完整（某 server 失败）时 `resolve_tool` 对该 server 返回 `Unavailable`，不退化成裸名路由。`mcp_tools` 在目录刷新时 upsert，实例内以上游列表摘要去重，未变化不重复写。
+
 #### 8.10.7 授权模型
 
 **资源可见性**（§6.3 的全局 + 组织私有）：
