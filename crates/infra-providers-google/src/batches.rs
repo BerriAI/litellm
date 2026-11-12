@@ -330,7 +330,7 @@ impl OutputRow {
     }
 }
 
-fn sum(total: &mut Usage, row: &Usage) -> Option<()> {
+pub(crate) fn sum(total: &mut Usage, row: &Usage) -> Option<()> {
     total.input_uncached = total.input_uncached.checked_add(row.input_uncached)?;
     total.cache_read = total.cache_read.checked_add(row.cache_read)?;
     total.output_text = total.output_text.checked_add(row.output_text)?;
@@ -340,7 +340,7 @@ fn sum(total: &mut Usage, row: &Usage) -> Option<()> {
     total.video_in = total.video_in.checked_add(row.video_in)?;
     total.requests = total.requests.checked_add(1)?;
     for (kind, calls) in &row.server_tool_calls {
-        let slot = total.server_tool_calls.entry(kind.clone()).or_insert(0);
+        let slot = total.server_tool_calls.entry(*kind).or_insert(0);
         *slot = slot.checked_add(*calls)?;
     }
     Some(())

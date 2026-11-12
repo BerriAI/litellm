@@ -12,6 +12,8 @@ mod batches;
 mod files;
 mod fine_tuning;
 pub mod gcs;
+mod gemini_batches;
+mod gemini_files;
 mod images;
 mod live;
 mod native;
@@ -284,10 +286,27 @@ impl Sender {
         content_type: Option<&'static str>,
         accept: &'static str,
     ) -> Result<Outbound, UpstreamError> {
+        self.request_with(attempt, method, url, body, content_type, accept, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request_with(
+        &self,
+        attempt: &Attempt<'_>,
+        method: Method,
+        url: &Url,
+        body: Bytes,
+        content_type: Option<&'static str>,
+        accept: &'static str,
+        extra: &[(&'static str, HeaderValue)],
+    ) -> Result<Outbound, UpstreamError> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(accept));
         if let Some(content_type) = content_type {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        }
+        for (name, value) in extra {
+            headers.insert(http::HeaderName::from_static(name), value.clone());
         }
         authorize(&mut headers, attempt.credentials)?;
         let mut request = http::Request::builder()
@@ -338,6 +357,18 @@ impl Sender {
         attempt: &Attempt<'_>,
         max_bytes: usize,
     ) -> Result<Bytes, UpstreamError> {
+        self.exchange_with_headers(out, attempt, max_bytes)
+            .await
+            .map(|(_, body)| body)
+    }
+
+    /// Like `exchange`, with the response headers.
+    pub(crate) async fn exchange_with_headers(
+        &self,
+        out: Outbound,
+        attempt: &Attempt<'_>,
+        max_bytes: usize,
+    ) -> Result<(HeaderMap, Bytes), UpstreamError> {
         let deadline = attempt_deadline(
             Instant::now(),
             attempt.timeouts.total_non_stream,
@@ -346,13 +377,15 @@ impl Sender {
         let exchange = async {
             let sent = out.transport.send(out.request, &attempt.timeouts).await?;
             let response = self.success(sent.response).await?;
-            response
+            let headers = response.headers.clone();
+            let body = response
                 .bytes_limited(max_bytes)
                 .await
                 .map_err(|err| UpstreamError {
                     sent: true,
                     ..transport_error(&err)
-                })
+                })?;
+            Ok((headers, body))
         };
         complete_by(exchange, deadline).await
     }

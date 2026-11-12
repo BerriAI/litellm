@@ -66,6 +66,7 @@ use url::Url;
 
 mod p5_s5a;
 mod p5_s5b;
+mod p5_s5c;
 
 const GEMINI_MODEL: &str = "gemini-2.5-flash";
 const CLAUDE_MODEL: &str = "claude-haiku-4-5";
@@ -350,6 +351,13 @@ impl Drop for Upstream {
 async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response<Body> {
     let (parts, body) = request.into_parts();
     let bytes = axum::body::to_bytes(body, 1 << 24).await.unwrap();
+    let port = parts
+        .headers
+        .get("host")
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| host.rsplit(':').next())
+        .unwrap_or_default()
+        .to_owned();
     let (parts_method, parts_path, parts_query) = (
         parts.method.to_string(),
         parts.uri.path().to_owned(),
@@ -388,7 +396,7 @@ async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response
         .status(reply.status)
         .header("content-type", reply.content_type);
     for (name, value) in &reply.headers {
-        response = response.header(*name, *value);
+        response = response.header(*name, value.replace("{port}", &port));
     }
     response.body(Body::from(reply.body.clone())).unwrap()
 }
