@@ -15,7 +15,7 @@ use futures_util::future::BoxFuture;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderName, HeaderValue, Method, Request};
 use litellm_domain::integrations::{DeliveryError, IntegrationKind, IntegrationScope};
-use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig, is_valid_region};
+use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig, encode_s3_key, is_valid_region};
 use litellm_infra_cloud_auth::gcp::GcpAuth;
 use litellm_infra_integrations_core::destination::{clean_endpoint, config_failure};
 use litellm_infra_integrations_core::{CloudTokens, DriverDeps, TokenError};
@@ -217,7 +217,7 @@ impl FocusDriver {
             "{}/{}/{}",
             config.endpoint.as_str().trim_end_matches('/'),
             config.bucket,
-            key
+            encode_s3_key(key)
         );
         let digest = hex::encode(Sha256::digest(&body));
         let mut request = Request::builder()

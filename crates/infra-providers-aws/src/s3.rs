@@ -10,6 +10,7 @@
 use bytes::Bytes;
 use http::Method;
 use litellm_domain::router::UpstreamErrorClass;
+use litellm_infra_cloud_auth::aws::encode_s3_key;
 use litellm_ports::provider::{DeleteOutcome, DeploymentView, ResolvedCredentials, UpstreamError};
 use url::Url;
 
@@ -74,13 +75,6 @@ pub(crate) fn uri(bucket: &str, object: &str) -> String {
     format!("s3://{bucket}/{object}")
 }
 
-fn encode_key(key: &str) -> String {
-    key.split('/')
-        .map(encode_segment)
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 /// The URL of an object (or, with an empty `key`, of the bucket): the virtual-hosted address of
 /// the region for an official Bedrock runtime endpoint, the path-style address on the base URL
 /// for an endpoint the platform overrode.
@@ -90,7 +84,7 @@ pub fn object_url(
     query: Option<&str>,
 ) -> Result<String, UpstreamError> {
     let bucket = bucket_of(d)?;
-    let encoded = encode_key(key);
+    let encoded = encode_s3_key(key);
     let official = d.base_url.host_str().and_then(region_of_host).is_some();
     let mut text = if official {
         let region = region_of(d, "").ok_or_else(|| misconfigured("bedrock_region_unresolved"))?;
