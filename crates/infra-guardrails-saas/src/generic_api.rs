@@ -366,7 +366,6 @@ fn tool_call_json(call: &ToolCall) -> Value {
 }
 
 fn names_any(name: &str, words: &[&str]) -> bool {
-    let name = name.replace('_', "-");
     words.iter().any(|word| name.contains(word))
 }
 
@@ -381,8 +380,8 @@ fn raw_header_allowed(name: &str, forwarded: &[String], identity: bool) -> bool 
         return false;
     }
     RAW_HEADER_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
         || forwarded
             .iter()
             .any(|pattern| match pattern.strip_suffix('*') {
@@ -403,7 +402,7 @@ fn request_headers(
         .iter()
         .map(|(name, value)| {
             let name = name.to_ascii_lowercase();
-            let shown = if raw_header_allowed(&name.replace('_', "-"), forwarded, identity) {
+            let shown = if raw_header_allowed(&name, forwarded, identity) {
                 value.as_str()
             } else {
                 PRESENT
