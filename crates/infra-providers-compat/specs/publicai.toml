@@ -1,5 +1,5 @@
 # PublicAI (plan P5 Task 26, batch C3). Evidence: reference litellm/llms/openai_like/providers.json and litellm/llms/publicai (pre-rewrite gateway), no vendor documentation was checked.
-# Reference renames max_completion_tokens to max_tokens. The reference also flattens a content list to a string, which the adapter does not apply (the validator refuses params.chat.content), so a list is forwarded as is (E-P5T26-2).
+# Reference renames max_completion_tokens to max_tokens. The reference also flattens a content list to a string, declared as content = "flatten_text" (E-P5E-2).
 schema_version = 1
 id = "publicai"
 display_name = "PublicAI"
@@ -32,6 +32,7 @@ supported = [
   "presence_penalty", "frequency_penalty",
 ]
 renames = { max_completion_tokens = "max_tokens" }
+content = "flatten_text"
 
 [usage]
 source = "upstream"

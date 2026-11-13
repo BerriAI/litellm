@@ -51,14 +51,14 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::bound::{Exposure, SpecCostBound};
-use crate::params::{self, ParamShape, ParamTarget};
+use crate::params::{self, ContentRefused, ParamShape, ParamTarget};
 use crate::quirks::{
     ChunkAction, CompatQuirks, QuirkCx, QuirkRegistry, UpstreamChunk, UpstreamRequest,
     UpstreamResponse,
 };
 use crate::spec::{
-    AuthKind, KEY_PLACEHOLDER, ModelListingKind, ProtocolsSpec, SpecProtocol, SpecService,
-    StreamFormat, StreamUsage, UsageSourceSpec, ValidatedSpec, model_of,
+    AuthKind, ContentMode, KEY_PLACEHOLDER, ModelListingKind, ProtocolsSpec, SpecProtocol,
+    SpecService, StreamFormat, StreamUsage, UsageSourceSpec, ValidatedSpec, model_of,
 };
 
 /// Largest successful non-streaming response body read.
@@ -262,6 +262,13 @@ impl CompatAdapter {
         let report = params::apply(spec, &model, &mut req, &d.row.params, &matrix, policy)
             .map_err(|_| refused(UpstreamErrorClass::BadRequest))?;
         req.gateway_fields(&spec.spec().protocols);
+        let mode = spec
+            .spec()
+            .params
+            .table(W::PROTOCOL)
+            .and_then(|table| table.content);
+        req.apply_content(mode)
+            .map_err(|_| refused(UpstreamErrorClass::BadRequest))?;
         let cx = QuirkCx {
             spec,
             protocol: W::PROTOCOL.protocol(),
@@ -1264,6 +1271,10 @@ trait Wire: ParamTarget + Send + 'static {
     fn streaming(&self) -> bool;
     /// Fields the gateway sets on every upstream call of the protocol (§8.4, §8.15).
     fn gateway_fields(&mut self, _protocols: &ProtocolsSpec) {}
+    /// Shapes message content by the spec's `content` mode (chat only).
+    fn apply_content(&mut self, _mode: Option<ContentMode>) -> Result<(), ContentRefused> {
+        Ok(())
+    }
     fn wrap_response(resp: Self::Resp) -> UpstreamResponse;
     fn unwrap_response(resp: UpstreamResponse) -> Option<Self::Resp>;
 
@@ -1328,6 +1339,9 @@ impl Wire for chat::Request {
     }
     fn streaming(&self) -> bool {
         self.stream == Some(true)
+    }
+    fn apply_content(&mut self, mode: Option<ContentMode>) -> Result<(), ContentRefused> {
+        params::apply_content(self, mode)
     }
     fn gateway_fields(&mut self, protocols: &ProtocolsSpec) {
         if self.streaming()

@@ -1,5 +1,5 @@
 # Streamlake (plan P5 Task 26, batch C3). Evidence: reference litellm/llms/openai_like/providers.json and litellm/llms/streamlake (pre-rewrite gateway), no vendor documentation was checked.
-# Reference renames max_tokens to max_completion_tokens. The reference also preserves cache_control, which the adapter does not apply (the validator refuses params.chat.content), so it is stripped (E-P5T26-2).
+# Reference renames max_tokens to max_completion_tokens. The reference also preserves cache_control, declared as content = "preserve_cache_control" (E-P5E-2).
 schema_version = 1
 id = "streamlake"
 display_name = "Streamlake"
@@ -32,6 +32,7 @@ supported = [
   "presence_penalty", "frequency_penalty",
 ]
 renames = { max_tokens = "max_completion_tokens" }
+content = "preserve_cache_control"
 
 [usage]
 source = "upstream"

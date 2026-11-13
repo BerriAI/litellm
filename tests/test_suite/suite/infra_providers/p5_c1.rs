@@ -281,9 +281,9 @@ async fn parameters_outside_the_declared_table_are_refused_before_anything_is_se
             "gradient_ai",
             json!({"tools": [{"type": "function", "function": {"name": "f"}}]}),
         ),
-        ("gradient_ai", json!({"k": 3})),
+        ("gradient_ai", json!({"not_declared": 3})),
         ("inception", json!({"n": 2})),
-        ("inception", json!({"diffusing": true})),
+        ("inception", json!({"not_declared": true})),
     ] {
         let (result, server) = send(id, extra.clone()).await;
         let error = result.unwrap_err();
@@ -498,5 +498,108 @@ fn a_responses_request_with_a_stored_reference_is_unboundable_while_server_tools
             &price(),
         );
         assert!(bound.is_err(), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn the_agent_and_diffusion_parameters_the_specs_declare_are_forwarded_as_sent() {
+    let (result, server) = send(
+        "gradient_ai",
+        json!({"k": 3, "retrieval_method": "rewrite", "provide_citations": true, "kb_filters": [{"x": 1}]}),
+    )
+    .await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(
+        (
+            &body["k"],
+            &body["retrieval_method"],
+            &body["provide_citations"],
+            &body["kb_filters"][0]["x"]
+        ),
+        (&json!(3), &json!("rewrite"), &json!(true), &json!(1))
+    );
+    let (result, server) = send("inception", json!({"diffusing": true, "realtime": false})).await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(
+        (&body["diffusing"], &body["realtime"]),
+        (&json!(true), &json!(false))
+    );
+}
+
+#[tokio::test]
+async fn a_declared_parameter_of_the_wrong_type_is_refused_before_anything_is_sent() {
+    for (id, extra) in [
+        ("gradient_ai", json!({"k": "three"})),
+        ("gradient_ai", json!({"provide_citations": "yes"})),
+        ("gradient_ai", json!({"kb_filters": {"x": 1}})),
+        ("inception", json!({"diffusing": "yes"})),
+    ] {
+        let (result, server) = send(id, extra.clone()).await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{id} {extra}"
+        );
+        assert!(server.requests().is_empty(), "{id} {extra}");
+    }
+}
+
+fn user_content(content: Value) -> Value {
+    json!({"messages": [{"role": "user", "content": content}]})
+}
+
+#[tokio::test]
+async fn publicai_flattens_a_text_list_and_refuses_a_part_that_is_not_text() {
+    let (result, server) = send(
+        "publicai",
+        user_content(json!([{"type": "text", "text": "ab"}, {"type": "text", "text": "cd"}])),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["messages"][0]["content"],
+        "abcd"
+    );
+    let (result, server) = send(
+        "publicai",
+        user_content(json!([
+            {"type": "text", "text": "a"},
+            {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+        ])),
+    )
+    .await;
+    let error = result.unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, false)
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn cache_control_reaches_the_upstream_only_where_the_spec_preserves_it() {
+    let marked = || {
+        user_content(json!([
+            {"type": "text", "text": "ab", "cache_control": {"type": "ephemeral"}}
+        ]))
+    };
+    let (result, server) = send("streamlake", marked()).await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["messages"][0]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    for id in ["poe", "publicai"] {
+        let (result, server) = send(id, marked()).await;
+        result.unwrap();
+        let part = &server.requests()[0].json()["messages"][0]["content"];
+        assert!(
+            part.is_string() || part[0].get("cache_control").is_none(),
+            "{id}"
+        );
+        assert!(part.to_string().contains("ab"), "{id}");
     }
 }

@@ -1,5 +1,5 @@
 # Gradient AI (plan P5 Task 25, batch C2). Evidence: reference litellm/llms/openai_like/providers.json and litellm/llms/gradient_ai (pre-rewrite gateway), no vendor documentation was checked.
-# The serverless endpoint serves /v1/chat/completions. An agent endpoint serves /api/v1/chat/completions under its own host, so a deployment for an agent declares base_url = <agent host>/api and the same appended path reaches it. The reference table also lists agent parameters (k, kb_filters, retrieval_method and others) that the spec validator does not know as parameter names, so they are refused until the known-name list is extended (E-P5T25-2).
+# The serverless endpoint serves /v1/chat/completions. An agent endpoint serves /api/v1/chat/completions under its own host, so a deployment for an agent declares base_url = <agent host>/api and the same appended path reaches it. The nine agent parameters of the reference table (k, kb_filters, retrieval_method and others) are declared as extra parameters with a type and no range, the types are not from vendor documentation (E-P5E-1).
 schema_version = 1
 id = "gradient_ai"
 display_name = "Gradient AI"
@@ -30,6 +30,33 @@ supported = [
   "max_tokens", "temperature", "top_p", "stop", "stream", "stream_options", "frequency_penalty", "presence_penalty",
 ]
 renames = { max_completion_tokens = "max_tokens" }
+
+[params.chat.extra.k]
+type = "integer"
+
+[params.chat.extra.kb_filters]
+type = "array"
+
+[params.chat.extra.filter_kb_content_by_query_metadata]
+type = "boolean"
+
+[params.chat.extra.instruction_override]
+type = "string"
+
+[params.chat.extra.include_functions_info]
+type = "boolean"
+
+[params.chat.extra.include_retrieval_info]
+type = "boolean"
+
+[params.chat.extra.include_guardrails_info]
+type = "boolean"
+
+[params.chat.extra.provide_citations]
+type = "boolean"
+
+[params.chat.extra.retrieval_method]
+type = "string"
 
 [usage]
 source = "upstream"

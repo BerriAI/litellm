@@ -663,21 +663,60 @@ pub struct Clamp {
     pub when: Option<ClampWhen>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// How a chat request's message content is shaped on the way out. Without a mode the content is
+/// forwarded as sent, less any `cache_control` marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CacheControlMode {
-    #[default]
-    Strip,
-    Preserve,
+pub enum ContentMode {
+    /// A content list of text parts becomes one string, a part of any other type is refused.
+    FlattenText,
+    /// `cache_control` markers are forwarded instead of removed.
+    PreserveCacheControl,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtraKind {
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Object,
+    Array,
+}
+
+/// A parameter the upstream documents that the request types do not name: forwarded as sent when
+/// its value has the declared type and lies within the declared range, refused otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ContentSpec {
-    #[serde(default)]
-    pub list_to_string: bool,
-    #[serde(default)]
-    pub cache_control: CacheControlMode,
+pub struct ExtraParam {
+    #[serde(rename = "type")]
+    pub kind: ExtraKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+}
+
+impl ExtraParam {
+    pub fn admits(&self, value: &serde_json::Value) -> bool {
+        let typed = match self.kind {
+            ExtraKind::String => value.is_string(),
+            ExtraKind::Integer => value.is_i64() || value.is_u64(),
+            ExtraKind::Number => value.is_number(),
+            ExtraKind::Boolean => value.is_boolean(),
+            ExtraKind::Object => value.is_object(),
+            ExtraKind::Array => value.is_array(),
+        };
+        let Some(number) = value.as_f64().filter(|_| typed) else {
+            return typed && self.min.is_none() && self.max.is_none();
+        };
+        self.min.is_none_or(|min| number >= min) && self.max.is_none_or(|max| number <= max)
+    }
+
+    pub fn numeric(&self) -> bool {
+        matches!(self.kind, ExtraKind::Integer | ExtraKind::Number)
+    }
 }
 
 /// Narrows or widens a protocol's support table for matching models.
@@ -710,7 +749,10 @@ pub struct ParamTable {
     #[serde(default)]
     pub fixed: BTreeMap<String, toml::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<ContentSpec>,
+    pub content: Option<ContentMode>,
+    /// Parameters beyond the request type that the upstream documents (not listed in `supported`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, ExtraParam>,
     #[serde(default)]
     pub model_rules: Vec<ParamRule>,
 }
@@ -1130,6 +1172,7 @@ impl ValidatedSpec {
             .iter()
             .chain(table.renames.keys())
             .chain(table.fixed.keys())
+            .chain(table.extra.keys())
             .cloned()
             .collect();
         let globs = self
@@ -1308,8 +1351,23 @@ pub enum SpecError {
     },
     #[error("params.{0} is set but the protocol is not declared")]
     ParamsWithoutProtocol(SpecProtocol),
-    #[error("params.{0}.content is not applied by the adapter")]
+    #[error("params.{0}.content is only applied to chat")]
     ContentUnsupported(SpecProtocol),
+    #[error("{protocol} extra parameter `{name}` is not a plain lowercase name")]
+    InvalidExtraParamName {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} extra parameter `{name}` is a field the request type already names")]
+    ExtraParamShadowsField {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} extra parameter `{name}` has a range that does not fit its type")]
+    InvalidExtraParamRange {
+        protocol: SpecProtocol,
+        name: String,
+    },
     #[error("{protocol} rename target `{name}` collides with another parameter")]
     RenameConflict {
         protocol: SpecProtocol,
