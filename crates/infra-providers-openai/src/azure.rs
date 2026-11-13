@@ -20,6 +20,7 @@ pub const DEFAULT_RESPONSES_API_VERSION: &str = "preview";
 const API_VERSION_PARAM: &str = "api-version";
 const VERSION_KEY: &str = "api_version";
 const RESPONSES_VERSION_KEY: &str = "responses_api_version";
+const MAX_LOGGED_VERSION_CHARS: usize = 64;
 
 /// What a URL addresses: a model deployment (chat, completions, embeddings) or the resource
 /// itself (Responses, model listing).
@@ -30,22 +31,30 @@ pub enum Target {
     Resource,
 }
 
-/// The client asked for an `api-version` the deployment does not list.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("api-version `{0}` is not allowed on this deployment")]
-pub struct ApiVersionRefused(pub String);
+/// The version a call uses, and the client's value when the deployment does not list it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiVersion {
+    pub used: String,
+    pub ignored: Option<String>,
+}
 
 /// The version a call uses: the deployment's own, or the client's when the deployment lists it
-/// in `client_api_versions`.
+/// in `client_api_versions`. A client value outside that list is not an error: the deployment's
+/// version is used and the client's value is kept for the trace.
 pub fn resolve_api_version(
     deployment: &str,
     requested: Option<&str>,
     allowed: &BTreeSet<String>,
-) -> Result<String, ApiVersionRefused> {
+) -> ApiVersion {
     match requested {
-        None => Ok(deployment.to_owned()),
-        Some(version) if allowed.contains(version) => Ok(version.to_owned()),
-        Some(version) => Err(ApiVersionRefused(version.to_owned())),
+        Some(version) if allowed.contains(version) => ApiVersion {
+            used: version.to_owned(),
+            ignored: None,
+        },
+        _ => ApiVersion {
+            used: deployment.to_owned(),
+            ignored: requested.map(str::to_owned),
+        },
     }
 }
 
@@ -88,8 +97,17 @@ pub(crate) fn base_url(
             configured(VERSION_KEY).unwrap_or(DEFAULT_API_VERSION)
         }
     };
-    let version = resolve_api_version(default, client_version, &params.client_api_versions)
-        .map_err(|_| refused(UpstreamErrorClass::BadRequest))?;
+    let ApiVersion {
+        used: version,
+        ignored,
+    } = resolve_api_version(default, client_version, &params.client_api_versions);
+    if let Some(requested) = ignored {
+        tracing::info!(
+            deployment = %d.row.id,
+            requested = ?requested.chars().take(MAX_LOGGED_VERSION_CHARS).collect::<String>(),
+            "azure_client_api_version_ignored"
+        );
+    }
     let root = d.base_url.path().trim_end_matches('/').to_owned();
     let path = match target {
         Target::Deployment => {
