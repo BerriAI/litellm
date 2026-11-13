@@ -570,6 +570,8 @@ impl Rig {
                 prompts_enabled: spec.prompts_enabled,
                 resources_enabled: spec.resources_enabled,
                 timeout: spec.timeout,
+                rpm: None,
+                max_concurrent_requests: None,
                 version: 1,
             });
         }

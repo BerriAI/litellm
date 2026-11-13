@@ -78,6 +78,8 @@ fn row(name: &str, tweak: impl FnOnce(&mut McpServerDef)) -> McpServerRow {
         prompts_enabled: true,
         resources_enabled: true,
         timeout: Duration::from_secs(5),
+        rpm: None,
+        max_concurrent_requests: None,
         version: 1,
     }
 }

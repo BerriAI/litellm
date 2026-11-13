@@ -10,8 +10,11 @@ use litellm_app::admin::tenancy::Tenancy;
 use litellm_app::license::LicenseHandle;
 use litellm_app::secrets::OrgSealer;
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementBasis, Slot, UsageOrigin};
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{
-    IdentityProviderId, InstanceId, McpServerId, McpToolsetId, OAuthClientId, OAuthGrantId, OrgId, TeamId, UserId,
+    CatalogVersionId, EventId, IdentityProviderId, InstanceId, McpServerId, McpToolId, McpToolsetId,
+    ModelGroupId, OAuthClientId, OAuthGrantId, OperationId, OrgId, RequestId, TeamId, UserId,
 };
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::permission::TriState;
@@ -19,14 +22,20 @@ use litellm_domain::mcp::price::PriceKey;
 use litellm_domain::mcp::server::{
     ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, UpstreamTransport, Visibility,
 };
+use litellm_domain::money::Money;
 use litellm_domain::oauth::client::{ClientKind, RegisteredClient};
 use litellm_domain::oauth::grant::{GrantKind, GrantRow, RefreshOutcome};
 use litellm_domain::oauth::scope::OAuthScope;
+use litellm_domain::resource::ResourceRef;
 use litellm_domain::sandbox::instance::InstanceState;
+use litellm_domain::usage::detail::UsageDetail;
+use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::jobs::PgJobLock;
 use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
-use litellm_infra_postgres::mcp::{HealthErrorClass, HealthStatus, McpRepo, McpRepoError};
+use litellm_infra_postgres::mcp::{
+    HealthErrorClass, HealthStatus, McpRepo, McpRepoError, McpUsageOutbox,
+};
 use litellm_infra_postgres::mcp_credentials::{
     PgSsoAssertions, PgUpstreamCredentials, PgUserVariables,
 };
@@ -43,7 +52,8 @@ use litellm_ports::config::{
 use litellm_ports::jobs::{JobLock, JobName};
 use litellm_ports::mcp::{
     NewUserCredential, PutOutcome, SsoAssertion, SsoAssertionStore, StoredSsoAssertion,
-    UpstreamCredentialStore, UserCredentialError, UserCredentialKind, UserVariableStore,
+    ToolUsageEmitter, ToolUsageError, UpstreamCredentialStore, UserCredentialError,
+    UserCredentialKind, UserVariableStore,
 };
 use litellm_ports::oauth::{GrantRecord, GrantRepo, OAuthClientRepo};
 use litellm_ports::sandbox::SandboxInstanceView;
@@ -55,6 +65,7 @@ use litellm_ports::tenancy::Actor;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
 use rand::RngCore;
+use rust_decimal::Decimal;
 use rand::rngs::OsRng;
 use sqlx::PgPool;
 use ulid::Ulid;
@@ -1313,6 +1324,132 @@ async fn sso_assertions_are_sealed_and_bound_to_user_and_identity_provider() {
         );
         assert!(store.delete(bob, idp).await.unwrap());
         assert!(!store.delete(bob, idp).await.unwrap());
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn snapshot_carries_the_server_rate_limits() {
+    bounded(async {
+        let e = env("mcp_server_rates").await;
+        let limited = e.server(None, "limited").await;
+        let open = e.server(None, "open").await;
+        sqlx::query!(
+            "UPDATE mcp_servers SET rpm = 120, max_concurrent_requests = 4 WHERE id = $1",
+            to_uuid(limited.ulid())
+        )
+        .execute(&e.pool)
+        .await
+        .unwrap();
+        let snapshot = e.source.load_full().await.unwrap();
+        let limits = |id: McpServerId| {
+            let row = snapshot
+                .global
+                .mcp
+                .servers
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap();
+            (row.rpm, row.max_concurrent_requests)
+        };
+        assert_eq!(limits(limited), (Some(120), Some(4)));
+        assert_eq!(limits(open), (None, None));
+        e.close().await;
+    })
+    .await;
+}
+
+fn tool_usage(org: OrgId, team: TeamId, cost: Money, resource: ResourceRef) -> UsageEvent {
+    UsageEvent {
+        event_id: EventId::new(Ulid::new()),
+        operation_id: OperationId::new(Ulid::new()),
+        request_id: RequestId::from_ulid(Ulid::new()),
+        attempt_index: 0,
+        part_index: 0,
+        slot: Slot::PRIMARY,
+        role: OperationRole::Primary,
+        origin: UsageOrigin::User,
+        parent_operation_id: None,
+        parent_request_id: None,
+        org,
+        team,
+        project: None,
+        key: None,
+        user: None,
+        end_user: None,
+        tags: Vec::new(),
+        resource,
+        charge: ChargePolicy::Billable,
+        settlement_basis: Some(SettlementBasis::ProvenZero),
+        price_version: PriceVersion {
+            catalog: CatalogVersionId::new(Ulid::new()),
+            overrides: OverridesRevision(0),
+        },
+        cost,
+        price_missing: false,
+        status: UsageEventStatus::Settled,
+        detail: UsageDetail::Tool {
+            mcp_server: McpServerId::new(Ulid::new()),
+            tool: McpToolId::new(Ulid::new()),
+            calls: 1,
+        },
+        session_id: None,
+        credential_source: None,
+        event_at: Timestamp::now(),
+        trace: None,
+        timeline: None,
+        error: None,
+        adjusts_event_id: None,
+    }
+}
+
+#[tokio::test]
+async fn unpriced_tool_usage_goes_to_the_outbox_once_and_priced_usage_is_refused() {
+    bounded(async {
+        let e = env("mcp_tool_usage_outbox").await;
+        let org = e.org("a").await;
+        let team = e.team(org, "t").await;
+        let outbox = McpUsageOutbox::new(&e.pools);
+        let tool = ResourceRef::McpTool(McpToolId::new(Ulid::new()));
+        let event = tool_usage(org, team, Money::ZERO, tool);
+        outbox.emit(&event).await.unwrap();
+        outbox.emit(&event).await.unwrap();
+        let rows = sqlx::query!(
+            "SELECT kind, org_id, team_id, metadata FROM event_outbox WHERE event_id = $1",
+            to_uuid(event.event_id.ulid())
+        )
+        .fetch_all(&e.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "the same event is written once");
+        assert_eq!(rows[0].kind, "usage");
+        assert_eq!(rows[0].org_id, Some(to_uuid(org.ulid())));
+        assert_eq!(rows[0].team_id, Some(to_uuid(team.ulid())));
+        let stored: UsageEvent = serde_json::from_value(rows[0].metadata.clone()).unwrap();
+        assert_eq!(stored, event);
+
+        let priced = tool_usage(org, team, Money::new(Decimal::new(25, 2)), tool);
+        let model = tool_usage(
+            org,
+            team,
+            Money::ZERO,
+            ResourceRef::ModelGroup(ModelGroupId::new(Ulid::new())),
+        );
+        for refused in [priced, model] {
+            assert_eq!(
+                outbox.emit(&refused).await.unwrap_err(),
+                ToolUsageError::NotAnUnpricedToolEvent
+            );
+            let written = sqlx::query_scalar!(
+                r#"SELECT count(*) AS "n!" FROM event_outbox WHERE event_id = $1"#,
+                to_uuid(refused.event_id.ulid())
+            )
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+            assert_eq!(written, 0);
+        }
         e.close().await;
     })
     .await;
