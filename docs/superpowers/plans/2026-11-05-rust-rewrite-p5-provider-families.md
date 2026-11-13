@@ -662,7 +662,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 #### Task 21a: bedrock 的 resp、img、imgedit、rerank、stt、rt
 
-**状态（rerank、img、imgedit、resp 已实现，E-P5T21-1 至 E-P5T21-3，已回写设计 §7.4.2，live 登记 §38；stt 与 rt 未实现，E-P5T21-4）**：与计划偏差：没有新建 `responses.rs` 的原生实现，resp 由第四个内置 spec `bedrock_responses.toml` 的共享引擎承载（只接受 Bedrock API key，SigV4 部署被拒绝），`responses.rs` 只合成基址并过主机检查；`images.rs` 只实现 `TEXT_IMAGE` 与 `INPAINTING`（遮罩用 `mask_prompt`），variations 拒绝；没有 `audio.rs` 与 `realtime.rs`（stt 无线格式，rt 需要事件流分块签名与全双工 HTTP/2，待裁定）。测试在 `bedrock/p5_s4a.rs`（`bedrock.rs` 的子模块，复用其 Fake 上游），`bedrock_guardrail_config_makes_the_bound_unboundable` 与 `bedrock_eventstream_frame_size_is_capped` 未写（前者属 chat，后者已被既有 bedrock 流测试覆盖）。
+**状态（rerank、img、imgedit、resp 已实现，E-P5T21-1 至 E-P5T21-3，已回写设计 §7.4.2，live 登记 §38；stt 与 rt 未实现，E-P5T21-4）**：与计划偏差：没有新建 `responses.rs` 的原生实现，resp 由第四个内置 spec `bedrock_responses.toml` 的共享引擎承载（只接受 Bedrock API key，SigV4 部署被拒绝），`responses.rs` 只合成基址并过主机检查；`images.rs` 只实现 `TEXT_IMAGE` 与 `INPAINTING`（遮罩用 `mask_prompt`），variations 拒绝；没有 `audio.rs` 与 `realtime.rs`（stt 无线格式，rt 需要事件流分块签名与全双工 HTTP/2，用户裁定 2026-11-13 拆为 Task 21d）。测试在 `bedrock/p5_s4a.rs`（`bedrock.rs` 的子模块，复用其 Fake 上游），`bedrock_guardrail_config_makes_the_bound_unboundable` 与 `bedrock_eventstream_frame_size_is_capped` 未写（前者属 chat，后者已被既有 bedrock 流测试覆盖）。
 
 **Files:** Create `crates/infra-providers-aws/src/{responses.rs, images.rs, rerank.rs, audio.rs, realtime.rs}`；Modify `lib.rs`；Test `p5_s4a.rs`。
 - [ ] **Step 1: 核对并写失败测试**：BT-N 通用用例（`s4a`），另加 `bedrock_requests_are_signed_for_the_declared_service_name_and_region`、`bedrock_host_is_derived_from_a_validated_region_only`（SSRF，非法 region 失败）、`bedrock_guardrail_config_makes_the_bound_unboundable`、`bedrock_rerank_bills_declared_units`、`bedrock_realtime_turn_usage_is_read_from_the_declared_event`、`bedrock_eventstream_frame_size_is_capped`。live：`e2e::p5_s4a_live::*`（T2）。
@@ -677,6 +677,29 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 - [ ] **Step 1: 核对并写失败测试**：BT-N 通用用例（`s4b`），另加 `bedrock_batch_and_files_use_the_declared_s3_locations_through_url_policy`、`bedrock_vector_store_names_are_validated_before_use`。live：`e2e::p5_s4b_live::*`（T2）。
 - [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现与注册。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_s4b`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(bedrock): add batches, files and vector stores`。
+
+#### Task 21d: bedrock 的 stt 与 rt（新任务，用户裁定 2026-11-13，未开始）
+
+从 Task 21a 拆出。开工前必须先关闭下列证据问题，按此顺序，未关闭不得实现：
+1. stt 的线格式：Bedrock 没有 OpenAI 形的转写端点，需要确认是 Amazon Transcribe 的流式或批式接口还是别的服务，请求与响应字段，计费单位（秒）与用量字段，鉴权与签名服务名。
+2. rt 的事件翻译：Nova Sonic 或同类的双向流事件到网关 realtime 事件的映射表，哪些事件有损，session 配置如何翻译。
+3. rt 的用量字段：用量在哪个事件里给出，是否按 turn 累计，音频与文本 token 如何分开，缺失时按 Estimated 在准入上界结算。
+4. 事件流的 payload 分块签名（SigV4 流式分块）与全双工 HTTP/2 的传输要求，以及 infra-http 是否已支持，不支持时的变更范围。
+
+**Files:** Create `crates/infra-providers-aws/src/{audio.rs, realtime.rs}`；Modify `lib.rs`；Test `bedrock/p5_s4a.rs`。
+- [ ] **Step 1: 关闭上述 4 个证据问题并写入设计 §7.4.2 与 live 登记。**
+- [ ] **Step 2: 核对并写失败测试**：`bedrock_realtime_turn_usage_is_read_from_the_declared_event`、stt 的计价用例（单位由第 1 条证据定）。live：`e2e::p5_s4a_live::*`（T2）。
+- [ ] **Step 3: CP 红灯，实现与注册，过滤测试 `cargo test --profile release-fast --test test_suite p5_s4a`。**
+- [ ] **Step 4: 提交** `feat(bedrock): add transcription and realtime`。
+
+#### Task 44a: 私有发送助手并入 core 的 Sender（新任务，用户授权 2026-11-13，排在 P5 全部批次稳定之后，未开始）
+
+anthropic、google、ollama、aws 四个 crate 各有一份私有的请求发送助手，统一到 `infra-providers-core` 的 `Sender`，并在同一任务里删除旧的四份副本，不留并存版本。
+- 回归要求（行为保持）：改动前先跑一次四个 provider crate 的全部测试并记录通过清单，改动后同一清单必须全部通过且结果相同（状态码、重试提示、`sent` 标志、超时与取消行为不变），不新增也不删除用例来迁就改动。
+- [ ] **Step 1: 记录改动前的 provider 全量测试结果。**
+- [ ] **Step 2: 迁移四个 crate 到 `Sender`，删除旧副本，`cargo check` 通过。**
+- [ ] **Step 3: 一次完整验证，与 Step 1 逐项对比。**
+- [ ] **Step 4: 提交** `refactor(providers): send through the shared core sender`。
 
 ### Task 22: S5 vertex_ai 与 gemini 的剩余端点（拆为 22a、22b、22c）
 
@@ -760,7 +783,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 ### Task 26: C3 chat 单协议批三（11 个）
 
-**状态（已实现，E-P5T26-1、E-P5T26-2，已回写设计 §7.4.2，live 登记 §48）**：与计划偏差：测试并入 `infra_providers/p5_c1.rs`，`scx_ai_temperature_is_clamped_to_the_spec_declared_bound`、`veniceai_resolves_to_the_venice_spec`（以别名断言表达）已写，`streamlake_cap_param_is_max_completion_tokens` 并入全批的"上限以 spec 声明的名字发送"用例，`publicai_list_content_is_flattened_to_a_string` 与 `streamlake_cache_control_is_preserved` 未实现（引擎不应用 `params.chat.content`，待用户裁定）。没有官方文档核对，见 E-P5T26-2。
+**状态（已实现，E-P5T26-1、E-P5T26-2，已回写设计 §7.4.2，live 登记 §48）**：与计划偏差：测试并入 `infra_providers/p5_c1.rs`，`scx_ai_temperature_is_clamped_to_the_spec_declared_bound`、`veniceai_resolves_to_the_venice_spec`（以别名断言表达）已写，`streamlake_cap_param_is_max_completion_tokens` 并入全批的"上限以 spec 声明的名字发送"用例，`publicai_list_content_is_flattened_to_a_string` 与 `streamlake_cache_control_is_preserved` 已由 E-P5E-2 实现（用户裁定 2026-11-13，用例为 p5_c1 的 `publicai_flattens_a_text_list_and_refuses_a_part_that_is_not_text` 与 `cache_control_reaches_the_upstream_only_where_the_spec_preserves_it`）。没有官方文档核对，见 E-P5T26-2。
 
 批内：maritalk、morph、poe、publicai、reka、scx-ai、streamlake、synthetic、venice、veniceai（别名 venice）、xiaomi_mimo。差异：maritalk 基址 `chat.maritaca.ai/api`（走 openai_like），publicai 的 `convert_content_list_to_string`，scx-ai 的 `temperature_max = 1.99` 钳制，streamlake 的 `max_tokens` 改名为 `max_completion_tokens` 与 `preserve_cache_control`。
 
@@ -781,6 +804,10 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 - [ ] **Step 3: 写 spec，注册，台账更新。**
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_c4 infra_postgres::catalog`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(compat): add the c4 config-only multi-protocol providers`。
+
+#### 引擎增量 E-P5E-1 与 E-P5E-2（用户裁定 2026-11-13，已实现）
+
+E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只放行已声明的，gradient_ai 的 9 个 agent 参数与 inception 的 4 个自有参数已转发。E-P5E-2：`params.chat.content` 只有 `flatten_text` 与 `preserve_cache_control` 两个值，publicai 与 streamlake 已应用，默认剥离 `cache_control`。设计 §7.4.2 已回写，live 登记 §48 与 §50。用例在 `infra_providers/spec.rs`（声明被转发、未声明仍被拒绝、类型与范围外被拒绝、部署可移除、声明校验、内容模式）与 `p5_c1.rs`（四份内置 spec 的端到端）。
 
 ### Task 28: C5 chat 加 text completion 批（12 个）
 

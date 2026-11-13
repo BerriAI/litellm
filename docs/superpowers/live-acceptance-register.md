@@ -703,7 +703,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 
 | 用例 | 变量 | 说明 |
 |---|---|---|
-| c2 chat（12 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达，每家的错误状态码（实现 `proven_zero` 为空），流式 `usage` 是否出现（实现按估算），`max_tokens` 是否被接受，输出上限是否被强制（实现按不可界定），datarobot 的 `/api/v2/genai/llmgw/chat/completions` 与专用部署路径，gradient_ai 的 serverless 与 agent 两种路径，inception 与 gradient_ai 被拒绝的自有参数（等引擎裁定），helicone 与 github 的基址形状 |
+| c2 chat（12 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达，每家的错误状态码（实现 `proven_zero` 为空），流式 `usage` 是否出现（实现按估算），`max_tokens` 是否被接受，输出上限是否被强制（实现按不可界定），datarobot 的 `/api/v2/genai/llmgw/chat/completions` 与专用部署路径，gradient_ai 的 serverless 与 agent 两种路径，inception 与 gradient_ai 的自有参数（已按 E-P5E-1 声明类型，见 §50），helicone 与 github 的基址形状 |
 
 ## 48. P5 Task 26 登记（批 C3 的 10 份纯配置 spec，E-P5T26-1、E-P5T26-2）
 
@@ -711,7 +711,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 
 | 用例 | 变量 | 说明 |
 |---|---|---|
-| c3 chat（10 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达（maritalk 的 `chat.maritaca.ai/api` 只来自计划），每家的错误状态码（实现 `proven_zero` 为空），流式 `usage`（实现按估算），输出上限是否被强制（实现按不可界定）。publicai 的内容列表打平与 streamlake 的 cache_control 保留（未实现，等引擎裁定），scx-ai 温度上限 1.99 是否仍是上游的限制，streamlake 的 `max_completion_tokens` 是否被接受 |
+| c3 chat（10 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达（maritalk 的 `chat.maritaca.ai/api` 只来自计划），每家的错误状态码（实现 `proven_zero` 为空），流式 `usage`（实现按估算），输出上限是否被强制（实现按不可界定）。publicai 的内容列表打平与 streamlake 的 cache_control 保留（已实现，E-P5E-2，见 §50），scx-ai 温度上限 1.99 是否仍是上游的限制，streamlake 的 `max_completion_tokens` 是否被接受 |
 
 ## 49. P5 Task 27 登记（批 C4 的 13 份多协议纯配置 spec，E-P5T27-1、E-P5T27-2）
 
@@ -720,3 +720,15 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | c4 chat、responses、messages（13 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达，responses 与 messages 的路径是否在基址之后追加，messages 端点是否用 Bearer 而不是 `x-api-key`，每家的错误状态码（实现 `proven_zero` 为空），流式 `usage`（实现按估算），输出上限是否被强制（实现按不可界定），responses 在 `store: false` 下是否仍接受 `previous_response_id`，各家 responses 与 messages 的参数表是否比实现声明的窄 |
+
+## 50. P5 引擎增量登记（声明式额外参数与内容模式，E-P5E-1、E-P5E-2）
+
+下列类型与行为取自参数名与改写前网关的实现（2026-11-13，未核对厂商文档，未录制）。缺凭证时 skip，验收行保持"实现中"。类型声明错误时合法值会被拒绝（失败关闭），所以这些都需要 live 确认。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| gradient_ai agent 参数 | `LITELLM_TEST_GRADIENT_AI_*` | `k` 是否为整数及其取值范围，`kb_filters` 是否为数组，`retrieval_method` 与 `instruction_override` 是否为字符串，`include_functions_info`、`include_retrieval_info`、`include_guardrails_info`、`provide_citations`、`filter_kb_content_by_query_metadata` 是否为布尔，agent 端点是否真的接受这些字段 |
+| inception 自有参数 | `LITELLM_TEST_INCEPTION_*` | `diffusing`、`realtime`、`reasoning_summary`、`reasoning_summary_wait` 是否都是布尔（`reasoning_summary_wait` 可能是数值） |
+| publicai 内容打平 | `LITELLM_TEST_PUBLICAI_*` | 上游是否拒绝 content 列表，打平后文本是否需要分隔符（实现无分隔符拼接，与参考实现一致） |
+| streamlake cache_control | `LITELLM_TEST_STREAMLAKE_*` | 上游是否接受并使用 `cache_control` 标记 |
+| 默认剥离 cache_control | 全部 chat spec | 默认剥离是本次引入的行为，需要确认没有 compat 家族的上游依赖被转发的 `cache_control` |
