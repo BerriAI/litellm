@@ -3416,17 +3416,24 @@ dependencies = [
  "aws-sigv4",
  "azure_core",
  "azure_identity",
+ "base64 0.22.1",
  "bytes",
  "gcp_auth",
  "http",
  "jiff",
+ "litellm-infra-http",
+ "litellm-ports",
  "litellm-util",
  "moka",
+ "p256 0.13.2",
+ "rsa 0.9.10",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3439,6 +3446,7 @@ dependencies = [
  "hex",
  "hickory-resolver",
  "http",
+ "http-body",
  "ipnet",
  "litellm-domain",
  "litellm-ports",
@@ -3455,6 +3463,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "tokio-util",
  "tracing",
  "url",
 ]
@@ -3574,6 +3583,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "http",
+ "jiff",
  "litellm-domain",
  "litellm-infra-http",
  "litellm-infra-providers-core",
@@ -3603,6 +3613,7 @@ dependencies = [
  "litellm-ports",
  "litellm-protocol",
  "litellm-util",
+ "phf",
  "serde",
  "serde_json",
  "tracing",
@@ -3642,6 +3653,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "toml",
  "tracing",
  "url",
 ]
@@ -3650,6 +3662,7 @@ dependencies = [
 name = "litellm-infra-providers-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "globset",
@@ -3661,6 +3674,7 @@ dependencies = [
  "litellm-protocol",
  "litellm-util",
  "phf",
+ "rust_decimal",
  "serde",
  "serde_json",
  "sha2 0.10.9",

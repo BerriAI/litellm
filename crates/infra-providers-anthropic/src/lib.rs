@@ -8,8 +8,10 @@
 //! sent. Every request goes through `Transport` (§8.14). Thinking signatures and cache control
 //! pass through byte for byte; the pipeline wraps and unwraps their provenance (§8.15).
 
+mod batches;
 mod chat;
 mod count_tokens;
+mod files;
 mod messages;
 mod skills;
 

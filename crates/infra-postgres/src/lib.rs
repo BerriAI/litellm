@@ -39,5 +39,6 @@ pub mod schema;
 pub mod scim;
 pub mod seed;
 pub mod snapshot;
+pub mod spec_attestations;
 pub mod team_deks;
 pub mod tenancy;

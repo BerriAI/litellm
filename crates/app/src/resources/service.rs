@@ -27,7 +27,8 @@ use serde_json::Value;
 
 use super::{
     BindingDeleter, BindingSealer, BindingTarget, Deleters, ResolvedBinding, ResolvedRef,
-    ResourceEndpoint, ResourceRefSet, ResourcesConfig, binding_aad, seal_error, store_error,
+    ResourceEndpoint, ResourceRefSet, ResourcesConfig, batch_input_aad, binding_aad, seal_error,
+    store_error,
 };
 use crate::auth::Principal;
 use crate::config::SnapshotHandle;
@@ -695,6 +696,43 @@ impl ManagedResourceService {
         let text = String::from_utf8(plain.to_vec())
             .map_err(|_| AppError::Internal("a resource reference is not text"))?;
         Ok(ProviderResourceRef::new(text))
+    }
+
+    /// Keeps the lines of the batch input file `file`, sealed under its team's data key.
+    pub(crate) async fn put_batch_input(
+        &self,
+        file: &ResourceRow,
+        lines: &[u8],
+    ) -> Result<(), AppError> {
+        let sealed = self
+            .sealer
+            .seal(file.owner.team, &batch_input_aad(&file.id), lines)
+            .await
+            .map_err(seal_error)?;
+        self.repo
+            .put_batch_input(&file.id, SealedBytes::new(sealed))
+            .await
+            .map_err(store_error)
+    }
+
+    /// The lines kept for the batch input file `file`; `NotFound` when none are kept.
+    pub(crate) async fn batch_input(&self, file: &ResourceRow) -> Result<Vec<u8>, AppError> {
+        let sealed = self
+            .repo
+            .batch_input_of(&file.id)
+            .await
+            .map_err(store_error)?
+            .ok_or(AppError::NotFound)?;
+        let mut plain = self
+            .sealer
+            .open(
+                file.owner.team,
+                &batch_input_aad(&file.id),
+                sealed.as_slice(),
+            )
+            .await
+            .map_err(seal_error)?;
+        Ok(std::mem::take(&mut *plain))
     }
 
     async fn seal_ref(

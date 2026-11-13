@@ -13,10 +13,11 @@ use url::Url;
 
 use crate::params::ParamShape;
 use crate::quirks::QuirkRegistry;
+use crate::services::ServiceRegistry;
 use crate::spec::{
-    AuthKind, Family, InputSource, KnownIds, MESSAGES_CAP, ParamTable, ProviderSpec, RuleOverlap,
-    SCHEMA_VERSION, SpecError, SpecProtocol, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec,
-    spec_hash,
+    AuthKind, Family, InputSource, JobEnd, KnownIds, MESSAGES_CAP, ModelListingKind, ParamTable,
+    ProviderSpec, RuleOverlap, SCHEMA_VERSION, ServiceSpec, ServiceUnits, SpecError, SpecProtocol,
+    SpecService, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec, spec_hash,
 };
 
 /// The built-in local-class specs that may reach a private network (§7.4.2, §8.14).
@@ -68,6 +69,8 @@ pub fn validate(
     let tokenizer = cost_bound(&spec, tokenizers, &mut errors);
     hooks(&spec, quirks, &mut errors);
     let rules = model_rules(&spec, &mut errors);
+    services(&spec, &mut errors);
+    model_listing(&spec, &mut errors);
     let canonical = spec.canonical_toml();
     match (base_url, rules, canonical) {
         (Some(base_url), Some(rules), Ok(canonical)) if errors.is_empty() => Ok(ValidatedSpec {
@@ -85,6 +88,148 @@ pub fn validate(
             Err(errors)
         }
     }
+}
+
+/// `validate` for a spec appended at runtime (§7.4.6): its trust is `unverified` or `attested`
+/// and its family `compat_config`, and it may not take a built-in id or alias (`known` holds
+/// them). An `unverified` spec is returned as `unattested` does, since what it declares about its
+/// output cap is a claim nobody has checked.
+pub fn validate_appended(
+    spec: ProviderSpec,
+    known: &KnownIds,
+    tokenizers: &[&'static str],
+    quirks: &QuirkRegistry,
+) -> Result<ValidatedSpec, Vec<SpecError>> {
+    let mut errors = Vec::new();
+    if spec.trust == Trust::Builtin {
+        errors.push(SpecError::AppendedTrustBuiltin);
+    }
+    if spec.family != Family::CompatConfig {
+        errors.push(SpecError::AppendedHook);
+    }
+    match validate(spec, known, tokenizers, quirks) {
+        Ok(valid) if errors.is_empty() && valid.spec().trust == Trust::Unverified => {
+            Ok(valid.unattested())
+        }
+        Ok(valid) if errors.is_empty() => Ok(valid),
+        Ok(_) => Err(errors),
+        Err(found) => {
+            errors.extend(found);
+            Err(errors)
+        }
+    }
+}
+
+fn model_listing(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
+    let listing = &spec.model_listing;
+    if listing.remote_model_info && listing.kind != ModelListingKind::OpenaiModels {
+        errors.push(SpecError::RemoteModelInfoWithoutListing);
+    }
+}
+
+/// The declared services: each resolves a path or is native, is metered in a unit its service can
+/// report, streams only where the upstream can, and names a native implementation only if built in.
+fn services(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
+    for (&service, declared) in &spec.services {
+        if declared.native.is_none() && service.path(&spec.endpoint.paths).is_none() {
+            errors.push(SpecError::ServiceWithoutPath(service));
+        }
+        if !service.units().contains(&declared.units) {
+            errors.push(SpecError::ServiceUnitsNotMetered {
+                service,
+                units: declared.units,
+            });
+        }
+        match declared.chunk_tokens {
+            Some(_)
+                if service != SpecService::Rerank
+                    || declared.units != ServiceUnits::SearchUnits =>
+            {
+                errors.push(SpecError::ServiceChunkTokensMisplaced(service));
+            }
+            Some(0) => errors.push(SpecError::ServiceChunkTokensZero(service)),
+            _ => {}
+        }
+        service_resource_fields(service, declared, errors);
+        if declared.stream && !service.streamable() {
+            errors.push(SpecError::ServiceNotStreamable(service));
+        }
+        if declared.native.is_some() && spec.trust != Trust::Builtin {
+            errors.push(SpecError::ServiceNativeUntrusted(service));
+        }
+    }
+}
+
+const CONTENT_ID: &str = "{id}";
+
+fn content_path_is_valid(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    segments
+        .iter()
+        .filter(|segment| **segment == CONTENT_ID)
+        .count()
+        == 1
+        && segments.iter().all(|segment| {
+            *segment == CONTENT_ID
+                || (!segment.is_empty()
+                    && !matches!(*segment, "." | "..")
+                    && !segment.contains(['{', '}', '?', '#', '%', '\\']))
+        })
+}
+
+fn service_resource_fields(
+    service: SpecService,
+    declared: &ServiceSpec,
+    errors: &mut Vec<SpecError>,
+) {
+    let completes = declared
+        .status_map
+        .values()
+        .any(|end| *end == JobEnd::Completed);
+    match service {
+        SpecService::VideoCreate | SpecService::Batches if !completes => {
+            errors.push(SpecError::ServiceStatusMapWithoutCompleted);
+        }
+        SpecService::VideoCreate | SpecService::Batches => {}
+        _ if !declared.status_map.is_empty() => {
+            errors.push(SpecError::ServiceStatusMapMisplaced(service));
+        }
+        _ => {}
+    }
+    match &declared.content_path {
+        Some(_) if !matches!(service, SpecService::Files | SpecService::VideoCreate) => {
+            errors.push(SpecError::ServiceContentPathMisplaced(service));
+        }
+        Some(path) if !content_path_is_valid(path) => {
+            errors.push(SpecError::ServiceContentPathInvalid(service));
+        }
+        _ => {}
+    }
+}
+
+/// The native implementations `spec` names against `registry`: each must be registered and serve
+/// the service it is declared for.
+pub fn validate_services(spec: &ProviderSpec, registry: &ServiceRegistry) -> Vec<SpecError> {
+    spec.services
+        .iter()
+        .filter_map(|(&service, declared)| declared.native.as_ref().map(|native| (service, native)))
+        .filter_map(|(service, native)| match registry.get(native.as_str()) {
+            None => Some(SpecError::ServiceNativeUnregistered {
+                service,
+                native: native.clone(),
+            }),
+            Some(implementation) if implementation.service() != service => {
+                Some(SpecError::ServiceNativeMismatch {
+                    service,
+                    native: native.clone(),
+                })
+            }
+            Some(_) => None,
+        })
+        .collect()
 }
 
 fn valid_id(id: &str) -> bool {

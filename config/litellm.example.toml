@@ -396,3 +396,15 @@ total_timeout = "1h"
 # (see infra-tokenizer HF_TOKENIZERS for the names and SHA-256 pins). A file that is missing or
 # does not match its pin is logged at ERROR and that tokenizer is not served.
 # dir = "/var/lib/litellm/tokenizers"
+
+[providers]
+# Refresh, every 300 seconds on each serving instance, the model lists of the deployments whose
+# provider spec declares `[model_listing] remote_model_info = true`. The lists stay in memory.
+# model_info_refresh = true
+
+[oauth]
+# Renew, on the elected leader once a minute, the access tokens of provider OAuth credentials
+# (device flow). Only the leader ever uses a refresh token.
+# refresh = true
+# Where a GitHub token is exchanged for a Copilot token (GitHub.com when unset).
+# copilot_token_url = "https://api.github.com/copilot_internal/v2/token"

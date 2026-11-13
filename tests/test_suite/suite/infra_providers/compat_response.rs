@@ -82,6 +82,7 @@ fn adapter(id: &str) -> CompatAdapter {
         prices: Arc::new(NoPrices),
         clock: Arc::new(FixedClock),
         estimate_margin_permille: 100,
+        ids: Arc::new(litellm_app::UlidGen),
     };
     CompatAdapter::new(deps, Arc::clone(specs().get(id).unwrap())).unwrap()
 }
@@ -1193,6 +1194,7 @@ fn probe_adapter(extras: &str) -> CompatAdapter {
         prices: Arc::new(NoPrices),
         clock: Arc::new(FixedClock),
         estimate_margin_permille: 100,
+        ids: Arc::new(litellm_app::UlidGen),
     };
     CompatAdapter::new(deps, Arc::new(spec)).unwrap()
 }

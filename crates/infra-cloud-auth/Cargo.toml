@@ -24,5 +24,12 @@ thiserror.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 moka.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, features = ["oid"] }
 litellm-util.workspace = true
+litellm-infra-http.workspace = true
+base64.workspace = true
+p256.workspace = true
+rsa.workspace = true
+litellm-ports.workspace = true
+serde.workspace = true
+url.workspace = true

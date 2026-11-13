@@ -15,10 +15,16 @@
 pub mod aws;
 pub mod azure;
 pub mod cache;
+pub mod client_credentials;
+pub mod device_flow;
 mod error;
 pub mod gcp;
+pub mod gdch;
+pub mod ibm_iam;
 pub mod identity;
+pub mod oci;
 pub mod rds;
+pub mod token_http;
 
 pub use error::CloudAuthError;
 pub use identity::CloudIdentities;

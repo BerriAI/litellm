@@ -91,6 +91,7 @@ fn deps(quirks: &'static QuirkRegistry) -> CompatDeps {
         prices: Arc::new(RealCatalog),
         clock: Arc::new(FixedClock),
         estimate_margin_permille: 100,
+        ids: Arc::new(litellm_app::UlidGen),
     }
 }
 

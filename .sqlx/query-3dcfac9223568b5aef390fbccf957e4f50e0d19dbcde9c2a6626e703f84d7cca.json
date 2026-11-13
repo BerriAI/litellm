@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT spec_id, spec_hash FROM provider_spec_attestations WHERE breach_flagged_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "spec_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "spec_hash",
+        "type_info": "Bytea"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "3dcfac9223568b5aef390fbccf957e4f50e0d19dbcde9c2a6626e703f84d7cca"
+}

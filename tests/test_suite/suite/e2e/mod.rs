@@ -12,5 +12,8 @@ mod p4_passthrough_ws_live;
 mod p4_realtime_live;
 mod p4_responses_live;
 mod p4_sdk_live;
+mod p5_device_live;
+mod p5_oci_live;
+mod p5_token_live;
 mod record_plan;
 pub(crate) mod recorded;

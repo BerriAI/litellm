@@ -12,8 +12,8 @@ use litellm_domain::ids::ModelGroupId;
 use litellm_domain::money::Quantity;
 use litellm_domain::router::commit::EventKind;
 use litellm_domain::usage::detail::EndpointFamily;
-use litellm_domain::usage::{ImageQuality, ImageSize, ServiceUnit, Usage, UsageSource};
-use litellm_ports::media::{MediaBody, Staged};
+use litellm_domain::usage::{Usage, UsageSource};
+use litellm_ports::media::{MediaBody, Staged, image_unit};
 use litellm_ports::provider::{
     Call, CallResult, FrozenBody, ImageStreamEvent, Outcome, Protocol, ProviderPorts,
 };
@@ -38,8 +38,6 @@ const MAX_PARTIAL_IMAGES: u32 = 3;
 
 /// The model that serves the variations endpoint when the request names none.
 pub const DEFAULT_VARIATION_MODEL: &str = "dall-e-2";
-
-const AUTO: &str = "auto";
 
 /// Fields whose text the upstream only reads.
 const PROSE: [&str; 3] = ["prompt", "user", "safety_identifier"];
@@ -146,20 +144,10 @@ fn webp(data: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-fn tier_labels(size: Option<&str>, quality: Option<&str>) -> ServiceUnit {
-    fn label(value: Option<&str>) -> &str {
-        value.filter(|value| !value.is_empty()).unwrap_or(AUTO)
-    }
-    ServiceUnit::ImageCount {
-        size: ImageSize::new(label(size)),
-        quality: ImageQuality::new(label(quality)),
-    }
-}
-
 /// `images` images of the tier the request named, as a usage the gateway estimated itself.
 fn counted(images: u64, size: Option<&str>, quality: Option<&str>) -> Usage {
     Usage {
-        service: [(tier_labels(size, quality), Quantity::from_u64(images))]
+        service: [(image_unit(size, quality), Quantity::from_u64(images))]
             .into_iter()
             .collect(),
         usage_source: UsageSource::Estimated,
