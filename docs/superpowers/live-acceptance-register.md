@@ -704,3 +704,11 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | c2 chat（12 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达，每家的错误状态码（实现 `proven_zero` 为空），流式 `usage` 是否出现（实现按估算），`max_tokens` 是否被接受，输出上限是否被强制（实现按不可界定），datarobot 的 `/api/v2/genai/llmgw/chat/completions` 与专用部署路径，gradient_ai 的 serverless 与 agent 两种路径，inception 与 gradient_ai 被拒绝的自有参数（等引擎裁定），helicone 与 github 的基址形状 |
+
+## 48. P5 Task 26 登记（批 C3 的 10 份纯配置 spec，E-P5T26-1、E-P5T26-2）
+
+下列事实只取自改写前网关的配置与计划（2026-11-13，未核对厂商文档，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| c3 chat（10 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达（maritalk 的 `chat.maritaca.ai/api` 只来自计划），每家的错误状态码（实现 `proven_zero` 为空），流式 `usage`（实现按估算），输出上限是否被强制（实现按不可界定）。publicai 的内容列表打平与 streamlake 的 cache_control 保留（未实现，等引擎裁定），scx-ai 温度上限 1.99 是否仍是上游的限制，streamlake 的 `max_completion_tokens` 是否被接受 |
