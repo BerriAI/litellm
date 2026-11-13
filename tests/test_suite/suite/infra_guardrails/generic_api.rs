@@ -713,6 +713,30 @@ async fn static_headers_cannot_carry_credentials_or_replace_ours() {
     assert_eq!(h.vendor.requests()[0].headers["x-tenant"], "blue");
 }
 
+#[tokio::test]
+async fn a_driver_that_needs_its_key_never_calls_the_vendor_without_it() {
+    let h = Harness::start().await;
+    let case = deepkeep_case(&h.base());
+    let without = resolved(case.id, case.config.clone(), &[]);
+    let verdict = run(
+        &h,
+        case.driver.as_ref(),
+        &without,
+        Mode::PreCall,
+        &plain_input(&["a"]),
+    )
+    .await;
+    assert_eq!(verdict, Err(DriverFailure::Error));
+    assert!(h.vendor.requests().is_empty());
+
+    let optional = generic_cfg(&h, json!({}), &[]);
+    let driver = GenericGuardrailApiDriver::new();
+    run(&h, &driver, &optional, Mode::PreCall, &plain_input(&["a"]))
+        .await
+        .unwrap();
+    assert!(h.vendor.requests()[0].headers.get("x-api-key").is_none());
+}
+
 struct Case {
     id: &'static str,
     driver: Arc<dyn GuardrailDriver>,
