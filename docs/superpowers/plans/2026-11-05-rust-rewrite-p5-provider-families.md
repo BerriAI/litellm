@@ -748,6 +748,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 ### Task 25: C2 chat 单协议批二（12 个）
 
+**状态（已实现，E-P5T25-1、E-P5T25-2，已回写设计 §7.4.2，live 登记 §47）**：与计划偏差：测试并入 `infra_providers/p5_c1.rs`（C1 与 C2 共用同一组用例，路径用例按 spec 声明的 chat 路径断言），`datarobot_and_gradient_ai_base_path_is_appended_not_replaced` 以声明的基址加路径的断言表达，`inception_params_table_drops_unsupported_params_per_policy` 以 reject 策略的断言表达。没有官方文档核对，见 E-P5T25-2。
+
 批内：darkbloom、datarobot、empower、galadriel、github、gmi、gradient_ai、helicone、inception、kyma、libertai、llamagate。差异：datarobot 与 gradient_ai"基址补路径"，inception 的参数表，libertai、llamagate、darkbloom 的 `max_completion_tokens` 改名。
 
 - [ ] **Step 1: 核对并写失败测试**：BT-S 通用用例（`c2`），另加 `datarobot_and_gradient_ai_base_path_is_appended_not_replaced`（`FaultProxy` 捕获 URL，改坏版本：覆盖 base_url 路径必须失败）、`inception_params_table_drops_unsupported_params_per_policy`。
