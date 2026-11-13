@@ -34,6 +34,7 @@ use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::seed::{SeedError, SeedImporter};
 use litellm_app::config::{ConfigSnapshotSource, ReloadError, Reloader, SnapshotHandle};
 use litellm_app::end_users::EndUserCache;
+use litellm_app::guardrails::binder::NoGuardrails;
 use litellm_app::inference::models::Models;
 use litellm_app::inference::{
     BoundedCache, CredentialResolver, NoAttached, PipelineServices, PlatformCapabilities,
@@ -61,7 +62,6 @@ use litellm_app::router::Router as CallRouter;
 use litellm_app::router::deployment_metrics::{DeploymentCapacitySource, DeploymentStateSource};
 use litellm_app::router::health::HealthView;
 use litellm_app::secrets::kek::KekRewrapJob;
-use litellm_app::guardrails::binder::NoGuardrails;
 use litellm_app::secrets::{CredentialService, OauthTokenVault, PlaintextCache, TeamSealer};
 use litellm_app::session_summary::SessionSummaries;
 use litellm_app::uploads::BodyLimits;
@@ -137,9 +137,9 @@ use litellm_ports::passthrough::PassthroughCredentials;
 use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
+use litellm_ports::session::SocketDialer;
 use litellm_ports::session_summary::NoSessionFallback;
 use litellm_ports::telemetry::{PlatformMetrics, PlatformStats, ServiceMetrics};
-use litellm_ports::session::SocketDialer;
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -509,8 +509,7 @@ async fn start(
         .with_metrics(Arc::clone(&metrics) as Arc<dyn PlatformMetrics>);
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
     register_scrape_sources(&metrics, cfg, &pools, &snapshot, &health_store);
-    let providers =
-        provider_services(&boot, &secrets, &snapshot, &metrics, &credential_service)?;
+    let providers = provider_services(&boot, &secrets, &snapshot, &metrics, &credential_service)?;
     model_info_loop(
         cfg,
         role,

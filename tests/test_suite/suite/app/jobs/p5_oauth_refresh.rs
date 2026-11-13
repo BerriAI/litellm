@@ -256,6 +256,7 @@ impl Env {
                 &format!("oauth-{}", Ulid::new()),
                 CredentialKind::OauthDevice,
                 payload_json(refresh_token).as_bytes(),
+                Vec::new(),
                 &k1(),
             )
             .await
