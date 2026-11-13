@@ -4,10 +4,13 @@
 
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::usage::Usage;
 use litellm_infra_providers_compat::BUILTIN_SPECS;
-use litellm_infra_providers_compat::spec::ProviderSpec;
-use litellm_ports::provider::{ChatProvider, CostBoundProvider, FrozenBody, Outcome};
-use litellm_protocol::chat;
+use litellm_infra_providers_compat::spec::{ProviderSpec, ServerTools, SpecProtocol};
+use litellm_ports::provider::{
+    ChatProvider, CostBoundProvider, FrozenBody, MessagesProvider, Outcome, ResponsesProvider,
+};
+use litellm_protocol::{chat, messages, responses};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
@@ -57,8 +60,31 @@ const C3: [&str; 10] = [
     "xiaomi_mimo",
 ];
 
+const C4_CHAT_RESPONSES_MESSAGES: [&str; 6] = [
+    "aiand",
+    "coralbricks",
+    "cortecs",
+    "inferenceapis",
+    "openinfer",
+    "prism",
+];
+
+const C4_CHAT_RESPONSES: [&str; 7] = [
+    "empiriolabs",
+    "neosantara",
+    "parasail",
+    "pinstripes",
+    "refuseless",
+    "tensormesh",
+    "zerogpu",
+];
+
 fn batch_ids() -> impl Iterator<Item = &'static str> {
-    C1.into_iter().chain(C2).chain(C3)
+    C1.into_iter()
+        .chain(C2)
+        .chain(C3)
+        .chain(C4_CHAT_RESPONSES_MESSAGES)
+        .chain(C4_CHAT_RESPONSES)
 }
 
 fn chat_path(id: &str) -> String {
@@ -307,4 +333,170 @@ fn veniceai_is_an_alias_not_a_second_spec() {
             .aliases
             .contains("veniceai")
     );
+}
+
+fn responses_request(extra: Value) -> responses::Request {
+    let mut body = json!({"model": "client-name", "input": "hi"});
+    if let (Some(target), Value::Object(extra)) = (body.as_object_mut(), extra) {
+        target.extend(extra);
+    }
+    serde_json::from_value(body).unwrap()
+}
+
+fn messages_request() -> messages::Request {
+    serde_json::from_value(json!({
+        "model": "client-name", "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap()
+}
+
+fn responses_reply() -> Reply {
+    Reply::json(
+        200,
+        &json!({
+            "id": "resp_1", "object": "response", "model": "m", "status": "completed",
+            "output": [], "usage": {"input_tokens": 3, "output_tokens": 4, "total_tokens": 7}
+        }),
+    )
+}
+
+fn messages_reply(usage: Value) -> Reply {
+    Reply::json(
+        200,
+        &json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn", "stop_sequence": null, "usage": usage
+        }),
+    )
+}
+
+fn responses_ids() -> impl Iterator<Item = &'static str> {
+    C4_CHAT_RESPONSES_MESSAGES
+        .into_iter()
+        .chain(C4_CHAT_RESPONSES)
+}
+
+async fn send_responses(id: &str, extra: Value) -> RecordingServer {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(responses_reply());
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new(id, &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text(id));
+    let creds = adapter
+        .credentials_for(Some(SpecProtocol::Responses), &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    adapter
+        .responses(call(responses_request(extra), &view, &creds, &span))
+        .await
+        .unwrap();
+    server
+}
+
+async fn send_messages(id: &str, usage: Value) -> (RecordingServer, Usage) {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(messages_reply(usage));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new(id, &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text(id));
+    let creds = adapter
+        .credentials_for(Some(SpecProtocol::Messages), &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let Outcome::Complete(_, usage) = adapter
+        .messages(call(messages_request(), &view, &creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a complete outcome");
+    };
+    (server, usage)
+}
+
+#[tokio::test]
+async fn responses_and_messages_requests_reach_their_own_endpoint_and_are_not_bridged_to_chat() {
+    for id in responses_ids() {
+        let server = send_responses(id, json!({})).await;
+        let sent = server.requests();
+        assert_eq!(sent.len(), 1, "{id}");
+        assert_eq!(sent[0].path, "/v1/responses", "{id}");
+        assert_eq!(
+            sent[0].header("authorization"),
+            Some(format!("Bearer {SECRET}").as_str()),
+            "{id}"
+        );
+        assert_eq!(sent[0].json()["model"], "upstream-model", "{id}");
+    }
+    for id in C4_CHAT_RESPONSES_MESSAGES {
+        let (server, _) = send_messages(id, json!({"input_tokens": 3, "output_tokens": 2})).await;
+        let sent = server.requests();
+        assert_eq!(sent.len(), 1, "{id}");
+        assert_eq!(sent[0].path, "/v1/messages", "{id}");
+        assert_eq!(
+            sent[0].header("authorization"),
+            Some(format!("Bearer {SECRET}").as_str()),
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_store_is_forced_false_for_every_responses_spec() {
+    for id in responses_ids() {
+        for extra in [json!({"store": true}), json!({})] {
+            let server = send_responses(id, extra.clone()).await;
+            assert_eq!(
+                server.requests()[0].json()["store"],
+                json!(false),
+                "{id} {extra}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_responses_output_cap_is_sent_under_its_own_name_not_the_chat_rename() {
+    for id in responses_ids() {
+        let server = send_responses(id, json!({"max_output_tokens": 7})).await;
+        let body = server.requests()[0].json();
+        assert_eq!(body["max_output_tokens"], 7, "{id}");
+        assert!(body.get("max_tokens").is_none(), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn messages_usage_is_read_with_the_anthropic_mapping() {
+    for id in C4_CHAT_RESPONSES_MESSAGES {
+        let (_, usage) = send_messages(
+            id,
+            json!({"input_tokens": 3, "output_tokens": 2, "cache_read_input_tokens": 4}),
+        )
+        .await;
+        assert_eq!(
+            (usage.input_uncached, usage.cache_read, usage.output_text),
+            (3, 4, 2),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn a_responses_request_with_a_stored_reference_is_unboundable_while_server_tools_are_unbounded() {
+    for id in responses_ids() {
+        let spec = ProviderSpec::from_toml(spec_text(id)).unwrap();
+        assert_eq!(spec.cost_bound.server_tools, ServerTools::Unbounded, "{id}");
+        let target = Target::new(id, "http://127.0.0.1:1/v1", "upstream-model");
+        let bound = adapter(spec_text(id)).bound(
+            &target.view(),
+            &frozen(FrozenBody::Responses(responses_request(
+                json!({"max_output_tokens": 16, "previous_response_id": "resp_1"}),
+            ))),
+            &price(),
+        );
+        assert!(bound.is_err(), "{id}");
+    }
 }
