@@ -313,10 +313,14 @@ async fn refused(id: &str, model: &str, body: Body) -> UpstreamError {
 #[test]
 fn builtin_specs_validate() {
     let set = builtins();
-    let ids: BTreeSet<&str> = set.iter().map(|s| s.spec().id.as_str()).collect();
+    let ids: BTreeSet<&str> = set
+        .iter()
+        .filter(|s| s.spec().family == Family::CompatQuirks)
+        .map(|s| s.spec().id.as_str())
+        .collect();
     assert_eq!(ids, BTreeSet::from(IDS));
     assert_eq!(builtin_registry().len(), IDS.len());
-    for (id, text) in BUILTIN_SPECS {
+    for (id, text) in BUILTIN_SPECS.iter().filter(|(id, _)| IDS.contains(id)) {
         let spec = set.get(id).unwrap();
         assert_eq!(spec.spec().family, Family::CompatQuirks);
         assert_eq!(spec.spec().quirks.as_deref(), Some(*id));

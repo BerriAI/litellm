@@ -1,0 +1,62 @@
+# Crusoe (plan P5 Task 24, batch C1). Evidence: reference litellm/llms/openai_like/providers.json (the pre-rewrite gateway).
+# Reference renames max_completion_tokens to max_tokens.
+schema_version = 1
+id = "crusoe"
+display_name = "Crusoe"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.inference.crusoecloud.com/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+# Streamed usage is not documented: estimated until recorded.
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "parallel_tool_calls", "response_format", "seed", "user", "logprobs", "top_logprobs", "logit_bias",
+  "presence_penalty", "frequency_penalty",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

@@ -14,6 +14,7 @@ mod openai_resources;
 mod openai_responses_realtime;
 mod p4_native;
 mod p5_assembly;
+mod p5_c1;
 mod p5_model_info;
 mod p5_resource_services;
 mod p5_s1;

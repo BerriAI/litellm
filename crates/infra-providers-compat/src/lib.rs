@@ -12,7 +12,7 @@ pub mod spec_loader;
 pub mod validate;
 
 /// The built-in specs as `(id, TOML)`, compiled in (§7.4.1) and pinned with each activated price
-/// catalog version (D28). The first six are served by this crate's adapters, `openai` and `azure`
+/// catalog version (D28). The compat specs are served by this crate's adapters, `openai` and `azure`
 /// by `infra-providers-openai`, which reads the same two files.
 pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("mistral", include_str!("../specs/mistral.toml")),
@@ -21,6 +21,23 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("groq", include_str!("../specs/groq.toml")),
     ("fireworks_ai", include_str!("../specs/fireworks_ai.toml")),
     ("together_ai", include_str!("../specs/together_ai.toml")),
+    ("abliteration", include_str!("../specs/abliteration.toml")),
+    ("ai21", include_str!("../specs/ai21.toml")),
+    ("aihubmix", include_str!("../specs/aihubmix.toml")),
+    ("anyscale", include_str!("../specs/anyscale.toml")),
+    ("apertis", include_str!("../specs/apertis.toml")),
+    ("cerebras", include_str!("../specs/cerebras.toml")),
+    (
+        "charity_engine",
+        include_str!("../specs/charity_engine.toml"),
+    ),
+    ("chutes", include_str!("../specs/chutes.toml")),
+    (
+        "clf_ai_gateway",
+        include_str!("../specs/clf_ai_gateway.toml"),
+    ),
+    ("cognition", include_str!("../specs/cognition.toml")),
+    ("crusoe", include_str!("../specs/crusoe.toml")),
     (
         "openai",
         include_str!("../../infra-providers-openai/specs/openai.toml"),
