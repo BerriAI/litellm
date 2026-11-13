@@ -28,6 +28,7 @@ struct ServiceAccountFile {
     private_key_id: String,
     private_key: String,
     token_uri: Url,
+    ca_cert_path: Option<serde_json::Value>,
 }
 
 pub struct GdchAuth {
@@ -67,6 +68,11 @@ impl GdchAuth {
             .map_err(|_| invalid())?;
         if audience.is_empty() || file.private_key_id.is_empty() {
             return Err(invalid());
+        }
+        if file.ca_cert_path.is_some() {
+            return Err(CloudAuthError::InvalidServiceAccount(
+                "the gdch service account file names a ca_cert_path, which is not supported: only public CAs are trusted".to_owned(),
+            ));
         }
         egress.check_endpoint(&file.token_uri)?;
         Ok(GdchAuth {
