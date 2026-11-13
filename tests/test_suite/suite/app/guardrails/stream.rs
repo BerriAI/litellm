@@ -17,7 +17,7 @@ use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{
     DriverFailure, FailurePolicy, GuardrailStatus, GuardrailUnavailable,
 };
-use litellm_domain::guardrails::input::{OnOversize, ScanScope};
+use litellm_domain::guardrails::input::{OnOversize, RequestFacts, ScanScope};
 use litellm_domain::guardrails::mounts::{
     FrozenGuardrailSet, MountCandidate, MountCandidates, MountSource, ResolveOptions, resolve,
 };
@@ -246,6 +246,7 @@ fn instance(id: GuardrailId, scan: ScanScope) -> GuardrailInstance {
         failure: FailurePolicy::default(),
         scan,
         models: RequestModels(Arc::new(NoModels)),
+        request: RequestFacts::default(),
     }
 }
 

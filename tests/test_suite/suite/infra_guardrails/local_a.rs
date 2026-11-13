@@ -4,7 +4,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::input::{
-    Direction, GuardrailInput, ScanScope, TextPath, TextRef, ToolCall, ToolDef,
+    Direction, GuardrailInput, RequestFacts, ScanScope, TextPath, TextRef, ToolCall, ToolDef,
 };
 use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Verdict};
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
@@ -88,6 +88,8 @@ async fn run(driver: &dyn GuardrailDriver, config: Value, mode: Mode, texts: &[&
         input: &input,
         egress: &NoEgress,
         models: &NoModels,
+        request: &RequestFacts::default(),
+        now: jiff::Timestamp::UNIX_EPOCH,
         units: &UnitMeter::default(),
     };
     driver.check(&cx).await.unwrap()
@@ -371,6 +373,8 @@ async fn run_tools(
         input: &input,
         egress: &NoEgress,
         models: &NoModels,
+        request: &RequestFacts::default(),
+        now: jiff::Timestamp::UNIX_EPOCH,
         units: &UnitMeter::default(),
     };
     driver.check(&cx).await.unwrap()

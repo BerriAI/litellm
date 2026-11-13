@@ -9,7 +9,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
-use litellm_domain::guardrails::input::GuardrailInput;
+use litellm_domain::guardrails::input::{GuardrailInput, RequestFacts};
 use litellm_domain::guardrails::mounts::MountCandidate;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{ApiKeyId, GuardrailId, ModelGroupId, OrgId, ProjectId, TeamId};
@@ -157,6 +157,8 @@ pub struct GuardrailCx<'a> {
     pub cfg: &'a ResolvedGuardrail,
     pub mode: Mode,
     pub input: &'a GuardrailInput,
+    pub request: &'a RequestFacts,
+    pub now: jiff::Timestamp,
     pub egress: &'a dyn Egress,
     pub models: &'a dyn ModelCaller,
     pub units: &'a UnitMeter,

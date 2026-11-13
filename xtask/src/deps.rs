@@ -22,7 +22,7 @@ const PROVIDER_FAMILY: [&str; 11] = [
     "agents",
 ];
 const INTEGRATION_FAMILY: [&str; 5] = ["tracing", "logs", "sinks", "metrics", "finops"];
-const GUARDRAIL_FAMILY: [&str; 3] = ["hosted-api", "cloud", "local"];
+const GUARDRAIL_FAMILY: [&str; 3] = ["saas", "cloud", "local"];
 
 /// Architectural layer of a workspace crate (design §5.1).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

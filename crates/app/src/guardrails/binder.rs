@@ -11,8 +11,9 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use litellm_domain::controls::RequestControls;
 use litellm_domain::guardrails::Mode;
+use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::failure::{FailurePolicy, OnFail};
-use litellm_domain::guardrails::input::ScanScope;
+use litellm_domain::guardrails::input::{RequestFacts, ScanScope};
 use litellm_domain::guardrails::mounts::{
     FrozenGuardrailSet, MountSource, ResolveOptions, TeamGuardrailFlags,
 };
@@ -280,11 +281,25 @@ fn endpoint_of(
     params: &Value,
 ) -> Result<Option<Url>, GuardrailBindError> {
     match params.get("api_base") {
-        None | Some(Value::Null) => Ok(None),
+        None | Some(Value::Null) => DriverKind::from_name(&row.driver)
+            .and_then(DriverKind::default_api_base)
+            .map(Url::parse)
+            .transpose()
+            .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: row.id }),
         Some(Value::String(base)) => Url::parse(base)
             .map(Some)
             .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: row.id }),
         Some(_) => Err(GuardrailBindError::InvalidInstance { guardrail: row.id }),
+    }
+}
+
+fn facts_of(principal: &Principal) -> RequestFacts {
+    RequestFacts {
+        key: principal.key,
+        org: Some(principal.org),
+        team: Some(principal.team),
+        user: principal.user,
+        ..RequestFacts::default()
     }
 }
 
@@ -298,7 +313,7 @@ fn sticky_of(params: &Value) -> bool {
 fn instance_of(
     row: &GuardrailConfigRow,
     params: Value,
-    models: RequestModels,
+    (models, request): (RequestModels, RequestFacts),
 ) -> Result<GuardrailInstance, GuardrailBindError> {
     let invalid = |_| GuardrailBindError::InvalidInstance { guardrail: row.id };
     let scan = ScanScope::from_params(&params).map_err(invalid)?;
@@ -311,6 +326,7 @@ fn instance_of(
         failure: failure_of(row)?,
         scan,
         models,
+        request,
         cfg: ResolvedGuardrail {
             id: row.id,
             driver: row.driver.clone(),
@@ -346,7 +362,7 @@ impl SnapshotGuardrailBinder {
         let params = params_of(row, resolved.overrides.get(&id));
         let sticky = sticky_of(&params);
         let in_spend = params.get("in_spend").and_then(Value::as_bool);
-        let instance = instance_of(row, params, models.clone())?;
+        let instance = instance_of(row, params, (models.clone(), facts_of(ctx.principal)))?;
         let metering = self
             .runner
             .metering(&instance)

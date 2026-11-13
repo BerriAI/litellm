@@ -15,7 +15,7 @@ use litellm_domain::guardrails::mounts::{
     may_modify, resolve,
 };
 use litellm_domain::ids::{DeploymentId, GuardrailId, OrgId};
-use litellm_domain::integrations::consent::DataCategory;
+use litellm_domain::integrations::consent::{DataCategory, declared_categories};
 use litellm_domain::license::feature::FeatureId;
 use litellm_ports::clock::RandomDraw;
 use litellm_ports::config::{GuardrailConfigRow, GuardrailConfigs, MountScope};
@@ -241,7 +241,7 @@ impl<'a> Library<'a> {
     }
 
     /// A gateway-wide instance reaches an organization's data only after that organization
-    /// consented to every class of data the driver declares.
+    /// consented to every class of data the driver and the instance declare.
     fn consented(&self, row: &GuardrailConfigRow) -> Result<bool, GuardrailBindError> {
         let Some(consent) = self
             .own
@@ -250,8 +250,9 @@ impl<'a> Library<'a> {
             return Ok(false);
         };
         let rule = self.rule(row)?;
-        Ok(rule
-            .data_categories
+        let declared = declared_categories(rule.data_categories, &row.params)
+            .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: row.id })?;
+        Ok(declared
             .iter()
             .all(|category| consent.categories.contains(category)))
     }

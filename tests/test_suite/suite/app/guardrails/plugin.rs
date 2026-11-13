@@ -15,7 +15,7 @@ use litellm_app::plugins::{
 };
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{DriverFailure, FailurePolicy, OnFail};
-use litellm_domain::guardrails::input::{Direction, GuardrailInput, ScanScope};
+use litellm_domain::guardrails::input::{Direction, GuardrailInput, RequestFacts, ScanScope};
 use litellm_domain::guardrails::mounts::{FrozenMember, MountSource};
 use litellm_domain::guardrails::verdict::{
     AppliedEdits, BlockPresentation, BlockStatus, Blocked, EditError, GuardrailEdits, TextEdit,
@@ -206,6 +206,7 @@ fn spec(modes: &[Mode], failure: FailurePolicy, protocol: Protocol) -> Guardrail
             failure,
             scan: ScanScope::default(),
             models: RequestModels(Arc::new(NoModels)),
+            request: RequestFacts::default(),
         },
         modes: modes.iter().copied().collect::<BTreeSet<_>>(),
         protocol,

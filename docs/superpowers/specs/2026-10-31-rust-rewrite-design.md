@@ -224,7 +224,7 @@ PG 准入和结算均在成功响应的关键路径上。流式内容可以在�
 │   ├── infra-integrations-core/  # 集成驱动公共件、manifest.toml（§8.19.6）
 │   ├── infra-integrations-{tracing,logs,sinks,metrics,finops}/  # 租户出站集成驱动，按族拆分（§8.19）
 │   ├── infra-guardrails-core/    # guardrail 驱动公共件、manifest.toml、CEL 求值器（§8.20）
-│   ├── infra-guardrails-{hosted-api,cloud,local}/  # guardrail 驱动，按族拆分（§8.20.10）
+│   ├── infra-guardrails-{saas,cloud,local}/  # guardrail 驱动，按族拆分（§8.20.10）
 │   ├── infra-identity/           # OIDC、SAML、SCIM v2、JWT 校验、OAuth2 introspection（§8.21）
 │   ├── infra-alerting/           # Slack、MS Teams、email（SMTP/SendGrid/Resend）、PagerDuty、webhook（§8.22）
 │   ├── infra-license/            # 授权与吊销列表的验签、内嵌公钥集合（§8.17）
@@ -318,7 +318,7 @@ bin 共三个：网关 `litellm-server`、独立服务 `sandbox-runner`、客户
 - `api-http` **不得**依赖任何 `infra-*` 与 `ports`，通过 `app` 暴露的服务接口工作；依赖 `protocol` 仅用于请求与响应的序列化。
 - 协议桥接器放在 `app::bridge`（需要 domain 的 `Usage` 归一化与有损字段记录）；provider 适配器不依赖桥接器。
 
-infra 内部允许依赖 `infra-http`、`infra-cloud-auth`、`infra-secrets`，禁止自依赖与环。额外仅允许以下有向边：具体的 `infra-providers-{openai,compat,anthropic,aws,google,azure-ai,native,media,search,vector,agents}` 依赖 `infra-providers-core`；`infra-integrations-{tracing,logs,sinks,metrics,finops}` 依赖 `infra-integrations-core`；`infra-guardrails-{hosted-api,cloud,local}` 依赖 `infra-guardrails-core`；`infra-integrations-core`、`infra-guardrails-core` 依赖 `infra-plugins` 的公共件。任何 core 都不得反向依赖具体的族 crate，族 crate 之间不得互相依赖。`infra-sandbox-client`、`infra-a2a`、`infra-identity`、`infra-license`、`infra-alerting` 只使用上述公共 infra 依赖。需要 embedding 的 infra（语义缓存）不得依赖 provider crate，embedding 由 app 层通过 `EmbeddingsProvider` port 计算后作为参数传入缓存接口。CI 同时校验这些有向边和整张 crate 图无环，不能把 `infra-providers-*` 全部互相放行
+infra 内部允许依赖 `infra-http`、`infra-cloud-auth`、`infra-secrets`，禁止自依赖与环。额外仅允许以下有向边：具体的 `infra-providers-{openai,compat,anthropic,aws,google,azure-ai,native,media,search,vector,agents}` 依赖 `infra-providers-core`；`infra-integrations-{tracing,logs,sinks,metrics,finops}` 依赖 `infra-integrations-core`；`infra-guardrails-{saas,cloud,local}` 依赖 `infra-guardrails-core`；`infra-integrations-core`、`infra-guardrails-core` 依赖 `infra-plugins` 的公共件。任何 core 都不得反向依赖具体的族 crate，族 crate 之间不得互相依赖。`infra-sandbox-client`、`infra-a2a`、`infra-identity`、`infra-license`、`infra-alerting` 只使用上述公共 infra 依赖。需要 embedding 的 infra（语义缓存）不得依赖 provider crate，embedding 由 app 层通过 `EmbeddingsProvider` port 计算后作为参数传入缓存接口。CI 同时校验这些有向边和整张 crate 图无环，不能把 `infra-providers-*` 全部互相放行
 
 - 可见性默认 `pub(crate)`，跨 crate API 显式 `pub`；测试所需的 pub 边界见 §11。
 
@@ -4186,6 +4186,9 @@ pub struct GuardrailBlocked {
 | 头部 | 只转发白名单头的原值（与旧一致），`Authorization`、`Cookie`、`x-api-key` 永不转发原值 |
 | 不扩权 | 响应只能改写请求中出现的 texts/images/tools/structured_messages 位置（逐项校验长度与位置）；不能修改 model、principal、metadata、tags、路由参数；未知字段忽略；`Route` 结果只来自 sensitive_data_routing 驱动，不来自 webhook |
 | 失败 | 按 §8.20.4；签名、超时、错误全部计入熔断 |
+| 类别的取值（P8 Task 45 回写） | 实例可发送的类别是 manifest 基线与实例 `data_categories` 的并集，解析器要求组织同意覆盖整个并集；驱动只发送并集内的数据。`request_data` 恒含不透明 id（`key_id`、`org_id`、`team_id`），声明 `identity` 才含 `user_id`、`end_user_id`、`user_email`；`request_headers` 只在声明 `headers` 时发送，名称含 authorization、cookie、api-key、token、secret、password、credential 的头永不发送原值。 |
+| 响应的回写（P8 Task 45 回写） | 只有 `texts` 可以改写，且必须与发送的 texts 一一对齐；响应重复 `images`、`tools`、`tool_calls`、`structured_messages` 时必须与发送内容完全相同，否则按错误处理。V1 不接受靠这些字段改写图片或工具的响应。 |
+| 预设端点（P8 Task 45 回写） | manifest 的 `default_api_base` 是实例没有 `api_base` 时的端点（`wingback` 与 `qostodian_nexus`）；`api_base` 必须是 https，除非实例带 `allow_insecure_http`（仅 platform_admin 可为全局实例设置）。mTLS 客户端证书在 V1 未实现。 |
 
 同一安全要求适用于：logging webhook（§8.19.9）、认证 webhook（§8.21 自定义认证；额外要求：返回的 principal 映射只能选择已存在的实体，且不能高于 webhook 配置时绑定的最大角色）、告警 webhook（§8.22）。
 

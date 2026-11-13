@@ -15,8 +15,8 @@ use litellm_domain::guardrails::failure::{
     DriverFailure, FailurePolicy, GuardrailStatus, GuardrailUnavailable, fold_failure,
 };
 use litellm_domain::guardrails::input::{
-    Direction, GuardrailInput, LoggingScope, OversizeOutcome, ScanScope, TextPath, TextRef,
-    apply_oversize,
+    Direction, GuardrailInput, LoggingScope, OversizeOutcome, RequestFacts, ScanScope, TextPath,
+    TextRef, apply_oversize,
 };
 use litellm_domain::guardrails::mounts::{FrozenGuardrailSet, FrozenMember, order};
 use litellm_domain::guardrails::verdict::{
@@ -53,6 +53,7 @@ pub struct GuardrailInstance {
     pub failure: FailurePolicy,
     pub scan: ScanScope,
     pub models: RequestModels,
+    pub request: RequestFacts,
 }
 
 /// How the drivers of one request reach a model: a caller that bills to the request's own scope.
@@ -408,6 +409,8 @@ impl GuardrailRunner {
                 cfg: &instance.cfg,
                 mode,
                 input,
+                request: &instance.request,
+                now: self.clock.now(),
                 egress: egress.as_ref(),
                 models: instance.models.0.as_ref(),
                 units,
