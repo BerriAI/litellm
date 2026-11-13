@@ -23,7 +23,7 @@ use super::rig::{Edit, Rig, STUB, base_of, binding, chat, closed_base};
 use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
 
-pub(super) const PRICED_MODEL: &str = "gpt-4o";
+pub(crate) const PRICED_MODEL: &str = "gpt-4o";
 
 fn quick(edit: impl FnOnce(&mut RoutingPolicy)) -> GroupPolicy {
     let mut routing = RoutingPolicy::default();
@@ -37,7 +37,7 @@ fn quick(edit: impl FnOnce(&mut RoutingPolicy)) -> GroupPolicy {
 }
 
 /// What the stub's usage costs under the catalog row of the priced model.
-pub(super) fn expected_cost(rig: &Rig) -> Money {
+pub(crate) fn expected_cost(rig: &Rig) -> Money {
     let snapshot = rig.stack.running.handle.load();
     let entry = snapshot
         .catalog

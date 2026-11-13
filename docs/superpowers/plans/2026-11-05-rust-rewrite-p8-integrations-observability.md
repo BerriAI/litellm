@@ -1091,6 +1091,14 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite app::guardrails::billing app::guardrails::logging_only`，并复跑 P4 `inference::attached`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): attached operation billing, logging-only consumer and result tables`。
 
+**实现期裁定（Task 43，用户裁定 A，2026-11-13）**
+
+- **E-T43-1**：计费的 `pre_call` 检查与调用模型的 `pre_call` 检查移到 `run_pre_phase`，经 `AttachedRuntime::run` 执行（实现 `GuardrailAttached`，文件 `crates/app/src/guardrails/billing.rs`）。`GuardrailDriver::metering` 声明计费，绑定器据此把该插件标为 `pre_attached`（插件链不再执行它的 `pre_call`）。`AttachedRun.reject` 表示阻断，主 operation 取消、附属照常结算。P4 Task 23 契约的改动已回写 P4 计划与设计 §8.18.8、§8.20.5。
+- **E-T43-2**：`GuardrailRunner` 不再持有共享的 `Arc<dyn ModelCaller>`，每个 `GuardrailInstance` 带请求级的 `RequestModels`，由 `RequestModelsFactory::for_request(principal, parent)` 在绑定时生成。生产实现 `PipelineModels` 经 `CallPipeline::run_internal` 以原请求的 principal 发起独立请求，`parent_operation_id` 指向原请求主 operation，来源 `system`，不再执行 guardrail。无模型调用的网关用 `NoModelCalls`。
+- **E-T43-3**：judge 驱动的模型调用上界尚未定义（Task 58、59 落地时定），目前 `Metering.units` 为空表示只有模型调用成本，附属 operation 的上界为零，模型调用作为独立请求按自身准入与结算计费。
+- **E-T43-4**：`TargetRef` 增加 `Guardrail`，计费明细的 `family` 暂用 `moderations`（`EndpointFamily` 没有 guardrail 家族，未新增以免牵动持久化与指标标签）。
+- **E-T43-5（未做）**：during_call 与 post_call 检查的计费（需要把插件链的单元数送到结算事务）、实例 `price_override`、`logging_only` 消费者与结果表（Step 1 中 `logging_only::*`、`results::*` 与 `billing::streaming_checks_are_bounded_by_the_maximum_check_count`、`billing::response_cost_header_includes_in_spend_guardrail_cost`、`billing::llm_judge_call_bills_to_its_model_group_under_the_original_scope` 的完整版）。顺序影响：免费的 `pre_call` 先在插件链执行，计费的 `pre_call` 在准入后执行，二者的相对顺序不再是挂载顺序。
+
 ### Task 44: `apply_guardrail` 端点与 guardrail 管理 API（§8.20.7、§8.22.6 guardrail 各行、§8.11.6）
 
 **Files:**
@@ -1642,7 +1650,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 | §8.20.2 八种模式映射与流式策略与执行顺序 | 模式、六种流式策略、顺序 | 5、40、41、61 |
 | §8.20.3 挂载与解析 | 九类来源、修改权限、与策略引擎关系 | 5、39（OD-1） |
 | §8.20.4 失败模式 | 五字段、熔断、状态值 | 5、40 |
-| §8.20.5 计费 | 价格来源、附属 operation、`in_spend`、`logging_only` 计费 | 43、50 |
+| §8.20.5 计费 | 价格来源、附属 operation、`in_spend`、`logging_only` 计费 | 43（前置计费，余项见 E-T43-5）、50 |
 | §8.20.6 错误映射 | 各场景新行为 | 42、61 |
 | §8.20.7 apply_guardrail | 端点与测试端点 | 44 |
 | §8.20.8 CEL | 语义、函数、沙箱三层 | 6、46 |

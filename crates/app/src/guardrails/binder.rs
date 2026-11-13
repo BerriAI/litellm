@@ -16,10 +16,13 @@ use litellm_domain::guardrails::input::ScanScope;
 use litellm_domain::guardrails::mounts::{
     FrozenGuardrailSet, MountSource, ResolveOptions, TeamGuardrailFlags,
 };
-use litellm_domain::ids::{GuardrailId, ModelGroupId, OrgId};
+use litellm_domain::ids::{GuardrailId, ModelGroupId, OrgId, RequestId};
 use litellm_domain::integrations::IntegrationScope;
 use litellm_ports::config::{GuardrailConfigRow, ModelGroupRow};
-use litellm_ports::guardrail::{ResolveCtx, ResolvedGuardrail, RoutePins};
+use litellm_ports::guardrail::{
+    Metering, ModelCallError, ModelCallReply, ModelCallRequest, ModelCaller, ResolveCtx,
+    ResolvedGuardrail, RoutePins,
+};
 use litellm_ports::provider::Protocol;
 use serde_json::{Map, Value};
 use url::Url;
@@ -28,13 +31,14 @@ use super::plugin::{GuardrailPlugin, GuardrailPluginSpec};
 use super::resolver::{
     GuardrailBindError, GuardrailResolver, ResolveRequest, ResolveStage, ResolvedGuardrails,
 };
-use super::runner::{GuardrailInstance, GuardrailRunner};
+use super::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
 use crate::auth::Principal;
 use crate::plugins::{PluginBinding, PluginMode};
 
 /// What the binder needs of one request. The guardrail fields of the body are in
 /// `controls.guardrails`.
 pub struct BindCtx<'a> {
+    pub request_id: RequestId,
     pub principal: &'a Principal,
     pub group: &'a ModelGroupRow,
     pub controls: &'a RequestControls,
@@ -59,6 +63,15 @@ struct SessionPin {
 struct Bound {
     plugin: Arc<GuardrailPlugin>,
     sticky: bool,
+    /// Set when the guardrail costs money and checks `pre_call`: that check is an attached
+    /// operation, run after admission.
+    metering: Option<Metering>,
+}
+
+/// A guardrail whose `pre_call` check is an attached operation.
+pub struct AttachedPre<'a> {
+    pub plugin: &'a Arc<GuardrailPlugin>,
+    pub metering: &'a Metering,
 }
 
 pub struct BoundGuardrails {
@@ -78,6 +91,16 @@ impl BoundGuardrails {
             pinned: None,
             session: None,
         }
+    }
+
+    /// The guardrails whose `pre_call` check runs as an attached operation, in set order.
+    pub fn attached_pre(&self) -> impl Iterator<Item = AttachedPre<'_>> {
+        self.plugins.iter().filter_map(|bound| {
+            bound.metering.as_ref().map(|metering| AttachedPre {
+                plugin: &bound.plugin,
+                metering,
+            })
+        })
     }
 
     /// The first `Route` verdict of the run, in set order; without one, the group the session
@@ -115,6 +138,33 @@ impl BoundGuardrails {
     }
 }
 
+/// The model caller of each request: one that bills to the request's own scope.
+pub trait RequestModelsFactory: Send + Sync {
+    fn for_request(&self, principal: &Principal, parent: RequestId) -> RequestModels;
+}
+
+/// A factory whose callers all refuse (a gateway with no model-backed guardrails).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoModelCalls;
+
+struct RefusingModels;
+
+impl ModelCaller for RefusingModels {
+    fn call<'a>(
+        &'a self,
+        _group: &'a str,
+        _req: ModelCallRequest,
+    ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>> {
+        Box::pin(std::future::ready(Err(ModelCallError::Unavailable)))
+    }
+}
+
+impl RequestModelsFactory for NoModelCalls {
+    fn for_request(&self, _principal: &Principal, _parent: RequestId) -> RequestModels {
+        RequestModels(Arc::new(RefusingModels))
+    }
+}
+
 pub trait GuardrailBinder: Send + Sync {
     fn bind<'a>(
         &'a self,
@@ -140,6 +190,7 @@ pub struct SnapshotGuardrailBinder {
     runner: Arc<GuardrailRunner>,
     pins: Arc<dyn RoutePins>,
     pin_ttl: Duration,
+    models: Arc<dyn RequestModelsFactory>,
 }
 
 impl SnapshotGuardrailBinder {
@@ -148,12 +199,14 @@ impl SnapshotGuardrailBinder {
         runner: Arc<GuardrailRunner>,
         pins: Arc<dyn RoutePins>,
         pin_ttl: Duration,
+        models: Arc<dyn RequestModelsFactory>,
     ) -> SnapshotGuardrailBinder {
         SnapshotGuardrailBinder {
             resolver,
             runner,
             pins,
             pin_ttl,
+            models,
         }
     }
 
@@ -245,6 +298,7 @@ fn sticky_of(params: &Value) -> bool {
 fn instance_of(
     row: &GuardrailConfigRow,
     params: Value,
+    models: RequestModels,
 ) -> Result<GuardrailInstance, GuardrailBindError> {
     let invalid = |_| GuardrailBindError::InvalidInstance { guardrail: row.id };
     let scan = ScanScope::from_params(&params).map_err(invalid)?;
@@ -256,6 +310,7 @@ fn instance_of(
         credential: row.credential_id,
         failure: failure_of(row)?,
         scan,
+        models,
         cfg: ResolvedGuardrail {
             id: row.id,
             driver: row.driver.clone(),
@@ -270,6 +325,7 @@ impl SnapshotGuardrailBinder {
         &self,
         ctx: &BindCtx<'_>,
         resolved: &ResolvedGuardrails,
+        models: &RequestModels,
         id: GuardrailId,
     ) -> Result<Option<Bound>, GuardrailBindError> {
         let row = resolved
@@ -289,21 +345,33 @@ impl SnapshotGuardrailBinder {
             .ok_or(GuardrailBindError::InvalidInstance { guardrail: id })?;
         let params = params_of(row, resolved.overrides.get(&id));
         let sticky = sticky_of(&params);
+        let in_spend = params.get("in_spend").and_then(Value::as_bool);
+        let instance = instance_of(row, params, models.clone())?;
+        let metering = self
+            .runner
+            .metering(&instance)
+            .filter(|_| modes.contains(&Mode::PreCall))
+            .map(|metering| Metering {
+                in_spend: in_spend.unwrap_or(metering.in_spend),
+                ..metering
+            });
         let plugin = GuardrailPlugin::new(
             Arc::clone(&self.runner),
             GuardrailPluginSpec {
                 name: row.name.clone(),
                 member,
-                instance: instance_of(row, params)?,
+                instance,
                 modes,
                 protocol: ctx.protocol,
                 model: ctx.group.id,
                 streaming: ctx.stream,
+                pre_attached: metering.is_some(),
             },
         )?;
         Ok(Some(Bound {
             plugin: Arc::new(plugin),
             sticky,
+            metering,
         }))
     }
 }
@@ -318,11 +386,12 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
             if resolved.set.members().is_empty() {
                 return Ok(BoundGuardrails::none());
             }
+            let models = self.models.for_request(ctx.principal, ctx.request_id);
             let plugins = resolved
                 .set
                 .members()
                 .iter()
-                .map(|member| self.plugin_for(ctx, &resolved, member.guardrail))
+                .map(|member| self.plugin_for(ctx, &resolved, &models, member.guardrail))
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
                 .flatten()

@@ -15,7 +15,7 @@ use litellm_infra_guardrails_local::tool_permission::ToolPermissionDriver;
 use litellm_ports::egress::{Egress, EgressError, EgressResponse};
 use litellm_ports::guardrail::{
     GuardrailCx, GuardrailDriver, ModelCallError, ModelCallReply, ModelCallRequest, ModelCaller,
-    ResolvedGuardrail,
+    ResolvedGuardrail, UnitMeter,
 };
 use litellm_ports::integration::ConfigError;
 use serde_json::{Value, json};
@@ -88,6 +88,7 @@ async fn run(driver: &dyn GuardrailDriver, config: Value, mode: Mode, texts: &[&
         input: &input,
         egress: &NoEgress,
         models: &NoModels,
+        units: &UnitMeter::default(),
     };
     driver.check(&cx).await.unwrap()
 }
@@ -370,6 +371,7 @@ async fn run_tools(
         input: &input,
         egress: &NoEgress,
         models: &NoModels,
+        units: &UnitMeter::default(),
     };
     driver.check(&cx).await.unwrap()
 }

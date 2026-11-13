@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_app::guardrails::runner::{
-    GuardrailInstance, GuardrailRefusal, GuardrailRunner, RunCtx, RunOutcome,
+    GuardrailInstance, GuardrailRefusal, GuardrailRunner, RequestModels, RunCtx, RunOutcome,
 };
 use litellm_domain::alerting::{AlertType, Level};
 use litellm_domain::guardrails::Mode;
@@ -344,7 +344,6 @@ fn rig(drivers: Vec<Arc<dyn GuardrailDriver>>) -> Rig {
     let runner = GuardrailRunner::new(
         Arc::new(registry),
         provider.clone(),
-        Arc::new(NoModels),
         alerts.clone(),
         metrics.clone(),
         clock.clone(),
@@ -381,6 +380,7 @@ fn vendor_instance(
         credential: None,
         failure,
         scan,
+        models: RequestModels(Arc::new(NoModels)),
     }
 }
 
@@ -401,6 +401,7 @@ fn local_instance(
         credential: None,
         failure,
         scan: ScanScope::default(),
+        models: RequestModels(Arc::new(NoModels)),
     }
 }
 

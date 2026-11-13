@@ -10,11 +10,14 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::block::{GuardrailBlocked, GuardrailRef};
-use litellm_domain::guardrails::failure::{DriverFailure, GuardrailUnavailable, OnFail};
+use litellm_domain::guardrails::failure::{
+    DriverFailure, GuardrailStatus, GuardrailUnavailable, OnFail,
+};
 use litellm_domain::guardrails::input::{Direction, ScanScope};
 use litellm_domain::guardrails::mounts::{FrozenGuardrailSet, FrozenMember};
 use litellm_domain::guardrails::verdict::{AppliedEdits, BlockPresentation, Verdict};
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_ports::plugin::{
     CallContextView, HookSet, Plugin, PluginOutcome, PluginResult, RejectDetail, ResponseView,
     UnavailableDetail,
@@ -24,6 +27,7 @@ use std::sync::Arc;
 
 use super::runner::{GuardrailInstance, GuardrailResult, GuardrailRunner, RunCtx, RunOutcome};
 use super::view::{GuardrailProtocolUnsupported, GuardrailView, require_view};
+use crate::inference::AttachedReject;
 use crate::plugins::{DuringScope, FailureMode, PluginBinding, PluginMode};
 
 pub const BLOCKED_CODE: &str = "guardrail_blocked";
@@ -39,6 +43,18 @@ pub struct GuardrailPluginSpec {
     pub protocol: Protocol,
     pub model: ModelGroupId,
     pub streaming: bool,
+    /// The `pre_call` check is an attached operation the pipeline runs after admission
+    /// ([`GuardrailPlugin::check_pre`]), so the plugin chain does not run it.
+    pub pre_attached: bool,
+}
+
+/// What the `pre_call` check of a guardrail ended with, for the attached operation that ran it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreCheck {
+    pub reject: Option<AttachedReject>,
+    pub rewrite: Option<serde_json::Value>,
+    pub status: GuardrailStatus,
+    pub units: BTreeMap<GuardrailUnitName, u64>,
 }
 
 pub struct GuardrailPlugin {
@@ -53,6 +69,7 @@ pub struct GuardrailPlugin {
     view: Box<dyn GuardrailView>,
     model: ModelGroupId,
     streaming: bool,
+    pre_attached: bool,
     results: Mutex<Vec<GuardrailResult>>,
     route: Mutex<Option<ModelGroupId>>,
 }
@@ -75,6 +92,29 @@ fn unavailable(
                 retry_after,
             },
         ))),
+    }
+}
+
+fn attached_reject(outcome: PluginOutcome) -> Option<AttachedReject> {
+    match outcome {
+        PluginOutcome::Reject {
+            detail: Some(RejectDetail::GuardrailBlocked(blocked)),
+            ..
+        } => Some(AttachedReject::Blocked(blocked)),
+        PluginOutcome::Reject {
+            detail: Some(RejectDetail::GuardrailUnavailable(detail)),
+            ..
+        } => Some(AttachedReject::Unavailable {
+            cause: detail.cause,
+            retry_after: detail.retry_after,
+        }),
+        PluginOutcome::Reject { detail: None, .. } => Some(AttachedReject::Unavailable {
+            cause: GuardrailUnavailable {
+                cause: DriverFailure::ForcedClosed,
+            },
+            retry_after: None,
+        }),
+        PluginOutcome::Continue | PluginOutcome::Modify => None,
     }
 }
 
@@ -107,6 +147,7 @@ impl GuardrailPlugin {
             view,
             model: spec.model,
             streaming: spec.streaming,
+            pre_attached: spec.pre_attached,
             results: Mutex::new(Vec::new()),
             route: Mutex::new(None),
         }
@@ -153,6 +194,79 @@ impl GuardrailPlugin {
     /// The model group a `Route` verdict asked for, for the pipeline to apply (D8).
     pub fn route(&self) -> Option<ModelGroupId> {
         *self.route.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn guardrail(&self) -> GuardrailId {
+        self.guardrail
+    }
+
+    pub fn instance(&self) -> Option<&GuardrailInstance> {
+        self.instances.get(&self.guardrail)
+    }
+
+    /// The characters and images the `pre_call` check of `request` inspects, at most
+    /// `max_input_chars` characters when the instance caps its input.
+    pub fn inspected_size(&self, request: &serde_json::Value) -> (u64, u64) {
+        let input = self
+            .view
+            .extract(request, Direction::Request, &self.scan, self.model);
+        let chars: usize = input
+            .texts
+            .iter()
+            .map(|text| text.text.chars().count())
+            .sum();
+        let capped = self
+            .scan
+            .max_input_chars
+            .map_or(chars, |max| chars.min(max));
+        (
+            u64::try_from(capped).unwrap_or(u64::MAX),
+            u64::try_from(input.images.len()).unwrap_or(u64::MAX),
+        )
+    }
+
+    /// Runs the `pre_call` check on `request`. A `Route` verdict cannot be honoured once the
+    /// request is admitted to a model group, so it refuses the request.
+    pub async fn check_pre(&self, request: &serde_json::Value) -> PreCheck {
+        let outcome = self.run(Mode::PreCall, Direction::Request, request).await;
+        let status = outcome
+            .results
+            .first()
+            .map_or(GuardrailStatus::NotRun, |result| result.status);
+        let units = outcome
+            .results
+            .iter()
+            .flat_map(|result| result.units.clone())
+            .fold(BTreeMap::new(), |mut total, (unit, count)| {
+                *total.entry(unit).or_insert(0u64) += count;
+                total
+            });
+        let routed = matches!(outcome.verdict, Ok(Verdict::Route(_)));
+        let mut rewrite = None;
+        let mut refusal = self.verdict(Mode::PreCall, &outcome);
+        if routed {
+            refusal = Some(unavailable(
+                self.guardrail,
+                GuardrailUnavailable {
+                    cause: DriverFailure::ForcedClosed,
+                },
+                None,
+            ));
+        }
+        if refusal.is_none() && outcome.edits.is_some() {
+            let mut body = request.clone();
+            match self.write_back(&mut body, outcome.edits.as_ref()) {
+                Ok(PluginOutcome::Modify) => rewrite = Some(body),
+                Ok(rejected @ PluginOutcome::Reject { .. }) => refusal = Some(rejected),
+                Ok(PluginOutcome::Continue) | Err(_) => {}
+            }
+        }
+        PreCheck {
+            reject: refusal.and_then(attached_reject),
+            rewrite,
+            status,
+            units,
+        }
     }
 
     async fn run(&self, mode: Mode, dir: Direction, body: &serde_json::Value) -> RunOutcome {
@@ -240,7 +354,7 @@ impl Plugin for GuardrailPlugin {
 
     fn hooks(&self) -> HookSet {
         HookSet {
-            pre_call: self.modes.contains(&Mode::PreCall),
+            pre_call: self.modes.contains(&Mode::PreCall) && !self.pre_attached,
             during_call: self.modes.contains(&Mode::DuringCall),
             post_call: self.modes.contains(&Mode::PostCall),
             on_stream_chunk: false,

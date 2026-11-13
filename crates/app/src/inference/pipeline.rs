@@ -109,6 +109,11 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) unboundable: Option<Unboundable>,
     /// The attached operations the request triggers (§8.18.8).
     pub(super) attached: AttachedPlan,
+    /// The guardrails bound to the request; the ones whose `pre_call` check is an attached
+    /// operation run from here once the request is admitted.
+    pub(super) guardrails: Arc<BoundGuardrails>,
+    /// The operation of the calling request, for a call the gateway makes for it.
+    pub(super) parent: Option<OperationKey>,
     /// The `Capability` controls the request used, for the usage event (§8.4.1.4).
     pub(super) controls_used: Vec<String>,
     pub(super) cancel: CancellationToken,
@@ -344,6 +349,49 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .auth
             .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
             .await?;
+        self.execute_as(principal, inbound, staged, started, seen, None)
+            .await
+    }
+
+    /// A call the gateway makes for a guardrail, as the caller of the request it belongs to and
+    /// as a child of that request's operation `parent`. It skips authentication only: the gate,
+    /// admission, budgets and rate limits apply as to any call, and the guardrails of the calling
+    /// request are not run on it again.
+    pub async fn run_internal(
+        &self,
+        principal: Arc<Principal>,
+        inbound: Inbound,
+        request: E::Req,
+        parent: OperationKey,
+    ) -> Result<CallResponse<E>, AppError> {
+        let started = Instant::now();
+        let span = tracing::info_span!("request", request_id = %inbound.request_id);
+        let mut seen = Observed::default();
+        let result = self
+            .execute_as(
+                principal,
+                inbound,
+                Some(request),
+                started,
+                &mut seen,
+                Some(parent),
+            )
+            .instrument(span)
+            .await;
+        self.record(&seen, &result, started);
+        result
+    }
+
+    async fn execute_as(
+        &self,
+        principal: Arc<Principal>,
+        inbound: Inbound,
+        staged: Option<E::Req>,
+        started: Instant,
+        seen: &mut Observed,
+        parent: Option<OperationKey>,
+    ) -> Result<CallResponse<E>, AppError> {
+        let svc = &*self.svc;
         let (mut body, controls) = self.parse_body(&inbound)?;
         svc.admission.gate(&principal, self.shape).await?;
         let (source, domain, invalid_values) = match staged {
@@ -360,6 +408,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     &inbound.cancel,
                     inbound.client_headers(),
                     inbound.trace,
+                    parent,
                 ),
                 started,
                 principal,
@@ -421,6 +470,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &CancellationToken,
             ClientHeaders,
             Option<TraceRef>,
+            Option<OperationKey>,
         ),
         started: Instant,
         principal: Arc<Principal>,
@@ -451,28 +501,34 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         check_wildcard(&snapshot, &principal, &row, &settings, &requested)?;
         let (fallbacks, controls_used) =
             self.judge_controls(&snapshot, &principal, &row, &controls)?;
-        let bound = svc
-            .guardrails
-            .bind(&BindCtx {
-                principal: &principal,
-                group: &row,
-                controls: &controls,
-                protocol: E::PROTOCOL,
-                stream: E::stream(&req),
-            })
-            .await?;
+        let guardrails = if origin.4.is_some() {
+            BoundGuardrails::none()
+        } else {
+            svc.guardrails
+                .bind(&BindCtx {
+                    request_id: origin.0,
+                    principal: &principal,
+                    group: &row,
+                    controls: &controls,
+                    protocol: E::PROTOCOL,
+                    stream: E::stream(&req),
+                })
+                .await?
+        };
         let (chain, view) = self
-            .run_pre_call(&principal, &row, &mut req, &controls, &bound)
+            .run_pre_call(&principal, &row, &mut req, &controls, &guardrails)
             .await?;
-        let (row, settings, requested, fallbacks, controls_used) =
-            match bound.route().filter(|decision| decision.group != row.id) {
-                None => (row, settings, requested, fallbacks, controls_used),
-                Some(decision) => {
-                    let target = self.reroute(&snapshot, &principal, &controls, decision.group)?;
-                    bound.pin(&decision).await;
-                    target
-                }
-            };
+        let (row, settings, requested, fallbacks, controls_used) = match guardrails
+            .route()
+            .filter(|decision| decision.group != row.id)
+        {
+            None => (row, settings, requested, fallbacks, controls_used),
+            Some(decision) => {
+                let target = self.reroute(&snapshot, &principal, &controls, decision.group)?;
+                guardrails.pin(&decision).await;
+                target
+            }
+        };
         let dropped = drop_params(&mut req, &controls)?;
         let Prepared {
             req: prepared,
@@ -512,10 +568,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let policy = call_policy(&settings, &controls);
         let deadline = started + Duration::from_millis(policy.budget_ms);
         let attached = self
-            .freeze_attached(&principal, requested.group, &value)
+            .freeze_attached(
+                &principal,
+                requested.group,
+                &value,
+                &guardrails,
+                (&snapshot, price),
+            )
             .await?;
         let frozen = Frozen {
             attached,
+            guardrails: Arc::new(guardrails),
+            parent: origin.4,
             spent: Arc::default(),
             meta,
             client_headers: origin.2,
@@ -1064,8 +1128,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             ops: vec![PlannedOp {
                 key,
                 role: OperationRole::Primary,
-                parent: None,
-                origin: UsageOrigin::User,
+                parent: f.parent,
+                origin: if f.parent.is_some() {
+                    UsageOrigin::System
+                } else {
+                    UsageOrigin::User
+                },
                 resource: ResourceRef::ModelGroup(group),
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,

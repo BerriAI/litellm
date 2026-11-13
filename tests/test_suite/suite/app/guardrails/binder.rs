@@ -9,15 +9,19 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_app::OsRandom;
 use litellm_app::auth::AuthError;
 use litellm_app::error::AppError;
-use litellm_app::guardrails::binder::SnapshotGuardrailBinder;
+use litellm_app::guardrails::billing::GuardrailAttached;
+use litellm_app::guardrails::binder::{
+    NoModelCalls, RequestModelsFactory, SnapshotGuardrailBinder,
+};
+use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_app::guardrails::resolver::{
     DriverFacts, DriverRule, GuardrailResolver, NoPolicySource,
 };
 use litellm_app::guardrails::runner::GuardrailRunner;
 use litellm_app::plugins::PluginRejection;
+use litellm_app::{OsRandom, SystemClock};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
@@ -30,8 +34,8 @@ use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
 use litellm_ports::clock::Clock;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ModelCallError, ModelCallReply,
-    ModelCallRequest, ModelCaller, ResolvedGuardrail, RoutePins,
+    Capabilities, GuardrailCx, GuardrailDriver, Metering, ModeSet, ModelCallError, ModelCallReply,
+    ModelCallRequest, ResolvedGuardrail, RoutePins,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_ports::telemetry::NoopServiceMetrics;
@@ -42,8 +46,11 @@ use serde_json::{Value, json};
 use ulid::Ulid;
 
 use crate::app::admission::e2e::Setup;
-use crate::app::inference::rig::{Edit, Rig, base_of, binding, closed_port};
+use crate::app::inference::attached::call;
+use crate::app::inference::rig::{Edit, Rig, STUB, base_of, binding, closed_base, closed_port};
+use crate::app::inference::success::PRICED_MODEL;
 use crate::support::bounded;
+use litellm_infra_postgres::ids::to_uuid;
 
 struct RouteDriver {
     name: &'static str,
@@ -105,18 +112,6 @@ impl DriverFacts for AnyDriver {
     }
 }
 
-struct NoModels;
-
-impl ModelCaller for NoModels {
-    fn call<'a>(
-        &'a self,
-        _group: &'a str,
-        _req: ModelCallRequest,
-    ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>> {
-        Box::pin(async { Err(ModelCallError::Unavailable) })
-    }
-}
-
 struct NoAlerts;
 
 impl OpsAlertWriter for NoAlerts {
@@ -156,7 +151,7 @@ async fn recorder() -> FaultProxy {
     .unwrap()
 }
 
-async fn serving(rig: &Rig, name: &str, granted: bool) -> (ModelGroupId, FaultProxy) {
+pub(super) async fn serving(rig: &Rig, name: &str, granted: bool) -> (ModelGroupId, FaultProxy) {
     let group = rig
         .group_granted(name, ModelGroupKind::Exact, GroupPolicy::default(), granted)
         .await;
@@ -171,7 +166,7 @@ async fn serving(rig: &Rig, name: &str, granted: bool) -> (ModelGroupId, FaultPr
     (group, proxy)
 }
 
-async fn publish_all(rig: &mut Rig) {
+pub(super) async fn publish_all(rig: &mut Rig) {
     let mut tx = rig.pg().begin().await.unwrap();
     for scope in [ConfigScope::Global, ConfigScope::Org(rig.stack.fx.org)] {
         bump(&mut tx, &scope).await.unwrap();
@@ -221,10 +216,18 @@ async fn install(rig: &mut Rig, probes: &[Probe]) -> Installed {
         ids.push(id);
     }
     publish_all(rig).await;
+    let pins = wire(rig, registry, Arc::new(NoModelCalls));
+    Installed { calls, ids, pins }
+}
+
+pub(super) fn wire(
+    rig: &Rig,
+    registry: StaticGuardrailRegistry,
+    models: Arc<dyn RequestModelsFactory>,
+) -> Arc<RedisRoutePins> {
     let runner = GuardrailRunner::new(
         Arc::new(registry),
         Arc::new(LoopbackEgressProvider::new()),
-        Arc::new(NoModels),
         Arc::new(NoAlerts),
         Arc::new(NoopServiceMetrics),
         Arc::new(FixedClock),
@@ -246,11 +249,12 @@ async fn install(rig: &mut Rig, probes: &[Probe]) -> Installed {
             Arc::new(runner),
             Arc::clone(&pins) as Arc<dyn RoutePins>,
             Duration::from_secs(3600),
+            models,
         )));
-    Installed { calls, ids, pins }
+    pins
 }
 
-fn body(model: &str, text: &str, session: Option<&str>) -> Value {
+pub(super) fn body(model: &str, text: &str, session: Option<&str>) -> Value {
     let mut litellm = json!({ "num_retries": 0 });
     if let Some(session) = session {
         litellm["session_id"] = json!(session);
@@ -519,6 +523,155 @@ async fn pipeline_without_guardrails_is_unchanged() {
                 .unwrap_or_else(PoisonError::into_inner)
                 .len(),
             1
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+struct JudgeDriver {
+    group: &'static str,
+    calls: Arc<AtomicU64>,
+    replies: Arc<std::sync::Mutex<Vec<Result<ModelCallReply, ModelCallError>>>>,
+}
+
+impl GuardrailDriver for JudgeDriver {
+    fn name(&self) -> &'static str {
+        "judge_probe"
+    }
+
+    fn supported_modes(&self) -> ModeSet {
+        ModeSet::of(&[Mode::PreCall])
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
+        Some(Metering {
+            provider: "bedrock".to_owned(),
+            model: "bedrock/guardrails".to_owned(),
+            units: Vec::new(),
+            in_spend: true,
+            free_on_failure: false,
+        })
+    }
+
+    fn check<'a>(
+        &'a self,
+        cx: &'a GuardrailCx<'a>,
+    ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let reply = cx
+                .models
+                .call(
+                    self.group,
+                    ModelCallRequest {
+                        system: Some("judge".to_owned()),
+                        user: "is this fine".to_owned(),
+                        max_output_tokens: Some(8),
+                    },
+                )
+                .await;
+            self.replies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(reply);
+            Ok(Verdict::Allow)
+        })
+    }
+
+    fn validate<'a>(
+        &'a self,
+        _cfg: &'a ResolvedGuardrail,
+    ) -> BoxFuture<'a, Result<(), ConfigError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_guardrail_model_call_is_billed_to_the_caller_and_not_guardrailed_again() {
+    bounded(async {
+        let mut rig = Rig::open("binder_model_call", Setup::default()).await;
+        let (_home, home_proxy) = serving(&rig, "home-judged", true).await;
+        let judge = rig
+            .group("judge-model", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        rig.deployment(judge, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        let calls = Arc::new(AtomicU64::new(0));
+        let replies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = StaticGuardrailRegistry::new()
+            .register(
+                &["judge_probe"],
+                Arc::new(JudgeDriver {
+                    group: "judge-model",
+                    calls: Arc::clone(&calls),
+                    replies: Arc::clone(&replies),
+                }),
+            )
+            .unwrap();
+        let id = GuardrailFixture::instance(
+            rig.pg(),
+            &InstanceSpec {
+                name: "judge_probe".to_owned(),
+                driver: "judge_probe".to_owned(),
+                owner_org: Some(rig.stack.fx.org),
+                group_name: None,
+                default_on: false,
+                enforced: false,
+                priority: 0,
+                weight: 1,
+                status: "active".to_owned(),
+                modes: vec!["pre_call".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+        GuardrailFixture::mount(rig.pg(), "org", rig.stack.fx.org.ulid(), id)
+            .await
+            .unwrap();
+        publish_all(&mut rig).await;
+        let models = Arc::new(PipelineModels::default());
+        models.connect(&rig.svc);
+        wire(&rig, registry, models);
+        rig.attached
+            .delegate(Arc::new(GuardrailAttached::new(Arc::new(SystemClock))));
+
+        let (request, outcome) = call(&rig, body("home-judged", "hi", None)).await;
+        assert!(reached_upstream(&outcome), "{outcome:?}");
+        assert_eq!(home_proxy.captured_requests().len(), 1);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the judge call is not checked by the guardrail that made it"
+        );
+        {
+            let replies = replies.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(replies.len(), 1);
+            let reply = replies[0].as_ref().expect("the judge model answered");
+            assert_eq!(reply.text, "original");
+        }
+        assert_eq!(
+            rig.stack.operations().await,
+            3,
+            "the main call, its guardrail check and the judge call are all in the caller's ledger"
+        );
+        let children = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM billing_operations c
+               JOIN billing_operations p ON p.id = c.parent_operation_id
+               WHERE p.request_id = $1 AND p.slot = 0 AND c.request_id <> $1 AND c.origin = 'system'"#,
+            to_uuid(request.ulid())
+        )
+        .fetch_one(rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(
+            children, 1,
+            "the judge call is a system-origin child of the main operation"
         );
         rig.close().await;
     })
