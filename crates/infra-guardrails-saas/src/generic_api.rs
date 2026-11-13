@@ -224,7 +224,7 @@ fn static_headers(
         let tenant = config.flavor_value(key).ok_or_else(|| invalid(key))?;
         Uuid::parse_str(tenant).map_err(|_| invalid(key))?;
         headers.push((
-            HeaderName::from_static(*header),
+            HeaderName::from_static(header),
             HeaderValue::from_str(tenant).map_err(|_| invalid(key))?,
         ));
     }
