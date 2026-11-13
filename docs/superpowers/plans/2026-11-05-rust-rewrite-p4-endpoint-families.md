@@ -577,7 +577,7 @@ OD-1 已裁定 P4 在 OpenAI 线格式上实现全部新端口。核对代码：
 
 **Task 21e: openai 的 assistants、containers、evals，google 的 generateContent 与 Live，anthropic 的 skills**（依赖 Task 15、20、22、11）
 - Files: Create `crates/infra-providers-openai/src/{assistants.rs, containers.rs, evals.rs}`、`crates/infra-providers-google/src/{native.rs, live.rs}`、`crates/infra-providers-anthropic/src/skills.rs`。
-- Test: `tests/test_suite/suite/infra_providers/p4_native.rs`：`assistants_threads_runs_build_expected_requests`、`containers_create_and_files_build_expected_requests`、`evals_and_eval_runs_build_expected_requests_and_pass_status_literals`、`gemini_generate_content_builds_model_path_and_alt_sse`、`gemini_count_tokens_builds_request`、`gemini_live_connect_builds_ws_url_and_auth`、`skills_create_get_delete_build_expected_requests`。live：`e2e::p4_native_live::*`（skip）。
+- Test: `tests/test_suite/suite/infra_providers/p4_native.rs`：`assistants_threads_runs_build_expected_requests`、`containers_create_and_files_build_expected_requests`、`evals_and_eval_runs_build_expected_requests_and_pass_status_literals`、`gemini_generate_content_builds_model_path_and_alt_sse`、`gemini_live_connect_builds_ws_url_and_auth`、`skills_create_get_delete_build_expected_requests`。live：`e2e::p4_native_live::*`（skip）。
 - 提交 `feat(providers): assistants, containers, evals, gemini native, live and skills adapters`。
 
 ### Task 23: 附属子调用框架（§8.18.8，§8.18.1 `AdmissionBatch` 的 slot 与角色）
@@ -801,7 +801,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 - **E-T27-5**：新增配置键 `[passthrough] anonymous_per_minute`（默认 60，`auth=none` 端点按来源 IP 的每分钟请求数）与 `[uploads] idle_timeout`、`total_timeout`、`file_bytes.<route>`（bootstrap 文件视为平台管理员，可调高路由上限）。passthrough 路由表每 30 秒从注册表重读一次（没有跨实例通知通道，这是其他实例写入的可见性上界）。
 - **E-T27-6**：内置路由表只登记网关自己服务的无参路径（`/v1`、无前缀与 `/openai/v1` 三种前缀乘以各族集合路径，外加 utils、event_logging、health 与 vertex live），按设计规则 ① 让同路径同方法的配置端点不生效。带 `{id}` 的路由无法按路径登记，其下的配置端点按规则 ② 优先于内置路由，`builtin_routes_first = true` 可整体反转。设计里的 provider 内置通配前缀（`/openai/{endpoint}` 等）没有目标解析实现，本任务不登记，需要用户裁定（见任务报告）。
 - **E-T27-7**：每个实例（接收请求的角色）本地运行 job poller、托管资源补偿、`CancelSweeper`、取消订阅与路由表重读；leader 任务为 `responses_cleanup` 与 `storage_meter`（均 admin only）。`BackgroundRecovery` 作为唯一钩子注册进 `RecoveryLoop`。关停时 `BackgroundRegistry::close` 随 `drain.begin()` 立即生效，`drain(remaining)` 到期取消仍在运行的 background 执行并按已得证据结算，gateway-executed batch 的任务与调用任务一起在宽限期内等待。
-- **E-T27-8**：计划中的"延迟 crypto-shred 前置检查 leader 任务"本任务未做：`DeferredEffect::DekCryptoShred` 只是级联删除返回的后续项，没有持久化队列可供任务消费，需要先有设计。托管资源的跨实例缓存失效没有通知通道，由 `cache_ttl_seconds`（默认 30 秒）界定。指标只落地 `litellm_async_job_poll_total{kind,outcome}`（封闭集合，`closed_label` 折叠未知值为 `other`），`endpoint_family`、`shape`、`state` 三个标签的序列在 P8 有生产者之前没有来源。计划项 `gemini_count_tokens_builds_request` 建议删除（`CountTokensProvider` 是 Anthropic 形态，Gemini countTokens 在本地计数），待用户确认。
+- **E-T27-8**：计划中的"延迟 crypto-shred 前置检查 leader 任务"本任务未做：`DeferredEffect::DekCryptoShred` 只是级联删除返回的后续项，没有持久化队列可供任务消费，需要先有设计。托管资源的跨实例缓存失效没有通知通道，由 `cache_ttl_seconds`（默认 30 秒）界定。指标只落地 `litellm_async_job_poll_total{kind,outcome}`（封闭集合，`closed_label` 折叠未知值为 `other`），`endpoint_family`、`shape`、`state` 三个标签的序列在 P8 有生产者之前没有来源。计划项 `gemini_count_tokens_builds_request` 已按用户裁定（UD-29）从计划删除（`CountTokensProvider` 是 Anthropic 形态，Gemini countTokens 在本地计数），待用户确认。
 - **E-FU-1（P4 后续，2026-11-10，用户已裁定）**：Anthropic messages 的请求推导上界。`UsageParser::request_limits` 与 `PassthroughService::derived_bound`：输入上界取请求体字节数，输出取 `max_tokens`，结算额以上界封顶并记 `capped_from`。`cache_control`、`service_tier`、`inference_geo`、`speed`、provider 自跑工具、无正数 `max_tokens` 一律不推导（fail closed）。提交 `3137d42f51`。设计 §8.18.10 后续回写、ADR-037 决定 9。
 - **E-FU-2（用户已裁定）**：向量库搜索是可计费的准入 operation（`AdmissionShape::VECTOR_STORE_SEARCH`），上界为每个查询字符串一个 `SearchQueries` 加查询文本字节数，`rewrite_query: true` 或非文本查询不可界定。**E-T14b-1**：目录里没有 `SearchQueries` 单价时，硬预算作用域拒绝，其余放行并留待恢复，维持现状。真实 embedding token 计量推迟到 P9。提交 `3c27579b34`。ADR-037 决定 10。
 - **E-FU-3**：重复挂载由唯一索引保证，冲突映射为 400 `InvalidRequest`。提交 `68568a6cb0`（DDL）、`209ab1038f`。ADR-037 决定 11。
@@ -943,7 +943,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 - 反向表 27：`ManagedResourceReconcile` 与 poller 为每实例本地循环，leader 任务只有 `responses_cleanup` 与 `storage_meter`。
 - 反向表 28：`p4_exit.rs` 计划名字中六个未写（验证欠账），三个 live 门控，一个（`legacy_response_id_is_404`）为进程级真实用例。
 - 附录 A.2 只改了不依赖真实字节的三条 `/utils/*` 行，其余保持"实现中"（E-LIVE-1）。`xtask parity` 与 `docs/parity/ledger.toml` 的工具层（P12 Task 5）未落地，Step 3b 写作"工具层落地后补做"，不阻塞阶段代码退出。
-- 待用户裁定（均未改行为）：provider 内置 passthrough 通配路由；官方 SDK WebSocket 子协议密钥认证缺口；`gemini_count_tokens_builds_request` 的删除（`FileCopier` 已于 2026-11-10 裁定并实现，见 E-FU-4）。
+- 待用户裁定（均未改行为）：provider 内置 passthrough 通配路由；官方 SDK WebSocket 子协议密钥认证缺口；（`gemini_count_tokens_builds_request` 已按用户裁定（UD-29）从计划删除，`FileCopier` 已于 2026-11-10 裁定并实现，见 E-FU-4）。
 
 **阶段全量门禁**：见任务 29 报告（本阶段只跑了涉及 crate 的 fmt、clippy、deps、sqlx-prepare 检查与过滤测试批；全量 `cargo test` 与 llvm-cov 的结果在报告里如实说明）。
 
