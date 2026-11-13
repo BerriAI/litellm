@@ -1076,3 +1076,23 @@ async fn a_batch_call_without_header_credentials_is_refused_unsent() {
     assert_eq!(polled.class, UpstreamErrorClass::Auth);
     assert!(server.requests().is_empty());
 }
+
+#[tokio::test]
+async fn the_batches_port_takes_its_requests_inline_and_refuses_a_file_reference() {
+    let server = RecordingServer::start().await.unwrap();
+    let input = stored_input(&server).await;
+    let ports = adapter().ports();
+    let batches = ports.families.batches.expect("anthropic serves batches");
+    assert!(batches.takes_stored_lines());
+    let target = Target::new("anthropic", &server.base_url(), MODEL);
+    let (view, creds, span) = (target.view(), credentials(), tracing::Span::none());
+    let error = batches
+        .submit(call(batch_request(&input), &view, &creds, &span))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, false)
+    );
+    assert!(server.requests().is_empty());
+}
