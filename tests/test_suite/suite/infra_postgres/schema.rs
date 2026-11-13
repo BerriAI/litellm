@@ -890,6 +890,10 @@ async fn event_outbox_kind_check_includes_mcp() {
 }
 
 #[tokio::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "role names and the grant block are only known at run time"
+)]
 async fn sandbox_privileges_split_between_runner_and_gateway_roles() {
     const SCHEMA_SQL: &str = include_str!("../../../../scripts/schema.sql");
     let db = TestDb::fresh("schema_sandbox_roles").unwrap();

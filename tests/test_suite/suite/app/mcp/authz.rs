@@ -224,31 +224,33 @@ impl Rig {
             .iter()
             .map(|(server, tool)| serde_json::json!({"server": server, "tool": tool}))
             .collect();
-        sqlx::query(
+        sqlx::query!(
             "INSERT INTO mcp_permissions (id, subject_kind, subject_id, servers, toolsets, tool_block)
              VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (subject_kind, subject_id) DO UPDATE
                 SET servers = EXCLUDED.servers, toolsets = EXCLUDED.toolsets,
                     tool_block = EXCLUDED.tool_block, version = mcp_permissions.version + 1",
+            to_uuid(Ulid::new()),
+            kind,
+            to_uuid(subject),
+            &servers,
+            &toolsets,
+            serde_json::Value::Array(blocked),
         )
-        .bind(to_uuid(Ulid::new()))
-        .bind(kind)
-        .bind(to_uuid(subject))
-        .bind(servers)
-        .bind(toolsets)
-        .bind(serde_json::Value::Array(blocked))
         .execute(&self.pool)
         .await
         .unwrap();
     }
 
     async fn remove(&self, kind: &str, subject: Ulid) {
-        sqlx::query("DELETE FROM mcp_permissions WHERE subject_kind = $1 AND subject_id = $2")
-            .bind(kind)
-            .bind(to_uuid(subject))
-            .execute(&self.pool)
-            .await
-            .unwrap();
+        sqlx::query!(
+            "DELETE FROM mcp_permissions WHERE subject_kind = $1 AND subject_id = $2",
+            kind,
+            to_uuid(subject),
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
     }
 
     async fn close(self) {
