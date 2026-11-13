@@ -309,6 +309,7 @@ CREATE TABLE provider_spec_attestations (
   spec_id text NOT NULL, spec_hash bytea NOT NULL CHECK (octet_length(spec_hash) = 32),
   attested_by uuid NOT NULL REFERENCES users (id), contract_evidence jsonb NOT NULL,
   attested_at timestamptz NOT NULL DEFAULT now(),
+  breach_flagged_at timestamptz,
   PRIMARY KEY (spec_id, spec_hash)
 );
 -- P5 Task 4：免费额度计数（§6.4 search_free_requests、§8.23.9），只在结算事务内扣减
@@ -320,7 +321,8 @@ CREATE TABLE free_quota_counters (
 CREATE TABLE price_override_versions (
   revision bigint PRIMARY KEY CHECK (revision >= 0), content jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
 );
-INSERT INTO price_override_versions (revision, content) VALUES (0, '{}');
+-- P5 Task 18 (E-P5T18-5): xAI image generation output rates from https://docs.x.ai/docs/models, fetched 2026-11-11, pending live verification (live register section 32). The catalog rows carry only input_cost_per_image.
+INSERT INTO price_override_versions (revision, content) VALUES (0, '{"model_price_overrides": {"xai/grok-imagine-image": {"output_cost_per_image": 0.02}, "xai/grok-imagine-image-2.0": {"output_cost_per_image": 0.04}}}');
 -- 补价重算进度（§8.4.2.3，P3 D26）：已处理到的覆盖价版本
 CREATE TABLE price_backfill_state (
   id smallint PRIMARY KEY CHECK (id = 1), overrides_revision bigint NOT NULL DEFAULT 0,
@@ -824,6 +826,10 @@ CREATE TABLE batch_input_bounds (
   output_token_bound bigint NOT NULL CHECK (output_token_bound >= 0), image_units_bound bigint NOT NULL DEFAULT 0 CHECK (image_units_bound >= 0),
   computed_with text NOT NULL,
   PRIMARY KEY (file_id, endpoint, model_group_id)
+);
+-- 上游把 batch 请求内联（anthropic）时网关自己保存的输入行（§8.18.6.4，E-P5T23-1）：团队 DEK 加密，文件进入 deleting 时删除
+CREATE TABLE batch_input_lines (
+  file_id text PRIMARY KEY REFERENCES managed_resources (id), lines_enc bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
 );
 
 -- 配置定义的透传端点（§8.18.9）。org_id 为 NULL 表示全局端点

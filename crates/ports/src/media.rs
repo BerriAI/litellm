@@ -13,7 +13,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use litellm_domain::cost::bound::{BoundInputs, ImageTierBound};
-use litellm_domain::usage::{ImageQuality, ImageSize};
+use litellm_domain::usage::{ImageQuality, ImageSize, ServiceUnit};
 use litellm_protocol::{audio, images, moderations, ocr, rerank};
 use rust_decimal::Decimal;
 use serde::de::Error as _;
@@ -126,6 +126,10 @@ impl<'de, F> Deserialize<'de> for Staged<F> {
     }
 }
 
+fn file_count(files: &[StagedFile]) -> u64 {
+    u64::try_from(files.len()).unwrap_or(u64::MAX)
+}
+
 /// The input of a speech request is counted in characters.
 fn characters(text: &str) -> u64 {
     u64::try_from(text.chars().count()).unwrap_or(u64::MAX)
@@ -178,6 +182,18 @@ pub fn image_tier(size: Option<&str>, quality: Option<&str>) -> ImageTierBound {
             ImageTierBound::Exact(ImageSize::new(size), ImageQuality::new(quality))
         }
         _ => ImageTierBound::Auto,
+    }
+}
+
+/// The `ImageCount` unit of the tier an image request names; a tier left open or asked for as
+/// `auto` keeps the label `auto`.
+pub fn image_unit(size: Option<&str>, quality: Option<&str>) -> ServiceUnit {
+    fn label(value: Option<&str>) -> &str {
+        value.filter(|value| !value.is_empty()).unwrap_or(AUTO)
+    }
+    ServiceUnit::ImageCount {
+        size: ImageSize::new(label(size)),
+        quality: ImageQuality::new(label(quality)),
     }
 }
 
@@ -246,18 +262,24 @@ pub fn bound_inputs(body: &MediaBody) -> BoundInputs {
             req.quality.as_deref(),
             req.stream == Some(true),
         ),
-        MediaBody::ImageEdit(staged) => image_inputs(
-            staged.fields.n,
-            staged.fields.size.as_deref(),
-            staged.fields.quality.as_deref(),
-            staged.fields.stream == Some(true),
-        ),
-        MediaBody::ImageVariation(staged) => image_inputs(
-            staged.fields.n,
-            staged.fields.size.as_deref(),
-            Some("standard"),
-            false,
-        ),
+        MediaBody::ImageEdit(staged) => BoundInputs {
+            image_in_n: Some(file_count(&staged.files)),
+            ..image_inputs(
+                staged.fields.n,
+                staged.fields.size.as_deref(),
+                staged.fields.quality.as_deref(),
+                staged.fields.stream == Some(true),
+            )
+        },
+        MediaBody::ImageVariation(staged) => BoundInputs {
+            image_in_n: Some(file_count(&staged.files)),
+            ..image_inputs(
+                staged.fields.n,
+                staged.fields.size.as_deref(),
+                Some("standard"),
+                false,
+            )
+        },
         MediaBody::Transcription(staged) => {
             audio_inputs(&staged.files, staged.fields.stream == Some(true))
         }

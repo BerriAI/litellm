@@ -102,6 +102,9 @@ impl Default for FilesConfig {
 /// The bounds a batch input file leaves behind, written by the tap and read by `finish`.
 type BoundsSlot = Arc<Mutex<Option<Vec<GroupBound>>>>;
 
+/// The validated lines of a batch input file, kept for the upstreams that take them inline.
+type LinesSlot = Arc<Mutex<Option<Vec<u8>>>>;
+
 /// One file creation as the resource service passes it to every target deployment.
 pub struct FileCreate {
     fields: files::CreateRequest,
@@ -153,6 +156,13 @@ impl FilesEndpoint {
             tracing::error!(event = "files_credentials_failed", deployment = %row.id, %error);
             gateway_fault(UpstreamErrorClass::Auth)
         })
+    }
+
+    fn takes_stored_lines(&self, row: &DeploymentRow) -> bool {
+        self.providers
+            .get(&litellm_ports::provider::ProviderId(row.provider.clone()))
+            .and_then(|ports| ports.families.batches.clone())
+            .is_some_and(|port| port.takes_stored_lines())
     }
 
     /// The bytes of the file on one deployment.
@@ -541,8 +551,17 @@ impl FilesService {
             .map_or(limit.file_bytes, |declared| declared.min(limit.file_bytes))
             .max(1);
         let bounds = BoundsSlot::default();
-        let tap = (plan.purpose == "batch")
-            .then(|| self.jsonl_tap(&up.principal, limit.max_lines, &bounds));
+        let lines = LinesSlot::default();
+        let keeps_lines = plan.purpose == "batch"
+            && self.some_target_takes_stored_lines(&up.principal, &plan.groups);
+        let tap = (plan.purpose == "batch").then(|| {
+            self.jsonl_tap(
+                &up.principal,
+                limit.max_lines,
+                &bounds,
+                keeps_lines.then_some(&lines),
+            )
+        });
         let fanout = Fanout::new(
             part.body,
             FanoutSpec {
@@ -592,7 +611,43 @@ impl FilesService {
                 .await?;
             return Err(error.into());
         }
+        if keeps_lines {
+            self.keep_lines(&provisioned.record, &lines, &up.principal)
+                .await?;
+        }
         Ok(file_object(&provisioned.record))
+    }
+
+    fn some_target_takes_stored_lines(
+        &self,
+        principal: &Principal,
+        groups: &[ModelGroupId],
+    ) -> bool {
+        let snapshot = self.snapshot.load();
+        groups
+            .iter()
+            .flat_map(|group| group_deployments(&snapshot, principal, *group))
+            .any(|row| self.endpoint.takes_stored_lines(&row))
+    }
+
+    /// Keeps the lines the tap validated; a file whose lines cannot be kept is deleted, since a
+    /// batch on an upstream that takes its requests inline could never be created from it.
+    async fn keep_lines(
+        &self,
+        file: &ResourceRow,
+        slot: &LinesSlot,
+        principal: &Principal,
+    ) -> Result<(), AppError> {
+        let kept = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let stored = match kept {
+            Some(lines) => self.resources.put_batch_input(file, &lines).await,
+            None => Err(AppError::Internal("the batch lines were not kept")),
+        };
+        if let Err(error) = stored {
+            self.resources.delete(file.id.as_str(), principal).await?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn plan(&self, principal: &Principal, fields: &TextFields) -> Result<Plan, AppError> {
@@ -655,6 +710,7 @@ impl FilesService {
         principal: &Arc<Principal>,
         max_lines: Option<u64>,
         slot: &BoundsSlot,
+        keep: Option<&LinesSlot>,
     ) -> Box<dyn Tap> {
         let computed_with = match &self.cfg.tokenizer {
             Some(tokenizer) => tokenizer.name().to_owned(),
@@ -668,6 +724,7 @@ impl FilesService {
             snapshot: self.snapshot.load(),
             principal: Arc::clone(principal),
             slot: Arc::clone(slot),
+            kept: keep.map(|slot| (Vec::new(), Arc::clone(slot))),
             tokenizer: self.cfg.tokenizer.clone(),
             min_bytes_per_token: self.cfg.min_bytes_per_token,
             default_max_output: self.cfg.default_max_output_tokens,
@@ -882,6 +939,7 @@ struct JsonlTap {
     snapshot: Arc<Snapshot>,
     principal: Arc<Principal>,
     slot: BoundsSlot,
+    kept: Option<(Vec<u8>, LinesSlot)>,
     tokenizer: Option<Arc<dyn Tokenizer>>,
     min_bytes_per_token: NonZeroU64,
     default_max_output: u64,
@@ -945,7 +1003,12 @@ impl JsonlTap {
             .ok_or(AppError::Internal("the batch file was already finished"))?;
         aggregate
             .push(&line, model.group, &bound)
-            .map_err(bound_refusal)
+            .map_err(bound_refusal)?;
+        if let Some((lines, _)) = &mut self.kept {
+            lines.extend_from_slice(raw);
+            lines.push(b'\n');
+        }
+        Ok(())
     }
 }
 
@@ -982,6 +1045,9 @@ impl Tap for JsonlTap {
                 return Err(invalid("the batch file has no requests"));
             }
             *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(bounds);
+            if let Some((lines, slot)) = self.kept.take() {
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(lines);
+            }
             Ok(())
         })
     }

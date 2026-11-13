@@ -123,6 +123,30 @@ fn granted(snapshot: &Snapshot, principal: &Principal, group: ModelGroupId) -> b
     })
 }
 
+/// Whether `principal` may route to `row` given who owns its credential: a credential owned by a
+/// user is used only for that user's own keys.
+pub(super) fn credential_owner_allows(
+    snapshot: &Snapshot,
+    principal: &Principal,
+    row: &DeploymentRow,
+) -> bool {
+    let Some(credential) = row.credential_id else {
+        return true;
+    };
+    let credentials = match row.owner_org {
+        None => Some(&snapshot.global.credentials),
+        Some(org) => snapshot.orgs.get(&org).map(|config| &config.credentials),
+    };
+    let Some(found) =
+        credentials.and_then(|rows| rows.iter().find(|candidate| candidate.id == credential))
+    else {
+        return false;
+    };
+    found
+        .owner_user_id
+        .is_none_or(|user| principal.user == Some(user))
+}
+
 /// The deployments of the group that this request may still try, in snapshot order.
 pub(super) fn build<'a>(
     snapshot: &Snapshot,
@@ -134,7 +158,11 @@ pub(super) fn build<'a>(
     group
         .deployments
         .iter()
-        .filter(|row| row.model_group_id == group.row.id && !req.excluded.contains(&row.id))
+        .filter(|row| {
+            row.model_group_id == group.row.id
+                && !req.excluded.contains(&row.id)
+                && credential_owner_allows(snapshot, req.principal, row)
+        })
         .map(|row| candidate(snapshot, req, row, providers, local(row.id)))
         .collect()
 }

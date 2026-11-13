@@ -4,3 +4,4 @@ mod multipart;
 mod policy;
 mod record;
 mod stream;
+mod upload;

@@ -22,8 +22,10 @@ use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFac
 use litellm_domain::authz::{AuthMethod, Caller, KeyScope, Subject};
 use litellm_domain::cost::bound::Unboundable;
 use litellm_domain::cost::catalog::{CatalogDocument, parse_document};
+use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
     CatalogVersionId, CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, TeamId,
+    UserId,
 };
 use litellm_domain::limits::{LimitScope, ScopeKind};
 use litellm_domain::router::UpstreamErrorClass;
@@ -40,16 +42,16 @@ use litellm_ports::catalog::{
 };
 use litellm_ports::clock::{Clock, RandomDraw};
 use litellm_ports::config::{
-    ConfigScope, ConfigSnapshotData, ConfigSubscription, DeploymentRow, GlobalConfig, GrantRow,
-    Grantee, GroupSettings, McpConfig, ModelGroupRow, OrgConfig, OrgRow, PartialSnapshotData, RevisionVector,
-    SnapshotError, SnapshotSource, SubscriptionEvent,
+    ConfigScope, ConfigSnapshotData, ConfigSubscription, CredentialRow, DeploymentRow, GlobalConfig,
+    GrantRow, Grantee, GroupSettings, McpConfig, ModelGroupRow, OrgConfig, OrgRow,
+    PartialSnapshotData, RevisionVector, SnapshotError, SnapshotSource, SubscriptionEvent,
 };
 use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
 use litellm_ports::provider::{
     Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, ParamMatrix, Protocol,
     ProtocolSet, Provider, ProviderId, ProviderPorts, ProviderRegistry,
 };
-use litellm_ports::secrets::KekState;
+use litellm_ports::secrets::{KekId, KekState, SealedRecord};
 use litellm_test_suite::redis::TestRedis;
 use ulid::Ulid;
 use url::Url;
@@ -344,6 +346,9 @@ pub(crate) struct World {
     pub(crate) deployments: Vec<DeploymentRow>,
     pub(crate) org_groups: Vec<ModelGroupRow>,
     pub(crate) org_deployments: Vec<DeploymentRow>,
+    pub(crate) credentials: Vec<CredentialRow>,
+    pub(crate) org_credentials: Vec<CredentialRow>,
+    pub(crate) user: Option<UserId>,
     pub(crate) grants: Vec<GrantRow>,
     pub(crate) catalog: Option<Vec<u8>>,
     pub(crate) providers: Vec<(&'static str, Vec<Protocol>)>,
@@ -366,6 +371,9 @@ impl World {
             deployments: Vec::new(),
             org_groups: Vec::new(),
             org_deployments: Vec::new(),
+            credentials: Vec::new(),
+            org_credentials: Vec::new(),
+            user: None,
             grants: Vec::new(),
             catalog: None,
             providers: vec![
@@ -498,6 +506,13 @@ impl World {
     }
 
     /// Publishes the rows and builds the router over a fresh Redis prefix.
+    pub(crate) fn stored_credential(&mut self) -> CredentialId {
+        let row = credential_row(None, None);
+        let id = row.id;
+        self.credentials.push(row);
+        id
+    }
+
     pub(crate) async fn start(self, case: &str) -> Fx {
         let redis = TestRedis::new(case).unwrap();
         let store = Arc::new(FlakyStore {
@@ -576,7 +591,7 @@ impl World {
             teams: Vec::new(),
             model_groups: self.org_groups.clone(),
             deployments: self.org_deployments.clone(),
-            credentials: Vec::new(),
+            credentials: self.org_credentials.clone(),
             projects: Vec::new(),
             tags: Vec::new(),
             grants: self.grants.clone(),
@@ -587,7 +602,7 @@ impl World {
             global: GlobalConfig {
                 model_groups: self.groups.clone(),
                 deployments: self.deployments.clone(),
-                credentials: Vec::new(),
+                credentials: self.credentials.clone(),
                 active_catalog,
                 kek: self.kek.clone(),
                 overrides_revision: 0,
@@ -622,7 +637,7 @@ impl World {
             org: self.org,
             team: self.team,
             project: self.project,
-            user: None,
+            user: self.user,
             service_account: None,
             membership: None,
             scopes: BTreeSet::from([KeyScope::Inference]),
@@ -801,6 +816,28 @@ impl Fx {
 
 pub(crate) fn credential() -> CredentialId {
     CredentialId::new(Ulid::new())
+}
+
+/// A stored credential row owned by `owner_org` and, when set, by one user of it.
+pub(crate) fn credential_row(
+    owner_org: Option<OrgId>,
+    owner_user: Option<UserId>,
+) -> CredentialRow {
+    CredentialRow {
+        id: credential(),
+        owner_org,
+        owner_user_id: owner_user,
+        name: "credential".to_owned(),
+        kind: CredentialKind::OauthDevice,
+        allowed_provider: None,
+        allowed_origins: Vec::new(),
+        sealed: SealedRecord {
+            kek_id: KekId("k1".to_owned()),
+            wrapped_dek: Vec::new(),
+            ciphertext: Vec::new(),
+        },
+        version: 1,
+    }
 }
 
 /// A request budget that ends `ms` from now on the system clock.

@@ -16,6 +16,11 @@ base_url_override = "deployment"
 chat = "/chat/completions"
 responses = "/responses"
 models = "/models"
+image_generations = "/images/generations"
+audio_transcriptions = "/stt"
+files = "/files"
+videos = "/videos"
+batches = "/batches"
 
 [auth]
 kind = "header"
@@ -80,6 +85,37 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "unbounded"
 file_input = "unbounded"
+
+# X4 = https://docs.x.ai/openapi.json, X5 = https://docs.x.ai/developers/model-capabilities/audio/speech-to-text
+# (checked 2026-11-11, doc, not recorded): image generation answers `data[].url` or `b64_json` with no
+# usage on the synchronous path, speech to text is a multipart `file` upload to `/stt` whose response
+# carries `duration`.
+[services.images_generate]
+units = "count"
+
+[services.audio_transcription]
+units = "seconds"
+
+# X6 = https://docs.x.ai/developers/advanced-api-usage/batch-api, X7 = https://docs.x.ai/developers/model-capabilities/video/generation
+# and X8 = https://docs.x.ai/developers/files/managing-files (checked 2026-11-12, doc, not recorded). A batch is
+# created from an uploaded JSONL `input_file_id`, reports `state` counters instead of a status (the translator
+# synthesizes in_progress, completed and cancelled from them), is cancelled at `/batches/{id}:cancel` and lists
+# its results in pages. A video is created at `/videos/generations`, polled at `/videos/{request_id}` and ends in
+# done or failed (expired is mapped too, X7 does not say whether a failed or expired job is billed, so only a
+# done job carries seconds). The clip is a temporary `video.url` the client downloads itself. Files are
+# uploaded as `file` and `purpose`, retrieved, downloaded and deleted by id.
+[services.files]
+units = "count"
+
+[services.video_create]
+units = "seconds"
+native = "xai_video"
+status_map = { done = "completed", failed = "failed", expired = "expired" }
+
+[services.batches]
+units = "count"
+native = "xai_batches"
+status_map = { completed = "completed", cancelled = "cancelled" }
 
 [capabilities]
 tools = true

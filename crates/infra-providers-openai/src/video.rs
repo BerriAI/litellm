@@ -3,32 +3,21 @@
 
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
-use litellm_domain::money::Quantity;
 use litellm_domain::router::UpstreamErrorClass;
-use litellm_domain::usage::{ServiceUnit, Usage, VideoResolution};
+use litellm_domain::usage::Usage;
 use litellm_infra_providers_core::exchange::refused;
+use litellm_infra_providers_core::services::wire::video_usage;
 use litellm_ports::provider::{
     Call, CancelAck, DeploymentView, JobPoll, ProviderFuture, ProviderJobRef, ResolvedCredentials,
     UpstreamError, VideoProvider, VideoRequest, upstream_model_of,
 };
 use litellm_protocol::video;
-use rust_decimal::Decimal;
 
 use crate::families::{Ctx, OpenAiFamilies, Spec};
 use crate::status;
-use crate::usage::requested;
 
 const VIDEOS: &str = "videos";
 const UNSUPPORTED: u16 = 501;
-
-/// The tier label of a `WIDTHxHEIGHT` size: its shorter side, as `720p`.
-fn resolution(size: Option<&str>) -> VideoResolution {
-    let label = size
-        .and_then(|size| size.split_once('x'))
-        .and_then(|(width, height)| Some(width.parse::<u32>().ok()?.min(height.parse().ok()?)))
-        .map_or_else(|| "auto".to_owned(), |side| format!("{side}p"));
-    VideoResolution::new(&label)
-}
 
 impl VideoProvider for OpenAiFamilies {
     fn submit<'a>(&'a self, call: Call<'a, VideoRequest>) -> ProviderFuture<'a, ProviderJobRef> {
@@ -96,23 +85,7 @@ impl VideoProvider for OpenAiFamilies {
         _job: &'a ProviderJobRef,
         status: &'a video::Video,
     ) -> ProviderFuture<'a, Usage> {
-        Box::pin(async move {
-            let mut usage = requested();
-            let seconds = status
-                .seconds
-                .as_deref()
-                .and_then(|seconds| seconds.parse::<Decimal>().ok())
-                .and_then(|seconds| Quantity::new(seconds).ok());
-            if let Some(seconds) = seconds {
-                usage.service.insert(
-                    ServiceUnit::VideoOutSeconds {
-                        resolution: resolution(status.size.as_deref()),
-                    },
-                    seconds,
-                );
-            }
-            Ok(usage)
-        })
+        Box::pin(std::future::ready(Ok(video_usage(status))))
     }
 
     fn content_on<'a>(

@@ -31,7 +31,8 @@ const VERSION_PARAM: &str = "anthropic_version";
 const DEFAULT_VERSION: &str = "2023-06-01";
 const FILE_FIELDS: [&str; 2] = ["files[]", "files"];
 const UPLOAD_FIELD: &str = "files[]";
-const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+const COLLECTION: &str = "skills";
+pub(crate) const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 const PROVEN_ZERO: [u16; 5] = [400, 401, 403, 404, 429];
 
 #[derive(Clone)]
@@ -44,7 +45,7 @@ pub struct SkillsDeps {
 }
 
 pub struct SkillsAdapter {
-    deps: SkillsDeps,
+    pub(crate) deps: SkillsDeps,
 }
 
 impl SkillsAdapter {
@@ -52,7 +53,7 @@ impl SkillsAdapter {
         SkillsAdapter { deps }
     }
 
-    /// The families this adapter serves: skills management.
+    /// The families this adapter serves: skills management and the Files API.
     pub fn ports(self) -> ProviderPorts {
         let adapter = Arc::new(self);
         ProviderPorts {
@@ -64,6 +65,10 @@ impl SkillsAdapter {
             count_tokens: None,
             models: None,
             families: FamilyPorts {
+                files: Some(Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::FilesProvider>),
+                batches: Some(
+                    Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::BatchesProvider>
+                ),
                 skills: Some(Arc::clone(&adapter) as Arc<dyn SkillsProvider>),
                 ..FamilyPorts::default()
             },
@@ -71,12 +76,12 @@ impl SkillsAdapter {
         }
     }
 
-    fn request(
+    pub(crate) fn request(
         &self,
         d: &DeploymentView<'_>,
         credentials: &ResolvedCredentials,
         method: Method,
-        segments: &[&str],
+        path: &[&str],
         payload: Option<(HeaderValue, Bytes)>,
         route: PodRoute<'_>,
     ) -> Result<(Transport, http::Request<Bytes>), UpstreamError> {
@@ -86,8 +91,8 @@ impl SkillsAdapter {
         url.path_segments_mut()
             .map_err(|()| refused(UpstreamErrorClass::Server))?
             .pop_if_empty()
-            .extend(["v1", "skills"])
-            .extend(segments);
+            .extend(["v1"])
+            .extend(path);
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         let version = d
@@ -124,17 +129,17 @@ impl SkillsAdapter {
         Ok((transport, request))
     }
 
-    async fn exchange<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn exchange<T: serde::de::DeserializeOwned>(
         &self,
         d: &DeploymentView<'_>,
         credentials: &ResolvedCredentials,
         method: Method,
-        segments: &[&str],
+        path: &[&str],
         payload: Option<(HeaderValue, Bytes)>,
         attempt: Attempt<'_>,
     ) -> Result<T, UpstreamError> {
         let (transport, request) =
-            self.request(d, credentials, method, segments, payload, attempt.route)?;
+            self.request(d, credentials, method, path, payload, attempt.route)?;
         let (_, body) = body_of(
             &transport,
             request,
@@ -149,14 +154,14 @@ impl SkillsAdapter {
 }
 
 /// The limits of one attempt.
-struct Attempt<'a> {
-    route: PodRoute<'a>,
-    timeouts: Timeouts,
-    budget: Instant,
+pub(crate) struct Attempt<'a> {
+    pub(crate) route: PodRoute<'a>,
+    pub(crate) timeouts: Timeouts,
+    pub(crate) budget: Instant,
 }
 
 impl Attempt<'_> {
-    fn bare() -> Attempt<'static> {
+    pub(crate) fn bare() -> Attempt<'static> {
         let timeouts = Timeouts::default();
         Attempt {
             route: PodRoute {
@@ -236,7 +241,14 @@ impl SkillsProvider for SkillsAdapter {
                 .fold(form, |form, part| form.file(part))
                 .finish()?;
             let skill: skills::Skill = self
-                .exchange(d, credentials, Method::POST, &[], Some(payload), attempt)
+                .exchange(
+                    d,
+                    credentials,
+                    Method::POST,
+                    &[COLLECTION],
+                    Some(payload),
+                    attempt,
+                )
                 .await?;
             Ok(Created {
                 reference: ProviderResourceRef::new(&skill.id),
@@ -252,8 +264,15 @@ impl SkillsProvider for SkillsAdapter {
         skill: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, skills::Skill> {
         Box::pin(async move {
-            self.exchange(d, c, Method::GET, &[skill.expose()], None, Attempt::bare())
-                .await
+            self.exchange(
+                d,
+                c,
+                Method::GET,
+                &[COLLECTION, skill.expose()],
+                None,
+                Attempt::bare(),
+            )
+            .await
         })
     }
 
@@ -269,7 +288,7 @@ impl SkillsProvider for SkillsAdapter {
                     d,
                     c,
                     Method::DELETE,
-                    &[skill.expose()],
+                    &[COLLECTION, skill.expose()],
                     None,
                     Attempt::bare(),
                 )

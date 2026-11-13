@@ -29,6 +29,7 @@ use litellm_app::uploads::{BodyError, BodyLimits, BodyStream};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::{PartialReason, SettlementBasis};
 use litellm_domain::cost::bound::ImageTierBound;
+use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::money::{Money, Quantity};
 use litellm_domain::router::UpstreamErrorClass;
@@ -121,6 +122,7 @@ pub(crate) struct StubMedia {
     pub(crate) seen: Mutex<Seen>,
     pub(crate) bounds: Mutex<Vec<FrozenRequest>>,
     pub(crate) usage: Mutex<Usage>,
+    pub(crate) bound_units: Mutex<BTreeMap<Meter, Quantity>>,
     pub(crate) rerank_response: Mutex<Option<Value>>,
     pub(crate) ocr_response: Mutex<Option<Value>>,
     pub(crate) image_scripts: Mutex<VecDeque<Vec<Step<ImageStreamEvent>>>>,
@@ -135,6 +137,7 @@ impl Default for StubMedia {
             seen: Mutex::new(Seen::default()),
             bounds: Mutex::new(Vec::new()),
             usage: Mutex::new(Usage::default()),
+            bound_units: Mutex::new(BTreeMap::new()),
             rerank_response: Mutex::new(None),
             ocr_response: Mutex::new(None),
             image_scripts: Mutex::new(VecDeque::new()),
@@ -294,7 +297,7 @@ impl CostBoundProvider for StubMedia {
         locked(&self.bounds).push(req.clone());
         Ok(litellm_domain::cost::bound::UpperBound {
             amount: Money::new(rust_decimal::Decimal::new(1, 2)),
-            units: BTreeMap::new(),
+            units: locked(&self.bound_units).clone(),
             price_version: *price,
         })
     }

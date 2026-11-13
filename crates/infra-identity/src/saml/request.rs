@@ -10,7 +10,8 @@ use flate2::write::DeflateEncoder;
 use litellm_domain::identity::provider::SamlConfig;
 use litellm_ports::identity::{SamlRejection, SpKeys};
 use rsa::pkcs8::DecodePrivateKey;
-use rsa::signature::{SignatureEncoding, Signer};
+use rsa::rand_core::OsRng;
+use rsa::signature::{RandomizedSigner, SignatureEncoding};
 use sha2::Sha256;
 use url::{Url, form_urlencoded};
 
@@ -121,6 +122,6 @@ impl SigningKey {
     }
 
     fn sign_bytes(&self, data: &[u8]) -> Vec<u8> {
-        self.0.sign(data).to_vec()
+        self.0.sign_with_rng(&mut OsRng, data).to_vec()
     }
 }

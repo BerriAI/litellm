@@ -37,7 +37,7 @@ use crate::auth::Principal;
 use crate::bridge::Bridge;
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::resources::ResourceRefSet;
-use candidates::{Candidate, authorized, build, find_group};
+use candidates::{Candidate, authorized, build, credential_owner_allows, find_group};
 use health::{Failure, HealthView, Outcome};
 use litellm_domain::usage::detail::EndpointFamily;
 pub use load::InFlight;
@@ -472,7 +472,9 @@ impl Router {
         let snapshot = self.snapshot.load();
         let view = find_group(&snapshot, p.org, group)
             .filter(|view| authorized(&snapshot, p, view.row))?;
-        view.enabled(p.org).next().cloned()
+        view.enabled(p.org)
+            .find(|row| credential_owner_allows(&snapshot, p, row))
+            .cloned()
     }
 
     /// Settles one attempt: releases its in-flight count, folds a success's latency into the
@@ -578,6 +580,7 @@ pub fn origin_provider(
     let row = view.deployment(origin.deployment)?;
     let usable = row.enabled
         && row.owner_org.is_none_or(|owner| owner == p.org)
+        && credential_owner_allows(snapshot, p, row)
         && pins.deployment.is_none_or(|pinned| pinned == row.id)
         && pins
             .region
@@ -716,7 +719,12 @@ pub fn group_deployments(
 ) -> Vec<DeploymentRow> {
     find_group(snapshot, p.org, group)
         .filter(|view| authorized(snapshot, p, view.row))
-        .map(|view| view.enabled(p.org).cloned().collect())
+        .map(|view| {
+            view.enabled(p.org)
+                .filter(|row| credential_owner_allows(snapshot, p, row))
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default()
 }
 

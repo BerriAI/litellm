@@ -32,6 +32,7 @@ fn compat_deps() -> CompatDeps {
         prices: Arc::new(RealCatalog),
         clock: Arc::new(FixedClock),
         estimate_margin_permille: 100,
+        ids: Arc::new(litellm_app::UlidGen),
     }
 }
 
@@ -107,13 +108,14 @@ fn every_family(specs: &SpecSet) -> Vec<ProviderPorts> {
         prices: Arc::new(RealCatalog),
         clock: Arc::new(FixedClock),
         ids: Arc::new(Ulids),
+        estimate_margin_permille: 0,
     };
     [
         litellm_infra_providers_native::all(ollama_deps(), cohere_deps()),
         litellm_infra_providers_anthropic::all(anthropic, skills),
         litellm_infra_providers_openai::all(&deps, openai).unwrap(),
         litellm_infra_providers_google::all(google, google_native),
-        litellm_infra_providers_aws::all(bedrock),
+        litellm_infra_providers_aws::all(bedrock).unwrap(),
         litellm_infra_providers_azure_ai::all(&deps).unwrap(),
         litellm_infra_providers_compat::all(&deps, specs).unwrap(),
     ]

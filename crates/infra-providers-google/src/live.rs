@@ -61,6 +61,7 @@ fn dial_credentials(
             Some((name.clone(), value.clone())),
         )),
         ResolvedCredentials::AwsSigV4(_)
+        | ResolvedCredentials::OciSignature(_)
         | ResolvedCredentials::GcpToken(_)
         | ResolvedCredentials::AzureAd(_)
         | ResolvedCredentials::None => Err(refused(UpstreamErrorClass::Auth)),

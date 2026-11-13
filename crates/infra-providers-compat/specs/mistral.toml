@@ -15,6 +15,12 @@ base_url_override = "deployment"
 chat = "/chat/completions"
 embeddings = "/embeddings"
 models = "/models"
+audio_transcriptions = "/audio/transcriptions"
+audio_speech = "/audio/speech"
+moderations = "/moderations"
+ocr = "/ocr"
+files = "/files"
+batches = "/batch/jobs"
 
 [auth]
 kind = "header"
@@ -63,6 +69,40 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "unbounded"
 file_input = "unbounded"
+
+# M2 = https://docs.mistral.ai/api/endpoint/audio/transcriptions (checked 2026-11-11, doc, not recorded):
+# the response carries `usage.prompt_audio_seconds` and no `duration`, so the call settles at the
+# admission bound until a hook reads it. Streaming uses other events and is not declared.
+[services.audio_transcription]
+units = "seconds"
+
+# M3 = https://docs.mistral.ai/api/endpoint/audio/speech and M4 = https://docs.mistral.ai/api/endpoint/classifiers
+# (checked 2026-11-11, doc, not recorded): speech takes `voice_id` and answers JSON with base64
+# `audio_data` and no usage, moderations answer no `flagged`. The native services map both.
+[services.audio_speech]
+units = "characters"
+native = "mistral_tts"
+
+[services.moderations]
+units = "tokens"
+native = "mistral_moderations"
+
+# M5 = https://docs.mistral.ai/api/endpoint/ocr, M6 = https://docs.mistral.ai/api/endpoint/files and M7 = https://docs.mistral.ai/api/endpoint/batch
+# (checked 2026-11-11, doc, not recorded). OCR answers `usage_info.pages_processed`, the unit the generic
+# OCR service reads. Files download from `/files/{id}/content`. A batch job is created from `input_files`
+# and ends in SUCCESS, FAILED, TIMEOUT_EXCEEDED or CANCELLED, other literals keep it running. M7 does not
+# document the rows of the output file, so the batch usage is read in the OpenAI row shape and a row
+# without a readable usage settles at the admission bound.
+[services.ocr]
+units = "pages"
+
+[services.files]
+units = "count"
+
+[services.batches]
+units = "count"
+native = "mistral_batches"
+status_map = { SUCCESS = "completed", FAILED = "failed", TIMEOUT_EXCEEDED = "expired", CANCELLED = "cancelled" }
 
 [capabilities]
 tools = true
