@@ -23,7 +23,7 @@ use litellm_domain::cost::apply::{PricingContext, apply};
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Blocked, Verdict};
-use litellm_domain::ids::{GuardrailId, RequestId};
+use litellm_domain::ids::{GuardrailId, ModelGroupId, RequestId};
 use litellm_domain::money::{Money, Quantity};
 use litellm_domain::usage::{GuardrailUnitName, ServiceUnit, Usage};
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
@@ -36,6 +36,7 @@ use litellm_ports::integration::ConfigError;
 use litellm_test_suite::tenant::{GuardrailFixture, InstanceSpec};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use ulid::Ulid;
 
 use super::binder::{publish_all, wire};
 use crate::app::admission::e2e::{Setup, policy};
@@ -56,6 +57,7 @@ enum Answer {
     Units(u64),
     Silent,
     Block(u64),
+    Route,
     Fail,
 }
 
@@ -141,6 +143,7 @@ impl GuardrailDriver for PaidDriver {
                     }))
                 }
                 Answer::Fail => Err(DriverFailure::Error),
+                Answer::Route => Ok(Verdict::Route(ModelGroupId::new(Ulid::new()))),
             }
         })
     }
@@ -449,6 +452,24 @@ async fn a_guardrail_without_a_catalog_price_refuses_the_request() {
         );
         assert_eq!(ran.calls.load(Ordering::SeqCst), 0);
         assert!(ops(&ran.rig, ran.request).await.is_empty());
+        ran.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_route_verdict_of_a_paid_check_refuses_the_request() {
+    bounded(async {
+        let ran = run("gr_bill_route", Case::new(Answer::Route)).await;
+        assert!(
+            matches!(ran.outcome, Err(AppError::GuardrailUnavailable { .. })),
+            "{:?}",
+            ran.outcome.as_ref().err()
+        );
+        let rows = ops(&ran.rig, ran.request).await;
+        assert_eq!(rows[0].4, "cancelled", "the main call never ran");
+        assert_eq!(rows[1].4, "settled", "the check ran and is paid for");
         ran.rig.close().await;
     })
     .await;
