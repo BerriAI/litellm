@@ -1,5 +1,7 @@
 //! The unified check input (§8.20.1) and the scan scope that bounds what a driver sees.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use super::failure::GuardrailStatus;
@@ -137,6 +139,7 @@ pub struct RequestFacts {
     pub end_user: Option<String>,
     pub email: Option<String>,
     pub headers: Vec<(String, String)>,
+    pub metadata: BTreeMap<String, String>,
 }
 
 /// Instance parameters the framework reads for every driver (scan scope, routing and billing

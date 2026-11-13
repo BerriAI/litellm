@@ -165,6 +165,7 @@ fn facts() -> RequestFacts {
         end_user: Some("end-user-1".to_owned()),
         email: Some("person@example.test".to_owned()),
         headers: Vec::new(),
+        metadata: std::collections::BTreeMap::new(),
     }
 }
 

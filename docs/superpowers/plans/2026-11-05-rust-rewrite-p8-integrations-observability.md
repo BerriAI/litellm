@@ -1159,6 +1159,14 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `cargo test --profile release-fast --test test_suite infra_guardrails::cel_rule`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): cel rule driver with static cost estimation and isolated execution`。
 
+- **E-T46-1**：解释器。依赖 `cel-interpreter 0.10.0`（`default-features = false`，与 Task 6 的 `cel-parser 0.10.1` 同一 AST，MIT，纯 Rust，`xtask deps` 通过）。执行用 `Value::resolve` 求值通过 `check_program` 的同一份 AST，不走 `Program::compile`。解释器对"推导式范围不是 list 或 map"会 `todo!()` panic，消息含请求内容，所以执行前每个推导式范围被包上 `@range_guard`，池线程另有 `catch_unwind` 兜底，`panicked` 计数在正常运行下为 0。
+- **E-T46-2**：函数语义（写回设计 §8.20.8）。命名空间 `re`、`json`、`url`、`code`、`text` 绑定为 null 变量，函数以短名注册（名称跨命名空间唯一，静态检查保证只有 `ALLOWED_FUNCTIONS` 与标准内建可达）。`matches` 被覆盖为带 `size_limit` 的 `regex`。`re.replace` 的替换串是字面量。`json.schema_valid` 只支持五个关键字，其余运行时报错，不默认通过。
+- **E-T46-3**：配置与规则列表。`program` 与 `rules` 二选一，规则列表不支持 `modify`（没有 `texts` 的来源），规则代价为各 `when` 之和，`max_cost` 实例只能下调。`on_oversize` 是框架键，驱动自读，`fail_closed` 返回 `ForcedClosed`，`evaluate_prefix` 下超过 64 KiB 的 JSON 参数仍是 `ForcedClosed`。
+- **E-T46-4**：契约改动。`ConfigError::Rejected { path, reason }`（保存时 422 带估算值与上限的数字，`InvalidField` 只带路径）；`RequestFacts.metadata`（被实例 allowlist 点名的键才进入 `request.metadata`，绑定器尚未填充）。
+- **E-T46-5**：池。全部实例共用一个池，硬期限含排队时间，排队中被放弃的作业不记 runaway，运行中被放弃的线程记 runaway 并替换，live 达到 2 × 池大小时按 `Unreachable`，队列上限每线程 64。运行统计在 `PoolStats`，指标接入留给装配任务。
+- **发现 F-46-1**：设计与计划对 `request` 的字段不一致（设计含 `tags`，计划只列四个 id 与 metadata）。按计划（更严格）不加 `tags` 的数据来源，`request.tags` 恒为空列表，`request.model` 是模型组 id。需要用户或绑定器的所有者裁定是否要真实的模型名与 tags。
+- **发现 F-46-2**：旧 `custom_code` 的名称不在 manifest 的 id、别名、legacy_names 里，`cel_rule` 的配置拒绝 `custom_code` 与 `code` 键。
+
 ---
 
 ## Part E（续）：guardrail 驱动（§8.20.10 的 64 个注册名与 6 个新增驱动，§8.20.11）
@@ -1666,7 +1674,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 | §8.20.5 计费 | 价格来源、附属 operation、`in_spend`、`logging_only` 计费 | 43（前置计费，余项见 E-T43-5）、50 |
 | §8.20.6 错误映射 | 各场景新行为 | 42、61 |
 | §8.20.7 apply_guardrail | 端点与测试端点 | 44 |
-| §8.20.8 CEL | 语义、函数、沙箱三层 | 6、46 |
+| §8.20.8 CEL | 语义、函数、沙箱三层，加 Task 46 回写的配置形状、函数语义、`on_oversize`、`request` 变量、池与缓存六行 | 6、46（契约改动：`ConfigError::Rejected`、`RequestFacts.metadata`） |
 | §8.20.9 webhook 安全 | 九行要求，加 Task 45 回写的类别并集、请求事实、响应回写与预设端点四行 | 45（同一函数用于 20、63；契约改动：`GuardrailCx.request` 与 `now`、`GuardrailInstance.request`、解析器同意检查按类别并集、manifest `default_api_base`、domain `signature_headers`，见 E-T45-1 至 E-T45-9） |
 | §8.20.10 64 个驱动 | 逐个注册名 | 45、47 至 60，`custom_code` 为 46，P7 归属两个为 61 |
 | §8.20.10 新增驱动 | cel_rule、sensitive_data_routing、prompt_injection_heuristic、google_text_moderation、llama_guard、llm_guard | 46、49、51、58、56 |

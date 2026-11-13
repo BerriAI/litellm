@@ -17,10 +17,11 @@ pub enum DriverKind {
     QostodianNexus,
     Reco,
     Wingback,
+    CelRule,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 11] = [
+    pub const ALL: [DriverKind; 12] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -32,6 +33,7 @@ impl DriverKind {
         DriverKind::QostodianNexus,
         DriverKind::Reco,
         DriverKind::Wingback,
+        DriverKind::CelRule,
     ];
 
     pub fn name(self) -> &'static str {
@@ -47,6 +49,7 @@ impl DriverKind {
             DriverKind::QostodianNexus => "qostodian_nexus",
             DriverKind::Reco => "reco",
             DriverKind::Wingback => "wingback",
+            DriverKind::CelRule => "cel_rule",
         }
     }
 
@@ -64,6 +67,7 @@ impl DriverKind {
             "qostodian_nexus" => Some(DriverKind::QostodianNexus),
             "reco" => Some(DriverKind::Reco),
             "wingback" => Some(DriverKind::Wingback),
+            "cel_rule" => Some(DriverKind::CelRule),
             _ => None,
         }
     }
@@ -81,6 +85,7 @@ impl DriverKind {
             DriverKind::QostodianNexus => &[DataCategory::Content, DataCategory::Headers],
             DriverKind::Reco => &[DataCategory::Content],
             DriverKind::Wingback => &[DataCategory::Content],
+            DriverKind::CelRule => &[DataCategory::Content, DataCategory::Tools],
         }
     }
 
@@ -97,6 +102,7 @@ impl DriverKind {
             DriverKind::QostodianNexus => &[],
             DriverKind::Reco => &[],
             DriverKind::Wingback => &[],
+            DriverKind::CelRule => &[],
         }
     }
 
@@ -113,6 +119,7 @@ impl DriverKind {
             DriverKind::QostodianNexus => None,
             DriverKind::Reco => None,
             DriverKind::Wingback => None,
+            DriverKind::CelRule => None,
         }
     }
 
@@ -129,6 +136,7 @@ impl DriverKind {
             DriverKind::QostodianNexus => Some("http://nexus:8800"),
             DriverKind::Reco => None,
             DriverKind::Wingback => Some("https://api.wingback.ai/connectors"),
+            DriverKind::CelRule => None,
         }
     }
 }

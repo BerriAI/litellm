@@ -6,6 +6,7 @@
 mod config;
 
 pub mod block_code;
+pub mod cel;
 pub mod hide_secrets;
 pub mod mcp_security;
 pub mod tool_permission;

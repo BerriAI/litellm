@@ -43,5 +43,9 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["wingback"],
         Arc::new(litellm_infra_guardrails_saas::wingback::WingbackDriver::new()),
     )?;
+    let registry = registry.register(
+        &["cel_rule"],
+        Arc::new(litellm_infra_guardrails_local::cel::CelRuleDriver::new()),
+    )?;
     Ok(registry)
 }
