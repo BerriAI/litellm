@@ -29,6 +29,34 @@ const C1: [&str; 11] = [
     "crusoe",
 ];
 
+const C2: [&str; 12] = [
+    "darkbloom",
+    "datarobot",
+    "empower",
+    "galadriel",
+    "github",
+    "gmi",
+    "gradient_ai",
+    "helicone",
+    "inception",
+    "kyma",
+    "libertai",
+    "llamagate",
+];
+
+fn batch_ids() -> impl Iterator<Item = &'static str> {
+    C1.into_iter().chain(C2)
+}
+
+fn chat_path(id: &str) -> String {
+    ProviderSpec::from_toml(spec_text(id))
+        .unwrap()
+        .endpoint
+        .paths
+        .chat
+        .unwrap()
+}
+
 fn spec_text(id: &str) -> &'static str {
     BUILTIN_SPECS
         .iter()
@@ -92,13 +120,13 @@ async fn send(
 
 #[tokio::test]
 async fn every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key() {
-    for id in C1 {
+    for id in batch_ids() {
         let (result, server) = send(id, json!({})).await;
         result.unwrap();
         let sent = server.requests();
         assert_eq!(sent.len(), 1, "{id}");
         assert_eq!(sent[0].method, "POST", "{id}");
-        assert_eq!(sent[0].path, "/v1/chat/completions", "{id}");
+        assert_eq!(sent[0].path, format!("/v1{}", chat_path(id)), "{id}");
         assert_eq!(
             sent[0].header("authorization"),
             Some(format!("Bearer {SECRET}").as_str()),
@@ -110,7 +138,7 @@ async fn every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_ke
 
 #[tokio::test]
 async fn the_output_cap_is_sent_under_the_name_the_spec_declares_whichever_name_the_client_used() {
-    for id in C1 {
+    for id in batch_ids() {
         let cap = output_cap(id);
         let other = if cap == "max_tokens" {
             "max_completion_tokens"
@@ -166,7 +194,7 @@ fn chat_bound(id: &str) -> Result<UpperBound, Unboundable> {
 
 #[test]
 fn a_hard_budget_refuses_a_provider_whose_output_cap_is_not_documented_as_enforced() {
-    for id in C1 {
+    for id in batch_ids() {
         let spec = ProviderSpec::from_toml(spec_text(id)).unwrap();
         if !spec.cost_bound.output_cap_enforced {
             assert!(chat_bound(id).is_err(), "{id}");
@@ -178,4 +206,56 @@ fn a_hard_budget_refuses_a_provider_whose_output_cap_is_not_documented_as_enforc
             .cost_bound
             .output_cap_enforced
     );
+}
+
+fn declared_base(id: &str) -> String {
+    ProviderSpec::from_toml(spec_text(id))
+        .unwrap()
+        .endpoint
+        .base_url
+}
+
+#[test]
+fn the_chat_path_is_appended_to_the_base_never_replacing_its_path() {
+    let datarobot = format!("{}{}", declared_base("datarobot"), chat_path("datarobot"));
+    assert!(
+        datarobot.ends_with("/api/v2/genai/llmgw/chat/completions"),
+        "{datarobot}"
+    );
+    let serverless = format!(
+        "{}{}",
+        declared_base("gradient_ai"),
+        chat_path("gradient_ai")
+    );
+    assert!(
+        serverless.ends_with("inference.do-ai.run/v1/chat/completions"),
+        "{serverless}"
+    );
+    let agent = format!("https://agent.example.test/api{}", chat_path("gradient_ai"));
+    assert!(agent.ends_with("/api/v1/chat/completions"));
+}
+
+#[tokio::test]
+async fn parameters_outside_the_declared_table_are_refused_before_anything_is_sent() {
+    for (id, extra) in [
+        (
+            "gradient_ai",
+            json!({"tools": [{"type": "function", "function": {"name": "f"}}]}),
+        ),
+        ("gradient_ai", json!({"k": 3})),
+        ("inception", json!({"n": 2})),
+        ("inception", json!({"diffusing": true})),
+    ] {
+        let (result, server) = send(id, extra.clone()).await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{id} {extra}"
+        );
+        assert!(server.requests().is_empty(), "{id} {extra}");
+    }
+    let (result, server) = send("inception", json!({"reasoning_effort": "low"})).await;
+    result.unwrap();
+    assert_eq!(server.requests()[0].json()["reasoning_effort"], "low");
 }
