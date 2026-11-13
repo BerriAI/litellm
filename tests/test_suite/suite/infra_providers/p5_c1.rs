@@ -44,8 +44,21 @@ const C2: [&str; 12] = [
     "llamagate",
 ];
 
+const C3: [&str; 10] = [
+    "maritalk",
+    "morph",
+    "poe",
+    "publicai",
+    "reka",
+    "scx-ai",
+    "streamlake",
+    "synthetic",
+    "venice",
+    "xiaomi_mimo",
+];
+
 fn batch_ids() -> impl Iterator<Item = &'static str> {
-    C1.into_iter().chain(C2)
+    C1.into_iter().chain(C2).chain(C3)
 }
 
 fn chat_path(id: &str) -> String {
@@ -258,4 +271,39 @@ async fn parameters_outside_the_declared_table_are_refused_before_anything_is_se
     let (result, server) = send("inception", json!({"reasoning_effort": "low"})).await;
     result.unwrap();
     assert_eq!(server.requests()[0].json()["reasoning_effort"], "low");
+}
+
+#[tokio::test]
+async fn scx_ai_clamps_temperature_to_the_spec_declared_bound_and_leaves_lower_values() {
+    let bound = ProviderSpec::from_toml(spec_text("scx-ai"))
+        .unwrap()
+        .params
+        .chat
+        .unwrap()
+        .clamps["temperature"]
+        .max
+        .unwrap();
+    let (result, server) = send("scx-ai", json!({"temperature": bound + 1.0})).await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["temperature"].as_f64(),
+        Some(bound)
+    );
+    let (result, server) = send("scx-ai", json!({"temperature": 0.5})).await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["temperature"].as_f64(),
+        Some(0.5)
+    );
+}
+
+#[test]
+fn veniceai_is_an_alias_not_a_second_spec() {
+    assert!(BUILTIN_SPECS.iter().all(|(id, _)| *id != "veniceai"));
+    assert!(
+        ProviderSpec::from_toml(spec_text("venice"))
+            .unwrap()
+            .aliases
+            .contains("veniceai")
+    );
 }
