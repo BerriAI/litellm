@@ -27,6 +27,16 @@ const FILE_API_HOST: &str = "https://generativelanguage.googleapis.com/";
 /// The `response_format` name a generateContent schema carries on targets that require one.
 const SCHEMA_NAME: &str = "response";
 
+/// Whether the request set `thinkingConfig.includeThoughts`, which is what makes Gemini return
+/// `thought` parts.
+pub fn asks_for_thoughts(src: &gc::Request) -> bool {
+    src.generation_config
+        .as_ref()
+        .and_then(|config| config.thinking_config.as_ref())
+        .and_then(|thinking| thinking.include_thoughts)
+        == Some(true)
+}
+
 pub fn to_chat(
     src: &gc::Request,
     stream: bool,
@@ -608,7 +618,11 @@ fn call_part(id: String, name: String, arguments: &str) -> Result<gc::Part, Brid
     })
 }
 
-fn gemini_parts(parts: Vec<Out>, rec: &mut Recorder) -> Result<Vec<gc::Part>, BridgeError> {
+fn gemini_parts(
+    parts: Vec<Out>,
+    thoughts: bool,
+    rec: &mut Recorder,
+) -> Result<Vec<gc::Part>, BridgeError> {
     let mut out = Vec::new();
     for part in parts {
         match part {
@@ -617,7 +631,7 @@ fn gemini_parts(parts: Vec<Out>, rec: &mut Recorder) -> Result<Vec<gc::Part>, Br
                 rec.lossy("refusal");
                 out.push(text_part(text, false));
             }
-            Out::Thought(text) if text.is_empty() => {}
+            Out::Thought(text) if text.is_empty() || !thoughts => {}
             Out::Thought(text) => out.push(text_part(text, true)),
             Out::Sealed(state) => rec.lossy(state.lost()),
             Out::Call {
@@ -640,14 +654,18 @@ fn content_of(parts: Vec<gc::Part>) -> gc::Content {
 
 fn gemini_response(
     reply: Reply,
-    _cx: &ReplyCx<'_>,
+    cx: &ReplyCx<'_>,
     rec: &mut Recorder,
 ) -> Result<gc::Response, ResponseError> {
     let usage = reply.usage.as_ref().map(|tokens| gemini_usage(tokens, rec));
     let mut candidates = Vec::new();
     for choice in reply.choices {
         candidates.push(gc::Candidate {
-            content: Some(content_of(gemini_parts(choice.parts, rec)?)),
+            content: Some(content_of(gemini_parts(
+                choice.parts,
+                cx.reasoning_requested,
+                rec,
+            )?)),
             finish_reason: Some(gemini_finish(choice.finish).to_owned()),
             index: Some(choice.index),
             extra: Extra::new(),
@@ -693,16 +711,18 @@ struct PendingCall {
 pub(super) struct GeminiWriter {
     id: String,
     model: String,
+    thoughts: bool,
     calls: BTreeMap<(u32, u32), PendingCall>,
     finishes: BTreeMap<u32, Finish>,
     usage: Option<Tokens>,
 }
 
 impl GeminiWriter {
-    pub(super) fn new() -> GeminiWriter {
+    pub(super) fn new(thoughts: bool) -> GeminiWriter {
         GeminiWriter {
             id: String::new(),
             model: String::new(),
+            thoughts,
             calls: BTreeMap::new(),
             finishes: BTreeMap::new(),
             usage: None,
@@ -769,7 +789,7 @@ impl Writer for GeminiWriter {
                 rec.lossy("refusal");
                 Ok(vec![self.delta(choice, text_part(text, false))])
             }
-            Ev::Thought { text, .. } if text.is_empty() => Ok(Vec::new()),
+            Ev::Thought { text, .. } if text.is_empty() || !self.thoughts => Ok(Vec::new()),
             Ev::Thought { choice, text } => Ok(vec![self.delta(choice, text_part(text, true))]),
             Ev::Sealed { state, .. } => {
                 rec.lossy(state.lost());
@@ -820,7 +840,7 @@ where
     drive(
         dst,
         ChatReader::new(cx.ids),
-        GeminiWriter::new(),
+        GeminiWriter::new(cx.reasoning_requested),
         cx.bridge.unsupported,
     )
 }
@@ -835,7 +855,7 @@ where
     drive(
         dst,
         MessagesReader::new(cx.ids),
-        GeminiWriter::new(),
+        GeminiWriter::new(cx.reasoning_requested),
         cx.bridge.unsupported,
     )
 }
@@ -850,7 +870,7 @@ where
     drive(
         dst,
         ResponsesReader::new(cx.ids),
-        GeminiWriter::new(),
+        GeminiWriter::new(cx.reasoning_requested),
         cx.bridge.unsupported,
     )
 }

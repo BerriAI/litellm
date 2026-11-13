@@ -35,6 +35,7 @@ fn with_cx<T>(
         bridge: &bridge,
         ids,
         created: CREATED,
+        reasoning_requested: true,
     })
 }
 
