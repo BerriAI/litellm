@@ -56,16 +56,24 @@ const RAW_HEADERS: [&str; 7] = [
     "content-length",
 ];
 const RAW_HEADER_PREFIXES: [&str; 2] = ["x-stainless-", "x-litellm-"];
-const CREDENTIAL_WORDS: [&str; 8] = [
-    "authorization",
+const CREDENTIAL_WORDS: [&str; 12] = [
+    "auth",
     "cookie",
-    "api-key",
-    "apikey",
+    "key",
     "token",
     "secret",
     "password",
+    "passwd",
     "credential",
+    "session",
+    "bearer",
+    "jwt",
+    "signature",
 ];
+const IDENTITY_WORDS: [&str; 8] = [
+    "user", "customer", "team", "org", "email", "tenant", "account", "member",
+];
+const MIN_PATTERN_PREFIX: usize = 4;
 const OWNED_STATIC_HEADERS: [&str; 8] = [
     "authorization",
     "proxy-authorization",
@@ -254,10 +262,13 @@ fn flavor_params(config: &Config, flavor: &Flavor) -> Result<Map<String, Value>,
 
 fn forwarded_names(config: &Config, flavor: &Flavor) -> Result<Vec<String>, ConfigError> {
     let valid = |name: &str| {
-        !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '*'))
+        let (stem, glob) = match name.strip_suffix('*') {
+            Some(prefix) => (prefix, true),
+            None => (name, false),
+        };
+        !stem.is_empty()
+            && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && (!glob || (stem.ends_with('-') && stem.len() >= MIN_PATTERN_PREFIX))
     };
     if !config.forwarded_headers.iter().all(|name| valid(name)) {
         return Err(invalid("forwarded_headers"));
@@ -354,16 +365,22 @@ fn tool_call_json(call: &ToolCall) -> Value {
     Value::Object(out)
 }
 
-fn is_credential_name(name: &str) -> bool {
-    CREDENTIAL_WORDS.iter().any(|word| name.contains(word))
+fn names_any(name: &str, words: &[&str]) -> bool {
+    let name = name.replace('_', "-");
+    words.iter().any(|word| name.contains(word))
 }
 
-fn raw_header_allowed(name: &str, forwarded: &[String]) -> bool {
-    if is_credential_name(name) {
+fn raw_header_allowed(name: &str, forwarded: &[String], identity: bool) -> bool {
+    if names_any(name, &CREDENTIAL_WORDS) {
         return false;
     }
-    RAW_HEADERS.contains(&name)
-        || RAW_HEADER_PREFIXES
+    if RAW_HEADERS.contains(&name) {
+        return true;
+    }
+    if !identity && names_any(name, &IDENTITY_WORDS) {
+        return false;
+    }
+    RAW_HEADER_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
         || forwarded
@@ -376,13 +393,17 @@ fn raw_header_allowed(name: &str, forwarded: &[String]) -> bool {
 
 /// Every inbound header by name: the value when the allowlist covers it and it cannot be a
 /// credential, `[present]` otherwise.
-fn request_headers(facts: &RequestFacts, forwarded: &[String]) -> Map<String, Value> {
+fn request_headers(
+    facts: &RequestFacts,
+    forwarded: &[String],
+    identity: bool,
+) -> Map<String, Value> {
     facts
         .headers
         .iter()
         .map(|(name, value)| {
             let name = name.to_ascii_lowercase();
-            let shown = if raw_header_allowed(&name, forwarded) {
+            let shown = if raw_header_allowed(&name.replace('_', "-"), forwarded, identity) {
                 value.as_str()
             } else {
                 PRESENT
@@ -499,7 +520,11 @@ fn request_body(
     if settings.categories.contains(&DataCategory::Headers) {
         body.insert(
             "request_headers".to_owned(),
-            Value::Object(request_headers(cx.request, &settings.forwarded)),
+            Value::Object(request_headers(
+                cx.request,
+                &settings.forwarded,
+                settings.categories.contains(&DataCategory::Identity),
+            )),
         );
     }
     body.insert(
