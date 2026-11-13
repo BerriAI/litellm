@@ -68,6 +68,32 @@ class RustDatabaseFailure(Exception):
 def trace_encode_error(message: str) -> bytes: ...
 def bundled_model_cost_map() -> bytes: ...
 def redis_breaker_states() -> list[str]: ...
+def get_llm_provider(
+    model: str,
+    custom_llm_provider: str | None = None,
+    api_base: str | None = None,
+    api_key: str | None = None,
+) -> RustLlmProvider | RustLlmProviderError | None: ...
+@final
+class RustLlmProvider:
+    @property
+    def model(self) -> str: ...
+    @property
+    def custom_llm_provider(self) -> str | None: ...
+    @property
+    def api_key(self) -> str | None: ...
+    @property
+    def api_base(self) -> str | None: ...
+
+@final
+class RustLlmProviderError:
+    @property
+    def message(self) -> str: ...
+    @property
+    def model(self) -> str: ...
+    @property
+    def announce(self) -> bool: ...
+
 def unsupported_tls_settings(ssl_security_level: str | None = None, ssl_ecdh_curve: str | None = None) -> list[str]: ...
 def drain_post_call_redis_batches() -> Future[None]: ...
 
@@ -2902,6 +2928,8 @@ __all__ = [
     "RustKeyContext",
     "RustKeyOwnersRepository",
     "RustKeyRepository",
+    "RustLlmProvider",
+    "RustLlmProviderError",
     "RustMappedClaims",
     "RustModelAccessGroupRepository",
     "RustObjectPermissionRepository",
@@ -2974,6 +3002,7 @@ __all__ = [
     "completion",
     "drain_post_call_redis_batches",
     "embedding",
+    "get_llm_provider",
     "gil_stats",
     "jwt_claims",
     "jwt_is_allowed_domain",
