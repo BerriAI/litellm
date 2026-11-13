@@ -493,3 +493,47 @@ mod binding {
         );
     }
 }
+
+#[test]
+fn declared_categories_are_the_baseline_plus_what_the_instance_names() {
+    use litellm_domain::integrations::consent::{
+        DataCategory, InvalidDataCategories, declared_categories,
+    };
+    use serde_json::json;
+
+    let baseline = [DataCategory::Content];
+    let only_baseline = declared_categories(&baseline, &json!({})).unwrap();
+    assert_eq!(only_baseline, BTreeSet::from([DataCategory::Content]));
+    assert_eq!(
+        declared_categories(&baseline, &json!({"data_categories": null})).unwrap(),
+        only_baseline
+    );
+    assert_eq!(
+        declared_categories(
+            &baseline,
+            &json!({"data_categories": ["tools", "headers", "tools"]})
+        )
+        .unwrap(),
+        BTreeSet::from([
+            DataCategory::Content,
+            DataCategory::Tools,
+            DataCategory::Headers
+        ])
+    );
+    assert_eq!(
+        declared_categories(&[], &json!({"data_categories": []})).unwrap(),
+        BTreeSet::new()
+    );
+    for bad in [
+        json!({"data_categories": ["dna"]}),
+        json!({"data_categories": "content"}),
+        json!({"data_categories": [1]}),
+        json!({"data_categories": {"content": true}}),
+    ] {
+        assert_eq!(
+            declared_categories(&baseline, &bad),
+            Err(InvalidDataCategories),
+            "{bad}"
+        );
+    }
+}

@@ -13,7 +13,9 @@ use litellm_app::integrations::{ConnectionTester, TestSendError, TestSendService
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{FailurePolicy, GuardrailStatus, OnFail};
-use litellm_domain::guardrails::input::{Direction, GuardrailInput, ScanScope, TextPath, TextRef};
+use litellm_domain::guardrails::input::{
+    Direction, GuardrailInput, RequestFacts, ScanScope, TextPath, TextRef,
+};
 use litellm_domain::guardrails::mounts::{
     MountCandidate, MountCandidates, MountSource, ResolveOptions, resolve,
 };
@@ -122,6 +124,7 @@ async fn call_vendor(
         .unwrap(),
         scan: ScanScope::default(),
         models: RequestModels(Arc::new(NoModels)),
+        request: RequestFacts::default(),
     };
     let set = resolve(
         &MountCandidates {

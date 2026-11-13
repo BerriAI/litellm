@@ -193,6 +193,50 @@ async fn plugin_consents_cover_declared_data_categories() {
 }
 
 #[tokio::test]
+async fn categories_an_instance_declares_need_the_consent_too() {
+    bounded(async {
+        let mut w = GuardrailWorld::new("gr_resolver_declared").await;
+        let mut global = spec(&w, "global", false);
+        global.default_on = true;
+        let global = insert(&w, global).await;
+        GuardrailFixture::set_params(
+            &w.pool,
+            global,
+            &json!({"data_categories": ["tools", "headers"]}),
+        )
+        .await
+        .unwrap();
+        GuardrailFixture::consent(&w.pool, w.b.org, global, &["content", "tools"])
+            .await
+            .unwrap();
+        w.publish().await;
+        assert!(names(&resolve_ok(&w, &w.b.ctx()).await).is_empty());
+
+        sqlx::query!(
+            "UPDATE plugin_consents SET data_categories = '{tools,content,headers}' WHERE org_id = $1",
+            litellm_infra_postgres::ids::to_uuid(w.b.org.ulid())
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        w.publish().await;
+        assert_eq!(names(&resolve_ok(&w, &w.b.ctx()).await), ["global"]);
+
+        GuardrailFixture::set_params(&w.pool, global, &json!({"data_categories": ["dna"]}))
+            .await
+            .unwrap();
+        w.publish().await;
+        let refused = w.resolver().resolve(&request(&w.b.ctx(), &[])).await;
+        assert!(matches!(
+            refused,
+            Err(GuardrailBindError::InvalidInstance { .. })
+        ));
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn org_private_instance_never_applies_to_another_org() {
     bounded(async {
         let mut w = GuardrailWorld::new("gr_resolver_private").await;
@@ -929,10 +973,7 @@ async fn enforced_global_instance_refuses_an_unconsented_org_and_mounts_for_a_co
             .unwrap();
         w.publish().await;
 
-        assert_eq!(
-            names(&resolve_ok(&w, &w.a.ctx()).await),
-            ["acme-pii-guard"]
-        );
+        assert_eq!(names(&resolve_ok(&w, &w.a.ctx()).await), ["acme-pii-guard"]);
         let refused = w
             .resolver()
             .resolve(&request(&w.b.ctx(), &[]))

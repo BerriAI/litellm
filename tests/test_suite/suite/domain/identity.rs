@@ -3865,3 +3865,33 @@ mod scim {
         );
     }
 }
+
+#[test]
+fn signature_headers_sign_with_every_secret_and_never_with_an_empty_one() {
+    use litellm_domain::identity::webhook::{
+        SIGNATURE_TOLERANCE_S, WebhookSigError, signature_headers, verify_signature,
+    };
+    use litellm_util::secret::SecretValue;
+
+    let body = br#"{"a":1}"#;
+    let current = SecretValue::new("current-secret");
+    let next = SecretValue::new("next-secret");
+    let one = signature_headers(&current, None, 1_000, body).unwrap();
+    let two = signature_headers(&current, Some(&next), 1_000, body).unwrap();
+    assert_eq!(one.len(), 1);
+    assert_eq!(two.len(), 2);
+    assert_eq!(one[0], two[0]);
+    assert_eq!(
+        verify_signature(b"next-secret", &two[1], body, 1_000, SIGNATURE_TOLERANCE_S),
+        Ok(())
+    );
+    assert_ne!(two[0], two[1]);
+    assert_eq!(
+        signature_headers(&current, Some(&SecretValue::new("")), 1_000, body),
+        Err(WebhookSigError::EmptySecret)
+    );
+    assert_eq!(
+        signature_headers(&SecretValue::new(""), None, 1_000, body),
+        Err(WebhookSigError::EmptySecret)
+    );
+}

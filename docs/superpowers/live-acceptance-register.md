@@ -511,3 +511,16 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | 事项 | 说明 |
 |---|---|
 | 存量日子无 org_team 行 | 用户裁定（2026-11-09）不回填，也不建重建任务。本变更之前已结算的日子在 `spend_rollups` 没有 `org_team` 行，所以 FOCUS 导出（P8 Task 30）的团队列对这些日子为空。项目未上线，没有受影响的生产数据 |
+
+## 28. P8 Task 45 登记（webhook guardrail 的真实厂商往返）
+
+代码与用例已写全，缺环境变量时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。用例在 `tests/test_suite/suite/infra_guardrails/generic_api.rs` 的 `live` 模块，经公网出站（`PublicEgressProvider`，内网地址一律拒绝）。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| `live::deepkeep::roundtrip` | `LITELLM_TEST_DEEPKEEP_API_BASE`、`LITELLM_TEST_DEEPKEEP_API_KEY`、`LITELLM_TEST_DEEPKEEP_FIREWALL_ID` | 真实 DeepKeep 防火墙返回的是可解析的判定，不是失败 |
+| `live::reco::roundtrip` | `LITELLM_TEST_RECO_API_BASE`、`LITELLM_TEST_RECO_TENANT_ID` | 真实 Reco 租户端点接受 `X-Reco-Tenant-Id` 并返回可解析的判定 |
+| `live::wingback::roundtrip` | `LITELLM_TEST_WINGBACK_API_KEY` | 默认端点 `https://api.wingback.ai/connectors` 返回可解析的判定 |
+| `live::qostodian_nexus::roundtrip` | `LITELLM_TEST_QOSTODIAN_API_BASE` | 真实 Nexus 网关返回可解析的判定 |
+| 入站头、end_user 与 email 的来源 | 无 | 调用路径上目前没有这三项，`headers` 类别今天不发送头，`identity` 只发送 `user_id`。流水线把入站头交给绑定器后才能验收 `request_headers` 的端到端行为（E-T45-3） |
+| mTLS 客户端证书 | 无 | `EgressFactory` 没有客户端证书支持，V1 未实现（E-T45-8） |

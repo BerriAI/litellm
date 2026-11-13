@@ -123,3 +123,22 @@ fn no_production_crate_may_depend_on_test_support() {
         );
     }
 }
+
+#[test]
+fn guardrail_families_reach_only_their_core_and_never_each_other() {
+    let saas = "litellm-infra-guardrails-saas";
+    let core = "litellm-infra-guardrails-core";
+    let local = "litellm-infra-guardrails-local";
+    assert!(layer_of(saas).is_some());
+    let allowed = CrateGraph::from_edges(&[saas, core], &[(saas, core)]);
+    assert_eq!(check(&allowed), vec![]);
+    for (from, to) in [
+        (saas, local),
+        (local, saas),
+        (saas, "litellm-infra-integrations-core"),
+        (core, saas),
+    ] {
+        let g = CrateGraph::from_edges(&[from, to], &[(from, to)]);
+        assert_eq!(check(&g), vec![forbidden(from, to)], "{from} -> {to}");
+    }
+}

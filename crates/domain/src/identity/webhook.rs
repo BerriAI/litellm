@@ -8,9 +8,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::Sha256;
 
+use litellm_util::secret::SecretValue;
+
 use crate::ids::{ApiKeyId, ServiceAccountId, TeamId, UserId};
 
 pub const SIGNATURE_TOLERANCE_S: i64 = 300;
+pub const SIGNATURE_HEADER: &str = "x-litellm-signature";
 
 const AUTH_FIELDS: [&str; 3] = ["decision", "principal", "ttl_seconds"];
 const PRINCIPAL_FIELDS: [&str; 4] = ["key_id", "user_id", "team_id", "service_account_id"];
@@ -114,6 +117,20 @@ struct SsoWire {
 pub fn signature_header(secret: &[u8], t: i64, body: &[u8]) -> Result<String, WebhookSigError> {
     let tag = signed(keyed(secret)?, t, body).finalize().into_bytes();
     Ok(format!("t={t},v1={}", hex::encode(tag)))
+}
+
+/// One signature header value per secret: the current one, then the next one while a rotation is
+/// under way. An empty secret fails the call, so a body is never sent unsigned.
+pub fn signature_headers(
+    secret: &SecretValue,
+    secret_next: Option<&SecretValue>,
+    now: i64,
+    body: &[u8],
+) -> Result<Vec<String>, WebhookSigError> {
+    std::iter::once(secret)
+        .chain(secret_next)
+        .map(|secret| signature_header(secret.expose().as_bytes(), now, body))
+        .collect()
 }
 
 /// Accepts a well-formed header whose timestamp is within `tolerance_s` of `now` (either side)

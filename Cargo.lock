@@ -3686,7 +3686,9 @@ dependencies = [
  "litellm-domain",
  "litellm-ports",
  "litellm-util",
+ "serde",
  "serde_json",
+ "serde_path_to_error",
  "thiserror 2.0.21",
  "url",
 ]
@@ -3704,6 +3706,21 @@ dependencies = [
  "serde_path_to_error",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "litellm-infra-guardrails-saas"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "http",
+ "litellm-domain",
+ "litellm-infra-guardrails-core",
+ "litellm-ports",
+ "serde",
+ "serde_json",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4310,6 +4327,7 @@ dependencies = [
  "litellm-infra-cloud-auth",
  "litellm-infra-guardrails-core",
  "litellm-infra-guardrails-local",
+ "litellm-infra-guardrails-saas",
  "litellm-infra-http",
  "litellm-infra-identity",
  "litellm-infra-integrations-core",

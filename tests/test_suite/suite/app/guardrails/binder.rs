@@ -4,7 +4,7 @@
 //! pinned per organization, and the guardrail plugins run after the static ones.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -25,14 +25,17 @@ use litellm_app::{OsRandom, SystemClock};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
+use litellm_domain::guardrails::input::RequestFacts;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{GuardrailId, ModelGroupId, OrgId};
+use litellm_domain::integrations::IntegrationScope;
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_infra_postgres::revision::bump;
 use litellm_infra_redis::{KeySpace, RedisRoutePins};
 use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
 use litellm_ports::clock::Clock;
 use litellm_ports::config::ConfigScope;
+use litellm_ports::egress::{Egress, EgressError, EgressProvider};
 use litellm_ports::guardrail::{
     Capabilities, GuardrailCx, GuardrailDriver, Metering, ModeSet, ModelCallError, ModelCallReply,
     ModelCallRequest, ResolvedGuardrail, RoutePins,
@@ -44,6 +47,7 @@ use litellm_test_suite::faults::{Fault, FaultProxy};
 use litellm_test_suite::tenant::{GroupPolicy, GuardrailFixture, InstanceSpec};
 use serde_json::{Value, json};
 use ulid::Ulid;
+use url::Url;
 
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::attached::call;
@@ -225,9 +229,21 @@ pub(super) fn wire(
     registry: StaticGuardrailRegistry,
     models: Arc<dyn RequestModelsFactory>,
 ) -> Arc<RedisRoutePins> {
+    wire_with(
+        rig,
+        (registry, Arc::new(LoopbackEgressProvider::new())),
+        models,
+    )
+}
+
+fn wire_with(
+    rig: &Rig,
+    (registry, egress): (StaticGuardrailRegistry, Arc<dyn EgressProvider>),
+    models: Arc<dyn RequestModelsFactory>,
+) -> Arc<RedisRoutePins> {
     let runner = GuardrailRunner::new(
         Arc::new(registry),
-        Arc::new(LoopbackEgressProvider::new()),
+        egress,
         Arc::new(NoAlerts),
         Arc::new(NoopServiceMetrics),
         Arc::new(FixedClock),
@@ -673,6 +689,119 @@ async fn a_guardrail_model_call_is_billed_to_the_caller_and_not_guardrailed_agai
             children, 1,
             "the judge call is a system-origin child of the main operation"
         );
+        rig.close().await;
+    })
+    .await;
+}
+
+struct FactsProbe {
+    seen: Mutex<Vec<RequestFacts>>,
+}
+
+impl GuardrailDriver for FactsProbe {
+    fn name(&self) -> &'static str {
+        "wingback"
+    }
+
+    fn supported_modes(&self) -> ModeSet {
+        ModeSet::of(&[Mode::PreCall])
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn check<'a>(
+        &'a self,
+        cx: &'a GuardrailCx<'a>,
+    ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
+        Box::pin(async move {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(cx.request.clone());
+            Ok(Verdict::Allow)
+        })
+    }
+
+    fn validate<'a>(
+        &'a self,
+        _cfg: &'a ResolvedGuardrail,
+    ) -> BoxFuture<'a, Result<(), ConfigError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct RecordedEndpoints {
+    seen: Mutex<Vec<String>>,
+}
+
+impl EgressProvider for RecordedEndpoints {
+    fn egress_for(
+        &self,
+        scope: &IntegrationScope,
+        endpoint: &Url,
+        credential: Option<litellm_domain::ids::CredentialId>,
+    ) -> Result<Arc<dyn Egress>, EgressError> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(endpoint.to_string());
+        LoopbackEgressProvider::new().egress_for(scope, endpoint, credential)
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn drivers_see_who_sent_the_request_and_a_preset_endpoint_without_api_base() {
+    bounded(async {
+        let mut rig = Rig::open("binder_facts", Setup::default()).await;
+        let (home, _proxy) = serving(&rig, "home-facts", true).await;
+        let id = GuardrailFixture::instance(
+            rig.pg(),
+            &InstanceSpec::new("facts-probe", "wingback", Some(rig.stack.fx.org)),
+        )
+        .await
+        .unwrap();
+        GuardrailFixture::mount(rig.pg(), "model_group", home.ulid(), id)
+            .await
+            .unwrap();
+        publish_all(&mut rig).await;
+        let probe = Arc::new(FactsProbe {
+            seen: Mutex::new(Vec::new()),
+        });
+        let endpoints = Arc::new(RecordedEndpoints {
+            seen: Mutex::new(Vec::new()),
+        });
+        let registry = StaticGuardrailRegistry::new()
+            .register(
+                &["wingback"],
+                Arc::clone(&probe) as Arc<dyn GuardrailDriver>,
+            )
+            .unwrap();
+        wire_with(
+            &rig,
+            (registry, Arc::clone(&endpoints) as Arc<dyn EgressProvider>),
+            Arc::new(NoModelCalls),
+        );
+
+        let outcome = rig.call(body("home-facts", "hi", None), &[]).await;
+        assert!(reached_upstream(&outcome), "{outcome:?}");
+
+        let fx = &rig.stack.fx;
+        let seen = probe.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].org, Some(fx.org));
+        assert_eq!(seen[0].team, Some(fx.team));
+        assert!(seen[0].key.is_some() && seen[0].user.is_some());
+        assert_eq!(
+            *endpoints
+                .seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            ["https://api.wingback.ai/connectors"]
+        );
+        drop(seen);
         rig.close().await;
     })
     .await;

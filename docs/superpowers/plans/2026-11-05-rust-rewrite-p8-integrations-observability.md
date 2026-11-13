@@ -1130,6 +1130,19 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `cargo test --profile release-fast --test test_suite infra_guardrails::generic_api`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): generic guardrail webhook driver with signing and data categories`。
 
+**实现期裁定（Task 45）**
+
+- **E-T45-1**：复用 Task 15 的签名与出站。族 crate 之间与对 `infra-integrations-core` 的依赖都被 §5.2 禁止，所以 `sink::sign` 的多 secret 逻辑下移为 domain 的 `identity::webhook::signature_headers` 与 `SIGNATURE_HEADER`，`sink::sign` 与 guardrail 的 `VendorCall::signed` 都委托它（签名覆盖实际发送的字节，空 secret 与只有 `hmac_secret_next` 都是 `Error`，绝不无签发送）。`UrlPolicy`、连接时 IP 校验、禁止重定向、响应体上限由运行器给出的 `Egress` 提供，驱动不另建客户端。驱动自己再加一道：`api_base` 必须是 https，除非实例带 `allow_insecure_http: true`，且不得含 userinfo、query、fragment。**该开关只能由 platform_admin 为全局实例设置，由 Task 44 的写路径强制**，本任务只负责驱动侧拒绝。
+- **E-T45-2**：数据类别。实例可发送的类别是 manifest 基线与实例 `data_categories` 的并集（`domain::integrations::consent::declared_categories`），驱动只发送这个集合内的数据，其余类别在发送前剥离。解析器对全局实例的同意检查改为覆盖这个并集（原先只比 manifest 基线），否则全局 webhook 可以靠实例配置多发 tools 而无同意。`data_categories` 列入 `FRAMEWORK_PARAMS`，驱动的配置解析器不再把它当未知键。基线：五个驱动都是 `content`，`qostodian_nexus` 另含 `headers`。
+- **E-T45-3**：请求事实。`GuardrailCx` 增加 `request: &RequestFacts` 与 `now`，`GuardrailInstance` 增加 `request`，绑定器从 `Principal` 填 key、org、team、user。`request_data` 恒含不透明 id（`key_id`、`org_id`、`team_id`，无 hash），只有声明 `identity` 才含 `user_id`、`end_user_id`、`user_email`。`request_headers` 只在声明 `headers` 时发送：默认白名单（沿用旧实现）加实例 `forwarded_headers` 的值原样，其余为 `[present]`，名称含 authorization、cookie、api-key、apikey、token、secret、password、credential 的头永不发送原值，即使被列入白名单。静态头 `headers` 不得使用认证类名称或覆盖 Host、Content-Type、签名头。**未落地**：调用路径上目前没有入站头、end_user 与 email 的来源，`BindCtx` 也没有携带入站头，所以 `headers` 类别今天不发送任何头，`identity` 只发送 `user_id`。接入入站头需要流水线把它们交给绑定器，登记为开放项。
+- **E-T45-4**：不扩权。`GuardrailEdits` 只能表达 `texts` 改写与 `drop_tool_calls`，因此响应里的 `texts` 必须与发送的 texts 一一对齐（长度、位置），多出或缺少都是 `Error`。响应若重复 `images`、`tools`、`tool_calls`、`structured_messages`，必须与发送内容完全相同，否则 `Error`（fail closed，不静默丢弃改写）。未知字段忽略，`Route` 永不由 webhook 产生（`capabilities().route = false`）。旧协议里靠这些字段改写图片或工具的响应因此不被接受，登记为 V1 的已知差异。
+- **E-T45-5**：HMAC 签名在实例有 `hmac_secret` 时启用（`hmac_secret_next` 同时存在则每个 secret 一个头值），没有 `hmac_secret` 时只靠 `x-api-key` 认证，与旧行为一致，也因为第三方厂商并不校验网关的 HMAC。
+- **E-T45-6**：预设端点。manifest 新增可选 `default_api_base`，生成到 `DriverKind::default_api_base`，绑定器在实例没有 `api_base` 时使用它（`wingback` 为 `https://api.wingback.ai/connectors`，`qostodian_nexus` 为 `http://nexus:8800`）。默认的 Nexus 端点是明文内网地址，实例必须同时带 `allow_insecure_http` 且平台网络例外放行，所以默认配置的 `qostodian_nexus` 在 `validate` 就被拒绝。
+- **E-T45-7**：线上格式。tools 与 tool_calls 用 OpenAI 形状，图片只发元数据 `{media_type, size_bytes}`（视图从不交出字节），MCP 载荷只在 MCP 三模式、声明 `tools` 时作为 `mcp` 发送。`reco` 的 tenant 必须是 UUID，作为 `X-Reco-Tenant-Id` 头发送，`deepkeep` 的 `firewall_id` 与 `wingback` 的 `app_id` 进入 `additional_provider_specific_params`。secret 名：`api_key`（wingback 为 `integration_api_key`）、`hmac_secret`、`hmac_secret_next`。
+- **E-T45-8**：未做。mTLS 客户端证书（`tls_client` 凭证）属于出站工厂，`EgressFactory` 目前没有客户端证书支持，驱动层无从实现。整体超时最大 30 s 的上限属于实例写路径（Task 44），connect 2 s 属于出站工厂。模板里"超时为 `Unreachable`"由 `runner::timeout_follows_on_unreachable_policy` 覆盖，驱动层测试用状态码与断流覆盖。驱动不输出日志，"日志里没有 secret"以 `Debug` 与错误文本断言代替。
+- **E-T45-9**：族名。`xtask deps` 的 `GUARDRAIL_FAMILY` 由 `hosted-api` 改为 `saas`（D10 的族划分），设计 §5.1、§5.2 与 P0 计划同步。
+- **发现 F-45-1**：`infra-guardrails-local` 的四个驱动用 `deny_unknown_fields` 解析 `params`，而 `max_input_chars`、`on_oversize`、`stream_scope` 等通用键也在 `params` 里，所以带这些键的实例 `validate` 会失败。本任务的公共 `config::parse`（`infra-guardrails-core`）已把 `FRAMEWORK_PARAMS` 排除在外，local 四个驱动尚未改用，需要用户裁定是否在后续任务里统一。
+
 ### Task 46: `cel_rule` 驱动与沙箱（§8.20.8）
 
 **Files:**
@@ -1654,7 +1667,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 | §8.20.6 错误映射 | 各场景新行为 | 42、61 |
 | §8.20.7 apply_guardrail | 端点与测试端点 | 44 |
 | §8.20.8 CEL | 语义、函数、沙箱三层 | 6、46 |
-| §8.20.9 webhook 安全 | 九行要求 | 45（同一函数用于 20、63） |
+| §8.20.9 webhook 安全 | 九行要求，加 Task 45 回写的类别并集、请求事实、响应回写与预设端点四行 | 45（同一函数用于 20、63；契约改动：`GuardrailCx.request` 与 `now`、`GuardrailInstance.request`、解析器同意检查按类别并集、manifest `default_api_base`、domain `signature_headers`，见 E-T45-1 至 E-T45-9） |
 | §8.20.10 64 个驱动 | 逐个注册名 | 45、47 至 60，`custom_code` 为 46，P7 归属两个为 61 |
 | §8.20.10 新增驱动 | cel_rule、sensitive_data_routing、prompt_injection_heuristic、google_text_moderation、llama_guard、llm_guard | 46、49、51、58、56 |
 | §8.20.11 企业 hook 行为 | 八个能力 | 47（secret_detection）、48（banned_keywords、blocked_user_list）、51（google_text_moderation）、56（llm_guard）、58（llama_guard）、59（openai_moderation 预设）、52（aporia 并入） |

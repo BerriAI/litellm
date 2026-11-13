@@ -166,11 +166,22 @@ fn the_generated_driver_kind_carries_every_rule_of_its_manifest_entry() {
             "{}",
             entry.id
         );
+        assert_eq!(
+            kind.default_api_base(),
+            entry.default_api_base.as_deref(),
+            "{}",
+            entry.id
+        );
     }
     assert_eq!(
         DriverKind::HideSecrets.license_feature().map(|f| f.id()),
         Some("ent_guardrail.secret_detection")
     );
+    assert_eq!(
+        DriverKind::Wingback.default_api_base(),
+        Some("https://api.wingback.ai/connectors")
+    );
+    assert_eq!(DriverKind::GenericGuardrailApi.default_api_base(), None);
 }
 
 #[test]
@@ -192,5 +203,26 @@ fn a_manifest_license_feature_and_overridable_keys_render_into_the_driver_kind()
         "DriverKind::AzurePromptShield => Some(FeatureId::EntGuardrailLlmGuard),",
     ] {
         assert!(kind.content.contains(line), "{line}");
+    }
+}
+
+#[test]
+fn a_default_api_base_renders_and_must_be_an_http_url() {
+    let entry = P8_DRIVER.replace(
+        "request_overridable = []",
+        "request_overridable = []\ndefault_api_base = \"https://vendor.example/api\"",
+    );
+    let files = render(&parse_manifest(&with_entry(&entry)).unwrap());
+    let kind = files.iter().find(|f| f.path == DRIVER_KIND_PATH).unwrap();
+    assert!(
+        kind.content
+            .contains("DriverKind::AzurePromptShield => Some(\"https://vendor.example/api\"),")
+    );
+    for bad in ["not a url", "ftp://vendor.example/api", ""] {
+        let why = rejection(&P8_DRIVER.replace(
+            "request_overridable = []",
+            &format!("request_overridable = []\ndefault_api_base = \"{bad}\""),
+        ));
+        assert!(why.contains("default_api_base"), "{bad}: {why}");
     }
 }
