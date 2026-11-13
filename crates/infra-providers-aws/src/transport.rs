@@ -148,19 +148,7 @@ pub(crate) fn region_of(d: &DeploymentView<'_>, model: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Percent-encodes everything but the unreserved characters, so that `:` and `/` of a model id
-/// or ARN stay inside one path segment (SigV4 then double-encodes it in the canonical request).
-pub(crate) fn encode_segment(segment: &str) -> String {
-    segment
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                char::from(byte).to_string()
-            }
-            other => format!("%{other:02X}"),
-        })
-        .collect()
-}
+pub(crate) use litellm_infra_cloud_auth::aws::encode_segment;
 
 /// `{base}/model/{model}/{action}` with the model encoded as one path segment.
 pub(crate) fn endpoint(base: &Url, model: &str, action: &str) -> String {

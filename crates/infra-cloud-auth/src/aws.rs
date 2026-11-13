@@ -76,6 +76,29 @@ pub fn is_valid_region(region: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Percent-encodes everything but the unreserved characters, so that `:` and `/` of a model id
+/// or ARN stay inside one path segment.
+pub fn encode_segment(segment: &str) -> String {
+    segment
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
+
+/// An S3 object key as the path of a request URI, each `/` separated segment encoded once. The
+/// signer for service `s3` signs the path as given, so the caller passes it encoded.
+pub fn encode_s3_key(key: &str) -> String {
+    key.split('/')
+        .map(encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 impl AwsAuth {
     /// Validates `cfg`; no credentials are fetched until the first signature.
     pub fn new(cfg: AwsAuthConfig) -> Result<Self, CloudAuthError> {

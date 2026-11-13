@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use litellm_infra_cloud_auth::CloudAuthError;
-use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig};
+use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig, encode_s3_key};
 use litellm_infra_http::{HttpClients, HttpConfig, PoolKey, TlsProfile, UrlPolicy};
 use litellm_test_suite::live;
 use litellm_util::secret::SecretValue;
@@ -191,4 +191,14 @@ fn region_is_validated() {
             assert!(!err.to_string().contains(region.trim()), "{err}");
         }
     }
+}
+
+#[test]
+fn s3_key_is_encoded_once_per_segment_and_keeps_its_slashes() {
+    assert_eq!(
+        encode_s3_key("exports/litellm/date=2026-11-08/a b+c:d~e.parquet"),
+        "exports/litellm/date%3D2026-11-08/a%20b%2Bc%3Ad~e.parquet"
+    );
+    assert_eq!(encode_s3_key("100%/x"), "100%25/x");
+    assert_eq!(encode_s3_key(""), "");
 }
