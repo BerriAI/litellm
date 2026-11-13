@@ -2373,6 +2373,7 @@ async fn credential_opens(s: &Stack) {
             "l1-credential",
             CredentialKind::ApiKey,
             br#"{"api_key":"sk-l1-secret"}"#,
+            Vec::new(),
             &kek,
         )
         .await

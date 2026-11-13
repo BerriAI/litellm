@@ -23,7 +23,7 @@ use super::rig::{Edit, Rig, STUB, base_of, binding, chat, closed_base};
 use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
 
-pub(super) const PRICED_MODEL: &str = "gpt-4o";
+pub(crate) const PRICED_MODEL: &str = "gpt-4o";
 
 fn quick(edit: impl FnOnce(&mut RoutingPolicy)) -> GroupPolicy {
     let mut routing = RoutingPolicy::default();
@@ -37,7 +37,7 @@ fn quick(edit: impl FnOnce(&mut RoutingPolicy)) -> GroupPolicy {
 }
 
 /// What the stub's usage costs under the catalog row of the priced model.
-pub(super) fn expected_cost(rig: &Rig) -> Money {
+pub(crate) fn expected_cost(rig: &Rig) -> Money {
     let snapshot = rig.stack.running.handle.load();
     let entry = snapshot
         .catalog
@@ -481,6 +481,51 @@ async fn a_rejected_answer_is_still_settled() {
         assert!(
             rig.cache_slot.lock().unwrap().is_none(),
             "a rejected answer is not cached"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_guardrail_post_call_block_is_a_typed_error_still_settled_and_not_cached() {
+    bounded(async {
+        let mut rig = Rig::open_full(
+            "inf_ok_guardrail_post",
+            Setup::default(),
+            false,
+            vec![crate::app::guardrails::plugin::post_call_block_binding()],
+        )
+        .await;
+        stubbed(&mut rig, "judged").await;
+        let outcome = rig.call(chat("judged"), &[]).await;
+        assert!(matches!(outcome, Err(AppError::GuardrailBlocked(_))), "{outcome:?}");
+        assert_eq!(rig.stack.in_state("settled").await, 1);
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        assert!(rig.cache_slot.lock().unwrap().is_none());
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_fail_open_guardrail_whose_edit_cannot_be_applied_never_reaches_upstream() {
+    bounded(async {
+        let mut rig = Rig::open_full(
+            "inf_ok_guardrail_unapplied",
+            Setup::default(),
+            false,
+            vec![crate::app::guardrails::plugin::unapplicable_edit_binding()],
+        )
+        .await;
+        stubbed(&mut rig, "judged").await;
+        let outcome = rig.call(serde_json::json!({"model": "judged", "messages": [{"role": "user", "content": "my secret-token here"}]}), &[]).await;
+        assert!(matches!(outcome, Err(AppError::GuardrailUnavailable { .. })), "{outcome:?}");
+        assert!(
+            rig.stub.seen.lock().unwrap().is_empty(),
+            "the original body was not sent upstream"
         );
         rig.close().await;
     })

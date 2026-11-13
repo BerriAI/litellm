@@ -506,6 +506,67 @@ fn missing(s: KeyScope) -> Decision {
     NOT_PERMITTED
 )]
 #[case::session_claim_no_grant(session(vec![]), Action::ClaimKey, key_target(1), NOT_PERMITTED)]
+// integrations (§8.22.6): platform anywhere, an org admin in the org, a team admin in the team
+#[case::int_pa_global(
+    platform(Role::PlatformAdmin),
+    Action::Write(R::Integrations),
+    global(),
+    ALLOW
+)]
+#[case::int_pv_read(
+    platform(Role::PlatformViewer),
+    Action::Read(R::Integrations),
+    in_team(1, 1),
+    ALLOW
+)]
+#[case::int_pv_write(
+    platform(Role::PlatformViewer),
+    Action::Write(R::Integrations),
+    in_org(1),
+    NOT_PERMITTED
+)]
+#[case::int_billing_read(
+    platform(Role::BillingAdmin),
+    Action::Read(R::Integrations),
+    in_org(1),
+    NOT_PERMITTED
+)]
+#[case::int_oa_own_org(org_admin(1), Action::Write(R::Integrations), in_org(1), ALLOW)]
+#[case::int_oa_own_team(org_admin(1), Action::Write(R::Integrations), in_team(1, 1), ALLOW)]
+#[case::int_oa_other_org(org_admin(1), Action::Read(R::Integrations), in_org(2), NOT_PERMITTED)]
+#[case::int_oa_global(org_admin(1), Action::Read(R::Integrations), global(), NOT_PERMITTED)]
+#[case::int_ta_own_team(
+    team_role(Role::TeamAdmin, 1),
+    Action::Write(R::Integrations),
+    in_team(1, 1),
+    ALLOW
+)]
+#[case::int_ta_org_level(
+    team_role(Role::TeamAdmin, 1),
+    Action::Read(R::Integrations),
+    in_org(1),
+    NOT_PERMITTED
+)]
+#[case::int_ta_other_team(
+    team_role(Role::TeamAdmin, 1),
+    Action::Read(R::Integrations),
+    in_team(1, 2),
+    NOT_PERMITTED
+)]
+#[case::int_member_read(
+    team_role(Role::Member, 1),
+    Action::Read(R::Integrations),
+    in_team(1, 1),
+    NOT_PERMITTED
+)]
+#[case::int_viewer_read(
+    team_role(Role::Viewer, 1),
+    Action::Read(R::Integrations),
+    in_team(1, 1),
+    NOT_PERMITTED
+)]
+#[case::int_key_scope(api_key(&[KeyScope::Inference], Some(user(ME)), vec![grant(Role::OrgAdmin, RoleScope::Org(org(1)))]), Action::Read(R::Integrations), in_org(1), missing(KeyScope::AdminRead))]
+#[case::int_key_read_only(api_key(&[KeyScope::AdminRead], Some(user(ME)), vec![grant(Role::OrgAdmin, RoleScope::Org(org(1)))]), Action::Write(R::Integrations), in_org(1), missing(KeyScope::AdminWrite))]
 fn authorize_table(
     #[case] subject: Subject,
     #[case] action: Action,

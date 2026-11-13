@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_payloads (payload_ref, event_day, team_id, sealed, redaction_version, expires_at)\n         VALUES ($1, $2::text::date, $3, $4, 1, timestamptz 'epoch' + $5::bigint * interval '1 microsecond')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Bytea",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6947a6914eb6ea4bafa4e08447280ab7433939f3f4fff4d7ddd0d9b7d1f11f00"
+}

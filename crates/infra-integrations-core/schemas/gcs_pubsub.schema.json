@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "endpoint": {
+      "type": "string"
+    },
+    "full_event": {
+      "type": "boolean"
+    },
+    "project": {
+      "type": "string"
+    },
+    "topic": {
+      "type": "string"
+    }
+  },
+  "title": "GcsPubsubConfig",
+  "type": "object"
+}

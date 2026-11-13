@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT extract(epoch FROM (clock_timestamp() - updated_at))::float8 AS \"seconds!\"\n             FROM config_revision\n            WHERE org_id IS NOT DISTINCT FROM $1 AND revision = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "seconds!",
+        "type_info": "Float8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3bd2e3551ec47d2bfb3087755a8e706d6137c5e62bba70c5a4ee0a7424082b1a"
+}

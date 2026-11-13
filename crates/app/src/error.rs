@@ -2,6 +2,8 @@
 //! `api-http` (plan Task 24); this type only says what went wrong.
 
 use litellm_domain::controls::ControlError;
+use litellm_domain::guardrails::block::GuardrailBlocked;
+use litellm_domain::guardrails::failure::GuardrailUnavailable;
 use litellm_domain::ids::ModelGroupId;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_ports::provider::{Protocol, UpstreamError};
@@ -9,6 +11,9 @@ use litellm_ports::provider::{Protocol, UpstreamError};
 use crate::admission::AdmissionFailure;
 use crate::auth::AuthError;
 use crate::bridge::BridgeError;
+use crate::guardrails::errors::PipelineBlocked;
+use crate::guardrails::resolver::GuardrailBindError;
+use crate::guardrails::view::GuardrailProtocolUnsupported;
 use crate::plugins::PluginRejection;
 use crate::router::RouterError;
 
@@ -88,6 +93,26 @@ pub enum AppError {
     /// The instance is draining and takes no new inference work (503).
     #[error("the instance is shutting down")]
     ShuttingDown,
+    /// A guardrail refused the request or the response (§8.20.6).
+    #[error(transparent)]
+    GuardrailBlocked(Box<GuardrailBlocked>),
+    /// A guardrail pipeline refused the request (§8.20.6).
+    #[error(transparent)]
+    GuardrailPipelineBlocked(Box<PipelineBlocked>),
+    /// A fail-closed guardrail could not give a verdict; `retry_after` is the time the circuit
+    /// breaker has left (§8.20.4).
+    #[error("a guardrail is unavailable")]
+    GuardrailUnavailable {
+        cause: GuardrailUnavailable,
+        retry_after: Option<std::time::Duration>,
+    },
+    #[error(transparent)]
+    GuardrailProtocolUnsupported(#[from] GuardrailProtocolUnsupported),
+    #[error("the team may not modify guardrails")]
+    GuardrailModificationForbidden,
+    /// The request names a guardrail it cannot use, or a mounted instance cannot be bound (400, 503).
+    #[error(transparent)]
+    GuardrailBind(GuardrailBindError),
     #[error("internal error: {0}")]
     Internal(&'static str),
 }
@@ -97,6 +122,7 @@ impl AppError {
     /// request metrics use it; the HTTP mapping of plan Task 24 must agree.
     pub fn is_client_fault(&self) -> bool {
         match self {
+            AppError::GuardrailBind(error) => error.status() < 500,
             AppError::Control(_)
             | AppError::InvalidRequest { .. }
             | AppError::ModelNotFound
@@ -111,7 +137,11 @@ impl AppError {
             | AppError::Cancelled
             | AppError::PayloadTooLarge { .. }
             | AppError::BodyTimeout
-            | AppError::EdgeRateLimited { .. } => true,
+            | AppError::EdgeRateLimited { .. }
+            | AppError::GuardrailBlocked(_)
+            | AppError::GuardrailPipelineBlocked(_)
+            | AppError::GuardrailProtocolUnsupported(_)
+            | AppError::GuardrailModificationForbidden => true,
             AppError::Auth(error) => match error {
                 AuthError::Unauthenticated
                 | AuthError::Throttled { .. }
@@ -146,7 +176,25 @@ impl AppError {
             | AppError::BridgeUnavailable { .. }
             | AppError::LimiterUnavailable
             | AppError::ShuttingDown
+            | AppError::GuardrailUnavailable { .. }
             | AppError::Internal(_) => false,
+        }
+    }
+}
+
+impl From<GuardrailBindError> for AppError {
+    fn from(error: GuardrailBindError) -> AppError {
+        match error {
+            GuardrailBindError::LicenseRequired { feature } => {
+                AppError::Auth(AuthError::LicenseRequired { feature })
+            }
+            GuardrailBindError::ModificationForbidden(_) => {
+                AppError::GuardrailModificationForbidden
+            }
+            GuardrailBindError::ProtocolUnsupported(error) => {
+                AppError::GuardrailProtocolUnsupported(error)
+            }
+            error => AppError::GuardrailBind(error),
         }
     }
 }
@@ -156,6 +204,9 @@ const UNAVAILABLE_MESSAGE: &str = "the service is temporarily unavailable";
 const BACKLOG_MESSAGE: &str = "the service is temporarily unable to accept this request";
 const PLUGIN_MESSAGE_MAX: usize = 512;
 const PLUGIN_FALLBACK_MESSAGE: &str = "the request was rejected by a plugin";
+const GUARDRAIL_UNAVAILABLE_MESSAGE: &str = "the guardrail check is temporarily unavailable";
+const MODIFICATION_FORBIDDEN_MESSAGE: &str =
+    "Your team does not have permission to modify guardrails.";
 
 impl AppError {
     /// The text a client may read, in an HTTP error and in a response object the gateway stores:
@@ -186,6 +237,13 @@ impl AppError {
             }
             AppError::InvalidRequest { reason } => reason.clone(),
             AppError::LimiterUnavailable => UNAVAILABLE_MESSAGE.to_owned(),
+            AppError::GuardrailBlocked(blocked) => blocked.public_reason(),
+            AppError::GuardrailPipelineBlocked(blocked) => blocked.message(),
+            AppError::GuardrailUnavailable { .. } => GUARDRAIL_UNAVAILABLE_MESSAGE.to_owned(),
+            AppError::GuardrailModificationForbidden => MODIFICATION_FORBIDDEN_MESSAGE.to_owned(),
+            AppError::GuardrailProtocolUnsupported(e) => e.to_string(),
+            AppError::GuardrailBind(error) if error.status() < 500 => error.to_string(),
+            AppError::GuardrailBind(_) => GUARDRAIL_UNAVAILABLE_MESSAGE.to_owned(),
             AppError::Control(_)
             | AppError::Admission(_)
             | AppError::ModelNotFound

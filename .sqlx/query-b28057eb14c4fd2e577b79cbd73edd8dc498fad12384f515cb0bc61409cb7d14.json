@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT max(n) AS \"n!\" FROM (SELECT count(*) AS n FROM event_outbox\n                                              WHERE dedup_key LIKE 'usage_adjustment:%'\n                                              GROUP BY xmin::text) AS per_transaction",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b28057eb14c4fd2e577b79cbd73edd8dc498fad12384f515cb0bc61409cb7d14"
+}

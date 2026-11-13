@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE guardrail_configs SET params = $2, stream_policy = 'holdback', on_unreachable = 'fail_open', on_error = 'fail_closed', timeout_ms = 250, num_retries = 3, run_in_parallel = true, scan_raw_request = true, version = 7 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "28a58f990cc8c3b02d4c8537fe55b4e84a13260b2820904592633fffbd1868a5"
+}

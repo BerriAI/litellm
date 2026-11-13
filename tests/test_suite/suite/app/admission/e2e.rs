@@ -533,6 +533,7 @@ impl Stack {
             served_group: self.group,
             deployment: Some(self.deployment),
             provider: Some("openai".to_owned()),
+            captured_model: None,
             tags: Vec::new(),
             requested_class: None,
             end_user: RequestIdentities {

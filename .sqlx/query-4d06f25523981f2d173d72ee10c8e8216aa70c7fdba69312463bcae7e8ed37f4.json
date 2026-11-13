@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "EXPLAIN SELECT seq, event_id, kind, org_id, team_id, key_id, metadata FROM event_log\n              WHERE org_id = '00000000-0000-0000-0000-000000000007'::uuid\n                AND seq > 0 AND seq <= 30000\n                AND (cardinality('{}'::text[]) = 0 OR kind = ANY('{}'::text[]))\n              ORDER BY seq LIMIT 100",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "QUERY PLAN",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4d06f25523981f2d173d72ee10c8e8216aa70c7fdba69312463bcae7e8ed37f4"
+}

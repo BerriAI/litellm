@@ -204,6 +204,7 @@ impl Admitted {
             api_version: crate::inference::api_version(parts),
             body,
             request_id: entry.request_id(),
+            trace: None,
             cancel: self.cancel,
         };
         (inbound, self.in_flight, self.client_gone)

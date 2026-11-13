@@ -15,6 +15,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, header};
 use axum::routing::post;
+use litellm_domain::ids::OrgId;
 use litellm_domain::limits::{LimitPolicy, RateLimits};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::revision::bump;
@@ -346,6 +347,28 @@ impl Gateway {
         policy: Option<LimitPolicy>,
         tune: fn(&mut toml::Table),
     ) -> Gateway {
+        Gateway::open_seeded_configured(case, seed_text, policy, |_, config| tune(config)).await
+    }
+
+    /// [`Gateway::open_seeded`] where `configure` also sees the ids of the organization, team,
+    /// user and key, which exist before the server starts.
+    pub(crate) async fn open_configured(
+        case: &str,
+        upstream_base: &str,
+        upstream_model: &str,
+        policy: Option<LimitPolicy>,
+        configure: impl FnOnce(&FixtureIds, &mut toml::Table),
+    ) -> Gateway {
+        let seed = seed_text(upstream_base, upstream_model);
+        Gateway::open_seeded_configured(case, &seed, policy, configure).await
+    }
+
+    pub(crate) async fn open_seeded_configured(
+        case: &str,
+        seed_text: &str,
+        policy: Option<LimitPolicy>,
+        configure: impl FnOnce(&FixtureIds, &mut toml::Table),
+    ) -> Gateway {
         let fx = Fixture::new(case);
         let pool = fx.db.pool().await.unwrap();
         let key = test_key();
@@ -371,7 +394,7 @@ impl Gateway {
             "http.egress.allow_private_cidrs",
             toml::Value::Array(vec![text("127.0.0.0/8")]),
         );
-        tune(&mut config);
+        configure(&ids, &mut config);
         let server = fx.spawn(case, &config, &[]);
         server
             .wait_for_log(|line| is_step(line, "ready"), STARTUP)
@@ -394,6 +417,41 @@ impl Gateway {
 
     pub(crate) fn key(&self) -> &str {
         &self.key
+    }
+
+    pub(crate) fn ids(&self) -> &FixtureIds {
+        &self.ids
+    }
+
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub(crate) fn server(&self) -> &ServerProcess {
+        &self.server
+    }
+
+    /// Publishes the organization-scope configuration change just written to the database and
+    /// waits until the server lists `group` for the key.
+    pub(crate) async fn publish_org_config(&self, group: &str) {
+        let mut tx = self.pool.begin().await.unwrap();
+        bump(&mut tx, &ConfigScope::Org(OrgId::new(self.ids.org)))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        self.wait_for_model(group).await;
+    }
+
+    /// A chat call to `model`.
+    pub(crate) async fn chat_model(&self, model: &str) -> Reply {
+        let body = format!(
+            r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}],"max_tokens":16}}"#
+        );
+        send(
+            self.server.port(),
+            &post_request(CHAT, Some(&self.key), &[], &body),
+        )
+        .await
     }
 
     /// Grants the group to the organization and waits until the server serves it.
@@ -420,6 +478,27 @@ impl Gateway {
         bump(&mut tx, &ConfigScope::Global).await.unwrap();
         tx.commit().await.unwrap();
         self.wait_for_group(&self.server).await;
+    }
+
+    async fn wait_for_model(&self, model: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let reply = send(
+                self.server.port(),
+                &get_request("/v1/models", &[("Authorization", &self.bearer())]),
+            )
+            .await;
+            if reply.status == 200 && reply.body.contains(model) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{model} is not served: {} {}",
+                reply.status,
+                reply.body
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     async fn wait_for_group(&self, server: &ServerProcess) {

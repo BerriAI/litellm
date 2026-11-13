@@ -21,7 +21,7 @@ mod upload;
 pub mod ws;
 
 pub use client::{
-    ClientIdentity, ClientTimeouts, Egress, HttpClients, HttpConfig, OrgHostnameTargets,
+    ClientIdentity, ClientTimeouts, ConnectionReuse, Egress, HttpClients, HttpConfig, OrgHostnameTargets,
     OutboundClient, OutboundResponse, PoolKey, TlsProfile,
 };
 pub use documents::HttpDocumentFetcher;

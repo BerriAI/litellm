@@ -366,6 +366,7 @@ impl<A: ApiAuthentication + 'static> WsResponsesEndpoint<A> {
             api_version: None,
             body: Bytes::from(encoded),
             request_id: request,
+            trace: None,
             cancel: live.cancel.child_token(),
         };
         let pipeline = Arc::clone(&self.pipeline);
@@ -553,6 +554,7 @@ fn refused_before_upstream(error: &AppError) -> bool {
 
 fn session_plan(group: ModelGroupId) -> CallPlan {
     CallPlan {
+        captured_model: None,
         served_group: group,
         deployment: None,
         provider: None,

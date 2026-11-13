@@ -1,0 +1,63 @@
+# Explicit owners of the legacy callback names (design 8.19.2 tables A to E) that no manifest
+# block lists. A name moves to its block's `legacy_names` when the driver task registers the
+# block, and must then be removed here: a name with two owners fails generation.
+
+[dotted_path]
+reason = "an arbitrary dotted path to a Python CustomLogger subclass is never imported, the generic_api webhook replaces it (design 8.19.9)"
+
+[[owner]]
+kind = "elsewhere"
+to = "infra-telemetry"
+names = ["prometheus", "prometheus_services", "sentry"]
+
+[[owner]]
+kind = "elsewhere"
+to = "app::alerting"
+names = ["pagerduty", "resend_email", "sendgrid_email", "slack", "smtp_email"]
+
+[[owner]]
+kind = "elsewhere"
+to = "inference pipeline plugins (design 8.6, 8.18, 8.23)"
+names = [
+  "anthropic_cache_control_hook", "code_interpreter_interception", "compression_interception",
+  "litellm_agent", "vector_store_pre_call_hook", "websearch_interception",
+]
+
+[[owner]]
+kind = "elsewhere"
+to = "admission (design 8.2)"
+names = ["dynamic_rate_limiter", "dynamic_rate_limiter_v3"]
+
+[[owner]]
+kind = "elsewhere"
+to = "prompt management (design 8.23)"
+names = ["bitbucket", "dotprompt", "gitlab", "humanloop"]
+
+[[owner]]
+kind = "elsewhere"
+to = "guardrail drivers (design 8.20.10)"
+names = [
+  "aporia_prompt_injection", "azure_content_safety", "banned_keywords", "blocked_user_check",
+  "detect_prompt_injection", "google_text_moderation", "hide_secrets", "lakera_prompt_injection",
+  "llamaguard_moderations", "llmguard_moderations", "openai_moderations", "presidio",
+]
+
+[[owner]]
+kind = "elsewhere"
+to = "intelligent routing offline evaluation (design 8.24)"
+names = ["shadow_eval_logger"]
+
+[[owner]]
+kind = "not_applicable"
+reason = "the one-round-trip admission of design 8.2 already covers batched Redis reads"
+names = ["batch_redis_requests"]
+
+[[owner]]
+kind = "rejected"
+reason = "a misspelling in older documentation, the registered name is promptlayer"
+names = ["prompt_layer"]
+
+[[owner]]
+kind = "rejected"
+reason = "a misspelling in older documentation, the registered name is wandb"
+names = ["weights_biases"]

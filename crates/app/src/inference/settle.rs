@@ -13,14 +13,19 @@ use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::OperationId;
 use litellm_domain::ids::{DeploymentId, ModelGroupId};
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_domain::usage::{Usage, UsageSource};
+use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_ports::billing::{OperationKey, SettleItem, Settled};
 use litellm_ports::provider::UpstreamError;
+use litellm_ports::telemetry::TokenDirections;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 
 use super::services::CallAdmission;
 use crate::admission::{SettleError, Ticket};
+use crate::auth::Principal;
 use crate::billing::{Pricing, settle_item_for_end};
 use crate::error::AppError;
+use crate::integrations::CallContent;
 
 /// Pause before the first retry of a ledger write that PostgreSQL did not confirm; it grows with each.
 const SETTLE_BACKOFF: Duration = Duration::from_millis(100);
@@ -32,6 +37,10 @@ pub(super) struct Admitted {
     pub(super) op: OperationId,
     pub(super) key: OperationKey,
     pub(super) event_at: jiff::Timestamp,
+    /// When the operation moved to dispatched; `None` before the dispatch.
+    pub(super) dispatched: Option<jiff::Timestamp>,
+    /// When the stream committed its first chunks; only a stream has one.
+    pub(super) first_token: Option<jiff::Timestamp>,
 }
 
 impl Admitted {
@@ -51,6 +60,8 @@ impl Admitted {
             op,
             key: *key,
             event_at,
+            dispatched: None,
+            first_token: None,
         })
     }
 }
@@ -132,6 +143,21 @@ pub(crate) fn failed(error: &UpstreamError, proven_zero: &BTreeSet<u16>) -> Call
     }
 }
 
+/// The images and the seconds of video a call generated, as the media metrics count them.
+pub(super) fn media_generated(usage: &Usage) -> (u64, u64) {
+    let units = |pick: fn(&ServiceUnit) -> bool| {
+        usage
+            .service
+            .iter()
+            .filter(|(unit, _)| pick(unit))
+            .map(|(_, quantity)| Decimal::from(*quantity).ceil().to_u64().unwrap_or(0))
+            .fold(0, u64::saturating_add)
+    };
+    let images = units(|unit| matches!(unit, ServiceUnit::ImageCount { .. }));
+    let video = units(|unit| matches!(unit, ServiceUnit::VideoOutSeconds { .. }));
+    (usage.image_out.saturating_add(images), video)
+}
+
 /// The tokens a call used, as the rate limiter counts them.
 pub(super) fn tokens_of(usage: &Usage) -> u64 {
     [
@@ -145,6 +171,23 @@ pub(super) fn tokens_of(usage: &Usage) -> u64 {
     ]
     .into_iter()
     .fold(0, u64::saturating_add)
+}
+
+/// The token directions of a call beyond input and output, as the token metric counts them.
+pub(super) fn extra_tokens(usage: &Usage) -> TokenDirections {
+    TokenDirections {
+        cache_read: usage.cache_read,
+        cache_write: [
+            usage.cache_write_5m,
+            usage.cache_write_1h,
+            usage.cache_write_12h,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add),
+        reasoning: usage.output_reasoning,
+        audio_in: usage.audio_in,
+        audio_out: usage.audio_out,
+    }
 }
 
 /// The settlement item of an attempt that did not complete.
@@ -186,4 +229,32 @@ pub(crate) async fn settle_with_retries(
         }
     }
     Err(AppError::SettlementUnavailable)
+}
+
+/// Seals the content of a completed call under its logging policy and attaches it to the
+/// settlement item of `op`, so the settlement transaction stores it beside the usage event. A
+/// call whose policy keeps no content costs nothing here: the request and response are not
+/// serialized.
+pub(super) async fn attach_content(
+    content: &dyn CallContent,
+    principal: &Principal,
+    request: &serde_json::Value,
+    response: &(impl serde::Serialize + Sync),
+    op: OperationId,
+    items: &mut [SettleItem],
+) {
+    let Some(plan) = content.plan(principal, None) else {
+        return;
+    };
+    let Ok(response) = serde_json::to_value(response) else {
+        tracing::warn!(
+            event = "event_content_not_kept",
+            reason = "response_not_serializable"
+        );
+        return;
+    };
+    let Some(item) = items.iter_mut().find(|item| item.op == op) else {
+        return;
+    };
+    item.meta.payload = content.seal(&plan, request, &response).await;
 }

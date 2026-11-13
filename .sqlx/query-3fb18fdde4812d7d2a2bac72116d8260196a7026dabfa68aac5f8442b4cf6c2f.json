@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_log (seq, event_day, event_id, kind, org_id, metadata)\n             SELECT g, current_date, gen_random_uuid(), 'ops',\n                    ('00000000-0000-0000-0000-' || lpad((g % 200)::text, 12, '0'))::uuid, '{}'::jsonb\n               FROM generate_series(1, 30000) g",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "3fb18fdde4812d7d2a2bac72116d8260196a7026dabfa68aac5f8442b4cf6c2f"
+}

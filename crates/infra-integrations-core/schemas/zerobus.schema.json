@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "client_id": {
+      "type": "string"
+    },
+    "endpoint": {
+      "type": "string"
+    },
+    "table_name": {
+      "type": "string"
+    },
+    "workspace_id": {
+      "type": "string"
+    },
+    "workspace_url": {
+      "type": "string"
+    }
+  },
+  "title": "ZerobusConfig",
+  "type": "object"
+}

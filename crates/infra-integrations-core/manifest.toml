@@ -1,0 +1,1619 @@
+[[integration]]
+id = "generic_api"
+aliases = ["custom_callback_api"]
+family = "logs"
+crate = "infra-integrations-sinks"
+driver = "generic_api::GenericApiDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "GenericApiConfig"
+secrets = ["signing_secret"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["generic_api", "custom_callback_api", "sample_callback", "rubrik", "sumologic", "qualifire_eval", "ramp"]
+legacy_source = "litellm/integrations/generic_api/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.log_format]
+type = "string"
+enum = ["json_array", "ndjson", "single"]
+
+[integration.schema.properties.event_kinds]
+type = "array"
+items = { type = "string", enum = ["usage", "usage_failed"] }
+
+[integration.schema.properties.signing]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.signing.properties.secret_ref]
+type = "string"
+
+[integration.schema.properties.signing.properties.secret_next_ref]
+type = "string"
+
+[integration.schema.properties.template]
+type = "string"
+enum = ["sample_callback", "rubrik", "sumologic", "qualifire_eval", "ramp"]
+
+[[integration]]
+id = "gcs_bucket"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "gcs::GcsDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "callback.gcs_bucket"
+config_schema = "GcsBucketConfig"
+secrets = ["service_account"]
+batch = { max_events = 64, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["gcs_bucket"]
+legacy_source = "litellm/integrations/gcs_bucket/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.bucket]
+type = "string"
+
+[integration.schema.properties.prefix]
+type = "string"
+
+[[integration]]
+id = "azure_blob"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "azure_storage::AzureStorageDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed", "admin_audit"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "callback.azure_blob"
+config_schema = "AzureBlobConfig"
+secrets = ["client_secret"]
+batch = { max_events = 64, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["azure_storage"]
+legacy_source = "litellm/integrations/azure_storage/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.file_system]
+type = "string"
+
+[integration.schema.properties.tenant_id]
+type = "string"
+
+[integration.schema.properties.client_id]
+type = "string"
+
+[integration.schema.properties.prefix]
+type = "string"
+
+[[integration]]
+id = "gcs_pubsub"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "pubsub::PubSubDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "callback.gcs_pubsub"
+config_schema = "GcsPubsubConfig"
+secrets = ["service_account"]
+batch = { max_events = 500, max_bytes = "8MiB", max_linger = "5s" }
+legacy_names = ["gcs_pubsub"]
+legacy_source = "litellm/integrations/gcs_pubsub/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.project]
+type = "string"
+
+[integration.schema.properties.topic]
+type = "string"
+
+[integration.schema.properties.full_event]
+type = "boolean"
+
+[[integration]]
+id = "otel"
+aliases = ["opentelemetry"]
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::OtlpDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "OtlpConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["otel", "opentelemetry"]
+legacy_source = "litellm/integrations/opentelemetry.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.mapper]
+type = "string"
+enum = ["genai", "openinference", "langfuse", "weave", "langtrace", "legacy"]
+
+[integration.schema.properties.legacy_span_names]
+type = "boolean"
+
+[integration.schema.properties.metrics]
+type = "boolean"
+
+[[integration]]
+id = "s3_v2"
+aliases = ["s3"]
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "s3::S3Driver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "S3Config"
+secrets = ["access_key_id", "secret_access_key", "session_token"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["s3_v2", "s3"]
+legacy_source = "litellm/integrations/s3_v2.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.region]
+type = "string"
+
+[integration.schema.properties.bucket]
+type = "string"
+
+[integration.schema.properties.path]
+type = "string"
+
+[integration.schema.properties.object_format]
+type = "string"
+enum = ["json", "ndjson"]
+
+[integration.schema.properties.team_partition]
+type = "boolean"
+
+[integration.schema.properties.key_partition]
+type = "boolean"
+
+[integration.schema.properties.hour_partition]
+type = "boolean"
+
+[integration.schema.properties.put_concurrency]
+type = "integer"
+
+[integration.schema.properties.sse]
+type = "string"
+enum = ["aes256", "aws_kms"]
+
+[integration.schema.properties.kms_key_id]
+type = "string"
+
+[[integration]]
+id = "aws_sqs"
+aliases = ["sqs"]
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "sqs::SqsDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "SqsConfig"
+secrets = ["access_key_id", "secret_access_key", "session_token"]
+batch = { max_events = 64, max_bytes = "2MiB", max_linger = "5s" }
+legacy_names = ["aws_sqs", "sqs"]
+legacy_source = "litellm/integrations/sqs.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.region]
+type = "string"
+
+[integration.schema.properties.encryption_key_ref]
+type = "string"
+
+[integration.schema.properties.aad]
+type = "string"
+
+[[integration]]
+id = "dynamodb"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "dynamodb::DynamoDbDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "DynamoDbConfig"
+secrets = ["access_key_id", "secret_access_key", "session_token"]
+batch = { max_events = 64, max_bytes = "2MiB", max_linger = "5s" }
+legacy_names = ["dynamodb"]
+legacy_source = "litellm/integrations/dynamodb.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.region]
+type = "string"
+
+[integration.schema.properties.table_name]
+type = "string"
+
+[[integration]]
+id = "langsmith"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "langsmith::LangsmithDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "LangsmithConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["langsmith"]
+legacy_source = "litellm/integrations/langsmith.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.project]
+type = "string"
+
+[integration.schema.properties.tenant_id]
+type = "string"
+
+[integration.schema.properties.sampling_rate]
+type = "number"
+
+[[integration]]
+id = "opik"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "opik::OpikDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "OpikConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["opik"]
+legacy_source = "litellm/integrations/opik/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.project]
+type = "string"
+
+[integration.schema.properties.workspace]
+type = "string"
+
+[[integration]]
+id = "braintrust"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "braintrust::BraintrustDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "BraintrustConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["braintrust"]
+legacy_source = "litellm/integrations/braintrust_logging.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.project_id]
+type = "string"
+
+[integration.schema.properties.project]
+type = "string"
+
+[[integration]]
+id = "posthog"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "posthog::PosthogDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PosthogConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["posthog"]
+legacy_source = "litellm/integrations/posthog.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.identify_end_users]
+type = "boolean"
+
+[[integration]]
+id = "argilla"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "argilla::ArgillaDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "ArgillaConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["argilla"]
+legacy_source = "litellm/integrations/argilla.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.dataset]
+type = "string"
+
+[integration.schema.properties.fields]
+type = "object"
+additionalProperties = { type = "string", enum = ["messages", "response", "model", "provider", "prompt_tokens", "completion_tokens", "total_tokens", "cost", "status"] }
+
+[integration.schema.properties.sampling_rate]
+type = "number"
+
+[[integration]]
+id = "arize"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Arize"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["space_id", "api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["arize"]
+legacy_source = "litellm/integrations/arize/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Collector base url, the path /v1/traces is added when missing. Arize cloud: https://otlp.arize.com/v1"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "arize_phoenix"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::ArizePhoenix"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["arize_phoenix"]
+legacy_source = "litellm/integrations/arize/arize_phoenix.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Phoenix collector base url, the path /v1/traces is added when missing. Phoenix cloud (https://app.phoenix.arize.com) is used as written and needs api_key"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.project_name]
+type = "string"
+
+[[integration]]
+id = "langfuse"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Langfuse"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["public_key", "secret_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["langfuse"]
+legacy_source = "litellm/integrations/langfuse/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Langfuse host, the path /api/public/otel/v1/traces is added when missing"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "langfuse_otel"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::LangfuseOtel"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["public_key", "secret_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["langfuse_otel"]
+legacy_source = "litellm/integrations/langfuse/langfuse_otel.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Langfuse host, the path /api/public/otel/v1/traces is added when missing"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "langtrace"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Langtrace"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["langtrace"]
+legacy_source = "litellm/integrations/langtrace.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Langtrace host, the path /api/trace is added when missing. Langtrace cloud: https://app.langtrace.ai"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "logfire"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Logfire"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["token"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["logfire"]
+legacy_source = "litellm/litellm_core_utils/litellm_logging.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Logfire base url, the path /v1/traces is added when missing. Logfire cloud: https://logfire-api.pydantic.dev"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "weave_otel"
+aliases = ["wandb"]
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::WeaveOtel"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["weave_otel", "wandb"]
+legacy_source = "litellm/integrations/weave/weave_otel.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Weave host, the path /otel/v1/traces is added when missing. Weave cloud: https://trace.wandb.ai"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.project_id]
+type = "string"
+
+[[integration]]
+id = "levo"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Levo"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["levo"]
+legacy_source = "litellm/integrations/levo/levo.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Levo collector url, used as written"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.org_id]
+type = "string"
+
+[integration.schema.properties.workspace_id]
+type = "string"
+
+[[integration]]
+id = "signoz"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Signoz"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["ingestion_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["signoz"]
+legacy_source = "litellm/integrations/otel/presets/signoz.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "SigNoz ingestion base url, the path /v1/traces is added when missing"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "agentops"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Agentops"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["agentops"]
+legacy_source = "litellm/integrations/agentops/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "AgentOps collector base url, the path /v1/traces is added when missing"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.auth_endpoint]
+type = "string"
+
+[[integration]]
+id = "newrelic"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Newrelic"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["license_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["newrelic"]
+legacy_source = "litellm/integrations/otel/presets/newrelic.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "New Relic OTLP base url of the account region, the path /v1/traces is added when missing. US: https://otlp.nr-data.net, EU: https://otlp.eu01.nr-data.net"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "mlflow"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Mlflow"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["username", "password"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["mlflow"]
+legacy_source = "litellm/integrations/mlflow.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "MLflow tracking server base url, the path /v1/traces is added when missing"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.experiment_id]
+type = "string"
+
+[[integration]]
+id = "traceloop"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "otlp::Traceloop"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PresetConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["traceloop"]
+legacy_source = "litellm/integrations/traceloop.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+description = "Traceloop base url, the path /v1/traces is added when missing. Traceloop cloud: https://api.traceloop.com"
+
+[integration.schema.properties.protocol]
+type = "string"
+enum = ["http/protobuf", "http/json"]
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[[integration]]
+id = "datadog_llm_observability"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "datadog_llm_obs::DatadogLlmObsDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "DatadogLlmObsConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["datadog_llm_observability"]
+legacy_source = "litellm/integrations/datadog/datadog_llm_obs.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.mode]
+type = "string"
+enum = ["api", "agent"]
+
+[integration.schema.properties.ml_app]
+type = "string"
+
+[[integration]]
+id = "galileo"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "galileo::GalileoDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "GalileoConfig"
+secrets = ["api_key", "username", "password"]
+batch = { max_events = 1, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["galileo"]
+legacy_source = "litellm/integrations/galileo.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.project_id]
+type = "string"
+
+[integration.schema.properties.log_stream_id]
+type = "string"
+
+[[integration]]
+id = "literalai"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "literalai::LiteralAiDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "LiteralAiConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["literalai"]
+legacy_source = "litellm/integrations/literal_ai.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.environment]
+type = "string"
+
+[[integration]]
+id = "deepeval"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "deepeval::DeepevalDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "DeepevalConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["deepeval"]
+legacy_source = "litellm/integrations/deepeval/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.environment]
+type = "string"
+enum = ["production", "development", "staging"]
+
+[[integration]]
+id = "helicone"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "helicone::HeliconeDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "HeliconeConfig"
+secrets = ["api_key"]
+batch = { max_events = 1, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["helicone"]
+legacy_source = "litellm/integrations/helicone.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "lunary"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "lunary::LunaryDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "LunaryConfig"
+secrets = ["api_key"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["lunary"]
+legacy_source = "litellm/integrations/lunary.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "athina"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "athina::AthinaDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "AthinaConfig"
+secrets = ["api_key"]
+batch = { max_events = 1, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["athina"]
+legacy_source = "litellm/integrations/athina.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "promptlayer"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "promptlayer::PromptlayerDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PromptlayerConfig"
+secrets = ["api_key"]
+batch = { max_events = 1, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["promptlayer"]
+legacy_source = "litellm/integrations/prompt_layer.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "greenscale"
+aliases = []
+family = "tracing"
+crate = "infra-integrations-tracing"
+driver = "greenscale::GreenscaleDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "GreenscaleConfig"
+secrets = ["api_key"]
+batch = { max_events = 1, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["greenscale"]
+legacy_source = "litellm/integrations/greenscale.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "azure_sentinel"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "sentinel::SentinelDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed", "admin_audit"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "AzureSentinelConfig"
+secrets = ["client_secret"]
+batch = { max_events = 500, max_bytes = "1MiB", max_linger = "5s" }
+legacy_names = ["azure_sentinel"]
+legacy_source = "litellm/integrations/azure_sentinel/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.dcr_immutable_id]
+type = "string"
+
+[integration.schema.properties.stream]
+type = "string"
+
+[integration.schema.properties.audit_stream]
+type = "string"
+
+[integration.schema.properties.tenant_id]
+type = "string"
+
+[integration.schema.properties.client_id]
+type = "string"
+
+[[integration]]
+id = "datadog"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "datadog::DatadogDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "DatadogConfig"
+secrets = ["api_key"]
+batch = { max_events = 1000, max_bytes = "8MiB", max_linger = "5s" }
+legacy_names = ["datadog"]
+legacy_source = "litellm/integrations/datadog/datadog.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.mode]
+type = "string"
+enum = ["api", "agent"]
+
+[integration.schema.properties.service]
+type = "string"
+
+[[integration]]
+id = "datadog_metrics"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "datadog_metrics::DatadogMetricsDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "DatadogMetricsConfig"
+secrets = ["api_key", "app_key"]
+batch = { max_events = 300, max_bytes = "2MiB", max_linger = "10s" }
+legacy_names = ["datadog_metrics"]
+legacy_source = "litellm/integrations/datadog/datadog_metrics.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "clickhouse"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "clickhouse::ClickhouseDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "ClickhouseConfig"
+secrets = ["user", "password"]
+batch = { max_events = 10000, max_bytes = "16MiB", max_linger = "1s" }
+legacy_names = ["clickhouse"]
+legacy_source = "litellm/integrations/clickhouse/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.database]
+type = "string"
+
+[integration.schema.properties.table]
+type = "string"
+
+[[integration]]
+id = "zerobus"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "zerobus::ZerobusDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "ZerobusConfig"
+secrets = ["client_secret"]
+batch = { max_events = 500, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["zerobus"]
+legacy_source = "litellm/integrations/zerobus/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.workspace_url]
+type = "string"
+
+[integration.schema.properties.workspace_id]
+type = "string"
+
+[integration.schema.properties.table_name]
+type = "string"
+
+[integration.schema.properties.client_id]
+type = "string"
+
+[[integration]]
+id = "supabase"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "supabase::SupabaseDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "SupabaseConfig"
+secrets = ["api_key"]
+batch = { max_events = 100, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["supabase"]
+legacy_source = "litellm/integrations/supabase.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.table]
+type = "string"
+
+[[integration]]
+id = "pointfive"
+aliases = []
+family = "sinks"
+crate = "infra-integrations-sinks"
+driver = "pointfive::PointfiveDriver"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "PointfiveConfig"
+secrets = ["api_key"]
+batch = { max_events = 1000, max_bytes = "16MiB", max_linger = "5m" }
+legacy_names = ["pointfive"]
+legacy_source = "litellm/integrations/pointfive/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "lago"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "lago::LagoDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "LagoConfig"
+secrets = ["api_key"]
+batch = { max_events = 100, max_bytes = "1MiB", max_linger = "5s" }
+legacy_names = ["lago"]
+legacy_source = "litellm/integrations/lago.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.event_code]
+type = "string"
+
+[integration.schema.properties.charge_by]
+type = "string"
+enum = ["end_user", "team", "user"]
+
+[[integration]]
+id = "openmeter"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "openmeter::OpenMeterDriver"
+delivery = "event"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "OpenMeterConfig"
+secrets = ["api_key"]
+batch = { max_events = 100, max_bytes = "1MiB", max_linger = "5s" }
+legacy_names = ["openmeter"]
+legacy_source = "litellm/integrations/openmeter.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.event_type]
+type = "string"
+
+[[integration]]
+id = "focus"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "focus_export::FocusDriver"
+delivery = "scheduled"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org"]
+feature = "core"
+config_schema = "FocusConfig"
+secrets = ["access_key_id", "secret_access_key", "service_account"]
+legacy_names = ["focus"]
+legacy_source = "litellm/integrations/focus/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.store]
+type = "string"
+enum = ["s3", "gcs"]
+
+[integration.schema.properties.bucket]
+type = "string"
+
+[integration.schema.properties.prefix]
+type = "string"
+
+[integration.schema.properties.format]
+type = "string"
+enum = ["parquet", "csv"]
+
+[integration.schema.properties.region]
+type = "string"
+
+[integration.schema.properties.billing_currency]
+type = "string"
+
+[integration.schema.properties.cadence]
+type = "string"
+enum = ["hourly", "daily"]
+
+[integration.schema.properties.backfill_days]
+type = "integer"
+
+[[integration]]
+id = "vantage"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "vantage::VantageDriver"
+delivery = "scheduled"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org"]
+feature = "core"
+config_schema = "VantageConfig"
+secrets = ["api_key", "integration_token"]
+legacy_names = ["vantage"]
+legacy_source = "litellm/integrations/vantage/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.cadence]
+type = "string"
+enum = ["hourly", "daily"]
+
+[integration.schema.properties.backfill_days]
+type = "integer"
+
+[[integration]]
+id = "mavvrik"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "mavvrik::MavvrikDriver"
+delivery = "scheduled"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org"]
+feature = "core"
+config_schema = "MavvrikConfig"
+secrets = ["api_key"]
+legacy_names = ["mavvrik"]
+legacy_source = "litellm/integrations/mavvrik_focus/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.connection_id]
+type = "string"
+
+[integration.schema.properties.backfill_days]
+type = "integer"
+
+[[integration]]
+id = "ternary"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "ternary::TernaryDriver"
+delivery = "scheduled"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org"]
+feature = "core"
+config_schema = "TernaryConfig"
+secrets = ["api_key"]
+legacy_names = ["ternary"]
+legacy_source = "litellm/integrations/ternary/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.connection_id]
+type = "string"
+
+[integration.schema.properties.backfill_days]
+type = "integer"
+
+[[integration]]
+id = "cloudzero"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "cloudzero::CloudZeroDriver"
+delivery = "scheduled"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org"]
+feature = "core"
+config_schema = "CloudZeroConfig"
+secrets = ["api_key"]
+legacy_names = ["cloudzero"]
+legacy_source = "litellm/integrations/cloudzero/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.connection_id]
+type = "string"
+
+[integration.schema.properties.cadence]
+type = "string"
+enum = ["hourly", "daily"]
+
+[integration.schema.properties.backfill_days]
+type = "integer"
+
+[[integration]]
+id = "datadog_cost_management"
+aliases = []
+family = "finops"
+crate = "infra-integrations-finops"
+driver = "datadog_cost::DatadogCostDriver"
+delivery = "scheduled"
+consumes = ["usage"]
+requires_content = "never"
+scopes = ["global", "org"]
+feature = "core"
+config_schema = "DatadogCostConfig"
+secrets = ["api_key", "app_key"]
+legacy_names = ["datadog_cost_management"]
+legacy_source = "litellm/integrations/datadog/datadog_cost_management.py"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.billing_currency]
+type = "string"
+
+[integration.schema.properties.cadence]
+type = "string"
+enum = ["hourly", "daily"]
+
+[integration.schema.properties.backfill_days]
+type = "integer"

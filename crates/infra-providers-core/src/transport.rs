@@ -217,7 +217,7 @@ impl Transport {
                 attempt_index,
             } => {
                 let discovery = self.http.k8s();
-                let pods = discovery.pods(ep).await?;
+                let pods = discovery.pods(*deployment, ep).await?;
                 let pod = discovery
                     .select(*deployment, &pods, session.as_deref(), *attempt_index)
                     .ok_or(PolicyViolation::NoAddresses)?;

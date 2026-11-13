@@ -5,11 +5,16 @@
 //! before the upstream call, the others are dispatched with it, and every one of them settles in
 //! the transaction that settles the call.
 
+use std::time::Duration;
+
 use futures_util::future::BoxFuture;
 use litellm_domain::billing::{
     AttachedRole, CallEnd, ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin,
 };
 use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::cost::version::PriceVersion;
+use litellm_domain::guardrails::block::GuardrailBlocked;
+use litellm_domain::guardrails::failure::GuardrailUnavailable;
 use litellm_domain::ids::{ModelGroupId, RequestId};
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::detail::UsageDetail;
@@ -23,7 +28,9 @@ use crate::admission::{CallPlan, PlannedOp, Ticket};
 use crate::auth::Principal;
 use crate::billing::settle_item_for_end;
 use crate::catalog::lookup;
+use crate::config::Snapshot;
 use crate::error::AppError;
+use crate::guardrails::binder::BoundGuardrails;
 use crate::identity::api_auth::ApiAuthentication;
 
 /// When an attached operation runs relative to the main call: `Pre` before the upstream call is
@@ -218,6 +225,11 @@ pub struct AttachedCall<'a> {
     pub group: ModelGroupId,
     /// The request as it stands: the original, or what the earlier pre-call operations made of it.
     pub request: &'a Value,
+    /// The guardrails bound to the request.
+    pub guardrails: &'a BoundGuardrails,
+    /// The catalog and price version the call is priced by.
+    pub snapshot: &'a Snapshot,
+    pub price: PriceVersion,
 }
 
 /// The catalog entry an attached call is priced by.
@@ -236,6 +248,30 @@ pub struct AttachedRun {
     pub priced_as: Option<PricedAs>,
     /// The request the operation changed, when it did (a `pre_call` rewrite).
     pub rewrite: Option<Value>,
+    /// A refusal the operation ended the request with (a blocking guardrail): the operation is
+    /// settled as it ran, and the main call is cancelled before it is dispatched.
+    pub reject: Option<AttachedReject>,
+}
+
+/// Why an attached operation stops the request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttachedReject {
+    Blocked(Box<GuardrailBlocked>),
+    Unavailable {
+        cause: GuardrailUnavailable,
+        retry_after: Option<Duration>,
+    },
+}
+
+impl From<AttachedReject> for AppError {
+    fn from(reject: AttachedReject) -> AppError {
+        match reject {
+            AttachedReject::Blocked(blocked) => AppError::GuardrailBlocked(blocked),
+            AttachedReject::Unavailable { cause, retry_after } => {
+                AppError::GuardrailUnavailable { cause, retry_after }
+            }
+        }
+    }
 }
 
 impl AttachedRun {
@@ -250,6 +286,7 @@ impl AttachedRun {
             },
             priced_as: None,
             rewrite: None,
+            reject: None,
         }
     }
 }
@@ -299,11 +336,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         principal: &Principal,
         group: ModelGroupId,
         request: &Value,
+        guardrails: &BoundGuardrails,
+        (snapshot, price): (&Snapshot, PriceVersion),
     ) -> Result<AttachedPlan, AppError> {
         let call = AttachedCall {
             principal,
             group,
             request,
+            guardrails,
+            snapshot,
+            price,
         };
         self.svc.attached.plan(&call).await
     }
@@ -435,9 +477,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 principal: &f.principal,
                 group: f.requested.group,
                 request: &body,
+                guardrails: &f.guardrails,
+                snapshot: &f.snapshot,
+                price: f.price,
             };
             let mut run = svc.attached.run(&call, item).await;
             let rewrite = run.rewrite.take();
+            let reject = run.reject.take();
             let key = key_of(f.request_id, 0, item.slot);
             match self.attached_item(&f, &ticket, key, item, run) {
                 Ok(settle) => ticket.record(settle),
@@ -445,6 +491,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     svc.admission.abandon(ticket).await;
                     return Err(error);
                 }
+            }
+            if let Some(reject) = reject {
+                svc.admission.abandon(ticket).await;
+                return Err(reject.into());
             }
             if let Some(changed) = rewrite {
                 body = changed;
@@ -463,6 +513,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             f,
             f.requested.group,
             None,
+            f.requested.captured.as_deref(),
             first,
             (f.bound.clone(), f.unboundable),
         );

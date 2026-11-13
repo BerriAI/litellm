@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use litellm_domain::credential::{
     CredentialError, CredentialKind, CredentialPayload, credential_aad, parse_payload,
-    validate_scope,
+    validate_allowed_origins, validate_scope,
 };
 use litellm_domain::ids::{CredentialId, UserId};
 use litellm_ports::config::{ConfigScope, CredentialRow};
@@ -55,10 +55,12 @@ impl<R: CredentialRepo, E: Envelope> CredentialService<R, E> {
     }
 
     /// Validates `payload_json` for `kind` and `scope`, seals it under `active_kek` and stores
-    /// it as a new credential. Fails with `Repo(CredentialRepoError::StaleKek)`, writing
+    /// it as a new credential bound to `allowed_origins` (an integration secret must name at
+    /// least one https origin or host suffix). Fails with `Repo(CredentialRepoError::StaleKek)`, writing
     /// nothing, when `active_kek` is not the active KEK in `kek_state` (a rotation activated
     /// after the caller's snapshot was loaded, D42); the caller retries after its snapshot
     /// reloads.
+    #[allow(clippy::too_many_arguments)] // distinct inputs (owner, name, kind, payload, origins, KEK) the credential is validated against
     pub async fn create(
         &self,
         scope: ConfigScope,
@@ -66,9 +68,12 @@ impl<R: CredentialRepo, E: Envelope> CredentialService<R, E> {
         name: &str,
         kind: CredentialKind,
         payload_json: &[u8],
+        allowed_origins: Vec<String>,
         active_kek: &KekId,
     ) -> Result<CredentialId, CredentialServiceError> {
         validate(kind, payload_json, &scope, owner_user)?;
+        validate_allowed_origins(kind, &allowed_origins)
+            .map_err(CredentialServiceError::Validation)?;
         let id = CredentialId::new(Ulid::new());
         let sealed = self
             .envelope
@@ -81,7 +86,7 @@ impl<R: CredentialRepo, E: Envelope> CredentialService<R, E> {
                 name: name.to_owned(),
                 kind,
                 allowed_provider: None,
-                allowed_origins: Vec::new(),
+                allowed_origins,
                 sealed,
             })
             .await?;

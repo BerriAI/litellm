@@ -86,6 +86,7 @@ impl ScriptedPlugin {
             status: 400,
             code: "blocked".to_owned(),
             message: "blocked by policy".to_owned(),
+            detail: None,
         })
     }
 
@@ -98,6 +99,7 @@ impl ScriptedPlugin {
                 status: *status,
                 code: "odd".to_owned(),
                 message: "SECRET-MESSAGE".to_owned(),
+                detail: None,
             }),
             Step::Panic => panic!("plugin exploded with SECRET-PANIC"),
             Step::Sleep(d) => {
@@ -226,6 +228,7 @@ fn binding(plugin: ScriptedPlugin, failure_mode: FailureMode, mode: PluginMode) 
         mode,
         requires_full_response: false,
         full_buffer_limit: None,
+        during: Default::default(),
     }
 }
 
@@ -315,6 +318,7 @@ async fn pre_call_reject_is_reported_with_plugin_verdict() {
             status: 400,
             code: "blocked".to_owned(),
             message: "blocked by policy".to_owned(),
+            detail: None,
         }
     );
 }

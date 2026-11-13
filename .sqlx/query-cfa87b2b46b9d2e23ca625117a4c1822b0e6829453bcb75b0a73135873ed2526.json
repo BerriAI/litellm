@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE integration_cursors\n                    SET lease_until = timestamptz 'epoch' + ($3::bigint + $4::bigint) * interval '1 microsecond'\n                  WHERE integration_id = $1 AND lease_epoch = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cfa87b2b46b9d2e23ca625117a4c1822b0e6829453bcb75b0a73135873ed2526"
+}

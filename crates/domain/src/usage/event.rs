@@ -12,6 +12,7 @@ use crate::ids::{
 };
 use crate::money::Money;
 use crate::resource::ResourceRef;
+use crate::router::UpstreamErrorClass;
 use crate::usage::detail::UsageDetail;
 
 /// `Resolved` marks an event written when an uncertain operation is resolved.
@@ -54,4 +55,101 @@ pub struct UsageEvent {
     pub session_id: Option<String>,
     pub credential_source: Option<CredentialSource>,
     pub event_at: jiff::Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TraceRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<Timeline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorClass>,
+    /// The event a `spend_adjustment` adds to; its `price_version.overrides` is the revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjusts_event_id: Option<EventId>,
+}
+
+/// The W3C trace context a request arrived with: its trace id and the span id of the caller's
+/// span, kept as lowercase hex on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TraceRefWire", into = "TraceRefWire")]
+pub struct TraceRef {
+    pub trace_id: [u8; 16],
+    pub span_id: [u8; 8],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TraceRefWire {
+    trace_id: String,
+    span_id: String,
+}
+
+impl From<TraceRef> for TraceRefWire {
+    fn from(t: TraceRef) -> TraceRefWire {
+        TraceRefWire {
+            trace_id: hex::encode(t.trace_id),
+            span_id: hex::encode(t.span_id),
+        }
+    }
+}
+
+impl TryFrom<TraceRefWire> for TraceRef {
+    type Error = String;
+
+    fn try_from(w: TraceRefWire) -> Result<TraceRef, String> {
+        let mut trace_id = [0u8; 16];
+        let mut span_id = [0u8; 8];
+        hex::decode_to_slice(&w.trace_id, &mut trace_id)
+            .map_err(|_| "trace_id is not 32 hex digits".to_owned())?;
+        hex::decode_to_slice(&w.span_id, &mut span_id)
+            .map_err(|_| "span_id is not 16 hex digits".to_owned())?;
+        Ok(TraceRef { trace_id, span_id })
+    }
+}
+
+impl TraceRef {
+    /// The trace and parent span ids of a W3C `traceparent` value
+    /// (`00-<32 hex>-<16 hex>-<2 hex>`, lowercase); `None` for anything else, including an
+    /// all-zero id.
+    pub fn from_traceparent(value: &str) -> Option<TraceRef> {
+        let mut parts = value.split('-');
+        let (version, trace, span, flags) =
+            (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        let lowercase_hex = |s: &str, len: usize| {
+            s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        if !lowercase_hex(version, 2) || version == "ff" || !lowercase_hex(flags, 2) {
+            return None;
+        }
+        if version == "00" && parts.next().is_some() {
+            return None;
+        }
+        if !lowercase_hex(trace, 32) || !lowercase_hex(span, 16) {
+            return None;
+        }
+        let parsed = TraceRef::try_from(TraceRefWire {
+            trace_id: trace.to_owned(),
+            span_id: span.to_owned(),
+        })
+        .ok()?;
+        (parsed.trace_id != [0; 16] && parsed.span_id != [0; 8]).then_some(parsed)
+    }
+}
+
+/// The instants of a served attempt (§8.19.4); `first_token` exists only for a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timeline {
+    pub received: jiff::Timestamp,
+    pub admitted: jiff::Timestamp,
+    pub dispatched: jiff::Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token: Option<jiff::Timestamp>,
+    pub completed: jiff::Timestamp,
+}
+
+/// Why an attempt ended without a result (§8.19.4 "错误分类"): a closed set, never error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "class", rename_all = "snake_case")]
+pub enum ErrorClass {
+    Upstream(UpstreamErrorClass),
+    Cancelled,
 }

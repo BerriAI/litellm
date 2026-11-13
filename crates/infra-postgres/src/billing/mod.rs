@@ -46,6 +46,7 @@ use litellm_ports::billing::{
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::jobs::LeaderLease;
+use litellm_ports::telemetry::{NoopPlatformMetrics, PlatformMetrics};
 use litellm_ports::responses::SealedBytes;
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use sqlx::PgPool;
@@ -87,6 +88,7 @@ pub struct PgBillingRepo {
     jobs: PgPool,
     cfg: BillingConfig,
     ids: Arc<dyn IdGen>,
+    metrics: Arc<dyn PlatformMetrics>,
 }
 
 impl std::fmt::Debug for PgBillingRepo {
@@ -104,7 +106,15 @@ impl PgBillingRepo {
             jobs: pools.jobs().clone(),
             cfg,
             ids,
+            metrics: Arc::new(NoopPlatformMetrics),
         }
+    }
+
+    /// Reports the admission and settlement transaction times, the account lock waits and the
+    /// operations settled without a price to `metrics`.
+    pub fn with_metrics(mut self, metrics: Arc<dyn PlatformMetrics>) -> PgBillingRepo {
+        self.metrics = metrics;
+        self
     }
 }
 
@@ -128,6 +138,8 @@ pub(crate) struct Statements {
     total: u64,
     after_lock: u64,
     locked: bool,
+    /// When the locking statement was sent.
+    lock_requested: Option<Instant>,
     /// When the locking statement returned.
     lock_acquired: Option<Instant>,
 }
@@ -144,6 +156,13 @@ impl Statements {
     pub(crate) fn sent_lock(&mut self) {
         self.total += 1;
         self.locked = true;
+        self.lock_requested = Some(Instant::now());
+    }
+
+    /// How long the locking statement took to return, `None` when the transaction locked no
+    /// account or the statement failed.
+    pub(crate) fn lock_wait(&self) -> Option<Duration> {
+        Some(self.lock_acquired?.duration_since(self.lock_requested?))
     }
 
     /// The locking statement returned: the `budget_accounts` rows are held from here until the
@@ -172,10 +191,15 @@ impl BillingRepo for PgBillingRepo {
     async fn admit(&self, b: AdmissionBatch) -> Result<Admitted, AdmitError> {
         let span = txn_span!("billing.admit_txn");
         let mut n = Statements::default();
+        let started = Instant::now();
         let result = admit::admit(&self.pool, &*self.ids, self.cfg, b, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
+        self.metrics.admission_took(started.elapsed());
+        if let Some(waited) = n.lock_wait() {
+            self.metrics.lock_wait(waited);
+        }
         result
     }
 
@@ -213,10 +237,32 @@ impl BillingRepo for PgBillingRepo {
     async fn settle(&self, b: SettlementBatch) -> Result<Settled, BillingError> {
         let span = txn_span!("billing.settle_txn");
         let mut n = Statements::default();
+        let unpriced: BTreeSet<OperationId> = b
+            .items
+            .iter()
+            .filter(|item| !item.cost.is_complete())
+            .map(|item| item.op)
+            .collect();
+        let started = Instant::now();
         let result = settle::settle(&self.jobs, &*self.ids, b, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
+        self.metrics.settlement_took(started.elapsed());
+        if let Some(waited) = n.lock_wait() {
+            self.metrics.lock_wait(waited);
+        }
+        if let Ok(settled) = &result {
+            let applied = settled
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(item.outcome, SettleOutcome::Applied { .. })
+                        && unpriced.contains(&item.op)
+                })
+                .count();
+            self.metrics.price_missing(u64::try_from(applied).unwrap_or(u64::MAX));
+        }
         result
     }
 

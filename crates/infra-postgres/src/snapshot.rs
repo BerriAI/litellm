@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::sync::Arc;
 
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::models::{
@@ -17,6 +18,7 @@ use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
     CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, TagId, TeamId, UserId,
 };
+use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::limits::LimitPolicy;
 use litellm_domain::router::policy::{
     DeploymentParams, Endpoint, RoutingPolicy, validate_deployment_tags, validate_upstream_model,
@@ -28,6 +30,7 @@ use litellm_ports::config::{
     RevisionVector, SnapshotError, SnapshotSource, TagRow, TeamRow,
 };
 use litellm_ports::secrets::{KekId, KekState, SealedRecord};
+use litellm_ports::telemetry::{NoopPlatformMetrics, PlatformMetrics};
 use litellm_util::error::value_free_de_message;
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
@@ -36,6 +39,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::catalog::fetch_active_meta;
+use crate::guardrails::fetch_guardrails;
 use crate::ids::{from_uuid, to_uuid};
 use crate::kek::kek_state;
 use crate::listener::PgConfigSubscription;
@@ -43,11 +47,20 @@ use crate::pools::PgPools;
 use crate::revision;
 
 /// Reads configuration through the admin pool and listens on a dedicated direct connection.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PgSnapshotSource {
     pool: PgPool,
     listen_url: SecretValue,
     application_name: String,
+    metrics: Arc<dyn PlatformMetrics>,
+}
+
+impl std::fmt::Debug for PgSnapshotSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgSnapshotSource")
+            .field("application_name", &self.application_name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PgSnapshotSource {
@@ -61,7 +74,15 @@ impl PgSnapshotSource {
             pool: pools.admin().clone(),
             listen_url,
             application_name,
+            metrics: Arc::new(NoopPlatformMetrics),
         }
+    }
+
+    /// Reports the latency of each configuration notification this source's subscriptions
+    /// receive to `metrics`.
+    pub fn with_metrics(mut self, metrics: Arc<dyn PlatformMetrics>) -> PgSnapshotSource {
+        self.metrics = metrics;
+        self
     }
 
     async fn begin(&self) -> Result<Transaction<'static, Postgres>, SnapshotError> {
@@ -78,7 +99,13 @@ impl SnapshotSource for PgSnapshotSource {
     type Subscription = PgConfigSubscription;
 
     async fn subscribe(&self) -> Result<PgConfigSubscription, SnapshotError> {
-        PgConfigSubscription::connect(&self.listen_url, &self.application_name).await
+        PgConfigSubscription::connect(
+            &self.listen_url,
+            &self.application_name,
+            self.pool.clone(),
+            Arc::clone(&self.metrics),
+        )
+        .await
     }
 
     async fn load_full(&self) -> Result<ConfigSnapshotData, SnapshotError> {
@@ -135,11 +162,11 @@ impl SnapshotSource for PgSnapshotSource {
     }
 }
 
-fn db(error: impl Display) -> SnapshotError {
+pub(crate) fn db(error: impl Display) -> SnapshotError {
     SnapshotError::Db(error.to_string())
 }
 
-fn decode(table: &'static str, id: impl Display, reason: impl Display) -> SnapshotError {
+pub(crate) fn decode(table: &'static str, id: impl Display, reason: impl Display) -> SnapshotError {
     SnapshotError::Decode {
         table,
         id: id.to_string(),
@@ -147,11 +174,11 @@ fn decode(table: &'static str, id: impl Display, reason: impl Display) -> Snapsh
     }
 }
 
-fn org_id(id: Uuid) -> OrgId {
+pub(crate) fn org_id(id: Uuid) -> OrgId {
     OrgId::new(from_uuid(id))
 }
 
-fn version(table: &'static str, id: Uuid, value: i64) -> Result<u64, SnapshotError> {
+pub(crate) fn version(table: &'static str, id: Uuid, value: i64) -> Result<u64, SnapshotError> {
     u64::try_from(value).map_err(|_| decode(table, from_uuid(id), format!("version {value}")))
 }
 
@@ -187,8 +214,18 @@ fn policy(
     value.map(|v| json(table, id, field, v)).transpose()
 }
 
+fn logging_policy(
+    table: &'static str,
+    id: Uuid,
+    value: Option<serde_json::Value>,
+) -> Result<Option<LoggingPolicy>, SnapshotError> {
+    value
+        .map(|v| json_value_free(table, id, "logging_policy", v))
+        .transpose()
+}
+
 /// An integer column whose CHECK keeps it non-negative, converted to its unsigned type.
-fn unsigned<S: Copy + Display, T: TryFrom<S>>(
+pub(crate) fn unsigned<S: Copy + Display, T: TryFrom<S>>(
     table: &'static str,
     id: Uuid,
     field: &str,
@@ -197,7 +234,7 @@ fn unsigned<S: Copy + Display, T: TryFrom<S>>(
     T::try_from(value).map_err(|_| decode(table, from_uuid(id), format!("{field} {value}")))
 }
 
-fn unsigned_opt<S: Copy + Display, T: TryFrom<S>>(
+pub(crate) fn unsigned_opt<S: Copy + Display, T: TryFrom<S>>(
     table: &'static str,
     id: Uuid,
     field: &str,
@@ -243,6 +280,7 @@ async fn load_entities(
     let mut tags = fetch_tags(conn, &uuids).await?;
     let mut grants = fetch_grants(conn, &uuids).await?;
     let mut mcp = crate::mcp::fetch_mcp(conn, want_global, org_ids).await?;
+    let mut guardrails = fetch_guardrails(conn, want_global, &uuids).await?;
     let (g_groups, mut o_groups) = partition(fetch_groups(conn, want_global, &uuids).await?, |r| {
         r.owner_org
     });
@@ -265,6 +303,7 @@ async fn load_entities(
             overrides_revision,
             price_overrides,
             mcp: mcp.global,
+            guardrails: guardrails.global,
         })
     } else {
         None
@@ -281,6 +320,7 @@ async fn load_entities(
             tags: tags.remove(id).unwrap_or_default(),
             grants: grants.remove(id).unwrap_or_default(),
             mcp: mcp.orgs.remove(id).unwrap_or_default(),
+            guardrails: guardrails.orgs.remove(id).unwrap_or_default(),
         });
         out.insert(*id, config);
     }
@@ -293,7 +333,7 @@ async fn fetch_orgs(
 ) -> Result<BTreeMap<OrgId, OrgRow>, SnapshotError> {
     let rows = sqlx::query!(
         "SELECT id, name, limit_policy, version, allowed_models, end_user_auto_create, \
-         end_user_cap, end_user_default_policy, is_system FROM organizations \
+         end_user_cap, end_user_default_policy, logging_policy, is_system FROM organizations \
          WHERE deleted_at IS NULL AND id = ANY($1) ORDER BY id",
         ids
     )
@@ -316,6 +356,7 @@ async fn fetch_orgs(
                 "end_user_default_policy",
                 r.end_user_default_policy,
             )?,
+            logging_policy: logging_policy("organizations", r.id, r.logging_policy)?,
             is_system: r.is_system,
         };
         out.insert(row.id, row);
@@ -383,8 +424,8 @@ async fn fetch_teams(
 ) -> Result<BTreeMap<OrgId, Vec<TeamRow>>, SnapshotError> {
     let rows = sqlx::query!(
         "SELECT id, org_id, name, limit_policy, version, allowed_models, model_aliases, blocked, \
-         allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, store_policy, \
-         is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
+         allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, \
+         store_policy, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
     )
     .fetch_all(conn)
@@ -407,6 +448,7 @@ async fn fetch_teams(
             end_user_sources: end_user_sources(r.id, &r.end_user_sources)?,
             priority_class: r.priority_class,
             ptu_share: r.ptu_share,
+            logging_policy: logging_policy("teams", r.id, r.logging_policy)?,
             store_policy: r
                 .store_policy
                 .map(|value| json("teams", r.id, "store_policy", value))

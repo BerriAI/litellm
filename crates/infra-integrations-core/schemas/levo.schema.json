@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "endpoint": {
+      "description": "Levo collector url, used as written",
+      "type": "string"
+    },
+    "headers": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "org_id": {
+      "type": "string"
+    },
+    "protocol": {
+      "enum": [
+        "http/protobuf",
+        "http/json"
+      ],
+      "type": "string"
+    },
+    "workspace_id": {
+      "type": "string"
+    }
+  },
+  "title": "PresetConfig",
+  "type": "object"
+}

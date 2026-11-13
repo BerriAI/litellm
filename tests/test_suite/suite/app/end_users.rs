@@ -259,6 +259,7 @@ fn admission(
             resource: ResourceRef::ModelGroup(ModelGroupId::new(Ulid::new())),
             deployment: None,
             provider: Some("openai".to_owned()),
+            captured_model: None,
             contract: SettlementContract::Metered,
             charge: ChargePolicy::Billable,
             bound: UpperBound {

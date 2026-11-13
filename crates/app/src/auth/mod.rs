@@ -45,6 +45,7 @@ use litellm_domain::ids::{
     ApiKeyId, EventId, MembershipId, ModelGroupId, OrgId, ProjectId, ServiceAccountId, TeamId,
     UserId,
 };
+use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::keys::{KeyHash, KeyPrefix, ParsedKey, hash_matches, hash_token, parse_key};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::{LimitPolicy, LimitScope, ScopeKind};
@@ -194,6 +195,8 @@ pub struct KeyAdmission {
     /// Empty: the team's sources apply.
     pub end_user_sources: Vec<EndUserSource>,
     pub priority_class: Option<String>,
+    /// The key lineage's own logging policy (§8.19.8).
+    pub logging_policy: Option<LoggingPolicy>,
 }
 
 /// `[auth]` of the bootstrap configuration (plan Task 23).
@@ -1049,6 +1052,7 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
             default_tags: key.default_tags.clone(),
             end_user_sources: key.end_user_sources.clone(),
             priority_class: key.priority_class.clone(),
+            logging_policy: key.logging_policy.clone(),
         },
         network: key_network(key),
         facts,

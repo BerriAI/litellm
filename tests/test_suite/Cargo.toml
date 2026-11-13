@@ -25,6 +25,11 @@ path = "bin/bench_hot_account.rs"
 name = "bench_outbox"
 path = "bin/bench_outbox.rs"
 
+# The G6 outbox sequencer driver (plan D31; adr_007 G6).
+[[bin]]
+name = "bench_sequencer"
+path = "bin/bench_sequencer.rs"
+
 # The billing crash-point driver (plan D10).
 [[bin]]
 name = "billing_probe"
@@ -34,6 +39,7 @@ path = "bin/billing_probe.rs"
 reqwest.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+hmac.workspace = true
 xtask.workspace = true
 ulid.workspace = true
 tokio.workspace = true
@@ -75,12 +81,21 @@ serde.workspace = true
 rust_decimal.workspace = true
 jiff.workspace = true
 sha2.workspace = true
+flate2.workspace = true
 clap.workspace = true
 rand.workspace = true
 litellm-util.workspace = true
 litellm-protocol.workspace = true
 uuid.workspace = true
 litellm-infra-license.workspace = true
+litellm-infra-integrations-core.workspace = true
+litellm-infra-integrations-sinks.workspace = true
+litellm-infra-integrations-tracing.workspace = true
+litellm-infra-integrations-finops.workspace = true
+parquet.workspace = true
+arrow-array.workspace = true
+litellm-infra-guardrails-core.workspace = true
+litellm-infra-guardrails-local.workspace = true
 litellm-infra-identity.workspace = true
 litellm-infra-mcp.workspace = true
 rmcp.workspace = true
@@ -90,7 +105,6 @@ ed25519-dalek.workspace = true
 base64.workspace = true
 aes-gcm.workspace = true
 hex.workspace = true
-hmac.workspace = true
 http.workspace = true
 ipnet.workspace = true
 
@@ -114,6 +128,12 @@ zeroize.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util.workspace = true
 http-body-util.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+opentelemetry-proto.workspace = true
+prost.workspace = true
+serde_yaml.workspace = true
 
 [lints]
 workspace = true

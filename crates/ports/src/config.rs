@@ -9,10 +9,15 @@ use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::admission::priority::{DeploymentCapacity, GroupAdmission};
 use litellm_domain::cache::CachePolicy;
 use litellm_domain::credential::CredentialKind;
+use litellm_domain::guardrails::Mode;
+use litellm_domain::guardrails::failure::OnFail;
+use litellm_domain::guardrails::mounts::InstanceStatus;
 use litellm_domain::ids::{
-    CredentialId, DeploymentId, GrantId, InstanceId, McpServerId, McpToolsetId, ModelGroupId, OrgId,
-    ProjectId, TagId, TeamId, UserId,
+    ApiKeyId, CredentialId, DeploymentId, GrantId, GuardrailId, InstanceId, McpServerId, McpToolsetId,
+    ModelGroupId, OrgId, ProjectId, TagId, TeamId, UserId,
 };
+use litellm_domain::integrations::consent::DataCategory;
+use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::limits::LimitPolicy;
 use litellm_domain::mcp::filter::ServerFilter;
 use litellm_domain::mcp::permission::{McpPermissionSet, ToolsetDef};
@@ -137,6 +142,8 @@ pub struct OrgRow {
     pub end_user_cap: u32,
     /// Policy of auto-created end users.
     pub end_user_default_policy: Option<LimitPolicy>,
+    /// The organization's logging policy (§8.19.8); `None` leaves the defaults.
+    pub logging_policy: Option<LoggingPolicy>,
     /// The platform system organization (D30).
     pub is_system: bool,
 }
@@ -160,6 +167,8 @@ pub struct TeamRow {
     pub priority_class: Option<String>,
     /// Share of the PTU capacity one request may estimate, in (0, 1].
     pub ptu_share: Option<Decimal>,
+    /// The team's logging policy (§8.19.8); `None` adds nothing to the organization's.
+    pub logging_policy: Option<LoggingPolicy>,
     /// The team's retention control for stored Responses (§8.15); `honor` when none is set.
     pub store_policy: StorePolicy,
     /// The organization's `org-system` team (D30).
@@ -339,6 +348,68 @@ pub struct McpConfig {
     pub permissions: Vec<McpPermissionRow>,
 }
 
+/// A stored guardrail instance (§8.20.1) with the columns the resolver and the binder read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardrailConfigRow {
+    pub id: GuardrailId,
+    pub name: String,
+    pub driver: String,
+    pub group_name: Option<String>,
+    pub modes: Vec<Mode>,
+    pub params: serde_json::Value,
+    pub credential_id: Option<CredentialId>,
+    pub default_on: bool,
+    pub enforced: bool,
+    pub priority: i32,
+    pub weight: u32,
+    pub run_in_parallel: bool,
+    pub scan_raw_request: bool,
+    pub stream_policy: Option<String>,
+    pub on_unreachable: Option<OnFail>,
+    pub on_error: Option<OnFail>,
+    pub timeout_ms: Option<u32>,
+    pub num_retries: Option<u8>,
+    /// `None`: a gateway-wide instance, which applies only to consenting organizations.
+    pub owner_org: Option<OrgId>,
+    pub status: InstanceStatus,
+    pub version: u64,
+}
+
+/// The entity a guardrail is attached to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MountScope {
+    Org(OrgId),
+    Team(TeamId),
+    Project(ProjectId),
+    Key(ApiKeyId),
+    ModelGroup(ModelGroupId),
+    Deployment(DeploymentId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardrailMountRow {
+    pub scope: MountScope,
+    pub guardrail: GuardrailId,
+}
+
+/// An organization's consent (`plugin_consents`, target `guardrail`) to a gateway-wide
+/// instance receiving the data classes in `categories`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardrailConsentRow {
+    pub guardrail: GuardrailId,
+    pub categories: BTreeSet<DataCategory>,
+}
+
+/// The guardrail rows of one configuration scope. A mount lives in the scope of the entity it
+/// is attached to (the key's, team's or project's organization, or the owner of a model group
+/// or deployment), whoever owns the instance. Consents live in the consenting organization's.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GuardrailConfigs {
+    pub instances: Vec<GuardrailConfigRow>,
+    pub mounts: Vec<GuardrailMountRow>,
+    pub consents: Vec<GuardrailConsentRow>,
+}
+
 /// Gateway-wide configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlobalConfig {
@@ -353,6 +424,7 @@ pub struct GlobalConfig {
     /// reloader lays over the catalog so that admission prices under the overrides too (§8.8).
     pub price_overrides: Option<serde_json::Value>,
     pub mcp: McpConfig,
+    pub guardrails: GuardrailConfigs,
 }
 
 /// Configuration of one organization.
@@ -369,6 +441,7 @@ pub struct OrgConfig {
     /// model groups (§6.3 "已授权给调用方").
     pub grants: Vec<GrantRow>,
     pub mcp: McpConfig,
+    pub guardrails: GuardrailConfigs,
 }
 
 /// Every scope, read in one consistent snapshot together with its revision vector.

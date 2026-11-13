@@ -1,0 +1,158 @@
+//! Alert channel, email and alert storage ports (§8.22.3).
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use futures_util::future::BoxFuture;
+use jiff::Timestamp;
+use litellm_domain::alerting::{AlertRoute, AlertType, Level, Silence};
+use litellm_domain::ids::{ChannelId, OrgId};
+use litellm_domain::integrations::DeliveryError;
+use litellm_util::secret::SecretValue;
+
+use crate::egress::Egress;
+use crate::integration::RepoError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChannelKind {
+    Slack,
+    Teams,
+    Webhook,
+    Smtp,
+    SendGrid,
+    Resend,
+    PagerDuty,
+}
+
+impl ChannelKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            ChannelKind::Slack => "slack",
+            ChannelKind::Teams => "teams",
+            ChannelKind::Webhook => "webhook",
+            ChannelKind::Smtp => "smtp",
+            ChannelKind::SendGrid => "sendgrid",
+            ChannelKind::Resend => "resend",
+            ChannelKind::PagerDuty => "pagerduty",
+        }
+    }
+}
+
+pub struct ChannelCx<'a> {
+    pub channel: ChannelId,
+    pub config: &'a serde_json::Value,
+    pub secrets: &'a BTreeMap<String, SecretValue>,
+    pub egress: &'a dyn Egress,
+    pub now: Timestamp,
+}
+
+/// An alert after template rendering. `count` is above 1 for a digest or a merged batch;
+/// `resolved` closes a PagerDuty incident.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedAlert {
+    pub alert_type: AlertType,
+    pub level: Level,
+    pub title: String,
+    pub body: String,
+    pub dedup_key: String,
+    pub count: u32,
+    pub resolved: bool,
+}
+
+pub trait AlertChannel: Send + Sync {
+    fn kind(&self) -> ChannelKind;
+
+    fn send<'a>(
+        &'a self,
+        cx: &'a ChannelCx<'a>,
+        msg: &'a RenderedAlert,
+    ) -> BoxFuture<'a, Result<(), DeliveryError>>;
+}
+
+/// `Debug` omits the body: mail bodies carry invitation links and budget figures.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Mail {
+    pub to: Vec<String>,
+    pub subject: String,
+    pub body: String,
+}
+
+impl fmt::Debug for Mail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mail")
+            .field("to", &self.to)
+            .field("subject", &self.subject)
+            .field("body", &"")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EmailError {
+    #[error("email delivery failed, retry later")]
+    Retryable,
+    #[error("email rejected")]
+    Permanent,
+    #[error("email transport not configured")]
+    NotConfigured,
+}
+
+pub trait EmailSender: Send + Sync {
+    fn send<'a>(&'a self, mail: Mail) -> BoxFuture<'a, Result<(), EmailError>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlertStateRow {
+    pub first_sent_at: Timestamp,
+    pub last_sent_at: Timestamp,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertDelivery {
+    pub channel: ChannelId,
+    pub alert_type: AlertType,
+    pub dedup_key: String,
+    pub delivered: bool,
+    pub at: Timestamp,
+}
+
+pub trait AlertRepo: Send + Sync {
+    fn routes(&self) -> BoxFuture<'_, Result<Vec<AlertRoute>, RepoError>>;
+
+    fn silences(&self, now: Timestamp) -> BoxFuture<'_, Result<Vec<Silence>, RepoError>>;
+
+    /// Records an occurrence of `(alert_type, dedup_key)` and returns the state after it.
+    fn touch_state<'a>(
+        &'a self,
+        alert_type: AlertType,
+        dedup_key: &'a str,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<AlertStateRow, RepoError>>;
+
+    fn record_delivery<'a>(
+        &'a self,
+        delivery: &'a AlertDelivery,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+}
+
+/// An operational alert the delivery machinery raises about itself (`ops_*` types).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpsAlert {
+    pub alert_type: AlertType,
+    pub level: Level,
+    pub org: Option<OrgId>,
+    pub summary: String,
+    pub detail: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AlertWriteError {
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Writes one `event_outbox` row of kind `ops` in a short transaction.
+pub trait OpsAlertWriter: Send + Sync {
+    fn emit<'a>(&'a self, a: &'a OpsAlert) -> BoxFuture<'a, Result<(), AlertWriteError>>;
+}

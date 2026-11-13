@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT sealed, redaction_version,\n                          (extract(epoch FROM expires_at) * 1000000)::bigint AS \"expires_us!\"\n                     FROM event_payloads WHERE payload_ref = $1 AND team_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sealed",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 1,
+        "name": "redaction_version",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "expires_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "470893bc1ce05765befa0c42785327b69d331ad5a8c3032d2f3b780c780c00cd"
+}

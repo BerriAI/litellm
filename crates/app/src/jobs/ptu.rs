@@ -232,6 +232,7 @@ fn accrual(
             resource,
             deployment: Some(d.id),
             provider: Some(d.provider.clone()),
+            captured_model: None,
             contract: SettlementContract::PriceContract,
             charge: ChargePolicy::Billable,
             bound: UpperBound {

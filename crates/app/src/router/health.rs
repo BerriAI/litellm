@@ -15,11 +15,18 @@ use litellm_domain::router::cooldown::{AllowedFails, FailureClass, MinuteStats};
 use litellm_domain::router::health::HealthState;
 use litellm_ports::clock::Clock;
 use litellm_ports::health::{
-    FailureSample, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage, ProbeResult,
+    CooldownOpened, FailureSample, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage,
+    ProbeResult,
 };
+use litellm_ports::telemetry::ServiceMetrics;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
+
+use super::deployment_metrics::ORG_PRIVATE;
+use crate::config::SnapshotHandle;
+
+const UNKNOWN_PROVIDER: &str = "unknown";
 
 /// How long a state read from the store is trusted.
 const STATE_TTL_MS: i64 = 1_000;
@@ -69,6 +76,32 @@ struct Pending {
     probe: Option<ProbeResult>,
 }
 
+/// Counts the cooldowns this instance opened (`litellm_deployment_cooldowns_total`). The
+/// provider label of an organization's private deployment is `org_private`, as the registry
+/// would fold it unless the organization is whitelisted.
+struct CooldownCounter {
+    snapshot: SnapshotHandle,
+    metrics: Arc<dyn ServiceMetrics>,
+}
+
+impl CooldownCounter {
+    fn opened(&self, opened: &CooldownOpened) {
+        let snapshot = self.snapshot.load();
+        let id = opened.key.deployment;
+        let provider = snapshot
+            .global
+            .deployments
+            .iter()
+            .chain(snapshot.orgs.values().flat_map(|org| &org.deployments))
+            .find(|row| row.id == id)
+            .map_or(UNKNOWN_PROVIDER, |row| match row.owner_org {
+                None => row.provider.as_str(),
+                Some(_) => ORG_PRIVATE,
+            });
+        self.metrics.deployment_cooldown_opened(provider);
+    }
+}
+
 pub struct HealthView {
     store: Arc<dyn HealthStore>,
     clock: Arc<dyn Clock>,
@@ -76,6 +109,7 @@ pub struct HealthView {
     pending: Mutex<HashMap<HealthKey, Pending>>,
     unreachable: Mutex<HashSet<HealthKey>>,
     report_down: AtomicBool,
+    cooldowns: Option<CooldownCounter>,
 }
 
 impl HealthView {
@@ -87,7 +121,18 @@ impl HealthView {
             pending: Mutex::new(HashMap::new()),
             unreachable: Mutex::new(HashSet::new()),
             report_down: AtomicBool::new(false),
+            cooldowns: None,
         }
+    }
+
+    /// The same view, counting each cooldown its reports open into `metrics`.
+    pub fn with_cooldown_metrics(
+        mut self,
+        snapshot: SnapshotHandle,
+        metrics: Arc<dyn ServiceMetrics>,
+    ) -> HealthView {
+        self.cooldowns = Some(CooldownCounter { snapshot, metrics });
+        self
     }
 
     /// The state of `k`, at most one second old. When the store cannot answer, the last known
@@ -240,9 +285,12 @@ impl HealthView {
             .collect();
         let span = tracing::info_span!("health.report", items = batch.len());
         match self.store.report(&batch).instrument(span).await {
-            Ok(()) => {
+            Ok(opened) => {
                 if self.report_down.swap(false, Ordering::Relaxed) {
                     tracing::info!("health reports reach the store again");
+                }
+                if let Some(cooldowns) = &self.cooldowns {
+                    opened.iter().for_each(|opened| cooldowns.opened(opened));
                 }
             }
             Err(error) => {

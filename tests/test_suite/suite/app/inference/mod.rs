@@ -1,4 +1,4 @@
-mod attached;
+pub(crate) mod attached;
 mod audio;
 mod bridged;
 mod continuation;
@@ -11,13 +11,15 @@ pub(crate) mod images;
 mod interactions;
 mod metrics;
 mod mock_stream;
+mod p8_events;
 mod moderations;
 mod pipeline;
 mod rerank_ocr;
 mod services;
+mod session_summary;
 mod utils;
 
 pub(crate) mod rig;
 mod spans;
 mod stream;
-mod success;
+pub(crate) mod success;

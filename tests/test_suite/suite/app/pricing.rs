@@ -779,7 +779,7 @@ async fn backfill_resolves_the_model_of_wildcard_deployments() {
         let record = |op: OperationId| {
             sqlx::query!(
                 "UPDATE spend_events
-                    SET detail = detail || jsonb_build_object('captured_model', $2::text)
+                    SET detail = jsonb_set(detail, '{llm,captured_model}', to_jsonb($2::text))
                   WHERE operation_id = $1",
                 to_uuid(op.ulid()),
                 MODEL

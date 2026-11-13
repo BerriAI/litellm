@@ -22,7 +22,7 @@ use litellm_ports::end_users::EndUserRepo;
 use litellm_ports::limits::{ConcurrencyLimiter, RateLimiter};
 use litellm_ports::provider::{ProviderRegistry, ResolvedCredentials};
 use litellm_ports::secrets::{Envelope, TeamDekRepo};
-use litellm_ports::telemetry::Metrics;
+use litellm_ports::telemetry::{Metrics, ServiceMetrics};
 use litellm_ports::tokenizer::Tokenizer;
 use litellm_util::secret::SecretValue;
 use tokio_util::task::TaskTracker;
@@ -38,12 +38,15 @@ use crate::cache::{
 };
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
+use crate::guardrails::binder::GuardrailBinder;
 use crate::identity::api_auth::ApiAuthentication;
+use crate::integrations::CallContent;
 use crate::jobs::async_jobs::AsyncJobService;
 use crate::plugins::PluginBinding;
 use crate::resources::ManagedResourceService;
 use crate::responses::ResponsesService;
 use crate::router::Router;
+use crate::session_summary::SessionSummaries;
 
 /// Public tokenizers by `Capabilities::tokenizer` name.
 pub type Tokenizers = BTreeMap<&'static str, Arc<dyn Tokenizer>>;
@@ -75,6 +78,12 @@ pub trait CallAdmission: Send + Sync {
     ) -> Result<u64, AdmissionFailure>;
 
     fn gate<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+    ) -> BoxFuture<'a, Result<(), AdmissionFailure>>;
+
+    fn count_request<'a>(
         &'a self,
         p: &'a Principal,
         shape: AdmissionShape,
@@ -160,6 +169,14 @@ where
         shape: AdmissionShape,
     ) -> BoxFuture<'a, Result<(), AdmissionFailure>> {
         Box::pin(AdmissionService::gate(self, p, shape))
+    }
+
+    fn count_request<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+    ) -> BoxFuture<'a, Result<(), AdmissionFailure>> {
+        Box::pin(AdmissionService::count_request(self, p, shape))
     }
 
     fn admit<'a>(
@@ -301,6 +318,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub router: Arc<Router>,
     pub cache: Arc<dyn CallCache>,
     pub plugins: Arc<[PluginBinding]>,
+    /// The guardrails of each request, appended to `plugins` when the request is frozen (D8).
+    pub guardrails: Arc<dyn GuardrailBinder>,
     /// The attached operations of a call (§8.18.8): what step 2 freezes and what runs before the
     /// upstream call.
     pub attached: Arc<dyn AttachedRuntime>,
@@ -309,11 +328,13 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub tokenizers: Arc<Tokenizers>,
     pub sealer: Arc<dyn ProvenanceSealer>,
     pub metrics: Arc<dyn Metrics>,
+    pub service_metrics: Arc<dyn ServiceMetrics>,
     pub clock: Arc<dyn Clock>,
     pub ids: Arc<dyn IdGen>,
     pub rng: Arc<dyn RandomDraw>,
     pub capabilities: Arc<dyn CapabilitySource>,
     pub credentials: Arc<dyn CredentialResolver>,
+    pub content: Arc<dyn CallContent>,
     /// The effort tier to thinking budget table the bridges convert with (§7.1).
     pub effort: Arc<crate::bridge::EffortTable>,
     /// The stored Responses of the Responses endpoint (§8.15).
@@ -326,6 +347,7 @@ pub struct PipelineServices<A: ApiAuthentication> {
     /// Where the tasks that outlive a request run (the settlement of a stream, a call whose client
     /// left), so that shutdown can wait for them.
     pub tasks: TaskTracker,
+    pub sessions: Arc<SessionSummaries>,
 }
 
 /// A cache whose lookup ends after `lookup_timeout`: a slow store is a miss (`StoreUnavailable`),

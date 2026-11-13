@@ -168,6 +168,7 @@ impl Harness {
                 name,
                 CredentialKind::ApiKey,
                 api_key_json(api_key).as_bytes(),
+                Vec::new(),
                 &kek(),
             )
             .await
@@ -527,6 +528,7 @@ async fn owner_user_requires_org_is_enforced_by_domain_before_db() {
                 "k",
                 CredentialKind::ApiKey,
                 api_key_json(&random_key()).as_bytes(),
+                Vec::new(),
                 &kek(),
             )
             .await
@@ -549,6 +551,54 @@ fn service_errors_render_without_payload_bytes() {
         parse_payload(CredentialKind::ApiKey, json.as_bytes()).unwrap_err(),
     );
     assert!(!format!("{err} {err:?}").contains(secret));
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn integration_secret_is_refused_without_a_valid_origin_and_keeps_the_ones_it_has() {
+    bounded(async {
+        let h = harness("cred_svc_integration_origins").await;
+        let org = h.org("a").await;
+        let payload = br#"{"values":{"token":"tok"}}"#;
+        let active = kek();
+        let create = |origins: Vec<String>| {
+            h.service.create(
+                ConfigScope::Org(org),
+                None,
+                "hook",
+                CredentialKind::IntegrationSecret,
+                payload,
+                origins,
+                &active,
+            )
+        };
+        for refused in [
+            (Vec::new(), CredentialError::OriginsRequired),
+            (
+                vec!["http://hooks.example.com".to_owned()],
+                CredentialError::InvalidOrigin,
+            ),
+            (
+                vec!["hooks.example.com".to_owned()],
+                CredentialError::InvalidOrigin,
+            ),
+        ] {
+            assert_eq!(
+                create(refused.0).await,
+                Err(CredentialServiceError::Validation(refused.1))
+            );
+        }
+        assert_eq!(h.rows().await, 0, "nothing was written");
+
+        let origins = vec![
+            "https://hooks.example.com".to_owned(),
+            ".example.org".to_owned(),
+        ];
+        let id = create(origins.clone()).await.unwrap();
+        assert_eq!(h.row(id).await.allowed_origins, origins);
+        h.close().await;
+    })
+    .await;
 }
 
 struct NoReferences;
@@ -580,6 +630,7 @@ async fn webhook_credentials_open_the_signing_secret_and_the_client_certificate(
                         name,
                         kind,
                         json.as_bytes(),
+                        Vec::new(),
                         &kek(),
                     )
                     .await
@@ -691,6 +742,7 @@ async fn oidc_and_saml_credentials_open_through_the_same_provider_secrets() {
                         name,
                         kind,
                         json.as_bytes(),
+                        Vec::new(),
                         &kek(),
                     )
                     .await

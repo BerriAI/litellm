@@ -826,6 +826,61 @@ fn known_backend_with_bad_path_still_names_the_backend() {
     assert!(err.to_string().contains("vault"), "{err}");
 }
 
+#[test]
+fn integration_secret_origins_are_required_and_https_only() {
+    use litellm_domain::credential::validate_allowed_origins;
+    let secret = CredentialKind::IntegrationSecret;
+    let owned = |entries: &[&str]| entries.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        validate_allowed_origins(secret, &[]),
+        Err(CredentialError::OriginsRequired)
+    );
+    for refused in [
+        "http://hooks.example.com",
+        "https://hooks.example.com/path",
+        "https://hooks.example.com/",
+        "ftp://hooks.example.com",
+        "hooks.example.com",
+        ".",
+        "*",
+        "",
+    ] {
+        assert_eq!(
+            validate_allowed_origins(secret, &owned(&[refused])),
+            Err(CredentialError::InvalidOrigin),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        validate_allowed_origins(
+            secret,
+            &owned(&["https://hooks.example.com", ".example.org"])
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_allowed_origins(
+            secret,
+            &owned(&["https://hooks.example.com", "http://x.test"])
+        ),
+        Err(CredentialError::InvalidOrigin),
+        "one bad entry refuses the list"
+    );
+}
+
+#[test]
+fn other_kinds_may_carry_no_origins_but_never_malformed_ones() {
+    use litellm_domain::credential::validate_allowed_origins;
+    assert_eq!(
+        validate_allowed_origins(CredentialKind::ApiKey, &[]),
+        Ok(())
+    );
+    assert_eq!(
+        validate_allowed_origins(CredentialKind::ApiKey, &["not an origin".to_owned()]),
+        Err(CredentialError::InvalidOrigin)
+    );
+}
+
 const CHAIN: &str = "-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n";
 
 fn rsa_pem(bits: usize) -> String {

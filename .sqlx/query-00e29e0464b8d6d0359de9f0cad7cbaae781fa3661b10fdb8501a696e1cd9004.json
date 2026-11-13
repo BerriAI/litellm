@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "CREATE FUNCTION p8_hold_log_insert() RETURNS trigger LANGUAGE plpgsql AS\n               $$ BEGIN PERFORM pg_sleep(30); RETURN NULL; END $$",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "00e29e0464b8d6d0359de9f0cad7cbaae781fa3661b10fdb8501a696e1cd9004"
+}

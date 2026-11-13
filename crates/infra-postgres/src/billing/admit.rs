@@ -50,6 +50,7 @@ struct OpColumns {
     resource_id: Vec<Uuid>,
     deployment: Vec<Option<Uuid>>,
     provider: Vec<Option<String>>,
+    captured: Vec<Option<String>>,
     catalog: Vec<Uuid>,
     overrides: Vec<i64>,
     upper_bound: Vec<Decimal>,
@@ -82,6 +83,7 @@ impl OpColumns {
             c.resource_id.push(to_uuid(op.resource.id()));
             c.deployment.push(op.deployment.map(|d| to_uuid(d.ulid())));
             c.provider.push(op.provider.clone());
+            c.captured.push(op.captured_model.clone());
             c.catalog
                 .push(to_uuid(op.bound.price_version.catalog.ulid()));
             c.overrides.push(
@@ -360,17 +362,18 @@ async fn s1(
                     u.attached_role, u.p_request, u.p_attempt, u.p_part, u.p_slot, u.charge_policy,
                     u.origin, u.settlement_contract, u.resource_kind, u.resource_id, u.deployment_id,
                     u.provider, u.catalog_version_id, u.overrides_revision, u.upper_bound,
-                    u.bound_units
+                    u.bound_units, u.captured_model
                FROM unnest($2::uuid[], $3::uuid[], $4::int4[], $5::int8[], $6::int4[], $7::text[],
                            $8::text[], $9::uuid[], $10::int4[], $11::int8[], $12::int4[],
                            $13::text[], $14::text[], $15::text[], $16::text[], $17::uuid[],
                            $18::uuid[], $19::text[], $20::uuid[], $21::int8[], $22::numeric[],
-                           $23::jsonb[])
+                           $23::jsonb[], $36::text[])
                     WITH ORDINALITY AS u(id, event_id, attempt_index, part_index, slot, role,
                                          attached_role, p_request, p_attempt, p_part, p_slot,
                                          charge_policy, origin, settlement_contract, resource_kind,
                                          resource_id, deployment_id, provider, catalog_version_id,
-                                         overrides_revision, upper_bound, bound_units, ord)),
+                                         overrides_revision, upper_bound, bound_units, captured_model,
+                                         ord)),
            root AS (
              SELECT period_anchor FROM billing_operations
               WHERE request_id = $1 ORDER BY created_at, id LIMIT 1),
@@ -408,13 +411,14 @@ async fn s1(
                 org_id, team_id, project_id, key_id, user_id, end_user_id, membership_id, tags,
                 tag_ids, resource_kind, resource_id, deployment_id, provider, catalog_version_id,
                 overrides_revision, upper_bound, bound_units, period_anchor, event_id, event_at,
-                lease_until)
+                lease_until, captured_model)
              SELECT w.id, $1, w.attempt_index, w.part_index, w.slot, w.role, w.attached_role,
                     p.parent_id, w.charge_policy, w.origin, w.settlement_contract, 'reserved',
                     $26, $27, $28, $29, $30, $31, $32, $33, $34, w.resource_kind, w.resource_id,
                     w.deployment_id, w.provider, w.catalog_version_id, w.overrides_revision,
                     w.upper_bound, w.bound_units, anchor.at, w.event_id, transaction_timestamp(),
-                    clock_timestamp() + $35::bigint * interval '1 microsecond'
+                    clock_timestamp() + $35::bigint * interval '1 microsecond',
+                    w.captured_model
                FROM want w JOIN parents p ON p.ord = w.ord CROSS JOIN anchor
               WHERE anchor.at IS NOT NULL
                 AND EXISTS (SELECT 1 FROM team_live)
@@ -472,7 +476,8 @@ async fn s1(
         a.membership.map(|id| to_uuid(id.ulid())),
         &tags,
         &tag_ids,
-        ttl_us
+        ttl_us,
+        &c.captured as &[Option<String>]
     )
     .fetch_all(&mut **tx)
     .await

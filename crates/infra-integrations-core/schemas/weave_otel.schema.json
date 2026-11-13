@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "endpoint": {
+      "description": "Weave host, the path /otel/v1/traces is added when missing. Weave cloud: https://trace.wandb.ai",
+      "type": "string"
+    },
+    "headers": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "project_id": {
+      "type": "string"
+    },
+    "protocol": {
+      "enum": [
+        "http/protobuf",
+        "http/json"
+      ],
+      "type": "string"
+    }
+  },
+  "title": "PresetConfig",
+  "type": "object"
+}

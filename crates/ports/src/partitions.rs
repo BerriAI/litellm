@@ -2,7 +2,7 @@
 //!
 //! Every write is one transaction of the implementation that starts with the lease's fence, so a
 //! deposed leader can neither create, drop nor alert once a newer leader was elected. Ranges are
-//! UTC months; each table also has a DEFAULT partition that should stay empty.
+//! UTC months or UTC days (per table); each table also has a DEFAULT partition that should stay empty.
 
 use std::future::Future;
 
@@ -10,29 +10,80 @@ use jiff::Timestamp;
 
 use crate::jobs::{JobError, LeaderLease};
 
-/// A table partitioned by UTC month, with a DEFAULT partition.
+/// The width of one partition of a [`PartitionedTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Granularity {
+    Month,
+    Day,
+}
+
+impl Granularity {
+    /// The argument `litellm_ensure_partitions` takes.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Granularity::Month => "month",
+            Granularity::Day => "day",
+        }
+    }
+
+    /// Digits of the date suffix of a partition name: `YYYYMM` or `YYYYMMDD`.
+    pub fn suffix_digits(&self) -> u8 {
+        match self {
+            Granularity::Month => 6,
+            Granularity::Day => 8,
+        }
+    }
+}
+
+/// A range-partitioned table with a DEFAULT partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PartitionedTable {
     /// `spend_events`, partitioned on `event_at` (`timestamptz`).
     SpendEvents,
     /// `billing_operations_archive`, partitioned on `request_month` (`date`).
     BillingArchive,
+    /// `event_log`, partitioned on `event_day` (`date`).
+    EventLog,
+    /// `event_payloads`, partitioned on `event_day` (`date`).
+    EventPayloads,
 }
 
 impl PartitionedTable {
-    /// Every partitioned ledger table; partitions of each are created ahead (only
-    /// `spend_events` is ever dropped: the archive carries the tombstone fence, §8.7.1).
-    pub const ALL: [PartitionedTable; 2] = [
+    /// Every partitioned table; partitions of each are created ahead (`spend_events` is dropped
+    /// by retention months, the archive carries the tombstone fence, §8.7.1, and the event log
+    /// tables are dropped only once every destination cursor passed them, §8.19.3).
+    pub const ALL: [PartitionedTable; 4] = [
         PartitionedTable::SpendEvents,
         PartitionedTable::BillingArchive,
+        PartitionedTable::EventLog,
+        PartitionedTable::EventPayloads,
     ];
 
-    /// The parent table name; partitions are named `<name>_pYYYYMM`.
+    /// The parent table name; partitions are named `<name>_pYYYYMM` or `<name>_pYYYYMMDD`.
     pub fn name(&self) -> &'static str {
         match self {
             PartitionedTable::SpendEvents => "spend_events",
             PartitionedTable::BillingArchive => "billing_operations_archive",
+            PartitionedTable::EventLog => "event_log",
+            PartitionedTable::EventPayloads => "event_payloads",
         }
+    }
+
+    pub fn granularity(&self) -> Granularity {
+        match self {
+            PartitionedTable::SpendEvents | PartitionedTable::BillingArchive => Granularity::Month,
+            PartitionedTable::EventLog | PartitionedTable::EventPayloads => Granularity::Day,
+        }
+    }
+
+    /// The only partition names a drop may act on: `<name>_p` and the granularity's date suffix,
+    /// as an anchored regular expression. Everything else is left alone or refused.
+    pub fn partition_name_pattern(&self) -> String {
+        format!(
+            "^{}_p[0-9]{{{}}}$",
+            self.name(),
+            self.granularity().suffix_digits()
+        )
     }
 }
 
@@ -45,17 +96,17 @@ pub struct PartitionSize {
 }
 
 pub trait PartitionMaintenanceRepo: Send + Sync {
-    /// Creates the partitions of the current UTC month and the `ahead_months` months after it
-    /// that do not exist yet, returning how many were created. Fails as a whole when a month's
-    /// rows already sit in the DEFAULT partition.
+    /// Creates the partitions of the current UTC month (day for day-partitioned tables) and the
+    /// `ahead` months (days) after it that do not exist yet, returning how many were created.
+    /// Fails as a whole when a period's rows already sit in the DEFAULT partition.
     fn ensure(
         &self,
         lease: &LeaderLease,
         t: PartitionedTable,
-        ahead_months: i32,
+        ahead: i32,
     ) -> impl Future<Output = Result<i32, JobError>> + Send;
 
-    /// Detaches and drops every monthly partition whose upper bound is at or before `cutoff`,
+    /// Detaches and drops every partition whose upper bound is at or before `cutoff`,
     /// returning how many were dropped; the DEFAULT partition is never touched.
     fn drop_before(
         &self,

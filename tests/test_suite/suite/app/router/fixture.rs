@@ -46,7 +46,9 @@ use litellm_ports::config::{
     GrantRow, Grantee, GroupSettings, McpConfig, ModelGroupRow, OrgConfig, OrgRow,
     PartialSnapshotData, RevisionVector, SnapshotError, SnapshotSource, SubscriptionEvent,
 };
-use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
+use litellm_ports::health::{
+    CooldownOpened, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage,
+};
 use litellm_ports::provider::{
     Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, ParamMatrix, Protocol,
     ProtocolSet, Provider, ProviderId, ProviderPorts, ProviderRegistry,
@@ -207,7 +209,10 @@ impl HealthStore for FlakyStore {
         self.inner.snapshot(keys)
     }
 
-    fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>> {
+    fn report<'a>(
+        &'a self,
+        batch: &'a [HealthReport],
+    ) -> BoxFuture<'a, Result<Vec<CooldownOpened>, HealthError>> {
         self.inner.report(batch)
     }
 
@@ -586,6 +591,7 @@ impl World {
                 end_user_auto_create: false,
                 end_user_cap: 0,
                 end_user_default_policy: None,
+                logging_policy: None,
                 is_system: false,
             },
             teams: Vec::new(),
@@ -596,6 +602,7 @@ impl World {
             tags: Vec::new(),
             grants: self.grants.clone(),
             mcp: self.mcp_org.clone(),
+            guardrails: Default::default(),
         };
         let data = ConfigSnapshotData {
             revisions: RevisionVector::default(),
@@ -608,6 +615,7 @@ impl World {
                 overrides_revision: 0,
                 price_overrides: None,
                 mcp: self.mcp_global.clone(),
+                guardrails: Default::default(),
             },
             orgs: BTreeMap::from([(self.org, org)]),
         };

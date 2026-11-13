@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.leader_epoch AS job_epoch, w.leader_epoch AS watermark_epoch\n               FROM job_runs j, event_log_watermark w WHERE j.job_name = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_epoch",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "watermark_epoch",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "7076038cf4bb692f26d7cef36bbf8f87a2ed3561847c76100ecbe2b2ad1fc777"
+}

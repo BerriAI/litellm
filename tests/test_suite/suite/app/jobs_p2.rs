@@ -99,8 +99,8 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use litellm_app::SystemClock;
 use litellm_app::jobs::{
-    BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, DEFAULT_MONTH_MARGIN,
-    DEFAULT_RETENTION_MONTHS, PartitionMaintenance, fence_age,
+    BillingArchive, DAY_PARTITIONS_AHEAD, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH,
+    DEFAULT_MONTH_MARGIN, DEFAULT_RETENTION_MONTHS, PartitionMaintenance, fence_age,
 };
 use litellm_domain::billing::{BillingOpState, SettlementBasis};
 use litellm_domain::ids::{OperationId, UserId};
@@ -114,7 +114,7 @@ use litellm_ports::billing::{
 };
 use litellm_ports::clock::Clock;
 use litellm_ports::jobs::{JobName, LeaderLease};
-use litellm_ports::partitions::{PartitionMaintenanceRepo, PartitionedTable};
+use litellm_ports::partitions::{Granularity, PartitionMaintenanceRepo, PartitionedTable};
 use litellm_test_suite::billing::backdate_admitted_operation;
 use litellm_test_suite::spans::SpanCapture;
 use tracing_subscriber::fmt::format::FmtSpan;
@@ -144,12 +144,19 @@ fn ts(text: &str) -> Timestamp {
     text.parse().unwrap()
 }
 
-/// The current month and the three after it, plus the DEFAULT partition, sorted.
-fn months_ahead(t: PartitionedTable) -> Vec<String> {
+/// The current period and the ones the job creates ahead of it, plus the DEFAULT partition,
+/// sorted.
+fn partitions_ahead(t: PartitionedTable) -> Vec<String> {
     let month = this_month();
-    let mut names: Vec<String> = (0..4)
-        .map(|i| format!("{}_p{}", t.name(), (month + i.months()).strftime("%Y%m")))
-        .collect();
+    let today = Timestamp::now().to_zoned(TimeZone::UTC).date();
+    let mut names: Vec<String> = match t.granularity() {
+        Granularity::Month => (0..=DEFAULT_AHEAD_MONTHS)
+            .map(|i| format!("{}_p{}", t.name(), (month + i.months()).strftime("%Y%m")))
+            .collect(),
+        Granularity::Day => (0..=DAY_PARTITIONS_AHEAD)
+            .map(|i| format!("{}_p{}", t.name(), (today + i.days()).strftime("%Y%m%d")))
+            .collect(),
+    };
     names.push(format!("{}_default", t.name()));
     names.sort();
     names
@@ -438,7 +445,7 @@ async fn archivable_op(l: &Ledger, lease: &LeaderLease) -> (AdmissionBatch, Oper
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn partitions_are_created_three_months_ahead() {
+async fn partitions_are_created_three_partitions_ahead() {
     bounded(async {
         let cap = SpanCapture::install();
         let l = Ledger::open("jobs_p2_partitions_ahead", 2).await;
@@ -449,16 +456,13 @@ async fn partitions_are_created_three_months_ahead() {
         assert!(job.admin_only());
 
         job.run_once(&lease).await.unwrap();
-        for t in [
-            PartitionedTable::SpendEvents,
-            PartitionedTable::BillingArchive,
-        ] {
-            assert_eq!(attached(&l, t).await, months_ahead(t));
+        for t in PartitionedTable::ALL {
+            assert_eq!(attached(&l, t).await, partitions_ahead(t));
         }
         // BEGIN + fence + lock_timeout + the partition function, per write transaction.
         assert_eq!(
             statement_counts(&cap, "partitions.ensure_txn"),
-            vec![counted(4, 0), counted(4, 0)]
+            vec![counted(4, 0); 4]
         );
         assert_eq!(
             statement_counts(&cap, "partitions.drop_txn"),
@@ -472,7 +476,7 @@ async fn partitions_are_created_three_months_ahead() {
         job.run_once(&lease).await.unwrap();
         assert_eq!(
             attached(&l, PartitionedTable::SpendEvents).await,
-            months_ahead(PartitionedTable::SpendEvents)
+            partitions_ahead(PartitionedTable::SpendEvents)
         );
         lock.release(&lease).await.unwrap();
         lock.close().await;
@@ -558,7 +562,7 @@ async fn cleanup_skips_partitions_with_open_operations() {
         job.run_once(&lease).await.unwrap();
         assert_eq!(
             attached(&l, PartitionedTable::SpendEvents).await,
-            months_ahead(PartitionedTable::SpendEvents)
+            partitions_ahead(PartitionedTable::SpendEvents)
         );
         lock.release(&lease).await.unwrap();
         lock.close().await;
@@ -595,7 +599,7 @@ async fn size_cap_drops_oldest_months_and_stops_at_open_operations() {
         job.run_once(&lease).await.unwrap();
         assert_eq!(
             attached(&l, PartitionedTable::SpendEvents).await,
-            months_ahead(PartitionedTable::SpendEvents)
+            partitions_ahead(PartitionedTable::SpendEvents)
         );
         lock.release(&lease).await.unwrap();
         lock.close().await;
@@ -917,7 +921,7 @@ async fn size_cap_keeps_the_previous_month_just_after_month_start() {
             !parts.contains(&"spend_events_p202002".to_owned()),
             "{parts:?}"
         );
-        assert_eq!(parts, months_ahead(PartitionedTable::SpendEvents));
+        assert_eq!(parts, partitions_ahead(PartitionedTable::SpendEvents));
         lock.release(&lease).await.unwrap();
         lock.close().await;
         l.close().await;

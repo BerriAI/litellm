@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO plugin_consents (org_id, target_kind, target_id, data_categories,\n                                          consented_by)\n             VALUES ($1, $2, $3, $4, $5)\n             ON CONFLICT (org_id, target_kind, target_id) DO UPDATE\n                SET data_categories = EXCLUDED.data_categories, consented_at = now(),\n                    consented_by = EXCLUDED.consented_by",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bc41c75eb310039cf2c7919ea802ea668e21555071349ad64e39dc17ce21e19b"
+}

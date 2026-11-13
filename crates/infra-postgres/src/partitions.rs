@@ -1,7 +1,7 @@
 //! Range-partition maintenance of the ledger tables (P1 D22, P2 D23). Partition names and
 //! bounds are computed, so the partition DDL exists only in the plpgsql functions
 //! `litellm_ensure_partitions` and `litellm_drop_partitions_before` of `scripts/schema.sql`;
-//! this module calls them with one static statement per table. Ranges are UTC months.
+//! this module calls them with one static statement. Ranges are UTC months or days per table.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,66 +21,64 @@ use crate::ids::{to_uuid, ts_from_micros, ts_to_micros};
 use crate::jobs::fence;
 use crate::pools::PgPools;
 
-/// Creates the partitions of the current UTC month and the `ahead_months` months after it
-/// that do not exist yet, returning how many were created.
+/// Creates the partitions of the current UTC month (day for day-partitioned tables) and the
+/// `ahead` months (days) after it that do not exist yet, returning how many were created.
 pub async fn ensure(
     conn: &mut PgConnection,
     t: PartitionedTable,
-    ahead_months: i32,
+    ahead: i32,
 ) -> Result<i32, DbError> {
-    let created = match t {
-        PartitionedTable::SpendEvents => {
-            sqlx::query_scalar!(
-                r#"SELECT litellm_ensure_partitions('spend_events'::regclass, 'month', $1) AS "created!""#,
-                ahead_months
-            )
-            .fetch_one(conn)
-            .await?
-        }
-        PartitionedTable::BillingArchive => {
-            sqlx::query_scalar!(
-                r#"SELECT litellm_ensure_partitions('billing_operations_archive'::regclass, 'month', $1) AS "created!""#,
-                ahead_months
-            )
-            .fetch_one(conn)
-            .await?
-        }
-    };
+    let created = sqlx::query_scalar!(
+        r#"SELECT litellm_ensure_partitions($1::text::regclass, $2, $3) AS "created!""#,
+        t.name(),
+        t.granularity().as_str(),
+        ahead
+    )
+    .fetch_one(conn)
+    .await?;
     Ok(created)
 }
 
-/// Detaches and drops every monthly partition whose upper bound is at or before `cutoff`,
-/// returning how many were dropped. The DEFAULT partition is never touched.
+/// Detaches and drops every partition whose upper bound is at or before `cutoff`, returning how
+/// many were dropped. The DEFAULT partition is never touched. The partition names come from the
+/// catalog, never from the caller: the drop function acts on `<name>_pYYYYMM` and
+/// `<name>_pYYYYMMDD` children, and this call refuses before any DDL when one of them does not
+/// match the granularity of `t`.
 pub async fn drop_before(
     conn: &mut PgConnection,
     t: PartitionedTable,
     cutoff: Timestamp,
 ) -> Result<i32, DbError> {
-    let cutoff_us = ts_to_micros(cutoff);
-    let dropped = match t {
-        PartitionedTable::SpendEvents => {
-            sqlx::query_scalar!(
-                r#"SELECT litellm_drop_partitions_before('spend_events'::regclass,
-                     timestamptz 'epoch' + $1::bigint * interval '1 microsecond') AS "dropped!""#,
-                cutoff_us
-            )
-            .fetch_one(conn)
-            .await?
-        }
-        PartitionedTable::BillingArchive => {
-            sqlx::query_scalar!(
-                r#"SELECT litellm_drop_partitions_before('billing_operations_archive'::regclass,
-                     timestamptz 'epoch' + $1::bigint * interval '1 microsecond') AS "dropped!""#,
-                cutoff_us
-            )
-            .fetch_one(conn)
-            .await?
-        }
-    };
+    let stray = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "stray!"
+             FROM pg_inherits inh JOIN pg_class c ON c.oid = inh.inhrelid
+            WHERE inh.inhparent = $1::text::regclass
+              AND left(c.relname, length($1::text) + 2) = $1::text || '_p'
+              AND substr(c.relname, length($1::text) + 3) ~ '^([0-9]{6}|[0-9]{8})$'
+              AND c.relname !~ $2::text"#,
+        t.name(),
+        t.partition_name_pattern()
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if stray > 0 {
+        return Err(DbError::PartitionName {
+            table: t.name(),
+            count: stray,
+        });
+    }
+    let dropped = sqlx::query_scalar!(
+        r#"SELECT litellm_drop_partitions_before($1::text::regclass,
+             timestamptz 'epoch' + $2::bigint * interval '1 microsecond') AS "dropped!""#,
+        t.name(),
+        ts_to_micros(cutoff)
+    )
+    .fetch_one(conn)
+    .await?;
     Ok(dropped)
 }
 
-/// Number of rows in the DEFAULT partition of `t`; any row there means a month had no
+/// Number of rows in the DEFAULT partition of `t`; any row there means a period had no
 /// partition when it was written.
 pub async fn default_rows(conn: &mut PgConnection, t: PartitionedTable) -> Result<i64, DbError> {
     let rows = match t {
@@ -95,6 +93,16 @@ pub async fn default_rows(conn: &mut PgConnection, t: PartitionedTable) -> Resul
             )
             .fetch_one(conn)
             .await?
+        }
+        PartitionedTable::EventLog => {
+            sqlx::query_scalar!(r#"SELECT count(*) AS "rows!" FROM event_log_default"#)
+                .fetch_one(conn)
+                .await?
+        }
+        PartitionedTable::EventPayloads => {
+            sqlx::query_scalar!(r#"SELECT count(*) AS "rows!" FROM event_payloads_default"#)
+                .fetch_one(conn)
+                .await?
         }
     };
     Ok(rows)
@@ -140,26 +148,25 @@ impl PgPartitionMaintenance {
         }
     }
 
-    /// Creates the partitions of the current UTC month and the `ahead_months` months after it
+    /// Creates the partitions of the current UTC month (day) and the `ahead` months (days) after it
     /// for `t`, without a lease: the start-up `ensure` that runs before an instance takes traffic
     /// (E-T12-1). It only creates, and `litellm_ensure_partitions` serializes it with a leader's
     /// run on the table's advisory lock, so it needs no fence. `BEGIN` + `lock_timeout` + the
     /// partition function. Returns how many were created.
-    pub async fn ensure_unfenced(
-        &self,
-        t: PartitionedTable,
-        ahead_months: i32,
-    ) -> Result<i32, DbError> {
+    pub async fn ensure_unfenced(&self, t: PartitionedTable, ahead: i32) -> Result<i32, DbError> {
         let mut tx = self.pool.begin().await?;
         set_lock_timeout(&mut tx, &self.lock_timeout).await?;
-        let created = ensure(&mut tx, t, ahead_months).await?;
+        let created = ensure(&mut tx, t, ahead).await?;
         tx.commit().await?;
         Ok(created)
     }
 }
 
 /// Sets `lock_timeout` for the rest of the transaction.
-async fn set_lock_timeout(conn: &mut PgConnection, lock_timeout: &str) -> Result<(), DbError> {
+pub(crate) async fn set_lock_timeout(
+    conn: &mut PgConnection,
+    lock_timeout: &str,
+) -> Result<(), DbError> {
     sqlx::query_scalar!("SELECT set_config('lock_timeout', $1, true)", lock_timeout)
         .fetch_one(conn)
         .await?;
@@ -196,7 +203,7 @@ impl PgPartitionMaintenance {
             .map_err(job_db)?;
         n.sent_lock();
         let changed = match ddl {
-            Ddl::Ensure(ahead_months) => ensure(&mut tx, t, ahead_months).await,
+            Ddl::Ensure(ahead) => ensure(&mut tx, t, ahead).await,
             Ddl::DropBefore(cutoff) => drop_before(&mut tx, t, cutoff).await,
         }
         .map_err(job_db)?;
@@ -242,12 +249,12 @@ impl PartitionMaintenanceRepo for PgPartitionMaintenance {
         &self,
         lease: &LeaderLease,
         t: PartitionedTable,
-        ahead_months: i32,
+        ahead: i32,
     ) -> Result<i32, JobError> {
         let span = txn_span!("partitions.ensure_txn");
         let mut n = Statements::default();
         let result = self
-            .ddl(lease, t, Ddl::Ensure(ahead_months), &mut n)
+            .ddl(lease, t, Ddl::Ensure(ahead), &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);

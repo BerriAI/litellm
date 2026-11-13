@@ -530,7 +530,7 @@ impl ClientCredentials {
     }
 }
 
-fn is_origin_entry(entry: &str) -> bool {
+pub(crate) fn is_origin_entry(entry: &str) -> bool {
     if let Some(suffix) = entry.strip_prefix('.') {
         return matches!(Host::parse(suffix), Ok(Host::Domain(ref d)) if d == suffix);
     }

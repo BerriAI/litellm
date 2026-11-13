@@ -1,0 +1,64 @@
+design = "docs/superpowers/specs/2026-10-31-rust-rewrite-design.md section 8.19.2 A, 8.19.7"
+task = "P8 Task 22"
+read_on = "2026-11-08"
+note = "reference implementation read, not recorded vendor traffic. No vendor call was made, live round trips are skipped under E-LIVE-1."
+
+[[fact]]
+topic = "arize"
+source = "litellm/integrations/arize/arize.py, litellm/integrations/otel/presets/arize.py"
+statement = "OTLP over HTTP to the Arize collector (default base https://otlp.arize.com/v1, traces path /v1/traces), headers space_id and api_key, OpenInference attributes. The export must name a project with the model_id resource attribute."
+
+[[fact]]
+topic = "arize_phoenix"
+source = "litellm/integrations/arize/arize_phoenix.py lines 390-440, litellm/integrations/otel/presets/phoenix.py"
+statement = "The HTTP collector endpoint wins over the gRPC one. grpc:// or port 4317 without /v1/traces means gRPC. The cloud host app.phoenix.arize.com is used as written and needs PHOENIX_API_KEY, sent as Authorization Bearer. Other hosts get /v1/traces added. The project is selected with the x-project-name header."
+
+[[fact]]
+topic = "langfuse and langfuse_otel"
+source = "litellm/integrations/langfuse/langfuse_otel.py lines 386-500"
+statement = "OTLP over HTTP to {host}/api/public/otel (traces at /v1/traces below it). Authorization is Basic base64(public_key:secret_key). The header x-langfuse-ingestion-version: 4 selects the v4 ingestion path."
+
+[[fact]]
+topic = "langtrace"
+source = "litellm/integrations/langtrace.py lines 10-20, litellm/litellm_core_utils/litellm_logging.py logging_integration langtrace branch"
+statement = "OTLP over HTTP to {host}/api/trace with the header x-api-key, Langtrace attribute vocabulary."
+
+[[fact]]
+topic = "logfire"
+source = "litellm/litellm_core_utils/litellm_logging.py logging_integration logfire branch"
+statement = "OTLP over HTTP to {LOGFIRE_BASE_URL}/v1/traces, header Authorization carries the token as is."
+
+[[fact]]
+topic = "weave_otel and wandb"
+source = "litellm/integrations/weave/weave_otel.py lines 85-140"
+statement = "OTLP over HTTP to {host}/otel/v1/traces. Authorization is Basic base64(api:WANDB_API_KEY), the header project_id names the entity/project. wandb is the old name of the same destination."
+
+[[fact]]
+topic = "levo"
+source = "litellm/integrations/levo/levo.py lines 39-80"
+statement = "OTLP over HTTP to the collector url as given. Headers Authorization Bearer api key, x-levo-organization-id and x-levo-workspace-id."
+
+[[fact]]
+topic = "signoz"
+source = "litellm/integrations/otel/presets/signoz.py, litellm/litellm_core_utils/litellm_logging.py logging_integration signoz branch"
+statement = "OTLP over HTTP to {endpoint}/v1/traces with the header signoz-ingestion-key. A key or team endpoint is only used when its host is on the platform allow-list and an ingestion key comes with it."
+
+[[fact]]
+topic = "agentops"
+source = "litellm/integrations/otel/presets/agentops.py, litellm/integrations/agentops/agentops.py"
+statement = "The api key is posted as {api_key} JSON to the auth endpoint and the answer carries token, a JWT sent as Authorization Bearer to the OTLP endpoint. The reference gives two different OTLP hosts and an auth host that differs from both, so the host is not defaulted."
+
+[[fact]]
+topic = "newrelic"
+source = "litellm/integrations/otel/presets/newrelic.py"
+statement = "OTLP over HTTP to the account region base (US https://otlp.nr-data.net, EU https://otlp.eu01.nr-data.net) with the header api-key carrying the license key."
+
+[[fact]]
+topic = "mlflow"
+source = "design 8.19.2 A mlflow row, MLflow public documentation genai/tracing/opentelemetry/ingest"
+statement = "OTLP over HTTP to {tracking server}/v1/traces with the header x-mlflow-experiment-id. Authentication is Basic username:password or static headers."
+
+[[fact]]
+topic = "traceloop"
+source = "litellm/integrations/traceloop.py, design 8.19.2 A traceloop row"
+statement = "OTLP over HTTP to {TRACELOOP_BASE_URL}/v1/traces with Authorization Bearer api key. The reference implementation is deprecated."

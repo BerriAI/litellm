@@ -12,8 +12,10 @@ pub mod catalog;
 pub mod config;
 pub mod end_users;
 pub mod error;
+pub mod guardrails;
 pub mod identity;
 pub mod inference;
+pub mod integrations;
 pub mod jobs;
 pub mod license;
 pub mod mcp;
@@ -26,6 +28,7 @@ pub mod resources;
 pub mod responses;
 pub mod router;
 pub mod secrets;
+pub mod session_summary;
 pub mod session;
 pub mod uploads;
 

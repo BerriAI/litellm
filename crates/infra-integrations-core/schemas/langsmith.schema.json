@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "endpoint": {
+      "type": "string"
+    },
+    "project": {
+      "type": "string"
+    },
+    "sampling_rate": {
+      "type": "number"
+    },
+    "tenant_id": {
+      "type": "string"
+    }
+  },
+  "title": "LangsmithConfig",
+  "type": "object"
+}

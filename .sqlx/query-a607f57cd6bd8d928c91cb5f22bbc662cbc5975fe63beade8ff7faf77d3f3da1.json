@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO integrations (id, scope, kind, name, status, created_by)\n             VALUES ($1, 'global', $2, $3, $4, 'test')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a607f57cd6bd8d928c91cb5f22bbc662cbc5975fe63beade8ff7faf77d3f3da1"
+}

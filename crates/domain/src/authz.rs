@@ -164,6 +164,8 @@ pub enum AdminResource {
     Tools,
     OauthClients,
     SandboxInstances,
+    /// Integrations, their exports, the logging policy and the plugin consents (§8.22.6).
+    Integrations,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -537,7 +539,8 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::McpSessions
         | AdminResource::McpUserCredentials
         | AdminResource::McpPermissions
-        | AdminResource::McpToolPrices => true,
+        | AdminResource::McpToolPrices
+        | AdminResource::Integrations => true,
         AdminResource::EmailDomains
         | AdminResource::AuthPolicy
         | AdminResource::Sessions
@@ -701,10 +704,14 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::Spend
                 | AdminResource::Limits
                 | AdminResource::Invitations
+                | AdminResource::Integrations
         ),
         Action::Write(r) => matches!(
             r,
-            AdminResource::Memberships | AdminResource::Keys | AdminResource::Invitations
+            AdminResource::Memberships
+                | AdminResource::Keys
+                | AdminResource::Invitations
+                | AdminResource::Integrations
         ),
         Action::RotateKey | Action::ClaimKey | Action::McpSubmit => true,
         Action::Inference

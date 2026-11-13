@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_log (seq, event_day, event_id, kind, org_id, team_id, metadata, sequenced_at)\n         SELECT s, current_date, gen_random_uuid(), 'ops', $3::uuid, $4::uuid,\n                jsonb_build_object('n', s), now() - make_interval(days => $5)\n           FROM generate_series($1::bigint, $2::bigint) s",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5e3385256c3f1d862dfd4b4db0851e745e249963cad9c260669bcfedbd7d8ea7"
+}

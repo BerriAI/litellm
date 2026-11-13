@@ -275,6 +275,10 @@ pub enum CredentialError {
     InvalidKeypair { reason: &'static str },
     #[error("owner_user requires an organization scope")]
     OwnerUserRequiresOrg,
+    #[error("an integration credential needs at least one allowed origin")]
+    OriginsRequired,
+    #[error("allowed origins must be https origins or host suffixes")]
+    InvalidOrigin,
 }
 
 fn from_json<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T, CredentialError> {
@@ -303,6 +307,28 @@ fn require_https(url: &Url, field: &'static str) -> Result<(), CredentialError> 
         return Err(CredentialError::UrlHasCredentials { field });
     }
     Ok(())
+}
+
+/// The origins a credential of `kind` may be sent to. An integration secret must name at least
+/// one, each an https origin or a host suffix, because it is the only thing that stops a tenant
+/// from pointing its destination at a host it does not control.
+pub fn validate_allowed_origins(
+    kind: CredentialKind,
+    origins: &[String],
+) -> Result<(), CredentialError> {
+    let integration = kind == CredentialKind::IntegrationSecret;
+    if integration && origins.is_empty() {
+        return Err(CredentialError::OriginsRequired);
+    }
+    let valid = origins.iter().all(|entry| {
+        crate::router::policy::is_origin_entry(entry)
+            && (!integration || entry.starts_with('.') || entry.starts_with("https://"))
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(CredentialError::InvalidOrigin)
+    }
 }
 
 /// Parses `json` as the payload of `kind` and checks its structure (https URLs, AWS key pair,
