@@ -405,7 +405,7 @@ async fn authorization_cookie_and_api_key_headers_are_never_forwarded_raw() {
         ("x-forwarded-credentials", "secret-6"),
         ("User-Agent", "sdk/1"),
         ("x-litellm-trace-id", "trace-1"),
-        ("x-team", "blue"),
+        ("x-region", "eu"),
         ("x-other", "hidden-value"),
     ]
     .iter()
@@ -415,7 +415,7 @@ async fn authorization_cookie_and_api_key_headers_are_never_forwarded_raw() {
         &h,
         json!({
             "data_categories": ["headers"],
-            "forwarded_headers": ["authorization", "cookie", "x-api-key", "x-custom-token", "x-team"],
+            "forwarded_headers": ["authorization", "cookie", "x-api-key", "x-custom-token", "x-region"],
         }),
         &[],
     );
@@ -432,7 +432,7 @@ async fn authorization_cookie_and_api_key_headers_are_never_forwarded_raw() {
     for (name, value) in [
         ("user-agent", "sdk/1"),
         ("x-litellm-trace-id", "trace-1"),
-        ("x-team", "blue"),
+        ("x-region", "eu"),
     ] {
         assert_eq!(shown[name], value, "{name}");
     }
@@ -458,6 +458,114 @@ async fn authorization_cookie_and_api_key_headers_are_never_forwarded_raw() {
         "hidden-value",
     ] {
         assert!(!wire.contains(leaked), "{leaked}");
+    }
+}
+
+#[tokio::test]
+async fn forwarding_patterns_are_bounded_and_credential_names_are_judged_normalized() {
+    let h = Harness::start().await;
+    let driver = GenericGuardrailApiDriver::new();
+    for bad in [
+        vec!["*"],
+        vec!["x-*"],
+        vec!["x-a*"],
+        vec!["a*b"],
+        vec!["x-litellm-*extra"],
+        vec![""],
+    ] {
+        let cfg = generic_cfg(&h, json!({"forwarded_headers": bad}), &[]);
+        assert!(driver.validate(&cfg).await.is_err(), "{bad:?}");
+    }
+    let good = generic_cfg(
+        &h,
+        json!({"forwarded_headers": ["x-stainless-*", "x-region"]}),
+        &[],
+    );
+    assert!(driver.validate(&good).await.is_ok());
+
+    let mut request = facts();
+    request.headers = [
+        ("x_api_key", "k1"),
+        ("X_Auth_Info", "k2"),
+        ("x-session-id", "k3"),
+        ("x-my-key", "k4"),
+        ("x-bearer", "k5"),
+        ("x-signature", "k6"),
+        ("x-region", "eu"),
+    ]
+    .iter()
+    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+    .collect();
+    let cfg = generic_cfg(
+        &h,
+        json!({
+            "data_categories": ["headers"],
+            "forwarded_headers": ["x-session-id", "x-my-key", "x-bearer", "x-signature", "x-region"],
+        }),
+        &[],
+    );
+    run_with(
+        h.egress.as_ref(),
+        &driver,
+        &cfg,
+        (Mode::PreCall, &plain_input(&["a"]), &request),
+    )
+    .await
+    .unwrap();
+    let body = sent_body(&h);
+    assert_eq!(body["request_headers"]["x-region"], "eu");
+    let wire = body.to_string();
+    for leaked in ["k1", "k2", "k3", "k4", "k5", "k6"] {
+        assert!(!wire.contains(&format!("\"{leaked}\"")), "{leaked}");
+    }
+}
+
+#[tokio::test]
+async fn identity_named_headers_leave_only_with_the_identity_category() {
+    let h = Harness::start().await;
+    let driver = GenericGuardrailApiDriver::new();
+    let mut request = facts();
+    request.headers = [
+        ("x-litellm-end-user-id", "eu-1"),
+        ("x-litellm-customer-id", "cu-1"),
+        ("x-forwarded-email", "p@example.test"),
+        ("x-litellm-trace-id", "trace-1"),
+        ("user-agent", "sdk/1"),
+    ]
+    .iter()
+    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+    .collect();
+    let forwarded = ["x-forwarded-email"];
+    for (declared, identity_visible) in [
+        (json!(["headers"]), false),
+        (json!(["headers", "identity"]), true),
+    ] {
+        let cfg = generic_cfg(
+            &h,
+            json!({"data_categories": declared, "forwarded_headers": forwarded}),
+            &[],
+        );
+        run_with(
+            h.egress.as_ref(),
+            &driver,
+            &cfg,
+            (Mode::PreCall, &plain_input(&["a"]), &request),
+        )
+        .await
+        .unwrap();
+        let sent: Value =
+            serde_json::from_slice(&h.vendor.requests().last().unwrap().body).unwrap();
+        let shown = &sent["request_headers"];
+        assert_eq!(shown["x-litellm-trace-id"], "trace-1");
+        assert_eq!(shown["user-agent"], "sdk/1");
+        for (name, value) in [
+            ("x-litellm-end-user-id", "eu-1"),
+            ("x-litellm-customer-id", "cu-1"),
+            ("x-forwarded-email", "p@example.test"),
+        ] {
+            let expected = if identity_visible { value } else { "[present]" };
+            assert_eq!(shown[name], expected, "{name} with {declared}");
+        }
     }
 }
 
