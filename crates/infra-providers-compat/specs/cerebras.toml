@@ -1,0 +1,59 @@
+# Cerebras (plan P5 Task 24, batch C1). Evidence C1 = https://inference-docs.cerebras.ai/api-reference/chat-completions (checked 2026-11-13, doc, not recorded): the parameter list, `max_completion_tokens` "including reasoning tokens" with `max_tokens` as an alias that must not be sent together, no `stream_options`, no documented error codes.
+schema_version = 1
+id = "cerebras"
+display_name = "Cerebras"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.cerebras.ai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+# Streamed usage is not documented: estimated until recorded.
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_completion_tokens"
+supported = [
+  "max_completion_tokens", "temperature", "top_p", "n", "stop", "stream", "tools", "tool_choice", "parallel_tool_calls", "response_format", "seed", "user", "logprobs", "top_logprobs", "logit_bias", "presence_penalty", "frequency_penalty", "reasoning_effort", "service_tier",
+]
+renames = { max_tokens = "max_completion_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# max_completion_tokens counts reasoning tokens [C1] and is the documented cap, so the bound holds.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = true
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = true
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

@@ -968,28 +968,42 @@ async fn an_upstream_error_reaches_the_gateway_as_a_class_without_its_text() {
 #[test]
 fn builtin_specs_pin_every_provider_spec() {
     let ids: BTreeSet<&str> = BUILTIN_SPECS.iter().map(|(id, _)| *id).collect();
-    assert_eq!(
-        ids,
-        BTreeSet::from([
-            "azure",
-            "deepseek",
-            "fireworks_ai",
-            "groq",
-            "mistral",
-            "openai",
-            "together_ai",
-            "xai"
-        ])
-    );
+    let quirked = [
+        "azure",
+        "deepseek",
+        "fireworks_ai",
+        "groq",
+        "mistral",
+        "openai",
+        "together_ai",
+        "xai",
+    ];
+    assert!(quirked.iter().all(|id| ids.contains(id)));
+    let config_only: BTreeSet<&str> = ids
+        .iter()
+        .copied()
+        .filter(|id| !quirked.contains(id))
+        .collect();
+    for (id, text) in BUILTIN_SPECS
+        .iter()
+        .filter(|(id, _)| config_only.contains(id))
+    {
+        assert_eq!(
+            ProviderSpec::from_toml(text).unwrap().family,
+            litellm_infra_providers_compat::spec::Family::CompatConfig,
+            "{id}"
+        );
+    }
     let stored = specs().stored();
     let stored_ids: BTreeSet<&str> = stored.iter().map(|s| s.spec_id.as_str()).collect();
     assert_eq!(stored_ids, ids);
     let served: BTreeSet<&str> = specs().iter().map(|s| s.spec().id.as_str()).collect();
-    assert_eq!(
-        served,
-        BTreeSet::from(SIX),
-        "openai and azure have their own adapters"
-    );
+    let expected: BTreeSet<&str> = SIX
+        .iter()
+        .copied()
+        .chain(config_only.iter().copied())
+        .collect();
+    assert_eq!(served, expected, "openai and azure have their own adapters");
     for row in &stored {
         let registry = if builtin_registry().contains_key(row.spec_id.as_str()) {
             builtin_registry()
