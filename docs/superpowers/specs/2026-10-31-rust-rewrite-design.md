@@ -1114,9 +1114,10 @@ supported = ["temperature", "top_p", "max_tokens", "stop", "tools", "tool_choice
 renames = { max_completion_tokens = "max_tokens" }
 clamps = { temperature = { min = 0.0, max = 1.99 } }
 fixed = {}                        # 强制值，覆盖客户端（例如 store=false）
-[params.chat.content]
-list_to_string = false            # 多段 text content 合并为字符串（providers.json convert_content_list_to_string）
-cache_control = "strip"           # strip | preserve（providers.json preserve_cache_control）
+content = "flatten_text"           # 仅两个值：flatten_text（text 段列表合并为字符串，非 text 段拒绝）、preserve_cache_control（转发 cache_control，不写则剥离），只作用于 chat（E-P5E-2）
+[params.chat.extra.k]             # 上游文档有而请求类型没有的参数，按声明的类型与范围原样转发，未声明的仍按策略拒绝或丢弃（E-P5E-1）
+type = "integer"                  # string | integer | number | boolean | object | array
+min = 1                           # 可选，只用于 integer 与 number
 
 [[params.chat.model_rules]]       # 按模型收窄或扩展支持表
 match = "example-reasoner-*"
@@ -1251,6 +1252,10 @@ finalize：重新读一次批次，未结束为 malformed。成功行数为 0 �
 **实现期回写（P5 Task 27，E-P5T27-1 至 E-P5T27-2，批 C4 的 13 份多协议纯配置 spec 已实现）**：核对日期 2026-11-13。本批没有核对厂商官方文档，基址与声明的端点取自改写前网关的 `providers.json`，未验证项登记在 live 登记表 §49。
 ① 范围（E-P5T27-1）：aiand、coralbricks、cortecs、inferenceapis、openinfer、prism 声明 chat、responses、messages，empiriolabs、neosantara、parasail、pinstripes、refuseless、tensormesh、zerogpu 声明 chat、responses，各一份 `compat_config` spec，台账 13 行改为 implemented。responses 与 messages 的路径在基址之后追加（`/responses`、`/messages`，参考实现的 `/v1/...` 里的 `/v1` 属于基址）。responses 的 `store` 取 spec 的默认 `force_false`，所以 parasail 的 `force_store_false` 与其余 12 份行为相同，客户端的 `store: true` 一律被改为 false（§8.15）。responses 的参数表与输出上限（`max_output_tokens`）沿用 xai 的 responses 表，messages 的参数表沿用 deepseek 的 messages 表，messages 的用量固定按 Anthropic 映射，responses 按 OpenAI Responses 映射。`max_completion_tokens` 到 `max_tokens` 的改名只作用于 chat，responses 的上限以 `max_output_tokens` 原名发送。计划写 empiriolabs、neosantara、pinstripes 三家改名，参考实现里 tensormesh 也有同一条改名，已按参考实现并入（与 E-P5T25-1 一致，本批 13 份的 chat 都发送 `max_tokens`）。同一 deployment 声明 responses 与 chat 时，responses 请求走 `/responses`，适配器不经 chat 桥接（原生优先，R1）。
 ② 统一决定（E-P5T27-2，请用户确认）：与 E-P5T24-2 至 E-P5T26-2 相同：`proven_zero` 为空，输出上限不声明被强制，流式用量按估算，`server_tools` 与 `file_input` 保持不可界定。因为输出上限不被声明为强制，这 13 份在硬预算下所有请求都不可界定，所以计划里"带存储引用的 responses 请求在 server tools 不可界定时不可界定"这一条在本批不能被区分出来，用例只断言带 `previous_response_id` 的请求不可界定，等厂商文档证明上限被强制后才有区分力。openinfer 参考实现里的 `supports_function_calling` 与其余 12 份相同，都声明 `tools = true`。
+
+**实现期回写（P5 引擎增量，E-P5E-1 与 E-P5E-2，用户裁定 2026-11-13）**：
+① 声明式额外参数（E-P5E-1）：spec 可在 `[params.<p>.extra.<name>]` 声明上游文档里有、请求类型没有的参数，字段为 `type`（`string`、`integer`、`number`、`boolean`、`object`、`array`）与可选的 `min`、`max`（只用于 `integer` 与 `number`）。校验器的规则：名字必须是小写字母开头的小写字母、数字与下划线（`InvalidExtraParamName`），不得与请求类型已有的字段或已文档化的额外参数重名（`ExtraParamShadowsField`），范围必须有限、`min <= max`、`integer` 的边界必须是整数、非数值类型不得写范围（`InvalidExtraParamRange`），声明的名字不得再写进 `supported`、`renames`、`fixed`、`clamps` 或模型规则（按未知参数失败关闭）。运行时声明的名字自动进入支持表（`param_matrix`），请求里带了该名字时值必须是声明的类型且在范围内，否则整个请求按 `UnsupportedParam` 以 400 拒绝（不依赖策略，不丢弃），未声明的名字仍按 `unsupported_params` 策略拒绝或丢弃，部署的 `params_remove` 仍可移除声明的名字。声明不改变值，原样转发。gradient_ai 的 9 个 agent 参数（`k` 整数、`kb_filters` 数组、`retrieval_method` 与 `instruction_override` 字符串，其余布尔）与 inception 的 4 个自有参数（全部布尔）已按此声明。这些类型取自参数名与参考实现，没有核对厂商文档，也没有声明范围，登记在 live 登记表 §50，类型不对时合法值会被拒绝（失败关闭）。
+② 内容模式（E-P5E-2）：`[params.chat] content` 只有两个枚举值，`flatten_text`（content 列表里的 text 段按顺序直接拼成一个字符串，没有分隔符，与参考实现一致，任何非 text 段或缺 `type` 或缺 `text` 的段以 400 拒绝，字符串与 null 的 content 不动）和 `preserve_cache_control`（转发 `cache_control`）。其它值在解析时拒绝，非 chat 协议写 `content` 以 `ContentUnsupported` 拒绝，原来 `[params.chat.content]` 的 `list_to_string` 与 `cache_control = strip|preserve` 两个字段取消。不写 `content` 的 chat spec 一律剥离消息与内容段上的 `cache_control`（这与设计 §7.4.2 原来写的默认 `strip` 一致，此前引擎并没有实现，所以此前所有 chat spec 都在原样转发 `cache_control`，本次起默认剥离，请用户确认这一默认）。`flatten_text` 同样剥离。只在内容文本里出现 `cache_control` 字样时才解析内容，其余消息按字节转发。publicai 声明 `flatten_text`，streamlake 声明 `preserve_cache_control`，E-P5T26-2 中"未实现，等裁定"的两项由此实现，E-P5T25-2 中被拒绝的 gradient_ai 与 inception 自有参数由 ① 解决。
 
 **实现期回写（P3，计划 D7、D28、E-T10-1 ⑤、E-T11-1、E-T11-2）** **[设计方决定]**：① `image_input` 只有 `unbounded | per_image_tokens:<n>` 两种形态，无法表达 OpenAI 按模型与 `detail` 变化、Anthropic 按分辨率档位的规则。openai、anthropic 是原生适配器，不受影响，compat 样板的 `image_input` 全部为 `unbounded`，该形态够用，扩展形态随需要的 spec 一起加。② 输出上限参数名按协议声明为 `[params.<p>] output_cap`，经 `ValidatedSpec::output_cap_param(protocol)` 暴露，发往上游的 `max_tokens`（或该协议的上限参数）一律用收紧后的输出上界，不用客户端原值（D7，附录 A.3.3.1 的 D-T4 行）。③ `[cost_bound]` 能表达矩阵中的 `Unboundable` 格：推理 token 不计入输出上限、server tool、文件或 PDF 输入。④ 内置 spec 的 `(spec_id, spec_hash, content)` 在激活价格目录版本时同事务写入 `catalog_provider_specs`，运行时只用与该版本 hash 一致的 spec，不一致则该 deployment 为 `Unboundable` 并记 ERROR（D28，`adr_032`）。
 
