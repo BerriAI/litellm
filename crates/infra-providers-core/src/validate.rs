@@ -15,9 +15,9 @@ use crate::params::ParamShape;
 use crate::quirks::QuirkRegistry;
 use crate::services::ServiceRegistry;
 use crate::spec::{
-    AuthKind, Family, InputSource, JobEnd, KnownIds, MESSAGES_CAP, ModelListingKind, ParamTable,
-    ProviderSpec, RuleOverlap, SCHEMA_VERSION, ServiceSpec, ServiceUnits, SpecError, SpecProtocol,
-    SpecService, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec, spec_hash,
+    AuthKind, ExtraKind, Family, InputSource, JobEnd, KnownIds, MESSAGES_CAP, ModelListingKind,
+    ParamTable, ProviderSpec, RuleOverlap, SCHEMA_VERSION, ServiceSpec, ServiceUnits, SpecError,
+    SpecProtocol, SpecService, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec, spec_hash,
 };
 
 /// The built-in local-class specs that may reach a private network (§7.4.2, §8.14).
@@ -430,7 +430,7 @@ fn params(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
         }
         if let Some(table) = table {
             param_table(protocol, table, errors);
-            if table.content.is_some() {
+            if table.content.is_some() && protocol != SpecProtocol::Chat {
                 errors.push(SpecError::ContentUnsupported(protocol));
             }
         }
@@ -623,6 +623,50 @@ fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<Spec
                 name: name.clone(),
             }),
     );
+    extra_params(protocol, &shape, table, errors);
+}
+
+fn extra_params(
+    protocol: SpecProtocol,
+    shape: &ParamShape,
+    table: &ParamTable,
+    errors: &mut Vec<SpecError>,
+) {
+    for (name, declared) in &table.extra {
+        let plain = name
+            .strip_prefix(|c: char| c.is_ascii_lowercase())
+            .is_some_and(|rest| {
+                rest.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            });
+        if !plain {
+            errors.push(SpecError::InvalidExtraParamName {
+                protocol,
+                name: name.clone(),
+            });
+        }
+        if shape.knows(name) {
+            errors.push(SpecError::ExtraParamShadowsField {
+                protocol,
+                name: name.clone(),
+            });
+        }
+        let bounds = [declared.min, declared.max];
+        let bounds_ok =
+            bounds.into_iter().flatten().all(|b| {
+                b.is_finite() && (declared.kind != ExtraKind::Integer || b.fract() == 0.0)
+            }) && declared
+                .min
+                .zip(declared.max)
+                .is_none_or(|(min, max)| min <= max)
+                && (declared.numeric() || bounds.iter().all(Option::is_none));
+        if !bounds_ok {
+            errors.push(SpecError::InvalidExtraParamRange {
+                protocol,
+                name: name.clone(),
+            });
+        }
+    }
 }
 
 /// The meters of `Usage` a hook may set through `usage_extras`.

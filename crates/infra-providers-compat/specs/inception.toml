@@ -1,5 +1,5 @@
 # Inception (plan P5 Task 25, batch C2). Evidence: reference litellm/llms/openai_like/providers.json and litellm/llms/inception (pre-rewrite gateway), no vendor documentation was checked.
-# Parameter table is the reference one without its four Inception own parameters (diffusing, realtime, reasoning_summary, reasoning_summary_wait), which the spec validator does not know as parameter names and so are refused (E-P5T25-2). text-completion-inception is a later variant task.
+# Parameter table is the reference one, its four Inception own parameters (diffusing, realtime, reasoning_summary, reasoning_summary_wait) are declared as extra boolean parameters, the types are not from vendor documentation (E-P5E-1). text-completion-inception is a later variant task.
 schema_version = 1
 id = "inception"
 display_name = "Inception"
@@ -30,6 +30,18 @@ supported = [
   "max_tokens", "temperature", "stop", "stream", "stream_options", "tools", "tool_choice", "response_format", "reasoning_effort",
 ]
 renames = { max_completion_tokens = "max_tokens" }
+
+[params.chat.extra.reasoning_summary]
+type = "boolean"
+
+[params.chat.extra.reasoning_summary_wait]
+type = "boolean"
+
+[params.chat.extra.diffusing]
+type = "boolean"
+
+[params.chat.extra.realtime]
+type = "boolean"
 
 [usage]
 source = "upstream"

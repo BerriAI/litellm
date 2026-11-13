@@ -8,11 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use litellm_domain::router::policy::{DeploymentParams, UnsupportedPolicy};
 use litellm_ports::provider::{ParamMatrix, UnsupportedParam};
-use litellm_protocol::{chat, completions, embeddings, messages, responses};
+use litellm_protocol::{Nullable, chat, completions, embeddings, messages, responses};
 use serde::ser::{self, Error as _, Serialize, SerializeMap, Serializer};
 use serde_json::{Number, Value};
 
-use crate::spec::{ClampWhen, SpecProtocol, ValidatedSpec};
+use crate::spec::{ClampWhen, ContentMode, SpecProtocol, ValidatedSpec};
 
 /// What `apply` changed; `renamed` is applied by [`to_upstream_json`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,6 +46,8 @@ pub trait ParamTarget: Serialize {
     fn set(&mut self, name: &str, value: &toml::Value) -> bool;
     /// The value of cap field `name`, read as the integer it is.
     fn cap(&self, name: &str) -> Option<u64>;
+    /// The value of a parameter the request type keeps in `extra`.
+    fn extra_value(&self, name: &str) -> Option<&Value>;
 }
 
 macro_rules! param_target {
@@ -69,6 +71,10 @@ macro_rules! param_target {
                     $(stringify!($cap) => self.$cap,)*
                     _ => None,
                 }
+            }
+
+            fn extra_value(&self, name: &str) -> Option<&Value> {
+                self.extra.get(name)
             }
 
             fn accepts(name: &str, value: &toml::Value) -> bool {
@@ -288,6 +294,12 @@ pub fn apply<R: ParamTarget>(
             ..ParamReport::default()
         });
     };
+    if let Some((name, _)) = table.extra.iter().find(|(name, declared)| {
+        req.extra_value(name)
+            .is_some_and(|value| !declared.admits(value))
+    }) {
+        return Err(UnsupportedParam { name: name.clone() });
+    }
     let still: BTreeSet<String> = req.present().into_iter().collect();
     let renamed: Vec<(String, String)> = table
         .renames
@@ -326,6 +338,67 @@ pub fn apply<R: ParamTarget>(
         fixed,
         dropped,
     })
+}
+
+/// Chat content a spec's `content` mode cannot shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentRefused;
+
+const CACHE_CONTROL: &str = "cache_control";
+
+/// Shapes the content of every message by the spec's mode: `cache_control` markers are removed
+/// unless the mode preserves them, and `flatten_text` turns a list of text parts into one string.
+pub fn apply_content(
+    req: &mut chat::Request,
+    mode: Option<ContentMode>,
+) -> Result<(), ContentRefused> {
+    req.messages.iter_mut().try_for_each(|message| {
+        if mode != Some(ContentMode::PreserveCacheControl) {
+            message.extra.remove(CACHE_CONTROL);
+        }
+        reshape(message, mode)
+    })
+}
+
+fn reshape(message: &mut chat::Message, mode: Option<ContentMode>) -> Result<(), ContentRefused> {
+    let Some(raw) = message.content.value() else {
+        return Ok(());
+    };
+    let flatten = mode == Some(ContentMode::FlattenText);
+    let strip =
+        mode != Some(ContentMode::PreserveCacheControl) && raw.get().contains(CACHE_CONTROL);
+    if !flatten && !strip {
+        return Ok(());
+    }
+    let mut content: Value = serde_json::from_str(raw.get()).map_err(|_| ContentRefused)?;
+    if let Value::Array(parts) = &mut content {
+        if strip {
+            parts
+                .iter_mut()
+                .filter_map(Value::as_object_mut)
+                .for_each(|part| {
+                    part.remove(CACHE_CONTROL);
+                });
+        }
+        if flatten {
+            content = Value::String(joined_text(parts)?);
+        }
+    }
+    let raw = serde_json::value::to_raw_value(&content).map_err(|_| ContentRefused)?;
+    message.content = Nullable::Value(raw);
+    Ok(())
+}
+
+fn joined_text(parts: &[Value]) -> Result<String, ContentRefused> {
+    parts
+        .iter()
+        .map(|part| match (part.get("type"), part.get("text")) {
+            (Some(Value::String(kind)), Some(Value::String(text))) if kind == "text" => {
+                Ok(text.as_str())
+            }
+            _ => Err(ContentRefused),
+        })
+        .collect()
 }
 
 /// Clamped values of integer parameters stay integral: the validator only allows integral
