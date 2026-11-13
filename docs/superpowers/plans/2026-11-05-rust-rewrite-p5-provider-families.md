@@ -760,6 +760,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 ### Task 26: C3 chat 单协议批三（11 个）
 
+**状态（已实现，E-P5T26-1、E-P5T26-2，已回写设计 §7.4.2，live 登记 §48）**：与计划偏差：测试并入 `infra_providers/p5_c1.rs`，`scx_ai_temperature_is_clamped_to_the_spec_declared_bound`、`veniceai_resolves_to_the_venice_spec`（以别名断言表达）已写，`streamlake_cap_param_is_max_completion_tokens` 并入全批的"上限以 spec 声明的名字发送"用例，`publicai_list_content_is_flattened_to_a_string` 与 `streamlake_cache_control_is_preserved` 未实现（引擎不应用 `params.chat.content`，待用户裁定）。没有官方文档核对，见 E-P5T26-2。
+
 批内：maritalk、morph、poe、publicai、reka、scx-ai、streamlake、synthetic、venice、veniceai（别名 venice）、xiaomi_mimo。差异：maritalk 基址 `chat.maritaca.ai/api`（走 openai_like），publicai 的 `convert_content_list_to_string`，scx-ai 的 `temperature_max = 1.99` 钳制，streamlake 的 `max_tokens` 改名为 `max_completion_tokens` 与 `preserve_cache_control`。
 
 - [ ] **Step 1: 核对并写失败测试**：BT-S 通用用例（`c3`），另加 `publicai_list_content_is_flattened_to_a_string`、`scx_ai_temperature_is_clamped_to_the_spec_declared_bound`（断言值取自 spec 声明，不钉 1.99 字面量，改坏版本：不钳制必须失败）、`streamlake_cache_control_is_preserved`、`streamlake_cap_param_is_max_completion_tokens`（上界等于实际发送的上限）、`veniceai_resolves_to_the_venice_spec`。
@@ -1188,6 +1190,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | §8.18.3 D 表 batches、fine-tuning、video 的 provider | AsyncJob 形态 | 10、19 至 23、39、5 |
 | §8.18.6.4 与 §7.4.2：上游内联接收 batch 请求时，输入行由网关在上传时保存并在创建时交给适配器（E-P5T23-1，用户裁定 2026-11-13） | `BatchesProvider::takes_stored_lines` 与 `submit_stored`，`ResourceRepo::put_batch_input` 与 `batch_input_of`，表 `batch_input_lines`（§9），anthropic 的 batch 与虚拟结果文件 | 23（E-P5T23-1） |
 | §7.3.2 纯配置家族 C1（E-P5T24-1、E-P5T24-2） | 11 份 `compat_config` spec 与别名 ai21_chat，输出上限仅 cerebras 有官方说明，其余不可界定，`proven_zero` 为空 | 24（E-P5T24-1、E-P5T24-2） |
+| §7.3.2 纯配置家族 C3（E-P5T26-1、E-P5T26-2） | 10 份 `compat_config` spec 与别名 veniceai，scx-ai 温度钳制，streamlake 上限改名，publicai 内容打平与 streamlake cache_control 保留未实现 | 26（E-P5T26-1、E-P5T26-2） |
 | §17 各族费用上界矩阵 | P5 入口确认 | 各批 Step 1，44 汇总，OD-10 |
 | ADR-032（声明式 provider spec） | 引擎增量与追加 | 9 至 12、44 |
 | 附录 A.1 家族统计（68、50、20、18、59） | 逐行逐族 | 附录 B 逐行对应任务，7 与 44 的计数门禁 |
