@@ -129,7 +129,7 @@ fn headers_that_name_a_key_never_choose_the_verification_key() {
     let set = key_set(&[jwk(&legit, "k1")]).unwrap();
     let attacker_jwk = jwk(&attacker, "k1");
     let SigningKey::Ed25519(attacker_secret) = &attacker else {
-        unreachable!()
+        panic!("the key is of the family its constructor builds");
     };
     let header = json!({
         "alg": "EdDSA", "kid": "k1", "jwk": attacker_jwk,
@@ -151,7 +151,7 @@ fn headers_that_name_a_key_never_choose_the_verification_key() {
 fn key_family_is_bound_to_algorithm() {
     let p256 = p256_key(9);
     let SigningKey::P256(secret) = &p256 else {
-        unreachable!()
+        panic!("the key is of the family its constructor builds");
     };
     let p256_set = key_set(&[jwk(&p256, "k")]).unwrap();
     let payload = json!({"sub": "u1"});
@@ -241,7 +241,7 @@ fn rsa_below_2048_bits_neither_signs_nor_verifies() {
         Err(SignError::WeakKey)
     );
     let weak_jwk = jwk(&SigningKey::Rsa(weak), "w");
-    assert!(key_set(&[weak_jwk.clone()]).is_none());
+    assert!(key_set(std::slice::from_ref(&weak_jwk)).is_none());
     let strong = jwk(&SigningKey::Rsa(rsa_key().clone()), "s");
     assert!(key_set(&[weak_jwk, strong]).is_some());
 }

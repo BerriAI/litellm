@@ -246,6 +246,8 @@ impl TokenLock for Lock {
 }
 
 type Source = TokenSource<RedisFlowStore, Sealer, Lock>;
+type ConfigChange = Box<dyn Fn(&mut FakeOAuthConfig)>;
+type ScopeChange = dyn Fn(&mut Vec<String>, &mut Option<String>, &mut Option<String>);
 
 struct Rig {
     t: TestRedis,
@@ -986,7 +988,7 @@ async fn token_response_failing_validation_is_not_stored() {
     );
     let rig = Rig::new("oauth_validation").await;
     let source = rig.source().await;
-    let broken: [(&str, Box<dyn Fn(&mut FakeOAuthConfig)>); 6] = [
+    let broken: [(&str, ConfigChange); 6] = [
         (
             "token_type",
             Box::new(|c: &mut FakeOAuthConfig| c.token_type = "mac".to_owned()),
@@ -1232,19 +1234,17 @@ async fn cache_is_keyed_by_client_and_request_parameters() {
         change(&mut varied);
         varied
     };
-    let oauth =
-        |def: &mut McpServerDef,
-         change: &dyn Fn(&mut Vec<String>, &mut Option<String>, &mut Option<String>)| {
-            if let UpstreamAuth::Oauth2ClientCredentials {
-                scopes,
-                audience,
-                resource,
-                ..
-            } = &mut def.auth
-            {
-                change(scopes, audience, resource);
-            }
-        };
+    let oauth = |def: &mut McpServerDef, change: &ScopeChange| {
+        if let UpstreamAuth::Oauth2ClientCredentials {
+            scopes,
+            audience,
+            resource,
+            ..
+        } = &mut def.auth
+        {
+            change(scopes, audience, resource);
+        }
+    };
     let variants = [
         with(&|d| d.name = "beta".to_owned()),
         with(&|d| d.owner_org = Some(OrgId::new(Ulid::new()))),
@@ -2727,8 +2727,7 @@ async fn keycloak_authorization_code_with_identity_binding() {
         .get(Purpose::Jwks, metadata.jwks_uri.as_ref().unwrap())
         .await
         .unwrap();
-    let verifier =
-        FakeIdTokenVerifier::new(&String::from_utf8(jwks.body.to_vec()).unwrap()).unwrap();
+    let verifier = FakeIdTokenVerifier::new(std::str::from_utf8(&jwks.body).unwrap()).unwrap();
     let mut def = server(
         None,
         "keycloak_user",

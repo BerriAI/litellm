@@ -76,11 +76,13 @@ struct Script {
     delay: Duration,
 }
 
+type SeenHeaders = Vec<(String, Vec<(String, String)>)>;
+
 #[derive(Default)]
 struct Fake {
     scripts: Mutex<HashMap<String, Script>>,
     connects: Mutex<HashMap<String, usize>>,
-    seen_headers: Mutex<Vec<(String, Vec<(String, String)>)>>,
+    seen_headers: Mutex<SeenHeaders>,
 }
 
 impl Fake {
@@ -677,14 +679,14 @@ impl Rig {
 
     async fn pin(&self, server: &str, tools: &[ToolDef]) {
         for tool in tools {
-            sqlx::query(
+            sqlx::query!(
                 "INSERT INTO mcp_pinned_catalogs (server_id, tool_name, description, input_schema)
                  VALUES ($1, $2, $3, $4)",
+                to_uuid(self.id(server).ulid()),
+                tool.name,
+                tool.description.as_deref(),
+                tool.input_schema,
             )
-            .bind(to_uuid(self.id(server).ulid()))
-            .bind(&tool.name)
-            .bind(tool.description.as_deref())
-            .bind(&tool.input_schema)
             .execute(&self.pool)
             .await
             .unwrap();
@@ -692,20 +694,20 @@ impl Rig {
     }
 
     async fn alerts(&self, alert_type: &str) -> i64 {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM event_outbox WHERE kind = 'mcp' AND metadata->>'alert_type' = $1",
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!" FROM event_outbox WHERE kind = 'mcp' AND metadata->>'alert_type' = $1"#,
+            alert_type,
         )
-        .bind(alert_type)
         .fetch_one(&self.pool)
         .await
         .unwrap()
     }
 
     async fn recorded_tools(&self, server: &str) -> Vec<String> {
-        sqlx::query_scalar::<_, String>(
+        sqlx::query_scalar!(
             "SELECT tool_name FROM mcp_tools WHERE server_id = $1 ORDER BY tool_name",
+            to_uuid(self.id(server).ulid()),
         )
-        .bind(to_uuid(self.id(server).ulid()))
         .fetch_all(&self.pool)
         .await
         .unwrap()

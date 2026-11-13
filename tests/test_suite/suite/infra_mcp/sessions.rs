@@ -739,6 +739,10 @@ impl Default for NodeCfg {
     }
 }
 
+#[allow(
+    clippy::disallowed_types,
+    reason = "the test node talks to its own listener over a plain HTTP client"
+)]
 struct Node {
     id: InstanceId,
     client: reqwest::Client,
@@ -763,6 +767,11 @@ impl Node {
 }
 
 impl Mesh {
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "the test node talks to its own listener over a plain HTTP client"
+    )]
     async fn node(&self, name: &'static str, node_cfg: NodeCfg) -> Node {
         let id = InstanceId::new(ulid::Ulid::new());
         let channel = InstanceChannel::new(id);
