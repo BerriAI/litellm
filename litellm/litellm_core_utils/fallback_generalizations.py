@@ -163,6 +163,7 @@ class _FallbackGeneralizations:
         self.rules: list[object] = []
         self.version: int = 0
         self.routing_rules: tuple[_RoutingRule, ...] = ()
+        self.routing_table: tuple[tuple[str, str], ...] = ()
         self.capability_rules: tuple[_CapabilityRule, ...] = ()
         self.fill_missing_rules: tuple[_CapabilityRule, ...] = ()
 
@@ -172,6 +173,7 @@ class _FallbackGeneralizations:
         self.rules = installed
         self.version = self.version + 1
         self.routing_rules = tuple(rule for rule in compiled if isinstance(rule, _RoutingRule))
+        self.routing_table = tuple((rule.pattern.pattern, rule.provider) for rule in self.routing_rules)
         self.capability_rules = tuple(rule for rule in compiled if isinstance(rule, _CapabilityRule))
         self.fill_missing_rules = tuple(rule for rule in self.capability_rules if rule.fill_missing_for_providers)
 
@@ -224,6 +226,11 @@ def get_fallback_generalization_rules() -> list[object]:
 def fallback_generalizations_version() -> int:
     """How many rule lists have been installed, so a cache of the compiled rules knows when to drop them."""
     return _registry.version
+
+
+def routing_generalization_rules() -> tuple[tuple[str, str], ...]:
+    """``(pattern, provider)`` of every installed routing rule, in match order."""
+    return _registry.routing_table
 
 
 def match_routing_generalization(model: str) -> str | None:
