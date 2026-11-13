@@ -13,12 +13,13 @@ use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementBasis, Slot, UsageOrigin};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{
-    CatalogVersionId, EventId, IdentityProviderId, InstanceId, McpServerId, McpToolId, McpToolsetId,
+    CatalogVersionId, CredentialId, EventId, IdentityProviderId, InstanceId, McpServerId, McpToolId, McpToolsetId,
     ModelGroupId, OAuthClientId, OAuthGrantId, OperationId, OrgId, RequestId, TeamId, UserId,
 };
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::permission::TriState;
 use litellm_domain::mcp::price::PriceKey;
+use litellm_domain::mcp::variable::VarScope;
 use litellm_domain::mcp::server::{
     ApprovalStatus, McpServerDef, NetworkExposure, ProtocolPin, UpstreamTransport, Visibility,
 };
@@ -47,7 +48,7 @@ use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_secrets::KeyRing;
 use litellm_ports::config::{
-    Grantee, McpGrantTarget, SnapshotSource,
+    ConfigSnapshotData, Grantee, McpGrantTarget, McpServerRow, SnapshotSource,
 };
 use litellm_ports::jobs::{JobLock, JobName};
 use litellm_ports::mcp::{
@@ -1356,6 +1357,124 @@ async fn snapshot_carries_the_server_rate_limits() {
         assert_eq!(limits(limited), (Some(120), Some(4)));
         assert_eq!(limits(open), (None, None));
         e.close().await;
+    })
+    .await;
+}
+
+struct SecretsSnapshot {
+    env: Env,
+    snapshot: ConfigSnapshotData,
+    configured: McpServerId,
+    plain: McpServerId,
+    malformed: McpServerId,
+    credential: CredentialId,
+}
+
+impl SecretsSnapshot {
+    async fn load(case: &str) -> SecretsSnapshot {
+        let env = env(case).await;
+        let configured = env.server(None, "configured").await;
+        let plain = env.server(None, "plain").await;
+        let malformed = env.server(None, "malformed").await;
+        let credential = CredentialId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO credentials (id, name, credential_kind, ciphertext, wrapped_dek, kek_id)
+             VALUES ($1, 'server key', 'api_key', '\\x00', '\\x00', 'kek-1')",
+            to_uuid(credential.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE mcp_servers SET credential_id = $2, allow_caller_credential_override = true,
+                    variables = $3::jsonb WHERE id = $1",
+            to_uuid(configured.ulid()),
+            to_uuid(credential.ulid()),
+            serde_json::json!([
+                {"name": "TENANT", "scope": "user", "secret": true, "description": "tenant id"},
+                {"name": "REGION", "scope": "global", "secret": false}
+            ])
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE mcp_servers SET variables = $2::jsonb WHERE id = $1",
+            to_uuid(malformed.ulid()),
+            serde_json::json!([{"name": "X", "scope": "everyone", "secret": false}])
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let snapshot = env.source.load_full().await.unwrap();
+        SecretsSnapshot {
+            env,
+            snapshot,
+            configured,
+            plain,
+            malformed,
+            credential,
+        }
+    }
+
+    fn row(&self, id: McpServerId) -> Option<&McpServerRow> {
+        self.snapshot.global.mcp.servers.iter().find(|s| s.id == id)
+    }
+}
+
+#[tokio::test]
+async fn snapshot_carries_the_credential_a_server_references() {
+    bounded(async {
+        let s = SecretsSnapshot::load("mcp_server_credential_id").await;
+        assert_eq!(s.row(s.configured).unwrap().credential_id, Some(s.credential));
+        assert_eq!(s.row(s.plain).unwrap().credential_id, None);
+        s.env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn snapshot_carries_the_variables_a_server_declares() {
+    bounded(async {
+        let s = SecretsSnapshot::load("mcp_server_variables").await;
+        let declared: Vec<_> = s
+            .row(s.configured)
+            .unwrap()
+            .variables
+            .iter()
+            .map(|v| (v.name.as_str(), v.scope, v.secret, v.description.as_deref()))
+            .collect();
+        assert_eq!(
+            declared,
+            [
+                ("TENANT", VarScope::User, true, Some("tenant id")),
+                ("REGION", VarScope::Global, false, None)
+            ]
+        );
+        assert!(s.row(s.plain).unwrap().variables.is_empty());
+        s.env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn snapshot_isolates_a_server_whose_variables_do_not_decode() {
+    bounded(async {
+        let s = SecretsSnapshot::load("mcp_server_variables_bad").await;
+        assert!(s.row(s.malformed).is_none());
+        assert!(s.row(s.plain).is_some());
+        s.env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn snapshot_carries_the_caller_credential_override_flag() {
+    bounded(async {
+        let s = SecretsSnapshot::load("mcp_server_override").await;
+        assert!(s.row(s.configured).unwrap().allow_caller_credential_override);
+        assert!(!s.row(s.plain).unwrap().allow_caller_credential_override);
+        s.env.close().await;
     })
     .await;
 }

@@ -1,6 +1,7 @@
 //! Per-user upstream credentials: BYOK keys, authorization code tokens and per-user variables
 //! (design §8.10.8 step 7, §8.10.9).
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -764,5 +765,69 @@ fn subject_of(value: SecretValue, token_type: &str) -> SubjectToken {
     SubjectToken {
         value,
         token_type: token_type.to_owned(),
+    }
+}
+
+/// What credential resolution needs of the per-user store: the token of the caller's own
+/// credential and the variables the caller set.
+pub trait UserUpstream: Send + Sync {
+    fn token(
+        &self,
+        user: &CredentialUser,
+        server: &ServerCredentials<'_>,
+    ) -> impl Future<Output = Result<TokenOutcome, CredError>> + Send;
+
+    fn variables(
+        &self,
+        user: &CredentialUser,
+        server: &ServerCredentials<'_>,
+    ) -> impl Future<Output = Result<Resolved, CredError>> + Send;
+}
+
+impl<S, V, A, I> UserUpstream for UserCredentialService<S, V, A, I>
+where
+    S: UpstreamCredentialStore,
+    V: UserVariableStore,
+    A: UserOAuth,
+    I: CredentialInvalidation,
+{
+    fn token(
+        &self,
+        user: &CredentialUser,
+        server: &ServerCredentials<'_>,
+    ) -> impl Future<Output = Result<TokenOutcome, CredError>> + Send {
+        self.get_token(user, server)
+    }
+
+    fn variables(
+        &self,
+        user: &CredentialUser,
+        server: &ServerCredentials<'_>,
+    ) -> impl Future<Output = Result<Resolved, CredError>> + Send {
+        self.resolve_variables(user, server)
+    }
+}
+
+/// The subject token an upstream token exchange presents.
+pub trait ExchangeSubjects: Send + Sync {
+    fn subject(
+        &self,
+        request: &SubjectRequest<'_>,
+    ) -> impl Future<Output = Result<SubjectToken, SubjectError>> + Send;
+}
+
+impl<G, S, R, L, D> ExchangeSubjects for SubjectService<G, S, R, L, D>
+where
+    G: RuntimeGate,
+    S: SsoAssertionStore,
+    R: AssertionRenewer,
+    L: TokenLock,
+    D: IdJagDirectory,
+{
+    fn subject(
+        &self,
+        request: &SubjectRequest<'_>,
+    ) -> impl Future<Output = Result<SubjectToken, SubjectError>> + Send {
+        SubjectService::subject(self, request)
     }
 }

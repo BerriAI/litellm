@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use litellm_domain::ids::{
-    AgentId, ApiKeyId, EndUserId, GrantId, McpOpenapiSpecId, McpServerId, McpStdioSpecId,
+    AgentId, ApiKeyId, CredentialId, EndUserId, GrantId, McpOpenapiSpecId, McpServerId, McpStdioSpecId,
     McpToolsetId, OrgId, ProjectId, TeamId, UserId,
 };
 use litellm_domain::mcp::auth::UpstreamAuth;
@@ -16,6 +16,7 @@ use litellm_domain::mcp::filter::ServerFilter;
 use litellm_domain::mcp::permission::{McpPermissionSet, ToolsetDef, TriState};
 use litellm_domain::mcp::pin::{PinnedCatalog, ToolDef};
 use litellm_domain::mcp::price::{PriceKey, ToolPrice};
+use litellm_domain::mcp::variable::{McpVariable, VarScope};
 use litellm_domain::mcp::server::{
     McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion, UpstreamTransport, Visibility,
     ApprovalStatus,
@@ -81,6 +82,9 @@ struct ServerRecord {
     stdio_spec_id: Option<Uuid>,
     openapi_spec_id: Option<Uuid>,
     auth: serde_json::Value,
+    credential_id: Option<Uuid>,
+    variables: serde_json::Value,
+    allow_caller_credential_override: bool,
     static_headers: serde_json::Value,
     forward_headers: Vec<String>,
     visibility: String,
@@ -106,6 +110,32 @@ fn parse_name<T: std::str::FromStr>(
     value
         .parse()
         .map_err(|_| decode("mcp_servers", id, format!("{field} `{value}`")))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VariableRecord {
+    name: String,
+    scope: String,
+    secret: bool,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+fn variables_of(id: Uuid, raw: serde_json::Value) -> Result<Vec<McpVariable>, SnapshotError> {
+    let records: Vec<VariableRecord> = serde_json::from_value(raw)
+        .map_err(|_| decode("mcp_servers", id, "variables"))?;
+    records
+        .into_iter()
+        .map(|record| {
+            Ok(McpVariable {
+                scope: parse_name::<VarScope>(id, "variables.scope", &record.scope)?,
+                name: record.name,
+                secret: record.secret,
+                description: record.description,
+            })
+        })
+        .collect()
 }
 
 fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
@@ -141,6 +171,7 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
         .map(u32::try_from)
         .transpose()
         .map_err(|_| decode("mcp_servers", r.id, "max_concurrent_requests"))?;
+    let variables = variables_of(r.id, r.variables)?;
     Ok(McpServerRow {
         id: McpServerId::new(from_uuid(r.id)),
         def: McpServerDef {
@@ -170,6 +201,9 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
                 &r.approval_status,
             )?,
         },
+        credential_id: r.credential_id.map(|id| CredentialId::new(from_uuid(id))),
+        variables,
+        allow_caller_credential_override: r.allow_caller_credential_override,
         filter: ServerFilter {
             allowed_tools: r.allowed_tools,
             disallowed_tools: r.disallowed_tools,
@@ -202,7 +236,8 @@ async fn fetch_servers(
     let rows = sqlx::query_as!(
         ServerRecord,
         "SELECT id, owner_org, name, alias, short_prefix, transport, url, protocol_version,
-                stdio_spec_id, openapi_spec_id, auth, static_headers, forward_headers,
+                stdio_spec_id, openapi_spec_id, auth, credential_id, variables,
+                allow_caller_credential_override, static_headers, forward_headers,
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
                 disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, version

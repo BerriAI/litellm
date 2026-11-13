@@ -58,6 +58,7 @@ pub struct CatalogConfig {
 pub enum CredentialScope {
     Shared,
     User(UserId),
+    Principal([u8; 32]),
 }
 
 #[derive(Debug, Clone)]
