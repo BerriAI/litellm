@@ -711,7 +711,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 ### Task 23: S6 anthropic 的 batch 与 files，cohere 的 rerank 与 ocr
 
-**状态（anthropic files 与 cohere rerank 已实现，E-P5T23-2、E-P5T23-3，已回写设计 §7.4.2，live 登记 §43；anthropic batch 未实现，缺输入行存储，方案 A、B、C 待裁定，E-P5T23-1；cohere ocr 未实现，官方没有端点，E-P5T23-4）**：与计划偏差：`FilesProvider` 挂在现有的 `SkillsAdapter` 上（共用请求构造，没有新建 `batches.rs`），`cohere_rerank.rs` 作为 `cohere.rs` 的子模块 `cohere/rerank.rs`，没有 `cohere_ocr.rs`，测试在 `p5_s6.rs`（files）与 `cohere/p5_s6.rs`（rerank），`anthropic_batch_results_are_read_line_by_line_with_a_line_cap`、`anthropic_batch_price_tier_is_the_batches_tier` 未写。
+**状态（anthropic files 与 batch、cohere rerank 已实现，E-P5T23-1 至 E-P5T23-3，已回写设计 §7.4.2，live 登记 §43、§45；batch 按用户裁定 2026-11-13 的方案 B，网关保存上传时校验过的输入行并在创建时交给适配器内联提交；cohere ocr 未实现，官方没有端点，E-P5T23-4）**：与计划偏差：`FilesProvider` 挂在现有的 `SkillsAdapter` 上（共用请求构造），`BatchesProvider` 在 `batches.rs`，也挂在 `SkillsAdapter` 上，`cohere_rerank.rs` 作为 `cohere.rs` 的子模块 `cohere/rerank.rs`，没有 `cohere_ocr.rs`，测试在 `p5_s6.rs`（files 与 batch，适配器层）、`app/resources/files.rs`（输入行的保存、创建时的交接与删除）与 `cohere/p5_s6.rs`（rerank），`anthropic_batch_results_are_read_line_by_line_with_a_line_cap` 改为整体读取并以 256 MiB 为上限，`anthropic_batch_price_tier_is_the_batches_tier` 由结算用例表达（`service_tier` 为 Batch，价格档取目录 `_batches`）。
 
 **Files:**
 - Create: `crates/infra-providers-anthropic/src/{batches.rs, files.rs}`、`crates/infra-providers-native/src/{cohere_rerank.rs, cohere_ocr.rs}`
@@ -735,6 +735,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 家族规则：线协议是 OpenAI 形，全部差异能用 spec 字段表达（§7.3.2），只写 `specs/<id>.toml`，不写钩子，`family = "compat_config"`，模板 `crates/infra-providers-compat/specs/` 下 P3 的内置 spec。每个批次任务的 Files 都是 Create `crates/infra-providers-compat/specs/<p>.toml`（批内每个 provider 一份，别名与变体并入父 spec 的 `aliases` 或 `[protocols]`）、Modify `crates/infra-providers-compat/src/lib.rs`（`BUILTIN_SPECS` 加行）、Test `tests/test_suite/suite/infra_providers/p5_<b>.rs`，Interfaces 的 Consumes 是 Task 7、8、9、BT-S，Produces 是批内 spec 与台账行。注意输出上限的改名必须保留上限（`providers.json` 的 `max_completion_tokens` 到 `max_tokens` 的 rename 其目标就是上限参数，E-T11-1）。
 
 ### Task 24: C1 chat 单协议批一（12 个）
+
+**状态（已实现，E-P5T24-1、E-P5T24-2，已回写设计 §7.4.2，live 登记 §46）**：与计划偏差：测试在 `infra_providers/p5_c1.rs`，没有 `<b>` 通用用例集（BT-S 尚无共享实现，本批只写有行为的用例），`rename_to_max_tokens_keeps_the_output_cap_for_the_four_renaming_specs` 改为对 11 份 spec 都断言"上限以 spec 声明的名字发送"，`ai21_chat_is_an_alias_not_a_second_spec` 已写。没有一家的官方页面列出错误状态码，`proven_zero` 为空，输出上限只有 cerebras 有官方说明，其余 10 份硬预算下不可界定，见设计 E-P5T24-2（待用户确认）。
 
 批内：abliteration、ai21、ai21_chat（别名 ai21）、aihubmix、anyscale、apertis、cerebras、charity_engine、chutes、clf_ai_gateway、cognition、crusoe。差异来自 A.1：ai21 与 cerebras、clf_ai_gateway 只有参数支持表，apertis、charity_engine、chutes、crusoe 是 `max_completion_tokens` 到 `max_tokens` 的改名，anyscale"上游服务可用性以凭证实测为准"。
 
@@ -1182,6 +1184,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | §8.18.3 B 表 realtime 的 provider | 各族 provider 的会话适配器 | 19（xai）、21（bedrock）、33（meta）、39（soniox） |
 | §8.18.3 C 表 files、vector stores 的 provider | Resource 形态 | 10、20 至 22、43 |
 | §8.18.3 D 表 batches、fine-tuning、video 的 provider | AsyncJob 形态 | 10、19 至 23、39、5 |
+| §8.18.6.4 与 §7.4.2：上游内联接收 batch 请求时，输入行由网关在上传时保存并在创建时交给适配器（E-P5T23-1，用户裁定 2026-11-13） | `BatchesProvider::takes_stored_lines` 与 `submit_stored`，`ResourceRepo::put_batch_input` 与 `batch_input_of`，表 `batch_input_lines`（§9），anthropic 的 batch 与虚拟结果文件 | 23（E-P5T23-1） |
+| §7.3.2 纯配置家族 C1（E-P5T24-1、E-P5T24-2） | 11 份 `compat_config` spec 与别名 ai21_chat，输出上限仅 cerebras 有官方说明，其余不可界定，`proven_zero` 为空 | 24（E-P5T24-1、E-P5T24-2） |
 | §17 各族费用上界矩阵 | P5 入口确认 | 各批 Step 1，44 汇总，OD-10 |
 | ADR-032（声明式 provider spec） | 引擎增量与追加 | 9 至 12、44 |
 | 附录 A.1 家族统计（68、50、20、18、59） | 逐行逐族 | 附录 B 逐行对应任务，7 与 44 的计数门禁 |
@@ -1211,7 +1215,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | 13 | §7.3.4 |
 | 14、15、16 | §7.3.5、§8.16 令牌刷新，16 另含 §8.9 每实例循环最近成功时间 |
 | 17 | §7.2、§8.18.3 A 表 search、§8.23.9 |
-| 18 至 23 | §7.3.8、A.1 样板行的剩余端点，§8.18.3 各表 |
+| 18 至 23 | §7.3.8、A.1 样板行的剩余端点，§8.18.3 各表，23 另含 §8.18.6.4 与 §9 的 `batch_input_lines`（E-P5T23-1） |
 | 24 至 29 | §7.3.2 纯配置家族，A.1 对应行 |
 | 30 至 33 | §7.3.2 有差异家族，§7.4.4，A.1 对应行 |
 | 34、35 | §7.3.2 原生协议家族，§7.5.1 R2，A.1 对应行 |

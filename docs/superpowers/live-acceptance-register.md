@@ -664,7 +664,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 |---|---|---|
 | anthropic files | `LITELLM_TEST_ANTHROPIC_*` | `POST /v1/files` 的表单字段 `expires_in_seconds` 与 `file`（页面 curl 示例只有 `file`，参考页写明 `expires_in_seconds`），`Content-Type` 部件头可省（页面写明省略时自动检测），响应 `expires_at` 为 RFC 3339 或 null，`downloadable` 为假的文件下载返回 400（页面写明，实现读作 BadRequest），`content` 请求带 `Accept: application/json` 头是否被接受（实现沿用技能请求的头），过期文件的 404，工作区隔离（同一个 key 能读该工作区的全部文件，归属由网关的文件托管资源决定），OpenAI `purpose` 为 `user_data` 与 `vision` 的映射是设计裁定，待用户确认，64 MiB 缓冲上限与读取上限（Files API 上限 500 MB） |
 | cohere rerank | `LITELLM_TEST_COHERE_*` | v2 请求体字段（`documents` 只收字符串，`top_n`、`max_tokens_per_doc`，页面不写 `return_documents`，网关回填），`meta.billed_units` 中 `search_units` 与 `input_tokens` 是否会同时出现（实现只计 `search_units`），v5 模型是否按 tokens 计价而目录价是 `input_cost_per_query`，search unit 的计数定义（页面未写，旧文档写一个查询最多 100 篇文档且超过 500 tokens 的文档切块计数，实现的上界按 `ceil(documents/100)`），`max_tokens_per_doc` 的截断是否影响计费，`relevant_spans` 与 `priority` 未转发，`rerank-v5.0-*` 的目录价键 |
-| anthropic batch（未实现，待裁定） | 同上 | 批次创建需要内联全部请求，Files API 不能读回上传文件，网关没有输入行存储，见设计 E-P5T23-1 的 A、B、C 三个方案。已核对的线格式：`processing_status` 为 `in_progress`、`canceling`、`ended`，`request_counts` 的五个键，结果 JSONL 行与四种 `result.type`，`results_url` 的形态未核对（实现不跟随，按 id 派生 `/v1/messages/batches/{id}/results`），批次折扣 50% 对应目录的 `_batches` 档 |
+| anthropic batch（已实现，用户裁定 2026-11-13，待验项见 §45） | 同上 | 批次创建需要内联全部请求，Files API 不能读回上传文件，网关保存上传时校验过的输入行，见设计 E-P5T23-1。已核对的线格式：`processing_status` 为 `in_progress`、`canceling`、`ended`，`request_counts` 的五个键，结果 JSONL 行与四种 `result.type`，`results_url` 的形态未核对（实现不跟随，按 id 派生 `/v1/messages/batches/{id}/results`），批次折扣 50% 对应目录的 `_batches` 档 |
 | cohere ocr（未实现） | 同上 | 官方文档站没有 OCR 端点，不发明 |
 
 ## 44. P5 Task 21b 登记（bedrock 的 batch 与 files，E-P5T21-6，用户裁定 2026-11-12，vs 不实现）
@@ -676,3 +676,23 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | bedrock s3 files | `LITELLM_TEST_BEDROCK_*`、`LITELLM_TEST_BEDROCK_S3_BUCKET` | 部署参数 `s3_bucket`（不含 `.`）。待核对：SigV4 签名名 `s3` 时路径只编码一次、不规范化、带 `x-amz-content-sha256`（S3 的 SigV4 要求，AWS SDK 的做法，未对真实 S3 验证），virtual-hosted 地址 `{bucket}.s3.{region}.amazonaws.com`（中国区 `.cn`），PutObject、GetObject、DeleteObject、HeadObject 与 ListObjectsV2 的真实状态码与响应头（实现读 `content-length`，缺对象按 404 读作 NotFound 与 AlreadyGone），ListObjectsV2 的 XML 标签 `Key`、`IsTruncated`、`NextContinuationToken`，默认加密为 SSE-KMS 的桶（网关不发 SSE 头），64 MiB 缓冲与读取上限 |
 | bedrock batch | `LITELLM_TEST_BEDROCK_*`、`LITELLM_TEST_BEDROCK_BATCH_ROLE_ARN` | 部署参数 `role_arn`。控制面主机 `bedrock.{region}.amazonaws.com` 的 `POST /model-invocation-job` 请求体键名与 `s3InputFormat: "JSONL"`、`modelInvocationType: "Converse"` 的取值（官方页写 `InvokeModel` 或 `Converse`），`clientRequestToken` 的格式（`[a-zA-Z0-9]{1,256}(-*[a-zA-Z0-9]){0,256}`），响应 `jobArn` 的形态，`recordId` 的取值与长度限制（页面只写 string，示例是 11 字符，实现写 11 位补零行号），输出文件名与目录层级（页面写每个输入文件有一个输出文件，实现读输出前缀下全部以 `.jsonl.out` 结尾的对象，不读 `manifest.json.out`），输出行 `modelOutput` 在 Converse 类型下是否带 `usage`（页面写格式与 Converse 响应体一致），输出顺序不保证，`PartiallyCompleted` 的输出是否完整可读（实现读作已完成），`Stopped` 的输出文件是否存在（实现有成功行才给出），停止已结束作业的状态码（实现按 400 读作已结束），失败或过期作业是否对已完成行计费（实现有成功行就按行用量结算），批量折扣的 `_batches` 档价格键，`jobIdentifier` 用 12 位标识与 ARN 的等价性 |
 | bedrock vs（未实现） | 同上 | 没有官方一一映射，不发明 |
+
+## 45. P5 Task 23 登记（anthropic 的 batch，E-P5T23-1，用户裁定 2026-11-13，方案 B）
+
+下列事实取自 Anthropic 文档（2026-11-12 与 2026-11-13，创建批次参考页、批量处理页、Files API 页，文档示例，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，读不到的用量按准入上界结算（ContractEstimated），未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| anthropic batch 创建 | `LITELLM_TEST_ANTHROPIC_*` | `POST /v1/messages/batches` 请求体 `requests[{custom_id, params}]`，`params` 与 Messages 请求体同形但不含 `stream`。待核对：`custom_id` 的正则 `^[a-zA-Z0-9_-]{1,64}$` 与网关对不符合的整批拒绝，`max_tokens: 0` 不能进批次的假设，创建响应是否带完整批次对象（实现要求 `id`、`processing_status` 与 `request_counts` 的五个键，缺任何一个按 malformed），批量 API 对 chat 参数（thinking、tools、`output_config`、`cache_control`）是否有额外限制（实现按 chat 调用同一规则翻译，上游拒绝时表现为整批 400），请求数 100000 与请求体 256 MB 的上限（实现取 256000000 字节） |
+| anthropic batch 轮询与取消 | 同上 | `processing_status` 取值 `in_progress`、`canceling`、`ended`（其余按 in_progress）。待核对：已结束的批次里 `cancel_initiated_at` 是否保留（实现用它区分 cancelled 与 completed），已结束批次取消时的状态码（实现把 400 与 409 读作 AlreadyTerminal，与其他提供商同一假设），全部行过期的批次的计数形状（实现在 `expired` 等于总数时报 expired） |
+| anthropic batch 结果 | 同上 | `GET /v1/messages/batches/{id}/results` 的响应类型（实现与同适配器的其他调用一样发 `Accept: application/json`，页面写明响应是 JSONL），每行 `result.type` 的四个取值（未知取值按 malformed），结果不保证按输入顺序（实现以 `custom_id` 对应，不重排），成功行的 `message.usage` 是否含 cache 创建与读取以及 `server_tool_use`，结果的可读窗口（创建后 29 天），超过 256 MiB 的结果不能读取，成功行数与计数 `succeeded` 不等时作业不结算 |
+| anthropic batch 计费 | 同上 | 目录 `_batches` 档价格与页面写明的 50% 折扣由目录承担，适配器不算价。待核对：批次与 prompt cache 同用时 cache 命中为尽力而为（页面说明），账单以结果行的用量为准 |
+| 用户待确认 | 无 | "译后的输入行"的解释：网关保存的是上传 tap 校验过的原始行，翻译为 Messages params 在适配器提交时做（设计 E-P5T23-1） |
+
+## 46. P5 Task 24 登记（批 C1 的 11 份纯配置 spec，E-P5T24-1、E-P5T24-2）
+
+下列事实取自 Cerebras、AI21、AiHubMix、Chutes 的文档与改写前网关的配置（2026-11-13，文档示例，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| c1 chat（11 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达（abliteration、aihubmix、anyscale、apertis、charity_engine、chutes、clf_ai_gateway、cognition、crusoe 只有参考实现的基址）。anyscale 的托管服务已停。待核对：每家的错误状态码（实现 `proven_zero` 为空），流式 `usage` 是否出现（实现按估算），输出上限名 `max_tokens` 是否被接受（统一改名是设计裁定），输出上限是否被强制（只有 cerebras 有官方说明，其余硬预算下不可界定），`ai21` 的 `n` 流式时必须为 1 与带 `tools` 时 `stream` 必须为 false（文档写明，实现未预先拒绝，由上游返回 400） |
