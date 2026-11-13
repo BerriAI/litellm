@@ -727,6 +727,12 @@ async fn an_unresolved_global_variable_is_a_server_fault_not_a_user_action() {
     row.def
         .static_headers
         .insert("x-region".to_owned(), "${REGION}".to_owned());
+    row.variables = vec![McpVariable {
+        name: "REGION".to_owned(),
+        scope: VarScope::Global,
+        secret: false,
+        description: None,
+    }];
     assert_eq!(
         rig.resolver.resolve(&member(), &row).await.unwrap_err(),
         AccessIssue::Internal
