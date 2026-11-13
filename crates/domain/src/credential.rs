@@ -262,6 +262,10 @@ pub enum CredentialError {
     InternalAddress { field: &'static str },
     #[error("invalid SAML SP keypair: {reason}")]
     InvalidKeypair { reason: &'static str },
+    #[error(
+        "a gdch service account file with `ca_cert_path` is not supported, only public CAs are trusted"
+    )]
+    GdchCustomCa,
     #[error("owner_user requires an organization scope")]
     OwnerUserRequiresOrg,
 }
@@ -292,6 +296,11 @@ fn require_https(url: &Url, field: &'static str) -> Result<(), CredentialError> 
         return Err(CredentialError::UrlHasCredentials { field });
     }
     Ok(())
+}
+
+fn declares_ca_cert_path(service_account_json: &str) -> bool {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(service_account_json)
+        .is_ok_and(|file| file.get("ca_cert_path").is_some_and(|path| !path.is_null()))
 }
 
 /// `localhost` and `*.localhost` always resolve to loopback (RFC 6761).
@@ -337,7 +346,13 @@ pub fn parse_payload(
         }
         CredentialKind::OciApiKey => CredentialPayload::OciApiKey(from_json(json)?),
         CredentialKind::GdchServiceAccount => {
-            CredentialPayload::GdchServiceAccount(from_json(json)?)
+            let p: GdchServiceAccountPayload = from_json(json)?;
+            if let SecretField::Inline(file) = &p.service_account_json
+                && declares_ca_cert_path(file.expose())
+            {
+                return Err(CredentialError::GdchCustomCa);
+            }
+            CredentialPayload::GdchServiceAccount(p)
         }
         CredentialKind::WorkloadIdentity => CredentialPayload::WorkloadIdentity(from_json(json)?),
         CredentialKind::IntegrationSecret => {

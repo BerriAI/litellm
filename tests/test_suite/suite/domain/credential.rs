@@ -906,3 +906,27 @@ fn sp_keypair_reference_key_still_needs_a_certificate_chain() {
         invalid("empty_chain")
     );
 }
+
+#[test]
+fn a_gdch_file_naming_a_ca_cert_path_is_refused_and_one_without_is_accepted() {
+    let payload = |file: &str| {
+        serde_json::json!({"service_account_json": file, "audience": "https://gdch.example"})
+            .to_string()
+    };
+    for file in [
+        r#"{"project":"p","ca_cert_path":"/etc/ca.pem"}"#,
+        r#"{"ca_cert_path":""}"#,
+    ] {
+        assert_eq!(
+            parse(CredentialKind::GdchServiceAccount, &payload(file)).unwrap_err(),
+            CredentialError::GdchCustomCa,
+            "{file}"
+        );
+    }
+    for file in [r#"{"project":"p"}"#, r#"{"ca_cert_path":null}"#, "not json"] {
+        assert!(
+            parse(CredentialKind::GdchServiceAccount, &payload(file)).is_ok(),
+            "{file}"
+        );
+    }
+}

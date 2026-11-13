@@ -371,3 +371,28 @@ async fn a_failure_status_is_an_error_even_with_a_token_shaped_body() {
     ));
     assert!(credentials_against(&server).await.token().await.is_err());
 }
+
+#[test]
+fn gdch_refuses_a_service_account_file_that_names_a_ca_cert_path() {
+    let key = test_key();
+    let mut account: serde_json::Value = serde_json::from_str(
+        service_account(&key, "https://token.acme.test/authenticate").expose(),
+    )
+    .unwrap();
+    assert!(
+        GdchAuth::new(
+            public(),
+            &SecretValue::new(account.to_string()),
+            "aud".to_owned()
+        )
+        .is_ok()
+    );
+    account["ca_cert_path"] = serde_json::json!("/etc/gdch/ca.pem");
+    let error = GdchAuth::new(
+        public(),
+        &SecretValue::new(account.to_string()),
+        "aud".to_owned(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("ca_cert_path"), "{error}");
+}
