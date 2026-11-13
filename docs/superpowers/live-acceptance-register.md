@@ -696,3 +696,11 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | c1 chat（11 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达（abliteration、aihubmix、anyscale、apertis、charity_engine、chutes、clf_ai_gateway、cognition、crusoe 只有参考实现的基址）。anyscale 的托管服务已停。待核对：每家的错误状态码（实现 `proven_zero` 为空），流式 `usage` 是否出现（实现按估算），输出上限名 `max_tokens` 是否被接受（统一改名是设计裁定），输出上限是否被强制（只有 cerebras 有官方说明，其余硬预算下不可界定），`ai21` 的 `n` 流式时必须为 1 与带 `tools` 时 `stream` 必须为 false（文档写明，实现未预先拒绝，由上游返回 400） |
+
+## 47. P5 Task 25 登记（批 C2 的 12 份纯配置 spec，E-P5T25-1、E-P5T25-2）
+
+下列事实只取自改写前网关的配置（2026-11-13，未核对厂商文档，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| c2 chat（12 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达，每家的错误状态码（实现 `proven_zero` 为空），流式 `usage` 是否出现（实现按估算），`max_tokens` 是否被接受，输出上限是否被强制（实现按不可界定），datarobot 的 `/api/v2/genai/llmgw/chat/completions` 与专用部署路径，gradient_ai 的 serverless 与 agent 两种路径，inception 与 gradient_ai 被拒绝的自有参数（等引擎裁定），helicone 与 github 的基址形状 |
