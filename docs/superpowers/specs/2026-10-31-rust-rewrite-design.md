@@ -4172,6 +4172,18 @@ pub struct GuardrailBlocked {
 3. **执行隔离**：在专用的有界线程池（默认 `min(4, cpu)` 线程）上执行，带 50 ms 软期限（超出计数并告警）与 1 s 硬期限；cel-rust 无法中断，超过硬期限的求值结果被丢弃、按 `on_error` 处理，该线程被标记为"失控"并从池中替换（线程继续运行直到结束，池的总线程上限 = 2 × 池大小，达到上限时该驱动的全部实例按 `on_unreachable` 处理并告警）。由于编译期估算已限定最坏代价，硬期限只是防御性兜底。
 4. 内存：输入上限 + 拼接长度估算限定了结果大小；另设单次求值结果 ≤ 1 MiB（Modify 的 texts）。
 
+**P8 Task 46 回写 [执行期裁定]**：
+
+| 项 | 取值 |
+|---|---|
+| 实例配置 | `program`（表达式）或 `rules`（`[{when, action, reason}]`）二选一，另有 `request_metadata_keys`（≤ 32 个键）与 `max_cost`（实例只能下调，上限 10^7）。规则列表的 `action` 只有 `allow`、`block`、`flag`，`modify` 需要 `texts`，只能用表达式形式。规则列表的代价是各 `when` 之和，超限时拒绝并带数字。保存失败为 `ConfigError::Rejected { path, reason }`（422，`reason` 含估算值与上限）。 |
+| 执行 | 解释器使用 `cel-interpreter 0.10.0`（`default-features = false`，与 `cel-parser 0.10.1` 同一 AST）。执行的是通过 `check_program` 的同一份 AST，不再经 `Program::compile`，所以静态估算与求值用同一个解析器。解释器对"推导式范围不是 list 或 map"会 `todo!()` panic 且消息含请求内容，因此每个推导式范围在执行前包上 `@range_guard`，非 list/map 返回求值错误；池线程另有 `catch_unwind` 兜底并计入 `panicked`。 |
+| 函数语义 | `re.match` 是未锚定搜索；`re.replace` 的替换串是字面量，不展开 `$1`；`matches` 与 `re.*` 共用带 `size_limit` 的 `regex`（线性时间），编译结果缓存 256 条；`re.find_all` 与 `url.extract` 最多返回 1 000 项；`json.parse` 对非法 JSON 返回 null，对超过 64 KiB 或嵌套超过 64 层的输入报错；`json.schema_valid` 支持 `type`、`required`、`properties`、`items`、`enum`，其他关键字运行时报错而不是默认通过；`url.is_valid` 要求有 host，`url.domain` 取 host（不含端口，非法为空串）；`code.detect` 是围栏块声明或猜测的语言（置信度 ≥ 0.5），`code.languages` 另加每个块正文命中的全部语言，`code.contains_language` 的第三参数是最小置信度（double）。 |
+| `on_oversize` | 框架键，驱动自读。`fail_closed` 返回 `ForcedClosed`（`on_error` 不能放宽），`skip` 返回 Allow，`evaluate_prefix` 把 texts 与 structured_messages 截到 256 KiB（字符边界）、列表截到 1 000 项后求值，Modify 的 span 只覆盖已检查的前缀。单个 JSON 参数超过 64 KiB 没有可求值的前缀，`evaluate_prefix` 下仍为 `ForcedClosed`。 |
+| `request` 变量 | `model`（模型组 id，调用路径上没有模型名）、`user_id`、`team_id`、`end_user_id`、`tags`（恒为空列表，`ResolveCtx.tags` 不在调用路径上）与 `metadata`（`RequestFacts.metadata` 中被实例 allowlist 点名的键）。`RequestFacts` 新增 `metadata`，绑定器尚未填充。 |
+| 池 | 驱动的全部实例共用一个池。硬期限含排队时间。排队中被放弃的作业不运行也不记 runaway，运行中被放弃的线程记 runaway 并补一个替换线程，调用方取消同样按放弃处理。总线程数达到 2 × 池大小时新作业按 `Unreachable` 处理，队列上限为每线程 64 个，线程栈 16 MiB。`PoolStats` 提供软期限、硬期限、饱和、panic、runaway 计数，Prometheus 指标由装配任务接入。 |
+| 缓存 | 编译结果按实例 id 缓存，配置不相等就重新编译，修改实例后不会再跑旧程序。 |
+
 #### 8.20.9 webhook（generic_guardrail_api）的安全要求
 
 旧协议：POST `{api_base}/beta/litellm_basic_guardrail_api`，头 `x-api-key`，请求含 texts、images、tools、tool_calls、structured_messages、model、`request_data`（key hash、alias、user、team、end_user、org）、`request_headers`（白名单头原值，其余为 `"[present]"`），响应 `{action: BLOCKED|NONE|GUARDRAIL_INTERVENED, blocked_reason, texts, …}`（`generic_guardrail_api.py:50-671`）。新系统保持请求/响应 JSON 兼容（`schema_version = 1`），增加：

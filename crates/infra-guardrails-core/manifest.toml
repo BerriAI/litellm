@@ -179,3 +179,19 @@ secrets = ["integration_api_key", "hmac_secret", "hmac_secret_next"]
 request_overridable = []
 data_categories = ["content"]
 default_api_base = "https://api.wingback.ai/connectors"
+
+[[driver]]
+id = "cel_rule"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "cel::CelRuleDriver"
+supported_modes = ["pre_call", "post_call", "during_call", "logging_only", "pre_mcp_call", "during_mcp_call", "post_mcp_call", "realtime_input_transcription"]
+inspects = ["texts", "images", "tool_calls", "structured_messages", "mcp_args"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "CelRuleConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content", "tools"]

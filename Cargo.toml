@@ -128,6 +128,7 @@ regex = "1"
 aho-corasick = "1"
 unicode-normalization = "0.1"
 cel-parser = "0.10.1"
+cel-interpreter = { version = "0.10.0", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "with-serde"] }
 prost = "=0.14.4"
