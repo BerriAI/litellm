@@ -29,6 +29,7 @@ use litellm_domain::mcp::session::{
     McpSessionRecord, OwnedSession, OwnerFp, SessionCaps, SessionId, UpstreamRef,
 };
 use litellm_domain::mcp::variable::Resolved;
+use litellm_domain::usage::event::UsageEvent;
 use litellm_util::secret::SecretValue;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -882,6 +883,22 @@ pub trait McpCatalogRepo: Send + Sync {
         &self,
         alert: &CatalogAlert,
     ) -> impl Future<Output = Result<bool, CatalogRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ToolUsageError {
+    #[error("only the zero-cost usage of an unpriced mcp tool call takes this path")]
+    NotAnUnpricedToolEvent,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// The usage event of an unpriced tool call (§8.10.16): it has no billing operation, so it never
+/// enters the admission transaction and goes to the event outbox on its own.
+pub trait ToolUsageEmitter: Send + Sync {
+    /// Writes `event` once: the same `event_id` is not written twice. Only a zero-cost event of
+    /// an `McpTool` resource is accepted, because a priced call settles through the ledger.
+    fn emit(&self, event: &UsageEvent) -> impl Future<Output = Result<(), ToolUsageError>> + Send;
 }
 
 /// A principal whose own `mcp_permissions` row is not configuration snapshot data, so it is read

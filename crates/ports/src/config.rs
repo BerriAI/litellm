@@ -302,6 +302,8 @@ pub struct McpServerRow {
     pub prompts_enabled: bool,
     pub resources_enabled: bool,
     pub timeout: Duration,
+    pub rpm: Option<u64>,
+    pub max_concurrent_requests: Option<u32>,
     pub version: u64,
 }
 

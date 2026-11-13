@@ -2252,6 +2252,14 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 超时：`timeout_ms`（默认 60s，旧 `LITELLM_MCP_CLIENT_TIMEOUT`）覆盖整个调用，包括 elicitation 等待。有副作用的工具在任何情况下不自动重试；只读声明（工具 annotation `readOnlyHint=true` 且管理员在 server 上打开 `retry_read_only`）的工具允许在连接建立失败时重试一次。
 
+**实现期回写（P7 Task 19，E-P7T19-1 至 6）**：
+- **E-P7T19-1 server 作用域限额**：`mcp_server:{id}` 的 `rpm` 与 `max_concurrent_requests` 取自快照的 `McpServerRow.rpm`、`McpServerRow.max_concurrent_requests`（列在 `mcp_servers` 上，此前快照没有加载）；`enforce` 为 `Always`，不数 token；并发许可是 Redis 上的全局许可。**server 资源预算（`resource_budgets` 的 `(mcp_server, id)`）本任务不生效，待裁定**：账本的 `covers` 规则（P2，§8.2）只让资源预算计入同一资源的 operation，而工具调用的 operation 资源是 `McpTool`，因此 `McpServer` 资源预算不覆盖任何 operation，会被丢弃。两种修法（让 operation 带 server 归属使账本按 server 计入，或把预算键改为 tool）都改变 P2 账本契约，属于用户决定。
+- **E-P7T19-2 判定顺序与资格**：`AdmissionService::admit_tool` 先判快照新鲜度与 `authorize(Mcp)`，再查 server（须 `Active` 且为本组织私有或全局，否则 `Forbidden`），再 tag 规则、实体封禁与过期、end user，作用域为 `principal_scopes`（各实体自身作用域，无模型组作用域）加 server 限额作用域；组织级 backlog 守卫在有 operation 时按无 deployment 判定。
+- **E-P7T19-3 PG 预占判据**：`shape.billable && (price 有值 或 任一作用域有硬预算)`；否则不碰 PG，`Ticket.ops` 为空。有硬预算的无价格调用由调用方给出零上界 operation。`ToolCallPlan` 中的 operation 必须是该 tool 上的 `PriceContract`，有价格的计划必须使用 billable 形状并带 operation，违反为 `invalid_plan`。
+- **E-P7T19-4 结算**：dispatch 前失败对已预占的 operation 以 `CacheHitSettle` 按 ProvenZero 零额结算；dispatch 之后的成功、`isError`、during 中止按 `Authoritative`，超时与下游取消按 `Unknown`，`PriceContract` 都以价格表金额为 `Authoritative`，dispatch 之后的 ProvenZero 由 domain 迁移拒绝。进程在 dispatch 后崩溃由恢复以 `LeaseExpired` 结算为 `Authoritative`。
+- **E-P7T19-5 无价格工具的 UsageEvent**：`ports::mcp::ToolUsageEmitter::emit(&UsageEvent)`，实现 `infra_postgres::mcp::McpUsageOutbox`（准入池）写一行 `event_outbox(kind = usage)`，只接受零费用且资源为 `McpTool` 的事件，按 `event_id` 幂等；事件的构造与调用属于调用管道（Task 20），准入服务不持有它。
+- **E-P7T19-6 作用域推导共用**：`principal_scopes` 在 domain `admission::scopes`，与 `entity_scopes` 共用 `own_scope`；它是 `admission_scopes` 结果去掉资源作用域的子序列，模型路径的顺序不变。
+
 #### 8.10.9 上游传输与认证
 
 **传输**：

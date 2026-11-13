@@ -21,13 +21,15 @@ use litellm_domain::mcp::server::{
     ApprovalStatus,
 };
 use litellm_domain::money::Money;
-use litellm_ports::mcp::{
-    CatalogAlert, CatalogRepoError, McpCatalogRepo, McpPermissionRepo, PermissionRepoError,
-    PermissionSubject, ToolIdentity,
-};
+use litellm_domain::resource::ResourceRef;
+use litellm_domain::usage::event::UsageEvent;
 use litellm_ports::config::{
     ConfigScope, Grantee, McpConfig, McpGrantRow, McpGrantTarget, McpPermissionRow, McpServerRow,
     McpToolsetRow, SnapshotError,
+};
+use litellm_ports::mcp::{
+    CatalogAlert, CatalogRepoError, McpCatalogRepo, McpPermissionRepo, PermissionRepoError,
+    PermissionSubject, ToolIdentity, ToolUsageEmitter, ToolUsageError,
 };
 use serde::Deserialize;
 use sqlx::{PgConnection, PgPool};
@@ -91,6 +93,8 @@ struct ServerRecord {
     tool_descriptions: serde_json::Value,
     disabled_capabilities: Vec<String>,
     timeout_ms: i32,
+    rpm: Option<i32>,
+    max_concurrent_requests: Option<i32>,
     version: i64,
 }
 
@@ -127,6 +131,16 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
         .map_err(|_| decode("mcp_servers", r.id, "tool_descriptions"))?;
     let timeout_ms = u64::try_from(r.timeout_ms)
         .map_err(|_| decode("mcp_servers", r.id, "timeout_ms"))?;
+    let rpm = r
+        .rpm
+        .map(u64::try_from)
+        .transpose()
+        .map_err(|_| decode("mcp_servers", r.id, "rpm"))?;
+    let max_concurrent_requests = r
+        .max_concurrent_requests
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| decode("mcp_servers", r.id, "max_concurrent_requests"))?;
     Ok(McpServerRow {
         id: McpServerId::new(from_uuid(r.id)),
         def: McpServerDef {
@@ -166,6 +180,8 @@ fn server_row(r: ServerRecord) -> Result<McpServerRow, SnapshotError> {
         prompts_enabled: !r.disabled_capabilities.iter().any(|c| c == "prompts"),
         resources_enabled: !r.disabled_capabilities.iter().any(|c| c == "resources"),
         timeout: Duration::from_millis(timeout_ms),
+        rpm,
+        max_concurrent_requests,
         version: unsigned("mcp_servers", r.id, r.version)?,
     })
 }
@@ -189,7 +205,7 @@ async fn fetch_servers(
                 stdio_spec_id, openapi_spec_id, auth, static_headers, forward_headers,
                 visibility, network_exposure, approval_status, allowed_tools,
                 disallowed_tools, allowed_params, tool_display_names, tool_descriptions,
-                disabled_capabilities, timeout_ms, version
+                disabled_capabilities, timeout_ms, rpm, max_concurrent_requests, version
            FROM mcp_servers
           WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2))
           ORDER BY id",
@@ -778,5 +794,43 @@ impl McpPermissionRepo for McpRepo {
                 Some(set.map(|set| (subject, set)))
             })
             .collect()
+    }
+}
+
+/// The usage events of unpriced tool calls, written on the request path through the admission
+/// pool.
+#[derive(Debug, Clone)]
+pub struct McpUsageOutbox {
+    pool: PgPool,
+}
+
+impl McpUsageOutbox {
+    pub fn new(pools: &PgPools) -> McpUsageOutbox {
+        McpUsageOutbox {
+            pool: pools.admission().clone(),
+        }
+    }
+}
+
+impl ToolUsageEmitter for McpUsageOutbox {
+    async fn emit(&self, event: &UsageEvent) -> Result<(), ToolUsageError> {
+        if event.cost != Money::ZERO || !matches!(event.resource, ResourceRef::McpTool(_)) {
+            return Err(ToolUsageError::NotAnUnpricedToolEvent);
+        }
+        let metadata =
+            serde_json::to_value(event).map_err(|e| ToolUsageError::Db(e.to_string()))?;
+        sqlx::query!(
+            "INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata)
+             VALUES ($1, 'usage', $2, $3, $4)
+             ON CONFLICT (event_id) DO NOTHING",
+            to_uuid(event.event_id.ulid()),
+            to_uuid(event.org.ulid()),
+            to_uuid(event.team.ulid()),
+            metadata
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| ToolUsageError::Db(e.to_string()))?;
+        Ok(())
     }
 }
