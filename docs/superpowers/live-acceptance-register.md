@@ -712,3 +712,11 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | c3 chat（10 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达（maritalk 的 `chat.maritaca.ai/api` 只来自计划），每家的错误状态码（实现 `proven_zero` 为空），流式 `usage`（实现按估算），输出上限是否被强制（实现按不可界定）。publicai 的内容列表打平与 streamlake 的 cache_control 保留（未实现，等引擎裁定），scx-ai 温度上限 1.99 是否仍是上游的限制，streamlake 的 `max_completion_tokens` 是否被接受 |
+
+## 49. P5 Task 27 登记（批 C4 的 13 份多协议纯配置 spec，E-P5T27-1、E-P5T27-2）
+
+下列事实只取自改写前网关的配置与计划（2026-11-13，未核对厂商文档，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| c4 chat、responses、messages（13 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达，responses 与 messages 的路径是否在基址之后追加，messages 端点是否用 Bearer 而不是 `x-api-key`，每家的错误状态码（实现 `proven_zero` 为空），流式 `usage`（实现按估算），输出上限是否被强制（实现按不可界定），responses 在 `store: false` 下是否仍接受 `previous_response_id`，各家 responses 与 messages 的参数表是否比实现声明的窄 |

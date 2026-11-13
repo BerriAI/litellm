@@ -772,6 +772,8 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 ### Task 27: C4 多协议批（chat 加 responses 或 messages，13 个）
 
+**状态（已实现，E-P5T27-1、E-P5T27-2，已回写设计 §7.4.2，live 登记 §49）**：与计划偏差：测试并入 `infra_providers/p5_c1.rs`，没有 `<b>` 通用用例集，`responses_store_is_forced_false_for_every_responses_spec`、`messages_usage_is_read_with_the_anthropic_mapping`（以 Anthropic 形用量断言）、`responses_and_messages_requests_reach_their_own_endpoint_and_are_not_bridged_to_chat`（以 `native_protocols_are_preferred_over_bridges` 表达）已写，`messages_spec_uses_anthropic_usage_mapping` 与 `responses_spec_with_a_stored_reference_is_unboundable_when_server_tools_are_unbounded` 以同样的行为表达，后者在输出上限不被声明为强制时没有区分力（E-P5T27-2）。tensormesh 按参考实现并入改名。没有官方文档核对。
+
 批内：aiand、coralbricks、cortecs、inferenceapis、openinfer、prism（chat、resp、msg），empiriolabs、neosantara、parasail、pinstripes、refuseless、tensormesh、zerogpu（chat、resp）。差异：parasail 的 `force_store_false`，empiriolabs、neosantara、pinstripes 的 `max_completion_tokens` 改名。
 
 - [ ] **Step 1: 核对并写失败测试**：BT-S 通用用例（`c4`），另加 `responses_store_is_forced_false_for_every_responses_spec`（含 parasail，改坏版本：透传客户端 `store: true` 必须失败，§8.15）、`messages_spec_uses_anthropic_usage_mapping`、`responses_spec_with_a_stored_reference_is_unboundable_when_server_tools_are_unbounded`（E-T11-2 ①）、`native_protocols_are_preferred_over_bridges`（R1 原生优先，同 deployment 声明 resp 与 chat 时 resp 请求不桥接）。
@@ -1191,6 +1193,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 | §8.18.6.4 与 §7.4.2：上游内联接收 batch 请求时，输入行由网关在上传时保存并在创建时交给适配器（E-P5T23-1，用户裁定 2026-11-13） | `BatchesProvider::takes_stored_lines` 与 `submit_stored`，`ResourceRepo::put_batch_input` 与 `batch_input_of`，表 `batch_input_lines`（§9），anthropic 的 batch 与虚拟结果文件 | 23（E-P5T23-1） |
 | §7.3.2 纯配置家族 C1（E-P5T24-1、E-P5T24-2） | 11 份 `compat_config` spec 与别名 ai21_chat，输出上限仅 cerebras 有官方说明，其余不可界定，`proven_zero` 为空 | 24（E-P5T24-1、E-P5T24-2） |
 | §7.3.2 纯配置家族 C3（E-P5T26-1、E-P5T26-2） | 10 份 `compat_config` spec 与别名 veniceai，scx-ai 温度钳制，streamlake 上限改名，publicai 内容打平与 streamlake cache_control 保留未实现 | 26（E-P5T26-1、E-P5T26-2） |
+| §7.3.2 纯配置家族 C4（E-P5T27-1、E-P5T27-2） | 13 份 `compat_config` spec（6 份 chat、responses、messages，7 份 chat、responses），responses 的 store 取 `force_false`，messages 按 Anthropic 用量映射 | 27（E-P5T27-1、E-P5T27-2） |
 | §17 各族费用上界矩阵 | P5 入口确认 | 各批 Step 1，44 汇总，OD-10 |
 | ADR-032（声明式 provider spec） | 引擎增量与追加 | 9 至 12、44 |
 | 附录 A.1 家族统计（68、50、20、18、59） | 逐行逐族 | 附录 B 逐行对应任务，7 与 44 的计数门禁 |
