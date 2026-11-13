@@ -66,6 +66,9 @@ impl SkillsAdapter {
             models: None,
             families: FamilyPorts {
                 files: Some(Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::FilesProvider>),
+                batches: Some(
+                    Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::BatchesProvider>
+                ),
                 skills: Some(Arc::clone(&adapter) as Arc<dyn SkillsProvider>),
                 ..FamilyPorts::default()
             },

@@ -761,6 +761,10 @@ CREATE TABLE batch_input_bounds (
   computed_with text NOT NULL,
   PRIMARY KEY (file_id, endpoint, model_group_id)
 );
+-- 上游把 batch 请求内联（anthropic）时网关自己保存的输入行（§8.18.6.4，E-P5T23-1）：团队 DEK 加密，文件进入 deleting 时删除
+CREATE TABLE batch_input_lines (
+  file_id text PRIMARY KEY REFERENCES managed_resources (id), lines_enc bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
 
 -- 配置定义的透传端点（§8.18.9）。org_id 为 NULL 表示全局端点
 CREATE TABLE passthrough_endpoints (

@@ -288,6 +288,11 @@ pub(crate) fn seal_error(error: SealError) -> AppError {
     AppError::Internal("a resource reference could not be sealed")
 }
 
+/// The data the kept lines of a batch input file are sealed to: the file alone.
+pub(crate) fn batch_input_aad(id: &ManagedId) -> Vec<u8> {
+    format!("{id}:batch-input").into_bytes()
+}
+
 /// The data a provider id is sealed to: the resource and the deployment it lives on.
 pub(crate) fn binding_aad(id: &ManagedId, deployment: DeploymentId) -> Vec<u8> {
     format!("{id}:{deployment}").into_bytes()

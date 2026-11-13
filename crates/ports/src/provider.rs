@@ -814,6 +814,29 @@ pub trait BatchesProvider: Provider {
         call: Call<'a, batches::CreateRequest>,
     ) -> ProviderFuture<'a, ProviderJobRef>;
 
+    /// Whether the upstream takes the requests of a batch inline. The gateway then keeps the lines
+    /// of the input file it validated at upload and creation calls `submit_stored` with them
+    /// instead of `submit`.
+    fn takes_stored_lines(&self) -> bool {
+        false
+    }
+
+    /// `submit` for an upstream that takes the requests inline: `lines` are the validated JSONL
+    /// lines of the input file, `call.request.input_file_id` is the binding's own marker.
+    fn submit_stored<'a>(
+        &'a self,
+        _call: Call<'a, batches::CreateRequest>,
+        _lines: &'a [u8],
+    ) -> ProviderFuture<'a, ProviderJobRef> {
+        Box::pin(std::future::ready(Err(UpstreamError {
+            class: UpstreamErrorClass::BadRequest,
+            status: None,
+            provider_code: None,
+            retry_after: None,
+            sent: false,
+        })))
+    }
+
     fn poll<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,

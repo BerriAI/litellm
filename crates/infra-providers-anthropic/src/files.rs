@@ -3,25 +3,33 @@
 //! /v1/files/{id}`, and `GET /v1/files/{id}/content` for the files the service generated.
 //! Anthropic scopes a file to the workspace of the key, so whose file an id is stays the
 //! gateway's decision: this adapter only ever puts an id it has checked into a path.
+//!
+//! A `batch` input file is not sent anywhere: Message Batches take their requests inline and the
+//! Files API cannot return an upload, so the gateway keeps the lines (design §7.4.2 E-P5T23-1)
+//! and the binding of the file here is the marker `STORED_INPUT`. The result and error files of a
+//! batch are the virtual files `batch-out/{id}` and `batch-error/{id}` over its results.
 
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
 use http::Method;
 use litellm_domain::router::UpstreamErrorClass;
-use litellm_infra_providers_core::exchange::{body_of, refused};
+use litellm_infra_providers_core::exchange::{body_of, refused, sent_failure};
 use litellm_infra_providers_core::form::{Form, read_parts};
 use litellm_infra_providers_core::transport::PodRoute;
 use litellm_ports::provider::{
     Call, Created, DeleteOutcome, DeploymentView, FilesProvider, ProviderFuture,
-    ProviderResourceRef, ResolvedCredentials, Upload, UpstreamError,
+    ProviderResourceRef, ResolvedCredentials, Upload, UploadPart, UpstreamError,
 };
 use litellm_protocol::{Extra, Nullable, files};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::batches::{ERRORS_PREFIX, OUTPUT_PREFIX, View, is_batch_id};
 use crate::skills::{Attempt, MAX_UPLOAD_BYTES, SkillsAdapter};
 
+pub(crate) const STORED_INPUT: &str = "litellm-stored-batch-input";
+const BATCH_PURPOSE: &str = "batch";
 const COLLECTION: &str = "files";
 const PURPOSES: [&str; 2] = ["user_data", "vision"];
 const UPLOAD_FIELD: &str = "file";
@@ -50,6 +58,71 @@ fn id_of(reference: &ProviderResourceRef) -> Result<&str, UpstreamError> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
     if plain { Ok(id) } else { Err(bad_request()) }
+}
+
+/// What a binding reference of this adapter names.
+enum Target<'a> {
+    Stored,
+    File(&'a str),
+    Results(View, &'a str),
+}
+
+fn target_of(reference: &ProviderResourceRef) -> Result<Target<'_>, UpstreamError> {
+    let text = reference.expose();
+    if text == STORED_INPUT {
+        return Ok(Target::Stored);
+    }
+    let results = |prefix: &str, view: View| {
+        text.strip_prefix(prefix)
+            .filter(|id| is_batch_id(id))
+            .map(|id| Target::Results(view, id))
+    };
+    if let Some(target) = results(OUTPUT_PREFIX, View::Output) {
+        return Ok(target);
+    }
+    if let Some(target) = results(ERRORS_PREFIX, View::Errors) {
+        return Ok(target);
+    }
+    id_of(reference).map(Target::File)
+}
+
+/// Reads the body of the one `file` part to its end and keeps nothing: the gateway's own tap has
+/// seen every byte.
+async fn keep_stored_input(
+    fields: files::CreateRequest,
+    parts: Vec<UploadPart>,
+) -> Result<Created<files::File>, UpstreamError> {
+    let [part] = <[UploadPart; 1]>::try_from(parts).map_err(|_| bad_request())?;
+    if part.field != UPLOAD_FIELD || !fields.extra.is_empty() {
+        return Err(bad_request());
+    }
+    let mut body = part.body;
+    let mut bytes = 0u64;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|_| sent_failure(UpstreamErrorClass::Connection))?;
+        bytes = bytes.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+    }
+    Ok(Created {
+        reference: ProviderResourceRef::new(STORED_INPUT),
+        view: files::File {
+            bytes: Some(bytes),
+            filename: part.filename,
+            ..stored_view()
+        },
+    })
+}
+
+fn stored_view() -> files::File {
+    files::File {
+        id: STORED_INPUT.to_owned(),
+        object: Some("file".to_owned()),
+        bytes: None,
+        filename: None,
+        purpose: Some(BATCH_PURPOSE.to_owned()),
+        status: Some("processed".to_owned()),
+        expires_at: Nullable::Null,
+        extra: Extra::default(),
+    }
 }
 
 /// The `expires_after` of an OpenAI upload as Anthropic's `expires_in_seconds`.
@@ -109,6 +182,9 @@ impl FilesProvider for SkillsAdapter {
             };
             let (d, credentials) = (call.deployment, call.credentials);
             let Upload { fields, files } = call.request;
+            if fields.purpose == BATCH_PURPOSE {
+                return keep_stored_input(fields, files).await;
+            }
             if !PURPOSES.contains(&fields.purpose.as_str()) || !fields.extra.is_empty() {
                 return Err(bad_request());
             }
@@ -153,7 +229,11 @@ impl FilesProvider for SkillsAdapter {
         file: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, files::File> {
         Box::pin(async move {
-            let id = id_of(file)?;
+            let id = match target_of(file)? {
+                Target::File(id) => id,
+                Target::Stored => return Ok(stored_view()),
+                Target::Results(..) => return Err(bad_request()),
+            };
             let wire: Wire = self
                 .exchange(d, c, Method::GET, &[COLLECTION, id], None, Attempt::bare())
                 .await?;
@@ -171,7 +251,10 @@ impl FilesProvider for SkillsAdapter {
         file: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, DeleteOutcome> {
         Box::pin(async move {
-            let id = id_of(file)?;
+            let id = match target_of(file)? {
+                Target::File(id) => id,
+                Target::Stored | Target::Results(..) => return Ok(DeleteOutcome::AlreadyGone),
+            };
             let deleted: Result<serde::de::IgnoredAny, UpstreamError> = self
                 .exchange(
                     d,
@@ -197,7 +280,14 @@ impl FilesProvider for SkillsAdapter {
         file: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, BoxStream<'static, Result<Bytes, UpstreamError>>> {
         Box::pin(async move {
-            let id = id_of(file)?;
+            let id = match target_of(file)? {
+                Target::File(id) => id,
+                Target::Stored => return Err(bad_request()),
+                Target::Results(view, id) => {
+                    let rows = self.batch_file(d, c, id, &view).await?;
+                    return Ok(stream::once(std::future::ready(Ok(rows))).boxed());
+                }
+            };
             let attempt = Attempt::bare();
             let (transport, request) = self.request(
                 d,
