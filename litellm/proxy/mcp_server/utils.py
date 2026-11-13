@@ -18,7 +18,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.mcp_server.mcp_server_manager import DYNAMIC_URL_HEADER, MCPServer
 
 if typing.TYPE_CHECKING:
     from fastapi import Request
@@ -1155,7 +1155,7 @@ def logging_safe_mcp_headers(raw_headers: Mapping[str, str] | None) -> Mapping[s
     excluded: Final = (
         upstream_credential_headers(raw_headers.keys() if raw_headers else ())
         | UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS
-        | frozenset({"host"})
+        | frozenset({"host", DYNAMIC_URL_HEADER})
     )
     cleaned: Final = clean_headers(
         Headers(raw_headers),
