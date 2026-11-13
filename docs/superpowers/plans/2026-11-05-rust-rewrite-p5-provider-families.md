@@ -633,7 +633,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 
 #### Task 20a: azure 的 Azure OpenAI 线格式变体（复用 openai 适配器，不新建 9 个 azure 适配器）
 
-**状态**：已实现（E-P5T20-1，E-P5T20-2）。与计划偏差：没有新建 `azure_wire.rs`，复用 `azure::base_url(Target::Deployment)` 作为唯一实现；模型级端点（images generations 与 edits、audio transcriptions、translations、speech）经 `Spec::model_scoped` 走 `/openai/deployments/{deployment}/...?api-version=`，客户端 `api-version` 受 `client_api_versions` 限制，资源级端点保持 `/openai/v1`。同时补上 families 与 realtime 对 Azure AD 令牌的主机钉死（此前只有 chat 路径检查）。测试在 `p5_s3a.rs`，live 登记 §37。`azure_fine_tuning_without_override_price_is_unboundable` 未写：微调作业不经 `CostBoundProvider`，训练价由 Task 5 与 5b 覆盖。
+**状态**：已实现（E-P5T20-1，E-P5T20-2）。E-P5T20-6（用户裁定 2026-11-14）：客户端 `api-version` 不在白名单时不再 400，按 deployment 版本处理并把客户端的值写入 trace，测试 `a_client_api_version_is_used_only_when_the_deployment_lists_it` 与 `an_ignored_client_api_version_is_escaped_and_bounded_in_the_trace`。与计划偏差：没有新建 `azure_wire.rs`，复用 `azure::base_url(Target::Deployment)` 作为唯一实现；模型级端点（images generations 与 edits、audio transcriptions、translations、speech）经 `Spec::model_scoped` 走 `/openai/deployments/{deployment}/...?api-version=`，客户端 `api-version` 受 `client_api_versions` 限制，资源级端点保持 `/openai/v1`。同时补上 families 与 realtime 对 Azure AD 令牌的主机钉死（此前只有 chat 路径检查）。测试在 `p5_s3a.rs`，live 登记 §37。`azure_fine_tuning_without_override_price_is_unboundable` 未写：微调作业不经 `CostBoundProvider`，训练价由 Task 5 与 5b 覆盖。
 
 **Files:** Create `crates/infra-providers-openai/src/azure_wire.rs`；Modify `crates/infra-providers-openai/src/{lib.rs, azure.rs}`；Test `tests/test_suite/suite/infra_providers/p5_s3a.rs`。
 
@@ -641,7 +641,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 - Consumes：P4 OD-1 与 Task 21b 至 21e 的 openai 适配器（"OpenAI 与 Azure OpenAI 线格式"，已覆盖全部 OpenAI 系端口），P3 Task 34 的 `azure.rs`，`DeploymentParams.client_api_versions`。
 - Produces：`azure_wire::{AzureWire::rewrite(path: &str, d: &DeploymentView<'_>, api_version: &str) -> Result<Url, UpstreamError>}` 与鉴权变体（`api-key` 或 Azure AD），把 openai 适配器已构造的请求映射到 `/openai/deployments/{d}/…?api-version=…`。azure 的 img、imgedit、stt、tts、video、batch、files、ft、vs、cont、asst 全部复用 openai 适配器的请求构造与响应解析，本任务只做路径与鉴权，不新写端点逻辑。azure ft 的训练价取 Task 5 的覆盖价。
 
-- [ ] **Step 1: 写失败测试**：`azure_variant_reuses_the_openai_request_builders`（改坏版本：重复实现必须失败，以 openai 适配器构造函数被调用为证）、`azure_paths_use_the_deployment_and_api_version`（每个端点一例，`FaultProxy` 捕获）、`api_version_outside_the_allowed_set_is_refused`、`azure_error_urls_never_contain_query_credentials`、`azure_fine_tuning_without_override_price_is_unboundable`。live：`e2e::p5_s3a_live::*`（T2）。
+- [ ] **Step 1: 写失败测试**：`azure_variant_reuses_the_openai_request_builders`（改坏版本：重复实现必须失败，以 openai 适配器构造函数被调用为证）、`azure_paths_use_the_deployment_and_api_version`（每个端点一例，`FaultProxy` 捕获）、`a_client_api_version_is_used_only_when_the_deployment_lists_it` 与 `an_ignored_client_api_version_is_escaped_and_bounded_in_the_trace`、`azure_error_urls_never_contain_query_credentials`、`azure_fine_tuning_without_override_price_is_unboundable`。live：`e2e::p5_s3a_live::*`（T2）。
 - [ ] **Step 2: CP 红灯。** - [ ] **Step 3: 实现。** - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite p5_s3a`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(azure): map the openai adapters onto the azure openai wire`。
 
