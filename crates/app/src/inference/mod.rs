@@ -52,6 +52,7 @@ use litellm_domain::router::commit::EventKind;
 use litellm_domain::router::continuation::DeltaFacts;
 use litellm_domain::router::policy::DeploymentParams;
 use litellm_domain::usage::Usage;
+use litellm_domain::usage::event::TraceRef;
 use litellm_ports::billing::{AdmitEffect, SettleEffect};
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, ClientHeaders, FrozenBody, Protocol, ProviderPorts,
@@ -67,8 +68,8 @@ use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 
 pub use attached::{
-    AttachedCall, AttachedDraft, AttachedError, AttachedItem, AttachedPlan, AttachedRun,
-    AttachedRuntime, NoAttached, Phase, PricedAs, expand,
+    AttachedCall, AttachedDraft, AttachedError, AttachedItem, AttachedPlan, AttachedReject,
+    AttachedRun, AttachedRuntime, NoAttached, Phase, PricedAs, expand,
 };
 pub use audio::{SpeechAudio, SpeechEndpoint, TranscriptionEndpoint, TranslationEndpoint};
 pub use chat::ChatEndpoint;
@@ -441,6 +442,9 @@ pub struct Inbound {
     pub api_version: Option<String>,
     pub body: Bytes,
     pub request_id: RequestId,
+    /// The W3C trace context the client sent, validated by the edge (`traceparent` itself is
+    /// withheld from `headers`).
+    pub trace: Option<TraceRef>,
     pub cancel: CancellationToken,
 }
 

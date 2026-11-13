@@ -68,9 +68,21 @@ pub(crate) struct ScriptedAttached {
     drafts: Mutex<Vec<AttachedDraft>>,
     scripts: Mutex<Vec<Script>>,
     ran: Mutex<Vec<(AttachedRole, Value)>>,
+    delegate: Mutex<Option<Arc<dyn AttachedRuntime>>>,
 }
 
 impl ScriptedAttached {
+    pub(crate) fn delegate(&self, runtime: Arc<dyn AttachedRuntime>) {
+        *self.delegate.lock().unwrap_or_else(PoisonError::into_inner) = Some(runtime);
+    }
+
+    fn delegated(&self) -> Option<Arc<dyn AttachedRuntime>> {
+        self.delegate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn mount(&self, drafts: Vec<AttachedDraft>) {
         *self.drafts.lock().unwrap_or_else(PoisonError::into_inner) = drafts;
     }
@@ -93,8 +105,11 @@ impl ScriptedAttached {
 impl AttachedRuntime for ScriptedAttached {
     fn plan<'a>(
         &'a self,
-        _call: &'a AttachedCall<'a>,
+        call: &'a AttachedCall<'a>,
     ) -> BoxFuture<'a, Result<AttachedPlan, AppError>> {
+        if let Some(runtime) = self.delegated() {
+            return Box::pin(async move { runtime.plan(call).await });
+        }
         let drafts = self
             .drafts
             .lock()
@@ -111,6 +126,9 @@ impl AttachedRuntime for ScriptedAttached {
         call: &'a AttachedCall<'a>,
         item: &'a AttachedItem,
     ) -> BoxFuture<'a, AttachedRun> {
+        if let Some(runtime) = self.delegated() {
+            return Box::pin(async move { runtime.run(call, item).await });
+        }
         self.ran
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -341,7 +359,7 @@ fn attached_items_expand_into_plan_ops_with_attached_role() {
     assert_eq!(ops[1].origin, UsageOrigin::RouterEmbedding);
 }
 
-type OpRow = (
+pub(crate) type OpRow = (
     i32,
     String,
     Option<String>,
@@ -375,7 +393,7 @@ fn brief(rows: &[OpRow]) -> Vec<Brief<'_>> {
         .collect()
 }
 
-async fn ops(rig: &Rig, request: RequestId) -> Vec<OpRow> {
+pub(crate) async fn ops(rig: &Rig, request: RequestId) -> Vec<OpRow> {
     sqlx::query!(
         "SELECT slot, role, attached_role, attempt_index, state, settlement_basis, charge_policy,
                 origin, resource_kind, resource_id, settled_amount, upper_bound, evidence,
@@ -409,7 +427,7 @@ async fn ops(rig: &Rig, request: RequestId) -> Vec<OpRow> {
     .collect()
 }
 
-type EventRow = (
+pub(crate) type EventRow = (
     i32,
     String,
     Option<String>,
@@ -422,7 +440,7 @@ type EventRow = (
     bool,
 );
 
-async fn events(rig: &Rig, request: RequestId) -> Vec<EventRow> {
+pub(crate) async fn events(rig: &Rig, request: RequestId) -> Vec<EventRow> {
     sqlx::query!(
         "SELECT slot, role, attached_role, origin, charge_policy, settlement_basis, cost,
                 resource_kind, resource_id, cache_hit
@@ -450,7 +468,7 @@ async fn events(rig: &Rig, request: RequestId) -> Vec<EventRow> {
     .collect()
 }
 
-async fn key_account(rig: &Rig) -> (Decimal, Decimal) {
+pub(crate) async fn key_account(rig: &Rig) -> (Decimal, Decimal) {
     let row = sqlx::query!(
         r#"SELECT coalesce(sum(settled), 0) AS "settled!", coalesce(sum(reserved), 0) AS "reserved!"
            FROM budget_accounts WHERE scope_kind = 'key' AND resource_kind IS NULL"#
@@ -461,7 +479,7 @@ async fn key_account(rig: &Rig) -> (Decimal, Decimal) {
     (row.settled, row.reserved)
 }
 
-async fn call(
+pub(crate) async fn call(
     rig: &Rig,
     body: Value,
 ) -> (
@@ -512,6 +530,7 @@ fn embedding_run(group: ModelGroupId, deployment: DeploymentId, tokens: u64) -> 
             model: EMBED_MODEL.to_owned(),
         }),
         rewrite: None,
+        reject: None,
     }
 }
 

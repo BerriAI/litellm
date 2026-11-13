@@ -16,6 +16,10 @@ pub enum DbError {
     /// A stored value that does not parse into its domain type.
     #[error("unreadable {column} value `{value}`")]
     Unreadable { column: &'static str, value: String },
+    /// A partition the drop function would act on has a name outside the naming rule of its
+    /// table; nothing was dropped.
+    #[error("{count} partition(s) of {table} have a name outside the naming rule")]
+    PartitionName { table: &'static str, count: i64 },
     /// A statement failed.
     #[error("database error: {0}")]
     Query(#[from] sqlx::Error),

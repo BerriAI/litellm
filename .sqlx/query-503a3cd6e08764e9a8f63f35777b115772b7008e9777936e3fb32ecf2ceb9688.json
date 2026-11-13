@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO integration_cursors (integration_id, cursor_seq)\n         SELECT $1, high FROM event_log_watermark WHERE singleton",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "503a3cd6e08764e9a8f63f35777b115772b7008e9777936e3fb32ecf2ceb9688"
+}

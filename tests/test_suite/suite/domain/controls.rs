@@ -641,6 +641,7 @@ fn parse_accepts_every_field() {
             semantic_filter: Some(name("on")),
             semantic_filter_tools: vec![name("t1"), name("t2")],
         },
+        guardrails: Default::default(),
     };
     assert_eq!(parsed, expected);
 

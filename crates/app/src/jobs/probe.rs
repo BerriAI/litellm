@@ -417,6 +417,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
                 resource: ResourceRef::ModelGroup(target.group.id),
                 deployment: Some(target.deployment.id),
                 provider: Some(target.deployment.provider.clone()),
+                captured_model: None,
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
                 bound: p.bound.clone(),

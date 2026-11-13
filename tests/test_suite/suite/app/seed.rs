@@ -518,6 +518,7 @@ async fn pre_existing_names_are_a_conflict_and_roll_back() {
                 "openai-main",
                 CredentialKind::ApiKey,
                 br#"{"api_key":"sk-existing"}"#,
+                Vec::new(),
                 &kek(KEK),
             )
             .await

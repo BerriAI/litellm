@@ -11,7 +11,9 @@ use xtask::bench_upstream::serve as serve_bench_upstream;
 use xtask::catalog_sync::{SyncOptions, SyncOutcome, run as run_catalog_sync};
 use xtask::db::{DbKind, reset, sqlx_prepare, target_from_env};
 use xtask::deps::{CrateGraph, cargo_metadata, check};
+use xtask::gen_integrations::run as run_gen_integrations;
 use xtask::k6_quantiles::compute as compute_k6_quantiles;
+use xtask::p8_guards::{exit_code as p8_guards_exit_code, run as run_p8_guards};
 use xtask::license_keys::{
     LicenseKeysError, SIGN_USAGE, SignArgs, VERIFY_USAGE, VerifyArgs, check as check_license_keys,
     pin_from_env, sign as sign_license_file, verify as verify_license_file,
@@ -33,6 +35,8 @@ fn main() -> ExitCode {
         Some("replay-scan") => replay_scan_command(args.get(1..).unwrap_or_default()),
         Some("zero-python") => zero_python_command(args.get(1..).unwrap_or_default()),
         Some("deps") => deps_command(args.get(1..).unwrap_or_default()),
+        Some("gen-integrations") => gen_integrations_command(args.get(1..).unwrap_or_default()),
+        Some("p8-guards") => p8_guards_command(args.get(1..).unwrap_or_default()),
         Some("db-reset") => db_reset_command(args.get(1..).unwrap_or_default()),
         Some("sqlx-prepare") => sqlx_prepare_command(args.get(1..).unwrap_or_default()),
         Some("catalog-sync") => catalog_sync_command(args.get(1..).unwrap_or_default()),
@@ -107,6 +111,52 @@ fn run_deps() -> Result<Vec<xtask::deps::Violation>, XtaskError> {
     let root = workspace_root()?;
     let graph = CrateGraph::from_metadata(&cargo_metadata(&root)?)?;
     Ok(check(&graph))
+}
+
+fn gen_integrations_command(flags: &[String]) -> ExitCode {
+    let check = match flags {
+        [] => false,
+        [flag] if flag == "--check" => true,
+        _ => {
+            eprintln!("usage: xtask gen-integrations [--check]");
+            return ExitCode::from(2);
+        }
+    };
+    match workspace_root().and_then(|root| run_gen_integrations(&root, check)) {
+        Ok(stale) if stale.is_empty() => ExitCode::SUCCESS,
+        Ok(stale) => {
+            for path in &stale {
+                println!("{path}");
+            }
+            ExitCode::from(u8::from(check))
+        }
+        Err(err) => {
+            eprintln!("xtask gen-integrations: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn p8_guards_command(flags: &[String]) -> ExitCode {
+    if !flags.is_empty() {
+        eprintln!("usage: xtask p8-guards");
+        return ExitCode::from(2);
+    }
+    match workspace_root().and_then(|root| run_p8_guards(&root)) {
+        Ok(violations) => {
+            for violation in &violations {
+                println!(
+                    "{} {}: {}",
+                    violation.rule, violation.path, violation.message
+                );
+            }
+            ExitCode::from(p8_guards_exit_code(&violations))
+        }
+        Err(err) => {
+            eprintln!("xtask p8-guards: {err}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn db_reset_command(flags: &[String]) -> ExitCode {

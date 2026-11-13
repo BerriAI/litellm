@@ -3,6 +3,7 @@
 //! the attempts observed back into health and load.
 
 mod candidates;
+pub mod deployment_metrics;
 pub mod health;
 mod load;
 pub mod provenance;

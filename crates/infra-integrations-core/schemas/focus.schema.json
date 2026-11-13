@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "backfill_days": {
+      "type": "integer"
+    },
+    "billing_currency": {
+      "type": "string"
+    },
+    "bucket": {
+      "type": "string"
+    },
+    "cadence": {
+      "enum": [
+        "hourly",
+        "daily"
+      ],
+      "type": "string"
+    },
+    "endpoint": {
+      "type": "string"
+    },
+    "format": {
+      "enum": [
+        "parquet",
+        "csv"
+      ],
+      "type": "string"
+    },
+    "prefix": {
+      "type": "string"
+    },
+    "region": {
+      "type": "string"
+    },
+    "store": {
+      "enum": [
+        "s3",
+        "gcs"
+      ],
+      "type": "string"
+    }
+  },
+  "title": "FocusConfig",
+  "type": "object"
+}

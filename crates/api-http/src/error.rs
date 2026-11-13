@@ -14,10 +14,15 @@ use litellm_app::auth::AuthError;
 use litellm_app::bridge::BridgeError;
 use litellm_app::error::AppError;
 use litellm_app::error::plugin_text;
+use litellm_app::guardrails::errors::{PipelineBlocked, details_field, guardrail_field};
+use litellm_app::guardrails::view::GuardrailProtocolUnsupported;
 use litellm_app::plugins::PluginRejection;
 use litellm_app::router::RouterError;
 use litellm_domain::admission::headers::{RateLimitHeaders, v3_scope_name};
 use litellm_domain::controls::ControlError;
+use litellm_domain::guardrails::block::GuardrailBlocked;
+use litellm_domain::guardrails::failure::GuardrailUnavailable;
+use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus};
 use litellm_domain::router::UpstreamErrorClass;
 use serde_json::{Map, Value, json};
 
@@ -97,6 +102,13 @@ pub const RESERVED_CODES: &[&str] = &[
     "previous_response_not_completed",
     "batch_input_changed",
     "invalid_plan",
+    "guardrail_unavailable",
+    "guardrail_protocol_unsupported",
+    "guardrail_modification_forbidden",
+    "guardrail_pipeline_blocked",
+    "unknown_guardrail",
+    "guardrail_consent_required",
+    "guardrail_param_not_overridable",
     "not_found",
     "resource_not_ready",
     "job_not_cancellable",
@@ -240,7 +252,36 @@ pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
             (StatusCode::SERVICE_UNAVAILABLE, "rate_limiter_unavailable")
         }
         AppError::ShuttingDown => (StatusCode::SERVICE_UNAVAILABLE, "shutting_down"),
+        AppError::GuardrailBlocked(blocked) => (
+            StatusCode::from_u16(block_status(blocked)).unwrap_or(StatusCode::BAD_REQUEST),
+            "content_policy_violation",
+        ),
+        AppError::GuardrailPipelineBlocked(_) => {
+            (StatusCode::BAD_REQUEST, "guardrail_pipeline_blocked")
+        }
+        AppError::GuardrailUnavailable { .. } => {
+            (StatusCode::SERVICE_UNAVAILABLE, GuardrailUnavailable::CODE)
+        }
+        AppError::GuardrailProtocolUnsupported(_) => {
+            (StatusCode::BAD_REQUEST, GuardrailProtocolUnsupported::CODE)
+        }
+        AppError::GuardrailModificationForbidden => {
+            (StatusCode::FORBIDDEN, "guardrail_modification_forbidden")
+        }
+        AppError::GuardrailBind(error) => (
+            StatusCode::from_u16(error.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+            error.code(),
+        ),
         AppError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+/// A block that reaches [`render`] with the content-filter presentation is a caller error (the
+/// pipeline answers it with [`crate::content_filter`]); it is refused as a plain 400.
+fn block_status(blocked: &GuardrailBlocked) -> u16 {
+    match blocked.presentation {
+        BlockPresentation::Error { status } => status.code(),
+        BlockPresentation::ContentFilter => BlockStatus::BadRequest.code(),
     }
 }
 
@@ -396,7 +437,79 @@ fn extras(error: &AppError) -> Map<String, Value> {
     }
 }
 
+fn guardrail_block_body(
+    blocked: &GuardrailBlocked,
+    protocol: ErrorProtocol,
+    status: StatusCode,
+    code: &str,
+) -> Value {
+    let message = blocked.public_reason();
+    match protocol {
+        ErrorProtocol::OpenAi => json!({
+            "error": {
+                "message": message,
+                "type": "guardrail_blocked",
+                "code": code,
+                "param": null,
+                "guardrail": guardrail_field(blocked),
+                "details": details_field(blocked),
+            },
+        }),
+        ErrorProtocol::Anthropic => json!({
+            "type": "error",
+            "error": {
+                "type": Kind::of_status(status).anthropic(),
+                "message": message,
+                "guardrail": guardrail_field(blocked),
+            },
+        }),
+        ErrorProtocol::Google => json!({
+            "error": {
+                "code": status.as_u16(),
+                "message": message,
+                "status": Kind::of_status(status).google(),
+                "guardrail": guardrail_field(blocked),
+            },
+        }),
+    }
+}
+
+fn pipeline_body(blocked: &PipelineBlocked, protocol: ErrorProtocol) -> Value {
+    match protocol {
+        ErrorProtocol::OpenAi => json!({
+            "error": {
+                "message": blocked.message(),
+                "type": "guardrail_pipeline_error",
+                "pipeline_context": blocked.context(),
+            },
+        }),
+        ErrorProtocol::Anthropic => json!({
+            "type": "error",
+            "error": {
+                "type": Kind::InvalidRequest.anthropic(),
+                "message": blocked.message(),
+                "pipeline_context": blocked.context(),
+            },
+        }),
+        ErrorProtocol::Google => json!({
+            "error": {
+                "code": StatusCode::BAD_REQUEST.as_u16(),
+                "message": blocked.message(),
+                "status": Kind::InvalidRequest.google(),
+                "pipeline_context": blocked.context(),
+            },
+        }),
+    }
+}
+
 fn body(error: &AppError, protocol: ErrorProtocol, status: StatusCode, code: &str) -> Value {
+    match error {
+        AppError::GuardrailBlocked(blocked) => {
+            return guardrail_block_body(blocked, protocol, status, code);
+        }
+        AppError::GuardrailPipelineBlocked(blocked) => return pipeline_body(blocked, protocol),
+        _ => {}
+    }
     let code = match error {
         AppError::Plugin(PluginRejection::Rejected { code, .. }) => plugin_code(code),
         _ => code.to_owned(),
@@ -485,6 +598,7 @@ fn retry_wait(error: &AppError, status: StatusCode) -> Option<Duration> {
             Some(Duration::from_secs(u.retry_after_s)).filter(|d| !d.is_zero())
         }
         AppError::Upstream(u) => u.retry_after,
+        AppError::GuardrailUnavailable { retry_after, .. } => *retry_after,
         AppError::EdgeRateLimited { retry_after: None } => return None,
         AppError::EdgeRateLimited { retry_after } => *retry_after,
         _ => None,
@@ -520,6 +634,12 @@ fn log_internal(error: &AppError) {
         }
         AppError::Internal(detail) => {
             tracing::error!(detail = %detail, "internal error");
+        }
+        AppError::GuardrailUnavailable { cause, .. } => {
+            tracing::warn!(cause = ?cause.cause, "a fail-closed guardrail could not give a verdict");
+        }
+        AppError::GuardrailBind(error) if error.status() >= 500 => {
+            tracing::error!(%error, "a mounted guardrail cannot be bound");
         }
         AppError::Auth(AuthError::Persistence(detail)) => {
             tracing::error!(detail = %detail, "authentication storage failed");

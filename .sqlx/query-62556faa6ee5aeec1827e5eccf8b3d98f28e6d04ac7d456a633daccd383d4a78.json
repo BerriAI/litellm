@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH due AS (\n                 SELECT c.integration_id, c.cursor_seq, i.scope, i.org_id, i.team_id, i.key_id,\n                        i.event_kinds, i.kind\n                   FROM integration_cursors c JOIN integrations i ON i.id = c.integration_id\n                  WHERE c.state = 'deferred_unlicensed'\n                    FOR UPDATE OF c),\n               sized AS (\n                 SELECT d.integration_id, e.seq, e.sequenced_at,\n                        sum(pg_column_size(e.*)::bigint)\n                          OVER (PARTITION BY d.integration_id ORDER BY e.seq DESC)::bigint\n                          AS newest_first\n                   FROM due d JOIN event_log e ON e.seq > d.cursor_seq\n                  WHERE (d.scope = 'global'\n                         OR (d.scope = 'org' AND e.org_id = d.org_id)\n                         OR (d.scope = 'team' AND e.org_id = d.org_id AND e.team_id = d.team_id)\n                         OR (d.scope = 'key' AND e.org_id = d.org_id AND e.team_id = d.team_id\n                             AND e.key_id = d.key_id))\n                    AND (cardinality(d.event_kinds) = 0 OR e.kind = ANY(d.event_kinds))),\n               cut AS (\n                 SELECT integration_id, max(seq) AS to_seq\n                   FROM sized\n                  WHERE sequenced_at < timestamptz 'epoch'\n                          + ($1::bigint - $2::bigint) * interval '1 microsecond'\n                     OR newest_first > $3\n                  GROUP BY integration_id),\n               counted AS (\n                 SELECT k.integration_id, k.to_seq, count(s.seq) AS events\n                   FROM cut k JOIN sized s\n                     ON s.integration_id = k.integration_id AND s.seq <= k.to_seq\n                  GROUP BY k.integration_id, k.to_seq),\n               gaps AS (\n                 INSERT INTO integration_gaps (integration_id, from_seq, to_seq, reason)\n                 SELECT d.integration_id, d.cursor_seq + 1, k.to_seq, 'deferred_evicted'\n                   FROM counted k JOIN due d ON d.integration_id = k.integration_id\n                 ON CONFLICT (integration_id, from_seq) DO UPDATE\n                   SET to_seq = GREATEST(integration_gaps.to_seq, EXCLUDED.to_seq)\n                 RETURNING integration_id),\n               moved AS (\n                 UPDATE integration_cursors c\n                    SET cursor_seq = k.to_seq, lease_epoch = c.lease_epoch + 1,\n                        lease_owner = NULL, lease_until = NULL\n                   FROM counted k\n                  WHERE c.integration_id = k.integration_id\n                 RETURNING c.integration_id)\n               SELECT d.integration_id AS \"integration_id!\", d.org_id AS \"org_id?\", d.kind AS \"kind!\",\n                      d.cursor_seq + 1 AS \"from_seq!\",\n                      k.to_seq AS \"to_seq!\", k.events AS \"events!\"\n                 FROM counted k\n                 JOIN due d ON d.integration_id = k.integration_id\n                 JOIN moved m ON m.integration_id = k.integration_id\n                ORDER BY d.integration_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "integration_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "from_seq!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "to_seq!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "events!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "62556faa6ee5aeec1827e5eccf8b3d98f28e6d04ac7d456a633daccd383d4a78"
+}

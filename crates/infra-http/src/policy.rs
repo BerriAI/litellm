@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 
 use ipnet::IpNet;
-use litellm_domain::net::is_internal_ip;
+use litellm_domain::net::{is_internal_ip, is_never_reachable};
 use url::{Host, Url};
 
 use crate::error::PolicyViolation;
@@ -27,7 +27,8 @@ impl UrlPolicy {
         Self::default()
     }
 
-    /// Permits the listed internal networks (and nothing else internal).
+    /// Permits the listed internal networks (and nothing else internal). Link-local, cloud
+    /// metadata, multicast and unspecified addresses stay refused whatever the list says.
     pub fn with_allowed(nets: Vec<IpNet>) -> Self {
         Self {
             allow_private: nets,
@@ -38,7 +39,9 @@ impl UrlPolicy {
     /// IPv4 allow-list entry covers both spellings.
     pub fn check_ip(&self, ip: IpAddr) -> Result<(), PolicyViolation> {
         let ip = ip.to_canonical();
-        if !is_internal_ip(ip) || self.allow_private.iter().any(|net| net.contains(&ip)) {
+        let floor = is_never_reachable(ip) && !ip.is_loopback();
+        let allowed = self.allow_private.iter().any(|net| net.contains(&ip)) && !floor;
+        if !is_internal_ip(ip) || allowed {
             Ok(())
         } else {
             Err(PolicyViolation::PrivateAddress(ip))

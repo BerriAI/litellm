@@ -3750,6 +3750,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 - **批量准入**：主调用与全部附属 operation 在**一个**准入事务中建立并预占（`AdmissionBatch`）。智能路由在准入时尚未选定模型组，主调用的上界取路由表中全部候选模型组上界的最大值；路由完成后若实际上界更小，结算时自然释放差额，不额外往返。语义缓存命中时主 operation 走 `cache_hit_settle`（零费用），缓存 embedding 的附属 operation 照常结算。
 - **派发**：附属 operation 在**实际调用前**必须是 dispatched。前置类（智能路由 embedding、语义缓存 embedding、pre_call guardrail）在一个 dispatch 事务中批量派发（有前置附属时新增 1 次 PG 提交）；during_call 与 post_call guardrail 与主调用在同一个 dispatch 事务中派发。因故未实际调用的已派发附属 operation（例如主调用失败使 post_call 不再执行）在最终结算中以 Z 结算，证据为"进程内确认未调用"；进程崩溃时这些 operation 与主调用一起转 uncertain（上界小，影响有限）。
 - **改写后重新界定**：pre_call guardrail 改写请求后，主调用上界重新计算；变大时执行 `rebound`（硬预算不足则 402，已执行的 guardrail 照常结算）。
+- **前置附属 operation 的执行与拒绝（用户裁定 A，2026-11-13）**：`AttachedRuntime::plan` 与 `run` 的入参 `AttachedCall` 除原请求外携带请求的 guardrail 绑定、快照与价格版本，前置附属 operation 在准入之后由管道的前置阶段按 slot 顺序调用 `run` 执行。`AttachedRun` 增加 `reject: Option<AttachedReject>`（`Blocked` 或 `Unavailable`）：`run` 以 `reject` 结束时，该附属 operation 按其实际运行结算，主 operation 在派发前取消（`abort_before_dispatch → cancelled`），请求以对应错误结束（阻断为 `GuardrailBlocked`，不可用为 `GuardrailUnavailable`）。有价格或经 `ModelCaller` 调用模型的 guardrail 的 `pre_call` 检查属前置附属 operation，由 `run` 执行，不再经插件链（插件链只执行免费 guardrail 与 during_call、post_call）。guardrail 经 `ModelCaller` 发起的模型调用是独立请求（`CallPipeline::run_internal`，只跳过认证，不再执行 guardrail），以原请求的 principal 与作用域准入，`parent_operation_id` 指向原请求的主 operation（来源 `system`），因此它必须在主 operation 已准入之后发起，声明了 `ModelCaller` 调用的驱动必须声明 `Metering`，使其 `pre_call` 检查落在前置附属阶段。该模型调用的上界不由附属 operation 预占，judge 驱动落地时再定义（Task 58、59，接口为 `Metering.units` 之外的模型调用上界）。P9 的 `SubCallRunner::attached` 复用同一执行体。
 - **结算**：全部附属 operation 与主调用在同一结算事务中结算，各自产生 UsageEvent（`role`、`parent_operation_id`）。guardrail 的费用按 `guardrail_cost_per_unit` 计价（单位为 `GuardrailUnits{unit}`）；`guardrail_cost_in_spend=false` 对应 `ChargePolicy::MeteredOnly`：记录 UsageEvent 与金额，但不计入预算账户与 spend rollup 的计费金额（rollup 另有 metered_only 列供展示）。
 - **资源归属**：guardrail 计入 `(guardrail, guardrail_id)` 资源维度；智能路由与语义缓存 embedding 计入其 embedding 模型组的 `model_group` 维度，不计入主调用的模型组预算。旧系统把 guardrail 费用加到主请求 `response_cost`（`litellm_logging.py:7613-7617`），新系统在请求级聚合（按 request_id）中保持同样的总额，只是拆成独立事件。
 - **流式中的 guardrail**：during_call 或逐 chunk 检查的 guardrail 在一次请求中可能被调用多次，仍是**一个**附属 operation，其上界按"主调用输出上界换算的最大检查次数 × 单次单位上界"计算（例如 Bedrock 文本单位 = 每 1000 字符 1 单位）。
@@ -4094,7 +4095,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 | `exclude_fields` | 从事件中剔除的字段路径 | 空 | `standard_logging_payload_excluded_fields`（`__init__.py:191`） |
 | `redact_identity` | 剔除 key alias、user email 等身份字段 | false | `redact_user_api_key_info`（`redact_messages.py:677-700`） |
 | `header_allowlist` | 允许进入事件的请求头 | `user-agent`、`x-litellm-*` 中非鉴权头 | 旧 `_get_masked_headers`（`litellm_logging.py:1790`） |
-| `allow_request_override` | 是否允许请求头放宽脱敏（`litellm-disable-message-redaction`） | false | 旧需 key/team 允许（`litellm_pre_call_utils.py:744-774`） |
+| `allow_request_override` | 是否允许请求头放宽脱敏（`litellm-disable-message-redaction`）。请求只能放宽，且放宽后的内容模式不越过 `Redacted`，除非策略本身已比 `Redacted` 更宽松 [E-T3-1，P8 Task 3 裁定] | false | 旧需 key/team 允许（`litellm_pre_call_utils.py:744-774`） |
 
 规则：① 脱敏在结算事务写入 `event_payloads` **之前**完成，未脱敏正文不落库；② 目的地级还可再声明 `content = none`（更严格）；③ Responses 正文（§8.15）与缓存（§8.5）不受此策略影响，各自独立；④ 错误消息中的正文按 `redact_messages_in_exceptions` 等价开关处理，告警（§8.22）只引用 request_id，不复制正文；⑤ 凭证、Authorization 头、`SecretValue` 永不进入事件（§8.9 的 SecretRedactor）。
 
@@ -4133,7 +4134,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
   }
   ```
 
-  每个协议（`litellm-protocol`）实现 `GuardrailView`：从请求/响应/chunk 中提取 `GuardrailInput`，并把 `GuardrailEdits` 写回原结构，对应旧 `load_guardrail_translation_mappings`（`P/guardrails/guardrail_hooks/unified_guardrail/unified_guardrail.py:27`）。驱动不接触协议格式。
+  每个协议（`litellm-protocol`）实现 `GuardrailView`：从请求/响应/chunk 中提取 `GuardrailInput`，并把 `GuardrailEdits` 写回原结构，对应旧 `load_guardrail_translation_mappings`（`P/guardrails/guardrail_hooks/unified_guardrail/unified_guardrail.py:27`）。请求里每个 `tools` 条目（以及 Chat 旧式 `functions`、Gemini `functionDeclarations`）都产生一个 `ToolDef`，视图不丢弃形状异常的条目：读不出的条目是不透明定义，内置类型（`type` 不是 function 与 custom，例如 Chat 上没有 `function` 对象的 `{"type":"computer_..."}`）以类型名作名称与 kind，其余（非对象、无名 function、非数组的声明列表）名称为空、kind 为 `None`，使 allowlist 默认拒绝、需要 kind 的规则按 fail-closed 处理。驱动不接触协议格式。
 - **扫描范围参数**（全部驱动通用，来自旧 `BaseLitellmParams`，`types/guardrails.py:1042-1374`）：`latest_role_message_only`、`only_scan_new_messages`、`skip_system_message`、`skip_tool_message`、`scan_only_tool_results`、`inspect_embeddings`、`max_input_chars`、`skip_unscannable_attachments`、`stream_scope`（streaming / non_streaming / both）、`logging_only_scope`（input / output）。
 - **guardrail 不能扩权**：Modify 只能改 `GuardrailInput` 列出的位置；Route 的目标必须通过当前 principal 的授权并重新计算准入上界（§8.2），冻结后的改写（§8.6）按插件规则处理。
 
@@ -4186,6 +4187,10 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 
 **与策略引擎的关系**：策略引擎（§8.23）是挂载解析的唯一实现：上述所有来源被归一为策略附件（实体挂载 = 隐式附件，priority 由层级决定），解析器输出有序的 guardrail 集合与 pipeline。`/policies/resolve`、`/policies/attachments/estimate-impact`、`/policies/{id}/resolved-guardrails` 使用同一个解析器，保证"预览 = 实际"。
 
+**实现注记（P8 Task 39，2026-11-12）**：P8 的解析器读配置快照里的 guardrail 行（实例按 owner_org，挂载按被挂载实体所属范围，同意按同意的组织），请求路径无数据库往返。全局实例（含 `enforced`）须经 `plugin_consents` 同意且类别覆盖驱动在 manifest 声明的 `data_categories` 才对组织生效。`scoped_guardrails` 只门控 team、project、key 挂载，`ent_guardrail.*` 经 manifest 的 `license_feature` 门控剩余成员。按名引用不可见的实例统一为 400 `unknown_guardrail`。deployment 级挂载新增来源 `Deployment`，只在 `PostCall { deployment }` 阶段并入。`PolicySource` 的 P8 实现返回空。细节见 P8 计划 E-T39-1 至 E-T39-9。`enforced` 的全局实例对未同意的组织不是静默不挂载，而是该组织的每个请求 fail closed（403 `guardrail_consent_required`）。
+
+**实现注记（P8 Task 39b，2026-11-12）**：binder 在 `freeze` 里对请求绑定一次，每个挂载实例一个 `GuardrailPlugin`，追加在静态插件之后。`Route` 判决不经 `PluginChain`：pre_call 之后按集合顺序取第一个，对目标组重新授权（无权、通配符组或设置不可读统一为不含目标名的 403）、对目标组重判控制项并重新计算准入上界，授权通过后才按 `sticky_session_routing`（缺省 true）把会话钉选写入 Redis `aff:{org}:<digest>`（TTL 缺省 3600 s）。请求体的 `guardrails`、`policies`、`disable_global_guardrails`、`opted_out_global_guardrails` 在解析时从 body 取出，永不转发上游。细节见 P8 计划 E-T39b-1 至 E-T39b-6。
+
 #### 8.20.4 失败模式
 
 旧系统没有框架级 fail_open，各驱动自行实现：`fail_on_error`（默认 true，仅 model_armor、generic_guardrail_api、crowdstrike_aidr 实现）与 `unreachable_fallback`（默认 fail_closed，generic API 等 9 个驱动实现），`custom_guardrail.py` 记录状态为 `guardrail_failed_to_respond`。
@@ -4210,7 +4215,8 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 - 价格来源：价格目录中 `mode = "guardrail"` 的条目（旧 `bedrock/guardrails` 与 `bedrock/{region}/guardrails`，`model_prices_and_context_window.json`），字段 `guardrail_cost_per_unit: {unit → USD}`。当前只有 Bedrock 单元：contentPolicyUnits 0.00015、contentPolicyImageUnits 0.00075、topicPolicyUnits 0.00015、sensitiveInformationPolicyUnits 0.0001、sensitiveInformationPolicyFreeUnits 0、contextualGroundingPolicyUnits 0.0001、automatedReasoningPolicyUnits 0.00017、wordPolicyUnits 0（旧计算 `litellm_core_utils/llm_cost_calc/guardrail_cost.py`）。Azure Prompt Shield 由实例配置 `cost_tier` 与 `price_per_1000_text_records`（1 text record = 1000 字符），旧系统 `guardrail_cost_in_spend = false`（只展示不计入）。其他驱动无价格。
 - 新系统：价格进入 §8.8 的 `price_version`（目录 + 覆盖），实例可配 `price_override` 与 `in_spend`（默认 true；Azure Prompt Shield 默认 false 以对等旧行为）。
 - **计费路径**：有价格的 guardrail 调用是请求的附属 operation（§8.18.8，`role = Attached(GuardrailPre/During/Post)`，slot 在第 2 步冻结），在主调用的同一准入事务中预占（上界 = 输入字符数按驱动单元规则换算 × 单价，图片按张数；流式多次检查按 §8.18.8 的最大检查次数界定），在同一结算事务中结算（`Authoritative`：驱动返回的单元数；驱动契约声明失败不计费时 `ProvenZero`；无法取得单元数时 `PartialEvidence` 按上界）。pre_call 阶段被阻断的请求，主 operation `abort_before_dispatch → cancelled`，guardrail 附属 operation 正常结算（已产生费用）。`logging_only` 的调用在 `guardrail_logging` 消费者中形成附属 operation（`role = Attached(GuardrailLogging)`，`parent_operation_id` 指向原请求主 operation，作用域与周期同原请求）；事后检查无法拒绝已完成的请求，因此该 operation 准入时不做硬预算拒绝，越过硬限额只告警并阻止该作用域的新准入（与 §8.18.7.5 存储计量同一规则）。
-- UsageEvent 明细为 `UsageDetail::Service`（计量单位 `GuardrailUnits{unit}`，§6.4），资源维度 `(guardrail, guardrail_id)`；`in_spend = false` 对应 `ChargePolicy::MeteredOnly`。rollup 维度 `(resource_kind = guardrail, resource_id)`，替代旧 `LiteLLM_DailyGuardrailUsageUnits`；`resource_budgets` 可对 guardrail 设预算。LLM 型驱动（`llama_guard`、`llm_as_a_judge`、`semantic_guard` 的 embedding、`decision_model`）的模型调用同样是附属 operation，明细为 `UsageDetail::Llm`，资源维度为其模型组。
+- **实现形态（Task 43）**：驱动经 `GuardrailDriver::metering` 声明是否计费（目录条目 `provider/model`、每个计量单位的换算基础 `Chars{per_unit}` 或 `Images`、`in_spend` 缺省、`free_on_failure`），实例参数 `in_spend` 覆盖缺省。步骤 2 对每个计费的 `pre_call` 检查按输入字符数（受 `max_input_chars` 限制）与图片数冻结上界，目录无该条目则无法界定、请求以 `Unboundable` 拒绝。检查结束时驱动经 `GuardrailCx.units` 报告厂商计费的单元数：有数则 `Authoritative`，无数但检查完成则 `ContractEstimated` 按上界，失败且驱动声明 `free_on_failure` 则 `ProvenZero`，检查未执行（模式或流式范围不符、超限跳过）则按未调用结算。`Route` 判决无法在请求已准入到模型组之后生效，计费的 `pre_call` 检查返回 `Route` 时 fail closed（503 `guardrail_unavailable`）。during_call 与 post_call 的计费、`price_override` 与 `logging_only` 的计费尚未实现。
+- UsageEvent 明细为 `UsageDetail::Service`（计量单位 `GuardrailUnits{unit}`，§6.4），资源维度 `(guardrail, guardrail_id)`（`TargetRef::Guardrail`，`family = moderations`）；`in_spend = false` 对应 `ChargePolicy::MeteredOnly`。rollup 维度 `(resource_kind = guardrail, resource_id)`，替代旧 `LiteLLM_DailyGuardrailUsageUnits`；`resource_budgets` 可对 guardrail 设预算。LLM 型驱动（`llama_guard`、`llm_as_a_judge`、`semantic_guard` 的 embedding、`decision_model`）的模型调用同样是附属 operation，明细为 `UsageDetail::Llm`，资源维度为其模型组。
 - 响应头 `x-litellm-response-cost` 包含 in_spend 的 guardrail 费用（旧 `common_request_processing.py:3433`）。
 
 #### 8.20.6 错误映射
@@ -4319,13 +4325,13 @@ pub struct GuardrailBlocked {
 | openai_moderation | `openai/moderations.py` | `POST {base}/moderations`，模型 `omni-moderation-latest` | pre, dur, post; AG | 文本 → flagged 则 B | 走模型调用计费（moderation 模型价格，若目录有） | OPENAI_API_KEY 或引用某 deployment |
 | noma | `noma/noma.py` | `/ai-dr/v2/prompt/scan`（默认 api.noma.security） | pre, dur, post, preM; +S | 文本 → B / 匿名化 / monitor | — | api_key、application_id、monitor_mode、block_failures、anonymize_input |
 | noma_v2 | `noma/noma_v2.py` | `{base}/litellm/guardrail`（默认 `https://api.noma.security`，头 `Authorization: Bearer`；自托管 base 可无 key） | pre, dur, post, preM, durM; +S; AG（无 postM、log、rt；`noma_v2.py:140-146`） | 文本、MCP → B / M / monitor（`monitor_mode` 只记录不阻断；`block_failures` 默认 true，扫描失败即阻断） | — | api_key、application_id、gateway_name、monitor_mode、block_failures；流式：buffer_until_moderated、end_of_stream_only、sampling_rate、buffer_release_on_scan |
-| tool_permission | `tool_permission.py` | 本地 | pre, post; +S | tool 定义、tool_calls → B 或 rewrite | — | rules `[{id, tool_name?, tool_type?, decision, allowed_param_patterns?}]`，首个匹配生效，`default_action`（默认 deny）、`on_disallowed_action`（block / rewrite） |
+| tool_permission | `tool_permission.py` | 本地 | pre, post; +S | tool 定义、tool_calls → B 或 rewrite。tool 定义中 function 与 custom 以外的类型一律以类型名作为工具名，客户端写的 `name` 被忽略，名称规则因此无法被伪造 | — | rules `[{id, tool_name?, tool_type?, decision, allowed_param_patterns?}]`，首个匹配生效，`default_action`（默认 deny）、`on_disallowed_action`（block / rewrite） |
 | zscaler_ai_guard | `zscaler_ai_guard/` | `https://api.us1.zseclipse.net/v1/detection/execute-policy` | pre, post; AG | 文本 → `action==BLOCK` 则 B | — | api_key、policy_id |
 | javelin | `javelin/` | `{base}/{ver}/guardrail/{name}/apply` | pre | 最后用户消息 → B | — | api_key、api_base |
 | enkryptai | `enkryptai/` | `{base}/guardrails/policy/detect` | pre, post, dur; +S; AG | 文本 → B | — | api_key、policy |
 | ibm_guardrails | `ibm_guardrails/` | FMS 检测器 `{base}/api/v1/text/contents` 或 orchestrator `/api/v2/text/detection/content`（自托管） | pre, post, dur; +S | 文本 → 按分数 B | — | base_url、detector_id、auth token |
 | litellm_content_filter | `litellm_content_filter/` | 本地：约 80 个预置正则（`patterns.json`）、32 个类别文件与 28 个策略模板（`P/guardrails/content_filter_data/`）、blocked_words；图片由 `image_model` 描述后过滤 | pre, post, dur, rt, preM, postM; +S; AG | 文本、tool/MCP 参数、图片描述 → BLOCK / MASK（流式缓冲保证跨 chunk 遮蔽） | 图片描述走模型调用计费 | patterns、categories、severity_threshold、blocked_words(_file)、competitor_intent；类别文件路径限制在内置目录（旧 `LITELLM_CONTENT_FILTER_ALLOW_EXTERNAL_PATHS` 不提供，文件改为上传到 DB） |
-| mcp_security | `mcp_security/` | 本地 | pre | 请求 tools 中引用的 MCP server 未注册 → B 或告警（`on_violation` block/alert） | — | on_violation |
+| mcp_security | `mcp_security/` | 本地 | pre | 请求 tools 中引用的 MCP server 未注册 → B 或告警（`on_violation` block/alert）。server 身份是 label 加位置（规范化 URL 或 connector id），与 §8.10 `mcp_servers` 的 `name` 与 `url` 一致：标签已注册但 `server_url`、`connector_id` 或 Anthropic `mcp_servers[].url` 指向别处的同样违规；Anthropic 顶层 `mcp_servers[]` 的每个条目都作为 MCP 工具定义检查（路径 `/mcp_servers/i`） | — | registered_servers `[{label, url?, connector_id?}]`（至少一个位置）、on_violation |
 | onyx | `onyx/` | `{base}/guard/evaluate/v1/{api_key}/litellm` | pre, dur, post; AG | 文本 → B | — | api_key（旧放在 URL 路径中；新系统仍须如此调用，日志中对 URL 做脱敏） |
 | promptguard | `promptguard/` | `{base}/api/v1/guard` | pre, post; AG | 文本、图片 → B / 脱敏 | — | api_key、block_on_error |
 | xecguard | `xecguard/` | `/xecguard/v1/scan`、`/xecguard/v1/grounding` | pre, dur, post, log; AG | 整段对话、grounding 文档 → B | — | api_key、block_on_error |
@@ -4673,6 +4679,32 @@ MCP 入站认证复用本节的解析链：virtual key、JWT、OAuth2，均受�
 所有告警最终进入 §8.19.3 的 `event_log`，由内置消费者 `alert_router` 解析路由、去重、静默与摘要（digest），再写 `alert_deliveries` 由渠道发送器投递。数据面实例只负责递增 Redis 窗口计数（与 §8.3 的 `hs:{deployment}` 同一 pipeline，不增加往返）。
 
 Redis 窗口计数键（新增，hash tag 按 deployment）：`al:{deployment}:err5xx:{minute}`、`al:{deployment}:slow:{minute}`、`al:{provider:region}:err:{minute}`，TTL 15 分钟；日报统计 `al:{deployment}:daily:{fail|lat_sum|lat_n}:{yyyymmdd}`，TTL 3 天。
+
+**实现期回写（P8 Task 7，计划 E-T7-1、E-T7-2）** **[设计方决定]**：
+
+- **运维类告警与 `failed_tracking_spend` 的类别、级别、去重窗口**。下表中"小时"指同一去重键在 1 小时桶内只发一次，"日"指 1 天桶，"一次"指去重键标识单次事件，去重记忆保留 7 天。
+
+| 类型 | 类别 | 默认级别 | 去重窗口 |
+|---|---|---|---|
+| failed_tracking_spend | 检测 | High | 小时 |
+| integration_misconfigured | 事务型 | Medium | 小时 |
+| integration_stalled | 检测 | Medium | 小时 |
+| guardrail_unavailable | 事务型 | High | 小时 |
+| license_expiring | 检测 | Medium | 日 |
+| license_grace、license_over_limit、license_lapsed | 检测 | High | 日 |
+| license_clock_rollback | 事务型 | High | 小时 |
+| license_feature_blocked | 事务型 | Medium | 日 |
+| scim_change_guard_tripped | 事务型 | High | 小时 |
+| request_log_write_failing | 旁路 | High | 小时 |
+| break_glass_used | 事务型 | High | 一次 |
+| job_failed | 事务型 | Medium | 小时 |
+| kek_rotation_blocked | 事务型 | High | 小时 |
+| uncertain_backlog | 检测 | High | 小时 |
+| ops_alert_channel_down | 事务型 | Medium | 小时 |
+
+- **组织管理员可路由的类型集合**：本组织的 `budget_alerts`、`user_spend_thresholds`、`user_spend_anomalies`，私有 deployment 相关的 `llm_exceptions`、`llm_too_slow`、`llm_requests_hanging`、`cooldown_deployment`、`outage_alerts`、`region_outage_alerts`，以及 key、team、internal user 各自的创建、更新、删除共九类变更告警。其余类型（含全部运维类、`db_exceptions`、`spend_reports`、`daily_reports`、`new_model_added` 等）只能由 platform_admin 路由。授权只由路由自身（类型模式与作用域）推出，不接收调用方另行声明的告警类型。组织管理员不得创建通配（任意类型）路由，作用域也必须是本组织或本组织内的 team。
+- **`event_outbox` 去重记忆窗口**：`outbox_dedup_window` 对 kind `alert`、`ops`、`license`、`identity` 按 payload 中的告警类型取该类型的去重窗口，类型缺失或无法识别时为 0。kind `budget_alert` 按预算周期取窗口，日 1 天、周 8 天、月或累计 32 天，周期缺失或未知时取 1 天。去重键携带日历周期的类型（预算、花费报表、用户花费阈值与异常、日报）与按 operation 去重的 `llm_requests_hanging`，记忆保留 32 天。
+- **去重键构造**：键由告警类型名与各分量以冒号连接，凡来自自由文本的分量（deployment、错误类、scope、周期、阈值、限额指纹、报表名、MCP 类别与签名、主题串）一律按"长度#内容"做长度前缀编码，使分量内含的冒号无法拼出另一条告警的键。ULID 与日期的字符集固定，不做前缀。
 
 #### 8.22.2 27 种告警类型
 
@@ -8440,7 +8472,7 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 | GET | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
 | OPTIONS | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
 | GET | `/health/readiness/details` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
-| GET | `/health/services` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
+| GET | `/health/services` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P8，Task 18：新系统不提供旧路径，由 `POST /admin/v1/integrations/{id}/test` 取代，`/health/services` 返回 404）|
 | GET | `/health/shared-status` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P3，D34：返回 `{shared_health_enabled, redis_available, cooling_deployments}`，访问控制同 `/health/backlog`） |
 | POST | `/health/test_connection` | `P/health_endpoints/_health_endpoints.py` | ENT | 未开始 |
 | POST | `/lazy/warm/{name}` | `P/_lazy_features.py` |  | 未开始 |
@@ -8558,6 +8590,8 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 **Literal 之外的名称（已核实）**：helicone、lunary、supabase、dynamodb、s3、sentry、athina、traceloop（旧类已 DEPRECATED，映射 otel preset）、greenscale、promptlayer（文档中曾误写为 prompt_layer）、wandb（曾误写为 weights_biases）为 `set_callbacks` 旧路径名称；rubrik 是 guardrail 与 generic_api 预设，不是 callback 名称（预设 rubrik 仅在 llm_api_success 事件触发，endpoint 与 key 来自 `RUBRIK_WEBHOOK_URL`、`RUBRIK_API_KEY`，`generic_api_compatible_callbacks.json:11-19`）；shadow_eval_logger 为自动注册，不可按名配置（仅在有数据库时由 cost_tracking 注册，`P/proxy_server.py:3209-3215`；新系统无"无库模式"，恒启用，§8.24.7）。以上 13 个名称已于 P0-R（R1-b）逐一核实。逐项归属见 §8.19.2。
 
 模块族与归属以 §8.19.1、§8.19.2 为准：tracing（`infra-integrations-tracing`）、日志与存储 sink（`infra-integrations-sinks`）、指标（`infra-telemetry` 与租户 OTLP 指标）、计费与 FinOps（`infra-integrations-finops`）；拦截类、prompt 来源、告警渠道、旧式 guardrail 名称分别归管道插件（§8.6）、prompt 管理（§8.23.1）、告警（§8.22）与 guardrail（§8.20）。
+
+**OTLP gRPC transport（OTLP gRPC 传输）：不适用**（P8 Task 36，OD-2）。平台 OTel（§8.9）与租户 OTLP 导出只实现 http/protobuf 与 http/json，`[telemetry.otlp] protocol = "grpc"` 在 `check-config` 与启动校验阶段以 `UnsupportedTransport` 拒绝，错误文本指向本行。理由：当前无 trailers 需求，gRPC 库选择未定（tonic 与 reqwest 同为 hyper 与 h2 栈，不以第二套栈为由），http 两种协议已覆盖全部预设的 HTTP 端点，后续单独立项。
 
 #### A.3.2 Guardrails
 

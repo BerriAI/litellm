@@ -10,6 +10,7 @@ CREATE TABLE organizations (
   end_user_auto_create boolean NOT NULL DEFAULT true, end_user_cap integer NOT NULL DEFAULT 100000 CHECK (end_user_cap >= 0),
   end_user_default_policy jsonb,
   allowed_cidrs cidr[], auth_policy jsonb NOT NULL DEFAULT '{}',   -- P6：allowed_cidrs 为 NULL = 未配置该层
+  logging_policy jsonb,   -- P8：NULL = 不覆盖上层的日志策略（§8.19.8）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
@@ -21,6 +22,7 @@ CREATE TABLE teams (
   end_user_sources text[] NOT NULL DEFAULT '{header,body_user}', priority_class text, is_system boolean NOT NULL DEFAULT false,
   ptu_share numeric CHECK (ptu_share > 0 AND ptu_share <= 1),
   store_policy jsonb,   -- P4：NULL 等于 honor 加 30 天（§8.15）
+  logging_policy jsonb,   -- P8（§8.19.8）
   managed_by_provider_id uuid, scim_detached_at timestamptz,   -- P6；外键在身份块（identity_providers 晚于本表创建）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
@@ -120,6 +122,7 @@ CREATE TABLE api_keys (
   rotation_interval_s bigint CHECK (rotation_interval_s > 0), next_rotation_at timestamptz, deleted_at timestamptz,
   allowed_cidrs cidr[], allowed_routes text[],   -- P6 D44
   allowed_passthrough_routes text[], denied_passthrough_routes text[],   -- P4 passthrough_route_acl（Task 24）
+  logging_policy jsonb,   -- P8（§8.19.8）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   CHECK ((state = 'blocked') = (cardinality(block_reasons) > 0)),
@@ -357,6 +360,7 @@ CREATE TABLE billing_operations (
   attached_role text CHECK (attached_role IN ('guardrail_pre','guardrail_during','guardrail_post','guardrail_logging',
     'router_classifier','router_embedding','cache_embedding','tool_filter_embedding','compaction','rag_embedding','rag_rerank','rag_vector_search')),
   parent_operation_id uuid,                  -- 逻辑引用，不建外键：父子可能在不同批次归档（Task 12）
+  captured_model text,                       -- P8 D13：租约恢复事件按该模型补价
   charge_policy text NOT NULL CHECK (charge_policy IN ('billable','metered_only')),
   origin text NOT NULL CHECK (origin IN ('user','router_classifier','router_embedding','compaction','shadow_eval','judge',
     'harness','rag_subcall','estimator','probe','system')),
@@ -500,11 +504,181 @@ CREATE TABLE spend_rollups (
 CREATE TABLE event_outbox (
   created_seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, event_id uuid NOT NULL UNIQUE,
   kind text NOT NULL CHECK (kind IN ('usage','usage_failed','budget_alert','key_lifecycle','admin_audit','uncertain_backlog',
-    'failed_tracking_spend','contract_overage','end_user_capacity','ops','license','identity','mcp')),   -- 与 D21 的清单逐项一致（R10）；license、identity 见 P6 D33
+    'failed_tracking_spend','contract_overage','end_user_capacity','ops','license','identity','guardrail_verdict','alert','mcp')),   -- 与 D21 的清单逐项一致（R10）；license、identity 见 P6 D33，guardrail_verdict、alert、mcp 见 P8 Task 1
   org_id uuid, team_id uuid, metadata jsonb NOT NULL, payload_ref uuid, dedup_key text,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE UNIQUE INDEX event_outbox_dedup ON event_outbox (dedup_key) WHERE dedup_key IS NOT NULL;
+
+-- P8 §8.19.3 两段式流水线：排序器（选主）把 event_outbox 搬入有序的 event_log。
+-- seq 在持有 event_log_watermark 单行 FOR UPDATE 的事务内按 high + row_number() 分配，回滚不留号（D3）。
+CREATE TABLE event_log (
+  seq bigint NOT NULL, event_day date NOT NULL, event_id uuid NOT NULL, kind text NOT NULL,
+  org_id uuid, team_id uuid, key_id uuid, metadata jsonb NOT NULL, payload_ref uuid,
+  sequenced_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (event_day, seq)
+) PARTITION BY RANGE (event_day);
+CREATE TABLE event_log_default PARTITION OF event_log DEFAULT;
+CREATE INDEX event_log_seq ON event_log (seq);
+CREATE INDEX event_log_org_seq ON event_log (org_id, seq);
+CREATE TABLE event_log_watermark (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  high bigint NOT NULL CHECK (high >= 0), leader_epoch bigint NOT NULL CHECK (leader_epoch >= 0)
+);
+INSERT INTO event_log_watermark (singleton, high, leader_epoch) VALUES (true, 0, 0);
+-- 持久去重（D12）：唯一约束不能放在按日分区的 event_log 上，独立小表承载；过期行由 EventLogRetention 清理
+CREATE TABLE event_dedup (
+  dedup_key text PRIMARY KEY, first_seq bigint NOT NULL, expires_at timestamptz NOT NULL
+);
+CREATE INDEX event_dedup_expiry ON event_dedup (expires_at);
+-- 正文密文（§8.19.4、§8.19.8）：默认不写；脱敏先于加密，按 team 的 DEK 封存
+CREATE TABLE event_payloads (
+  payload_ref uuid NOT NULL, event_day date NOT NULL, team_id uuid NOT NULL, sealed bytea NOT NULL,
+  redaction_version integer NOT NULL CHECK (redaction_version >= 0), expires_at timestamptz NOT NULL,
+  PRIMARY KEY (event_day, payload_ref)
+) PARTITION BY RANGE (event_day);
+CREATE TABLE event_payloads_default PARTITION OF event_payloads DEFAULT;
+CREATE INDEX event_payloads_ref ON event_payloads (payload_ref);
+CREATE INDEX event_payloads_expiry ON event_payloads (expires_at);
+
+-- 租户出站集成（§8.19.3、§8.19.5）。status 只表达管理员意图，系统状态只在 integration_cursors.state（D22）
+CREATE TABLE integrations (
+  id uuid PRIMARY KEY,
+  scope text NOT NULL CHECK (scope IN ('global','org','team','key')),
+  org_id uuid REFERENCES organizations (id), team_id uuid REFERENCES teams (id), key_id uuid REFERENCES api_keys (id),
+  kind text NOT NULL CHECK (kind <> ''), name text NOT NULL CHECK (name <> ''), config jsonb NOT NULL DEFAULT '{}',
+  credential_id uuid REFERENCES credentials (id), event_kinds text[] NOT NULL DEFAULT '{}',
+  status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused')),
+  suppress_inherited boolean NOT NULL DEFAULT false,
+  content text NOT NULL DEFAULT 'none' CHECK (content IN ('none','redacted','full')),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), created_by text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK ((scope = 'global' AND org_id IS NULL AND team_id IS NULL AND key_id IS NULL)
+      OR (scope = 'org' AND org_id IS NOT NULL AND team_id IS NULL AND key_id IS NULL)
+      OR (scope = 'team' AND org_id IS NOT NULL AND team_id IS NOT NULL AND key_id IS NULL)
+      OR (scope = 'key' AND org_id IS NOT NULL AND team_id IS NOT NULL AND key_id IS NOT NULL)),
+  UNIQUE (org_id, name)
+);
+CREATE UNIQUE INDEX integrations_global_name ON integrations (name) WHERE scope = 'global';
+CREATE TABLE integration_cursors (
+  integration_id uuid PRIMARY KEY REFERENCES integrations (id) ON DELETE CASCADE,
+  cursor_seq bigint NOT NULL DEFAULT 0 CHECK (cursor_seq >= 0),
+  state text NOT NULL DEFAULT 'active' CHECK (state IN ('active','stalled','misconfigured','deferred_unlicensed')),
+  lease_owner uuid, lease_epoch bigint NOT NULL DEFAULT 0, lease_until timestamptz,
+  consecutive_failures integer NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+  next_attempt_at timestamptz NOT NULL DEFAULT now(),
+  breaker_state text NOT NULL DEFAULT 'closed' CHECK (breaker_state IN ('closed','open','half_open')),
+  breaker_window_start timestamptz, breaker_window_total integer NOT NULL DEFAULT 0 CHECK (breaker_window_total >= 0),
+  breaker_window_failed integer NOT NULL DEFAULT 0 CHECK (breaker_window_failed >= 0), last_error text
+);
+CREATE INDEX integration_cursors_claim ON integration_cursors (next_attempt_at) WHERE state IN ('active','deferred_unlicensed');
+-- DLQ 的 event 是元数据副本、无正文（D24），event_log 过期后 replay 仍可重发
+CREATE TABLE integration_dlq (
+  integration_id uuid NOT NULL REFERENCES integrations (id) ON DELETE CASCADE, seq bigint NOT NULL, event_id uuid NOT NULL,
+  event jsonb NOT NULL, reason text NOT NULL, attempts integer NOT NULL CHECK (attempts >= 0),
+  failed_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (integration_id, seq)
+);
+CREATE TABLE integration_gaps (
+  integration_id uuid NOT NULL REFERENCES integrations (id) ON DELETE CASCADE,
+  from_seq bigint NOT NULL, to_seq bigint NOT NULL, reason text NOT NULL CHECK (reason IN ('retention','deferred_evicted')),
+  recorded_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (integration_id, from_seq),
+  CHECK (to_seq >= from_seq)
+);
+CREATE TABLE export_runs (
+  integration_id uuid NOT NULL REFERENCES integrations (id) ON DELETE CASCADE,
+  window_start timestamptz NOT NULL, window_end timestamptz NOT NULL, status text NOT NULL, row_count bigint NOT NULL DEFAULT 0,
+  started_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
+  PRIMARY KEY (integration_id, window_start)
+);
+
+CREATE TABLE plugins (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), kind text NOT NULL, enabled boolean NOT NULL DEFAULT true,
+  position integer NOT NULL, params jsonb NOT NULL DEFAULT '{}', credential_id uuid REFERENCES credentials (id)
+);
+CREATE TABLE plugin_consents (
+  org_id uuid NOT NULL REFERENCES organizations (id),
+  target_kind text NOT NULL CHECK (target_kind IN ('plugin','integration','guardrail')), target_id uuid NOT NULL,
+  data_categories text[] NOT NULL DEFAULT '{}', consented_at timestamptz NOT NULL DEFAULT now(), consented_by text NOT NULL,
+  PRIMARY KEY (org_id, target_kind, target_id)
+);
+
+-- guardrail（§8.20.1）。guardrail_results 与 guardrail_rollups 不存命中原文
+CREATE TABLE guardrail_configs (
+  id uuid PRIMARY KEY, name text NOT NULL CHECK (name <> ''), driver text NOT NULL, group_name text, modes text[] NOT NULL,
+  params jsonb NOT NULL DEFAULT '{}', credential_id uuid REFERENCES credentials (id),
+  default_on boolean NOT NULL DEFAULT false, enforced boolean NOT NULL DEFAULT false, priority integer NOT NULL DEFAULT 0,
+  weight integer NOT NULL DEFAULT 1, run_in_parallel boolean NOT NULL DEFAULT false, scan_raw_request boolean NOT NULL DEFAULT false,
+  stream_policy text, on_unreachable text, on_error text, timeout_ms integer CHECK (timeout_ms > 0),
+  num_retries integer CHECK (num_retries >= 0), price_override jsonb, in_spend boolean NOT NULL DEFAULT false,
+  owner_org uuid REFERENCES organizations (id), submitted_by_team uuid REFERENCES teams (id),
+  status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','pending_review','rejected')),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
+);
+CREATE UNIQUE INDEX guardrail_configs_name ON guardrail_configs (owner_org, name) NULLS NOT DISTINCT;
+CREATE TABLE guardrail_mounts (
+  scope_kind text NOT NULL CHECK (scope_kind IN ('org','team','project','key','model_group','deployment')),
+  scope_id uuid NOT NULL, guardrail_id uuid NOT NULL REFERENCES guardrail_configs (id) ON DELETE CASCADE,
+  PRIMARY KEY (scope_kind, scope_id, guardrail_id)
+);
+CREATE TABLE guardrail_results (
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(), request_id uuid NOT NULL, guardrail_id uuid NOT NULL, mode text NOT NULL,
+  status text NOT NULL CHECK (status IN ('success','flagged','intervened','failed_open','failed_closed','not_run')),
+  duration_ms integer NOT NULL CHECK (duration_ms >= 0), cost numeric NOT NULL DEFAULT 0 CHECK (cost >= 0),
+  org_id uuid NOT NULL, team_id uuid,
+  PRIMARY KEY (created_at, request_id, guardrail_id, mode)
+) PARTITION BY RANGE (created_at);
+CREATE TABLE guardrail_results_default PARTITION OF guardrail_results DEFAULT;
+CREATE INDEX guardrail_results_request ON guardrail_results (request_id);
+CREATE TABLE guardrail_rollups (
+  day date NOT NULL, subject_kind text NOT NULL, subject_id uuid NOT NULL, org_id uuid NOT NULL, team_id uuid NOT NULL,
+  decision text NOT NULL, count bigint NOT NULL DEFAULT 0 CHECK (count >= 0), duration_ms_sum bigint NOT NULL DEFAULT 0,
+  score_sum double precision NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, subject_kind, subject_id, org_id, team_id, decision)
+);
+CREATE TABLE content_filter_lists (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), kind text NOT NULL, name text NOT NULL,
+  content bytea NOT NULL, sha256 text NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$')
+);
+
+-- 告警（§8.22.1、§8.22.3）
+CREATE TABLE alert_channels (
+  id uuid PRIMARY KEY, kind text NOT NULL, owner_org uuid REFERENCES organizations (id), config jsonb NOT NULL DEFAULT '{}',
+  credential_id uuid REFERENCES credentials (id), status text NOT NULL DEFAULT 'active'
+);
+CREATE TABLE alert_routes (
+  id uuid PRIMARY KEY, alert_type text NOT NULL, scope_type text NOT NULL CHECK (scope_type IN ('global','org','team')), scope_id uuid,
+  min_level text NOT NULL, channel_id uuid NOT NULL REFERENCES alert_channels (id) ON DELETE CASCADE, filter_cel text,
+  digest_interval_s integer CHECK (digest_interval_s > 0), enabled boolean NOT NULL DEFAULT true,
+  CHECK ((scope_type = 'global') = (scope_id IS NULL))
+);
+CREATE TABLE alert_state (
+  alert_type text NOT NULL, dedup_key text NOT NULL, first_sent_at timestamptz NOT NULL, last_sent_at timestamptz NOT NULL,
+  count bigint NOT NULL DEFAULT 1 CHECK (count >= 1),
+  PRIMARY KEY (alert_type, dedup_key)
+);
+CREATE TABLE alert_silences (
+  id uuid PRIMARY KEY, matcher jsonb NOT NULL, starts_at timestamptz NOT NULL, ends_at timestamptz NOT NULL,
+  created_by text NOT NULL, reason text,
+  CHECK (ends_at > starts_at)
+);
+CREATE TABLE alert_deliveries (
+  id uuid PRIMARY KEY, alert_type text NOT NULL, dedup_key text NOT NULL, channel_id uuid NOT NULL,
+  recipient_sha256 text CHECK (recipient_sha256 ~ '^[0-9a-f]{64}$'), template text, result text NOT NULL,
+  attempted_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE alert_detector_state (
+  detector text PRIMARY KEY, high_water jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE email_event_settings (
+  org_id uuid REFERENCES organizations (id), event text NOT NULL, enabled boolean NOT NULL DEFAULT true, template text
+);
+CREATE UNIQUE INDEX email_event_settings_key ON email_event_settings (org_id, event) NULLS NOT DISTINCT;
+CREATE TABLE spend_capture_checks (
+  day date NOT NULL, provider text NOT NULL, captured numeric NOT NULL, billed numeric NOT NULL, ratio numeric,
+  PRIMARY KEY (day, provider)
+);
 
 CREATE TABLE idempotency_keys (
   principal_id text NOT NULL, key text NOT NULL CHECK (length(key) BETWEEN 1 AND 255),

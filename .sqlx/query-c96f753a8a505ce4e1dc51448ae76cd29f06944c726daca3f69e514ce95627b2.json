@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "CREATE FUNCTION public.now() RETURNS timestamptz LANGUAGE sql STABLE\n             AS $$ SELECT pg_catalog.now() + interval '10 days' $$",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "c96f753a8a505ce4e1dc51448ae76cd29f06944c726daca3f69e514ce95627b2"
+}

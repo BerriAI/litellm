@@ -43,7 +43,7 @@ use litellm_ports::billing::{self as ledger, BillingRepo, SystemTeam, SystemTeam
 use litellm_ports::clock::Clock;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::health::{
-    FailureSample, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage,
+    CooldownOpened, FailureSample, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage,
 };
 use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::models::DiscoveryRepo;
@@ -1060,7 +1060,10 @@ impl HealthStore for NoProbeRight {
         self.0.snapshot(keys)
     }
 
-    fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>> {
+    fn report<'a>(
+        &'a self,
+        batch: &'a [HealthReport],
+    ) -> BoxFuture<'a, Result<Vec<CooldownOpened>, HealthError>> {
         self.0.report(batch)
     }
 

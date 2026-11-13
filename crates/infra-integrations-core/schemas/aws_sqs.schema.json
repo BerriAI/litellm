@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "aad": {
+      "type": "string"
+    },
+    "encryption_key_ref": {
+      "type": "string"
+    },
+    "endpoint": {
+      "type": "string"
+    },
+    "region": {
+      "type": "string"
+    }
+  },
+  "title": "SqsConfig",
+  "type": "object"
+}

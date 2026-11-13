@@ -486,6 +486,10 @@ fn usage_event() -> UsageEvent {
         session_id: None,
         credential_source: Some(CredentialSource::Deployment),
         event_at: "2026-11-01T00:00:00Z".parse().unwrap(),
+        trace: None,
+        timeline: None,
+        error: None,
+        adjusts_event_id: None,
     }
 }
 

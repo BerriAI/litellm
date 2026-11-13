@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "endpoint": {
+      "type": "string"
+    },
+    "event_kinds": {
+      "items": {
+        "enum": [
+          "usage",
+          "usage_failed"
+        ],
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "headers": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "log_format": {
+      "enum": [
+        "json_array",
+        "ndjson",
+        "single"
+      ],
+      "type": "string"
+    },
+    "signing": {
+      "additionalProperties": false,
+      "properties": {
+        "secret_next_ref": {
+          "type": "string"
+        },
+        "secret_ref": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "template": {
+      "enum": [
+        "sample_callback",
+        "rubrik",
+        "sumologic",
+        "qualifire_eval",
+        "ramp"
+      ],
+      "type": "string"
+    }
+  },
+  "title": "GenericApiConfig",
+  "type": "object"
+}

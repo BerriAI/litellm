@@ -1,8 +1,12 @@
 use litellm_util::redaction::{DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH, SecretRedactor};
 use tracing::Subscriber;
-use tracing_subscriber::{EnvFilter, Registry, fmt::MakeWriter, layer::SubscriberExt, reload};
+use tracing_subscriber::{
+    EnvFilter, Layer, Registry, fmt::MakeWriter, layer::SubscriberExt, reload,
+};
 
+use crate::otlp::{OtlpLayer, OtlpSlot};
 use crate::redact_layer::RedactJsonLayer;
+use crate::sentry::{SentryLayer, SentrySlot};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TelemetryError {
@@ -34,9 +38,21 @@ impl Default for LogConfig {
 #[derive(Clone)]
 pub struct LogHandle {
     filter: reload::Handle<EnvFilter, Registry>,
+    otlp: OtlpSlot,
+    sentry: SentrySlot,
 }
 
 impl LogHandle {
+    /// Where the platform OTLP exporter attaches once its configuration is known.
+    pub fn otlp_slot(&self) -> &OtlpSlot {
+        &self.otlp
+    }
+
+    /// Where the Sentry client attaches once its configuration is known.
+    pub fn sentry_slot(&self) -> &SentrySlot {
+        &self.sentry
+    }
+
     pub fn set_level(&self, directive: &str) -> Result<(), TelemetryError> {
         let filter =
             EnvFilter::try_new(directive).map_err(|e| TelemetryError::Filter(e.to_string()))?;
@@ -58,13 +74,18 @@ where
     let redactor = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH)
         .map_err(|e| TelemetryError::Redactor(e.to_string()))?;
     let (filter_layer, filter_handle) = reload::Layer::new(filter);
+    let otlp = OtlpSlot::default();
+    let sentry = SentrySlot::default();
     let subscriber = Registry::default()
-        .with(filter_layer)
-        .with(RedactJsonLayer { redactor, writer });
+        .with(RedactJsonLayer { redactor, writer }.with_filter(filter_layer))
+        .with(OtlpLayer::new(otlp.clone()).with_filter(OtlpLayer::filter()))
+        .with(SentryLayer::new(sentry.clone()).with_filter(SentryLayer::filter()));
     Ok((
         subscriber,
         LogHandle {
             filter: filter_handle,
+            otlp,
+            sentry,
         },
     ))
 }

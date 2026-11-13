@@ -73,6 +73,7 @@ fn plugin_verdict(status: u16) -> AppError {
         status,
         code: "blocked_by_policy".to_owned(),
         message: "the policy refused this".to_owned(),
+        detail: None,
     })
 }
 
@@ -770,6 +771,12 @@ fn variants_are_enumerated(e: &AppError) {
         | AppError::EdgeRateLimited { .. }
         | AppError::LimiterUnavailable
         | AppError::ShuttingDown
+        | AppError::GuardrailBlocked(_)
+        | AppError::GuardrailPipelineBlocked(_)
+        | AppError::GuardrailUnavailable { .. }
+        | AppError::GuardrailProtocolUnsupported(_)
+        | AppError::GuardrailModificationForbidden
+        | AppError::GuardrailBind(_)
         | AppError::Internal(_) => {}
     }
 }
@@ -1076,6 +1083,7 @@ fn a_plugin_cannot_pose_as_the_gateway_or_flood_the_body() {
             status: 451,
             code: code.to_owned(),
             message: message.to_owned(),
+            detail: None,
         })
     };
     let body_of = |e: AppError| json(&render(&e, ErrorProtocol::OpenAi).2);

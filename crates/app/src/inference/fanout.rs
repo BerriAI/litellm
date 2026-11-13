@@ -19,6 +19,7 @@ use litellm_domain::billing::{CallEnd, Slot};
 use litellm_domain::controls::RequestControls;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::ids::{ModelGroupId, OperationId, RequestId};
+use litellm_domain::usage::event::ErrorClass;
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{OperationKey, SettleItem};
 use litellm_ports::config::DeploymentRow;
@@ -32,7 +33,7 @@ use super::attempt::{AttemptEnd, DriveState, Opened, Prepared, Served, Stop, Suc
 use super::continuity::unwrap_request;
 use super::embeddings::malformed;
 use super::pipeline::{CallPipeline, Frozen, Source, deployment_url, frozen_request, plugin_error};
-use super::settle::{Admitted, failed, settle_with_retries, tokens_of};
+use super::settle::{Admitted, extra_tokens, failed, settle_with_retries, tokens_of};
 use crate::admission::{CallPlan, PlannedOp};
 use crate::auth::Principal;
 use crate::error::AppError;
@@ -271,13 +272,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let mut item =
             crate::billing::settle_item_for_end(admitted.op, end, detail, &pricing.view())
                 .map_err(|_| AppError::Internal("the part cannot be settled"))?;
-        item.meta = self.event_meta(
-            f,
-            deployment,
-            target.group,
-            admitted.key.attempt_index,
-            fallback,
-        );
+        item.meta = self.event_meta(f, deployment, target.group, admitted, fallback);
         Ok(item)
     }
 
@@ -305,9 +300,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             PartEnd::Failed(_) if halted_by_plugin => {
                 self.zero_item(f, routed, *admitted, CallEnd::NoEvidence)
             }
-            PartEnd::Failed(error) => {
-                self.zero_item(f, routed, *admitted, failed(error, &proven_zero))
-            }
+            PartEnd::Failed(error) => self
+                .zero_item(f, routed, *admitted, failed(error, &proven_zero))
+                .map(|mut item| {
+                    item.meta.error = Some(ErrorClass::Upstream(error.class));
+                    item
+                }),
             PartEnd::Skipped => self.zero_item(f, routed, *admitted, CallEnd::NotInvoked),
         });
         std::iter::once(Ok(root_item)).chain(part_items).collect()
@@ -398,6 +396,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             self.svc.admission.abandon(routed.ticket).await;
             return Err(error.into());
         }
+        let dispatched = self.svc.clock.now();
+        let root = Admitted {
+            dispatched: Some(dispatched),
+            ..root
+        };
+        let parts: Vec<Admitted> = parts
+            .into_iter()
+            .map(|part| Admitted {
+                dispatched: Some(dispatched),
+                ..part
+            })
+            .collect();
         let ran = self.call_parts(f, &routed, &ranges, in_flight).await;
         match self.part_items(f, &routed, root, &parts, &ran.ends, ran.plugin_halted) {
             Ok(items) => self.conclude(f, ranges, routed, root, items, ran).await,
@@ -455,6 +465,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         spent.tokens_in = usage.input_uncached.saturating_add(usage.cache_read);
         spent.tokens_out = usage.output_text.saturating_add(usage.output_reasoning);
         spent.cost = cost;
+        spent.extra_tokens = extra_tokens(usage);
     }
 
     /// Settles the attempt on its items and says how it ended.
@@ -721,6 +732,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     request_id,
                     &CancellationToken::new(),
                     ClientHeaders::default(),
+                    None,
+                    None,
                 ),
                 Instant::now(),
                 principal,
@@ -783,6 +796,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             op: op.id,
             key: op.key,
             event_at: op.event_at,
+            dispatched: None,
+            first_token: None,
         };
         let target = f.requested.clone();
         let mut state = DriveState::routing_only(target.group);
@@ -910,6 +925,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> FrozenLine for Line<E, A> 
             op: op.id,
             key: op.key,
             event_at: op.event_at,
+            dispatched: None,
+            first_token: None,
         };
         self.pipeline.end_item(
             &self.frozen,

@@ -3,11 +3,14 @@
 //! Workspace automation tasks (subcommands are added by later tasks).
 
 pub mod bench_outbox;
+pub mod bench_sequencer;
 pub mod bench_upstream;
 pub mod catalog_sync;
 pub mod db;
 pub mod deps;
+pub mod gen_integrations;
 pub mod k6_quantiles;
+pub mod p8_guards;
 pub mod license_keys;
 pub mod replay;
 pub mod repo;
@@ -65,4 +68,7 @@ pub enum XtaskError {
     /// Invalid replay-import or replay-scan input.
     #[error("replay error: {0}")]
     Replay(String),
+    /// An invalid driver manifest.
+    #[error("manifest error: {0}")]
+    Manifest(String),
 }

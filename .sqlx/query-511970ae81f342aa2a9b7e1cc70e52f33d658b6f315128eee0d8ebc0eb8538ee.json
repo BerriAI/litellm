@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM event_log",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "511970ae81f342aa2a9b7e1cc70e52f33d658b6f315128eee0d8ebc0eb8538ee"
+}

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "client_id": {
+      "type": "string"
+    },
+    "endpoint": {
+      "type": "string"
+    },
+    "file_system": {
+      "type": "string"
+    },
+    "prefix": {
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    }
+  },
+  "title": "AzureBlobConfig",
+  "type": "object"
+}

@@ -290,26 +290,32 @@ async fn run(store: &RedisHealthStore, d: DeploymentId, op: Op) {
         probe: Some(probe),
     };
     match op {
-        Op::Trip => store
-            .report(&[failure_report(
-                key(d),
-                1,
-                1,
-                sample(429, FailureClass::RateLimited, false),
-            )])
-            .await
-            .unwrap(),
+        Op::Trip => drop(
+            store
+                .report(&[failure_report(
+                    key(d),
+                    1,
+                    1,
+                    sample(429, FailureClass::RateLimited, false),
+                )])
+                .await
+                .unwrap(),
+        ),
         Op::Grant => drop(store.try_probe(&key(d), PROBE_TTL).await.unwrap()),
-        Op::Succeed => store
-            .report(&[probe_report(ProbeResult::Succeeded)])
-            .await
-            .unwrap(),
-        Op::Fail => store
-            .report(&[probe_report(ProbeResult::Failed {
-                cooldown_ms: COOLDOWN_MS,
-            })])
-            .await
-            .unwrap(),
+        Op::Succeed => drop(
+            store
+                .report(&[probe_report(ProbeResult::Succeeded)])
+                .await
+                .unwrap(),
+        ),
+        Op::Fail => drop(
+            store
+                .report(&[probe_report(ProbeResult::Failed {
+                    cooldown_ms: COOLDOWN_MS,
+                })])
+                .await
+                .unwrap(),
+        ),
         Op::Expire => drop(store.snapshot(&[key(d)]).await.unwrap()),
     }
 }

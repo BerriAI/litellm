@@ -10,7 +10,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 thiserror.workspace = true
 ulid.workspace = true
 url.workspace = true
@@ -34,5 +36,3 @@ litellm-infra-license.workspace = true
 litellm-license-signer.workspace = true
 ed25519-dalek.workspace = true
 jiff.workspace = true
-serde.workspace = true
-toml.workspace = true

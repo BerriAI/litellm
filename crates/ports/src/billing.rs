@@ -27,6 +27,7 @@ use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::responses::Viewer;
 use litellm_domain::usage::detail::UsageDetail;
+use litellm_domain::usage::event::{ErrorClass, Timeline, TraceRef};
 
 use crate::async_jobs::{NewAsyncJob, NewDerivedResource};
 use crate::jobs::{JobError, LeaderLease};
@@ -85,6 +86,8 @@ pub struct OperationSpec {
     pub resource: ResourceRef,
     pub deployment: Option<DeploymentId>,
     pub provider: Option<String>,
+    /// The model a wildcard deployment captured for the call, kept for recovery and price backfill.
+    pub captured_model: Option<String>,
     pub contract: SettlementContract,
     pub charge: ChargePolicy,
     pub bound: UpperBound,
@@ -391,6 +394,15 @@ pub struct EventMeta {
     pub controls_used: Vec<String>,
     pub credential_source: Option<String>,
     pub routing_decision: Option<serde_json::Value>,
+    /// The request's W3C trace context and the instants of the attempt: carried by the event
+    /// metadata only. A recovered or resolved operation has neither.
+    pub trace: Option<TraceRef>,
+    pub timeline: Option<Timeline>,
+    /// Set when the attempt ended without a result: the event is then `usage_failed`.
+    pub error: Option<ErrorClass>,
+    /// The sealed body of the event, written in the settlement transaction and referenced by
+    /// the event's outbox row.
+    pub payload: Option<crate::event_payloads::SealedPayload>,
 }
 
 /// One operation's settlement event with the metered usage and its priced cost.
@@ -838,6 +850,9 @@ pub struct BackfillCandidate {
     /// What earlier adjustments of the event added.
     pub adjusted: Money,
 }
+
+/// The adjustments one `apply_adjustments` transaction takes, each with its outbox row (D29).
+pub const ADJUSTMENT_OUTBOX_BATCH: usize = 1000;
 
 /// One `spend_adjustment` event to write for `adjusts`.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -99,7 +99,7 @@ pub(super) fn overloaded() -> UpstreamError {
     }
 }
 
-async fn frame(body: &mut ClientStream) -> Option<String> {
+pub(super) async fn frame(body: &mut ClientStream) -> Option<String> {
     tokio::time::timeout(Duration::from_secs(20), body.next())
         .await
         .expect("the stream stalled")
@@ -722,6 +722,7 @@ impl Plugin for ChunkGate {
                 status: 451,
                 code: "chunk_blocked".to_owned(),
                 message: "no".to_owned(),
+                detail: None,
             }
         } else {
             PluginOutcome::Continue
@@ -737,6 +738,7 @@ fn gate(requires_full_response: bool) -> PluginBinding {
         mode: PluginMode::Blocking,
         requires_full_response,
         full_buffer_limit: requires_full_response.then_some(1024),
+        during: Default::default(),
     }
 }
 
@@ -1181,6 +1183,7 @@ fn error_endings_follow_the_class_of_the_failure() {
         status: 451,
         code: "blocked".to_owned(),
         message: "never shown".to_owned(),
+        detail: None,
     });
     let shown = payload(Protocol::Chat, &rejected);
     assert_eq!(shown["error"]["code"], "blocked");
@@ -1269,6 +1272,7 @@ impl Plugin for SlowGate {
                 status: 451,
                 code: "during_blocked".to_owned(),
                 message: "no".to_owned(),
+                detail: None,
             })
         })
     }
@@ -1282,6 +1286,7 @@ fn slow_gate() -> PluginBinding {
         mode: PluginMode::Blocking,
         requires_full_response: false,
         full_buffer_limit: None,
+        during: Default::default(),
     }
 }
 

@@ -16,6 +16,7 @@ pub enum RequestState {
     Failed,
     ClientCancelled,
     AbortedByPlugin,
+    BlockedByGuardrail,
 }
 
 impl RequestState {
@@ -30,6 +31,7 @@ impl RequestState {
             Self::Failed => "failed",
             Self::ClientCancelled => "client_cancelled",
             Self::AbortedByPlugin => "aborted_by_plugin",
+            Self::BlockedByGuardrail => "blocked_by_guardrail",
         }
     }
 }
@@ -44,6 +46,7 @@ pub enum RequestEvent {
     Fail,
     ClientCancel,
     PluginAbort,
+    GuardrailBlock,
 }
 
 impl RequestEvent {
@@ -57,6 +60,7 @@ impl RequestEvent {
             Self::Fail => "fail",
             Self::ClientCancel => "client_cancel",
             Self::PluginAbort => "plugin_abort",
+            Self::GuardrailBlock => "guardrail_block",
         }
     }
 }
@@ -80,6 +84,7 @@ pub fn transition(
         (S::Accepted | S::Admitted | S::Dispatched | S::Streaming, E::PluginAbort) => {
             Ok(S::AbortedByPlugin)
         }
+        (S::Accepted | S::Admitted, E::GuardrailBlock) => Ok(S::BlockedByGuardrail),
         _ => Err(InvalidTransition {
             from: from.name(),
             event: event.name(),

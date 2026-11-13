@@ -39,11 +39,14 @@ use crate::support::{LogBuf, bounded};
 
 mod admission_http;
 mod error;
+mod guardrail_errors;
+mod inference;
+mod integrations;
+mod ops;
+mod session_summary;
 mod files_routes;
 mod gemini_routes;
-mod inference;
 mod media_routes;
-mod ops;
 mod passthrough_routes;
 mod passthrough_ws_routes;
 mod realtime_routes;

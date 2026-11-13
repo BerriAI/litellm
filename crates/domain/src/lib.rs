@@ -27,6 +27,7 @@ macro_rules! persisted_names {
 }
 
 pub mod admission;
+pub mod alerting;
 pub mod authz;
 pub mod billing;
 pub mod cache;
@@ -34,9 +35,12 @@ pub mod continuity;
 pub mod controls;
 pub mod cost;
 pub mod credential;
+pub mod detect;
 pub mod error;
+pub mod guardrails;
 pub mod identity;
 pub mod ids;
+pub mod integrations;
 pub mod jobs;
 pub mod keys;
 pub mod license;
@@ -48,6 +52,7 @@ pub mod net;
 pub mod oauth;
 pub mod passthrough;
 pub mod ratelimit;
+pub mod resilience;
 pub mod resource;
 pub mod responses;
 pub mod router;

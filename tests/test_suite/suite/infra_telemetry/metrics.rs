@@ -5,7 +5,8 @@ use litellm_domain::ids::OrgId;
 use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::{
-    Metrics, RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface,
+    Metrics, RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface, TenantDims,
+    TokenDirections,
 };
 use rust_decimal::Decimal;
 use ulid::Ulid;
@@ -16,6 +17,7 @@ fn labels(org: Option<OrgId>) -> RequestLabels {
         model_group: "gpt-4o".to_owned(),
         provider: "openai".to_owned(),
         surface: Surface::Call(Protocol::Chat),
+        tenant: TenantDims::default(),
     }
 }
 
@@ -29,6 +31,7 @@ fn outcome(status_class: StatusClass) -> RequestOutcome {
         tokens_in: 1,
         tokens_out: 2,
         cost: Decimal::ZERO,
+        extra_tokens: Default::default(),
     }
 }
 
@@ -475,4 +478,57 @@ fn status_classes_follow_the_http_status() {
         assert_eq!(class.label(), label);
     }
     assert_eq!(StatusClass::Cancelled.label(), "cancelled");
+}
+
+#[test]
+fn the_extra_token_directions_are_counted_when_present() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    registry.request(
+        &labels(None),
+        &RequestOutcome {
+            extra_tokens: TokenDirections {
+                cache_read: 1,
+                cache_write: 2,
+                reasoning: 3,
+                audio_in: 4,
+                audio_out: 5,
+            },
+            ..outcome(StatusClass::Success)
+        },
+    );
+    let text = registry.render();
+    let series = GLOBAL.replace(r#"org="global","#, "");
+    for (direction, value) in [
+        ("cache_read", 1),
+        ("cache_write", 2),
+        ("reasoning", 3),
+        ("audio_in", 4),
+        ("audio_out", 5),
+    ] {
+        assert!(
+            text.contains(&format!(
+                r#"litellm_tokens_total{{direction="{direction}",{series}}} {value}"#
+            )),
+            "{direction}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_direction_with_no_tokens_has_no_series() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    registry.request(&labels(None), &outcome(StatusClass::Success));
+    let text = registry.render();
+    for direction in [
+        "cache_read",
+        "cache_write",
+        "reasoning",
+        "audio_in",
+        "audio_out",
+    ] {
+        assert!(
+            !text.contains(&format!(r#"direction="{direction}""#)),
+            "{direction}: {text}"
+        );
+    }
 }

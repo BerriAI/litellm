@@ -7,7 +7,9 @@
 use bytes::Bytes;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use litellm_domain::ids::{ApiKeyId, OrgId, TeamId};
+use litellm_domain::guardrails::block::GuardrailBlocked;
+use litellm_domain::guardrails::failure::GuardrailUnavailable;
+use litellm_domain::ids::{ApiKeyId, GuardrailId, OrgId, TeamId};
 
 /// Which pipeline hooks a plugin subscribes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -63,14 +65,31 @@ pub struct ChunkView {
     pub data: Bytes,
 }
 
+/// A fail-closed guardrail that could not give a verdict.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnavailableDetail {
+    pub guardrail: GuardrailId,
+    pub cause: GuardrailUnavailable,
+    pub retry_after: Option<std::time::Duration>,
+}
+
+/// A typed refusal the pipeline turns into its own error instead of a plain plugin rejection.
+/// The payloads are boxed so a rejection stays small inside `AppError`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RejectDetail {
+    GuardrailBlocked(Box<GuardrailBlocked>),
+    GuardrailUnavailable(Box<UnavailableDetail>),
+}
+
 /// What a plugin decided about the call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PluginOutcome {
     Continue,
     Reject {
         status: u16,
         code: String,
         message: String,
+        detail: Option<RejectDetail>,
     },
     /// The plugin changed the view it was given.
     Modify,

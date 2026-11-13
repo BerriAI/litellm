@@ -203,6 +203,7 @@ impl Env {
                     &format!("cred-{n}"),
                     CredentialKind::ApiKey,
                     api_key_json(&format!("sk-{n}")).as_bytes(),
+                    Vec::new(),
                     &k1(),
                 )
                 .await
@@ -1041,6 +1042,7 @@ async fn credential_writes_require_the_active_kek() {
                     "early",
                     CredentialKind::ApiKey,
                     api_key_json("sk-early").as_bytes(),
+                    Vec::new(),
                     &k1(),
                 )
                 .await,
@@ -1065,6 +1067,7 @@ async fn credential_writes_require_the_active_kek() {
                     "late",
                     CredentialKind::ApiKey,
                     api_key_json("sk-late").as_bytes(),
+                    Vec::new(),
                     &k1(),
                 )
                 .await,
@@ -1095,6 +1098,7 @@ async fn credential_writes_require_the_active_kek() {
                 "late",
                 CredentialKind::ApiKey,
                 api_key_json("sk-late").as_bytes(),
+                Vec::new(),
                 &k2(),
             )
             .await

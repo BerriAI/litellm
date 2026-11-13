@@ -122,6 +122,7 @@ fn search_plan(
     unboundable: Option<Unboundable>,
 ) -> CallPlan {
     CallPlan {
+        captured_model: None,
         served_group: group,
         deployment: Some(deployment.id),
         provider: Some(deployment.provider.clone()),

@@ -1,0 +1,238 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT o.id, o.state, o.settlement_contract, o.lease_generation, o.settled_amount,\n                  o.request_id, o.attempt_index, o.part_index, o.slot, o.role, o.attached_role,\n                  o.origin, o.charge_policy, o.parent_operation_id,\n                  p.request_id AS \"parent_request_id?\", o.org_id, o.team_id, o.project_id,\n                  o.key_id, o.user_id, o.end_user_id, o.membership_id, o.tags, o.tag_ids,\n                  o.resource_kind, o.resource_id, o.deployment_id, o.provider,\n                  o.catalog_version_id, o.overrides_revision, o.upper_bound, o.bound_units,\n                  o.event_id, (extract(epoch FROM o.event_at) * 1000000)::bigint AS \"event_at_us!\",\n                  o.session_id,\n                  o.captured_model,\n                  COALESCE(o.lease_until < clock_timestamp(), false) AS \"lease_expired!\"\n             FROM billing_operations o\n             LEFT JOIN billing_operations p ON p.id = o.parent_operation_id\n            WHERE o.id = ANY($1)\n            ORDER BY o.id\n              FOR UPDATE OF o",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "settlement_contract",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "lease_generation",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "settled_amount",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 5,
+        "name": "request_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "attempt_index",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 7,
+        "name": "part_index",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "slot",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 9,
+        "name": "role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "attached_role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 11,
+        "name": "origin",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 12,
+        "name": "charge_policy",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 13,
+        "name": "parent_operation_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 14,
+        "name": "parent_request_id?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 15,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 16,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 17,
+        "name": "project_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 18,
+        "name": "key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 19,
+        "name": "user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 20,
+        "name": "end_user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 21,
+        "name": "membership_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 22,
+        "name": "tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 23,
+        "name": "tag_ids",
+        "type_info": "UuidArray"
+      },
+      {
+        "ordinal": 24,
+        "name": "resource_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 25,
+        "name": "resource_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 26,
+        "name": "deployment_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 27,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 28,
+        "name": "catalog_version_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 29,
+        "name": "overrides_revision",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 30,
+        "name": "upper_bound",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 31,
+        "name": "bound_units",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 32,
+        "name": "event_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 33,
+        "name": "event_at_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 34,
+        "name": "session_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 35,
+        "name": "captured_model",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 36,
+        "name": "lease_expired!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "3d4cf682cf12b7077dfaeb9586a0a6c723b61d76be91cdf3a097c18ee4301bb4"
+}

@@ -6,18 +6,24 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use litellm_domain::billing::ChargePolicy;
+use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementBasis, Slot, UsageOrigin};
 use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::{CatalogVersionId, EventId};
+use litellm_domain::ids::{
+    ApiKeyId, CatalogVersionId, EndUserId, EventId, OperationId, OrgId, ProjectId, RequestId,
+    TeamId, UserId,
+};
 use litellm_domain::money::Money;
+use litellm_domain::resource::{ResourceKind, ResourceRef};
 use litellm_domain::usage::detail::UsageDetail;
+use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
 use litellm_ports::billing::{
-    AdjustmentItem, AppliedAdjustments, BackfillCandidate, EventCursor, LatestOverrides,
-    PricingError, PricingRepo,
+    ADJUSTMENT_OUTBOX_BATCH, AdjustmentItem, AppliedAdjustments, BackfillCandidate, EventCursor,
+    LatestOverrides, PricingError, PricingRepo,
 };
 use litellm_ports::jobs::{JobError, LeaderLease};
 use rust_decimal::Decimal;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -57,14 +63,17 @@ async fn fenced(conn: &mut PgConnection, lease: &LeaderLease) -> Result<(), Pric
     })
 }
 
-/// The model a wildcard deployment captured, when the event records it as `captured_model`, and
-/// the detail without it.
-fn split_captured(mut detail: Value) -> Result<(UsageDetail, Option<String>), PricingError> {
-    let captured = detail
-        .as_object_mut()
-        .and_then(|fields| fields.remove("captured_model"))
-        .and_then(|model| model.as_str().map(str::to_owned));
-    let detail = serde_json::from_value(detail).map_err(persistence)?;
+/// The detail of an event and the model a wildcard deployment captured for it, when the event
+/// records one.
+fn captured_of(detail: Value) -> Result<(UsageDetail, Option<String>), PricingError> {
+    let detail: UsageDetail = serde_json::from_value(detail).map_err(persistence)?;
+    let captured = match &detail {
+        UsageDetail::Llm { captured_model, .. } => captured_model.clone(),
+        UsageDetail::Service { .. }
+        | UsageDetail::Tool { .. }
+        | UsageDetail::Storage { .. }
+        | UsageDetail::Operation { .. } => None,
+    };
     Ok((detail, captured))
 }
 
@@ -133,7 +142,7 @@ impl PricingRepo for PgPricingRepo {
             .map(|r| {
                 let breakdown: CostBreakdown =
                     serde_json::from_value(r.cost_breakdown).map_err(persistence)?;
-                let (detail, captured_model) = split_captured(r.detail)?;
+                let (detail, captured_model) = captured_of(r.detail)?;
                 Ok(BackfillCandidate {
                     at: EventCursor {
                         event_at: ts_from_micros(r.event_at_us).map_err(persistence)?,
@@ -192,8 +201,14 @@ impl PricingRepo for PgPricingRepo {
     }
 }
 
-/// Checks that the batch names each adjusted event once and adds a positive amount.
+/// Checks that the batch fits one transaction, names each adjusted event once and adds a positive
+/// amount.
 fn validate(items: &[AdjustmentItem]) -> Result<(), PricingError> {
+    if items.len() > ADJUSTMENT_OUTBOX_BATCH {
+        return Err(PricingError::InvalidBatch(
+            "a batch exceeds the adjustments one transaction takes",
+        ));
+    }
     let mut adjusted = HashSet::new();
     for item in items {
         if !adjusted.insert(item.adjusts) {
@@ -208,11 +223,156 @@ fn validate(items: &[AdjustmentItem]) -> Result<(), PricingError> {
     Ok(())
 }
 
-/// The facts of an adjusted event the books follow.
+/// The facts of an adjusted event the books follow, and the usage event it exported.
 struct Source {
     operation: Uuid,
     billable: bool,
     keys: Vec<RollupKey>,
+    event: UsageEvent,
+}
+
+struct SourceRow {
+    event_id: Uuid,
+    operation_id: Uuid,
+    request_id: Uuid,
+    attempt_index: i32,
+    part_index: i64,
+    slot: i32,
+    role: String,
+    attached_role: Option<String>,
+    origin: String,
+    parent_operation_id: Option<Uuid>,
+    parent_request_id: Option<Uuid>,
+    user_id: Option<Uuid>,
+    tags: Vec<String>,
+    charge_policy: String,
+    resource_kind: String,
+    resource_id: Uuid,
+    provider: Option<String>,
+    settlement_basis: Option<String>,
+    status: String,
+    catalog_version_id: Uuid,
+    overrides_revision: i64,
+    cost: Decimal,
+    price_missing: bool,
+    detail: Value,
+    event_at_us: i64,
+    team_id: Uuid,
+    org_id: Uuid,
+    key_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    membership_id: Option<Uuid>,
+    end_user_id: Option<Uuid>,
+    tag_ids: Vec<Uuid>,
+    session_id: Option<String>,
+}
+
+fn unreadable(column: &'static str, value: &str) -> PricingError {
+    persistence(DbError::Unreadable {
+        column,
+        value: value.to_owned(),
+    })
+}
+
+fn from_name<T: DeserializeOwned>(value: &str, column: &'static str) -> Result<T, PricingError> {
+    serde_json::from_value(Value::String(value.to_owned())).map_err(|_| unreadable(column, value))
+}
+
+fn narrow<T: TryFrom<i64>>(value: i64, what: &'static str) -> Result<T, PricingError> {
+    T::try_from(value).map_err(|_| out_of_range(what))
+}
+
+/// The books' view of the adjusted event and the usage event it exported (cost and revision as
+/// the original settled them).
+fn source_of(r: SourceRow) -> Result<(Uuid, Source), PricingError> {
+    let charge = if r.charge_policy == ChargePolicy::Billable.name() {
+        ChargePolicy::Billable
+    } else if r.charge_policy == ChargePolicy::MeteredOnly.name() {
+        ChargePolicy::MeteredOnly
+    } else {
+        return Err(unreadable("spend_events.charge_policy", &r.charge_policy));
+    };
+    let event_at = ts_from_micros(r.event_at_us).map_err(persistence)?;
+    let keys = rollup_keys(&RollupSource {
+        team: r.team_id,
+        org: r.org_id,
+        key: r.key_id,
+        project: r.project_id,
+        membership: r.membership_id,
+        end_user: r.end_user_id,
+        tags: &r.tag_ids,
+        resource_kind: &r.resource_kind,
+        resource_id: r.resource_id,
+        provider: r.provider.as_deref(),
+        event_at,
+    });
+    let kind: ResourceKind = r
+        .resource_kind
+        .parse()
+        .map_err(|_| unreadable("spend_events.resource_kind", &r.resource_kind))?;
+    let origin: UsageOrigin = from_name(&r.origin, "spend_events.origin")?;
+    let role = OperationRole::from_parts(&r.role, r.attached_role.as_deref())
+        .map_err(|_| unreadable("spend_events.role", &r.role))?;
+    let settlement_basis: Option<SettlementBasis> = r
+        .settlement_basis
+        .as_deref()
+        .map(|basis| {
+            basis
+                .parse()
+                .map_err(|_| unreadable("spend_events.settlement_basis", basis))
+        })
+        .transpose()?;
+    let status: UsageEventStatus = from_name(&r.status, "spend_events.status")?;
+    let event = UsageEvent {
+        event_id: EventId::new(from_uuid(r.event_id)),
+        operation_id: OperationId::new(from_uuid(r.operation_id)),
+        request_id: RequestId::from_ulid(from_uuid(r.request_id)),
+        attempt_index: narrow(i64::from(r.attempt_index), "attempt_index")?,
+        part_index: narrow(r.part_index, "part_index")?,
+        slot: Slot(narrow(i64::from(r.slot), "slot")?),
+        role,
+        origin,
+        parent_operation_id: r
+            .parent_operation_id
+            .map(|id| OperationId::new(from_uuid(id))),
+        parent_request_id: r
+            .parent_request_id
+            .map(|id| RequestId::from_ulid(from_uuid(id))),
+        org: OrgId::new(from_uuid(r.org_id)),
+        team: TeamId::new(from_uuid(r.team_id)),
+        project: r.project_id.map(|id| ProjectId::new(from_uuid(id))),
+        key: r.key_id.map(|id| ApiKeyId::new(from_uuid(id))),
+        user: r.user_id.map(|id| UserId::new(from_uuid(id))),
+        end_user: r.end_user_id.map(|id| EndUserId::new(from_uuid(id))),
+        tags: r.tags,
+        resource: ResourceRef::from_parts(kind, from_uuid(r.resource_id)),
+        charge,
+        settlement_basis,
+        price_version: PriceVersion {
+            catalog: CatalogVersionId::new(from_uuid(r.catalog_version_id)),
+            overrides: OverridesRevision(narrow(r.overrides_revision, "overrides_revision")?),
+        },
+        cost: Money::new(r.cost),
+        price_missing: r.price_missing,
+        status,
+        detail: serde_json::from_value(r.detail).map_err(persistence)?,
+        session_id: r.session_id,
+        credential_source: None,
+        event_at,
+        trace: None,
+        timeline: None,
+        error: None,
+        adjusts_event_id: None,
+    };
+    Ok((
+        r.event_id,
+        Source {
+            operation: r.operation_id,
+            billable: charge == ChargePolicy::Billable,
+            keys,
+            event,
+        },
+    ))
 }
 
 /// `fence`, the idempotency keys, the adjusted events' sources, the account locks in id order,
@@ -241,6 +401,7 @@ async fn apply(
     let sources = sources(tx, &kept).await?;
     let accounts = lock_accounts(tx, &kept, &sources).await?;
     write(tx, revision, &kept, &sources, &accounts).await?;
+    write_outbox(tx, revision, &kept, &sources).await?;
     Ok(AppliedAdjustments {
         applied,
         already_applied,
@@ -280,11 +441,16 @@ async fn sources(
 ) -> Result<HashMap<Uuid, Source>, PricingError> {
     let at: Vec<i64> = kept.iter().map(|i| ts_to_micros(i.event_at)).collect();
     let ids: Vec<Uuid> = kept.iter().map(|i| to_uuid(i.adjusts.ulid())).collect();
-    let rows = sqlx::query!(
-        r#"SELECT s.event_id, s.operation_id, s.charge_policy, s.resource_kind, s.resource_id,
-                  s.provider, (extract(epoch FROM s.event_at) * 1000000)::bigint AS "event_at_us!",
+    let rows = sqlx::query_as!(
+        SourceRow,
+        r#"SELECT s.event_id, s.operation_id, s.request_id, s.attempt_index, s.part_index, s.slot,
+                  s.role, s.attached_role, s.origin, s.parent_operation_id, s.parent_request_id,
+                  s.user_id, s.tags, s.charge_policy, s.resource_kind, s.resource_id, s.provider,
+                  s.settlement_basis, s.status, s.catalog_version_id, s.overrides_revision,
+                  s.cost, s.price_missing, s.detail,
+                  (extract(epoch FROM s.event_at) * 1000000)::bigint AS "event_at_us!",
                   o.team_id, o.org_id, o.key_id, o.project_id, o.membership_id, o.end_user_id,
-                  o.tag_ids
+                  o.tag_ids, o.session_id
              FROM unnest($1::bigint[], $2::uuid[]) AS k(event_at_us, event_id)
              JOIN spend_events s
                ON s.event_at = timestamptz 'epoch' + k.event_at_us * interval '1 microsecond'
@@ -302,41 +468,7 @@ async fn sources(
             "an adjusted event or its operation no longer exists",
         ));
     }
-    rows.into_iter()
-        .map(|r| {
-            let billable = if r.charge_policy == ChargePolicy::Billable.name() {
-                true
-            } else if r.charge_policy == ChargePolicy::MeteredOnly.name() {
-                false
-            } else {
-                return Err(persistence(DbError::Unreadable {
-                    column: "spend_events.charge_policy",
-                    value: r.charge_policy,
-                }));
-            };
-            let keys = rollup_keys(&RollupSource {
-                team: r.team_id,
-                org: r.org_id,
-                key: r.key_id,
-                project: r.project_id,
-                membership: r.membership_id,
-                end_user: r.end_user_id,
-                tags: &r.tag_ids,
-                resource_kind: &r.resource_kind,
-                resource_id: r.resource_id,
-                provider: r.provider.as_deref(),
-                event_at: ts_from_micros(r.event_at_us).map_err(persistence)?,
-            });
-            Ok((
-                r.event_id,
-                Source {
-                    operation: r.operation_id,
-                    billable,
-                    keys,
-                },
-            ))
-        })
-        .collect()
+    rows.into_iter().map(source_of).collect()
 }
 
 fn add(a: Decimal, b: Decimal) -> Result<Decimal, PricingError> {
@@ -525,6 +657,74 @@ async fn write(
     } else {
         Err(persistence(format!(
             "adjustments wrote {wrote:?} account, event and rollup rows, expected {expected:?}"
+        )))
+    }
+}
+
+/// One `event_outbox(kind = usage)` row per adjustment in the transaction of the adjustment: the
+/// metadata is the adjusted event's usage event with the adjustment's id, amount and revision,
+/// and the dedup key makes a rerun of the same `(event, revision)` write nothing.
+async fn write_outbox(
+    tx: &mut PgConnection,
+    revision: i64,
+    kept: &[&AdjustmentItem],
+    sources: &HashMap<Uuid, Source>,
+) -> Result<(), PricingError> {
+    let overrides = OverridesRevision(narrow(revision, "overrides_revision")?);
+    let mut event_ids = Vec::with_capacity(kept.len());
+    let mut orgs = Vec::with_capacity(kept.len());
+    let mut teams = Vec::with_capacity(kept.len());
+    let mut metadata = Vec::with_capacity(kept.len());
+    let mut dedup = Vec::with_capacity(kept.len());
+    for item in kept {
+        let source =
+            sources
+                .get(&to_uuid(item.adjusts.ulid()))
+                .ok_or(PricingError::InvalidBatch(
+                    "an adjusted event has no source",
+                ))?;
+        let event = UsageEvent {
+            event_id: item.event_id,
+            cost: item.amount,
+            price_missing: !item.breakdown.is_complete(),
+            price_version: PriceVersion {
+                catalog: source.event.price_version.catalog,
+                overrides,
+            },
+            adjusts_event_id: Some(item.adjusts),
+            ..source.event.clone()
+        };
+        event_ids.push(to_uuid(item.event_id.ulid()));
+        orgs.push(to_uuid(event.org.ulid()));
+        teams.push(to_uuid(event.team.ulid()));
+        metadata.push(serde_json::to_value(&event).map_err(persistence)?);
+        dedup.push(format!("usage_adjustment:{}:{}", item.adjusts, overrides.0));
+    }
+    let written = sqlx::query_scalar!(
+        r#"WITH ob AS (
+             INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata, dedup_key)
+             SELECT e.event_id, 'usage', e.org_id, e.team_id, e.metadata, e.dedup_key
+               FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::jsonb[], $5::text[])
+                    WITH ORDINALITY AS e(event_id, org_id, team_id, metadata, dedup_key, ord)
+              ORDER BY e.ord
+             ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
+             RETURNING 1 AS one)
+           SELECT count(*) AS "written!" FROM ob"#,
+        &event_ids,
+        &orgs,
+        &teams,
+        &metadata,
+        &dedup
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(persistence)?;
+    if usize::try_from(written).unwrap_or(usize::MAX) == kept.len() {
+        Ok(())
+    } else {
+        Err(persistence(format!(
+            "adjustments wrote {written} outbox rows, expected {}",
+            kept.len()
         )))
     }
 }

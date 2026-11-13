@@ -128,4 +128,5 @@ pub enum TargetRef {
     SearchTool(SearchToolId),
     VectorStore(VectorStoreId),
     Passthrough(PassthroughEndpointId),
+    Guardrail(GuardrailId),
 }

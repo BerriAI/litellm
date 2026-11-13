@@ -151,6 +151,7 @@ fn batch(fx: &ProbeFixture) -> Result<AdmissionBatch, SupportError> {
             resource: ResourceRef::ModelGroup(ModelGroupId::new(ulid(&fx.group)?)),
             deployment: Some(DeploymentId::new(ulid(&fx.deployment)?)),
             provider: Some("openai".to_owned()),
+            captured_model: None,
             contract: SettlementContract::Metered,
             charge: ChargePolicy::Billable,
             bound: UpperBound {

@@ -50,10 +50,11 @@ use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::error::PoolError;
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_ports::billing::{
-    AdmissionBatch, Attribution, BillingRepo, BudgetScope, OperationKey, OperationSpec,
+    AdmissionBatch, Attribution, BillingRepo, BudgetScope, EventMeta, OperationKey, OperationSpec,
     PeriodAnchor, SettleItem, SettlementBatch,
 };
 use litellm_ports::catalog::{CatalogStore, DocKind};
+use litellm_ports::event_payloads::{PayloadRef, SealedPayload};
 use litellm_test_suite::tenant::{FixtureOrg, FixtureTeam, TenantFixture};
 use litellm_test_suite::workspace_root;
 use litellm_util::secret::SecretValue;
@@ -136,6 +137,8 @@ const ENVELOPE: Calibration = Calibration {
 };
 /// Sentinel of the shared phase index outside the measured phases.
 const NOT_MEASURING: usize = usize::MAX;
+/// Size of the sealed event body of `--content redacted`.
+const SEALED_BODY_BYTES: usize = 4096;
 
 #[derive(Debug, thiserror::Error)]
 enum BenchError {
@@ -231,6 +234,10 @@ struct Cli {
     /// 5 s at 20 req/s, no warm-up, one run; always `non_conforming`.
     #[arg(long)]
     smoke: bool,
+    /// Event body tier of every settlement: `none`, or `redacted` (a sealed 4 KiB body is written in
+    /// the settlement transaction, plan D28).
+    #[arg(long, value_enum, default_value_t = ContentTier::None)]
+    content: ContentTier,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -395,6 +402,22 @@ impl Attestation {
     }
 }
 
+/// Whether the settlements carry a sealed event body (`--content`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ContentTier {
+    None,
+    Redacted,
+}
+
+impl ContentTier {
+    fn name(self) -> &'static str {
+        match self {
+            ContentTier::None => "none",
+            ContentTier::Redacted => "redacted",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Smoke,
@@ -416,6 +439,7 @@ impl Mode {
 #[derive(Debug, Clone)]
 struct Settings {
     mode: Mode,
+    content: ContentTier,
     instances: usize,
     pool_admission: u32,
     background_per_instance: u32,
@@ -440,6 +464,7 @@ impl Settings {
         let smoke = mode == Mode::Smoke;
         Ok(Settings {
             mode,
+            content: cli.content,
             instances: usize::try_from(cli.instances)
                 .map_err(|_| BenchError::Config("--instances is too large".to_owned()))?,
             pool_admission: cli.pool_admission,
@@ -558,10 +583,11 @@ struct Dataset {
     price: PriceVersion,
     /// Cumulative Zipf (s = 1.0) weights of `orgs[1..]` by rank.
     zipf: Vec<f64>,
+    content: ContentTier,
 }
 
 impl Dataset {
-    fn generate(price: PriceVersion) -> Dataset {
+    fn generate(price: PriceVersion, content: ContentTier) -> Dataset {
         let mut key_index = 0usize;
         let orgs = (0..ORGS)
             .map(|_| Org {
@@ -602,6 +628,7 @@ impl Dataset {
             groups,
             price,
             zipf,
+            content,
         }
     }
 
@@ -790,6 +817,7 @@ fn admission(data: &Dataset, p: &Plan) -> Result<AdmissionBatch, String> {
             resource: ResourceRef::ModelGroup(*group),
             deployment: None,
             provider: Some("openai".to_owned()),
+            captured_model: None,
             contract: SettlementContract::Metered,
             charge: ChargePolicy::Billable,
             bound: UpperBound {
@@ -798,6 +826,24 @@ fn admission(data: &Dataset, p: &Plan) -> Result<AdmissionBatch, String> {
                 price_version: data.price,
             },
         }],
+    })
+}
+
+/// The sealed body of `--content redacted`: opaque bytes of the size of a typical redacted
+/// conversation, which the ledger stores without opening.
+fn sealed_body(data: &Dataset, p: &Plan) -> Option<SealedPayload> {
+    if data.content == ContentTier::None {
+        return None;
+    }
+    let team = data.orgs.get(p.org)?.teams.get(p.team)?;
+    Some(SealedPayload {
+        payload_ref: PayloadRef::new(Ulid::new()),
+        team: TeamId::new(team.id),
+        sealed: vec![0x5a; SEALED_BODY_BYTES],
+        redaction_version: 1,
+        expires_at: jiff::Timestamp::now()
+            .checked_add(jiff::SignedDuration::from_hours(7 * 24))
+            .ok()?,
     })
 }
 
@@ -831,7 +877,10 @@ fn settlement(data: &Dataset, p: &Plan, op: OperationId) -> Result<SettleItem, S
             price_version: data.price,
         },
         evidence: None,
-        meta: Default::default(),
+        meta: EventMeta {
+            payload: sealed_body(data, p),
+            ..EventMeta::default()
+        },
         free_quota: None,
     })
 }
@@ -1536,6 +1585,7 @@ struct Config {
     background_rate_per_instance: u32,
     warmup_s: f64,
     window_s: f64,
+    content: &'static str,
     runs: u32,
     in_flight_cap: usize,
 }
@@ -1577,7 +1627,7 @@ impl Bench {
     async fn run(&self, run: u32) -> Result<RunReport, BenchError> {
         rebuild_database(&self.cli.direct_url).await?;
         let price = activate_catalog(&self.cli.direct_url).await?;
-        let data = Arc::new(Dataset::generate(price));
+        let data = Arc::new(Dataset::generate(price, self.settings.content));
         let direct = direct_pool(&self.cli.direct_url).await?;
         seed_tenants(&direct, &data).await?;
         let instances = open_instances(&self.cli.pg_url, &self.settings).await?;
@@ -1784,6 +1834,7 @@ impl Bench {
                     Mode::Step => "step".to_owned(),
                 },
                 background_rate_per_instance: s.background_per_instance,
+                content: s.content.name(),
                 warmup_s: s.warmup.as_secs_f64(),
                 window_s: s.window.as_secs_f64(),
                 runs: s.runs,

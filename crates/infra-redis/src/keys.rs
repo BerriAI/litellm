@@ -32,6 +32,11 @@ impl KeySpace {
     pub fn cache(&self, team: &str, digest_hex: &str) -> String {
         self.scoped("cache", "team", team, &[digest_hex])
     }
+
+    /// `{prefix}sess_sum:{team:<team>}:<digest_hex>`; the session summaries of one team share a slot.
+    pub fn session_summary(&self, team: &str, digest_hex: &str) -> String {
+        self.scoped("sess_sum", "team", team, &[digest_hex])
+    }
 }
 
 /// The hash tag of `key` by the Redis rule: the text between the first `{` and the first `}`

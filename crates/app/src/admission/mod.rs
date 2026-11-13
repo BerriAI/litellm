@@ -202,6 +202,9 @@ pub struct CallPlan {
     pub served_group: ModelGroupId,
     pub deployment: Option<DeploymentId>,
     pub provider: Option<String>,
+    /// The model a wildcard deployment captured for the call; recorded on the operations of the
+    /// served group so that recovery and price backfill can resolve the model.
+    pub captured_model: Option<String>,
     /// The request's tags as sent (`&tag`, `!tag` forms included); admission applies the tag
     /// rules (§6.1) against the key's and team's `allowed_tags` and adds their default tags.
     pub tags: Vec<String>,
@@ -1758,6 +1761,7 @@ fn spec(op: &PlannedOp, plan: &CallPlan) -> OperationSpec {
         resource: op.resource,
         deployment: plan.deployment.filter(|_| served),
         provider: plan.provider.clone().filter(|_| served),
+        captured_model: plan.captured_model.clone().filter(|_| served),
         contract: op.contract,
         charge: op.charge,
         bound: op.bound.clone(),

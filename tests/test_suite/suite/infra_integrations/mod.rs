@@ -1,0 +1,17 @@
+mod aws_sinks;
+mod config_schema;
+mod egress;
+mod finops_exports;
+mod focus;
+mod fake_destination;
+mod gcp_azure;
+mod log_sinks;
+mod generic_api;
+mod otlp;
+mod otlp_presets;
+mod otlp_synth;
+mod rest_a;
+mod rest_b;
+mod rest_c;
+mod rest_support;
+mod usage_billing;

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT litellm_drop_partitions_before($1::text::regclass,\n                    (date_trunc('day', now() AT TIME ZONE 'UTC') + interval '2 days') AT TIME ZONE 'UTC')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "litellm_drop_partitions_before",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5e568188625fc6cdaee4bf32dd907b340343da15992b44427eba004e51b420c0"
+}

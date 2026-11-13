@@ -272,6 +272,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - Consumes：Task 4 的 `detect::secrets`（Step 3 之前先合入 Task 4，或本任务只声明 `Redaction` 规则枚举、Task 16 接线检测器）。
 - Produces：`LoggingPolicy { content: ContentMode, redaction: Vec<RedactionRule>, max_content_bytes: u32, retention_days: u16, exclude_fields: Vec<String>, redact_identity: bool, header_allowlist: Vec<String>, allow_request_override: bool }`，`Default` 即设计 §8.19.8 默认列（`content = None`、secret 检测开启、64 KiB、7 天、`allow_request_override = false`）；`ContentMode { None, Redacted, Full }` 全序（`None` 最严）；`RedactionRule { Secrets, Pii { entities: Vec<String> }, Cel { expr: String } }`；`fn merge(parent: &LoggingPolicy, child: &LoggingPolicy) -> LoggingPolicy`（org、team、key 逐层取更严者：内容模式取较小，`max_content_bytes` 与 `retention_days` 取较小，`exclude_fields`、`header_allowlist` 的求交或求并按"更严"定义，`redact_identity` 或运算，`allow_request_override` 与运算，规则列表并集）；`fn effective_content(policy: &LoggingPolicy, destination: Option<ContentMode>, request: Option<RequestOverride>) -> ContentMode`（目的地只能更严，请求覆盖仅当 `allow_request_override` 为真才生效且只能放宽到策略允许的上限）；`fn validate(p: &LoggingPolicy) -> Result<(), PolicyError>`（`retention_days` 为 0 到 3650，`max_content_bytes` 为 0 到 4 MiB，CEL 规则在 Task 6 的静态估算内）。
 
+- **实现期裁定 E-T3-1（控制方，2026-11-06，已回写设计 §8.19.8 `allow_request_override` 行）**：设计未给请求覆盖的上限。裁定请求只能放宽，且放宽后的内容模式不越过 `Redacted`，除非策略本身已更宽松，实现为 `REQUEST_OVERRIDE_CEILING`（`policy.content.max(r.content.min(CEILING))`）。判据：关闭脱敏的请求头由调用方控制，不应能单方面把正文升到 `Full`。代价：需要 `Full` 的调用方只能由 org 或 team 的策略开启。
 - [ ] **Step 1: 写失败测试**：`policy::default_is_content_none_with_secret_detection`、`policy::merge_picks_the_stricter_of_every_field`（表驱动，含 content、字节上限、保留天数、身份剔除）、`policy::destination_can_only_tighten`、`policy::request_override_ignored_unless_allowed`、`policy::request_override_cannot_exceed_policy_ceiling`、`policy::validation_rejects_out_of_range_retention_and_bytes`、`policy::header_allowlist_never_contains_authorization_class_headers`（`authorization`、`cookie`、`x-api-key`、`proxy-authorization` 即使被写入白名单也被 `validate` 拒绝）。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 实现。**
@@ -342,6 +343,14 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite domain::alerting`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(domain): alert types, dedup rules, route selection and detector rules`。
+
+**实现期裁定汇总（Task 5 至 7，控制方，2026-11-06）**
+
+- **E-T5-1**：`fold_failure` 返回 `(Result<Verdict, GuardrailUnavailable>, GuardrailStatus)`，不是计划写的 `(Verdict, Status)`，因为设计要求 `fail_closed` 对外为 503，`Verdict` 表达不了。`OversizeOutcome` 新增 `Skipped`，`CelRejection` 新增 `DynamicSchema`，`ScanScope.max_input_chars` 默认 `None`（设计没有通用默认）。Task 38 至 46 按此签名消费。
+- **E-T6-1**：CEL 代价模型偏保守，默认限额下两层各 1000 元素的推导式会超过 10^7。`max_cost` 的默认值与每个驱动的上限由 Task 45 在拿到真实规则样本后校准，不在 domain 里放宽估算。依赖 `cel-parser 0.10.1`，纯 Rust，`xtask deps` 已通过。
+- **E-T7-1**：`may_route(actor, r)` 不再接收独立的告警类型，授权只由路由自身推出，组织管理员的 `Any` 路由返回 `WildcardNotAllowed`。去重键的自由文本分量一律长度前缀。
+- **E-T7-2**：计划未写而由实现者定下的 16 个运维类告警与 `failed_tracking_spend` 的类别、默认级别、去重窗口，以及组织管理员可路由的类型集合，视为已采纳，合入前回写设计 §8.22.1 与对照表。`outbox_dedup_window` 另处理 kind `alert`（设计 §8.22.1），预算告警窗口为日 1 天、周 8 天、月或累计 32 天，缺失或未知周期 1 天。
+- **E-T7-3**：`matches`、`select`、`silenced` 增加 `filter_ok: &dyn Fn(&str) -> bool`（CEL 结果由调用方提供），`take` 接 `&TokenBucket`，`projected_limit_exceeded` 接 `period_start: Date`。Task 62、62b 按此消费。
 
 ### Task 8: 端口（§8.19.6、§8.20.1、§8.22.3、D1、D4）
 
@@ -933,6 +942,23 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite app::guardrails::view`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): per-protocol views that extract and write back inspected positions`。
 
+**实现期裁定汇总（Task 38，控制方，2026-11-06）**
+
+- **E-T38-1**：`GuardrailView::extract` 增加第四个参数 `model: ModelGroupId`，因为 `GuardrailInput.model` 必填（设计 §8.20.1），而请求体不携带已解析的 model group。Task 39 至 46 按四参数签名消费。
+- **E-T38-2**：`TextPath` 是指向请求体的 JSON Pointer。装着 JSON 的字符串（chat `function.arguments`、Responses `function_call.arguments`）写成 `<pointer>#<解析后值内的 pointer>`，键里的 `#` 写成 `~2`，写回时只重新序列化那个字符串。
+- **E-T38-3**：`extract` 不截断。`max_input_chars` 由 domain 的 `apply_oversize` 对已提取的输入按 `on_oversize` 处理（Task 5 语义），由 Task 40 运行器调用。
+- **E-T38-4**：`latest_role_message_only` 按位置保留最后一条消息的全部片段（含 Anthropic 同一条 user 消息里的 text 块与 `tool_result` 块）。`only_scan_new_messages` 保留最后一条 assistant 消息之后的消息。历史与角色类范围标志只作用于请求，从不收窄响应（否则 `n>1` 的 choices 或 `scan_only_tool_results` 会藏起输出）。
+- **E-T38-5**：`apply` 原子化（在克隆上暂存，成功才替换请求体）。失效位置（缺失或非字符串）返回 `EditError::UnknownPosition`。
+- **E-T38-6**：Gemini 在线上同时接受 camelCase 与 snake_case（protocol crate 别名），视图两种拼写都读，否则 snake_case 请求体会绕过检查。
+- **E-T38-7**：不支持的协议：`view_for` 对 Interactions 与 A2a 返回 `None`，`require_view` 返回 `GuardrailProtocolUnsupported`（`STATUS = 400`，`CODE = "guardrail_protocol_unsupported"`），映射为 HTTP 错误在 Task 42。
+- **E-T38-8**：chunk 帧是 SSE（`data:` 行，`event:` 等其他行原样保留，CRLF 保留）或单个裸 JSON 对象。含多个带文本的 choice 或 candidate part 的 chunk 以第一个槽位的 index 返回拼接文本，`rewrite_chunk` 把新文本写入第一个槽位并清空其余槽位，不留未检查的文本。没有 `delta.content` 的结束 chat chunk 接受注入文本（给 Task 41 的 holdback 冲刷用）。Messages 的 `message_stop` 与 Responses 的 `response.completed` 不能携带文本，`rewrite_chunk` 对它们返回 `UnknownPosition`。
+
+**实现期裁定（Task 47，用户裁定 A，2026-11-11）**
+
+- **E-T47-1**：`tool_defs` 对形状异常的 `tools` 条目一律产出不透明 `ToolDef`，不再静默跳过（过去 Chat 无 `function` 对象或 function 无名、Responses 与 Messages 的非对象条目、Gemini 的非对象或无名声明都不进入检查，`{"type":"computer_..."}` 这类托管工具因此对 tool_permission 与 mcp_security 不可见）。内置类型条目以类型名作名称与 kind，异常形状名称为空、kind 为 `None`，由 tool_permission 默认拒绝、mcp_security 的缺失 kind 违规捕获。视图仍不返回错误。同口径覆盖 Chat 旧式 `functions` 与非数组的 Gemini 声明列表。`block_code_execution` 只检查文本中的围栏代码块（§8.20.11），没有工具定义检查路径，不受此条影响。Gemini 内置工具（用户裁定，E-T47-1 续）：`tools` 条目是不含 `functionDeclarations`（及别名 `function_declarations`）键的对象时，仅有一个键则以该键作名称与 kind（`{"googleSearch":{}}`、`{"codeExecution":{}}`），多个键或没有键则为不透明定义（名称为空、kind 为 `None`）；同时带声明与其他键的混合条目（`{"functionDeclarations":[...],"googleSearch":{}}`）按 fail-closed 产出各声明的定义，外加每个其余键一个以该键命名并定类型的内置 `ToolDef`。`block_code_execution` 保持只检查文本，代码执行内置工具由 tool_permission 按类型名处理（用户裁定）。
+
+**遗留项（Task 38 转来）**：流式 tool call 参数分片（chat `delta.tool_calls[].function.arguments`、Anthropic `input_json_delta`）不经 `chunk_text` 暴露，Task 41 必须在组装完的响应或缓冲路径上检查工具参数。工具参数与工具结果里的对象键不提取（键无法经 `TextPath` 写回），数字不是文本，不扫描。非图片附件（音频、文件、视频）视图忽略不提取，由 Task 40 运行器按 `skip_unscannable_attachments` 处理（E-T40-5）。`structured_messages` 每个非空片段一条 `Message`（片段内文本以换行连接），Embeddings 为 `None`。
+
 ### Task 39: 挂载解析、授权门控与同意检查（§8.20.3，D21、D34、OD-1、OD-11）
 
 **Files:**
@@ -948,6 +974,27 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite app::guardrails::resolver infra_postgres::guardrails`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): mount resolution with instance groups, deployment mounts and license gating`。
+
+**实现期裁定（Task 39，控制方，2026-11-12）**
+
+- **E-T39-1**：解析输入是 `ResolveRequest { ctx: &ResolveCtx, stage, team, opts, fields, requested }`，不是单个 `ResolveCtx`。`stage` 为 `PreCall` 或 `PostCall { deployment }`（deployment 级挂载只在后者并入，新增 `MountSource::Deployment`，层级同 model group）。`team`（`allow_request_modification`）与 `opts`（`disable_global`、`opted_out`）由管理面提供，请求体只经 `fields` 与 `requested` 进入，因此请求只能添加 guardrail。返回 `ResolvedGuardrails { set, instances, overrides }`，binder（Task 39b）据此构造 `GuardrailInstance`。
+- **E-T39-2**：快照承载 guardrail 行。`GlobalConfig.guardrails` 与 `OrgConfig.guardrails` 是 `GuardrailConfigs { instances, mounts, consents }`：实例按 `owner_org` 落位，挂载落在被挂载实体所属范围（team、project、key 取其 org，model group、deployment 取 `owner_org`，无 org 的为全局，实体已删除的挂载不读入），同意落在同意的组织。写入点（Task 44）必须 bump 对应范围的 revision，挂载写入 bump 实体所属 org 的范围，同意写入 bump 该 org 的范围。
+- **E-T39-3**：可见性。只有 `status = active` 的实例参与任何解析（含请求按名引用）。全局实例须 `plugin_consents` 有该 guardrail 的行且其类别覆盖驱动在 manifest 声明的 `data_categories`，包括 `enforced` 的全局实例（逐字按设计"全局实例只对已同意组织生效"，见保留问题 H-T39-1）。组织私有实例只对属主组织可见，别的组织即使被挂载或按名引用也不生效，按名引用得 `unknown_guardrail`（400，不区分不存在、未同意、未激活与他组织，不泄漏存在性）。同名时组织私有优先于全局。
+- **E-T39-4**：授权门控。`scoped_guardrails` 只在 team、project、key 挂载实际命中请求时判定（设计 §8.17.4 与 §8.20.3），org 与 model group、deployment 挂载不门控，`Block` 为 403 `license_required`，每个命中的范围各用 `guardrail_mount:<kind>:<id>` 作告警键。`ent_guardrail.*` 经 manifest 新增的 `license_feature` 字段（xtask 生成 `DriverKind::license_feature`）在 opt-out 之后对剩余成员判定，`Block` 拒绝请求，`Skip` 丢弃该成员。`guardrail_opt_out` 仅在管理面 opt-out 非空时判定，`Skip` 时整体忽略 opt-out。`guardrail_dynamic_params` 仅在请求带 `extra_body` 时判定，`Skip` 时忽略全部，获准时只允许驱动声明的 `request_overridable` 键，其余键 400 `guardrail_param_not_overridable`。驱动不在注册表里的成员拒绝请求（503 `guardrail_unavailable`），不静默跳过。
+- **E-T39-5**：实例组（D34）按 `group_name` 在候选成员里用 `RandomDraw` 按 `weight` 抽一个，被选中者取代同组其他候选并继承全部来源，权重 0 不会被选中，全 0 取最小 id。`extra_body` 覆盖跟随被选中者。
+- **E-T39-6**：`PolicySource` 的 P8 生产实现是 `NoPolicySource`（返回空）。策略附件里的成员按同样的可见性过滤，来源为 `Policy` 的成员排在最前。
+- **E-T39-7**：驱动元数据经 `DriverFacts` 注入，生产实现 `ManifestDrivers` 读生成的 `DriverKind`，测试可替换以覆盖 `request_overridable` 的接受路径（manifest 里目前没有任何驱动声明可覆盖的键）。
+- **E-T39-8**：`resolution_adds_no_pg_round_trip_per_request` 用确定性证明代替 `pg_stat_database` 计数：发布快照后关闭所有连接池，解析仍然成功。
+- **E-T39-9**（用户裁定，关闭 H-T39-1）：`enforced` 的全局实例对未同意（或同意类别不覆盖驱动 `data_categories`）的组织 fail closed：该组织的每个请求得 403 `guardrail_consent_required`，文本提示平台强制的 guardrail 需要组织管理员同意，不含实例名与配置。非 `enforced` 的全局实例对未同意组织仍静默不挂载。实现在 `Library::admit`。
+- **保留问题 H-T39-2**：`allow_request_modification`、`disable_global_guardrails`、`opted_out_global_guardrails` 在 `schema.sql` 的 teams 与 api_keys 里没有列，快照也没有。解析器按入参接收，持久化位置待决（Task 44 的管理 API 需要先定）。
+- **E-T39b-1**：`GuardrailBinder` 与 `BindCtx` 在新文件 `crates/app/src/guardrails/binder.rs`（plan 文件清单没有列它，因为 `BindCtx` 引用 app 的 `Principal`，trait 不能放 ports）。`BindCtx { principal, group, controls, protocol, stream }` 没有 `request_fields`：请求体里的 `guardrails`、`policies`、`disable_global_guardrails`、`opted_out_global_guardrails` 在 `parse_body` 里由 `RequestGuardrails::take_from` 从 body 取出（有意义的值才算出现，永不转发上游），存入 `RequestControls.guardrails`（serde skip），binder 从那里读。生产实现叫 `SnapshotGuardrailBinder`（读快照，不碰数据库，plan 称 `DbGuardrailBinder`），`NoGuardrails` 是无 guardrail 的构造点。
+- **E-T39b-2**：`BoundGuardrails` 没有 `pre_edits`，且 `route` 不在 bind 时确定：Modify 的写回由 `PluginChain` 的视图完成，`Route` 判决要在 pre_call 之后才存在，所以 `BoundGuardrails::route()` 在 `run_pre_call` 之后读各插件的判决（按集合顺序取第一个），没有判决时回落到会话已有的钉选。`pipeline.rs::freeze` 在 `run_pre_call` 之后对目标组重新解析：`group_row` 授权（无权、通配符组、设置不可读都是同一个 `AuthError::Forbidden` 403，文本不含目标名），`judge_controls` 对目标组重判，准入上界、`max_output`、部署行都基于目标组重新计算。
+- **E-T39b-3**：会话钉选写入 `RoutePins`（ports，生产实现 `infra-redis::RedisRoutePins`，键 `aff:{org:<id>}:<sha256 hex 会话 id>`，TTL 为构造参数，默认接线 3600 s）。只有目标授权通过后才写，写失败只记 WARN。`sticky_session_routing` 读实例 `params`，缺省 true（设计表里唯一的缺省值）。集合为空或请求没有 `session_id` 时不读不写 Redis，所以没有 guardrail 的请求零额外往返。
+- **E-T39b-4**：一行实例到 `GuardrailInstance` 的构造在 binder：`scan` 由 `ScanScope::from_params` 读 params 里的共用扫描键（缺省取默认值，类型或取值错误为 503 `guardrail_unavailable`，不静默放宽），`endpoint` 取 params `api_base`（URL，非法同样 503），`failure` 取行上的 `on_unreachable`、`on_error`、`timeout_ms`、`num_retries`（缺省 fail_closed、10 s、0），`scope` 为属主组织或 Global，`credential` 取 `credential_id`，`secrets` 为空（没有驱动在 manifest 声明 secrets，凭据由 egress 注入），`extra_body` 覆盖并入 params。`modes` 不含 pre_call、during_call、post_call 任一的实例不进请求路径插件（`logging_only` 属 Task 43，MCP 模式属 P7）。
+- **E-T39b-5**：`GuardrailBindError` 新增 `InvalidInstance`（503）与 `ProtocolUnsupported`（400）；`AppError` 新增 `GuardrailBind`，`From<GuardrailBindError>` 把 `LicenseRequired` 映射到 `AuthError::LicenseRequired`、`ModificationForbidden` 映射到 `GuardrailModificationForbidden`、协议不支持映射到 `GuardrailProtocolUnsupported`，其余走 `GuardrailBind`（`unknown_guardrail`、`guardrail_param_not_overridable` 400，`guardrail_unavailable` 503，驱动名与配置细节只进日志）。
+- **E-T39b-6**：H-T39-2 未决期间 binder 对每个请求使用 `allow_request_modification = false` 与空的 opt-out（fail closed：带 `guardrails` 等字段的请求得 403 `guardrail_modification_forbidden`，管理面 opt-out 不生效）。server 暂以 `NoGuardrails` 装配，Task 70 换成 `SnapshotGuardrailBinder`，在那之前运行中的 server 不执行已配置的 guardrail。
+- **保留问题 H-T39b-1**：UsageEvent 记录每个成员的来源（设计 §8.20.3 "记录每个成员的来源，写入事件便于审计"）。`UsageEvent` 是 `deny_unknown_fields` 的账本事件，增加字段牵动 `settle.rs`、`pricing.rs` 与 22 处构造点和 spend_events 或 outbox 的存储，需要先定字段形态与存放位置。现状：来源在 binder 绑定时以 `guardrails bound` INFO 日志输出（成员 id 与来源）。
+- **未做项（按 E-T39-1 与设计 §8.20.3）**：deployment 级挂载只在 `ResolveStage::PostCall` 并入，binder 目前只做 `PreCall` 解析，post_call 与流式的二次解析要等 Task 41 的 `StreamGuard` 接线与实际服务部署已知后补。
 
 ### Task 40: 执行器、驱动注册与厂商 HTTP 辅助（§8.20.2 执行顺序、§8.20.4）
 
@@ -1043,6 +1090,14 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite app::guardrails::billing app::guardrails::logging_only`，并复跑 P4 `inference::attached`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): attached operation billing, logging-only consumer and result tables`。
+
+**实现期裁定（Task 43，用户裁定 A，2026-11-13）**
+
+- **E-T43-1**：计费的 `pre_call` 检查与调用模型的 `pre_call` 检查移到 `run_pre_phase`，经 `AttachedRuntime::run` 执行（实现 `GuardrailAttached`，文件 `crates/app/src/guardrails/billing.rs`）。`GuardrailDriver::metering` 声明计费，绑定器据此把该插件标为 `pre_attached`（插件链不再执行它的 `pre_call`）。`AttachedRun.reject` 表示阻断，主 operation 取消、附属照常结算。P4 Task 23 契约的改动已回写 P4 计划与设计 §8.18.8、§8.20.5。
+- **E-T43-2**：`GuardrailRunner` 不再持有共享的 `Arc<dyn ModelCaller>`，每个 `GuardrailInstance` 带请求级的 `RequestModels`，由 `RequestModelsFactory::for_request(principal, parent)` 在绑定时生成。生产实现 `PipelineModels` 经 `CallPipeline::run_internal` 以原请求的 principal 发起独立请求，`parent_operation_id` 指向原请求主 operation，来源 `system`，不再执行 guardrail。无模型调用的网关用 `NoModelCalls`。
+- **E-T43-3**：judge 驱动的模型调用上界尚未定义（Task 58、59 落地时定），目前 `Metering.units` 为空表示只有模型调用成本，附属 operation 的上界为零，模型调用作为独立请求按自身准入与结算计费。
+- **E-T43-4**：`TargetRef` 增加 `Guardrail`，计费明细的 `family` 暂用 `moderations`（`EndpointFamily` 没有 guardrail 家族，未新增以免牵动持久化与指标标签）。
+- **E-T43-5（未做）**：during_call 与 post_call 检查的计费（需要把插件链的单元数送到结算事务）、实例 `price_override`、`logging_only` 消费者与结果表（Step 1 中 `logging_only::*`、`results::*` 与 `billing::streaming_checks_are_bounded_by_the_maximum_check_count`、`billing::response_cost_header_includes_in_spend_guardrail_cost`、`billing::llm_judge_call_bills_to_its_model_group_under_the_original_scope` 的完整版）。顺序影响：免费的 `pre_call` 先在插件链执行，计费的 `pre_call` 在准入后执行，二者的相对顺序不再是挂载顺序。
 
 ### Task 44: `apply_guardrail` 端点与 guardrail 管理 API（§8.20.7、§8.22.6 guardrail 各行、§8.11.6）
 
@@ -1548,14 +1603,14 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 
 **Files:**
 - Create: `tests/test_suite/suite/e2e/p8_exit.rs`、`docs/adrs/adr_040_outbox_sequencer_and_cursors.md`（设计 ADR-035）、`docs/adrs/adr_041_webhook_and_cel_replace_user_python.md`（设计 ADR-031）、`docs/adrs/adr_042_p8_g6_measurement_record.md`（编号见 D38，更新设计 §14 的两套编号映射）
-- Modify: `docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`（§8.9、§8.14.1、§8.17.13、§8.19.3、§8.19.7、§8.20.2、§8.20.9、§8.22.2、§8.6、§9、§11、§16.1 #7、附录 A.3.1、A.3.2、A.3.8 的 [实现期回写]）、`docs/superpowers/plans/2026-11-01-rust-rewrite-roadmap.md`（P8 节状态与退出）、`docs/superpowers/live-acceptance-register.md`（追加 P8 的 skip 清单）
+- Modify: `docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`（§8.9、§8.14.1、§8.17.13、§8.19.3、§8.19.7、§8.20.2、§8.20.9、§8.22.2、§8.6、§9、§11、§16.1 #7、附录 A.3.1、A.3.2、A.3.8 的 [实现期回写]）、`docs/superpowers/plans/2026-11-01-rust-rewrite-roadmap.md`（P8 节状态与退出）、`docs/superpowers/live-acceptance-register.md`（追加 P8 的 skip 清单）、`xtask/src/bench_sequencer.rs` 与 `tests/test_suite/src/sequencer_bench.rs`（补 G6c 混合模式，见 Step 2）
 - Test: 本任务的验证命令
 
 **Interfaces:**
 - 无新增符号。
 
 - [ ] **Step 1: 写 `e2e::p8_exit` 的 §11 行用例**（真实 PG 与 Redis，假对端）：`p8_exit::outbox_sequencer_leader_switch_target_5xx_poison_and_lagging_destination`（§11 行：切换期间事件只在 outbox 堆积且 seq 区间无空洞，持续 5xx 的目的地熔断不影响结算与其他目的地，毒事件二分定位入 DLQ，落后超过保留期的目的地标 `stalled` 并写 `integration_gaps`，四个子场景各一个断言块）、`p8_exit::guardrail_eight_modes_at_their_hooks`（pre 改写、during 在提交点前后阻断、post 流式 holdback、logging_only、realtime 转写阻断、fail_open 与 fail_closed、有价格驱动，MCP 三模式子项经 P7 的 `ToolCallPipeline`，若 P7 未合入则该子项断言块以 `live::require("p7_tool_call_pipeline")` 风格的前置检查 skip 并登记）、`p8_exit::twenty_seven_alert_types_reach_a_webhook_channel_without_a_license`、`p8_exit::every_legacy_callback_name_is_accounted_for`（A.3.1，运行 `xtask gen-integrations --check`）、`p8_exit::sixty_four_guardrail_names_are_accounted_for`（A.3.2）、`p8_exit::metrics_port_has_no_tenant_text_after_a_mixed_workload`。
-- [ ] **Step 2: adr_007 G6 测量**：用 Task 10 的 `bench_sequencer`（预填与排空）加 P3 已有的 `xtask bench_outbox` 注入器（混合场景）在名称为 `litellm_bench_*` 的真实 PG 库上预填 1 000 000 行并按 adr_007 §4 的协议测（span 由 Task 9 产生，D31）。同一步另跑 `bench_hot_account --content redacted` 档位量化正文写入对 G3 的影响（D28，`non_conforming` 冒烟）。G6 与正文档位 G6a（5000 行事务 p50 不超过 50 ms、p99 不超过 150 ms，来自 `outbox.sequencer_batch` span）、G6b（饱和吞吐不低于 40 000 events/s）、G6c（5 000 events/s 入口下滞后 p50 不超过 250 ms、p99 不超过 1 000 ms）。**本机环境不符合 adr_007 §2 时按 `adr_035` 的先例记为 `non_conforming`，结果只作冒烟，不构成判定**，正式环境测量登记为欠账（用户决定后补），不得为通过而放宽阈值。结果写入 ADR。
+- [ ] **Step 2: adr_007 G6 测量**：用 Task 10 的 `bench_sequencer`（预填与排空）加 P3 已有的 `xtask bench_outbox` 注入器（混合场景）。**G6c 混合模式（排序器运行的同时 `bench_outbox` 以 5 000 events/s 持续注入，测入口到 `event_log` 的滞后）Task 10 未实现**（Task 10 的 `bench_sequencer` 只覆盖预填与排空，控制方已确认留给本任务），本任务在 `bench_sequencer` 上补并发注入档位，输出格式保持稳定（Step 1b 的约束）在名称为 `litellm_bench_*` 的真实 PG 库上预填 1 000 000 行并按 adr_007 §4 的协议测（span 由 Task 9 产生，D31）。同一步另跑 `bench_hot_account --content redacted` 档位量化正文写入对 G3 的影响（D28，`non_conforming` 冒烟）。G6 与正文档位 G6a（5000 行事务 p50 不超过 50 ms、p99 不超过 150 ms，来自 `outbox.sequencer_batch` span）、G6b（饱和吞吐不低于 40 000 events/s）、G6c（5 000 events/s 入口下滞后 p50 不超过 250 ms、p99 不超过 1 000 ms）。**本机环境不符合 adr_007 §2 时按 `adr_035` 的先例记为 `non_conforming`，结果只作冒烟，不构成判定**，正式环境测量登记为欠账（用户决定后补），不得为通过而放宽阈值。结果写入 ADR。
 - [ ] **Step 3: 回写与登记**：路线图的 P8 退出条目回写 conduct 契约测试仍为"实现中"（OD-8，抓包拆为 live），A.3.1 登记"OTLP gRPC 传输 不适用"（OD-2，理由：当前无 trailers 需求，gRPC 库选择未定），A.3.8 中 `team_updated`、`internal_user_updated`、`internal_user_deleted`、`virtual_key_updated` 的字段级差异与 `new_model_added` 因写入点在 P10、P5 而如实标"实现中"；设计的 [实现期回写]（D3、D12、D13、D14、D15、D17、D18、D19 至 D38，§8.22.2 去重列因 OD-5 回写，OD 的最终结果，`mcp_catalog_snapshots` 不建表的裁定，P7 沿用 outbox 去重）、§11 对应行状态、附录 A.3.1、A.3.2、A.3.8 的逐项状态（依赖 live 的行保持"实现中"并列出被 skip 的用例名全集）、路线图 P8 节、live 欠账表追加 P8 行、`xtask zero-python` 与 `xtask deps` 全绿。
 - [ ] **Step 4: 全量门禁（本阶段第二次也是最后一次全量编译，加首次的 Task 70 build）**：`cargo fmt --all -- --check`、`cargo clippy --profile release-fast --workspace --all-targets -- -D warnings`、`xtask sqlx-prepare --check`、`xtask gen-integrations --check`、`cargo build --profile release-fast --all-features`、`cargo test --profile release-fast --test test_suite`、`cargo llvm-cov` 并核对覆盖率门槛（domain 的 `integrations`、`guardrails`、`alerting`、`detect`、`resilience` 为 100%，核心模块不低于 90%，总体不低于 85%）。**记录本阶段全量编译次数，超过两次基线时在提交正文说明原因。**
 - [ ] **Step 4b: 台账回填与 parity 退出项**：回填 `docs/parity/ledger.toml` 本阶段对应的附录 A 行（状态与 test id，凡仍依赖 live 的行保持"实现中"并登记欠账），运行 `xtask parity --profile rc`，退出码 0。本步依赖 P12 Task 5 的工具层（`xtask parity`）已落地，工具层未就绪时本步写作"工具层落地后补做"，不阻塞阶段代码退出。阶段退出条件含本步（或其顺延记录）。
@@ -1595,7 +1650,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 | §8.20.2 八种模式映射与流式策略与执行顺序 | 模式、六种流式策略、顺序 | 5、40、41、61 |
 | §8.20.3 挂载与解析 | 九类来源、修改权限、与策略引擎关系 | 5、39（OD-1） |
 | §8.20.4 失败模式 | 五字段、熔断、状态值 | 5、40 |
-| §8.20.5 计费 | 价格来源、附属 operation、`in_spend`、`logging_only` 计费 | 43、50 |
+| §8.20.5 计费 | 价格来源、附属 operation、`in_spend`、`logging_only` 计费 | 43（前置计费，余项见 E-T43-5）、50 |
 | §8.20.6 错误映射 | 各场景新行为 | 42、61 |
 | §8.20.7 apply_guardrail | 端点与测试端点 | 44 |
 | §8.20.8 CEL | 语义、函数、沙箱三层 | 6、46 |
@@ -1604,6 +1659,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 | §8.20.10 新增驱动 | cel_rule、sensitive_data_routing、prompt_injection_heuristic、google_text_moderation、llama_guard、llm_guard | 46、49、51、58、56 |
 | §8.20.11 企业 hook 行为 | 八个能力 | 47（secret_detection）、48（banned_keywords、blocked_user_list）、51（google_text_moderation）、56（llm_guard）、58（llama_guard）、59（openai_moderation 预设）、52（aporia 并入） |
 | §8.22.1 两类告警来源与 Redis 窗口键 | 事务型、检测任务、旁路 | 62、65、66、68 |
+| §8.22.1 实现期回写（E-T7-1、E-T7-2） | 运维类告警与 failed_tracking_spend 的类别、级别、去重窗口，组织管理员可路由类型集合与通配路由禁令，outbox_dedup_window 对 kind alert 与预算周期的处理，去重键长度前缀 | 7（规则）、62b（路由授权消费）、65（运维类写入） |
 | §8.22.2 27 种告警 | 逐类型触发、数据、去重、级别 | 7（规则）、65（事务型与 ops）、66（slow、hanging、outage、region）、67（花费与报表）、68（db_exceptions） |
 | §8.22.2 ops 组 | 15 个加 `ops_alert_channel_down` | 65、62 |
 | §8.22.3 渠道与路由 | Slack、Teams、webhook、SMTP、事件邮件、PagerDuty、路由、去重静默摘要 | 62、63、64 |

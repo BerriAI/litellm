@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT from_seq, to_seq, reason FROM integration_gaps\n          WHERE integration_id = $1 ORDER BY from_seq",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "from_seq",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "to_seq",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "reason",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "8e3b0fbf0372e7ecf8cc5d9007dcb745fe46cceb0f16d95b755b11332989a309"
+}

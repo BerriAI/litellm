@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"rows!\", min(seq) AS \"min!\", max(seq) AS \"max!\",\n                      count(DISTINCT xmin::text) AS \"writers!\"\n               FROM event_log",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "rows!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "min!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "max!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "writers!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "eaa32414f9c51c7718c2ee64d08486c2e75b13eb6a35f30ec62666115fd33345"
+}

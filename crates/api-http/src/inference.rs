@@ -33,6 +33,7 @@ use litellm_app::inference::{
 };
 use litellm_app::ops::edge::{EventLogGate, EventLogVerdict, SharedStatus};
 use litellm_domain::ids::RequestId;
+use litellm_domain::usage::event::TraceRef;
 use litellm_protocol::utils::{CountMethod, TokenCounterResponse};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
@@ -252,6 +253,7 @@ pub fn router<A: ApiAuthentication + 'static>(
         .merge(crate::resources::routes::<A>())
         .merge(crate::realtime::routes::<A>(realtime))
         .merge(inference_health::<A>())
+        .merge(crate::session_summary::routes::<A>())
         .with_state(Arc::clone(&http))
         .layer(axum::middleware::from_fn_with_state(
             http,
@@ -715,6 +717,11 @@ async fn arrive<A: ApiAuthentication + 'static>(
             api_version: api_version(parts),
             body: raw,
             request_id: entry.request_id,
+            trace: entry
+                .ids
+                .traceparent
+                .as_deref()
+                .and_then(TraceRef::from_traceparent),
             cancel,
         },
         in_flight,

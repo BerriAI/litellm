@@ -14,6 +14,7 @@ use litellm_domain::authz::{KeyScope, Role};
 use litellm_domain::ids::{
     ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
 };
+use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::keys::KeyHash;
 use litellm_domain::limits::LimitPolicy;
 use litellm_domain::state::api_key::ApiKeyState;
@@ -49,6 +50,9 @@ pub struct KeyRecord {
     /// presents the same policy and `limit_version` for the shared key-scope accounts.
     pub limit_policy: Option<LimitPolicy>,
     pub limit_version: u64,
+    /// The lineage root's logging policy (§8.19.8), shared by every key of the lineage like the
+    /// limit.
+    pub logging_policy: Option<LoggingPolicy>,
     pub expires_at: Option<Timestamp>,
     /// Set while `rotating`: the predecessor authenticates until then (D27).
     pub grace_until: Option<Timestamp>,

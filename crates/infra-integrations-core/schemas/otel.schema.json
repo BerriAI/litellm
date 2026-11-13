@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "endpoint": {
+      "type": "string"
+    },
+    "headers": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "legacy_span_names": {
+      "type": "boolean"
+    },
+    "mapper": {
+      "enum": [
+        "genai",
+        "openinference",
+        "langfuse",
+        "weave",
+        "langtrace",
+        "legacy"
+      ],
+      "type": "string"
+    },
+    "metrics": {
+      "type": "boolean"
+    },
+    "protocol": {
+      "enum": [
+        "http/protobuf",
+        "http/json"
+      ],
+      "type": "string"
+    }
+  },
+  "title": "OtlpConfig",
+  "type": "object"
+}

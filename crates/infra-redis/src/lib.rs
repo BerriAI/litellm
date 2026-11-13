@@ -16,7 +16,9 @@ pub mod limiter;
 pub mod login_throttle;
 pub mod mcp;
 pub mod oauth_tokens;
+pub mod route_pins;
 pub mod script;
+pub mod session_summary;
 pub mod sessions;
 pub mod token_lock;
 
@@ -32,6 +34,8 @@ pub use limiter::RedisLimiter;
 pub use login_throttle::RedisLoginThrottle;
 pub use mcp::{McpRedisConfig, RedisMcpEvents, RedisMcpSessions};
 pub use oauth_tokens::RedisOauthTokens;
+pub use route_pins::RedisRoutePins;
 pub use script::Script;
+pub use session_summary::RedisSessionSummaries;
 pub use sessions::RedisSessionStore;
 pub use token_lock::RedisTokenLock;

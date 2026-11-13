@@ -11,6 +11,8 @@ mod bench;
 
 mod bench_g3;
 
+mod bench_g6;
+
 mod workspace;
 
 mod xtask;
@@ -24,7 +26,9 @@ mod infra_postgres;
 mod api_http;
 mod app;
 mod http_identity;
+mod infra_guardrails;
 mod infra_http;
+mod infra_integrations;
 mod infra_identity;
 mod infra_mcp;
 mod infra_providers;

@@ -2616,6 +2616,7 @@ fn container_plan(
     unboundable: Option<Unboundable>,
 ) -> CallPlan {
     CallPlan {
+        captured_model: None,
         admit_effects: Vec::new(),
         served_group: group,
         deployment: Some(row.id),

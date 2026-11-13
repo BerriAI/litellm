@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_log (seq, event_day, event_id, kind, metadata)\n         VALUES ($1, $2::text::date, $3, 'usage', '{}')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "76b2f1ec8936d0d58330154df59afea3d611d4e2f50a74017dbcc769e0ccaad6"
+}

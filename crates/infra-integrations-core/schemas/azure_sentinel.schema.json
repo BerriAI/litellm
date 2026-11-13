@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "audit_stream": {
+      "type": "string"
+    },
+    "client_id": {
+      "type": "string"
+    },
+    "dcr_immutable_id": {
+      "type": "string"
+    },
+    "endpoint": {
+      "type": "string"
+    },
+    "stream": {
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string"
+    }
+  },
+  "title": "AzureSentinelConfig",
+  "type": "object"
+}

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use litellm_domain::cost::catalog::CatalogDocument;
-use litellm_domain::ids::OrgId;
-use litellm_ports::config::{GlobalConfig, McpConfig, OrgConfig, RevisionVector};
+use litellm_domain::ids::{DeploymentId, OrgId};
+use litellm_ports::config::{DeploymentRow, GlobalConfig, McpConfig, OrgConfig, RevisionVector};
 use tokio::sync::watch;
 
 /// Immutable view of all configuration; replaced atomically, never mutated.
@@ -19,6 +19,30 @@ pub struct Snapshot {
     /// The active price catalog, loaded together with the snapshot that names it.
     pub catalog: Option<Arc<CatalogDocument>>,
     pub generation: u64,
+}
+
+impl Snapshot {
+    /// The deployment `id` among the global ones and those of `org`, with the name of its model
+    /// group.
+    pub fn deployment(&self, org: OrgId, id: DeploymentId) -> Option<(&DeploymentRow, &str)> {
+        let own = self.orgs.get(&org).map(|config| {
+            (
+                config.deployments.as_slice(),
+                config.model_groups.as_slice(),
+            )
+        });
+        let global = (
+            self.global.deployments.as_slice(),
+            self.global.model_groups.as_slice(),
+        );
+        std::iter::once(global)
+            .chain(own)
+            .find_map(|(deployments, groups)| {
+                let row = deployments.iter().find(|row| row.id == id)?;
+                let group = groups.iter().find(|group| group.id == row.model_group_id)?;
+                Some((row, group.name.as_str()))
+            })
+    }
 }
 
 /// Why the snapshot is no longer confirmed current.
@@ -74,6 +98,7 @@ impl Shared {
                 overrides_revision: 0,
                 price_overrides: None,
                 mcp: McpConfig::default(),
+                guardrails: Default::default(),
             }),
             orgs: im::HashMap::new(),
             catalog: None,

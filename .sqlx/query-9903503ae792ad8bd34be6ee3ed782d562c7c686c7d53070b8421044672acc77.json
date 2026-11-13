@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE integration_cursors SET breaker_state = 'broken' WHERE integration_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9903503ae792ad8bd34be6ee3ed782d562c7c686c7d53070b8421044672acc77"
+}

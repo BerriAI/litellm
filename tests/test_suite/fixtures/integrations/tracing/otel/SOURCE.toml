@@ -1,0 +1,19 @@
+design = "docs/superpowers/specs/2026-10-31-rust-rewrite-design.md section 8.19.7"
+task = "P8 Task 21"
+read_on = "2026-11-07"
+note = "doc example, not recorded"
+
+[[fact]]
+topic = "OTLP/HTTP request"
+source = "https://opentelemetry.io/docs/specs/otlp/#otlphttp"
+statement = "Traces are POSTed to the signal url as ExportTraceServiceRequest, Content-Type application/x-protobuf or application/json (protobuf JSON mapping, trace and span ids as hex strings)."
+
+[[fact]]
+topic = "OTLP/HTTP partial success"
+source = "https://opentelemetry.io/docs/specs/otlp/#partial-success"
+statement = "A 2xx answer may carry partial_success.rejected_spans greater than zero. The client must not retry the rejected data. A zero count with an error message is a warning only."
+
+[[fact]]
+topic = "OTLP/HTTP retryable statuses"
+source = "https://opentelemetry.io/docs/specs/otlp/#failures"
+statement = "429, 502, 503 and 504 are retryable and honour Retry-After. Other 4xx answers are not retried."

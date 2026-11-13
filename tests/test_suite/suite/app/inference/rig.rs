@@ -21,6 +21,8 @@ use litellm_app::cache::{
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::error::AppError;
+use litellm_app::guardrails::binder::{BindCtx, BoundGuardrails, GuardrailBinder, NoGuardrails};
+use litellm_app::guardrails::resolver::GuardrailBindError;
 use litellm_app::identity::api_auth::ApiAuthenticator;
 use litellm_app::inference::{
     CallAdmission, CallCache, CallPipeline, CapabilitySource, ChatEndpoint, CredentialResolver,
@@ -31,6 +33,7 @@ use litellm_app::responses::{ResponsesConfig, ResponsesService, StoredResponses}
 use litellm_app::router::Router;
 use litellm_app::router::health::HealthView;
 use litellm_app::secrets::TeamSealer;
+use litellm_app::session_summary::SessionSummaries;
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::controls::rules::Capability;
@@ -48,19 +51,26 @@ use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_native::ollama::{self, OllamaAdapter, OllamaDeps};
-use litellm_infra_redis::{KeySpace, RedisHealthStore, RedisLimiter};
+use litellm_infra_redis::{KeySpace, RedisHealthStore, RedisLimiter, RedisSessionSummaries};
 use litellm_infra_secrets::KeyRing;
 use litellm_infra_secrets::provenance::KeyRingSealer;
+use litellm_infra_telemetry::mapping::PrometheusConfig;
 use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_infra_tokenizer::{Encoding, TiktokenTokenizer};
 use litellm_ports::billing::{BillingError, OperationKey, SettleItem, SettleOutcome, Settled};
 use litellm_ports::catalog::CatalogStore;
 use litellm_ports::clock::RandomDraw;
 use litellm_ports::config::{ConfigScope, DeploymentRow};
-use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
+use litellm_ports::health::{
+    CooldownOpened, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage,
+};
 use litellm_ports::provider::{ProviderRegistry, ResolvedCredentials};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::KekStore;
+use litellm_ports::session_summary::{
+    SessionDelta, SessionKey, SessionSummary, SessionSummaryError, SessionSummaryFallback,
+    SessionSummaryStore,
+};
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::tenant::{GroupPolicy, ModelFixture};
 use litellm_util::secret::SecretValue;
@@ -286,6 +296,14 @@ impl CallAdmission for Admission {
         self.inner.gate(p, shape)
     }
 
+    fn count_request<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+    ) -> BoxFuture<'a, Result<(), AdmissionFailure>> {
+        self.inner.count_request(p, shape)
+    }
+
     fn admit<'a>(
         &'a self,
         p: &'a Principal,
@@ -393,6 +411,61 @@ impl CallAdmission for Admission {
     }
 }
 
+/// The fallback port with an answer the test chooses; it counts how often it is asked.
+#[derive(Default)]
+pub(crate) struct ScriptedFallback {
+    answer: Mutex<Option<SessionSummary>>,
+    pub(crate) asked: AtomicUsize,
+}
+
+impl ScriptedFallback {
+    pub(crate) fn answer_with(&self, answer: Option<SessionSummary>) {
+        *self.answer.lock().unwrap() = answer;
+    }
+}
+
+impl SessionSummaryFallback for ScriptedFallback {
+    fn rebuild<'a>(
+        &'a self,
+        _k: &'a SessionKey,
+    ) -> futures_util::future::BoxFuture<'a, Option<SessionSummary>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(self.answer.lock().unwrap().clone()))
+    }
+}
+
+/// The real session summary store, which can be made to fail.
+pub(in crate::app) struct FlakySessions {
+    inner: RedisSessionSummaries,
+    pub(in crate::app) down: AtomicBool,
+    pub(in crate::app) writes: AtomicU64,
+}
+
+impl SessionSummaryStore for FlakySessions {
+    fn record<'a>(
+        &'a self,
+        k: &'a SessionKey,
+        d: &'a SessionDelta,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), SessionSummaryError>> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            return Box::pin(std::future::ready(Err(SessionSummaryError::Unavailable)));
+        }
+        self.inner.record(k, d)
+    }
+
+    fn get<'a>(
+        &'a self,
+        k: &'a SessionKey,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<SessionSummary>, SessionSummaryError>>
+    {
+        if self.down.load(Ordering::SeqCst) {
+            return Box::pin(std::future::ready(Err(SessionSummaryError::Unavailable)));
+        }
+        self.inner.get(k)
+    }
+}
+
 /// The real health store, holding `affinity_get` back for a settable time and recording how long
 /// it took.
 struct Store {
@@ -409,7 +482,10 @@ impl HealthStore for Store {
         self.inner.snapshot(keys)
     }
 
-    fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>> {
+    fn report<'a>(
+        &'a self,
+        batch: &'a [HealthReport],
+    ) -> BoxFuture<'a, Result<Vec<CooldownOpened>, HealthError>> {
         self.inner.report(batch)
     }
 
@@ -488,7 +564,29 @@ pub(crate) struct Rig {
     pub(in crate::app) admit_window: Window,
     pub(in crate::app) affinity_delay: Arc<AtomicU64>,
     pub(in crate::app) affinity_window: Window,
+    pub(in crate::app) sessions_store: Arc<FlakySessions>,
+    pub(crate) session_fallback: Arc<ScriptedFallback>,
+    pub(crate) guardrails: Arc<GuardrailSlot>,
     pub(in crate::app) _health: TestRedis,
+}
+
+/// The guardrail binder of the rig: none until a test installs one.
+pub(crate) struct GuardrailSlot(Mutex<Arc<dyn GuardrailBinder>>);
+
+impl GuardrailSlot {
+    pub(crate) fn install(&self, binder: Arc<dyn GuardrailBinder>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = binder;
+    }
+}
+
+impl GuardrailBinder for GuardrailSlot {
+    fn bind<'a>(
+        &'a self,
+        ctx: &'a BindCtx<'a>,
+    ) -> BoxFuture<'a, Result<BoundGuardrails, GuardrailBindError>> {
+        let inner = Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        Box::pin(async move { inner.bind(ctx).await })
+    }
 }
 
 /// A port nothing listens on.
@@ -565,6 +663,32 @@ impl Rig {
         stream_write_timeout: Duration,
         tune: impl FnOnce(&mut InferenceConfig),
     ) -> Rig {
+        Rig::open_configured(
+            case,
+            setup,
+            allow_fault_injection,
+            plugins,
+            stream_write_timeout,
+            tune,
+            &PrometheusConfig::default(),
+            false,
+        )
+        .await
+    }
+
+    /// As [`Rig::open_tuned`], with the registry built from `prometheus` and, when
+    /// `whitelist_caller`, the caller's organization on the metrics whitelist.
+    #[allow(clippy::too_many_arguments)] // the rig's knobs, kept apart rather than boxed
+    pub(in crate::app) async fn open_configured(
+        case: &str,
+        setup: Setup,
+        allow_fault_injection: bool,
+        plugins: Vec<PluginBinding>,
+        stream_write_timeout: Duration,
+        tune: impl FnOnce(&mut InferenceConfig),
+        prometheus: &PrometheusConfig,
+        whitelist_caller: bool,
+    ) -> Rig {
         let mut stack = Stack::open(case, setup).await;
         stack.running.caught_up(&stack.fx).await;
         let responses_kek = KekId("responses-kek".to_owned());
@@ -581,6 +705,16 @@ impl Rig {
         let handle = stack.running.handle.clone();
         let health_redis = TestRedis::new(&format!("{case}-health")).unwrap();
         let affinity_delay = Arc::new(AtomicU64::new(0));
+        let sessions_store = Arc::new(FlakySessions {
+            inner: RedisSessionSummaries::new(
+                connect(&health_redis).await,
+                KeySpace::new(health_redis.prefix()),
+            ),
+            down: AtomicBool::new(false),
+            writes: AtomicU64::new(0),
+        });
+        let session_fallback = Arc::new(ScriptedFallback::default());
+        let tasks = tokio_util::task::TaskTracker::new();
         let affinity_window = Window::default();
         let store = Arc::new(Store {
             inner: RedisHealthStore::new(
@@ -629,8 +763,14 @@ impl Rig {
             clock.clone(),
             Arc::new(Zero),
         ));
-        let metrics = Arc::new(MetricsRegistry::new(BTreeSet::new()).unwrap());
+        let whitelist = if whitelist_caller {
+            BTreeSet::from([stack.fx.org])
+        } else {
+            BTreeSet::new()
+        };
+        let metrics = Arc::new(MetricsRegistry::with_prometheus(whitelist, prometheus).unwrap());
         let attached = Arc::new(super::attached::ScriptedAttached::default());
+        let guardrails = Arc::new(GuardrailSlot(Mutex::new(Arc::new(NoGuardrails))));
         let plans = Arc::new(Mutex::new(Vec::new()));
         let admit_delay = Arc::new(AtomicU64::new(0));
         let admit_window = Window::default();
@@ -767,12 +907,14 @@ impl Rig {
                 reuse: Arc::clone(&cache_reuse),
             }),
             plugins: Arc::from(plugins),
+            guardrails: Arc::clone(&guardrails) as Arc<dyn GuardrailBinder>,
             attached: Arc::clone(&attached) as Arc<dyn litellm_app::inference::AttachedRuntime>,
             providers,
             snapshot: handle,
             tokenizers: Arc::new(tokenizers),
             sealer: Arc::clone(&sealer) as Arc<_>,
             metrics: metrics.clone(),
+            service_metrics: metrics.clone(),
             clock,
             ids: Arc::new(UlidGen),
             rng: Arc::new(Zero),
@@ -782,8 +924,15 @@ impl Rig {
             responses,
             resources,
             jobs,
+            content: Arc::new(litellm_app::integrations::NoContent),
             cfg,
-            tasks: tokio_util::task::TaskTracker::new(),
+            sessions: Arc::new(SessionSummaries::new(
+                Arc::clone(&sessions_store) as Arc<_>,
+                Arc::clone(&session_fallback) as Arc<_>,
+                metrics.clone(),
+                tasks.clone(),
+            )),
+            tasks,
         };
         let svc = Arc::new(svc);
         Rig {
@@ -820,6 +969,9 @@ impl Rig {
             admit_window,
             affinity_delay,
             affinity_window,
+            sessions_store,
+            session_fallback,
+            guardrails,
             _health: health_redis,
         }
     }
@@ -944,6 +1096,7 @@ impl Rig {
             api_version: None,
             body: Bytes::from(body.to_string()),
             request_id: RequestId::from_ulid(Ulid::new()),
+            trace: None,
             cancel: tokio_util::sync::CancellationToken::new(),
         }
     }
@@ -1062,6 +1215,7 @@ impl litellm_ports::plugin::Plugin for Editor {
                     status: 451,
                     code: "during_blocked".to_owned(),
                     message: "no".to_owned(),
+                    detail: None,
                 }
             } else {
                 litellm_ports::plugin::PluginOutcome::Continue
@@ -1080,6 +1234,7 @@ impl litellm_ports::plugin::Plugin for Editor {
                     status: 451,
                     code: "answer_blocked".to_owned(),
                     message: "no".to_owned(),
+                    detail: None,
                 },
             )));
         }
@@ -1111,6 +1266,7 @@ impl litellm_ports::plugin::Plugin for Editor {
                 status: 451,
                 code: "blocked_by_policy".to_owned(),
                 message: "no".to_owned(),
+                detail: None,
             },
         };
         Box::pin(std::future::ready(Ok(outcome)))
@@ -1125,6 +1281,7 @@ pub(in crate::app) fn binding(edit: Edit) -> PluginBinding {
         mode: litellm_app::plugins::PluginMode::Blocking,
         requires_full_response: false,
         full_buffer_limit: None,
+        during: Default::default(),
     }
 }
 
@@ -1138,6 +1295,8 @@ pub(crate) const STUB: &str = "stubchat";
 pub(crate) struct StubChat {
     pub(crate) calls: AtomicUsize,
     pub(in crate::app) usage: litellm_domain::usage::Usage,
+    /// The usage the next complete calls report instead of `usage`.
+    pub(in crate::app) reported: Mutex<Option<litellm_domain::usage::Usage>>,
     /// The failure the next calls return instead of a response.
     pub(in crate::app) fail: Mutex<Option<litellm_ports::provider::UpstreamError>>,
     /// The requests the provider received.
@@ -1234,6 +1393,7 @@ impl Default for StubChat {
                 output_text: 20,
                 ..litellm_domain::usage::Usage::default()
             },
+            reported: Mutex::new(None),
             fail: Mutex::new(None),
             seen: Mutex::new(Vec::new()),
             raws: Mutex::new(Vec::new()),
@@ -1459,7 +1619,12 @@ impl litellm_ports::provider::ChatProvider for StubChat {
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "original"},
                          "finish_reason": "stop"}],
         }));
-        let mut usage = self.usage.clone();
+        let mut usage = self
+            .reported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| self.usage.clone());
         if self.overflow.load(Ordering::SeqCst) {
             usage.input_uncached = u64::MAX;
             usage.cache_read = 1;
@@ -2208,6 +2373,67 @@ impl litellm_ports::provider::CountTokensProvider for StubCount {
                 extra: Default::default(),
             }),
         }))
+    }
+}
+
+/// Who holds a key issued next to the rig's own, relative to the rig's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Holder {
+    SameOwnerSecondKey,
+    TeamMate,
+    ServiceAccount,
+    OtherOrg,
+}
+
+impl Rig {
+    /// The secret of a new active key held by `holder`; the snapshot has caught up with it.
+    pub(crate) async fn key_of(&mut self, holder: Holder, idem: &str) -> SecretValue {
+        use litellm_app::admin::keys::OwnerRef;
+        use litellm_domain::authz::Role;
+        use litellm_ports::tenancy::NewServiceAccount;
+
+        use crate::app::keys::{body, request};
+
+        let fx = &self.stack.fx;
+        let issued = match holder {
+            Holder::SameOwnerSecondKey => {
+                let owner = request(fx.team, OwnerRef::User(fx.owner));
+                fx.keys.create(&fx.member, owner, idem, &body(idem)).await
+            }
+            Holder::TeamMate => {
+                let user = fx.h.user(&format!("{idem}@example.test"), None).await;
+                let actor = fx.h.member(user, fx.org, Some(fx.team), Role::Member).await;
+                let owner = request(fx.team, OwnerRef::User(user));
+                fx.keys.create(&actor, owner, idem, &body(idem)).await
+            }
+            Holder::ServiceAccount => {
+                let account =
+                    fx.h.tenancy
+                        .create_service_account(
+                            &fx.admin,
+                            NewServiceAccount {
+                                team: fx.team,
+                                name: idem.to_owned(),
+                                role: Role::Member,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                let owner = request(fx.team, OwnerRef::ServiceAccount(account));
+                fx.keys.create(&fx.admin, owner, idem, &body(idem)).await
+            }
+            Holder::OtherOrg => {
+                let org = fx.h.org(&format!("org-{idem}")).await;
+                let team = fx.h.team(org, "core").await;
+                let user = fx.h.user(&format!("{idem}@example.test"), None).await;
+                let actor = fx.h.member(user, org, Some(team), Role::Member).await;
+                let owner = request(team, OwnerRef::User(user));
+                fx.keys.create(&actor, owner, idem, &body(idem)).await
+            }
+        }
+        .unwrap();
+        self.publish().await;
+        issued.secret
     }
 }
 

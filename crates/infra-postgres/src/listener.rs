@@ -2,28 +2,45 @@
 //! D16, R5).
 
 use std::str::FromStr;
+use std::sync::Arc;
 
 use litellm_ports::config::{
     ConfigNotification, ConfigSubscription, NOTIFY_CHANNEL, SnapshotError, SubscriptionEvent,
 };
 use litellm_ports::end_users::{self, EndUserNotification};
+use litellm_ports::telemetry::PlatformMetrics;
 use litellm_util::secret::SecretValue;
+use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgNotification, PgPoolOptions};
+
+use crate::revision::revision_age;
 
 /// A dedicated connection listening on `litellm_config` and `litellm_end_users`. Once it
 /// reports `Lost` it stays dead: the caller reloads everything and subscribes again.
-#[derive(Debug)]
 pub struct PgConfigSubscription {
     listener: PgListener,
     dead: bool,
+    clock: PgPool,
+    metrics: Arc<dyn PlatformMetrics>,
+}
+
+impl std::fmt::Debug for PgConfigSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgConfigSubscription")
+            .field("dead", &self.dead)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PgConfigSubscription {
     /// Opens a direct connection named `application_name` and issues both `LISTEN`s before
-    /// returning, so every notification committed afterwards is delivered.
+    /// returning, so every notification committed afterwards is delivered. `clock` reads the
+    /// database time that each configuration notification's latency is measured against.
     pub(crate) async fn connect(
         url: &SecretValue,
         application_name: &str,
+        clock: PgPool,
+        metrics: Arc<dyn PlatformMetrics>,
     ) -> Result<PgConfigSubscription, SnapshotError> {
         let options = PgConnectOptions::from_str(url.expose())
             .map_err(|e| SnapshotError::Subscribe(e.to_string()))?
@@ -42,7 +59,23 @@ impl PgConfigSubscription {
         Ok(PgConfigSubscription {
             listener,
             dead: false,
+            clock,
+            metrics,
         })
+    }
+
+    /// Measures `parsed` against the database clock off the receive path: `next` must stay
+    /// cancel-safe, so nothing is awaited between receiving a notification and returning it.
+    fn observe_latency(&self, parsed: ConfigNotification) {
+        let clock = self.clock.clone();
+        let metrics = Arc::clone(&self.metrics);
+        tokio::spawn(async move {
+            match revision_age(&clock, &parsed.scope, parsed.revision).await {
+                Ok(Some(took)) => metrics.config_notify_latency(took),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "config_notify_latency_unavailable"),
+            }
+        });
     }
 
     fn lose(&mut self) -> SubscriptionEvent {
@@ -56,7 +89,10 @@ impl PgConfigSubscription {
         let payload = notification.payload();
         match notification.channel() {
             NOTIFY_CHANNEL => match ConfigNotification::from_payload(payload) {
-                Ok(parsed) => Some(SubscriptionEvent::Notification(parsed)),
+                Ok(parsed) => {
+                    self.observe_latency(parsed);
+                    Some(SubscriptionEvent::Notification(parsed))
+                }
                 Err(error) => {
                     tracing::warn!(
                         %error,

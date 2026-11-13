@@ -326,6 +326,60 @@ l1_capacity_bytes = 268435456
 # A cache lookup that takes longer is a miss.
 lookup_timeout = "200ms"
 
+[telemetry.metrics]
+# The dedicated metrics port: GET /metrics, plus /health/live and /health/ready over the same
+# readiness state, apart from the data and admin port (which never serve /metrics). A listen
+# address beyond the loopback needs bearer_token_ref and either tls_cert_ref with tls_key_ref or
+# allow_plaintext = true (logged as a warning); otherwise the configuration is refused.
+listen = "127.0.0.1:9464"
+# secret:// reference of the bearer token (at least 16 characters once resolved); empty serves
+# /metrics without authentication, which only the loopback allows. The probes never need it.
+bearer_token_ref = ""
+# secret:// references of the PEM certificate chain and the PEM private key; set both or neither.
+tls_cert_ref = ""
+tls_key_ref = ""
+allow_plaintext = false
+# Organizations (ULIDs) whose private resources keep their own label values; every other
+# organization is folded into `org_private` and `other`.
+org_whitelist = []
+# Longest a scrape waits for one gauge source that reads outside state; the source is left out of
+# that scrape and counted.
+scrape_timeout = "2s"
+
+[telemetry.prometheus]
+# Tenant labels on litellm_requests_total, litellm_request_failures_total, litellm_tokens_total and
+# litellm_spend_total: any of "team", "key_alias" (the key id), "user", "end_user", "tag". Empty by
+# default. request_id is refused.
+tenant_labels = []
+# At most this many label sets per counter get their own series. Later sets are counted under
+# "other" and in litellm_metric_series_folded_total{metric}.
+max_series_per_metric = 10000
+
+# A counter may narrow the labels, never widen them:
+# [telemetry.prometheus.metrics.litellm_requests_total]
+# labels = ["team"]
+
+[telemetry.otlp]
+# Platform traces over OTLP: the spans request, admission, router.attempt and provider.call, with
+# the gen_ai.* attributes and never a request or response body. Off while endpoint is empty. The
+# endpoint is a base URL (the path /v1/traces is added) without userinfo, query or fragment.
+endpoint = ""
+# "http/protobuf" or "http/json". "grpc" is refused (design appendix A.3.1).
+protocol = "http/protobuf"
+service_name = "litellm"
+environment = "production"
+# Values are secrets, inline or secret:// references; they never appear in logs or errors.
+# [telemetry.otlp.headers]
+# x-collector-token = "secret://env/OTLP_COLLECTOR_TOKEN"
+# Exporting OTLP metrics or events is not supported; true is refused.
+metrics = false
+events = false
+
+[telemetry.sentry]
+# Error reports and breadcrumbs. Off while dsn is unset or empty. The DSN is a secret, inline or
+# a secret:// reference. Event text passes the secret redactor and cuts SQL, URLs and host names.
+# dsn = "secret://env/SENTRY_DSN"
+environment = "production"
 [responses]
 # Background Responses one instance runs at once (1 to 100000); more are refused.
 max_background_executions = 256

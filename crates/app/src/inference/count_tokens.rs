@@ -15,7 +15,9 @@ use litellm_domain::controls::RequestControls;
 use litellm_domain::ratelimit::InputTokens;
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::provider::{Call, DeploymentView, ProviderId, upstream_model_of};
-use litellm_ports::telemetry::{RequestLabels, RequestOutcome, StatusClass, Surface};
+use litellm_ports::telemetry::{
+    RequestLabels, RequestOutcome, StatusClass, Surface, TokenDirections,
+};
 use litellm_protocol::generate_content as gc;
 use litellm_protocol::messages::{CountTokensRequest, CountTokensResponse};
 use litellm_protocol::responses::InputTokensRequest;
@@ -27,7 +29,7 @@ use super::Inbound;
 use super::controls::call_policy;
 use super::gemini_native::{self, Countable, MEDIA_PART_TOKENS};
 use super::media_gate::{pointer_free, unique_keys};
-use super::pipeline::{check_wildcard, deployment_url};
+use super::pipeline::{check_wildcard, deployment_url, tenant_dims};
 use super::services::PipelineServices;
 use super::settle::settle_with_retries;
 use super::utils::token_counter_input;
@@ -314,6 +316,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
                     .map_or(0, |counted| counted.response.input_tokens),
                 tokens_out: 0,
                 cost: Decimal::ZERO,
+                extra_tokens: TokenDirections::default(),
             },
         );
     }
@@ -343,6 +346,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
             model_group: row.name,
             provider: "none".to_owned(),
             surface: Surface::CountTokens,
+            tenant: tenant_dims(&principal, &[]),
         });
         let (answer, ratelimit) = counted_in_rate(
             svc,
@@ -519,6 +523,7 @@ fn plan(group: ModelGroupId) -> CallPlan {
         served_group: group,
         deployment: None,
         provider: None,
+        captured_model: None,
         tags: Vec::new(),
         requested_class: None,
         end_user: RequestIdentities {

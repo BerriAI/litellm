@@ -4,8 +4,9 @@
 //! cardinality grows with deployments and not with tenants. Team, key, user, end user and
 //! request id are never labels.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use litellm_domain::ids::OrgId;
@@ -13,13 +14,21 @@ use litellm_domain::jobs::JobKind;
 use litellm_ports::async_jobs::{JobMetrics, PollOutcome};
 use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::{
-    LoopMetrics, LoopName, Metrics, RequestLabels, RequestOutcome, RoutingEvent, StatusClass,
-    Surface,
+    LoopMetrics, LoopName, Metrics, RequestLabels, RequestOutcome, RoutingEvent, ScrapeSource,
+    ServiceMetrics, StatusClass, Surface,
 };
 use prometheus::{
     CounterVec, Encoder, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder,
 };
 use rust_decimal::prelude::ToPrimitive;
+
+use crate::mapping::{MappingError, PrometheusConfig, RESERVED_FAMILY_PREFIXES, TenantCounter};
+use crate::platform::PlatformFamilies;
+use crate::service::ServiceFamilies;
+use crate::sources::{ScrapeSources, exposition};
+
+/// How long a scrape waits for one gauge source unless configured otherwise.
+pub const DEFAULT_SCRAPE_TIMEOUT: Duration = Duration::from_secs(2);
 
 const ORG_PRIVATE: &str = "org_private";
 const OTHER_ORG: &str = "other";
@@ -55,16 +64,20 @@ pub fn closed_label<'a>(value: &'a str, allowed: &[&str]) -> &'a str {
 pub struct MetricsRegistry {
     registry: Registry,
     org_whitelist: BTreeSet<OrgId>,
-    requests: CounterVec,
-    failures: CounterVec,
+    requests: TenantCounter,
+    failures: TenantCounter,
     durations: Durations,
-    tokens: CounterVec,
-    spend: CounterVec,
+    tokens: TenantCounter,
+    spend: TenantCounter,
     routing: Routing,
     cache_hits: CounterVec,
     cache_misses: CounterVec,
     bridge_lossy: CounterVec,
     control_rejected: CounterVec,
+    sources: ScrapeSources,
+    families: Mutex<BTreeMap<&'static str, (&'static [&'static str], CounterVec)>>,
+    pub(crate) service: ServiceFamilies,
+    pub(crate) platform: PlatformFamilies,
     job_polls: CounterVec,
     loop_last_success: GaugeVec,
     loop_failures: CounterVec,
@@ -220,32 +233,44 @@ impl Routing {
 
 impl MetricsRegistry {
     pub fn new(org_whitelist: BTreeSet<OrgId>) -> Result<MetricsRegistry, prometheus::Error> {
+        MetricsRegistry::with_prometheus(org_whitelist, &PrometheusConfig::default())
+    }
+
+    /// The registry with the tenant labels and series cap of `telemetry.prometheus`.
+    pub fn with_prometheus(
+        org_whitelist: BTreeSet<OrgId>,
+        config: &PrometheusConfig,
+    ) -> Result<MetricsRegistry, prometheus::Error> {
         let registry = Registry::new();
         Ok(MetricsRegistry {
-            requests: counter(
+            requests: TenantCounter::new(
                 &registry,
                 "litellm_requests_total",
                 "Requests by outcome class.",
                 &REQUEST_LABELS,
+                config,
             )?,
-            failures: counter(
+            failures: TenantCounter::new(
                 &registry,
                 "litellm_request_failures_total",
                 "Requests that ended in an error status.",
                 &REQUEST_LABELS,
+                config,
             )?,
             durations: Durations::new(&registry)?,
-            tokens: counter(
+            tokens: TenantCounter::new(
                 &registry,
                 "litellm_tokens_total",
                 "Tokens of served requests.",
                 &["model_group", "provider", "protocol", "direction"],
+                config,
             )?,
-            spend: counter(
+            spend: TenantCounter::new(
                 &registry,
                 "litellm_spend_total",
                 "Cost of served requests.",
                 &GROUP_LABELS,
+                config,
             )?,
             routing: Routing::new(&registry)?,
             cache_hits: counter(
@@ -272,6 +297,10 @@ impl MetricsRegistry {
                 "Request controls refused.",
                 &["control"],
             )?,
+            sources: ScrapeSources::new(&registry, DEFAULT_SCRAPE_TIMEOUT)?,
+            families: Mutex::new(BTreeMap::new()),
+            service: ServiceFamilies::new(&registry)?,
+            platform: PlatformFamilies::new(&registry)?,
             job_polls: counter(
                 &registry,
                 "litellm_async_job_poll_total",
@@ -292,7 +321,27 @@ impl MetricsRegistry {
         })
     }
 
-    /// The registry in the Prometheus text exposition format.
+    /// How long a scrape waits for one gauge source (`telemetry.metrics.scrape_timeout`).
+    pub fn with_scrape_timeout(mut self, timeout: Duration) -> MetricsRegistry {
+        self.sources.set_timeout(timeout);
+        self
+    }
+
+    /// Adds a gauge source that is read on every scrape. `name` is a closed identifier of the
+    /// source (it is the `source` label of the timeout counter).
+    pub fn register_source(&self, name: &'static str, source: Arc<dyn ScrapeSource>) {
+        self.sources.register(name, source);
+    }
+
+    /// One scrape: the registry followed by the gauges of every source that answered in time.
+    pub async fn scrape(&self) -> String {
+        let gauges = self.sources.collect().await;
+        let mut text = self.render();
+        text.push_str(&exposition(&gauges));
+        text
+    }
+
+    /// The registry alone in the Prometheus text exposition format.
     pub fn render(&self) -> String {
         let mut buffer = Vec::new();
         if let Err(error) = TextEncoder::new().encode(&self.registry.gather(), &mut buffer) {
@@ -302,7 +351,44 @@ impl MetricsRegistry {
     }
 
     fn listed(&self, l: &RequestLabels) -> bool {
-        l.org.is_none_or(|org| self.org_whitelist.contains(&org))
+        self.listed_org(l.org)
+    }
+
+    /// Whether the resources of `org` keep their own label values (`None`: a global resource).
+    pub(crate) fn listed_org(&self, org: Option<OrgId>) -> bool {
+        org.is_none_or(|org| self.org_whitelist.contains(&org))
+    }
+
+    /// The counter family `name` of a phase whose emitter lives elsewhere (MCP, managed files and
+    /// batches). Asking again for the same name and labels returns the same counter, so two
+    /// emitters never create the family twice.
+    pub fn register_family(
+        &self,
+        name: &'static str,
+        help: &str,
+        labels: &'static [&'static str],
+    ) -> Result<CounterVec, MappingError> {
+        if !RESERVED_FAMILY_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            return Err(MappingError::NotReserved(name.to_owned()));
+        }
+        let mut families = self.families.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((known, counter)) = families.get(name) {
+            return if *known == labels {
+                Ok(counter.clone())
+            } else {
+                Err(MappingError::FamilyLabelMismatch(name.to_owned()))
+            };
+        }
+        let counter = CounterVec::new(Opts::new(name, help), labels)
+            .map_err(|error| MappingError::Registry(error.to_string()))?;
+        self.registry
+            .register(Box::new(counter.clone()))
+            .map_err(|error| MappingError::Registry(error.to_string()))?;
+        families.insert(name, (labels, counter.clone()));
+        Ok(counter)
     }
 
     fn group_labels<'a>(&self, l: &'a RequestLabels) -> [&'a str; 3] {
@@ -374,6 +460,10 @@ impl Metrics for MetricsRegistry {
     fn request(&self, l: &RequestLabels, outcome: &RequestOutcome) {
         let [group, provider, surface] = self.group_labels(l);
         let org = self.org_label(l);
+        let listed = l
+            .tenant
+            .org
+            .filter(|caller| self.org_whitelist.contains(caller));
         let labels = [
             org.as_str(),
             group,
@@ -381,12 +471,20 @@ impl Metrics for MetricsRegistry {
             surface,
             outcome.status_class.label(),
         ];
-        self.requests.with_label_values(&labels).inc();
+        let mut folded = vec![
+            self.requests
+                .add(&labels, &l.tenant, listed, 1.0)
+                .then_some("litellm_requests_total"),
+        ];
         if matches!(
             outcome.status_class,
             StatusClass::ClientError | StatusClass::ServerError
         ) {
-            self.failures.with_label_values(&labels).inc();
+            folded.push(
+                self.failures
+                    .add(&labels, &l.tenant, listed, 1.0)
+                    .then_some("litellm_request_failures_total"),
+            );
         }
         let series = [group, provider, surface];
         Self::observe(&self.durations.request, &series, outcome.e2e);
@@ -397,18 +495,40 @@ impl Metrics for MetricsRegistry {
         if let Some(ttft) = outcome.ttft {
             Self::observe(&self.durations.ttft, &series, ttft);
         }
-        [("input", outcome.tokens_in), ("output", outcome.tokens_out)]
+        let directions = [("input", outcome.tokens_in), ("output", outcome.tokens_out)]
             .into_iter()
-            .for_each(|(direction, tokens)| {
+            .chain(
+                outcome
+                    .extra_tokens
+                    .labelled()
+                    .into_iter()
+                    .filter(|(_, tokens)| *tokens > 0),
+            );
+        for (direction, tokens) in directions {
+            folded.push(
                 self.tokens
-                    .with_label_values(&[group, provider, surface, direction])
-                    .inc_by(tokens.to_f64().unwrap_or(0.0));
-            });
+                    .add(
+                        &[group, provider, surface, direction],
+                        &l.tenant,
+                        listed,
+                        tokens.to_f64().unwrap_or(0.0),
+                    )
+                    .then_some("litellm_tokens_total"),
+            );
+        }
         let cost = outcome.cost.to_f64().unwrap_or(0.0);
         if cost < 0.0 {
             self.warn_negative_cost();
         }
-        self.spend.with_label_values(&series).inc_by(cost.max(0.0));
+        folded.push(
+            self.spend
+                .add(&series, &l.tenant, listed, cost.max(0.0))
+                .then_some("litellm_spend_total"),
+        );
+        folded
+            .into_iter()
+            .flatten()
+            .for_each(|metric| self.metric_series_folded(metric));
     }
 
     fn routing(&self, l: &RequestLabels, ev: RoutingEvent) {

@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "bucket": {
+      "type": "string"
+    },
+    "endpoint": {
+      "type": "string"
+    },
+    "hour_partition": {
+      "type": "boolean"
+    },
+    "key_partition": {
+      "type": "boolean"
+    },
+    "kms_key_id": {
+      "type": "string"
+    },
+    "object_format": {
+      "enum": [
+        "json",
+        "ndjson"
+      ],
+      "type": "string"
+    },
+    "path": {
+      "type": "string"
+    },
+    "put_concurrency": {
+      "type": "integer"
+    },
+    "region": {
+      "type": "string"
+    },
+    "sse": {
+      "enum": [
+        "aes256",
+        "aws_kms"
+      ],
+      "type": "string"
+    },
+    "team_partition": {
+      "type": "boolean"
+    }
+  },
+  "title": "S3Config",
+  "type": "object"
+}

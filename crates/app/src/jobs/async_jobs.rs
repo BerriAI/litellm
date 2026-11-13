@@ -805,6 +805,7 @@ impl AsyncJobService {
             .await
             .map_err(AppError::Admission)?;
         let plan = CallPlan {
+        captured_model: None,
             served_group: group,
             deployment: Some(deployment.id),
             provider: Some(deployment.provider.clone()),

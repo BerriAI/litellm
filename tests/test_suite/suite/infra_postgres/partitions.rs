@@ -1,6 +1,7 @@
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
+use litellm_infra_postgres::error::DbError;
 use litellm_infra_postgres::partitions::{PartitionedTable, default_rows, drop_before, ensure};
 use litellm_test_suite::pg::{TestDb, sqlstate};
 use sqlx::PgPool;
@@ -208,6 +209,101 @@ async fn archive_partitions_use_date_bounds() {
         .unwrap();
         assert_eq!(far, "billing_operations_archive_default");
         assert_eq!(default_rows(&mut conn, t).await.unwrap(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn day_partitioned_tables_follow_the_day_granularity() {
+    bounded(async {
+        let db = TestDb::fresh("partitions_day_tables").unwrap();
+        let pool = db.pool().await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let today = Timestamp::now().to_zoned(TimeZone::UTC).date();
+        for t in [PartitionedTable::EventLog, PartitionedTable::EventPayloads] {
+            assert_eq!(ensure(&mut conn, t, 3).await.unwrap(), 4, "{}", t.name());
+            assert_eq!(ensure(&mut conn, t, 3).await.unwrap(), 0, "{}", t.name());
+            let mut expected: Vec<String> = (0..4)
+                .map(|i| format!("{}_p{}", t.name(), (today + i.days()).strftime("%Y%m%d")))
+                .collect();
+            expected.push(format!("{}_default", t.name()));
+            expected.sort();
+            assert_eq!(partitions(&pool, t).await, expected);
+            assert_eq!(default_rows(&mut conn, t).await.unwrap(), 0);
+
+            let cutoff = utc_midnight(today + 2.days());
+            assert_eq!(drop_before(&mut conn, t, cutoff).await.unwrap(), 2);
+            assert_eq!(
+                partitions(&pool, t).await.len(),
+                3,
+                "two days and the default remain"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drop_refuses_partition_names_outside_the_granularity_rule() {
+    bounded(async {
+        let db = TestDb::fresh("partitions_name_rule").unwrap();
+        let pool = db.pool().await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        // The drop function acts on six or eight digits after `_p`, whatever the table's
+        // granularity; the caller's rule is stricter, so a day-style name on a month table and a
+        // month-style name on a day table are both refused.
+        sqlx::query!(
+            "CREATE TABLE spend_events_p20200101 PARTITION OF spend_events
+               FOR VALUES FROM ('2020-01-01 00:00:00+00') TO ('2020-01-02 00:00:00+00')"
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "CREATE TABLE event_log_p202001 PARTITION OF event_log
+               FOR VALUES FROM ('2020-01-01') TO ('2020-02-01')"
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            r#"CREATE TABLE "spend_events_p202001; DROP TABLE users" PARTITION OF spend_events
+                 FOR VALUES FROM ('2020-02-01 00:00:00+00') TO ('2020-03-01 00:00:00+00')"#
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let far = utc_midnight(current_month() + 10.years());
+
+        for t in [PartitionedTable::SpendEvents, PartitionedTable::EventLog] {
+            let before = partitions(&pool, t).await;
+            let error = drop_before(&mut conn, t, far).await.unwrap_err();
+            assert!(
+                matches!(error, DbError::PartitionName { count: 1, .. }),
+                "{}: {error}",
+                t.name()
+            );
+            assert!(!error.to_string().contains("DROP TABLE"));
+            assert_eq!(
+                partitions(&pool, t).await,
+                before,
+                "{}: no DDL ran",
+                t.name()
+            );
+        }
+
+        sqlx::query!("DROP TABLE spend_events_p20200101")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            drop_before(&mut conn, PartitionedTable::SpendEvents, far)
+                .await
+                .unwrap(),
+            0,
+            "a name the drop function does not match is left alone, not refused"
+        );
+        assert!(table_exists(&pool, "\"spend_events_p202001; DROP TABLE users\"").await);
     })
     .await;
 }

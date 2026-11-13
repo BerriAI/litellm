@@ -1,5 +1,6 @@
 //! Leader-elected background jobs (design §8.16).
 
+mod metrics;
 pub mod async_jobs;
 pub mod batches;
 pub mod executed_batch;
@@ -24,6 +25,7 @@ use litellm_ports::license::LicenseRepoError;
 use litellm_ports::ops::RegistryError;
 use litellm_ports::secrets::{DekRepoError, KekStoreError};
 
+pub use metrics::JobMetricsSource;
 pub use scheduler::JobScheduler;
 
 use crate::config::Snapshot;
@@ -199,7 +201,8 @@ mod partitions;
 
 pub use archive::{BillingArchive, DEFAULT_ARCHIVE_BATCH, fence_age};
 pub use partitions::{
-    DEFAULT_AHEAD_MONTHS, DEFAULT_MONTH_MARGIN, DEFAULT_RETENTION_MONTHS, PartitionMaintenance,
+    DAY_PARTITIONS_AHEAD, DEFAULT_AHEAD_MONTHS, DEFAULT_MONTH_MARGIN, DEFAULT_RETENTION_MONTHS,
+    PartitionMaintenance, partitions_ahead,
 };
 
 mod backfill;

@@ -446,6 +446,7 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
 
     fn plan(&self, live: &Live, ops: Vec<PlannedOp>, max_output: u64) -> CallPlan {
         CallPlan {
+        captured_model: None,
             served_group: live.requested.group,
             deployment: Some(live.deployment.id),
             provider: Some(live.deployment.provider.clone()),

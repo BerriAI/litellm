@@ -692,6 +692,7 @@ impl PassthroughService {
         };
         let request_meter = Meter::Input(InputUnit::Request);
         CallPlan {
+        captured_model: None,
             admit_effects: effects,
             served_group: ModelGroupId::new(target.id.ulid()),
             deployment: None,

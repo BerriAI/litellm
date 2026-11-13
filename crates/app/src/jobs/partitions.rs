@@ -6,7 +6,7 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use litellm_ports::clock::Clock;
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
-use litellm_ports::partitions::{PartitionMaintenanceRepo, PartitionedTable};
+use litellm_ports::partitions::{Granularity, PartitionMaintenanceRepo, PartitionedTable};
 
 use super::{Job, RunFailure, Schedule};
 
@@ -15,6 +15,19 @@ const PARTITION_MAINTENANCE_PERIOD: Duration = Duration::from_secs(86_400);
 
 /// Months created ahead of the current one (§8.16).
 pub const DEFAULT_AHEAD_MONTHS: i32 = 3;
+/// Days created ahead of the current one for the day-partitioned event log tables (§8.19.3).
+pub const DAY_PARTITIONS_AHEAD: i32 = 7;
+
+/// How far ahead the partitions of `t` are created: `months` for a monthly table,
+/// [`DAY_PARTITIONS_AHEAD`] days for a daily one. The start-up `ensure` and the daily job both
+/// use it, so a daily table has the same lead time before and after the first job run.
+pub fn partitions_ahead(t: PartitionedTable, months: i32) -> i32 {
+    match t.granularity() {
+        Granularity::Month => months,
+        Granularity::Day => DAY_PARTITIONS_AHEAD,
+    }
+}
+
 /// `spend_events` detail retention in months (§8.7, `spend_events.retention`).
 pub const DEFAULT_RETENTION_MONTHS: u32 = 13;
 /// How long after a UTC month starts the size cap still keeps the previous month: an admission
@@ -22,8 +35,9 @@ pub const DEFAULT_RETENTION_MONTHS: u32 = 13;
 pub const DEFAULT_MONTH_MARGIN: Duration = Duration::from_secs(3600);
 
 /// Daily partition maintenance (leader-elected, admin only): reports rows in a DEFAULT
-/// partition, creates the current and `ahead_months` next monthly partitions of both tables,
-/// then drops the `spend_events` months before `min(now − retention, month_start(earliest open
+/// partition, creates the current and `ahead_months` next monthly partitions of both ledger
+/// tables and the current and next [`DAY_PARTITIONS_AHEAD`] daily partitions of the event log
+/// tables (their drop belongs to `EventLogRetention`), then drops the `spend_events` months before `min(now − retention, month_start(earliest open
 /// operation))` (D23), and with `max_bytes` the oldest further months down to the earlier of
 /// the month of `now − month_margin` and the earliest open operation's month (E-T12-1).
 #[derive(Debug, Clone)]
@@ -61,7 +75,10 @@ impl<P: PartitionMaintenanceRepo, C: Clock> Job for PartitionMaintenance<P, C> {
             }
         }
         for t in PartitionedTable::ALL {
-            let created = self.repo.ensure(lease, t, self.ahead_months).await?;
+            let created = self
+                .repo
+                .ensure(lease, t, partitions_ahead(t, self.ahead_months))
+                .await?;
             if created > 0 {
                 tracing::info!(event = "partitions_created", table = t.name(), created);
             }

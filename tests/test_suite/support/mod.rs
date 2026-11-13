@@ -1,4 +1,5 @@
 pub(crate) mod fake_idp;
+pub(crate) mod guardrail_world;
 pub(crate) mod license_kit;
 pub(crate) mod saml_idp;
 pub(crate) mod scim_replay;

@@ -9,10 +9,11 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::ConnectInfo;
+use futures_util::FutureExt;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
@@ -20,6 +21,7 @@ use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use litellm_api_http::inbound::{self, Plane};
 use litellm_api_http::inference::{self as inference_http, AuthHeaderNames, Edge};
+use litellm_api_http::metrics as metrics_http;
 use litellm_api_http::ops::{self, DrainState};
 use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::admission::degrade::LocalLimiter;
@@ -30,18 +32,19 @@ use litellm_app::cache::{ResponseCache, RetentionNotRecorded};
 use litellm_app::catalog::CatalogRefreshJob;
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::seed::{SeedError, SeedImporter};
-use litellm_app::config::{ReloadError, Reloader, SnapshotHandle};
+use litellm_app::config::{ConfigSnapshotSource, ReloadError, Reloader, SnapshotHandle};
 use litellm_app::end_users::EndUserCache;
 use litellm_app::inference::models::Models;
 use litellm_app::inference::{
     BoundedCache, CredentialResolver, NoAttached, PipelineServices, PlatformCapabilities,
     Tokenizers,
 };
+use litellm_app::integrations::{ContentRecorder, PayloadStore, SnapshotPolicies};
 use litellm_app::jobs::{
     ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, DynJob,
     IdempotencyCleanup, JobScheduler, KeyLifecycle, MODEL_INFO_PERIOD, ModelDiscovery,
     ModelInfoCache, ModelInfoRefresh, OauthRefreshJob, PartitionMaintenance, PriceBackfill,
-    ProbeServices, PtuAccrual,
+    ProbeServices, PtuAccrual, partitions_ahead,
 };
 use litellm_app::license::{GateCounters, LicenseHandle, RuntimeGate};
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
@@ -55,14 +58,17 @@ use litellm_app::responses::ResponseStore;
 use litellm_app::responses::background::BackgroundRegistry;
 use litellm_app::responses::{ResponsesService, StoredResponses};
 use litellm_app::router::Router as CallRouter;
+use litellm_app::router::deployment_metrics::{DeploymentCapacitySource, DeploymentStateSource};
 use litellm_app::router::health::HealthView;
 use litellm_app::secrets::kek::KekRewrapJob;
+use litellm_app::guardrails::binder::NoGuardrails;
 use litellm_app::secrets::{CredentialService, OauthTokenVault, PlaintextCache, TeamSealer};
+use litellm_app::session_summary::SessionSummaries;
 use litellm_app::uploads::BodyLimits;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::cost::catalog::IntegrityLimits;
-use litellm_domain::ids::InstanceId;
-use litellm_domain::secret_ref::SecretField;
+use litellm_domain::ids::{InstanceId, OrgId};
+use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
@@ -70,6 +76,7 @@ use litellm_infra_cloud_auth::device_flow::{
     COPILOT_TOKEN_URL, CopilotTokenExchange, OauthTokenExchange,
 };
 use litellm_infra_cloud_auth::token_http::TokenEgress;
+use litellm_infra_http::k8s::K8sObserver;
 use litellm_infra_http::ws::HttpSocketDialer;
 use litellm_infra_http::{Egress, HttpClients, SystemResolver};
 use litellm_infra_postgres::audit::PgAuditSink;
@@ -79,6 +86,7 @@ use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::credentials::{PgCredentialRepo, PgOauthCredentialRepo};
 use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
 use litellm_infra_postgres::end_users::PgEndUserRepo;
+use litellm_infra_postgres::event_log::PgEventPayloads;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo};
@@ -86,10 +94,12 @@ use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
 use litellm_infra_postgres::keys::PgKeyRepo;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
+use litellm_infra_postgres::platform_stats::PgPlatformStats;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::responses::PgResponseRepo;
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
+use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
@@ -102,11 +112,19 @@ use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_redis::{
     KeySpace, RedisCache, RedisClient, RedisEventWake, RedisHealthStore, RedisLimiter, RedisMode,
-    RedisOauthTokens, RedisStatus,
+    RedisOauthTokens, RedisSessionSummaries, RedisStatus,
 };
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
+use litellm_infra_telemetry::budget_sources::{COUNTS_TTL, OrgBudgetSource, PlatformCountsSource};
+use litellm_infra_telemetry::export::{ExportSource, ExportStats};
+use litellm_infra_telemetry::ledger_sources::{LEDGER_TTL, LedgerSource};
+use litellm_infra_telemetry::listener::{MetricsTls, ServeConfig, serve as serve_metrics};
 use litellm_infra_telemetry::metrics::MetricsRegistry;
+use litellm_infra_telemetry::otlp::{
+    LegacyOtel, OtlpConfig, OtlpExporter, OtlpHeaders, legacy_otel,
+};
+use litellm_infra_telemetry::sentry::{SentryClient, SentryConfig, install_panic_hook};
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_infra_tokenizer::{builtin_names, load_builtin};
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
@@ -119,6 +137,8 @@ use litellm_ports::passthrough::PassthroughCredentials;
 use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
+use litellm_ports::session_summary::NoSessionFallback;
+use litellm_ports::telemetry::{PlatformMetrics, PlatformStats, ServiceMetrics};
 use litellm_ports::session::SocketDialer;
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
@@ -129,9 +149,10 @@ use tokio_util::task::TaskTracker;
 use tower::ServiceExt;
 
 use crate::config::{
-    self, BootstrapConfig, LoadedConfig, POSTGRES_LISTEN_URL, POSTGRES_READ_REPLICA_URL,
-    POSTGRES_URL, REDIS_URL, RedisTopology, ServerSection, UrlKind, check_drain_token,
-    check_master_key, redis_node_key,
+    self, BootstrapConfig, LoadedConfig, MetricsSection, OtlpSection, POSTGRES_LISTEN_URL,
+    POSTGRES_READ_REPLICA_URL, POSTGRES_URL, REDIS_URL, RedisTopology, SentrySection,
+    ServerSection, UrlKind, check_drain_token, check_master_key, check_metrics_token,
+    redis_node_key,
 };
 use crate::hot_reload::ConfigWatcher;
 use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
@@ -150,6 +171,7 @@ pub(crate) const LICENSE_EVALUATION: &str = "license_evaluation";
 const SCHEDULER: &str = "scheduler";
 const HTTP_LISTEN: &str = "http_listen";
 const READY: &str = "ready";
+const PLATFORM_EXPORT: &str = "platform_export";
 
 /// How often unled jobs try their lock (and the election `lock_timeout`).
 const ELECTION_INTERVAL: Duration = Duration::from_secs(5);
@@ -307,6 +329,8 @@ struct Lifecycle {
     grace: Duration,
     readiness: Option<Arc<ReadinessWriter>>,
     http: Option<(CancellationToken, JoinHandle<()>)>,
+    metrics: Option<(CancellationToken, JoinHandle<()>)>,
+    exports: Option<PlatformExport>,
     inference: Option<InferenceHandles>,
     background_stop: CancellationToken,
     background: JoinSet<()>,
@@ -322,6 +346,8 @@ impl Lifecycle {
             grace: Duration::ZERO,
             readiness: None,
             http: None,
+            metrics: None,
+            exports: None,
             inference: None,
             background_stop: CancellationToken::new(),
             background: JoinSet::new(),
@@ -356,6 +382,14 @@ struct Secrets {
     master_key: Option<SecretValue>,
     /// `server.drain_token`, length-checked.
     drain_token: Option<SecretValue>,
+    /// `telemetry.metrics.bearer_token_ref`, length-checked.
+    metrics_bearer: Option<SecretValue>,
+    /// The certificate and key of `telemetry.metrics.tls_cert_ref` and `tls_key_ref`.
+    metrics_tls: Option<MetricsTls>,
+    /// `[telemetry.otlp]` with its header values resolved, when an endpoint is set.
+    otlp: Option<OtlpConfig>,
+    /// `[telemetry.sentry]` with its DSN resolved, when one is set.
+    sentry: Option<SentryConfig>,
 }
 
 /// Products of the `bootstrap_config` step.
@@ -391,9 +425,11 @@ async fn start(
         xff_hops = proxies.xff_hops,
         "bootstrap configuration loaded"
     );
+    report_legacy_otel_variables();
     life.completed(BOOTSTRAP_CONFIG);
     let secrets = secrets_kek(cfg, &boot.http).await?;
     life.completed(SECRETS_KEK);
+    life.exports = Some(platform_export(&secrets, &boot, &log)?);
     let heartbeat = InstanceHeartbeat {
         instance,
         role,
@@ -413,7 +449,11 @@ async fn start(
     let keys = KeySpace::new(&redis_config.key_prefix);
     let redis = RedisClient::connect_lazy(redis_config);
     life.completed(REDIS);
-    let (reloader, snapshot) = load_config(cfg, &pools, &secrets, life).await?;
+    let metrics = metrics_registry(cfg)?;
+    if let Some(exports) = &life.exports {
+        exports.register(&metrics);
+    }
+    let (reloader, snapshot) = load_config(cfg, &pools, &secrets, &metrics, life).await?;
     let limiter = RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL);
     let auth = authenticator(cfg, &pools, limiter, &snapshot, secrets.master_key.clone())?;
     let credential_service = Arc::new(CredentialService::new(
@@ -465,12 +505,12 @@ async fn start(
         .await
         .map_err(fail(SCHEDULER, Exit::Dependency, "postgres_error"))?;
     life.lock = Some(lock.clone());
-    let billing = PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen));
+    let billing = PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen))
+        .with_metrics(Arc::clone(&metrics) as Arc<dyn PlatformMetrics>);
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
-    let providers = provider_services(&boot, &secrets, &snapshot, &credential_service)?;
-    let metrics = MetricsRegistry::new(BTreeSet::new())
-        .map(Arc::new)
-        .map_err(fail(SCHEDULER, Exit::Other, "metrics_invalid"))?;
+    register_scrape_sources(&metrics, cfg, &pools, &snapshot, &health_store);
+    let providers =
+        provider_services(&boot, &secrets, &snapshot, &metrics, &credential_service)?;
     model_info_loop(
         cfg,
         role,
@@ -509,6 +549,10 @@ async fn start(
     for job in identity.jobs(&pools)? {
         jobs.register(job);
     }
+    metrics.register_source(
+        "jobs",
+        Arc::new(jobs.metrics_source(Arc::new(PgJobRunStats::new(&pools)))),
+    );
     let (pg_health, pg_health_feed) = PgHealthFeed::channel();
     let recovery_hooks = p4_wiring::recovery_hooks(&responses_store, cfg);
     let recovery_hooks_registered = recovery_hooks.len();
@@ -545,7 +589,7 @@ async fn start(
                 instance,
                 live,
                 readiness: readiness.handle.clone(),
-                metrics,
+                metrics: Arc::clone(&metrics),
             })?;
             life.inference = Some(inference.shutdown_handles());
             inference.surface.load_routes().await.map_err(fail(
@@ -571,6 +615,7 @@ async fn start(
         snapshot,
         redis,
         pg_health,
+        metrics: Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
         log,
         path,
     };
@@ -586,6 +631,7 @@ async fn start(
         )
         .await?,
     );
+    life.metrics = Some(metrics_listen(cfg, &secrets, metrics, readiness.handle.clone()).await?);
     life.completed(HTTP_LISTEN);
     // Logged first so that no `/health/ready` 200 precedes the `ready` step.
     life.completed(READY);
@@ -676,17 +722,114 @@ struct ProviderServices {
     families: Families,
 }
 
+/// The registry of the process, built before anything that reports into it.
+fn metrics_registry(cfg: &BootstrapConfig) -> Result<Arc<MetricsRegistry>, StartupError> {
+    let org_whitelist: BTreeSet<OrgId> = cfg
+        .telemetry
+        .metrics
+        .org_whitelist
+        .iter()
+        .copied()
+        .collect();
+    let prometheus = cfg.telemetry.prometheus.build().map_err(fail(
+        SCHEDULER,
+        Exit::Config,
+        "metrics_invalid",
+    ))?;
+    let metrics = MetricsRegistry::with_prometheus(org_whitelist, &prometheus)
+        .map_err(fail(SCHEDULER, Exit::Other, "metrics_invalid"))?
+        .with_scrape_timeout(cfg.telemetry.metrics.scrape_timeout);
+    Ok(Arc::new(metrics))
+}
+
+/// The gauges read at scrape time from the ledger, the tenancy tables, the route health and the
+/// published snapshot. The job gauges are registered with the scheduler, once every job is.
+fn register_scrape_sources(
+    metrics: &MetricsRegistry,
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    snapshot: &SnapshotHandle,
+    health: &Arc<RedisHealthStore>,
+) {
+    let org_whitelist: BTreeSet<OrgId> = cfg
+        .telemetry
+        .metrics
+        .org_whitelist
+        .iter()
+        .copied()
+        .collect();
+    let stats: Arc<dyn PlatformStats> = Arc::new(PgPlatformStats::new(pools));
+    metrics.register_source(
+        "platform_counts",
+        Arc::new(PlatformCountsSource::new(Arc::clone(&stats), COUNTS_TTL)),
+    );
+    metrics.register_source(
+        "org_budget",
+        Arc::new(OrgBudgetSource::new(stats, &org_whitelist)),
+    );
+    let store: Arc<dyn HealthStore> = Arc::clone(health) as Arc<dyn HealthStore>;
+    metrics.register_source(
+        "deployment_state",
+        Arc::new(DeploymentStateSource::new(
+            Arc::clone(&store),
+            snapshot.clone(),
+            org_whitelist.clone(),
+        )),
+    );
+    metrics.register_source(
+        "deployment_capacity",
+        Arc::new(DeploymentCapacitySource::new(
+            store,
+            snapshot.clone(),
+            org_whitelist,
+        )),
+    );
+    metrics.register_source(
+        "ledger",
+        Arc::new(LedgerSource::new(
+            Arc::new(PgLedgerStats::new(pools)),
+            LEDGER_TTL,
+        )),
+    );
+    metrics.register_source(
+        "config_snapshot",
+        Arc::new(ConfigSnapshotSource::new(
+            snapshot.clone(),
+            Arc::new(SystemClock),
+        )),
+    );
+}
+
+/// Feeds the results of K8s pod discovery into the registry.
+struct K8sMetrics(Arc<dyn ServiceMetrics>);
+
+impl K8sObserver for K8sMetrics {
+    fn pods(&self, deployment: &str, n: u32) {
+        self.0.k8s_pods(deployment, n);
+    }
+
+    fn dns_error(&self) {
+        self.0.k8s_dns_error();
+    }
+}
+
 fn provider_services(
     boot: &Bootstrap,
     secrets: &Secrets,
     snapshot: &SnapshotHandle,
+    metrics: &Arc<MetricsRegistry>,
     service: &Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
 ) -> Result<ProviderServices, StartupError> {
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let prices: Arc<dyn PriceLookup> = Arc::new(SnapshotPrices::new(snapshot.clone()));
+    let service_metrics: Arc<dyn ServiceMetrics> = Arc::clone(metrics) as Arc<dyn ServiceMetrics>;
+    let http = boot
+        .http
+        .clone()
+        .with_k8s_observer(Arc::new(K8sMetrics(service_metrics)));
     let deps = CompatDeps {
-        http: boot.http.clone(),
+        http: http.clone(),
         global_policy: cfg.http.global_url_policy(),
         quirks: builtin_registry(),
         prices: Arc::clone(&prices),
@@ -705,14 +848,14 @@ fn provider_services(
     );
     let native = NativeDeps {
         ollama: OllamaDeps {
-            http: boot.http.clone(),
+            http: http.clone(),
             global_policy: cfg.http.global_url_policy(),
             prices: Arc::clone(&prices),
             clock: Arc::clone(&clock),
             ids: Arc::new(UlidGen),
         },
         openai: OpenAiDeps {
-            http: boot.http.clone(),
+            http: http.clone(),
             global_policy: cfg.http.global_url_policy(),
             sockets: Arc::clone(&sockets),
             prices: Arc::clone(&prices),
@@ -720,14 +863,14 @@ fn provider_services(
             ids: Arc::new(UlidGen),
         },
         google: GoogleNativeDeps {
-            http: boot.http.clone(),
+            http: http.clone(),
             global_policy: cfg.http.global_url_policy(),
             sockets,
             prices,
             clock: Arc::clone(&clock),
         },
         anthropic: SkillsDeps {
-            http: boot.http.clone(),
+            http: http.clone(),
             global_policy: cfg.http.global_url_policy(),
             clock,
             ids: Arc::new(UlidGen),
@@ -813,7 +956,11 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let ids: Arc<dyn IdGen> = Arc::new(UlidGen);
     let rng: Arc<dyn RandomDraw> = Arc::new(OsRandom);
     let limiter = Arc::new(RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL));
-    let health = Arc::new(HealthView::new(store.clone(), Arc::clone(&clock)));
+    let service_metrics: Arc<dyn ServiceMetrics> = Arc::clone(&metrics) as Arc<dyn ServiceMetrics>;
+    let health = Arc::new(
+        HealthView::new(store.clone(), Arc::clone(&clock))
+            .with_cooldown_metrics(snapshot.clone(), Arc::clone(&service_metrics)),
+    );
     let ProviderServices {
         registry,
         credentials,
@@ -891,6 +1038,23 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         fail_open = cfg.ratelimit.fail_open,
         "pipeline_services_ready"
     );
+    let content = Arc::new(ContentRecorder::new(
+        Arc::new(SnapshotPolicies::new(snapshot.clone())),
+        PayloadStore::new(
+            Arc::clone(&team_sealer),
+            PgEventPayloads::new(pools),
+            Arc::clone(&ids),
+            Arc::clone(&clock),
+        ),
+        Arc::clone(&clock),
+    ));
+    let tasks = TaskTracker::new();
+    let sessions = Arc::new(SessionSummaries::new(
+        Arc::new(RedisSessionSummaries::new(redis.clone(), keys.clone())),
+        Arc::new(NoSessionFallback),
+        Arc::clone(&service_metrics),
+        tasks.clone(),
+    ));
     let admission: Arc<dyn litellm_app::inference::CallAdmission> = Arc::new(admission);
     let jobs = Arc::new(litellm_app::jobs::async_jobs::AsyncJobService::new(
         litellm_app::jobs::async_jobs::JobServices {
@@ -914,16 +1078,19 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         router,
         cache: Arc::new(cache),
         plugins: Arc::from(Vec::new()),
+        guardrails: Arc::new(NoGuardrails),
         attached: Arc::new(NoAttached),
         providers: registry,
         snapshot: snapshot.clone(),
         tokenizers: Arc::new(tokenizers(cfg)?),
         sealer: Arc::new(sealer),
         metrics: Arc::clone(&metrics) as Arc<dyn litellm_ports::telemetry::Metrics>,
+        service_metrics,
         clock: Arc::clone(&clock),
         ids,
         rng,
         capabilities: Arc::new(capabilities),
+        content,
         credentials,
         effort: Arc::new(cfg.bridge.effort_table()),
         responses,
@@ -932,7 +1099,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         cfg: cfg
             .inference
             .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION),
-        tasks: TaskTracker::new(),
+        tasks,
+        sessions,
     });
     let drain = DrainState::new();
     let event_log: Arc<dyn EventLogGate> = Arc::new(EventLogThrottle::new(
@@ -1149,6 +1317,13 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         Some(source) => Some(resolve_drain_token(source, &resolver).await?),
         None => None,
     };
+    let metrics_bearer = match &cfg.telemetry.metrics.bearer_token_ref {
+        Some(reference) => Some(resolve_metrics_token(reference, &resolver).await?),
+        None => None,
+    };
+    let metrics_tls = resolve_metrics_tls(&cfg.telemetry.metrics, &resolver).await?;
+    let otlp = resolve_otlp(&cfg.telemetry.otlp, &resolver).await?;
+    let sentry = resolve_sentry(&cfg.telemetry.sentry, &resolver).await?;
     Ok(Secrets {
         keyring,
         resolver: Arc::new(resolver),
@@ -1158,7 +1333,55 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         redis,
         master_key,
         drain_token,
+        metrics_bearer,
+        metrics_tls,
+        otlp,
+        sentry,
     })
+}
+
+/// Resolves `telemetry.metrics.bearer_token_ref`; the resolved token must meet the length rule
+/// (exit 2). Errors never carry the value.
+async fn resolve_metrics_token(
+    reference: &SecretRef,
+    resolver: &Resolver,
+) -> Result<SecretValue, StartupError> {
+    let value = resolve_reference(reference, resolver).await?;
+    check_metrics_token(&value).map_err(fail(
+        SECRETS_KEK,
+        Exit::Config,
+        "metrics_token_invalid",
+    ))?;
+    Ok(value)
+}
+
+async fn resolve_reference(
+    reference: &SecretRef,
+    resolver: &Resolver,
+) -> Result<SecretValue, StartupError> {
+    resolver.resolve(reference).await.map_err(fail(
+        SECRETS_KEK,
+        Exit::Dependency,
+        "secret_resolve_failed",
+    ))
+}
+
+/// Resolves the PEM certificate chain and private key of the metrics port, when both are
+/// configured, and builds the TLS acceptor from them (exit 2 when they are unusable).
+async fn resolve_metrics_tls(
+    metrics: &MetricsSection,
+    resolver: &Resolver,
+) -> Result<Option<MetricsTls>, StartupError> {
+    let (Some(cert), Some(key)) = (&metrics.tls_cert_ref, &metrics.tls_key_ref) else {
+        return Ok(None);
+    };
+    let cert = resolve_reference(cert, resolver).await?;
+    let key = resolve_reference(key, resolver).await?;
+    MetricsTls::from_pem(&cert, &key).map(Some).map_err(fail(
+        SECRETS_KEK,
+        Exit::Config,
+        "metrics_tls_invalid",
+    ))
 }
 
 /// Resolves `server.drain_token`; a resolved reference must meet the length rule (exit 2), an
@@ -1286,14 +1509,15 @@ async fn postgres(
     Ok((pools, state.active))
 }
 
-/// Creates the ledger partitions of this UTC month and the months ahead before the instance takes
-/// traffic (E-T12-1): until an admin instance's `partition_maintenance` runs, a settlement would
-/// otherwise land in a DEFAULT partition, which makes that month's creation fail for good.
+/// Creates the ledger partitions of this UTC month and the months (days for the daily event log
+/// tables) ahead before the instance takes traffic (E-T12-1): until an admin instance's
+/// `partition_maintenance` runs, a settlement would otherwise land in a DEFAULT partition, which
+/// makes that month's creation fail for good.
 async fn ensure_partitions(pools: &PgPools, lock_timeout: Duration) -> Result<(), StartupError> {
     let partitions = PgPartitionMaintenance::new(pools, lock_timeout, Arc::new(UlidGen));
     for t in PartitionedTable::ALL {
         let created = partitions
-            .ensure_unfenced(t, DEFAULT_AHEAD_MONTHS)
+            .ensure_unfenced(t, partitions_ahead(t, DEFAULT_AHEAD_MONTHS))
             .await
             .map_err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed"))?;
         tracing::info!(event = "partitions_ensured", table = t.name(), created);
@@ -1364,19 +1588,23 @@ async fn load_config(
     cfg: &BootstrapConfig,
     pools: &PgPools,
     secrets: &Secrets,
+    metrics: &Arc<MetricsRegistry>,
     life: &mut Lifecycle,
 ) -> Result<(PgReloader, SnapshotHandle), StartupError> {
+    let platform = Arc::clone(metrics) as Arc<dyn PlatformMetrics>;
     let source = PgSnapshotSource::new(
         pools,
         secrets.listen_url.clone(),
         format!("litellm_listen_{}", instance_suffix(life.instance)),
-    );
-    let (mut reloader, snapshot) = Reloader::new(
+    )
+    .with_metrics(Arc::clone(&platform));
+    let (reloader, snapshot) = Reloader::new(
         source,
         PgCatalogStore::new(pools, Arc::new(UlidGen)),
         SystemClock,
         cfg.config_sync.reload_config(),
     );
+    let mut reloader = reloader.with_metrics(platform);
     reloader
         .subscribe()
         .await
@@ -1667,6 +1895,7 @@ struct Loops<'a> {
     redis: RedisClient,
     /// Where every PostgreSQL probe result also goes (billing recovery, R6).
     pg_health: PgHealthSender,
+    metrics: Arc<dyn ServiceMetrics>,
     log: LogHandle,
     path: &'a Path,
 }
@@ -1697,6 +1926,7 @@ fn spawn_tasks(
         Probes {
             writer: Arc::clone(&readiness.writer),
             pg_health: loops.pg_health,
+            metrics: loops.metrics,
             pools: pools.clone(),
             required: cfg.postgres.durability,
             redis: loops.redis,
@@ -1718,6 +1948,7 @@ fn spawn_tasks(
 struct Probes {
     writer: Arc<ReadinessWriter>,
     pg_health: PgHealthSender,
+    metrics: Arc<dyn ServiceMetrics>,
     pools: PgPools,
     required: Durability,
     redis: RedisClient,
@@ -1731,6 +1962,7 @@ async fn probe_loop(probes: Probes, stop: CancellationToken) {
     let Probes {
         writer,
         pg_health,
+        metrics,
         pools,
         required,
         redis,
@@ -1744,7 +1976,14 @@ async fn probe_loop(probes: Probes, stop: CancellationToken) {
             () = stop.cancelled() => return,
             _ = ticker.tick() => {}
         }
+        let probed = Instant::now();
         let postgres = probe_postgres(&pools, required, timeout).await;
+        if postgres == PostgresHealth::Ok {
+            metrics.dependency_latency("postgres", probed.elapsed());
+        }
+        if let Ok(Ok(took)) = tokio::time::timeout(timeout, redis.ping()).await {
+            metrics.dependency_latency("redis", took);
+        }
         let redis_health = match redis.status() {
             RedisStatus::Up => RedisHealth::Up,
             RedisStatus::Down { .. } => RedisHealth::Down,
@@ -1823,6 +2062,55 @@ async fn http_listen(
         connection_builder(&cfg.server),
         cfg.server.header_read_timeout,
         cfg.server.shutdown_grace,
+        stop.clone(),
+    ));
+    Ok((stop, task))
+}
+
+/// Binds the dedicated metrics port and serves `/metrics`, `/health/live` and `/health/ready`
+/// on it (plan D2): over TLS when a certificate is configured, behind the bearer token when one
+/// is. On every role, since every instance has its own metrics and its own readiness.
+async fn metrics_listen(
+    cfg: &BootstrapConfig,
+    secrets: &Secrets,
+    registry: Arc<MetricsRegistry>,
+    readiness: ReadinessHandle,
+) -> Result<(CancellationToken, JoinHandle<()>), StartupError> {
+    let section = &cfg.telemetry.metrics;
+    let listener = TcpListener::bind(section.listen).await.map_err(fail(
+        HTTP_LISTEN,
+        Exit::Other,
+        "metrics_bind_failed",
+    ))?;
+    let transport = match (&secrets.metrics_tls, section.listen.ip().is_loopback()) {
+        (Some(_), _) => "tls",
+        (None, true) => "plaintext_loopback",
+        (None, false) => {
+            tracing::warn!(listen = %section.listen, "metrics_plaintext");
+            "plaintext"
+        }
+    };
+    tracing::info!(
+        listen = %section.listen,
+        transport,
+        authenticated = secrets.metrics_bearer.is_some(),
+        org_whitelist = section.org_whitelist.len(),
+        "metrics_listening"
+    );
+    let scrape: metrics_http::Scrape = Arc::new(move || {
+        let registry = Arc::clone(&registry);
+        async move { registry.scrape().await }.boxed()
+    });
+    let router = metrics_http::router(readiness, scrape, secrets.metrics_bearer.clone());
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(serve_metrics(
+        listener,
+        router,
+        secrets.metrics_tls.clone(),
+        ServeConfig {
+            header_read_timeout: cfg.server.header_read_timeout,
+            grace: cfg.server.shutdown_grace,
+        },
         stop.clone(),
     ));
     Ok((stop, task))
@@ -1932,6 +2220,12 @@ impl Lifecycle {
                 tracing::error!(%error, "http server task failed");
             }
         }
+        if let Some((stop, task)) = self.metrics.take() {
+            stop.cancel();
+            if let Err(error) = task.await {
+                tracing::error!(%error, "metrics server task failed");
+            }
+        }
         if let Some(inference) = self.inference.take() {
             finish_calls(inference, self.grace.saturating_sub(draining.elapsed())).await;
         }
@@ -1947,6 +2241,9 @@ impl Lifecycle {
         }
         if let Some(lock) = &self.lock {
             lock.close().await;
+        }
+        if let Some(exports) = self.exports.take() {
+            exports.shutdown().await;
         }
         let closed = match &self.pools {
             Some(pools) => pools.close().await,
@@ -2025,5 +2322,133 @@ async fn finish_calls(inference: InferenceHandles, remaining: Duration) {
             batch_runs = batch_runs.len(),
             "calls_left_to_recovery: their leases expire and billing recovery settles them"
         );
+    }
+}
+
+/// Names the old OpenTelemetry environment variables that are set. The gateway reads none of
+/// them: each one is reported with the `[telemetry.otlp]` key that replaces it, or as
+/// unsupported. Values are never read.
+fn report_legacy_otel_variables() {
+    for name in std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()) {
+        match legacy_otel(&name) {
+            Some(LegacyOtel::Key(key)) => tracing::warn!(
+                variable = %name,
+                replacement = key,
+                "legacy_otel_variable_ignored: set the telemetry.otlp key instead"
+            ),
+            Some(LegacyOtel::Unsupported) => {
+                tracing::warn!(variable = %name, "legacy_otel_variable_unsupported");
+            }
+            None => {}
+        }
+    }
+}
+
+/// Resolves one secret that is given inline or as a reference.
+async fn resolve_field(
+    source: &SecretField,
+    resolver: &Resolver,
+) -> Result<SecretValue, StartupError> {
+    match source {
+        SecretField::Inline(value) => Ok(value.clone()),
+        SecretField::Reference(reference) => resolve_reference(reference, resolver).await,
+    }
+}
+
+/// `[telemetry.otlp]` with the header values resolved (exit 2 when it is unusable). Errors never
+/// carry a header value.
+async fn resolve_otlp(
+    section: &OtlpSection,
+    resolver: &Resolver,
+) -> Result<Option<OtlpConfig>, StartupError> {
+    let mut pairs = Vec::with_capacity(section.headers().len());
+    for (name, source) in section.headers() {
+        pairs.push((name.clone(), resolve_field(source, resolver).await?));
+    }
+    let headers =
+        OtlpHeaders::new(pairs).map_err(fail(SECRETS_KEK, Exit::Config, "otlp_headers_invalid"))?;
+    section
+        .config(headers)
+        .map_err(fail(SECRETS_KEK, Exit::Config, "otlp_invalid"))
+}
+
+/// `[telemetry.sentry]` with the DSN resolved (exit 2 when it is unusable). Errors never carry
+/// the DSN.
+async fn resolve_sentry(
+    section: &SentrySection,
+    resolver: &Resolver,
+) -> Result<Option<SentryConfig>, StartupError> {
+    let Some(source) = section.dsn() else {
+        return Ok(None);
+    };
+    let dsn = resolve_field(source, resolver).await?;
+    section
+        .config(&dsn)
+        .map(Some)
+        .map_err(fail(SECRETS_KEK, Exit::Config, "sentry_dsn_invalid"))
+}
+
+/// The platform exporters that run: OTLP traces and Sentry reports.
+struct PlatformExport {
+    otlp: Option<OtlpExporter>,
+    sentry: Option<SentryClient>,
+}
+
+/// Starts the exporters of the resolved configuration. Their queues are bounded and their
+/// delivery runs in background tasks, so a collector that is down never reaches a request.
+fn platform_export(
+    secrets: &Secrets,
+    boot: &Bootstrap,
+    log: &LogHandle,
+) -> Result<PlatformExport, StartupError> {
+    let policy = boot.loaded.config.http.global_url_policy();
+    let otlp = secrets
+        .otlp
+        .as_ref()
+        .map(|config| OtlpExporter::start(config, &boot.http, policy.clone(), log.otlp_slot()))
+        .transpose()
+        .map_err(fail(PLATFORM_EXPORT, Exit::Config, "otlp_start_failed"))?;
+    let sentry = secrets
+        .sentry
+        .as_ref()
+        .map(|config| SentryClient::start(config, &boot.http, policy, log.sentry_slot()))
+        .transpose()
+        .map_err(fail(PLATFORM_EXPORT, Exit::Config, "sentry_start_failed"))?;
+    if sentry.is_some() {
+        install_panic_hook(log.sentry_slot());
+    }
+    tracing::info!(
+        otlp = otlp.is_some(),
+        sentry = sentry.is_some(),
+        "platform_export_started"
+    );
+    Ok(PlatformExport { otlp, sentry })
+}
+
+impl PlatformExport {
+    fn stats(&self) -> Vec<Arc<ExportStats>> {
+        let otlp = self
+            .otlp
+            .iter()
+            .map(|exporter| Arc::clone(exporter.stats()));
+        let sentry = self.sentry.iter().map(|client| Arc::clone(client.stats()));
+        otlp.chain(sentry).collect()
+    }
+
+    /// Publishes the export counters on `/metrics` when any exporter runs.
+    fn register(&self, metrics: &MetricsRegistry) {
+        let stats = self.stats();
+        if !stats.is_empty() {
+            metrics.register_source("platform_export", Arc::new(ExportSource::new(stats)));
+        }
+    }
+
+    async fn shutdown(self) {
+        if let Some(otlp) = self.otlp {
+            otlp.shutdown().await;
+        }
+        if let Some(sentry) = self.sentry {
+            sentry.shutdown().await;
+        }
     }
 }

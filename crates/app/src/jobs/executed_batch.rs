@@ -493,6 +493,7 @@ fn plan_of(request_id: RequestId, facts: &[LineFacts], range: &Range<usize>) -> 
         })
         .collect::<Option<Vec<_>>>()?;
     Some(CallPlan {
+        captured_model: None,
         served_group: head.group,
         deployment: None,
         provider: None,

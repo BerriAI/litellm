@@ -15,7 +15,7 @@ use litellm_domain::router::continuation::{
 };
 use litellm_domain::usage::Usage;
 use litellm_ports::provider::{DeploymentView, FrozenRequest, ProviderId, upstream_model_of};
-use litellm_ports::telemetry::RoutingEvent;
+use litellm_ports::telemetry::{RoutingEvent, TokenDirections};
 use rust_decimal::Decimal;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use super::CallEndpoint;
 use super::attempt::{AttemptEnd, Served, Stop, attempt_span};
 use super::pipeline::{CallPipeline, Frozen, deployment_url, frozen_request};
+use super::settle::extra_tokens;
 use super::stream::StreamSuccess;
 use crate::catalog::lookup;
 use crate::config::Snapshot;
@@ -95,6 +96,7 @@ pub struct Carried {
     pub prompt: u64,
     pub output: u64,
     pub cost: Decimal,
+    pub extra_tokens: TokenDirections,
 }
 
 impl Carried {
@@ -108,6 +110,7 @@ impl Carried {
                 .saturating_add(usage.output_text)
                 .saturating_add(usage.output_reasoning),
             cost: self.cost,
+            extra_tokens: self.extra_tokens.plus(extra_tokens(usage)),
         }
     }
 

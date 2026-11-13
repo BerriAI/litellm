@@ -5,7 +5,7 @@
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::cache::CachePolicy;
-use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
+use litellm_domain::ids::{DeploymentId, GuardrailId, ModelGroupId, OrgId};
 use litellm_domain::keys::parse_key;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
 use litellm_infra_postgres::ids::to_uuid;
@@ -272,5 +272,153 @@ impl ModelFixture {
             )));
         }
         Ok(DeploymentId::new(id))
+    }
+}
+
+/// The columns of a guardrail instance a test sets; the rest keep the table defaults.
+#[derive(Debug, Clone)]
+pub struct InstanceSpec {
+    pub name: String,
+    pub driver: String,
+    pub owner_org: Option<OrgId>,
+    pub group_name: Option<String>,
+    pub default_on: bool,
+    pub enforced: bool,
+    pub priority: i32,
+    pub weight: i32,
+    pub status: String,
+    pub modes: Vec<String>,
+}
+
+impl InstanceSpec {
+    pub fn new(name: &str, driver: &str, owner_org: Option<OrgId>) -> InstanceSpec {
+        InstanceSpec {
+            name: name.to_owned(),
+            driver: driver.to_owned(),
+            owner_org,
+            group_name: None,
+            default_on: false,
+            enforced: false,
+            priority: 0,
+            weight: 1,
+            status: "active".to_owned(),
+            modes: vec!["pre_call".to_owned()],
+        }
+    }
+}
+
+/// Inserts guardrail instances, mounts and consents, and projects, for tests.
+#[derive(Debug)]
+pub struct GuardrailFixture;
+
+impl GuardrailFixture {
+    pub async fn project(
+        pool: &PgPool,
+        org: OrgId,
+        team: Ulid,
+        name: &str,
+    ) -> Result<Ulid, SupportError> {
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO projects (id, org_id, team_id, name) VALUES ($1, $2, $3, $4)",
+            to_uuid(id),
+            to_uuid(org.ulid()),
+            to_uuid(team),
+            name
+        )
+        .execute(pool)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn instance(pool: &PgPool, spec: &InstanceSpec) -> Result<GuardrailId, SupportError> {
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO guardrail_configs (id, name, driver, group_name, modes, default_on, \
+             enforced, priority, weight, owner_org, status) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            to_uuid(id),
+            spec.name,
+            spec.driver,
+            spec.group_name,
+            &spec.modes,
+            spec.default_on,
+            spec.enforced,
+            spec.priority,
+            spec.weight,
+            spec.owner_org.map(|o| to_uuid(o.ulid())),
+            spec.status
+        )
+        .execute(pool)
+        .await?;
+        Ok(GuardrailId::new(id))
+    }
+
+    pub async fn mount(
+        pool: &PgPool,
+        scope_kind: &str,
+        scope_id: Ulid,
+        guardrail: GuardrailId,
+    ) -> Result<(), SupportError> {
+        sqlx::query!(
+            "INSERT INTO guardrail_mounts (scope_kind, scope_id, guardrail_id) VALUES ($1, $2, $3)",
+            scope_kind,
+            to_uuid(scope_id),
+            to_uuid(guardrail.ulid())
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn unmount(
+        pool: &PgPool,
+        scope_kind: &str,
+        scope_id: Ulid,
+        guardrail: GuardrailId,
+    ) -> Result<(), SupportError> {
+        sqlx::query!(
+            "DELETE FROM guardrail_mounts WHERE scope_kind = $1 AND scope_id = $2 AND guardrail_id = $3",
+            scope_kind,
+            to_uuid(scope_id),
+            to_uuid(guardrail.ulid())
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn consent(
+        pool: &PgPool,
+        org: OrgId,
+        guardrail: GuardrailId,
+        categories: &[&str],
+    ) -> Result<(), SupportError> {
+        let categories: Vec<String> = categories.iter().map(|c| (*c).to_owned()).collect();
+        sqlx::query!(
+            "INSERT INTO plugin_consents (org_id, target_kind, target_id, data_categories, consented_by) \
+             VALUES ($1, 'guardrail', $2, $3, 'test')",
+            to_uuid(org.ulid()),
+            to_uuid(guardrail.ulid()),
+            &categories
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_status(
+        pool: &PgPool,
+        guardrail: GuardrailId,
+        status: &str,
+    ) -> Result<(), SupportError> {
+        sqlx::query!(
+            "UPDATE guardrail_configs SET status = $2 WHERE id = $1",
+            to_uuid(guardrail.ulid()),
+            status
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
     }
 }

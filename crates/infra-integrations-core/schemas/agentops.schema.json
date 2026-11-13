@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "auth_endpoint": {
+      "type": "string"
+    },
+    "endpoint": {
+      "description": "AgentOps collector base url, the path /v1/traces is added when missing",
+      "type": "string"
+    },
+    "headers": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "protocol": {
+      "enum": [
+        "http/protobuf",
+        "http/json"
+      ],
+      "type": "string"
+    }
+  },
+  "title": "PresetConfig",
+  "type": "object"
+}
