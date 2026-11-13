@@ -471,6 +471,7 @@ async fn forwarding_patterns_are_bounded_and_credential_names_are_judged_normali
         vec!["x-a*"],
         vec!["a*b"],
         vec!["x-litellm-*extra"],
+        vec!["x-litellm*"],
         vec![""],
     ] {
         let cfg = generic_cfg(&h, json!({"forwarded_headers": bad}), &[]);
