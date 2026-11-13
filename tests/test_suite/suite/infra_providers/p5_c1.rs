@@ -283,6 +283,7 @@ async fn scx_ai_clamps_temperature_to_the_spec_declared_bound_and_leaves_lower_v
         .clamps["temperature"]
         .max
         .unwrap();
+    assert!(bound < 2.0, "tighter than the OpenAI temperature range");
     let (result, server) = send("scx-ai", json!({"temperature": bound + 1.0})).await;
     result.unwrap();
     assert_eq!(
