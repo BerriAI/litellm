@@ -30,8 +30,8 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::Usage;
 use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_providers_azure_ai::{
-    AzureAiAdapter, DEFAULT_API_VERSION, Shape, chat_base, chat_credentials, claude_base,
-    claude_credentials, shape_of,
+    AzureAiAdapter, COHERE_EMBED_MAX_BATCH, DEFAULT_API_VERSION, Shape, chat_base,
+    chat_credentials, claude_base, claude_credentials, shape_of, takes_max_completion_tokens,
 };
 use litellm_infra_providers_core::adapter::CompatDeps;
 use litellm_infra_providers_core::azure_hosts::ad_host_allowed;
@@ -484,6 +484,88 @@ async fn other_models_use_the_chat_shape_and_the_models_route() {
     .await;
     assert_eq!(sent.path(), "/models/embeddings");
     assert_eq!(sent.body["input"], json!(["a", "b"]));
+}
+
+#[test]
+fn the_output_cap_name_follows_the_model_family() {
+    for model in ["gpt-5", "GPT-5.2-chat", "o3", "o4-mini", "gpt-6", "gpt-10"] {
+        assert!(takes_max_completion_tokens(model), "{model}");
+    }
+    for model in [
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-oss-120b",
+        "Mistral-Large-2411",
+        "Llama-4-Scout-17B-16E-Instruct",
+        "Phi-4",
+        "DeepSeek-R1",
+        "ornament",
+    ] {
+        assert!(!takes_max_completion_tokens(model), "{model}");
+    }
+}
+
+#[tokio::test]
+async fn gpt5_and_o_series_keep_max_completion_tokens_and_the_others_get_max_tokens() {
+    for model in ["gpt-5", "o3"] {
+        for cap in ["max_completion_tokens", "max_tokens"] {
+            let sent = sent_once(
+                model,
+                "/models",
+                DeploymentParams::default(),
+                &key(),
+                chat_req(json!({
+                    "model": "x", "messages": [{"role": "user", "content": "hi"}], cap: 50
+                })),
+            )
+            .await;
+            assert_eq!(
+                sent.body["max_completion_tokens"],
+                json!(50),
+                "{model} {cap}"
+            );
+            assert!(sent.body.get("max_tokens").is_none(), "{model} {cap}");
+        }
+    }
+    for model in ["gpt-4o", "Phi-4"] {
+        let sent = sent_once(
+            model,
+            "/models",
+            DeploymentParams::default(),
+            &key(),
+            chat_req(json!({
+                "model": "x", "messages": [{"role": "user", "content": "hi"}],
+                "max_completion_tokens": 50
+            })),
+        )
+        .await;
+        assert_eq!(sent.body["max_tokens"], json!(50), "{model}");
+        assert!(sent.body.get("max_completion_tokens").is_none(), "{model}");
+    }
+}
+
+#[test]
+fn cohere_embed_deployments_take_the_documented_batch_and_other_models_none() {
+    let adapter = adapter();
+    let base = Url::parse("https://r.services.ai.azure.com").unwrap();
+    let max_batch = |model: &str| {
+        let row = deployment_row(
+            "azure_ai",
+            base.as_str(),
+            model,
+            DeploymentParams::default(),
+        );
+        adapter
+            .capabilities(&deployment_view(&row, &base))
+            .max_batch
+    };
+    assert_eq!(
+        max_batch("Cohere-embed-v3-english"),
+        Some(COHERE_EMBED_MAX_BATCH)
+    );
+    assert_eq!(max_batch("cohere-embed-4"), Some(COHERE_EMBED_MAX_BATCH));
+    assert_eq!(max_batch("text-embedding-3-small"), None);
+    assert_eq!(max_batch("gpt-5"), None);
 }
 
 #[test]
