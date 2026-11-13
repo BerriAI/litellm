@@ -927,10 +927,14 @@ async fn evaluation_failures_are_errors_that_do_not_leak_input() {
     let driver = CelRuleDriver::new();
     for condition in [
         "input.texts[0] + 1 == 2",
-        r#"input.mcp.arguments.all(x, x == "a")"#,
+        r#"input.mcp.arguments.all(x, true)"#,
         "1 / 0 == 1",
         "int(input.texts[0]) == 1",
     ] {
+        assert!(
+            validate(decide(condition)).await.is_ok(),
+            "{condition} must reach the interpreter"
+        );
         let verdict = check_on(&driver, decide(condition), &source).await;
         assert_eq!(verdict.unwrap_err(), DriverFailure::Error, "{condition}");
     }
