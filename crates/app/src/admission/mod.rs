@@ -51,7 +51,7 @@ use litellm_domain::billing::{
 };
 use litellm_domain::cost::bound::{Unboundable, UpperBound, output_cap};
 use litellm_domain::error::DomainError;
-use litellm_domain::ids::{DeploymentId, InstanceId, ModelGroupId, OperationId, TagId};
+use litellm_domain::ids::{DeploymentId, EndUserId, InstanceId, ModelGroupId, OperationId, TagId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::{LimitScope, RateLimits, ScopeKind, TpmBasis};
 use litellm_domain::managed::ManagedId;
@@ -571,6 +571,21 @@ fn scopes_of(
     }
 }
 
+/// The organization and team of `p` in `snap`. The principal was assembled from a snapshot that
+/// had both rows; a newer snapshot without them means they were deleted since (S4).
+fn chain<'a>(
+    snap: &'a Snapshot,
+    p: &Principal,
+) -> Result<(&'a OrgConfig, &'a TeamRow), AdmissionFailure> {
+    let org = snap.orgs.get(&p.org).ok_or(AdmissionFailure::Forbidden)?;
+    let team = org
+        .teams
+        .iter()
+        .find(|t| t.id == p.team)
+        .ok_or(AdmissionFailure::Forbidden)?;
+    Ok((org, team))
+}
+
 fn rejected(r: ScopeRejection) -> AdmissionFailure {
     match r {
         ScopeRejection::Blocked(scope) => AdmissionFailure::Blocked(scope),
@@ -1040,14 +1055,7 @@ where
         plan: CallPlan,
     ) -> Result<Ticket, AdmissionFailure> {
         let pending = self.pending(p, shape, plan).await?;
-        let (admitted, admit_effects) = match pending.batch.clone() {
-            None => (Vec::new(), Vec::new()),
-            Some(batch) => match self.repo.admit(batch).await {
-                Ok(admitted) => (admitted.ops, admitted.effects),
-                Err(e) => return Err(refused(pending, e)),
-            },
-        };
-        Ok(self.ticket_from(pending, admitted, admit_effects))
+        self.write(pending).await
     }
 
     /// Steps 3 and the checks before 5, up to the ledger write: every limit of the plan's scopes
@@ -1059,30 +1067,14 @@ where
         shape: AdmissionShape,
         plan: CallPlan,
     ) -> Result<Pending, AdmissionFailure> {
-        let snap = self.ready(p)?;
-        // The principal was assembled from a snapshot that had both rows; a newer snapshot
-        // without them means they were deleted since (S4).
-        let org = snap.orgs.get(&p.org).ok_or(AdmissionFailure::Forbidden)?;
-        let team = org
-            .teams
-            .iter()
-            .find(|t| t.id == p.team)
-            .ok_or(AdmissionFailure::Forbidden)?;
+        let snap = self.ready(p, &Action::Inference)?;
+        let (org, team) = chain(&snap, p)?;
         let team_scope = p.facts.team.scope.clone();
         let (mut facts, tags) = with_tags(&p.facts, org, team, &p.key_admission, &plan.tags)?;
         scopes_of(shape, &facts, plan.served_group).map_err(rejected)?;
-        let key_sources = Some(p.key_admission.end_user_sources.as_slice());
-        let end_user = match self
-            .end_users
-            .resolve(org, team, key_sources, &plan.end_user)
-            .await?
-        {
-            EndUserResolution::Known(row) => {
-                facts.end_user = Some(end_user_facts(&row, &org.org));
-                Some(row.id)
-            }
-            EndUserResolution::None => None,
-        };
+        let end_user = self
+            .bind_end_user(p, org, team, &plan.end_user, &mut facts)
+            .await?;
         let scopes = scopes_of(shape, &facts, plan.served_group).map_err(rejected)?;
         if let Some(reason) = &plan.unboundable
             && scopes
@@ -1126,24 +1118,70 @@ where
         let request = self
             .limit_request(&scopes, shape, &plan, priority, token.clone())
             .await?;
-        let limited = self.limit(&request).await?;
-        // From here on the limiter holds counts and permits: renew the permits at once (E-T21-8)
-        // and undo everything if this future is dropped before the ticket exists (M3).
-        let armed = Armed {
-            cleanup: Some(self.cleanup(&limited, &token)),
-            renewal: self.renewal(&limited, &token),
-        };
-        let usages: Vec<ScopeUsage> = limited.grants.iter().map(|g| g.usage.clone()).collect();
+        let (limited, armed, headers) = self.grant(&request, &token).await?;
         let budgets = [scopes, attached_budget_scopes(&facts, &plan)].concat();
         Ok(Pending {
             token,
             shape,
-            headers: render(&usages, self.cfg.per_scope_headers),
+            headers,
             limited,
             armed,
             batch: to_port_batch(p, end_user, tags, &budgets, ops, plan.admit_effects),
             team_scope,
         })
+    }
+
+    /// The end user the request's identities resolve to; its scopes join `facts`.
+    async fn bind_end_user(
+        &self,
+        p: &Principal,
+        org: &OrgConfig,
+        team: &TeamRow,
+        identities: &RequestIdentities,
+        facts: &mut PrincipalFacts,
+    ) -> Result<Option<EndUserId>, AdmissionFailure> {
+        let key_sources = Some(p.key_admission.end_user_sources.as_slice());
+        match self
+            .end_users
+            .resolve(org, team, key_sources, identities)
+            .await?
+        {
+            EndUserResolution::Known(row) => {
+                facts.end_user = Some(end_user_facts(&row, &org.org));
+                Ok(Some(row.id))
+            }
+            EndUserResolution::None => Ok(None),
+        }
+    }
+
+    /// Step 3: `request` granted on the limiter. From here on the limiter holds counts and
+    /// permits: the permits are renewed at once (E-T21-8) and everything is undone if the
+    /// returned [`Armed`] is dropped before a ticket exists (M3).
+    async fn grant(
+        &self,
+        request: &litellm_ports::limits::AdmitRequest,
+        token: &str,
+    ) -> Result<(Limited, Armed, RateLimitHeaders), AdmissionFailure> {
+        let limited = self.limit(request).await?;
+        let armed = Armed {
+            cleanup: Some(self.cleanup(&limited, token)),
+            renewal: self.renewal(&limited, token),
+        };
+        let usages: Vec<ScopeUsage> = limited.grants.iter().map(|g| g.usage.clone()).collect();
+        let headers = render(&usages, self.cfg.per_scope_headers);
+        Ok((limited, armed, headers))
+    }
+
+    /// The ledger write of a request whose limits were granted: its ticket.
+    async fn write(&self, pending: Pending) -> Result<Ticket, AdmissionFailure> {
+        let (admitted, admit_effects) = match pending.batch.clone() {
+            None => (Vec::new(), Vec::new()),
+            Some(batch) => match self.repo.admit(batch).await {
+                Ok(admitted) => (admitted.ops, admitted.effects),
+                Err(e) => return Err(refused(pending, e)),
+            },
+        };
+        Ok(self.ticket_from(pending, admitted, admit_effects))
     }
 
     /// The ticket of a request whose ledger write succeeded.
@@ -1572,9 +1610,9 @@ where
         release_limits(&*self.limiter, &self.local, &t.limited, &t.token, counted).await;
     }
 
-    /// The snapshot, once it is admissible and `p` may call models (`authorize(Inference)`, the
-    /// second layer behind authentication's scope check, E-T19-2).
-    fn ready(&self, p: &Principal) -> Result<Arc<Snapshot>, AdmissionFailure> {
+    /// The snapshot, once it is admissible and `p` may take `action` (`authorize`, the second
+    /// layer behind authentication's scope check, E-T19-2).
+    fn ready(&self, p: &Principal, action: &Action) -> Result<Arc<Snapshot>, AdmissionFailure> {
         if !self
             .snapshot
             .is_admissible(self.clock.now(), self.cfg.config_deadline)
@@ -1587,7 +1625,7 @@ where
             project: p.project,
             ..Target::default()
         };
-        if let Decision::Deny(reason) = authorize(&p.subject, &Action::Inference, &target) {
+        if let Decision::Deny(reason) = authorize(&p.subject, action, &target) {
             tracing::info!(event = "admission_forbidden", key = p.key.as_ref().map(tracing::field::display), reason = ?reason);
             return Err(AdmissionFailure::Forbidden);
         }
@@ -1604,30 +1642,16 @@ where
         priority: Option<ScopeRequest>,
         token: String,
     ) -> Result<litellm_ports::limits::AdmitRequest, AdmissionFailure> {
-        let mut requests = Vec::new();
-        for s in scopes {
-            let Some(limits) = s.rate else { continue };
-            let tpm_cost = if shape.counts_tpm {
-                reserved_tokens(
-                    limits.tpm_basis,
-                    limits.count_cache_read,
-                    plan.input,
-                    plan.max_output,
-                    plan.n,
-                )
-                .ok_or(AdmissionFailure::Unboundable(TOKEN_OVERFLOW))?
-            } else {
-                0
-            };
-            requests.push(ScopeRequest {
-                scope: s.scope.clone(),
-                limits,
-                rpm_cost: u64::from(shape.counts_rpm),
-                tpm_cost,
-                take_permit: shape.counts_concurrency && limits.max_concurrency.is_some(),
-                priority: None,
-            });
-        }
+        let mut requests = scope_requests(scopes, shape, |limits| {
+            reserved_tokens(
+                limits.tpm_basis,
+                limits.count_cache_read,
+                plan.input,
+                plan.max_output,
+                plan.n,
+            )
+            .ok_or(AdmissionFailure::Unboundable(TOKEN_OVERFLOW))
+        })?;
         requests.extend(priority);
         let upstream_pressure = self.upstream_pressure(&requests, plan.deployment).await;
         Ok(litellm_ports::limits::AdmitRequest {
@@ -1747,6 +1771,34 @@ where
             message,
         }))
     }
+}
+
+/// The limiter requests of the scopes that have rates: what `shape` counts, with the tokens a
+/// scope reserves from `tokens` (asked only when the shape counts tokens).
+fn scope_requests(
+    scopes: &[EffectiveScope],
+    shape: AdmissionShape,
+    tokens: impl Fn(&RateLimits) -> Result<u64, AdmissionFailure>,
+) -> Result<Vec<ScopeRequest>, AdmissionFailure> {
+    scopes
+        .iter()
+        .filter_map(|s| s.rate.map(|limits| (s, limits)))
+        .map(|(s, limits)| {
+            let tpm_cost = if shape.counts_tpm {
+                tokens(&limits)?
+            } else {
+                0
+            };
+            Ok(ScopeRequest {
+                scope: s.scope.clone(),
+                limits,
+                rpm_cost: u64::from(shape.counts_rpm),
+                tpm_cost,
+                take_permit: shape.counts_concurrency && limits.max_concurrency.is_some(),
+                priority: None,
+            })
+        })
+        .collect()
 }
 
 /// The ports operation of `op` in `plan`: the plan's deployment and provider apply to the
