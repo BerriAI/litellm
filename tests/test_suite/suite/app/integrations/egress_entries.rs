@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner, RunCtx};
+use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner, RequestModels, RunCtx};
 use litellm_app::integrations::{ConnectionTester, TestSendError, TestSendServices};
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::guardrails::Mode;
@@ -71,7 +71,6 @@ fn runner(egress: Arc<dyn EgressProvider>) -> GuardrailRunner {
     GuardrailRunner::new(
         Arc::new(registry),
         egress,
-        Arc::new(NoModels),
         Arc::new(DropAlerts),
         Arc::new(Recorder::default()),
         Arc::new(SystemClock),
@@ -122,6 +121,7 @@ async fn call_vendor(
         )
         .unwrap(),
         scan: ScanScope::default(),
+        models: RequestModels(Arc::new(NoModels)),
     };
     let set = resolve(
         &MountCandidates {

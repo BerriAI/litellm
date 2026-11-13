@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU64;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -11,6 +13,7 @@ use litellm_domain::guardrails::input::GuardrailInput;
 use litellm_domain::guardrails::mounts::MountCandidate;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{ApiKeyId, GuardrailId, ModelGroupId, OrgId, ProjectId, TeamId};
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_util::secret::SecretValue;
 
 use crate::egress::Egress;
@@ -107,12 +110,56 @@ pub trait ModelCaller: Send + Sync {
     ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>>;
 }
 
+/// The units a vendor bills one check for: a count per started `per_unit` characters of the
+/// inspected text, or per image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitBasis {
+    Chars { per_unit: NonZeroU64 },
+    Images,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitRule {
+    pub unit: GuardrailUnitName,
+    pub basis: UnitBasis,
+}
+
+/// How a driver that costs money is metered. The catalog entry `provider`/`model` (mode
+/// `guardrail`) prices the units. `free_on_failure` is the driver's contract that a check that
+/// failed was not billed. A driver that calls models declares a `Metering` (with no `units` when
+/// the model calls are its only cost) so that its `pre_call` check runs after admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Metering {
+    pub provider: String,
+    pub model: String,
+    pub units: Vec<UnitRule>,
+    pub in_spend: bool,
+    pub free_on_failure: bool,
+}
+
+/// The units one check was billed, reported by the driver from the vendor's answer.
+#[derive(Debug, Default)]
+pub struct UnitMeter(Mutex<BTreeMap<GuardrailUnitName, u64>>);
+
+impl UnitMeter {
+    pub fn report(&self, unit: GuardrailUnitName, count: u64) {
+        let mut units = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let total = units.entry(unit).or_default();
+        *total = total.saturating_add(count);
+    }
+
+    pub fn take(&self) -> BTreeMap<GuardrailUnitName, u64> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 pub struct GuardrailCx<'a> {
     pub cfg: &'a ResolvedGuardrail,
     pub mode: Mode,
     pub input: &'a GuardrailInput,
     pub egress: &'a dyn Egress,
     pub models: &'a dyn ModelCaller,
+    pub units: &'a UnitMeter,
 }
 
 pub trait GuardrailDriver: Send + Sync {
@@ -121,6 +168,11 @@ pub trait GuardrailDriver: Send + Sync {
     fn supported_modes(&self) -> ModeSet;
 
     fn capabilities(&self) -> Capabilities;
+
+    /// `None` for a driver that costs nothing.
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
+        None
+    }
 
     fn check<'a>(
         &'a self,

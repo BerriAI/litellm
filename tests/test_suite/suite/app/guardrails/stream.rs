@@ -6,7 +6,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_app::guardrails::chunk::{ChunkClass, ToolFragment, classify_chunk};
-use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner};
+use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
 use litellm_app::guardrails::stream::{
     AbortCause, LATE_EDIT_REASON, StageSpec, StreamGuard, StreamGuardConfig, StreamGuardError,
     StreamLimits, TOOL_EDIT_REASON, TokenMap, UNKNOWN_CHUNK_REASON,
@@ -222,7 +222,6 @@ fn rig(probe: Probe) -> Rig {
     let runner = GuardrailRunner::new(
         Arc::new(registry),
         Arc::new(LoopbackEgressProvider::new()),
-        Arc::new(NoModels),
         Arc::new(NoAlerts),
         Arc::new(NoopServiceMetrics),
         Arc::new(FixedClock),
@@ -246,6 +245,7 @@ fn instance(id: GuardrailId, scan: ScanScope) -> GuardrailInstance {
         credential: None,
         failure: FailurePolicy::default(),
         scan,
+        models: RequestModels(Arc::new(NoModels)),
     }
 }
 

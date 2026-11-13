@@ -1,8 +1,10 @@
 //! Guardrail framework (design §8.20): protocol views, mount resolution and execution.
 
+pub mod billing;
 pub mod binder;
 pub mod chunk;
 pub mod errors;
+pub mod model_caller;
 pub mod plugin;
 pub mod resolver;
 pub mod runner;

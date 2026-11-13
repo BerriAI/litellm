@@ -27,12 +27,15 @@ use litellm_domain::integrations::IntegrationScope;
 use litellm_domain::resilience::{
     Admit, BreakerSnapshot, BreakerState, GUARDRAIL_BREAKER, admit, begin_probe, record,
 };
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_ports::alerting::{OpsAlert, OpsAlertWriter};
 use litellm_ports::clock::Clock;
 use litellm_ports::egress::{
     Egress, EgressError, EgressProvider, EgressResponse, GuardrailRegistry,
 };
-use litellm_ports::guardrail::{GuardrailCx, GuardrailDriver, ModelCaller, ResolvedGuardrail};
+use litellm_ports::guardrail::{
+    GuardrailCx, GuardrailDriver, Metering, ModelCaller, ResolvedGuardrail, UnitMeter,
+};
 use litellm_ports::telemetry::ServiceMetrics;
 use tokio::time::Instant;
 use url::Url;
@@ -49,6 +52,17 @@ pub struct GuardrailInstance {
     pub credential: Option<CredentialId>,
     pub failure: FailurePolicy,
     pub scan: ScanScope,
+    pub models: RequestModels,
+}
+
+/// How the drivers of one request reach a model: a caller that bills to the request's own scope.
+#[derive(Clone)]
+pub struct RequestModels(pub Arc<dyn ModelCaller>);
+
+impl std::fmt::Debug for RequestModels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RequestModels")
+    }
 }
 
 pub struct RunCtx<'a> {
@@ -62,6 +76,8 @@ pub struct GuardrailResult {
     pub status: GuardrailStatus,
     pub took: Duration,
     pub detection: Option<Detection>,
+    /// The units the driver reported the vendor billed for the check.
+    pub units: BTreeMap<GuardrailUnitName, u64>,
 }
 
 /// A fail-closed refusal: 503 `guardrail_unavailable`, with the breaker's remaining open time
@@ -114,6 +130,7 @@ struct Evaluated {
     policy: FailurePolicy,
     took: Duration,
     step: Step,
+    units: BTreeMap<GuardrailUnitName, u64>,
 }
 
 struct Acc {
@@ -155,7 +172,6 @@ fn org_of(scope: &IntegrationScope) -> Option<litellm_domain::ids::OrgId> {
 pub struct GuardrailRunner {
     registry: Arc<dyn GuardrailRegistry>,
     egress: Arc<dyn EgressProvider>,
-    models: Arc<dyn ModelCaller>,
     ops: Arc<dyn OpsAlertWriter>,
     metrics: Arc<dyn ServiceMetrics>,
     clock: Arc<dyn Clock>,
@@ -166,7 +182,6 @@ impl GuardrailRunner {
     pub fn new(
         registry: Arc<dyn GuardrailRegistry>,
         egress: Arc<dyn EgressProvider>,
-        models: Arc<dyn ModelCaller>,
         ops: Arc<dyn OpsAlertWriter>,
         metrics: Arc<dyn ServiceMetrics>,
         clock: Arc<dyn Clock>,
@@ -174,7 +189,6 @@ impl GuardrailRunner {
         GuardrailRunner {
             registry,
             egress,
-            models,
             ops,
             metrics,
             clock,
@@ -252,10 +266,11 @@ impl GuardrailRunner {
             tracing::error!(%guardrail, driver = %instance.cfg.driver, "no driver is registered for the instance");
             return refused_unconfigured(guardrail, started);
         };
+        let meter = UnitMeter::default();
         let step = if self.skips(driver.as_ref(), instance, mode, input, ctx) {
             Step::NotRun
         } else {
-            self.checked(&driver, instance, mode, input).await
+            self.checked(&driver, instance, (mode, &meter), input).await
         };
         Evaluated {
             guardrail,
@@ -263,7 +278,15 @@ impl GuardrailRunner {
             policy: instance.failure,
             took: started.elapsed(),
             step,
+            units: meter.take(),
         }
+    }
+
+    /// How the driver of `instance` is metered, if it costs money.
+    pub fn metering(&self, instance: &GuardrailInstance) -> Option<Metering> {
+        self.registry
+            .driver(&instance.cfg.driver)
+            .and_then(|driver| driver.metering(&instance.cfg))
     }
 
     fn skips(
@@ -289,7 +312,7 @@ impl GuardrailRunner {
         &self,
         driver: &Arc<dyn GuardrailDriver>,
         instance: &GuardrailInstance,
-        mode: Mode,
+        (mode, meter): (Mode, &UnitMeter),
         input: &GuardrailInput,
     ) -> Step {
         let (scanned, floor) = match self.bounded(driver.name(), instance, input) {
@@ -319,7 +342,10 @@ impl GuardrailRunner {
                 floor: None,
             };
         };
-        match self.call_driver(driver, instance, mode, &scanned).await {
+        match self
+            .call_driver(driver, instance, (mode, meter), &scanned)
+            .await
+        {
             Ok(verdict) => Step::Done { verdict, floor },
             Err((failure, retry_after)) => failed(failure, &instance.failure, retry_after),
         }
@@ -365,7 +391,7 @@ impl GuardrailRunner {
         &self,
         driver: &Arc<dyn GuardrailDriver>,
         instance: &GuardrailInstance,
-        mode: Mode,
+        (mode, units): (Mode, &UnitMeter),
         input: &GuardrailInput,
     ) -> Result<Verdict, (DriverFailure, Option<Duration>)> {
         let id = instance.cfg.id;
@@ -383,7 +409,8 @@ impl GuardrailRunner {
                 mode,
                 input,
                 egress: egress.as_ref(),
-                models: self.models.as_ref(),
+                models: instance.models.0.as_ref(),
+                units,
             };
             let result = tokio::time::timeout(instance.failure.timeout(), driver.check(&cx))
                 .await
@@ -457,6 +484,7 @@ impl GuardrailRunner {
             policy,
             took,
             step,
+            units,
         } = ev;
         let mut detection = None;
         let (status, flow) = match step {
@@ -488,6 +516,7 @@ impl GuardrailRunner {
             status,
             took,
             detection,
+            units,
         });
         flow
     }
@@ -550,6 +579,7 @@ fn refused_unconfigured(guardrail: GuardrailId, started: Instant) -> Evaluated {
         policy,
         took: started.elapsed(),
         step: failed(DriverFailure::ForcedClosed, &policy, None),
+        units: BTreeMap::new(),
     }
 }
 

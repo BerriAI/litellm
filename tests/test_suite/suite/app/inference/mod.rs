@@ -1,4 +1,4 @@
-mod attached;
+pub(crate) mod attached;
 mod audio;
 mod bridged;
 mod continuation;
@@ -22,4 +22,4 @@ mod utils;
 pub(crate) mod rig;
 mod spans;
 mod stream;
-mod success;
+pub(crate) mod success;

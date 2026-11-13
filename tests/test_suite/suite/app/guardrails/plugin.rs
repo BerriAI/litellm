@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_app::guardrails::plugin::{BLOCKED_CODE, GuardrailPlugin, GuardrailPluginSpec};
-use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner};
+use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
 use litellm_app::guardrails::view::{ChunkText, GuardrailView, view_for};
 use litellm_app::plugins::{
     DuringScope, FailureMode, PluginBinding, PluginChain, PluginMode, PluginRejection,
@@ -176,7 +176,6 @@ fn runner(behavior: Behavior) -> (Arc<GuardrailRunner>, Arc<AtomicUsize>) {
     let runner = GuardrailRunner::new(
         Arc::new(registry),
         Arc::new(LoopbackEgressProvider::new()),
-        Arc::new(NoModels),
         Arc::new(NoAlerts),
         Arc::new(NoopServiceMetrics),
         Arc::new(FixedClock),
@@ -206,11 +205,13 @@ fn spec(modes: &[Mode], failure: FailurePolicy, protocol: Protocol) -> Guardrail
             credential: None,
             failure,
             scan: ScanScope::default(),
+            models: RequestModels(Arc::new(NoModels)),
         },
         modes: modes.iter().copied().collect::<BTreeSet<_>>(),
         protocol,
         model: model(),
         streaming: false,
+        pre_attached: false,
     }
 }
 

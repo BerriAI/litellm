@@ -272,13 +272,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let mut item =
             crate::billing::settle_item_for_end(admitted.op, end, detail, &pricing.view())
                 .map_err(|_| AppError::Internal("the part cannot be settled"))?;
-        item.meta = self.event_meta(
-            f,
-            deployment,
-            target.group,
-            admitted,
-            fallback,
-        );
+        item.meta = self.event_meta(f, deployment, target.group, admitted, fallback);
         Ok(item)
     }
 
@@ -738,6 +732,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     request_id,
                     &CancellationToken::new(),
                     ClientHeaders::default(),
+                    None,
                     None,
                 ),
                 Instant::now(),
