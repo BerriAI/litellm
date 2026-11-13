@@ -1,15 +1,15 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderName, HeaderValue};
 use litellm_domain::mcp::auth::{StaticScheme, UpstreamAuth};
 use litellm_domain::mcp::variable::{Resolved, interpolate};
 use litellm_infra_cloud_auth::aws::AwsAuth;
 use litellm_infra_http::PoolKey;
-use litellm_ports::mcp::{OutboundHeaders, RequestSigner};
+use litellm_ports::mcp::{InboundHeaders, OutboundHeaders, RequestSigner};
 use litellm_util::secret::SecretValue;
 use url::Url;
 
@@ -51,24 +51,6 @@ pub enum AuthBuildError {
     InvalidHeader,
     #[error("target origin differs from the configured origin")]
     OriginMismatch,
-}
-
-/// Headers of the downstream request and the names the authentication layer consumed as
-/// gateway credentials (virtual key, UI session, bridge token). A consumed header is never
-/// forwarded, whatever the server configuration says.
-#[derive(Clone, Default)]
-pub struct InboundHeaders {
-    pub headers: HeaderMap,
-    pub consumed: HashSet<HeaderName>,
-}
-
-impl fmt::Debug for InboundHeaders {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InboundHeaders")
-            .field("headers", &self.headers.keys().collect::<Vec<_>>())
-            .field("consumed", &self.consumed)
-            .finish()
-    }
 }
 
 #[derive(Clone)]

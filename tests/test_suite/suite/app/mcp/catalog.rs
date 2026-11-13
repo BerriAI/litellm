@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use http::HeaderMap;
 use jiff::Timestamp;
 use litellm_app::UlidGen;
 use litellm_app::auth::Principal;
@@ -566,6 +567,9 @@ impl Rig {
             rows.push(McpServerRow {
                 id,
                 def: server_def,
+                credential_id: None,
+                variables: Vec::new(),
+                allow_caller_credential_override: false,
                 filter: spec.filter.clone(),
                 prompts_enabled: spec.prompts_enabled,
                 resources_enabled: spec.resources_enabled,
@@ -626,6 +630,7 @@ impl Rig {
             access,
             upstream_credential: None,
             consumed: HashSet::new(),
+            headers: HeaderMap::new(),
         };
         Rig {
             svc,
@@ -655,6 +660,7 @@ impl Rig {
             access: self.principal.access.clone(),
             upstream_credential: None,
             consumed: HashSet::new(),
+            headers: HeaderMap::new(),
         }
     }
 

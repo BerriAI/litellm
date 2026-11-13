@@ -5,7 +5,7 @@
 //! transport is chosen at run time and callers hold `Arc<dyn ..>`. Every other trait here uses
 //! `impl Future` and is used through generics, never through `&dyn`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use futures_util::Stream;
 use futures_util::future::BoxFuture;
+use http::{HeaderMap, HeaderName};
 use jiff::Timestamp;
 use litellm_domain::ids::{
     AgentId, ApiKeyId, EndUserId, IdentityProviderId, InstanceId, McpServerId, McpToolId, OrgId,
@@ -948,6 +949,141 @@ pub trait EmbeddingIndex: Send + Sync {
         k: usize,
         scope: &str,
     ) -> impl Future<Output = Result<Vec<(String, f32)>, EmbeddingIndexError>> + Send;
+}
+
+/// Headers of the downstream request and the names the authentication layer consumed as
+/// gateway credentials (virtual key, UI session, bridge token). A consumed header is never
+/// forwarded, whatever the server configuration says.
+#[derive(Clone, Default)]
+pub struct InboundHeaders {
+    pub headers: HeaderMap,
+    pub consumed: HashSet<HeaderName>,
+}
+
+impl fmt::Debug for InboundHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InboundHeaders")
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("consumed", &self.consumed)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AwsKeys {
+    pub access_key_id: String,
+    pub secret_access_key: SecretValue,
+    pub session_token: Option<SecretValue>,
+}
+
+/// What a SigV4 server signs with. `keys` absent means the host identity of the gateway process,
+/// which only a platform server may use.
+#[derive(Debug, Clone)]
+pub struct AwsIdentity {
+    pub keys: Option<AwsKeys>,
+    pub role_arn: Option<String>,
+    pub external_id: Option<String>,
+}
+
+/// The server level secret an authentication variant turns into headers or a signature.
+#[derive(Debug, Clone)]
+pub enum UpstreamSecret {
+    None,
+    Value(SecretValue),
+    Aws(AwsIdentity),
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientKey {
+    pub pem: SecretValue,
+    pub kid: Option<String>,
+}
+
+/// The OAuth client of a server: an id with a secret or a signing key.
+#[derive(Debug, Clone)]
+pub struct OAuthClientSecret {
+    pub client_id: String,
+    pub secret: Option<SecretValue>,
+    pub key: Option<ClientKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HeaderBuildFailure {
+    #[error("unresolved variables: {}", .0.join(", "))]
+    UnresolvedVariables(Vec<String>),
+    #[error("the upstream request cannot be authenticated as configured")]
+    Refused,
+}
+
+/// What of a server the header builder needs besides the secret and the inbound headers.
+#[derive(Debug, Clone, Copy)]
+pub struct HeaderRequest<'a> {
+    pub server: &'a McpServerDef,
+    pub target: &'a url::Url,
+    pub allow_caller_override: bool,
+    pub variables: &'a Resolved,
+}
+
+pub struct BuiltHeaders {
+    pub headers: OutboundHeaders,
+    pub signer: Option<Arc<dyn RequestSigner>>,
+}
+
+impl fmt::Debug for BuiltHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BuiltHeaders")
+            .field("headers", &self.headers)
+            .field("signed", &self.signer.is_some())
+            .finish()
+    }
+}
+
+/// Builds the headers and the signer of an upstream request for the authentication variant of
+/// the server. Implemented over `infra-mcp`'s `HeaderBuilder`.
+pub trait UpstreamHeaders: Send + Sync {
+    fn build(
+        &self,
+        request: &HeaderRequest<'_>,
+        secret: &UpstreamSecret,
+        inbound: &InboundHeaders,
+    ) -> Result<BuiltHeaders, HeaderBuildFailure>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UpstreamTokenError {
+    /// The subject token was refused: the caller has to authenticate again.
+    #[error("the identity provider refused the subject token")]
+    SubjectRejected,
+    #[error("the token configuration of this server was refused")]
+    Misconfigured,
+    #[error("the token endpoint or its cache is unavailable")]
+    Unavailable,
+}
+
+/// Access tokens the gateway obtains for an upstream server, cached and single flighted by the
+/// implementation. Implemented over `infra-mcp`'s token clients.
+pub trait UpstreamTokens: Send + Sync {
+    fn client_credentials(
+        &self,
+        server: &McpServerDef,
+        client: &OAuthClientSecret,
+    ) -> impl Future<Output = Result<SecretValue, UpstreamTokenError>> + Send;
+
+    fn exchange(
+        &self,
+        server: &McpServerDef,
+        subject: &SubjectToken,
+        client: Option<&OAuthClientSecret>,
+    ) -> impl Future<Output = Result<SecretValue, UpstreamTokenError>> + Send;
+
+    fn id_jag(
+        &self,
+        user: UserId,
+        server_id: McpServerId,
+        server: &McpServerDef,
+        subject: &SubjectToken,
+        client: &OAuthClientSecret,
+    ) -> impl Future<Output = Result<SecretValue, UpstreamTokenError>> + Send;
 }
 
 const _: Option<&dyn UpstreamClient> = None;

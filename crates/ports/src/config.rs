@@ -23,6 +23,7 @@ use litellm_domain::mcp::filter::ServerFilter;
 use litellm_domain::mcp::permission::{McpPermissionSet, ToolsetDef};
 use litellm_domain::mcp::price::ToolPrice;
 use litellm_domain::mcp::server::McpServerDef;
+use litellm_domain::mcp::variable::McpVariable;
 use litellm_domain::responses::StorePolicy;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
 use rust_decimal::Decimal;
@@ -298,6 +299,9 @@ pub struct GrantRow {
 pub struct McpServerRow {
     pub id: McpServerId,
     pub def: McpServerDef,
+    pub credential_id: Option<CredentialId>,
+    pub variables: Vec<McpVariable>,
+    pub allow_caller_credential_override: bool,
     pub filter: ServerFilter,
     pub prompts_enabled: bool,
     pub resources_enabled: bool,

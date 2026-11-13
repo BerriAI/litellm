@@ -4,13 +4,14 @@ pub mod authz;
 pub mod catalog;
 pub mod credentials;
 pub mod discovery;
+pub mod server_credentials;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
-use http::HeaderName;
+use http::{HeaderMap, HeaderName};
 use litellm_domain::ids::McpServerId;
 use litellm_domain::mcp::filter::ScanVerdict;
 use litellm_domain::mcp::permission::Effective;
@@ -30,6 +31,9 @@ pub struct McpPrincipal {
     /// The header names the authentication layer consumed as gateway credentials, the only
     /// source of the set that is never forwarded upstream.
     pub consumed: HashSet<HeaderName>,
+    /// The downstream request headers, the source of the headers an upstream server is
+    /// configured to receive.
+    pub headers: HeaderMap,
 }
 
 impl fmt::Debug for McpPrincipal {
