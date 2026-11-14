@@ -10665,7 +10665,7 @@ class Router:
         return model_info_is_active_for_environment(model_info=deployment.model_info)
 
     def set_model_list(self, model_list: list):
-        original_model_list: Final = copy.deepcopy(model_list)
+        original_model_list: Final = [copy.deepcopy(entry) for entry in model_list]  # pyright: ignore[reportUnknownVariableType]  # router deployment dicts are untyped
         self._discovered_model_info_cache.flush_cache()
         self.model_list = []
         self.model_id_to_deployment_index_map = {}  # Reset the index

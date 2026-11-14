@@ -29,10 +29,34 @@ _V = TypeVar("_V")
 
 ROUTER_ONLY_CALL_KWARGS: Final = frozenset({"silent_model", "include_fallback_errors"})
 _OBJECT_MAPPING_ADAPTER: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
+_OBJECT_ITEMS_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 
 
 def without_router_only_kwargs(kwargs: Mapping[str, _V]) -> dict[str, _V]:
     return {key: value for key, value in kwargs.items() if key not in ROUTER_ONLY_CALL_KWARGS}
+
+
+def detached(value: object, _ancestors: frozenset[int] = frozenset()) -> object:
+    """``value`` with its plain containers (dict, list, tuple, set) copied, all the way down, so the
+    caller's own objects can't change the router afterwards. Other objects (clients, caches,
+    callbacks, pydantic models) are kept as they are."""
+    if value is None or isinstance(value, (str, int, float, bool, bytes)):
+        return value
+    value_id: Final = id(value)
+    if value_id in _ancestors:
+        return value
+    next_ancestors: Final = _ancestors | {value_id}
+    if isinstance(value, dict):
+        return {
+            key: detached(item, next_ancestors) for key, item in _OBJECT_MAPPING_ADAPTER.validate_python(value).items()
+        }
+    if isinstance(value, list):
+        return [detached(item, next_ancestors) for item in _OBJECT_ITEMS_ADAPTER.validate_python(value)]
+    if type(value) is tuple:
+        return tuple(detached(item, next_ancestors) for item in _OBJECT_ITEMS_ADAPTER.validate_python(value))
+    if isinstance(value, set):
+        return {detached(item, next_ancestors) for item in _OBJECT_ITEMS_ADAPTER.validate_python(value)}
+    return value
 
 
 def request_user_api_key_auth(request_kwargs: Mapping[str, object]) -> object:
