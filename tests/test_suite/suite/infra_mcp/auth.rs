@@ -174,6 +174,7 @@ fn oauth_tokens_and_byok_keys_become_the_expected_headers() {
         audience: None,
         resource: None,
         token_endpoint_auth: ClientAuthMethod::None,
+        client_id: None,
     };
     let out = build(&oauth, &value("tok"), &none, &[]).unwrap();
     assert_eq!(out["authorization"], "Bearer tok");

@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use litellm_util::secret::SecretValue;
 
+use crate::secret_ref::SecretRef;
+
 const MAX_NAME_LEN: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +23,8 @@ pub struct McpVariable {
     pub scope: VarScope,
     pub secret: bool,
     pub description: Option<String>,
+    /// Where a global variable gets its value: a `secret://` reference, never an inline value.
+    pub reference: Option<SecretRef>,
 }
 
 pub type Resolved = BTreeMap<String, SecretValue>;

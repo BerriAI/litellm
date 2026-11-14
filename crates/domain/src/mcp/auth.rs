@@ -159,6 +159,8 @@ pub enum UpstreamAuth {
         audience: Option<String>,
         resource: Option<String>,
         token_endpoint_auth: ClientAuthMethod,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
     },
     Oauth2AuthorizationCode {
         discovery: DiscoveryMode,
@@ -332,6 +334,10 @@ pub enum AuthInvalid {
     #[error("auth parameters are malformed")]
     Malformed,
     #[error(
+        "a client id belongs in the auth parameters only for private_key_jwt and none, the credential carries it otherwise"
+    )]
+    ClientIdNotAllowed,
+    #[error(
         "a SAML login issues no refresh token, so `refresh_token` cannot be the subject source"
     )]
     RefreshTokenWithSamlLogin,
@@ -446,6 +452,21 @@ fn check_fields(auth: &UpstreamAuth) -> Result<(), AuthInvalid> {
             header_name: Some(name),
             ..
         } if name.is_empty() => Err(AuthInvalid::Empty("header_name")),
+        UpstreamAuth::Oauth2ClientCredentials {
+            client_id: Some(id),
+            token_endpoint_auth,
+            ..
+        } => {
+            if id.is_empty() {
+                return Err(AuthInvalid::Empty("client_id"));
+            }
+            match token_endpoint_auth {
+                ClientAuthMethod::PrivateKeyJwt | ClientAuthMethod::None => Ok(()),
+                ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost => {
+                    Err(AuthInvalid::ClientIdNotAllowed)
+                }
+            }
+        }
         _ => Ok(()),
     }
 }

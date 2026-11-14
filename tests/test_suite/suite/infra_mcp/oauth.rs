@@ -144,6 +144,7 @@ fn server(
             audience: None,
             resource: None,
             token_endpoint_auth: method,
+            client_id: None,
         },
         static_headers: BTreeMap::new(),
         forward_headers: Vec::new(),
@@ -1266,6 +1267,7 @@ async fn cache_is_keyed_by_client_and_request_parameters() {
                 audience: None,
                 resource: None,
                 token_endpoint_auth: ClientAuthMethod::ClientSecretPost,
+                client_id: None,
             }
         }),
     ];

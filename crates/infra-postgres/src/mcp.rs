@@ -17,6 +17,7 @@ use litellm_domain::mcp::permission::{McpPermissionSet, ToolsetDef, TriState};
 use litellm_domain::mcp::pin::{PinnedCatalog, ToolDef};
 use litellm_domain::mcp::price::{PriceKey, ToolPrice};
 use litellm_domain::mcp::variable::{McpVariable, VarScope};
+use litellm_domain::secret_ref::SecretRef;
 use litellm_domain::mcp::server::{
     McpServerDef, NetworkExposure, ProtocolPin, ProtocolVersion, UpstreamTransport, Visibility,
     ApprovalStatus,
@@ -120,6 +121,8 @@ struct VariableRecord {
     secret: bool,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    reference: Option<String>,
 }
 
 fn variables_of(id: Uuid, raw: serde_json::Value) -> Result<Vec<McpVariable>, SnapshotError> {
@@ -128,11 +131,24 @@ fn variables_of(id: Uuid, raw: serde_json::Value) -> Result<Vec<McpVariable>, Sn
     records
         .into_iter()
         .map(|record| {
+            let scope = parse_name::<VarScope>(id, "variables.scope", &record.scope)?;
+            let reference = record
+                .reference
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<SecretRef>()
+                        .map_err(|_| decode("mcp_servers", id, "variables.reference"))
+                })
+                .transpose()?;
+            if reference.is_some() && scope != VarScope::Global {
+                return Err(decode("mcp_servers", id, "variables.reference"));
+            }
             Ok(McpVariable {
-                scope: parse_name::<VarScope>(id, "variables.scope", &record.scope)?,
+                scope,
                 name: record.name,
                 secret: record.secret,
                 description: record.description,
+                reference,
             })
         })
         .collect()

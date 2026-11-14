@@ -12,7 +12,7 @@ use litellm_domain::ids::UserId;
 use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
 use litellm_domain::mcp::server::McpServerDef;
 use litellm_domain::mcp::variable::{Resolved, VarScope, merge};
-use litellm_domain::secret_ref::SecretField;
+use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_ports::config::McpServerRow;
 use litellm_ports::credentials::CredentialRepo;
 use litellm_ports::mcp::{
@@ -62,6 +62,12 @@ pub trait ServerSecrets: Send + Sync {
         &self,
         server: &McpServerRow,
     ) -> impl Future<Output = Result<ServerSecret, SecretFailure>> + Send;
+
+    /// The value a global variable of a platform server references.
+    fn reference(
+        &self,
+        reference: &SecretRef,
+    ) -> impl Future<Output = Result<SecretValue, SecretFailure>> + Send;
 }
 
 pub struct CredentialServerSecrets<
@@ -134,6 +140,11 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows>
 impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows> ServerSecrets
     for CredentialServerSecrets<R, E, S, C>
 {
+    async fn reference(&self, reference: &SecretRef) -> Result<SecretValue, SecretFailure> {
+        self.plain(SecretField::Reference(reference.clone()), true)
+            .await
+    }
+
     async fn open(&self, server: &McpServerRow) -> Result<ServerSecret, SecretFailure> {
         let Some(id) = server.credential_id else {
             return Ok(ServerSecret::None);
@@ -202,6 +213,15 @@ fn idp_of(method: &AuthMethod) -> Option<litellm_domain::ids::IdentityProviderId
     }
 }
 
+fn configured_client_id(
+    row: &McpServerRow,
+    configured: Option<&str>,
+) -> Result<String, AccessIssue> {
+    configured
+        .map(str::to_owned)
+        .ok_or_else(|| internal(row, "the server declares no client_id for its auth method"))
+}
+
 fn token_issue(row: &McpServerRow, error: UpstreamTokenError) -> AccessIssue {
     match error {
         UpstreamTokenError::SubjectRejected => AccessIssue::AuthRequired,
@@ -216,6 +236,14 @@ fn subject_issue(row: &McpServerRow, error: SubjectError) -> AccessIssue {
         SubjectError::LicenseRequired => internal(row, "token exchange is not licensed"),
         SubjectError::Unavailable => internal(row, "the subject token is unavailable"),
         SubjectError::NotExchange => internal(row, "the server does not exchange tokens"),
+        SubjectError::NoLoginProvider => {
+            tracing::warn!(
+                server = %row.id,
+                reason = "the caller has no login identity provider, as a virtual key has none, so no stored assertion can be used",
+                "mcp_auth_required"
+            );
+            AccessIssue::AuthRequired
+        }
         SubjectError::SamlLogin => {
             tracing::warn!(
                 server = %row.id,
@@ -302,10 +330,39 @@ where
             .map_err(|error| subject_issue(row, error))
     }
 
+    /// The values of the global variables a platform server declares with a `secret://`
+    /// reference. A variable without a reference stays unset, and so does a server that is not
+    /// the platform's: it cannot name a secret at all.
+    async fn global_values(&self, row: &McpServerRow) -> Result<Resolved, AccessIssue> {
+        let mut values = Resolved::new();
+        for variable in &row.variables {
+            let Some(reference) = variable
+                .reference
+                .as_ref()
+                .filter(|_| variable.scope == VarScope::Global)
+            else {
+                continue;
+            };
+            if row.def.owner_org.is_some() {
+                return Err(internal(
+                    row,
+                    "an organization server cannot reference a secret",
+                ));
+            }
+            let value = self.secrets.reference(reference).await.map_err(|error| {
+                tracing::error!(server = %row.id, variable = %variable.name, %error, "mcp_global_variable_unavailable");
+                AccessIssue::Internal
+            })?;
+            values.insert(variable.name.clone(), value);
+        }
+        Ok(values)
+    }
+
     async fn client_credentials(
         &self,
         row: &McpServerRow,
         method: ClientAuthMethod,
+        configured_id: Option<&str>,
     ) -> Result<UpstreamSecret, AccessIssue> {
         let secret = self.server_secret(row).await?;
         let client = match (method, secret) {
@@ -317,10 +374,20 @@ where
                 secret: Some(secret),
                 key: None,
             },
+            (ClientAuthMethod::PrivateKeyJwt, ServerSecret::Key(key)) => OAuthClientSecret {
+                client_id: configured_client_id(row, configured_id)?,
+                secret: None,
+                key: Some(key),
+            },
+            (ClientAuthMethod::None, ServerSecret::None) => OAuthClientSecret {
+                client_id: configured_client_id(row, configured_id)?,
+                secret: None,
+                key: None,
+            },
             _ => {
                 return Err(internal(
                     row,
-                    "the client credentials server has no client secret credential",
+                    "the client credentials server has no credential of the kind its auth method needs",
                 ));
             }
         };
@@ -443,9 +510,12 @@ where
             },
             UpstreamAuth::Oauth2ClientCredentials {
                 token_endpoint_auth,
+                client_id,
                 ..
             } => Ok(Prepared {
-                secret: self.client_credentials(row, *token_endpoint_auth).await?,
+                secret: self
+                    .client_credentials(row, *token_endpoint_auth, client_id.as_deref())
+                    .await?,
                 source: owned,
             }),
             UpstreamAuth::Oauth2AuthorizationCode { .. } | UpstreamAuth::Byok { .. } => {
@@ -510,7 +580,7 @@ where
         } else {
             None
         };
-        let global = Resolved::new();
+        let global = self.global_values(row).await?;
         let credentials = ServerCredentials {
             id: row.id,
             auth: &def.auth,
