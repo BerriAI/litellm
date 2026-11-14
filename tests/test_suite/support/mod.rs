@@ -191,3 +191,22 @@ pub async fn logged_times(logs: &LogBuf, needle: &str, count: usize) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
+
+/// As [`capture_logs`], with every span's opening and closing (and so its fields) written as a
+/// line too, for assertions that no span field or log line carries a secret.
+pub fn capture_traces() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_span_events(
+            tracing_subscriber::fmt::format::FmtSpan::NEW
+                | tracing_subscriber::fmt::format::FmtSpan::CLOSE,
+        )
+        .finish();
+    (
+        logs,
+        litellm_test_suite::spans::set_thread_default(subscriber),
+    )
+}
