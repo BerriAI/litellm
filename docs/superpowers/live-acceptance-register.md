@@ -532,7 +532,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | mistral `audio/transcriptions` | `LITELLM_TEST_MISTRAL_API_KEY` | 请求是否为 multipart、响应 `usage.prompt_audio_seconds` 的真实字节，以便决定是否用 hook 读取 |
 | xai `/stt` 与 `images/generations` | `LITELLM_TEST_XAI_API_KEY` | `/stt` 的字段顺序要求（选项字段在 `file` 之前）与 `duration`；图片同步响应是否带用量；目录价缺口见设计 E-P5T18-4 |
 | together_ai `rerank` | `LITELLM_TEST_TOGETHER_AI_API_KEY` | 响应 `usage` 的字段与计费单位（文档未写），决定是否改读 `usage.prompt_tokens` |
-| fireworks_ai `responses` | `LITELLM_TEST_FIREWORKS_AI_API_KEY` | 响应 `usage` 字段名（文档写 `prompt_tokens`，OpenAI 形是 `input_tokens`）、流式事件、`store=false` 是否被接受 |
+| fireworks_ai `responses` | `LITELLM_TEST_FIREWORKS_AI_API_KEY` | 响应 `usage` 字段名（文档写 `prompt_tokens`，OpenAI 形是 `input_tokens`），spec 声明 `usage.unreadable = "estimated"`（UD-21）：读不到时按准入上界结算，录制后改回 `malformed` 并固定字段名、流式事件、`store=false` 是否被接受 |
 | fireworks_ai `rerank`、mistral `tts` 与 `mod` | 无 | 线格式不是引擎的 OpenAI 或 Cohere 形，转 S2（Task 19），随该任务登记 |
 
 ## 32. P5 Task 18 登记（xai 图片输出价覆盖，E-P5T18-5）
