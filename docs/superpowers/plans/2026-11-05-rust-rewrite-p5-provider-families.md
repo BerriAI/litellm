@@ -468,7 +468,7 @@
 
 ### Task 14: 凭证提供者一：`oauth_client_credentials`、`databricks_oauth`、`ibm_iam`、`gdch_service_account`、`workload_identity`（§7.3.5）
 
-**状态**：除 `workload_identity` 外已实现（E-P5T14-1 至 E-P5T14-4，已回写设计 §7.3.5）。`workload_identity` 等用户裁定。各族 `TokenSources` 的注册随各族适配器任务（18 起）做，因为现在没有消费这些令牌的适配器。
+**状态**：已实现（E-P5T14-1 至 E-P5T14-4、E-P5T14-6，已回写设计 §7.3.5，live 登记 §51）。`workload_identity` 经用户裁定（UD-18，方案 A）实现为 `workload_identity::WorkloadIdentityAuth`，接线（把令牌交给 anthropic 与 openai 适配器）随各族适配器任务做。各族 `TokenSources` 的注册随各族适配器任务（18 起）做，因为现在没有消费这些令牌的适配器。
 
 **Files:**
 - Create: `crates/infra-cloud-auth/src/{client_credentials.rs, ibm_iam.rs, gdch.rs, workload_identity.rs}`
