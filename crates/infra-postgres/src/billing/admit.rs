@@ -99,12 +99,15 @@ impl OpColumns {
 }
 
 /// Whether an account of `scope` counts `op`: an owner budget counts every operation, a
-/// resource budget only the operations on that resource (§8.2 model scopes).
+/// resource budget only the operations on that resource, and a budget on an MCP server also the
+/// operations of the server's tools (§8.2 model scopes, §8.10.8).
 pub(super) fn covers(scope: &BudgetScope, op: &OperationSpec) -> bool {
-    scope
-        .scope
-        .resource
-        .is_none_or(|resource| resource == op.resource)
+    scope.scope.resource.is_none_or(|resource| {
+        resource == op.resource
+            || op
+                .server
+                .is_some_and(|server| resource == ResourceRef::McpServer(server))
+    })
 }
 
 /// A budget scope and the billable operations of the batch it covers: their positions in the

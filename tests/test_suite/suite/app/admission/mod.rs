@@ -1148,6 +1148,152 @@ async fn priced_call_reserves_in_one_pg_transaction_across_principal_budgets() {
     .await;
 }
 
+fn server_budget_policy(server: McpServerId, hard: &str) -> litellm_domain::limits::LimitPolicy {
+    litellm_domain::limits::LimitPolicy {
+        resource_budgets: BTreeMap::from([(ResourceRef::McpServer(server), monthly(hard))]),
+        ..litellm_domain::limits::LimitPolicy::default()
+    }
+}
+
+async fn reserved_by_resource(s: &e2e::Stack) -> Vec<(String, Option<String>, Decimal)> {
+    sqlx::query!(
+        "SELECT scope_kind, resource_kind, reserved FROM budget_accounts
+          WHERE reserved > 0 ORDER BY scope_kind, resource_kind NULLS FIRST"
+    )
+    .fetch_all(&s.fx.h.pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| (r.scope_kind, r.resource_kind, r.reserved))
+    .collect()
+}
+
+/// A budget on `(mcp_server, id)` is counted by the tool calls of that server (P2 ledger contract,
+/// design §8.10.8): the second call that would pass the hard limit is refused with a 402.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn hard_budget_by_mcp_server_denies_402() {
+    bounded(async {
+        let mut s = e2e::Stack::open("adm_tool_server_budget", e2e::Setup::default()).await;
+        s.set_team(&server_budget_policy(s.server, "0.30"), None)
+            .await;
+        let p = s.principal().await;
+        let first = s
+            .service
+            .admit_tool(
+                &p,
+                AdmissionShape::TOOL_CALL_BILLED,
+                s.tool_plan(Some("0.25")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reserved_by_resource(&s).await,
+            vec![(
+                "team".to_owned(),
+                Some("mcp_server".to_owned()),
+                Decimal::new(25, 2)
+            )]
+        );
+        let refused = s
+            .service
+            .admit_tool(
+                &p,
+                AdmissionShape::TOOL_CALL_BILLED,
+                s.tool_plan(Some("0.25")),
+            )
+            .await
+            .unwrap_err();
+        let AdmissionFailure::BudgetExceeded { scope } = &refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(scope.resource, Some(ResourceRef::McpServer(s.server)));
+        assert_eq!(
+            s.operations().await,
+            1,
+            "the refused call left no operation"
+        );
+        s.service.abandon(first).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// The budget of one server never counts the calls of another: a reservation on a second server
+/// takes nothing from the first server's account and is not held to its limit.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_server_budget_reserves_only_its_own_servers_calls() {
+    bounded(async {
+        let mut s = e2e::Stack::open("adm_tool_server_budget_cross", e2e::Setup::default()).await;
+        let other = McpServerId::new(Ulid::new());
+        let other_tool = litellm_domain::ids::McpToolId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO mcp_servers (id, name, transport, url, auth)
+             VALUES ($1, 'e2e_tools_other', 'http', 'https://mcp.example.test/other',
+                     '{\"kind\":\"none\"}'::jsonb)",
+            to_uuid(other.ulid())
+        )
+        .execute(&s.fx.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO mcp_tools (id, server_id, tool_name) VALUES ($1, $2, 'echo_other')",
+            to_uuid(other_tool.ulid()),
+            to_uuid(other.ulid())
+        )
+        .execute(&s.fx.h.pool)
+        .await
+        .unwrap();
+        s.set_team(&server_budget_policy(s.server, "0.30"), None)
+            .await;
+        let p = s.principal().await;
+        let plan_on_other = || ToolCallPlan {
+            server: other,
+            tool: other_tool,
+            ops: vec![litellm_app::admission::PlannedOp {
+                resource: ResourceRef::McpTool(other_tool),
+                ..s.tool_op("0.25")
+            }],
+            ..s.tool_plan(Some("0.25"))
+        };
+        let mine = s
+            .service
+            .admit_tool(
+                &p,
+                AdmissionShape::TOOL_CALL_BILLED,
+                s.tool_plan(Some("0.25")),
+            )
+            .await
+            .unwrap();
+        let on_other = [
+            s.service
+                .admit_tool(&p, AdmissionShape::TOOL_CALL_BILLED, plan_on_other())
+                .await
+                .unwrap(),
+            s.service
+                .admit_tool(&p, AdmissionShape::TOOL_CALL_BILLED, plan_on_other())
+                .await
+                .unwrap(),
+        ];
+        assert_eq!(
+            reserved_by_resource(&s).await,
+            vec![(
+                "team".to_owned(),
+                Some("mcp_server".to_owned()),
+                Decimal::new(25, 2)
+            )],
+            "only the first server's account holds a reservation, and only for its own call"
+        );
+        s.service.abandon(mine).await;
+        for ticket in on_other {
+            s.service.abandon(ticket).await;
+        }
+        s.close().await;
+    })
+    .await;
+}
+
 /// §8.10.8 step 5: a call with no price and no hard budget never reaches PostgreSQL, so it is
 /// admitted while the database is down. A priced call is not.
 #[tokio::test]
