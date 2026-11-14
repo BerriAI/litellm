@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT allow_request_modification, disable_global_guardrails,\n                  cardinality(opted_out_global_guardrails) AS \"opted_out!\"\n             FROM teams WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "allow_request_modification",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 1,
+        "name": "disable_global_guardrails",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "opted_out!",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "b26c74e4babc5d58a4bc307667d483c723f1d1394a6d62a6eb19db4afd79fe1d"
+}

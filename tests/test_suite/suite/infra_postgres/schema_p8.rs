@@ -162,6 +162,7 @@ const NEW_TABLES: &[(&str, &[&str])] = &[
             "num_retries",
             "price_override",
             "in_spend",
+            "logging_only",
             "owner_org",
             "submitted_by_team",
             "status",
@@ -182,6 +183,8 @@ const NEW_TABLES: &[(&str, &[&str])] = &[
             "status",
             "duration_ms",
             "cost",
+            "units",
+            "sources",
             "org_id",
             "team_id",
         ],
@@ -282,6 +285,10 @@ const ADDED_COLUMNS: &[(&str, &str)] = &[
     ("organizations", "logging_policy"),
     ("teams", "logging_policy"),
     ("api_keys", "logging_policy"),
+    ("teams", "allow_request_modification"),
+    ("teams", "disable_global_guardrails"),
+    ("teams", "opted_out_global_guardrails"),
+    ("api_keys", "disable_global_guardrails"),
 ];
 
 fn new_id() -> Uuid {
@@ -730,4 +737,64 @@ async fn day_partition_functions_manage_event_log_and_payloads() {
         );
         assert!(left.contains(&default));
     }
+}
+
+#[tokio::test]
+async fn guardrail_flags_default_to_the_closed_values() {
+    let db = TestDb::fresh("p8_schema_guardrail_flags").unwrap();
+    let pool = db.pool().await.unwrap();
+    let t = tenant(&pool).await;
+    let team = sqlx::query!(
+        r#"SELECT allow_request_modification, disable_global_guardrails,
+                  cardinality(opted_out_global_guardrails) AS "opted_out!"
+             FROM teams WHERE id = $1"#,
+        to_uuid(t.team)
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!team.allow_request_modification);
+    assert!(!team.disable_global_guardrails);
+    assert_eq!(team.opted_out, 0);
+    let key = sqlx::query_scalar!(
+        "SELECT disable_global_guardrails FROM api_keys WHERE id = $1",
+        to_uuid(t.key)
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!key);
+}
+
+#[tokio::test]
+async fn guardrail_results_sources_are_a_closed_set_of_mount_sources() {
+    let db = TestDb::fresh("p8_schema_guardrail_sources").unwrap();
+    let pool = db.pool().await.unwrap();
+    let t = tenant(&pool).await;
+    let org = to_uuid(t.org);
+    let insert = |sources: Vec<String>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query!(
+                "INSERT INTO guardrail_results (request_id, guardrail_id, mode, status, duration_ms, org_id, sources, units)
+                 VALUES ($1, $2, 'pre_call', 'success', 5, $3, $4, '{\"contentPolicyUnits\": 2}')",
+                new_id(),
+                new_id(),
+                org,
+                &sources
+            )
+            .execute(&pool)
+            .await
+        }
+    };
+    for source in litellm_domain::guardrails::mounts::MountSource::ALL {
+        insert(vec![source.as_str().to_owned()]).await.unwrap();
+    }
+    insert(vec!["enforced".to_owned(), "team".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(
+        violation(insert(vec!["somebody".to_owned()]).await).await,
+        CHECK_VIOLATION
+    );
 }
