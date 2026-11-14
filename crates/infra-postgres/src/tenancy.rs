@@ -908,6 +908,7 @@ impl TenancyRepo for PgTenancyRepo {
         .execute(&mut *tx)
         .await
         .map_err(persistence)?;
+        purge_user_mcp_state(&mut *tx, id).await?;
         let keys = sqlx::query!(
             "SELECT id, org_id, state, block_reasons FROM api_keys
               WHERE owner_user_id = $1 AND state NOT IN ('expired','revoked') AND deleted_at IS NULL
@@ -1376,6 +1377,7 @@ async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), 
         .execute(&mut *conn)
         .await
         .map_err(persistence)?;
+    purge_org_mcp_state(&mut *conn, org).await?;
     sqlx::query!("DELETE FROM org_deks WHERE org_id = $1", org)
         .execute(&mut *conn)
         .await
@@ -1387,6 +1389,43 @@ async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), 
     .execute(conn)
     .await
     .map_err(persistence)?;
+    Ok(())
+}
+
+/// The per-user MCP state of an organization: the variables, the login assertions and the
+/// upstream credentials its users stored. They are sealed under the organization key, which the
+/// deletion destroys, and are removed here as well so no unreadable row stays behind.
+async fn purge_org_mcp_state(conn: &mut PgConnection, org: Uuid) -> Result<(), TenancyError> {
+    sqlx::query!("DELETE FROM mcp_user_variables WHERE org_id = $1", org)
+        .execute(&mut *conn)
+        .await
+        .map_err(persistence)?;
+    sqlx::query!("DELETE FROM mcp_sso_assertions WHERE org_id = $1", org)
+        .execute(&mut *conn)
+        .await
+        .map_err(persistence)?;
+    sqlx::query!("DELETE FROM mcp_user_credentials WHERE org_id = $1", org)
+        .execute(conn)
+        .await
+        .map_err(persistence)?;
+    Ok(())
+}
+
+/// The per-user MCP state of one user in every organization: a disabled user keeps no stored
+/// upstream secret.
+async fn purge_user_mcp_state(conn: &mut PgConnection, user: Uuid) -> Result<(), TenancyError> {
+    sqlx::query!("DELETE FROM mcp_user_variables WHERE user_id = $1", user)
+        .execute(&mut *conn)
+        .await
+        .map_err(persistence)?;
+    sqlx::query!("DELETE FROM mcp_sso_assertions WHERE user_id = $1", user)
+        .execute(&mut *conn)
+        .await
+        .map_err(persistence)?;
+    sqlx::query!("DELETE FROM mcp_user_credentials WHERE user_id = $1", user)
+        .execute(conn)
+        .await
+        .map_err(persistence)?;
     Ok(())
 }
 

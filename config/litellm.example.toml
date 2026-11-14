@@ -407,6 +407,9 @@ max_turns = 1000
 # period of the compensation of managed resources, in minutes (1 to 1440).
 cache_ttl_seconds = 30
 reconcile_interval_minutes = 5
+# How long a resource whose kind has no deleter on this instance waits in `deleting` before it is
+# orphaned with an alert, in minutes (1 to 1440).
+no_deleter_timeout_minutes = 60
 # The price of one GB of vector store storage for one day, as a decimal string. Without it the
 # storage meter has no rate and charges nothing.
 # vector_store_gb_day_price = "0.10"

@@ -2494,6 +2494,8 @@ pub(crate) struct ResourcesSection {
     cache_ttl_seconds: u64,
     #[serde(deserialize_with = "de_reconcile_minutes")]
     reconcile_interval_minutes: u64,
+    #[serde(deserialize_with = "de_no_deleter_minutes")]
+    no_deleter_timeout_minutes: u64,
     /// The price of one GB of vector store storage for one day, as a decimal string. Without it
     /// the storage meter has no rate and charges nothing (it logs each resource it could not
     /// charge).
@@ -2506,6 +2508,7 @@ impl Default for ResourcesSection {
         ResourcesSection {
             cache_ttl_seconds: 30,
             reconcile_interval_minutes: 5,
+            no_deleter_timeout_minutes: 60,
             vector_store_gb_day_price: None,
         }
     }
@@ -2529,6 +2532,10 @@ fn de_reconcile_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error
     bounded(d, MAX_RECONCILE_MINUTES, "reconcile_interval_minutes")
 }
 
+fn de_no_deleter_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    bounded(d, MAX_RECONCILE_MINUTES, "no_deleter_timeout_minutes")
+}
+
 impl ResourcesSection {
     pub(crate) fn vector_store_gb_day_price(&self) -> Option<Decimal> {
         self.vector_store_gb_day_price
@@ -2539,6 +2546,9 @@ impl ResourcesSection {
             cache_ttl: Duration::from_secs(self.cache_ttl_seconds),
             reconcile_interval: Duration::from_secs(
                 self.reconcile_interval_minutes.saturating_mul(60),
+            ),
+            no_deleter_timeout: Duration::from_secs(
+                self.no_deleter_timeout_minutes.saturating_mul(60),
             ),
             ..ResourcesConfig::default()
         }
