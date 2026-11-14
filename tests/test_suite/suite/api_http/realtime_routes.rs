@@ -37,7 +37,7 @@ use super::send;
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::rig::{STUB_RESPONSES, closed_base};
 use crate::app::session::STUB_REALTIME;
-use crate::support::{bounded, capture_logs};
+use crate::support::{bounded, capture_logs, capture_traces};
 
 const GROUP: &str = "realtime";
 const MODEL: &str = "gpt-realtime";
@@ -966,6 +966,81 @@ async fn a_native_websocket_with_the_sdk_subprotocols_opens_with_its_key() {
         let wrong = run(json!({"model": GROUP, "use_wrong_key": true}));
         assert_eq!(wrong["opened"], false, "{wrong}");
         assert_eq!(w.site.rig.stub_realtime.connects.load(Ordering::SeqCst), 1);
+        w.site.close().await;
+    })
+    .await;
+}
+
+fn refusal_text(result: Result<(Ws, http::HeaderMap), tungstenite::Error>) -> String {
+    match result {
+        Err(tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            format!(
+                "{:?} {}",
+                response.headers(),
+                String::from_utf8_lossy(response.body().as_deref().unwrap_or_default())
+            )
+        }
+        Err(other) => panic!("the handshake failed in another way: {other}"),
+        Ok(_) => panic!("the connection was accepted"),
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn websocket_never_echoes_a_presented_key_in_a_response_a_span_or_a_log_line() {
+    bounded(async {
+        let (traces, _guard) = capture_traces();
+        let w = world("rt_key_never_echoed", false, |_| {}).await;
+        let key = w.site.key().to_owned();
+        let bad = "sk-bad-presented-key-4711";
+        for path in SOCKET_PATHS {
+            let (mut socket, response) = connect_with_protocols(
+                w.addr,
+                path,
+                None,
+                &format!("openai-insecure-api-key.{key}, realtime"),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{path}: {error}"));
+            assert_eq!(
+                response
+                    .get("sec-websocket-protocol")
+                    .map(|value| value.to_str().unwrap()),
+                Some("realtime"),
+                "{path}: a key-bearing token is never the selected subprotocol"
+            );
+            assert!(!format!("{response:?}").contains(&key), "{path}");
+            socket.close(None).await.ok();
+
+            let refusals = [
+                connect_with_protocols(w.addr, path, None, &key_protocol(bad)).await,
+                connect_with_protocols(
+                    w.addr,
+                    path,
+                    None,
+                    &format!("openai-insecure-api-key.{key}, openai-insecure-api-key.{bad}"),
+                )
+                .await,
+                connect_with_protocols(w.addr, path, Some(bad), &key_protocol(&key)).await,
+                connect_with_protocols(w.addr, path, Some(bad), &key_protocol(bad)).await,
+            ];
+            for refused in refusals {
+                let text = refusal_text(refused);
+                assert!(
+                    !text.contains(bad) && !text.contains(&key),
+                    "{path}: a refusal carried a presented key: {text}"
+                );
+            }
+        }
+        let text = traces.text();
+        assert!(!text.is_empty(), "the capture saw nothing, so the check below proves nothing");
+        for secret in [bad, key.as_str()] {
+            assert!(
+                !text.contains(secret),
+                "a presented key reached a span field or a log line"
+            );
+        }
         w.site.close().await;
     })
     .await;
