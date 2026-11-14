@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use litellm_domain::ids::{
     AgentId, ApiKeyId, CredentialId, EndUserId, GrantId, McpOpenapiSpecId, McpServerId, McpStdioSpecId,
-    McpToolsetId, OrgId, ProjectId, TeamId, UserId,
+    McpToolId, McpToolsetId, OrgId, ProjectId, TeamId, UserId,
 };
 use litellm_domain::mcp::auth::UpstreamAuth;
 use litellm_domain::mcp::filter::ServerFilter;
@@ -752,6 +752,22 @@ impl McpCatalogRepo for McpRepo {
         .await
         .map_err(catalog_db)?;
         Ok(())
+    }
+
+    async fn tool_id(
+        &self,
+        server: McpServerId,
+        tool_name: &str,
+    ) -> Result<Option<McpToolId>, CatalogRepoError> {
+        let id = sqlx::query_scalar!(
+            "SELECT id FROM mcp_tools WHERE server_id = $1 AND tool_name = $2",
+            to_uuid(server.ulid()),
+            tool_name
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(catalog_db)?;
+        Ok(id.map(|id| McpToolId::new(from_uuid(id))))
     }
 
     async fn record_alert(&self, alert: &CatalogAlert) -> Result<bool, CatalogRepoError> {

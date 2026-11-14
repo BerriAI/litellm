@@ -879,6 +879,14 @@ pub trait McpCatalogRepo: Send + Sync {
         tools: &[ToolIdentity],
     ) -> impl Future<Output = Result<(), CatalogRepoError>> + Send;
 
+    /// The identity `mcp_tools` holds for a tool of a server; `None` when the tool was never
+    /// recorded.
+    fn tool_id(
+        &self,
+        server: McpServerId,
+        tool_name: &str,
+    ) -> impl Future<Output = Result<Option<McpToolId>, CatalogRepoError>> + Send;
+
     /// Writes one `mcp` outbox alert unless `alert.dedup_key` already exists; `true` when written.
     fn record_alert(
         &self,

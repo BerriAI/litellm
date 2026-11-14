@@ -52,8 +52,8 @@ use litellm_ports::config::{
 };
 use litellm_ports::jobs::{JobLock, JobName};
 use litellm_ports::mcp::{
-    NewUserCredential, PutOutcome, SsoAssertion, SsoAssertionStore, StoredSsoAssertion,
-    ToolUsageEmitter, ToolUsageError, UpstreamCredentialStore, UserCredentialError,
+    McpCatalogRepo, NewUserCredential, PutOutcome, SsoAssertion, SsoAssertionStore,
+    StoredSsoAssertion, ToolIdentity, ToolUsageEmitter, ToolUsageError, UpstreamCredentialStore, UserCredentialError,
     UserCredentialKind, UserVariableStore,
 };
 use litellm_ports::oauth::{GrantRecord, GrantRepo, OAuthClientRepo};
@@ -1569,6 +1569,33 @@ async fn unpriced_tool_usage_goes_to_the_outbox_once_and_priced_usage_is_refused
             .unwrap();
             assert_eq!(written, 0);
         }
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tool_id_is_the_first_recorded_identity_of_the_tool_on_its_own_server() {
+    bounded(async {
+        let e = env("mcp_tool_id").await;
+        let (one, two) = (e.server(None, "one").await, e.server(None, "two").await);
+        let identity = |name: &str| ToolIdentity {
+            id: McpToolId::new(Ulid::new()),
+            name: name.to_owned(),
+            description_hash: "h".to_owned(),
+        };
+        let first = identity("echo");
+        e.repo
+            .record_tools(one, &[first.clone(), identity("other")])
+            .await
+            .unwrap();
+        e.repo
+            .record_tools(one, &[identity("echo")])
+            .await
+            .unwrap();
+        assert_eq!(e.repo.tool_id(one, "echo").await.unwrap(), Some(first.id));
+        assert_eq!(e.repo.tool_id(two, "echo").await.unwrap(), None);
+        assert_eq!(e.repo.tool_id(one, "missing").await.unwrap(), None);
         e.close().await;
     })
     .await;

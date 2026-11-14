@@ -12,7 +12,9 @@ use litellm_app::mcp::catalog::{
     AccessIssue, CatalogConfig, CatalogCredentials, CatalogError, CatalogService, CredentialScope,
     ResolveError, ServerAccess,
 };
-use litellm_app::mcp::{McpCallHooks, McpPrincipal, ScanUnavailable};
+use litellm_app::mcp::{
+    FrozenMcpHooks, McpCallHooks, McpPrincipal, NoFrozenHooks, ScanUnavailable,
+};
 use litellm_domain::ids::{McpServerId, McpToolsetId, UserId};
 use litellm_domain::mcp::cursor::{CursorInvalid, PageCap};
 use litellm_domain::mcp::filter::{ScanVerdict, ServerFilter};
@@ -371,6 +373,10 @@ struct ScanState {
 struct ScanHooks(Arc<ScanState>);
 
 impl McpCallHooks for ScanHooks {
+    fn freeze(&self, _: &McpPrincipal, _: McpServerId) -> Arc<dyn FrozenMcpHooks> {
+        Arc::new(NoFrozenHooks)
+    }
+
     fn description_scan_version(&self) -> Option<u64> {
         *self.0.version.lock().unwrap()
     }
@@ -428,6 +434,14 @@ impl McpCatalogRepo for CountingRepo {
     ) -> Result<(), CatalogRepoError> {
         self.record_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.record_tools(server, tools).await
+    }
+
+    async fn tool_id(
+        &self,
+        server: McpServerId,
+        tool_name: &str,
+    ) -> Result<Option<litellm_domain::ids::McpToolId>, CatalogRepoError> {
+        self.inner.tool_id(server, tool_name).await
     }
 
     async fn record_alert(&self, alert: &CatalogAlert) -> Result<bool, CatalogRepoError> {
