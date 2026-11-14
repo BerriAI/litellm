@@ -41,6 +41,15 @@ pub enum RouteScope {
 }
 
 impl RouteScope {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            RouteScope::Aggregate => "aggregate",
+            RouteScope::Server(_) => "server",
+            RouteScope::Toolset(_) => "toolset",
+            RouteScope::Proxy => "proxy",
+        }
+    }
+
     pub fn tag(&self) -> String {
         match self {
             RouteScope::Aggregate => "aggregate".to_owned(),

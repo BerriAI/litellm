@@ -58,6 +58,7 @@ sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "r
 subtle = "2.6"
 veil = "0.3.0"
 fancy-regex = "0.19.2"
+jsonschema = { version = "=0.61.2", default-features = false, features = ["arbitrary-precision"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
