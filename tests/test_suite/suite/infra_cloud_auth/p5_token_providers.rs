@@ -16,10 +16,7 @@ use litellm_infra_cloud_auth::client_credentials::{ClientCredentialsAuth, Databr
 use litellm_infra_cloud_auth::gdch::GdchAuth;
 use litellm_infra_cloud_auth::ibm_iam::{IBM_IAM_ENDPOINT, IbmIamAuth};
 use litellm_infra_cloud_auth::token_http::TokenEgress;
-use litellm_infra_cloud_auth::workload_identity::{
-    ANTHROPIC_FEDERATION_ENDPOINT, FederationTarget, OPENAI_FEDERATION_ENDPOINT,
-    WorkloadIdentityAuth,
-};
+use litellm_infra_cloud_auth::workload_identity::{FederationTarget, WorkloadIdentityAuth};
 use litellm_infra_http::{Egress, UrlPolicy};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
@@ -436,7 +433,7 @@ async fn anthropic_exchange_posts_the_jwt_bearer_grant_as_json_to_the_fixed_endp
         WorkloadIdentityAuth::new(public(), anthropic_target(Some("wrkspc_1")), path).unwrap();
     let request = auth.request().await.unwrap();
     assert_eq!(request.method(), http::Method::POST);
-    assert_eq!(request.uri(), ANTHROPIC_FEDERATION_ENDPOINT);
+    assert_eq!(request.uri(), "https://api.anthropic.com/v1/oauth/token");
     assert_eq!(header(&request, "content-type"), Some("application/json"));
     assert!(request.headers().get("authorization").is_none());
     assert_eq!(
@@ -463,7 +460,7 @@ async fn openai_exchange_posts_the_token_exchange_grant_as_json_to_the_fixed_end
     let auth = WorkloadIdentityAuth::new(public(), openai_target(), path).unwrap();
     let request = auth.request().await.unwrap();
     assert_eq!(request.method(), http::Method::POST);
-    assert_eq!(request.uri(), OPENAI_FEDERATION_ENDPOINT);
+    assert_eq!(request.uri(), "https://auth.openai.com/oauth/token");
     assert_eq!(header(&request, "content-type"), Some("application/json"));
     assert_eq!(
         json_body(&request),
