@@ -113,10 +113,36 @@ pub enum CelRejection {
     DynamicRegex,
     #[error("json schema arguments must be string literals")]
     DynamicSchema,
+    #[error("json schema uses a keyword that is not supported")]
+    UnsupportedSchemaKeyword,
     #[error("estimated cost {cost} exceeds the maximum {max}")]
     CostExceeded { cost: u64, max: u64 },
     #[error("program does not parse or uses a function that is not allowed")]
     Parse,
+}
+
+/// The JSON schema keywords `json.schema_valid` evaluates.
+pub const SCHEMA_KEYWORDS: [&str; 5] = ["type", "required", "properties", "items", "enum"];
+/// The keywords it accepts and ignores.
+pub const SCHEMA_ANNOTATIONS: [&str; 4] = ["$schema", "$id", "title", "description"];
+
+/// Whether every keyword of `schema`, and of the schemas under `properties` and `items`, is one
+/// `json.schema_valid` evaluates or ignores.
+fn schema_supported(schema: &serde_json::Value) -> bool {
+    let serde_json::Value::Object(keywords) = schema else {
+        return true;
+    };
+    keywords
+        .iter()
+        .all(|(keyword, value)| match (keyword.as_str(), value) {
+            ("properties", serde_json::Value::Object(fields)) => {
+                fields.values().all(schema_supported)
+            }
+            ("items", items) => schema_supported(items),
+            (keyword, _) => {
+                SCHEMA_KEYWORDS.contains(&keyword) || SCHEMA_ANNOTATIONS.contains(&keyword)
+            }
+        })
 }
 
 pub fn check_program(src: &str, limits: &CelLimits) -> Result<CelProgramInfo, CelRejection> {
@@ -662,7 +688,11 @@ impl Estimator<'_> {
             ),
             ("json.schema_valid", [_, value], [schema, _]) => {
                 let src = literal_str(schema).ok_or(CelRejection::DynamicSchema)?;
-                serde_json::from_str::<serde_json::Value>(src).map_err(|_| CelRejection::Parse)?;
+                let schema = serde_json::from_str::<serde_json::Value>(src)
+                    .map_err(|_| CelRejection::Parse)?;
+                if !schema_supported(&schema) {
+                    return Err(CelRejection::UnsupportedSchemaKeyword);
+                }
                 (
                     value
                         .weight()

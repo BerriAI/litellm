@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use cel_interpreter::extractors::{Arguments, This};
 use cel_interpreter::{Context, ExecutionError, ResolveResult, Value, to_value};
 use litellm_domain::detect::code::{contains_language, fenced_blocks};
-use litellm_domain::guardrails::cel_cost::CelLimits;
+use litellm_domain::guardrails::cel_cost::{CelLimits, SCHEMA_ANNOTATIONS, SCHEMA_KEYWORDS};
 use regex::{NoExpand, Regex, RegexBuilder};
 use serde::{Serialize, Serializer};
 use serde_json::Value as Json;
@@ -21,8 +21,6 @@ const REGEX_DFA_SIZE_LIMIT: usize = 2 << 20;
 const MAX_CACHED_REGEXES: usize = 256;
 const MIN_CODE_CONFIDENCE: f32 = 0.5;
 const URL_PATTERN: &str = r"(?i)https?://(?:[-\w.]|(?:%[0-9a-f]{2}))+[^\s]*";
-const SCHEMA_KEYWORDS: [&str; 5] = ["type", "required", "properties", "items", "enum"];
-const SCHEMA_ANNOTATIONS: [&str; 4] = ["$schema", "$id", "title", "description"];
 
 static URL_REGEX: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| Regex::new(URL_PATTERN));
 
