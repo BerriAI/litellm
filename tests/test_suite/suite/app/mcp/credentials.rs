@@ -770,7 +770,7 @@ mod sso {
     use litellm_ports::identity::IdpTokens;
     use litellm_ports::mcp::{
         AssertionRenewer, CredentialUser, CredentialUsers, IdJagDirectory, LockHolder,
-        LoginCapture, LoginCaptureSink, RenewError, SsoAssertion, SsoAssertionStore, StoredSsoAssertion, TOKEN_TYPE_ID_TOKEN, TOKEN_TYPE_REFRESH_TOKEN,
+        LoginCapture, LoginCaptureSink, LoginIdpKinds, RenewError, SsoAssertion, SsoAssertionStore, StoredSsoAssertion, TOKEN_TYPE_ID_TOKEN, TOKEN_TYPE_REFRESH_TOKEN,
         TokenLock, TokenLockError, UserCredentialError,
     };
     use litellm_util::secret::SecretValue;
@@ -1051,6 +1051,14 @@ mod sso {
         }
     }
 
+    struct SamlIdps(Vec<IdentityProviderId>);
+
+    impl LoginIdpKinds for SamlIdps {
+        fn is_saml(&self, idp: IdentityProviderId) -> bool {
+            self.0.contains(&idp)
+        }
+    }
+
     fn service(
         env: &Env,
         decision: RuntimeDecision,
@@ -1058,10 +1066,25 @@ mod sso {
         FixedGate,
         SubjectService<FixedGate, MemAssertions, FakeRenewer, MemLock, Directory>,
     ) {
+        service_with_saml(env, decision, Vec::new())
+    }
+
+    fn service_with_saml(
+        env: &Env,
+        decision: RuntimeDecision,
+        saml: Vec<IdentityProviderId>,
+    ) -> (
+        FixedGate,
+        SubjectService<FixedGate, MemAssertions, FakeRenewer, MemLock, Directory>,
+    ) {
         let gate = gate(decision);
         (
             gate.clone(),
-            SubjectService::new(gate, Arc::clone(&env.assertions)),
+            SubjectService::new(
+                gate,
+                Arc::clone(&env.assertions),
+                Arc::new(SamlIdps(saml)),
+            ),
         )
     }
 
@@ -1249,6 +1272,50 @@ mod sso {
             let subject = ask(idjag_auth(source), Some(&downstream)).await;
             assert_eq!((subject.value.expose(), subject.token_type.as_str()), (value, token_type));
         }
+    }
+
+    #[tokio::test]
+    async fn a_saml_login_never_presents_a_refresh_token_and_the_store_is_not_asked() {
+        let env = env(true);
+        env.keep("login-id-token", Some("login-refresh"), Duration::from_secs(600))
+            .await;
+        let (_, saml_service) = service_with_saml(&env, RuntimeDecision::Allowed, vec![env.idp]);
+        let ask = |source: SubjectSource| {
+            let server = server(idjag_auth(source));
+            let service = &saml_service;
+            let (user, idp) = (env.user.id, env.idp);
+            async move {
+                service
+                    .subject(&SubjectRequest {
+                        server_id: McpServerId::new(Ulid::new()),
+                        server: &server,
+                        user,
+                        idp: Some(idp),
+                        downstream: None,
+                    })
+                    .await
+            }
+        };
+        let reads = env.store.reads.load(Ordering::SeqCst);
+        assert_eq!(
+            ask(SubjectSource::RefreshToken).await.unwrap_err(),
+            SubjectError::SamlLogin
+        );
+        assert_eq!(
+            env.store.reads.load(Ordering::SeqCst),
+            reads,
+            "the refusal does not depend on what is stored"
+        );
+        let stored = ask(SubjectSource::StoredAssertion).await.unwrap();
+        assert_eq!(stored.value.expose(), "login-id-token");
+
+        let (_, plain) = service(&env, RuntimeDecision::Allowed);
+        let refresh_server = server(idjag_auth(SubjectSource::RefreshToken));
+        let refresh = plain
+            .subject(&req(env.user.id, &refresh_server, Some(env.idp), None))
+            .await
+            .unwrap();
+        assert_eq!(refresh.value.expose(), "login-refresh");
     }
 
     #[tokio::test]

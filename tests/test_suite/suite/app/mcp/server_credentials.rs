@@ -52,6 +52,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::app::router::fixture::World;
+use crate::support::capture_logs;
 
 const SERVER_URL: &str = "https://mcp.example.test/rpc";
 const TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
@@ -1229,4 +1230,21 @@ async fn an_organization_server_without_a_credential_never_asks_for_the_host_ide
     let platform = server(None, aws_auth());
     resolver.resolve(&member(), &platform).await.unwrap();
     assert_eq!(*headers.0.lock().unwrap(), [true]);
+}
+
+#[tokio::test]
+async fn a_saml_login_without_a_refresh_token_asks_the_user_to_authenticate_and_says_why() {
+    let rig = rig();
+    let row = server(None, exchange());
+    *rig.subjects.result.lock().unwrap() = Err(SubjectError::SamlLogin);
+    let (logs, _guard) = capture_logs();
+    assert_eq!(
+        rig.resolver.resolve(&member(), &row).await.unwrap_err(),
+        AccessIssue::AuthRequired
+    );
+    let text = logs.text();
+    assert!(
+        text.contains("mcp_auth_required") && text.contains("SAML"),
+        "the reason is stated: {text}"
+    );
 }

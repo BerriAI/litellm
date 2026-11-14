@@ -809,6 +809,11 @@ pub trait AssertionRenewer: Send + Sync {
     ) -> impl Future<Output = Result<SsoAssertion, RenewError>> + Send;
 }
 
+/// Whether an identity provider is a SAML one. A SAML login issues no refresh token.
+pub trait LoginIdpKinds: Send + Sync {
+    fn is_saml(&self, idp: IdentityProviderId) -> bool;
+}
+
 /// Whether any ID-JAG server is visible to an organization, which decides whether a login
 /// assertion is worth keeping.
 pub trait IdJagDirectory: Send + Sync {

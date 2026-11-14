@@ -168,6 +168,7 @@ fn ctx() -> ServerWriteContext {
     ServerWriteContext {
         platform_admin: true,
         credential: None,
+        login_idp_saml: false,
     }
 }
 
@@ -433,6 +434,7 @@ fn auth_ctx(owner_org: Option<OrgId>, credential: Option<CredentialFacts>) -> Au
         platform_admin: true,
         server_owner_org: owner_org,
         credential,
+        login_idp_saml: false,
     }
 }
 
@@ -1576,4 +1578,60 @@ fn token_rules_match_nested_paths_and_scalar_forms_and_fail_closed() {
         &[rule("team.id", "t-1"), rule("access_token", "other")],
         &response
     ));
+}
+
+fn id_jag_with(subject_source: SubjectSource) -> UpstreamAuth {
+    UpstreamAuth::Oauth2IdJag {
+        idp_token_endpoint: Url::parse("https://idp.example.test/token").unwrap(),
+        resource_token_endpoint: Url::parse("https://as.example.test/token").unwrap(),
+        resource: "https://api.example.test".to_owned(),
+        audience: None,
+        subject_source,
+        resource_client: ResourceClient {
+            client_id: "c".to_owned(),
+            token_endpoint_auth: ClientAuthMethod::PrivateKeyJwt,
+        },
+    }
+}
+
+#[test]
+fn the_refresh_token_subject_source_is_refused_when_the_organization_logs_in_through_saml() {
+    let saml = AuthWriteContext {
+        login_idp_saml: true,
+        ..auth_ctx(Some(OrgId::new(Ulid::new())), None)
+    };
+    let other = auth_ctx(saml.server_owner_org, None);
+    assert_eq!(
+        validate_auth(&id_jag_with(SubjectSource::RefreshToken), &saml),
+        Err(AuthInvalid::RefreshTokenWithSamlLogin)
+    );
+    assert_eq!(
+        validate_auth(&id_jag_with(SubjectSource::RefreshToken), &other),
+        Ok(())
+    );
+    for source in [
+        SubjectSource::StoredAssertion,
+        SubjectSource::DownstreamToken,
+    ] {
+        assert_eq!(
+            validate_auth(&id_jag_with(source), &saml),
+            Ok(()),
+            "{source:?} is not affected by the login provider"
+        );
+    }
+}
+
+#[test]
+fn a_whole_server_write_carries_the_saml_login_rule() {
+    let mut def = org_private();
+    def.auth = id_jag_with(SubjectSource::RefreshToken);
+    let saml = ServerWriteContext {
+        login_idp_saml: true,
+        ..ctx()
+    };
+    assert_eq!(
+        validate_server(&def, &saml),
+        Err(ServerInvalid::Auth(AuthInvalid::RefreshTokenWithSamlLogin))
+    );
+    assert_eq!(validate_server(&def, &ctx()), Ok(()));
 }

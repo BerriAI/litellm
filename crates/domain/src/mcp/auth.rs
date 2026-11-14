@@ -303,6 +303,8 @@ pub struct AuthWriteContext {
     pub platform_admin: bool,
     pub server_owner_org: Option<OrgId>,
     pub credential: Option<CredentialFacts>,
+    /// The organization logs its users in through a SAML identity provider.
+    pub login_idp_saml: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -329,6 +331,10 @@ pub enum AuthInvalid {
     Empty(&'static str),
     #[error("auth parameters are malformed")]
     Malformed,
+    #[error(
+        "a SAML login issues no refresh token, so `refresh_token` cannot be the subject source"
+    )]
+    RefreshTokenWithSamlLogin,
 }
 
 const SECRET_KEYS: [&str; 9] = [
@@ -367,6 +373,7 @@ pub fn validate_auth(auth: &UpstreamAuth, ctx: &AuthWriteContext) -> Result<(), 
     let serialized = serde_json::to_value(auth).map_err(|_| AuthInvalid::Empty("auth"))?;
     reject_secret_keys(&serialized)?;
     check_credential(auth, ctx)?;
+    check_subject_source(auth, ctx)?;
     check_fields(auth)?;
     for (field, url) in auth.urls() {
         if url.scheme() != "https"
@@ -409,6 +416,16 @@ fn check_credential(auth: &UpstreamAuth, ctx: &AuthWriteContext) -> Result<(), A
         (Some(server_org), Some(credential_org)) if server_org == credential_org => Ok(()),
         (None, None) => Ok(()),
         _ => Err(AuthInvalid::CredentialOrgMismatch),
+    }
+}
+
+fn check_subject_source(auth: &UpstreamAuth, ctx: &AuthWriteContext) -> Result<(), AuthInvalid> {
+    match auth {
+        UpstreamAuth::Oauth2IdJag {
+            subject_source: SubjectSource::RefreshToken,
+            ..
+        } if ctx.login_idp_saml => Err(AuthInvalid::RefreshTokenWithSamlLogin),
+        _ => Ok(()),
     }
 }
 
