@@ -734,3 +734,12 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | publicai 内容打平 | `LITELLM_TEST_PUBLICAI_*` | 上游是否拒绝 content 列表，打平后文本是否需要分隔符（实现无分隔符拼接，与参考实现一致） |
 | streamlake cache_control | `LITELLM_TEST_STREAMLAKE_*` | 上游是否接受并使用 `cache_control` 标记 |
 | 默认剥离 cache_control | 全部 chat spec | 默认剥离是本次引入的行为，需要确认没有 compat 家族的上游依赖被转发的 `cache_control` |
+
+## 51. P5 Task 14 登记（workload_identity，E-P5T14-6）
+
+下列事实取自厂商文档（2026-11-14，未录制）。缺凭证时 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| anthropic 联邦交换 | `LITELLM_TEST_ANTHROPIC_WIF_*` | `jwt-bearer` 交换的真实应答含 `access_token` 与 `expires_in`，`workspace_id` 在规则覆盖多个工作区时是否必填，令牌是否以 `Authorization: Bearer` 被 `/v1/messages` 接受，带 `jti` 的 JWT 重用时的失败状态 |
+| openai 联邦交换 | `LITELLM_TEST_OPENAI_WIF_*` | `token-exchange` 交换的真实应答，换得的令牌用于 API 请求时的头（文档没写）与是否需要 `OpenAI-Organization` 或项目头，`expires_in` 是否不超过一小时 |
