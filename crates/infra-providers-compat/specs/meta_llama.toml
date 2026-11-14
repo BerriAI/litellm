@@ -1,5 +1,5 @@
-# Meta Llama API (plan P5 Task 28, batch C5). Evidence: reference litellm/llms/meta_llama (pre-rewrite gateway). Meta's current documentation (https://dev.meta.ai/docs/, checked 2026-11-14) describes the Model API at https://api.meta.ai/v1 and does not mention api.llama.com/compat/v1, so this base may no longer serve and is a live case. Nothing else is vendor checked.
-# The reference keeps response_format only when its type is json_schema, which the table cannot express, so response_format is not declared.
+# Meta Llama API (plan P5 Task 28, batch C5, response_format restricted by E-P5E-5). Evidence: reference litellm/llms/meta_llama (pre-rewrite gateway). Meta's current documentation (https://dev.meta.ai/docs/, checked 2026-11-14) describes the Model API at https://api.meta.ai/v1 and does not mention api.llama.com/compat/v1, so this base may no longer serve and is a live case. Nothing else is vendor checked.
+# The reference keeps response_format only when its type is json_schema, so only that type is accepted and any other is refused.
 schema_version = 1
 id = "meta_llama"
 display_name = "Meta Llama API"
@@ -28,10 +28,13 @@ stream_usage = "none"
 output_cap = "max_tokens"
 supported = [
   "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
-  "parallel_tool_calls", "seed", "user", "logprobs", "top_logprobs", "logit_bias", "presence_penalty",
-  "frequency_penalty",
+  "parallel_tool_calls", "response_format", "seed", "user", "logprobs", "top_logprobs", "logit_bias",
+  "presence_penalty", "frequency_penalty",
 ]
 renames = { max_completion_tokens = "max_tokens" }
+
+[params.chat.allowed_values]
+"response_format.type" = ["json_schema"]
 
 [usage]
 source = "upstream"

@@ -641,6 +641,57 @@ fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<Spec
             }),
     );
     extra_params(protocol, &shape, table, errors);
+    allowed_values(protocol, &shape, table, errors);
+}
+
+fn allowed_values(
+    protocol: SpecProtocol,
+    shape: &ParamShape,
+    table: &ParamTable,
+    errors: &mut Vec<SpecError>,
+) {
+    for (key, values) in &table.allowed_values {
+        let (name, member) = match key.split_once('.') {
+            Some((name, member)) => (name, Some(member)),
+            None => (key.as_str(), None),
+        };
+        let plain_member = member.is_none_or(|member| {
+            member
+                .strip_prefix(|c: char| c.is_ascii_lowercase())
+                .is_some_and(|rest| {
+                    rest.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                })
+        });
+        if !plain_member {
+            errors.push(SpecError::InvalidAllowedValuesKey {
+                protocol,
+                name: key.clone(),
+            });
+            continue;
+        }
+        if !table.supported.contains(name) && !table.extra.contains_key(name) {
+            errors.push(SpecError::AllowedValuesNotSupported {
+                protocol,
+                name: key.clone(),
+            });
+        }
+        if values.is_empty() {
+            errors.push(SpecError::AllowedValuesEmpty {
+                protocol,
+                name: key.clone(),
+            });
+        }
+        if member.is_none()
+            && shape.settable(name)
+            && values.iter().any(|value| !(shape.accepts)(name, value))
+        {
+            errors.push(SpecError::InvalidAllowedValue {
+                protocol,
+                name: key.clone(),
+            });
+        }
+    }
 }
 
 fn extra_params(

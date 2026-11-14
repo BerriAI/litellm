@@ -12,7 +12,7 @@ use litellm_protocol::{Nullable, chat, completions, embeddings, messages, respon
 use serde::ser::{self, Error as _, Serialize, SerializeMap, Serializer};
 use serde_json::{Number, Value};
 
-use crate::spec::{ClampWhen, ContentMode, SpecProtocol, ValidatedSpec};
+use crate::spec::{ClampWhen, ContentMode, ParamTable, SpecProtocol, ValidatedSpec};
 
 /// What `apply` changed; `renamed` is applied by [`to_upstream_json`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,6 +48,8 @@ pub trait ParamTarget: Serialize {
     fn cap(&self, name: &str) -> Option<u64>;
     /// The value of a parameter the request type keeps in `extra`.
     fn extra_value(&self, name: &str) -> Option<&Value>;
+    /// The JSON of parameter `name` as the client sent it, `None` when it is not set.
+    fn value(&self, name: &str) -> Option<Value>;
 }
 
 macro_rules! param_target {
@@ -75,6 +77,16 @@ macro_rules! param_target {
 
             fn extra_value(&self, name: &str) -> Option<&Value> {
                 self.extra.get(name)
+            }
+
+            fn value(&self, name: &str) -> Option<Value> {
+                match name {
+                    $(stringify!($field) => self
+                        .$field
+                        .as_ref()
+                        .and_then(|v| serde_json::to_value(v).ok()),)*
+                    _ => self.extra.get(name).cloned(),
+                }
             }
 
             fn accepts(name: &str, value: &toml::Value) -> bool {
@@ -300,6 +312,9 @@ pub fn apply<R: ParamTarget>(
     }) {
         return Err(UnsupportedParam { name: name.clone() });
     }
+    if let Some(name) = disallowed_value(table, req) {
+        return Err(UnsupportedParam { name });
+    }
     let still: BTreeSet<String> = req.present().into_iter().collect();
     let renamed: Vec<(String, String)> = table
         .renames
@@ -337,6 +352,28 @@ pub fn apply<R: ParamTarget>(
         clamped,
         fixed,
         dropped,
+    })
+}
+
+/// The first `allowed_values` entry whose parameter is set to a value the entry does not list.
+fn disallowed_value<R: ParamTarget>(table: &ParamTable, req: &R) -> Option<String> {
+    table.allowed_values.iter().find_map(|(key, allowed)| {
+        let (name, member) = match key.split_once('.') {
+            Some((name, member)) => (name, Some(member)),
+            None => (key.as_str(), None),
+        };
+        let whole = req.value(name)?;
+        let value = match member {
+            Some(member) => whole.get(member).cloned(),
+            None => Some(whole),
+        };
+        let listed = value.is_some_and(|value| {
+            allowed
+                .iter()
+                .filter_map(|candidate| serde_json::to_value(candidate).ok())
+                .any(|candidate| candidate == value)
+        });
+        (!listed).then(|| key.clone())
     })
 }
 
