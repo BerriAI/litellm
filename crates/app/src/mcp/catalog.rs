@@ -13,7 +13,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::join_all;
 use jiff::Timestamp;
-use litellm_domain::ids::{McpServerId, OrgId, UserId};
+use litellm_domain::ids::{McpServerId, McpToolId, OrgId, UserId};
 use litellm_domain::mcp::continuation::check_token_len;
 use litellm_domain::mcp::cursor::{CursorBody, CursorExpect, CursorInvalid, PageCap, check};
 use litellm_domain::mcp::filter::{FilterInput, ListedTool, apply};
@@ -148,7 +148,7 @@ pub struct ResolvedName {
 #[derive(Debug, Clone)]
 pub struct ResolvedTool {
     pub server: McpServerId,
-    pub def: McpServerDef,
+    pub row: McpServerRow,
     pub tool: ListedTool,
 }
 
@@ -275,6 +275,28 @@ where
                 .support_invalidation_closures()
                 .build(),
         }
+    }
+
+    /// The upstream credential of `row` for `principal`, the same resolution a listing uses.
+    pub async fn access(
+        &self,
+        principal: &McpPrincipal,
+        row: &McpServerRow,
+    ) -> Result<ServerAccess, AccessIssue> {
+        self.credentials.resolve(principal, row).await
+    }
+
+    pub fn hooks(&self) -> &H {
+        self.discovery.hooks()
+    }
+
+    /// The identity `mcp_tools` holds for a tool of a server, `None` when it was never recorded.
+    pub async fn tool_id(
+        &self,
+        server: McpServerId,
+        tool_name: &str,
+    ) -> Result<Option<McpToolId>, litellm_ports::mcp::CatalogRepoError> {
+        self.discovery.tool_id(server, tool_name).await
     }
 
     /// Drops every cached listing of a server, for each credential scope and kind. Called when an
@@ -416,7 +438,7 @@ where
             {
                 return Ok(ResolvedTool {
                     server: view.row.id,
-                    def: view.row.def.clone(),
+                    row: view.row.clone(),
                     tool,
                 });
             }

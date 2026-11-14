@@ -228,6 +228,18 @@ where
         }
     }
 
+    pub(crate) fn hooks(&self) -> &H {
+        &self.hooks
+    }
+
+    pub(crate) async fn tool_id(
+        &self,
+        server: McpServerId,
+        tool_name: &str,
+    ) -> Result<Option<McpToolId>, litellm_ports::mcp::CatalogRepoError> {
+        self.repo.tool_id(server, tool_name).await
+    }
+
     pub(crate) async fn load(
         &self,
         client: &Arc<dyn UpstreamClient>,
