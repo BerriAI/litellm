@@ -15,9 +15,10 @@ use crate::params::ParamShape;
 use crate::quirks::QuirkRegistry;
 use crate::services::ServiceRegistry;
 use crate::spec::{
-    AuthKind, ExtraKind, Family, InputSource, JobEnd, KnownIds, MESSAGES_CAP, ModelListingKind,
-    ParamTable, ProviderSpec, RuleOverlap, SCHEMA_VERSION, ServiceSpec, ServiceUnits, SpecError,
-    SpecProtocol, SpecService, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec, spec_hash,
+    AuthKind, BaseUrlOverride, ExtraKind, Family, InputSource, JobEnd, KnownIds, MESSAGES_CAP,
+    ModelListingKind, ParamTable, ProviderSpec, RuleOverlap, SCHEMA_VERSION, ServiceSpec,
+    ServiceUnits, SpecError, SpecProtocol, SpecService, StreamUsage, Trust, UsageSourceSpec,
+    ValidatedSpec, spec_hash,
 };
 
 /// The built-in local-class specs that may reach a private network (§7.4.2, §8.14).
@@ -271,35 +272,38 @@ fn has_placeholder(text: &str) -> bool {
 }
 
 /// Rule 2.
-fn url(spec: &ProviderSpec, errors: &mut Vec<SpecError>) -> Option<Url> {
+fn url(spec: &ProviderSpec, errors: &mut Vec<SpecError>) -> Option<Option<Url>> {
     let endpoint = &spec.endpoint;
     let builtin = spec.trust == Trust::Builtin;
     if endpoint.allow_private_network && !(builtin && LOCAL_SPECS.contains(&spec.id.as_str())) {
         errors.push(SpecError::PrivateNetworkNotAllowed);
     }
-    let placeholders =
-        std::iter::once(("endpoint.base_url".to_owned(), endpoint.base_url.as_str()))
-            .chain(
-                endpoint
-                    .paths
-                    .declared()
-                    .map(|(name, path)| (format!("endpoint.paths.{name}"), path)),
-            )
-            .chain(endpoint.query.iter().flat_map(|(k, v)| {
-                [
-                    (format!("endpoint.query.{k}"), k.as_str()),
-                    (format!("endpoint.query.{k}"), v.as_str()),
-                ]
-            }))
-            .chain(
-                spec.auth
-                    .header
-                    .iter()
-                    .map(|h| ("auth.header".to_owned(), h.as_str())),
-            )
-            .filter(|(_, text)| has_placeholder(text))
-            .map(|(field, _)| SpecError::Placeholder(field))
-            .collect::<BTreeSet<_>>();
+    let placeholders = endpoint
+        .base_url
+        .as_deref()
+        .map(|base| ("endpoint.base_url".to_owned(), base))
+        .into_iter()
+        .chain(
+            endpoint
+                .paths
+                .declared()
+                .map(|(name, path)| (format!("endpoint.paths.{name}"), path)),
+        )
+        .chain(endpoint.query.iter().flat_map(|(k, v)| {
+            [
+                (format!("endpoint.query.{k}"), k.as_str()),
+                (format!("endpoint.query.{k}"), v.as_str()),
+            ]
+        }))
+        .chain(
+            spec.auth
+                .header
+                .iter()
+                .map(|h| ("auth.header".to_owned(), h.as_str())),
+        )
+        .filter(|(_, text)| has_placeholder(text))
+        .map(|(field, _)| SpecError::Placeholder(field))
+        .collect::<BTreeSet<_>>();
     errors.extend(placeholders);
     if spec
         .auth
@@ -316,7 +320,20 @@ fn url(spec: &ProviderSpec, errors: &mut Vec<SpecError>) -> Option<Url> {
             .filter(|(_, v)| secret_like(v))
             .map(|(k, _)| SpecError::SecretLikeValue(format!("endpoint.query.{k}"))),
     );
-    let Ok(base_url) = Url::parse(&endpoint.base_url) else {
+    let required = endpoint.base_url_override == BaseUrlOverride::Required;
+    let text = match (endpoint.base_url.as_deref(), required) {
+        (Some(text), false) => text,
+        (None, true) => return Some(None),
+        (None, false) => {
+            errors.push(SpecError::MissingBaseUrl);
+            return None;
+        }
+        (Some(_), true) => {
+            errors.push(SpecError::RequiredBaseUrlPinned);
+            return None;
+        }
+    };
+    let Ok(base_url) = Url::parse(text) else {
         errors.push(SpecError::InvalidUrl("endpoint.base_url".to_owned()));
         return None;
     };
@@ -328,7 +345,7 @@ fn url(spec: &ProviderSpec, errors: &mut Vec<SpecError>) -> Option<Url> {
     if !secure {
         errors.push(SpecError::InsecureBaseUrl);
     }
-    Some(base_url)
+    Some(Some(base_url))
 }
 
 fn secret_like(value: &str) -> bool {

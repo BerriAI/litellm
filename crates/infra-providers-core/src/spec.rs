@@ -93,6 +93,7 @@ pub enum Trust {
 #[serde(rename_all = "snake_case")]
 pub enum BaseUrlOverride {
     Deployment,
+    Required,
     #[default]
     Never,
 }
@@ -100,7 +101,8 @@ pub enum BaseUrlOverride {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointSpec {
-    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
     #[serde(default)]
     pub base_url_override: BaseUrlOverride,
     #[serde(default)]
@@ -1098,12 +1100,17 @@ pub struct RuleOverlap {
 #[error("the spec does not let a deployment override its base_url")]
 pub struct OverrideRefused;
 
+/// The deployment names no base URL and the spec has none of its own (§7.4.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the deployment must supply a base_url")]
+pub struct BaseUrlMissing;
+
 /// A spec that passed every §7.4.3 rule; only `validate` builds one.
 #[derive(Debug, Clone)]
 pub struct ValidatedSpec {
     pub(crate) spec: ProviderSpec,
     pub(crate) hash: [u8; 32],
-    pub(crate) base_url: Url,
+    pub(crate) base_url: Option<Url>,
     pub(crate) overlaps: Vec<RuleOverlap>,
     pub(crate) endpoint_rules: Vec<(GlobMatcher, ProtocolSet)>,
     /// Aligned with each table's `model_rules`.
@@ -1264,10 +1271,21 @@ impl ValidatedSpec {
     /// The base URL a deployment's calls use (§7.4.7).
     pub fn base_url<'a>(&'a self, deployment: &'a Url) -> Result<&'a Url, OverrideRefused> {
         match self.spec.endpoint.base_url_override {
-            BaseUrlOverride::Deployment => Ok(deployment),
-            BaseUrlOverride::Never if *deployment == self.base_url => Ok(&self.base_url),
-            BaseUrlOverride::Never => Err(OverrideRefused),
+            BaseUrlOverride::Deployment | BaseUrlOverride::Required => Ok(deployment),
+            BaseUrlOverride::Never => match &self.base_url {
+                Some(pinned) if pinned == deployment => Ok(pinned),
+                _ => Err(OverrideRefused),
+            },
         }
+    }
+
+    /// The base URL a new deployment gets: the one it supplies, else the spec's own. A spec that
+    /// requires the deployment to supply one has no own, so a deployment without it is refused.
+    pub fn deployment_base_url(&self, supplied: Option<&Url>) -> Result<Url, BaseUrlMissing> {
+        supplied
+            .or(self.base_url.as_ref())
+            .cloned()
+            .ok_or(BaseUrlMissing)
     }
 
     /// The adapter capabilities of one deployment (§7.2). `params` is the matrix of the
@@ -1341,6 +1359,10 @@ pub enum SpecError {
     InvalidUrl(String),
     #[error("base_url must be https")]
     InsecureBaseUrl,
+    #[error("endpoint.base_url is required unless base_url_override is `required`")]
+    MissingBaseUrl,
+    #[error("a spec whose base_url_override is `required` cannot pin an endpoint.base_url")]
+    RequiredBaseUrlPinned,
     #[error("allow_private_network is only for built-in local providers")]
     PrivateNetworkNotAllowed,
     #[error("`{0}` has a placeholder other than `{{key}}` in auth.format")]
