@@ -421,13 +421,24 @@ async fn function_semantics_at_their_edges() {
 }
 
 #[tokio::test]
-async fn unsupported_schema_keywords_fail_instead_of_passing() {
-    let verdict = run(
-        decide(r#"json.schema_valid("{\"pattern\":\"x\"}", json.parse("\"y\""))"#),
-        &input(&["x"]),
-    )
-    .await;
-    assert_eq!(verdict.unwrap_err(), DriverFailure::Error);
+async fn unsupported_schema_keywords_are_refused_when_the_rule_is_saved() {
+    for schema in [
+        r#"{\"pattern\":\"x\"}"#,
+        r#"{\"properties\":{\"a\":{\"minLength\":1}}}"#,
+        r#"{\"items\":{\"format\":\"date\"}}"#,
+    ] {
+        let rule = decide(&format!(
+            r#"json.schema_valid("{schema}", json.parse("\"y\""))"#
+        ));
+        assert!(
+            matches!(validate(rule).await, Err(ConfigError::Rejected { .. })),
+            "{schema}"
+        );
+    }
+    let supported = decide(
+        r#"json.schema_valid("{\"title\":\"t\",\"properties\":{\"a\":{\"type\":\"string\",\"enum\":[\"x\"]}},\"required\":[\"a\"]}", json.parse("{\"a\":\"x\"}"))"#,
+    );
+    assert_eq!(validate(supported).await, Ok(()));
 }
 
 #[tokio::test]
@@ -1009,4 +1020,50 @@ fn modes_and_inspects_match_the_manifest() {
     }
     assert_eq!(driver.name(), entry.id);
     assert!(entry.secrets.is_empty() && entry.cost_units.is_empty());
+}
+
+#[tokio::test]
+async fn request_variable_carries_the_tags_and_the_model_name_the_client_asked_for() {
+    let source = input(&["x"]);
+    let facts = RequestFacts {
+        tags: vec!["prod".to_owned(), "eu".to_owned()],
+        model: Some("gpt-4o-mini".to_owned()),
+        ..RequestFacts::default()
+    };
+    let driver = CelRuleDriver::new();
+    let named = cfg(
+        8,
+        decide(r#"request.model == "gpt-4o-mini" && request.tags == ["prod", "eu"]"#),
+    );
+    let verdict = check_as(&driver, &named, Mode::PreCall, (&source, &facts)).await;
+    assert_block(verdict, "matched");
+
+    let bare = check_as(
+        &driver,
+        &named,
+        Mode::PreCall,
+        (&source, &RequestFacts::default()),
+    )
+    .await;
+    assert!(
+        matches!(bare, Ok(Verdict::Allow)),
+        "without a producer the tags are empty and the model is the group id: {bare:?}"
+    );
+}
+
+#[tokio::test]
+async fn max_cost_can_only_lower_the_default() {
+    let lowered = |max: u64| {
+        let mut config = decide("true");
+        config["max_cost"] = json!(max);
+        config
+    };
+    assert_eq!(validate(lowered(100)).await, Ok(()));
+    assert!(validate(lowered(0)).await.is_err());
+    assert_eq!(
+        validate(lowered(u64::MAX)).await,
+        Err(ConfigError::InvalidField {
+            path: "max_cost".to_owned()
+        })
+    );
 }

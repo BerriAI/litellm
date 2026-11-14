@@ -292,11 +292,14 @@ struct RequestView {
 
 fn request_view(input: &GuardrailInput, facts: &RequestFacts, allowed: &[String]) -> RequestView {
     RequestView {
-        model: input.model.to_string(),
+        model: facts
+            .model
+            .clone()
+            .unwrap_or_else(|| input.model.to_string()),
         user_id: facts.user.map(|id| id.to_string()).unwrap_or_default(),
         team_id: facts.team.map(|id| id.to_string()).unwrap_or_default(),
         end_user_id: facts.end_user.clone().unwrap_or_default(),
-        tags: Vec::new(),
+        tags: facts.tags.clone(),
         metadata: facts
             .metadata
             .iter()
