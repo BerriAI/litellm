@@ -1729,16 +1729,14 @@ fn protocol_auth_is_checked_like_the_spec_auth() {
 }
 
 #[test]
-fn the_default_unreadable_usage_setting_does_not_change_the_spec_hash() {
+fn the_default_unreadable_usage_setting_is_left_out_of_the_canonical_spec() {
     let base = valid(BASE);
-    let spelled = valid(&edited(&[(
-        "mapping = \"openai_chat\"",
-        "mapping = \"openai_chat\"\nunreadable = \"malformed\"",
-    )]));
-    assert_eq!(base.hash(), spelled.hash());
+    assert!(!base.spec().canonical_toml().unwrap().contains("unreadable"));
     let estimated = valid(&edited(&[(
         "mapping = \"openai_chat\"",
         "mapping = \"openai_chat\"\nunreadable = \"estimated\"",
     )]));
+    let canonical = estimated.spec().canonical_toml().unwrap();
+    assert!(canonical.contains("unreadable = \"estimated\""));
     assert_ne!(base.hash(), estimated.hash());
 }

@@ -4,7 +4,7 @@
 
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::router::UpstreamErrorClass;
-use litellm_domain::usage::Usage;
+use litellm_domain::usage::{Usage, UsageSource};
 use litellm_infra_providers_compat::BUILTIN_SPECS;
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::spec::{
@@ -20,7 +20,7 @@ use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 
-use super::p5_services::{adapter, frozen};
+use super::p5_services::{BASE, adapter, frozen};
 use super::wire::{SECRET, Target, call, price};
 
 const C1: [&str; 11] = [
@@ -870,4 +870,51 @@ async fn text_completion_inception_posts_to_the_fim_path_of_the_inception_spec()
     let (result, server) = send_completion("inception", json!({"n": 2})).await;
     assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
     assert!(server.requests().is_empty());
+}
+
+async fn chat_usage_of(
+    text: &str,
+    usage: Value,
+) -> Result<Usage, litellm_ports::provider::UpstreamError> {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({
+            "id": "c1", "object": "chat.completion", "created": 1, "model": "m",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": usage
+        }),
+    ));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new("mistral", &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(text);
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    match adapter
+        .chat(call(request(json!({})), &view, &creds, &span))
+        .await?
+    {
+        Outcome::Complete(_, usage) => Ok(usage),
+        Outcome::Stream(_) => panic!("a complete response was expected"),
+    }
+}
+
+#[tokio::test]
+async fn a_usage_object_its_mapping_cannot_read_settles_as_the_spec_says() {
+    let usage = json!({
+        "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5,
+        "prompt_cache_hit_tokens": "many"
+    });
+    let refusing = BASE.replace("mapping = \"openai_chat\"", "mapping = \"deepseek\"");
+    let estimating = refusing.replace(
+        "mapping = \"deepseek\"",
+        "mapping = \"deepseek\"\nunreadable = \"estimated\"",
+    );
+    let settled = chat_usage_of(&estimating, usage.clone()).await.unwrap();
+    assert_eq!(settled.usage_source, UsageSource::Estimated);
+    let error = chat_usage_of(&refusing, usage).await.unwrap_err();
+    assert_eq!(error.class, UpstreamErrorClass::Server);
 }
