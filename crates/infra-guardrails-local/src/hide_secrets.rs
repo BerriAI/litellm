@@ -16,7 +16,7 @@ use litellm_ports::guardrail::{
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
 
-use crate::config::parse;
+use litellm_infra_guardrails_core::config::parse;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

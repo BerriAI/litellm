@@ -3,8 +3,6 @@
 //! Guardrail drivers that decide locally: no network, no vendor and no billing (design §8.20.10,
 //! §8.20.11). Each driver is registered under its manifest name by the generated registry.
 
-mod config;
-
 pub mod block_code;
 pub mod cel;
 pub mod hide_secrets;
