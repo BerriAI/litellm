@@ -811,6 +811,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 28: C5 chat 加 text completion 批（12 个）
 
+**状态（已实现 9 份 spec，E-P5T28-1 至 E-P5T28-4，已回写设计 §7.4.2，live 登记 §52）**：与计划偏差：测试并入 `infra_providers/p5_c1.rs`，没有 `<b>` 通用用例集。`nebius_embeddings_respect_max_batch` 不成立（页面没有给输入上限，不声明 `max_batch`），改为断言 embeddings 的路径与 `dimensions` 转发。`text_completion_inception_routes_through_the_inception_spec` 用别名 `text-completion-inception` 加 FIM 路径实现。`custom_openai` 与 `custom_openai_alias_requires_a_deployment_base_url` 未做，需要固定基址之外的模式，归 Task 29 的引擎增量，等用户裁定。meta_llama 的 json_schema 限定、hyperbolic 的 `tool_choice` 仅 `auto`、wandb 的 `reasoning_effort` 按目录能力开放，需要新的引擎形态，等裁定。
+
 批内：custom_openai（通用别名）、featherless_ai、hyperbolic、lambda_ai、llamafile（本地基址，鉴权无或 Bearer）、meta_llama、nano-gpt、nanogpt（合并为一个 spec，别名 nano-gpt）、v0、wandb、text-completion-inception（变体 inception）、nebius（chat、tc、emb）。
 
 - [ ] **Step 1: 核对并写失败测试**：BT-S 通用用例（`c5`），另加 `text_completion_bound_multiplies_n_and_best_of_where_declared`（沿用矩阵 [O3]，不支持 `best_of` 的 spec 拒绝该参数）、`nano_gpt_and_nanogpt_share_one_spec_with_an_alias`、`text_completion_inception_routes_through_the_inception_spec`、`llamafile_private_network_requires_builtin_trust_and_admin_allowance`（`allow_private_network = true` 只给内置，仍需 platform_admin 对 deployment 放行，改坏版本：组织 deployment 可连内网必须失败）、`nebius_embeddings_respect_max_batch`、`custom_openai_alias_requires_a_deployment_base_url`。

@@ -532,7 +532,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | mistral `audio/transcriptions` | `LITELLM_TEST_MISTRAL_API_KEY` | 请求是否为 multipart、响应 `usage.prompt_audio_seconds` 的真实字节，以便决定是否用 hook 读取 |
 | xai `/stt` 与 `images/generations` | `LITELLM_TEST_XAI_API_KEY` | `/stt` 的字段顺序要求（选项字段在 `file` 之前）与 `duration`；图片同步响应是否带用量；目录价缺口见设计 E-P5T18-4 |
 | together_ai `rerank` | `LITELLM_TEST_TOGETHER_AI_API_KEY` | 响应 `usage` 的字段与计费单位（文档未写），决定是否改读 `usage.prompt_tokens` |
-| fireworks_ai `responses` | `LITELLM_TEST_FIREWORKS_AI_API_KEY` | 响应 `usage` 字段名（文档写 `prompt_tokens`，OpenAI 形是 `input_tokens`），spec 声明 `usage.unreadable = "estimated"`（UD-21）：读不到时按准入上界结算，录制后改回 `malformed` 并固定字段名、流式事件、`store=false` 是否被接受 |
+| fireworks_ai `responses` | `LITELLM_TEST_FIREWORKS_AI_API_KEY` | 响应 `usage` 字段名（文档写 `prompt_tokens`，OpenAI 形是 `input_tokens`），spec 声明 `usage.unreadable = "estimated"`（UD-21）：读不到时按准入上界结算，录制后改回 `malformed` 并固定字段名；另核对流式事件、`store=false` 是否被接受 |
 | fireworks_ai `rerank`、mistral `tts` 与 `mod` | 无 | 线格式不是引擎的 OpenAI 或 Cohere 形，转 S2（Task 19），随该任务登记 |
 
 ## 32. P5 Task 18 登记（xai 图片输出价覆盖，E-P5T18-5）
@@ -743,3 +743,20 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 |---|---|---|
 | anthropic 联邦交换 | `LITELLM_TEST_ANTHROPIC_WIF_*` | `jwt-bearer` 交换的真实应答含 `access_token` 与 `expires_in`，`workspace_id` 在规则覆盖多个工作区时是否必填，令牌是否以 `Authorization: Bearer` 被 `/v1/messages` 接受，带 `jti` 的 JWT 重用时的失败状态 |
 | openai 联邦交换 | `LITELLM_TEST_OPENAI_WIF_*` | `token-exchange` 交换的真实应答，换得的令牌用于 API 请求时的头（文档没写）与是否需要 `OpenAI-Organization` 或项目头，`expires_in` 是否不超过一小时 |
+
+## 52. P5 Task 28 登记（批 C5 的 9 份纯配置 spec 与 inception FIM，E-P5T28-1 至 E-P5T28-4）
+
+下列事实取自 2026-11-14 读到的厂商页（doc，未录制）与改写前网关的配置。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| featherless_ai chat | `LITELLM_TEST_FEATHERLESS_AI_API_KEY` | `/v1/completions` 官方不再支持，实现不声明，页面列出的 `top_k`、`min_p`、`repetition_penalty` 是否需要 `extra` 声明，`tools` 是否被接受，`stream_options` 是否被接受（实现拒绝），流式末块 `usage` 与 `cost` 字段 |
+| hyperbolic chat | `LITELLM_TEST_HYPERBOLIC_API_KEY` | 基址 `https://api.hyperbolic.ai/inference/v1` 是否可达，`tool_choice` 页面只写 `auto`（实现不声明，等引擎形态裁定），`n`、`seed`、惩罚项是否被接受，`include_usage` 是否出现在最终块 |
+| lambda_ai chat | `LITELLM_TEST_LAMBDA_AI_API_KEY` | 文档迁到 `docs.lambda.com` 后页上没有推理 API，基址 `https://api.lambda.ai/v1` 来自参考实现，是否仍可用，参数表与流式用量 |
+| llamafile chat | 本地 llamafile 服务 | 默认端口 8080 的 `/v1/chat/completions`，是否不要求密钥，流式用量，参数表 |
+| meta_llama chat | `LITELLM_TEST_META_LLAMA_API_KEY` | `https://api.llama.com/compat/v1` 是否仍服务，现行文档写 `https://api.meta.ai/v1`，`response_format` 只在 `json_schema` 时被接受（实现不声明） |
+| nano-gpt chat | `LITELLM_TEST_NANO_GPT_API_KEY` | 基址 `https://api.nano-gpt.com/api/v1`，`n`、`logit_bias`、`logprobs` 等参考实现参数是否被接受，`include_usage` 与 `usage.cost` |
+| nebius chat、text completion、embeddings | `LITELLM_TEST_NEBIUS_API_KEY` | 基址 `https://api.tokenfactory.nebius.com/v1`，`seed`、`best_of` 页面没有列出（实现拒绝），embeddings 的单次输入上限页面没有写（实现不声明 `max_batch`），`service_tier` 值 |
+| v0 chat | `LITELLM_TEST_V0_API_KEY` | `https://v0.app/docs/api/model` 返回 404，基址 `https://api.v0.dev/v1` 与只有 `stream`、`tools`、`tool_choice` 的参数表来自参考实现，是否接受输出上限参数 |
+| wandb chat | `LITELLM_TEST_WANDB_API_KEY` | 页面只有 `model` 与 `messages`，其余参数来自参考实现，`reasoning_effort` 按目录能力开放（实现不声明），流式用量，`OpenAI-Project` 头 |
+| inception FIM | `LITELLM_TEST_INCEPTION_API_KEY` | `POST /v1/fim/completions` 只带 `model`、`prompt`、`suffix`、`max_tokens`，响应形状与 `usage`，是否流式。Mercury API 到 2026-12-28 终止，之后该行不可录制 |
