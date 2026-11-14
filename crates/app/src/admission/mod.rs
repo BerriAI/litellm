@@ -1125,13 +1125,17 @@ where
         let scopes = [
             principal_scopes(&facts).map_err(rejected)?,
             server_limits(server).into_iter().collect(),
+            resource_budget_scopes(&facts, ResourceRef::McpServer(plan.server)),
         ]
         .concat();
         let hard_budget = scopes
             .iter()
             .any(|s| s.budget.is_some_and(|b| b.hard_limit.is_some()));
         let ops: Vec<OperationSpec> = if shape.billable && (plan.price.is_some() || hard_budget) {
-            plan.ops.iter().map(spec_for_tool).collect()
+            plan.ops
+                .iter()
+                .map(|op| spec_for_tool(op, plan.server))
+                .collect()
         } else {
             Vec::new()
         };
@@ -1917,6 +1921,7 @@ fn spec(op: &PlannedOp, plan: &CallPlan) -> OperationSpec {
         deployment: plan.deployment.filter(|_| served),
         provider: plan.provider.clone().filter(|_| served),
         captured_model: plan.captured_model.clone().filter(|_| served),
+        server: None,
         contract: op.contract,
         charge: op.charge,
         bound: op.bound.clone(),
@@ -1924,7 +1929,7 @@ fn spec(op: &PlannedOp, plan: &CallPlan) -> OperationSpec {
 }
 
 /// The ports operation of a tool call's `op`: a tool has no deployment, provider or model.
-fn spec_for_tool(op: &PlannedOp) -> OperationSpec {
+fn spec_for_tool(op: &PlannedOp, server: McpServerId) -> OperationSpec {
     OperationSpec {
         key: op.key,
         role: op.role,
@@ -1934,6 +1939,7 @@ fn spec_for_tool(op: &PlannedOp) -> OperationSpec {
         deployment: None,
         provider: None,
         captured_model: None,
+        server: Some(server),
         contract: op.contract,
         charge: op.charge,
         bound: op.bound.clone(),
