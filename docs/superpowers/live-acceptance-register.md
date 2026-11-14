@@ -505,7 +505,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | `e2e::p5_token_live::gigachat` | `LITELLM_TEST_GIGACHAT_CLIENT_ID`、`LITELLM_TEST_GIGACHAT_CLIENT_SECRET` | 同上，含该服务是否要求 Basic 头而不是表单体认证 |
 | `e2e::p5_token_live::databricks_m2m` | `LITELLM_TEST_DATABRICKS_HOST`、`LITELLM_TEST_DATABRICKS_CLIENT_ID`、`LITELLM_TEST_DATABRICKS_CLIENT_SECRET` | `/oidc/v1/token` 的 Basic 认证与 `all-apis` scope 的真实字节验收 |
 | `e2e::p5_token_live::ibm_iam` | `LITELLM_TEST_IBM_IAM_API_KEY` | `iam.cloud.ibm.com/identity/token` 的 apikey 授权真实字节验收 |
-| GDCH 令牌交换 | 无 live 用例 | 缺 GDCH 环境。已知缺口：GDCH 服务账号文件的 `ca_cert_path` 没有被使用，出站客户端只信任平台根证书，使用私有 CA 的 GDCH 令牌服务会连接失败（fail closed） |
+| GDCH 令牌交换 | 无 live 用例 | 缺 GDCH 环境。用户裁定 2026-11-14（E-P5T14-5）：GDCH 只支持公共 CA，带 `ca_cert_path` 的服务账号文件在创建时被拒绝（400），运行时同样拒绝，无需 live |
 | `workload_identity` | 无 | 等待用户裁定：现有凭证载荷缺少联合交换所需的字段，见 Task 14 报告 |
 
 ## 29. P5 Task 15 登记（OCI 请求签名）
