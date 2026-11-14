@@ -823,6 +823,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 29: C6 多端点与特殊鉴权批（8 个）
 
+**状态（`openai_like` 已实现，E-P5E-4，已回写设计 §7.4.2，live 登记 §53）**：用户 2026-11-14 裁定引擎可以支持由 deployment 提供基址的 spec 模式，已作为单独的引擎任务实现，`openai_like`（别名 `custom_openai`）已落地。`openai_like_requires_a_deployment_base_url_and_defaults_to_bearer` 以 `spec.rs` 的 `deployment_base_url` 用例与 `p5_c1.rs` 的 Bearer 与安全用例表达，`openai_like_custom_auth_header_needs_an_appended_spec` 沿用 Task 12 的追加 spec 用例。本任务其余 7 个 provider（hostinger_router、lm_studio、novita、nscale、scaleway、xinference、sarvam，sarvam 的取值受限参数见引擎增量 E-P5E-5）本次未做。
+
 批内：hostinger_router（chat、emb，模型级 `claude-sonnet-5` 走 msg，`gpt-5.2` 走 resp）、lm_studio（chat、emb，`dec` 归 P9）、novita（chat、emb、rerank，静态归因头 `X-Novita-Source`）、nscale（chat、img）、openai_like（通用本体，鉴权按 §7.4.6、§7.4.7，不是开放决策）、scaleway（chat、stt、rerank）、xinference（chat、img）、sarvam（自定义鉴权头 `api-subscription-key`）。
 
 - [ ] **Step 1: 核对并写失败测试**：BT-S 通用用例（`c6`），另加 `hostinger_router_model_rules_select_endpoints_by_glob`（最后一条匹配生效）、`novita_attribution_header_is_a_static_non_secret_header`、`sarvam_auth_header_is_the_declared_one_not_authorization`、`nscale_and_xinference_image_services_bill_declared_units`、`scaleway_stt_and_rerank_use_declared_services`、`openai_like_requires_a_deployment_base_url_and_defaults_to_bearer`、`openai_like_custom_auth_header_needs_an_appended_spec`（设计 §7.4.6、§7.4.7：自定义头名走 Task 12 的追加 spec，该 spec 为 `unverified`，硬预算下不可用）、`lm_studio_dec_is_not_declared_in_p5`。

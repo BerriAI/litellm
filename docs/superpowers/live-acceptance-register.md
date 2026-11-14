@@ -760,3 +760,11 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | v0 chat | `LITELLM_TEST_V0_API_KEY` | `https://v0.app/docs/api/model` 返回 404，基址 `https://api.v0.dev/v1` 与只有 `stream`、`tools`、`tool_choice` 的参数表来自参考实现，是否接受输出上限参数 |
 | wandb chat | `LITELLM_TEST_WANDB_API_KEY` | 页面只有 `model` 与 `messages`，其余参数来自参考实现，`reasoning_effort` 按目录能力开放（实现不声明），流式用量，`OpenAI-Project` 头 |
 | inception FIM | `LITELLM_TEST_INCEPTION_API_KEY` | `POST /v1/fim/completions` 只带 `model`、`prompt`、`suffix`、`max_tokens`，响应形状与 `usage`，是否流式。Mercury API 到 2026-12-28 终止，之后该行不可录制 |
+
+## 53. P5 Task 29 登记（openai_like 与由 deployment 提供基址的模式，E-P5E-4）
+
+没有厂商文档，行为取自改写前网关的 `openai_like` 实现与本网关的安全契约（2026-11-14，未录制）。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| openai_like chat、responses、messages、text completion、embeddings | `LITELLM_TEST_OPENAI_LIKE_BASE_URL` 与 `LITELLM_TEST_OPENAI_LIKE_API_KEY` | 对一个真实的 OpenAI 形上游，基址由 deployment 给出，Bearer 鉴权，各端点路径是否都在基址之后追加，responses 在 `store: false` 下是否仍接受 `previous_response_id`，messages 端点是否用 Bearer，流式用量（实现按估算），错误状态码（实现 `proven_zero` 为空） |
