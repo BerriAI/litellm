@@ -791,12 +791,30 @@ pub enum UsageSourceSpec {
     Estimated,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadableUsageSpec {
+    #[default]
+    Malformed,
+    Estimated,
+}
+
+impl UnreadableUsageSpec {
+    fn is_default(&self) -> bool {
+        *self == UnreadableUsageSpec::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageSpec {
     pub source: UsageSourceSpec,
     /// A `domain::usage::normalize::UsageMapping` id.
     pub mapping: String,
+    /// What a usage object that cannot be deserialized or normalized settles as: `malformed`
+    /// fails the call, `estimated` bills the admission bound.
+    #[serde(default, skip_serializing_if = "UnreadableUsageSpec::is_default")]
+    pub unreadable: UnreadableUsageSpec,
     #[serde(default)]
     pub extras: Vec<String>,
     #[serde(default)]

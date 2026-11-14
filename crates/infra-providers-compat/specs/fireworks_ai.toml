@@ -72,6 +72,9 @@ add = ["dimensions"]
 [usage]
 source = "upstream"
 mapping = "openai_chat"
+# UD-21: the /responses usage field names are not recorded (the page names prompt_tokens, the
+# Responses shape is input_tokens), so an unreadable usage object settles at the admission bound.
+unreadable = "estimated"
 
 [errors]
 retry_after_headers = ["retry-after"]

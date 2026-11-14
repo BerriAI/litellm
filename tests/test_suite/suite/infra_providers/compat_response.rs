@@ -36,10 +36,10 @@ use litellm_infra_providers_compat::validate::{SpecSet, validate};
 use litellm_ports::clock::Clock;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
-    Call, ChatProvider, DeploymentView, Outcome, PriceLookup, Protocol, ProtocolSet, ProviderId,
-    ResolvedCredentials, ResponsesProvider, StreamItem, UpstreamError,
+    Call, ChatProvider, DeploymentView, EmbeddingsProvider, Outcome, PriceLookup, Protocol,
+    ProtocolSet, ProviderId, ResolvedCredentials, ResponsesProvider, StreamItem, UpstreamError,
 };
-use litellm_protocol::{chat, completions, responses};
+use litellm_protocol::{chat, completions, embeddings, responses};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json, value::RawValue};
 use tokio_util::sync::CancellationToken;
@@ -1589,4 +1589,157 @@ async fn stream_takes_the_first_non_null_chunk_tier() {
     )
     .await;
     assert_eq!(usage.unwrap().service_tier, ServiceTier::Flex);
+}
+
+async fn responses_usage(
+    provider: &str,
+    server: &DocServer,
+    stream: bool,
+) -> Result<Usage, UpstreamError> {
+    let adapter = adapter(provider);
+    let row = row(provider, &server.base(), "m");
+    let base = Url::parse(&server.base()).unwrap();
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let creds = credentials(&adapter);
+    let span = tracing::Span::none();
+    let req: responses::Request =
+        serde_json::from_value(json!({"model": "m", "input": "hi", "stream": stream})).unwrap();
+    match adapter.responses(call(req, &view, &creds, &span)).await? {
+        Outcome::Complete(_, usage) => Ok(usage),
+        Outcome::Stream(mut events) => {
+            let mut usage = None;
+            while let Some(item) = events.next().await {
+                if let StreamItem::Usage(u) = item? {
+                    usage = Some(u);
+                }
+            }
+            Ok(usage.expect("a stream ends with its usage"))
+        }
+    }
+}
+
+fn responses_body_with(usage: &Value) -> Value {
+    json!({
+        "id": "resp_1", "model": "m", "object": "response", "status": "completed",
+        "output": [], "usage": usage
+    })
+}
+
+async fn responses_server(usage: &Value, stream: bool) -> DocServer {
+    let body = responses_body_with(usage);
+    if stream {
+        DocServer::sse(&[json!({"type": "response.completed", "response": body})]).await
+    } else {
+        DocServer::json(200, &body).await
+    }
+}
+
+fn doc_named_usage() -> Value {
+    json!({"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30})
+}
+
+fn responses_named_usage() -> Value {
+    json!({"input_tokens": 10, "output_tokens": 20, "total_tokens": 30})
+}
+
+#[tokio::test]
+async fn fireworks_responses_usage_under_other_field_names_settles_estimated() {
+    for stream in [false, true] {
+        let server = responses_server(&doc_named_usage(), stream).await;
+        let usage = responses_usage("fireworks_ai", &server, stream)
+            .await
+            .unwrap();
+        assert_eq!(usage.usage_source, UsageSource::Estimated, "stream {stream}");
+        assert_eq!(usage.input_uncached, 0, "stream {stream}");
+    }
+}
+
+#[tokio::test]
+async fn fireworks_responses_usage_in_the_responses_shape_is_read() {
+    for stream in [false, true] {
+        let server = responses_server(&responses_named_usage(), stream).await;
+        let usage = responses_usage("fireworks_ai", &server, stream)
+            .await
+            .unwrap();
+        assert_eq!(
+            (usage.usage_source, usage.input_uncached, usage.output_text),
+            (UsageSource::Upstream, 10, 20),
+            "stream {stream}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_spec_without_the_estimated_opt_in_refuses_unreadable_responses_usage() {
+    for stream in [false, true] {
+        let server = responses_server(&doc_named_usage(), stream).await;
+        let err = responses_usage("xai", &server, stream).await.unwrap_err();
+        assert_eq!(err.class, UpstreamErrorClass::Server, "stream {stream}");
+    }
+}
+
+#[tokio::test]
+async fn fireworks_unreadable_chat_usage_settles_estimated_and_other_specs_refuse() {
+    let body = completion(
+        json!({"role": "assistant", "content": "x"}),
+        json!("stop"),
+        json!({"prompt_tokens": 10, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 99}}),
+        json!({}),
+    );
+    let server = DocServer::json(200, &body).await;
+    let (_, usage) = complete("fireworks_ai", &server, chat_request("m", json!({}))).await;
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    let err = chat_outcome("groq", &server, chat_request("m", json!({})))
+        .await
+        .err()
+        .expect("groq keeps refusing unreadable usage");
+    assert_eq!(err.class, UpstreamErrorClass::Server);
+}
+
+async fn embeddings_usage(provider: &str, server: &DocServer) -> Result<Usage, UpstreamError> {
+    let adapter = adapter(provider);
+    let row = row(provider, &server.base(), "m");
+    let base = Url::parse(&server.base()).unwrap();
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let creds = credentials(&adapter);
+    let span = tracing::Span::none();
+    let req: embeddings::Request =
+        serde_json::from_value(json!({"model": "m", "input": "hi"})).unwrap();
+    let (_, usage) = adapter.embed(call(req, &view, &creds, &span)).await?;
+    Ok(usage)
+}
+
+fn embeddings_body(usage: &Value) -> Value {
+    json!({
+        "object": "list", "model": "m",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.5, 0.25]}],
+        "usage": usage
+    })
+}
+
+#[tokio::test]
+async fn fireworks_embeddings_usage_without_prompt_tokens_settles_estimated_and_mistral_refuses() {
+    let unreadable = embeddings_body(&json!({"total_tokens": 5}));
+    let server = DocServer::json(200, &unreadable).await;
+    let usage = embeddings_usage("fireworks_ai", &server).await.unwrap();
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    let err = embeddings_usage("mistral", &server).await.unwrap_err();
+    assert_eq!(err.class, UpstreamErrorClass::Server);
+    let readable = embeddings_body(&json!({"prompt_tokens": 5, "total_tokens": 5}));
+    let server = DocServer::json(200, &readable).await;
+    let usage = embeddings_usage("fireworks_ai", &server).await.unwrap();
+    assert_eq!(
+        (usage.usage_source, usage.input_uncached),
+        (UsageSource::Upstream, 5)
+    );
 }
