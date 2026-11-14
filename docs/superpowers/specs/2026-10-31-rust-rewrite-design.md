@@ -2260,6 +2260,14 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 - **E-P7T19-5 无价格工具的 UsageEvent**：`ports::mcp::ToolUsageEmitter::emit(&UsageEvent)`，实现 `infra_postgres::mcp::McpUsageOutbox`（准入池）写一行 `event_outbox(kind = usage)`，只接受零费用且资源为 `McpTool` 的事件，按 `event_id` 幂等；事件的构造与调用属于调用管道（Task 20），准入服务不持有它。
 - **E-P7T19-6 作用域推导共用**：`principal_scopes` 在 domain `admission::scopes`，与 `entity_scopes` 共用 `own_scope`；它是 `admission_scopes` 结果去掉资源作用域的子序列，模型路径的顺序不变。
 
+**实现期回写（P7 Task 20，E-P7T20-1 至 6）**：
+- **E-P7T20-1 管道与映射表**：`app::mcp::call::ToolCallPipeline::call` 实现第 2 至 10 步，`McpCallError::mapping` 是错误到 HTTP 状态与 JSON-RPC 码的唯一映射表（未知工具 404 与 -32602，参数 400 与 -32602，准入失败按其类别，缺授权 401，缺 BYOK 或变量 412，取消 499，内部 500）。上游错误与 guardrail 拒绝为 `isError` 结果，文本只含分类，不含上游正文。
+- **E-P7T20-2 先连后 dispatch**：上游连接在 PG `dispatched` 之前建立，连接失败或超时、pre 钩子拒绝、缺凭证都按 ProvenZero（`CacheHitSettle`）结算，因为此时请求未发出；一旦 dispatch，所有结局按价格表结算（成功、`isError`、during 中止为 `Authoritative`，超时与下游取消为 `Unknown`，价格契约转为 `Authoritative`）。
+- **E-P7T20-3 缺凭证的两个出口**：名称解析阶段目录取凭证失败（`AuthRequired`）时直接返回 401（授权类 auth）或 412（BYOK、用户变量），此时尚未准入；第 7 步取凭证失败在准入之后，按 ProvenZero 结算后返回同样的错误。授权类为 `oauth2_authorization_code`、`oauth2_token_exchange`、`oauth2_id_jag`、`oauth_delegate`、`oauth_passthrough`。
+- **E-P7T20-4 工具身份**：operation 的资源是 `mcp_tools.id`，由 `McpCatalogRepo::tool_id` 读取并在进程内缓存（身份不变），所以 PG 不可用时已预热的无价格工具照常，有价格工具得到 503。
+- **E-P7T20-5 无价格工具的 usage**：无 operation 的调用在 `settle` 释放限流后经 `ToolUsageEmitter` 写零费用事件，写失败只记 ERROR，不影响调用结果。`end_user` 归属暂缺（票据不暴露）。
+- **E-P7T20-6 改写后的复验**：pre 钩子改写参数后重新检查 `allowed_params` 与固定 schema 的 `required` 和 `additionalProperties:false`（工作区没有 JSON Schema 校验库，完整校验待裁定）。
+
 #### 8.10.9 上游传输与认证
 
 **传输**：
