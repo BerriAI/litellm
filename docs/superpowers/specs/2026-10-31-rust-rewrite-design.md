@@ -3783,6 +3783,13 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 #### 8.18.9 Passthrough
 
 - **provider passthrough**（`/{provider}/{path}`，附录 A.2 Passthrough）：Call 形态（HTTP）或 Session 形态（WebSocket）。凭证由网关注入，客户端的认证头被剥离；请求中的托管资源 id 经 `IdRewriter` 改写。路由能力 = "该 provider 的 passthrough"，模型组从请求中解析（可解析时）以便授权与预算。
+  - **内置通配路由的目标选择 [用户决定，UD-28]**：`/{provider}/{path}`（`anthropic`、`assemblyai`、`eu.assemblyai`、`azure_speech`、`cohere`、`comprehendmedical`、`cursor`、`fal_ai`、`gemini`、`openai`、`tinyfish`、`transcribe`、`vertex_ai`、`vertex-ai`，对应的 14 个 `Handler` 中 `deepgram_listen` 与 `vertex_ai_live` 在旧系统只有 WebSocket 路由，没有 HTTP 前缀）由 `domain::passthrough::provider` 的封闭表定义，登记为内置通配路由（`include_subpath`），所以配置端点落在其内时仍按"匹配优先级"② 处理。只在路由器没有匹配到任何路由（没有 `MatchedPath`）且最具体的内置路由就是该通配时才由 passthrough 接手：网关自己服务的路径（`/openai/v1/...`、`/openai/deployments/{model}/...`、`/vertex_ai/live`）永远不被通配吞掉。接手前必须认证。
+    1. **模型组从请求解析**：`UsageParser::request_model` 读取请求体 JSON 的 `model`（anthropic、openai、cohere）或路径 `/models/{model}:...`（gemini、vertex）；其余 handler 读不出模型，请求以 400 拒绝，不猜测。解析走与推理相同的 `resolve_requested_model`、`group_row`、`check_wildcard`，调用方不可用的组与不存在同为 404。
+    2. **deployment 选择**：在组的 `group_deployments`（调用方可达）中，只取 `provider` 等于该 handler 的目录 provider 且 `Endpoint::Url` 的 deployment；先取调用方所属组织的私有 deployment，再取平台 deployment，同级按 weight 降序，再按 id 升序。选定之后不再回退：选中的 deployment 没有凭证即 503（`ModelUnavailable`），不会换到别的 deployment，更不会使用宿主身份或平台凭证。
+    3. **上游地址只来自 deployment**：基础 URL 取 deployment 的 `base_url`，客户端路径（经 `suffix_of` 校验）与查询拼在其下；deployment 基础路径与客户端路径开头重复的部分只保留一份（`https://host/v1` 服务 `/openai/v1/models` 到 `https://host/v1/models`）；客户端的 `host`、`x-forwarded-*`、绝对 URL 不改变目标。
+    4. **凭证只来自 deployment**：经 `PassthroughCredentials` 解析 deployment 自己的 `credential_id`，所有者为 deployment 的 `owner_org`，origin 绑定为 deployment 基础 URL（`allowed_origins` 精确命中），连接只能到该 origin。组织私有 deployment 走组织出口（逐地址检查）。SigV4 类凭证（`transcribe`、`comprehendmedical`）无法由该端口注入，按"凭证不可注入"失败关闭。
+    5. **转发头只含 `ProviderHeaderDecl` 声明的**（默认拒绝，客户端凭证与路由头永不上行）：anthropic `anthropic-version`、`anthropic-beta`（docs.anthropic.com/en/api/versioning、/beta-headers）；openai `openai-beta`（platform.openai.com/docs/api-reference/introduction，`OpenAI-Organization` 与 `OpenAI-Project` 会改变计费归属，不放行）；gemini 前缀 `x-goog-upload-`（ai.google.dev/api/files 的可恢复上传协议，`x-goog-user-project` 指定计费项目，不放行）；azure_speech `x-microsoft-outputformat`（learn.microsoft.com 的 TTS REST 文档）；transcribe 与 comprehendmedical `x-amz-target`（AWS JSON 1.1 协议）；assemblyai、cohere、cursor、fal_ai、tinyfish、vertex 除凭证与内容头外不需要协议头。上述头清单由公开文档与旧 handler 核对，真实上游验证归 E-LIVE-1。
+    6. **准入与结算**：`AdmissionShape` 为 `PASSTHROUGH_SHAPE`，`served_group` 为解析出的组（组级预算与限额生效），资源作用域 `(passthrough, deployment id 的 ULID)`，用量解析器为该 handler，可解析则 A，不可解析则按声明上界结算，硬预算作用域下费用不可界定即拒绝（沿用上文规则）。WebSocket 的内置通配不在此列。
 - **用量解析**：每个 provider 的 passthrough 适配器声明可解析的路径与解析器，对等旧系统 `llm_provider_handlers/` 中的 anthropic、assembly、azure_speech、cohere、comprehend_medical、cursor、deepgram_listen、fal_ai、gemini、openai、tinyfish、transcribe、vertex_ai_live、vertex（逐个读码核实后实现）。可解析 → A（流式按协议聚合，中断 P）；不可解析 → 按端点配置的 `cost_per_request` E。上游在错误响应中报告的费用同样采用（对等 `pass_through_endpoints.py:932-957`）。provider passthrough 中的 batch 创建（旧 anthropic/vertex 处理器写入 batch 轮询表）登记为 AsyncJob。
 - **费用上界**：解析器能从请求体得到模型与输出上限（如 Anthropic messages 的 `max_tokens`）时按对应族的上界规则；否则 Unboundable，硬预算作用域拒绝。
 - **配置定义的 passthrough**（`passthrough_endpoints` 表，管理 API 维护）：字段 `path`、`target`（URL，经 `UrlPolicy`）、注入头（引用 credential）、`auth`、`cost_per_request`、`max_cost_per_request`、可选用量解析器（JSONPath，对等旧 `jsonpath_extractor.py`）、body 上限、是否允许流式。
@@ -3817,7 +3824,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 **Passthrough（§8.18.9）**
 - 凭证注入（E-T27-3）：只在端点所有者自己的凭证里找，`allowed_origins` 非空时 origin 精确命中，格式取凭证 `allowed_provider` 对应适配器的格式，未限定则 `Authorization: Bearer`。头策略默认拒绝，客户端凭证头与 `x-forwarded-*` 永不上行。2xx 上无法使用的 `x-litellm-response-cost` 按声明上界以 `ContractEstimated` 计，错误状态保持 `ProvenZero`。
 - 内置路由表只登记无参路径（E-T27-6），带参数的内置路由无法登记，其下的配置端点优先，`builtin_routes_first = true` 可整体反转。入站体积限制对命中路由表的请求豁免（E-T27-1）。
-- **未决（待用户裁定）：provider 内置通配路由（`/openai/{endpoint}`、`/anthropic/...` 等）没有目标解析实现，P4 只服务配置端点。**
+- provider 内置通配路由（`/openai/{endpoint}`、`/anthropic/...` 等）的目标选择已由用户裁定并实现（UD-28，规则见 §8.18.9「内置通配路由的目标选择」）。
 
 **配置键与装配（§8.12）**
 - 新分节 `[responses]`、`[realtime]`、`[resources]`、`[jobs]`、`[passthrough]`、`[uploads]`，键名与默认值见 `config/litellm.example.toml`。`[passthrough] anonymous_per_minute`、`route_reload_seconds`、`[resources] vector_store_gb_day_price`、`[uploads] idle_timeout`、`total_timeout`、`file_bytes.<route>` 是装配期新增。`billing.lease_ttl` 的 10 倍界不变，P4 没有新增派发前工作。
