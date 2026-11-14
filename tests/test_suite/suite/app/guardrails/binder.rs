@@ -789,11 +789,13 @@ async fn drivers_see_who_sent_the_request_and_a_preset_endpoint_without_api_base
         assert!(reached_upstream(&outcome), "{outcome:?}");
 
         let fx = &rig.stack.fx;
-        let seen = probe.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].org, Some(fx.org));
-        assert_eq!(seen[0].team, Some(fx.team));
-        assert!(seen[0].key.is_some() && seen[0].user.is_some());
+        {
+            let seen = probe.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].org, Some(fx.org));
+            assert_eq!(seen[0].team, Some(fx.team));
+            assert!(seen[0].key.is_some() && seen[0].user.is_some());
+        }
         assert_eq!(
             *endpoints
                 .seen
@@ -801,7 +803,6 @@ async fn drivers_see_who_sent_the_request_and_a_preset_endpoint_without_api_base
                 .unwrap_or_else(PoisonError::into_inner),
             ["https://api.wingback.ai/connectors"]
         );
-        drop(seen);
         rig.close().await;
     })
     .await;

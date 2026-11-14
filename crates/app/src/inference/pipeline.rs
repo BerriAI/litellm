@@ -238,6 +238,17 @@ pub(super) fn tenant_dims(principal: &Principal, tags: &[String]) -> TenantDims 
     }
 }
 
+/// What `freeze` takes of the inbound call: its id, cancellation, client-chosen values, trace, the parent
+/// operation of a guardrail sub-call and the request headers.
+pub(super) type FreezeOrigin<'a> = (
+    RequestId,
+    &'a CancellationToken,
+    ClientHeaders,
+    Option<TraceRef>,
+    Option<OperationKey>,
+    &'a [(String, String)],
+);
+
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     pub fn new(svc: Arc<PipelineServices<A>>) -> CallPipeline<E, A> {
         CallPipeline::with_shape(svc, AdmissionShape::CALL)
@@ -466,14 +477,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// request and its bound (§4.2, §8.4).
     pub(super) async fn freeze(
         &self,
-        origin: (
-            RequestId,
-            &CancellationToken,
-            ClientHeaders,
-            Option<TraceRef>,
-            Option<OperationKey>,
-            &[(String, String)],
-        ),
+        origin: FreezeOrigin<'_>,
         started: Instant,
         principal: Arc<Principal>,
         source: Source<E::Req>,
