@@ -908,7 +908,7 @@ impl TenancyRepo for PgTenancyRepo {
         .execute(&mut *tx)
         .await
         .map_err(persistence)?;
-        purge_user_mcp_state(&mut *tx, id).await?;
+        purge_user_mcp_state(&mut tx, id).await?;
         let keys = sqlx::query!(
             "SELECT id, org_id, state, block_reasons FROM api_keys
               WHERE owner_user_id = $1 AND state NOT IN ('expired','revoked') AND deleted_at IS NULL
