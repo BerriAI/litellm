@@ -4,13 +4,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use http::HeaderMap;
+use http::{HeaderMap, HeaderName, HeaderValue};
+use litellm_app::admission::backlog::BacklogBlocked;
 use litellm_app::mcp::call::{
     CallSource, McpCallError, ToolCallOutcome, ToolCallPipeline, ToolCallRequest,
 };
 use litellm_app::mcp::catalog::{
     AccessIssue, CatalogConfig, CatalogCredentials, CatalogService, CredentialScope, ServerAccess,
 };
+use litellm_app::mcp::server_credentials::ServerCredentialResolver;
 use litellm_app::mcp::{
     DuringVerdict, FrozenMcpHooks, HookCall, HookRefusal, McpCallHooks, McpPrincipal, PostVerdict,
     PreVerdict, ScanUnavailable,
@@ -25,6 +27,7 @@ use litellm_domain::mcp::name::PrefixSep;
 use litellm_domain::mcp::permission::Effective;
 use litellm_domain::mcp::pin::ToolDef;
 use litellm_domain::mcp::session::{RouteScope, UpstreamRef};
+use litellm_infra_mcp::McpUpstreamHeaders;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::ids::to_uuid;
@@ -51,20 +54,33 @@ use crate::app::keys::TestClock;
 use crate::infra_postgres::billing::money;
 use crate::support::{bounded, capture_logs};
 
+use super::server_credentials::{Directory, Secrets, Subjects, Tokens, Users};
+
 const ARGS_NEEDLE: &str = "needle-args-9f3a";
 const RESULT_NEEDLE: &str = "needle-result-71c2";
 const SECRET_NEEDLE: &str = "needle-credential-c40d";
 const ECHO_SCHEMA: &str = r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}"#;
 
+type Shape = (
+    &'static [(&'static str, &'static str)],
+    &'static [&'static str],
+);
+
+const REMOTE_REF_SCHEMA: &str = r#"{"$ref":"http://127.0.0.1:9/never.json"}"#;
+
 fn tool_defs() -> Vec<ToolDef> {
-    ["echo", "free"]
-        .iter()
-        .map(|name| ToolDef {
-            name: (*name).to_owned(),
-            description: Some(format!("the {name} tool")),
-            input_schema: serde_json::from_str(ECHO_SCHEMA).unwrap(),
-        })
-        .collect()
+    [
+        ("echo", ECHO_SCHEMA),
+        ("free", ECHO_SCHEMA),
+        ("remote_ref", REMOTE_REF_SCHEMA),
+    ]
+    .iter()
+    .map(|(name, schema)| ToolDef {
+        name: (*name).to_owned(),
+        description: Some(format!("the {name} tool")),
+        input_schema: serde_json::from_str(schema).unwrap(),
+    })
+    .collect()
 }
 
 #[derive(Clone)]
@@ -80,7 +96,9 @@ struct Upstream {
     connect_error: Mutex<Option<ConnectError>>,
     reply: Mutex<Reply>,
     delay: Mutex<Duration>,
+    connect_delay: Mutex<Duration>,
     saw_cancel: Mutex<bool>,
+    credential_headers: Mutex<Vec<(String, String)>>,
 }
 
 impl Upstream {
@@ -93,7 +111,9 @@ impl Upstream {
                 json!({"content": [{"type": "text", "text": "pong"}]}),
             )),
             delay: Mutex::new(Duration::ZERO),
+            connect_delay: Mutex::new(Duration::ZERO),
             saw_cancel: Mutex::new(false),
+            credential_headers: Mutex::new(Vec::new()),
         })
     }
 
@@ -112,6 +132,10 @@ impl Upstream {
     fn saw_cancel(&self) -> bool {
         *self.saw_cancel.lock().unwrap()
     }
+
+    fn credential_headers(&self) -> Vec<(String, String)> {
+        self.credential_headers.lock().unwrap().clone()
+    }
 }
 
 struct FakeConnector(Arc<Upstream>);
@@ -120,12 +144,19 @@ impl UpstreamConnector for FakeConnector {
     fn connect<'a>(
         &'a self,
         _server: &'a litellm_domain::mcp::server::McpServerDef,
-        _cred: &'a ResolvedCredential,
+        cred: &'a ResolvedCredential,
         _session: Option<&'a UpstreamRef>,
         _ctx: &'a CallContext,
     ) -> BoxFuture<'a, Result<Arc<dyn UpstreamClient>, ConnectError>> {
         Box::pin(async move {
             self.0.connects.fetch_add(1, Ordering::SeqCst);
+            self.0.credential_headers.lock().unwrap().extend(
+                cred.headers
+                    .iter()
+                    .map(|(name, value)| (name.to_owned(), value.expose().to_owned())),
+            );
+            let connect_delay = *self.0.connect_delay.lock().unwrap();
+            tokio::time::sleep(connect_delay).await;
             if let Some(error) = self.0.connect_error.lock().unwrap().clone() {
                 return Err(error);
             }
@@ -248,20 +279,25 @@ enum CredMode {
     Shared,
     AuthRequired,
     FailOnEverySecondResolve,
+    Resolver,
 }
 
+type Resolver =
+    ServerCredentialResolver<Secrets, McpUpstreamHeaders, Tokens, Users, Subjects, Directory>;
+
 #[derive(Clone)]
-struct FakeCreds(Arc<Mutex<CredMode>>, Arc<AtomicUsize>);
+struct FakeCreds(Arc<Mutex<CredMode>>, Arc<AtomicUsize>, Arc<Resolver>);
 
 impl CatalogCredentials for FakeCreds {
     async fn resolve(
         &self,
-        _principal: &McpPrincipal,
-        _server: &McpServerRow,
+        principal: &McpPrincipal,
+        server: &McpServerRow,
     ) -> Result<ServerAccess, AccessIssue> {
         let nth = self.1.fetch_add(1, Ordering::SeqCst);
         let mode = *self.0.lock().unwrap();
         match mode {
+            CredMode::Resolver => self.2.resolve(principal, server).await,
             CredMode::AuthRequired => Err(AccessIssue::AuthRequired),
             CredMode::FailOnEverySecondResolve if nth % 2 == 1 => Err(AccessIssue::AuthRequired),
             CredMode::Shared | CredMode::FailOnEverySecondResolve => Ok(ServerAccess {
@@ -398,6 +434,7 @@ struct ServerSetup {
     allowed_params: &'static str,
     echo_price: Option<&'static str>,
     timeout_ms: i32,
+    forward_headers: &'static [&'static str],
 }
 
 impl Default for ServerSetup {
@@ -407,6 +444,7 @@ impl Default for ServerSetup {
             allowed_params: "{}",
             echo_price: None,
             timeout_ms: 30_000,
+            forward_headers: &[],
         }
     }
 }
@@ -445,12 +483,17 @@ impl Rig {
         let mut stack = e2e::Stack::open(case, setup).await;
         sqlx::query!(
             "UPDATE mcp_servers SET auth = $2::text::jsonb, allowed_params = $3::text::jsonb,
-                    timeout_ms = $4, version = version + 1
+                    timeout_ms = $4, forward_headers = $5::text[], version = version + 1
               WHERE id = $1",
             to_uuid(stack.server.ulid()),
             server.auth,
             server.allowed_params,
-            server.timeout_ms
+            server.timeout_ms,
+            &server
+                .forward_headers
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
         )
         .execute(&stack.fx.h.pool)
         .await
@@ -472,6 +515,14 @@ impl Rig {
         let creds = FakeCreds(
             Arc::new(Mutex::new(CredMode::Shared)),
             Arc::new(AtomicUsize::new(0)),
+            Arc::new(ServerCredentialResolver::new(
+                Secrets::default(),
+                McpUpstreamHeaders::new(),
+                Tokens::new(),
+                Users::new(),
+                Subjects::new(),
+                Directory,
+            )),
         );
         let mut key = [0_u8; 32];
         OsRng.fill_bytes(&mut key);
@@ -559,6 +610,25 @@ impl Rig {
                 CancellationToken::new(),
             )
             .await
+    }
+
+    fn principal_sending(&self, headers: &[(&str, &str)], consumed: &[&str]) -> McpPrincipal {
+        McpPrincipal {
+            headers: headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                        HeaderValue::from_str(value).unwrap(),
+                    )
+                })
+                .collect::<HeaderMap>(),
+            consumed: consumed
+                .iter()
+                .map(|name| HeaderName::from_bytes(name.as_bytes()).unwrap())
+                .collect::<HashSet<_>>(),
+            ..self.principal.clone()
+        }
     }
 
     async fn spend(&self) -> Vec<(Option<String>, Decimal)> {
@@ -1012,7 +1082,11 @@ async fn tool_arguments_and_results_are_absent_from_spans_and_logs() {
         let spans = SpanCapture::install();
         *rig.creds.0.lock().unwrap() = CredMode::Shared;
         exercise_every_path(&rig).await;
-        let captured = format!("{:?}", spans.closed("mcp.server_call"));
+        let captured = format!(
+            "{:?}{:?}",
+            spans.closed("mcp.request"),
+            spans.closed("mcp.server_call")
+        );
         for needle in [ARGS_NEEDLE, RESULT_NEEDLE] {
             assert!(!logged.contains(needle), "{needle} reached the logs");
             assert!(!captured.contains(needle), "{needle} reached a span");
@@ -1037,7 +1111,11 @@ async fn resolved_upstream_credentials_never_in_logs_spans_errors_or_debug() {
         drop(guard);
         let spans = SpanCapture::install();
         rig.call(json!({"text": "a"})).await.unwrap();
-        let captured = format!("{:?}", spans.closed("mcp.server_call"));
+        let captured = format!(
+            "{:?}{:?}",
+            spans.closed("mcp.request"),
+            spans.closed("mcp.server_call")
+        );
         for haystack in [
             logged,
             captured,
@@ -1047,6 +1125,196 @@ async fn resolved_upstream_credentials_never_in_logs_spans_errors_or_debug() {
         ] {
             assert!(!haystack.contains(SECRET_NEEDLE));
         }
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn timeout_covers_the_connect_and_the_wait_for_user_input() {
+    bounded(async {
+        let server = ServerSetup {
+            timeout_ms: 600,
+            ..priced()
+        };
+        let rig = Rig::open("mcp_call_timeout_total", e2e::Setup::default(), server).await;
+        *rig.up.connect_delay.lock().unwrap() = Duration::from_millis(400);
+        *rig.up.delay.lock().unwrap() = Duration::from_millis(400);
+        let outcome = rig.call(json!({"text": "a"})).await.unwrap();
+        assert!(outcome.is_error);
+        assert!(text_of(&outcome).contains("timed out"));
+        assert_eq!(rig.up.calls().len(), 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn pre_hook_rewrite_is_validated_against_the_whole_pinned_schema() {
+    bounded(async {
+        let rig = Rig::open("mcp_call_rewrite_schema", e2e::Setup::default(), priced()).await;
+        let rewrite = |value: Value| PreVerdict::Rewrite(value.as_object().cloned().unwrap());
+        rig.hooks.pre(rewrite(json!({"text": 5})));
+        let outcome = rig.call(json!({"text": "a"})).await.unwrap();
+        assert!(outcome.is_error);
+        assert_eq!((outcome.usage.calls, outcome.usage.cost), (0, money("0")));
+        rig.hooks.pre(rewrite(json!({})));
+        let outcome = rig.call_tool("remote_ref", json!({})).await.unwrap();
+        assert!(outcome.is_error);
+        assert!(rig.up.calls().is_empty());
+        rig.hooks.pre(rewrite(json!({"text": "fine"})));
+        let outcome = rig.call(json!({"text": "a"})).await.unwrap();
+        assert!(!outcome.is_error);
+        assert_eq!(rig.up.calls().len(), 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn gateway_credential_headers_never_forwarded_upstream_for_every_consumed_shape() {
+    bounded(async {
+        let server = ServerSetup {
+            auth: r#"{"kind":"oauth_delegate","dcr_bridge":false}"#,
+            forward_headers: &["x-bridge-token", "x-litellm-api-key"],
+            ..priced()
+        };
+        let rig = Rig::open("mcp_call_gateway_headers", e2e::Setup::default(), server).await;
+        *rig.creds.0.lock().unwrap() = CredMode::Resolver;
+        let shapes: [Shape; 3] = [
+            (
+                &[("authorization", "Bearer needle-gateway-1")],
+                &["authorization"],
+            ),
+            (
+                &[
+                    ("x-litellm-api-key", "needle-gateway-2"),
+                    ("authorization", "Bearer user-token"),
+                ],
+                &["x-litellm-api-key"],
+            ),
+            (
+                &[
+                    ("x-bridge-token", "needle-gateway-3"),
+                    ("authorization", "Bearer user-token"),
+                ],
+                &["x-bridge-token"],
+            ),
+        ];
+        for (headers, consumed) in shapes {
+            let principal = rig.principal_sending(headers, consumed);
+            let outcome = rig
+                .pipeline
+                .call(
+                    &principal,
+                    &RouteScope::Aggregate,
+                    Rig::request("echo", json!({"text": "a"})),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert!(!outcome.is_error);
+        }
+        let seen = rig.up.credential_headers();
+        for (_, value) in &seen {
+            assert!(
+                !value.contains("needle-gateway"),
+                "a gateway credential reached the upstream"
+            );
+        }
+        assert!(seen.contains(&("authorization".to_owned(), "Bearer user-token".to_owned())));
+        let principal = rig.principal_sending(&[("x-bridge-token", "caller-value")], &[]);
+        rig.pipeline
+            .call(
+                &principal,
+                &RouteScope::Aggregate,
+                Rig::request("echo", json!({"text": "a"})),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            rig.up
+                .credential_headers()
+                .contains(&("x-bridge-token".to_owned(), "caller-value".to_owned()))
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn org_backlog_of_unplaced_operations_blocks_priced_tool_calls_only() {
+    bounded(async {
+        let setup = e2e::Setup {
+            backlog_org_threshold: 0,
+            ..e2e::Setup::default()
+        };
+        let rig = Rig::open("mcp_call_backlog", setup, priced()).await;
+        assert!(!rig.call(json!({"text": "a"})).await.unwrap().is_error);
+        sqlx::query!(
+            "INSERT INTO billing_backlog (org_id, deployment_id, uncertain_count)
+             VALUES ($1, NULL, 1)",
+            to_uuid(rig.principal.principal.org.ulid())
+        )
+        .execute(&rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let blocked = loop {
+            match rig.call(json!({"text": "a"})).await {
+                Err(error) => break error,
+                Ok(_) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "the backlog never blocked"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
+        assert_eq!(
+            blocked,
+            McpCallError::Admission(litellm_app::admission::AdmissionFailure::BacklogBlocked(
+                BacklogBlocked::OrgUnplaced
+            ))
+        );
+        assert_eq!(blocked.mapping().http_status, 503);
+        let before = rig.up.calls().len();
+        assert!(
+            !rig.call_tool("free", json!({"text": "a"}))
+                .await
+                .unwrap()
+                .is_error
+        );
+        assert_eq!(rig.up.calls().len(), before + 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn every_tool_call_runs_inside_an_mcp_request_span() {
+    bounded(async {
+        let rig = Rig::open("mcp_call_request_span", e2e::Setup::default(), priced()).await;
+        let spans = SpanCapture::install();
+        rig.call(json!({"text": "a"})).await.unwrap();
+        rig.call_tool("missing", json!({})).await.unwrap_err();
+        let requests = spans.closed("mcp.request");
+        assert_eq!(requests.len(), 2);
+        for fields in &requests {
+            assert_eq!(fields.get("method").map(String::as_str), Some("tools/call"));
+            assert_eq!(fields.get("scope").map(String::as_str), Some("aggregate"));
+        }
+        assert_eq!(
+            spans.parents_of("mcp.server_call"),
+            vec![Some("mcp.request".to_owned())]
+        );
         rig.close().await;
     })
     .await;

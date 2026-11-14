@@ -33,6 +33,7 @@ bytes.workspace = true
 http.workspace = true
 rand.workspace = true
 rust_decimal.workspace = true
+jsonschema.workspace = true
 url.workspace = true
 ipnet.workspace = true
 litellm-util.workspace = true

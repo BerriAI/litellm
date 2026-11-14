@@ -308,24 +308,8 @@ fn timeout_refusal() -> Refused {
 }
 
 fn conforms_to_schema(schema: &Value, arguments: &Map<String, Value>) -> bool {
-    let required_present =
-        schema
-            .get("required")
-            .and_then(Value::as_array)
-            .is_none_or(|required| {
-                required
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .all(|name| arguments.contains_key(name))
-            });
-    let closed = schema.get("additionalProperties") == Some(&Value::Bool(false));
-    let known = schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .is_none_or(|properties| {
-            !closed || arguments.keys().all(|name| properties.contains_key(name))
-        });
-    required_present && known
+    jsonschema::validator_for(schema)
+        .is_ok_and(|validator| validator.is_valid(&Value::Object(arguments.clone())))
 }
 
 fn needs_authorization(auth: &UpstreamAuth) -> bool {
@@ -414,6 +398,24 @@ where
     }
 
     pub async fn call(
+        &self,
+        p: &McpPrincipal,
+        scope: &RouteScope,
+        req: ToolCallRequest,
+        cancel: CancellationToken,
+    ) -> Result<ToolCallOutcome, McpCallError> {
+        let span = tracing::info_span!(
+            "mcp.request",
+            method = "tools/call",
+            scope = scope.kind(),
+            source = req.source.name(),
+        );
+        self.call_in_scope(p, scope, req, cancel)
+            .instrument(span)
+            .await
+    }
+
+    async fn call_in_scope(
         &self,
         p: &McpPrincipal,
         scope: &RouteScope,

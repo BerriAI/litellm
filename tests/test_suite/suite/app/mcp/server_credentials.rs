@@ -57,7 +57,7 @@ const SERVER_URL: &str = "https://mcp.example.test/rpc";
 const TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 
 #[derive(Clone, Default)]
-struct Secrets(Arc<Mutex<HashMap<McpServerId, Result<ServerSecret, SecretFailure>>>>);
+pub(super) struct Secrets(Arc<Mutex<HashMap<McpServerId, Result<ServerSecret, SecretFailure>>>>);
 
 impl Secrets {
     fn give(&self, server: &McpServerRow, secret: Result<ServerSecret, SecretFailure>) {
@@ -96,13 +96,13 @@ enum TokenCall {
 }
 
 #[derive(Clone)]
-struct Tokens {
+pub(super) struct Tokens {
     result: Arc<Mutex<Result<&'static str, UpstreamTokenError>>>,
     calls: Arc<Mutex<Vec<TokenCall>>>,
 }
 
 impl Tokens {
-    fn new() -> Tokens {
+    pub(super) fn new() -> Tokens {
         Tokens {
             result: Arc::new(Mutex::new(Ok("upstream-token"))),
             calls: Arc::default(),
@@ -168,14 +168,14 @@ impl UpstreamTokens for Tokens {
 type TokenAnswer = dyn Fn() -> Result<TokenOutcome, CredError> + Send + Sync;
 
 #[derive(Clone)]
-struct Users {
+pub(super) struct Users {
     token: Arc<Mutex<Arc<TokenAnswer>>>,
     variables: Arc<Mutex<Resolved>>,
     asked: Arc<Mutex<Vec<UserId>>>,
 }
 
 impl Users {
-    fn new() -> Users {
+    pub(super) fn new() -> Users {
         Users {
             token: Arc::new(Mutex::new(Arc::new(|| Ok(TokenOutcome::NoUserCredential)))),
             variables: Arc::default(),
@@ -223,13 +223,13 @@ struct SubjectAsk {
 }
 
 #[derive(Clone)]
-struct Subjects {
+pub(super) struct Subjects {
     result: Arc<Mutex<Result<&'static str, SubjectError>>>,
     asks: Arc<Mutex<Vec<SubjectAsk>>>,
 }
 
 impl Subjects {
-    fn new() -> Subjects {
+    pub(super) fn new() -> Subjects {
         Subjects {
             result: Arc::new(Mutex::new(Ok("subject-token"))),
             asks: Arc::default(),
@@ -260,7 +260,7 @@ impl ExchangeSubjects for Subjects {
 }
 
 #[derive(Clone, Default)]
-struct Directory;
+pub(super) struct Directory;
 
 impl CredentialUsers for Directory {
     async fn resolve(&self, user: UserId) -> Result<Option<CredentialUser>, UserCredentialError> {
