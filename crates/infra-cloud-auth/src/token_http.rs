@@ -171,6 +171,19 @@ pub(crate) fn form_body(fields: &[(&str, &str)]) -> Bytes {
     Bytes::from(serializer.finish())
 }
 
+pub(crate) fn json_request(
+    endpoint: &Url,
+    body: &serde_json::Value,
+) -> Result<http::Request<Bytes>, CloudAuthError> {
+    let body =
+        serde_json::to_vec(body).map_err(|_| token_error("the token request cannot be built"))?;
+    http::Request::post(endpoint.as_str())
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::ACCEPT, "application/json")
+        .body(Bytes::from(body))
+        .map_err(|_| token_error("the token request cannot be built"))
+}
+
 pub(crate) fn form_request(
     endpoint: &Url,
     authorization: Option<String>,
