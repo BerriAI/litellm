@@ -85,6 +85,7 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("nebius", include_str!("../specs/nebius.toml")),
     ("v0", include_str!("../specs/v0.toml")),
     ("wandb", include_str!("../specs/wandb.toml")),
+    ("openai_like", include_str!("../specs/openai_like.toml")),
     (
         "openai",
         include_str!("../../infra-providers-openai/specs/openai.toml"),

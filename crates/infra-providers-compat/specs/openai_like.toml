@@ -1,0 +1,101 @@
+# openai_like (plan P5 Task 29, E-P5E-4), also served under the alias custom_openai. The generic OpenAI-shaped upstream: it has no base URL of its own, every deployment supplies one (base_url_override = "required"), and the credential goes only to that URL. Authentication is Authorization: Bearer, a custom header name goes through an appended spec (design 7.4.6, 7.4.7). Evidence: reference litellm/llms/openai_like (pre-rewrite gateway), no vendor documentation exists for a generic provider.
+# The parameter tables are the OpenAI-shaped unions the other config-only specs declare, a parameter outside them is refused under the reject policy. Streamed usage is not known for an arbitrary upstream: estimated.
+schema_version = 1
+id = "openai_like"
+display_name = "OpenAI compatible"
+aliases = ["custom_openai"]
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+
+[endpoint.paths]
+chat = "/chat/completions"
+responses = "/responses"
+messages = "/messages"
+embeddings = "/embeddings"
+text_completion = "/completions"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[protocols.responses]
+stream = true
+
+[protocols.messages]
+stream = true
+stream_usage = "none"
+
+[protocols.text_completion]
+stream = true
+stream_usage = "none"
+
+[protocols.embeddings]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "parallel_tool_calls", "response_format", "seed", "user", "logprobs", "top_logprobs", "logit_bias",
+  "presence_penalty", "frequency_penalty",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.responses]
+output_cap = "max_output_tokens"
+supported = [
+  "max_output_tokens", "instructions", "previous_response_id", "tools", "tool_choice",
+  "parallel_tool_calls", "temperature", "top_p", "stream", "store", "reasoning", "text", "include",
+  "user",
+]
+
+[params.messages]
+supported = [
+  "stop_sequences", "stream", "temperature", "top_p", "thinking", "tools", "tool_choice", "metadata",
+]
+
+[params.text_completion]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "logprobs", "echo", "user",
+  "presence_penalty", "frequency_penalty", "logit_bias", "seed",
+]
+
+[params.embeddings]
+supported = ["encoding_format", "dimensions", "user"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

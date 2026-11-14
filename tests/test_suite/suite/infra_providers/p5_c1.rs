@@ -5,7 +5,9 @@
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{Usage, UsageSource};
+use litellm_infra_http::UrlPolicy;
 use litellm_infra_providers_compat::BUILTIN_SPECS;
+use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::spec::{
     KnownIds, ProviderSpec, ServerTools, SpecError, SpecProtocol,
@@ -20,7 +22,7 @@ use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 
-use super::p5_services::{BASE, adapter, frozen};
+use super::p5_services::{BASE, adapter, deps, frozen};
 use super::wire::{SECRET, Target, call, price};
 
 const C1: [&str; 11] = [
@@ -65,13 +67,14 @@ const C3: [&str; 10] = [
     "xiaomi_mimo",
 ];
 
-const C4_CHAT_RESPONSES_MESSAGES: [&str; 6] = [
+const C4_CHAT_RESPONSES_MESSAGES: [&str; 7] = [
     "aiand",
     "coralbricks",
     "cortecs",
     "inferenceapis",
     "openinfer",
     "prism",
+    "openai_like",
 ];
 
 const C4_CHAT_RESPONSES: [&str; 7] = [
@@ -258,6 +261,7 @@ fn declared_base(id: &str) -> String {
         .unwrap()
         .endpoint
         .base_url
+        .unwrap()
 }
 
 #[test]
@@ -917,4 +921,115 @@ async fn a_usage_object_its_mapping_cannot_read_settles_as_the_spec_says() {
     assert_eq!(settled.usage_source, UsageSource::Estimated);
     let error = chat_usage_of(&refusing, usage).await.unwrap_err();
     assert_eq!(error.class, UpstreamErrorClass::Server);
+}
+
+fn public_only_openai_like() -> CompatAdapter {
+    let spec = validate(
+        ProviderSpec::from_toml(spec_text("openai_like")).unwrap(),
+        &KnownIds::default(),
+        &["o200k_base"],
+        builtin_registry(),
+    )
+    .unwrap();
+    let deps = CompatDeps {
+        global_policy: UrlPolicy::public_only(),
+        ..deps()
+    };
+    CompatAdapter::new(deps, std::sync::Arc::new(spec)).unwrap()
+}
+
+async fn chat_to(
+    adapter: &CompatAdapter,
+    deployment_url: &str,
+    extra: Value,
+) -> Result<(), litellm_ports::provider::UpstreamError> {
+    let target = Target::new("openai_like", deployment_url, "upstream-model");
+    let view = target.view();
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    adapter
+        .chat(call(request(extra), &view, &creds, &span))
+        .await
+        .map(|_| ())
+}
+
+#[tokio::test]
+async fn openai_like_is_served_under_custom_openai_too_and_pins_no_base_url() {
+    assert!(BUILTIN_SPECS.iter().all(|(id, _)| *id != "custom_openai"));
+    let spec = ProviderSpec::from_toml(spec_text("openai_like")).unwrap();
+    assert!(spec.aliases.contains("custom_openai"));
+    assert!(spec.endpoint.base_url.is_none());
+}
+
+#[tokio::test]
+async fn openai_like_sends_the_key_only_to_the_url_its_deployment_supplies() {
+    let (result, server) = send("openai_like", json!({})).await;
+    result.unwrap();
+    let sent = server.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, "/v1/chat/completions");
+    assert_eq!(
+        sent[0].header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_url_the_client_sends_is_never_used_and_its_host_never_sees_the_key() {
+    let elsewhere = RecordingServer::start().await.unwrap();
+    for field in ["api_base", "base_url", "url", "endpoint"] {
+        let (result, server) = send(
+            "openai_like",
+            json!({ field: format!("{}/v1", elsewhere.base_url()) }),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{field}"
+        );
+        assert!(server.requests().is_empty(), "{field}");
+    }
+    assert!(elsewhere.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_deployment_url_in_a_private_or_internal_place_or_with_userinfo_is_refused() {
+    let adapter = public_only_openai_like();
+    let local = RecordingServer::start().await.unwrap();
+    for url in [
+        format!("{}/v1", local.base_url()),
+        "http://10.1.2.3/v1".to_owned(),
+        "http://192.168.0.9/v1".to_owned(),
+        "http://169.254.169.254/latest".to_owned(),
+        "http://[::1]/v1".to_owned(),
+        "https://user:secret@example.test/v1".to_owned(),
+    ] {
+        let error = chat_to(&adapter, &url, json!({})).await.unwrap_err();
+        assert!(!error.sent, "{url}");
+    }
+    assert!(local.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_redirect_is_not_followed_so_the_key_stays_with_the_deployment_url() {
+    let target = RecordingServer::start().await.unwrap();
+    target.queue(completion());
+    let redirecting = RecordingServer::start().await.unwrap();
+    redirecting.queue(
+        Reply::json(302, &json!({}))
+            .with_header("location", &format!("{}/v1/stolen", target.base_url())),
+    );
+    let result = chat_to(
+        &adapter(spec_text("openai_like")),
+        &format!("{}/v1", redirecting.base_url()),
+        json!({}),
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(redirecting.requests().len(), 1);
+    assert!(target.requests().is_empty());
 }

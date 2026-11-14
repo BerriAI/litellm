@@ -15,8 +15,8 @@ use litellm_infra_providers_compat::params::{
 };
 use litellm_infra_providers_compat::quirks::{CompatQuirks, QuirkRegistry};
 use litellm_infra_providers_compat::spec::{
-    ContentMode, KnownIds, OverrideRefused, ProviderSpec, RuleOverlap, SpecError, SpecProtocol,
-    ValidatedSpec, spec_hash,
+    BaseUrlMissing, ContentMode, KnownIds, OverrideRefused, ProviderSpec, RuleOverlap, SpecError,
+    SpecProtocol, ValidatedSpec, spec_hash,
 };
 use litellm_infra_providers_compat::validate::{validate, validate_appended};
 use litellm_ports::clock::Clock;
@@ -1739,4 +1739,68 @@ fn the_default_unreadable_usage_setting_is_left_out_of_the_canonical_spec() {
     let canonical = estimated.spec().canonical_toml().unwrap();
     assert!(canonical.contains("unreadable = \"estimated\""));
     assert_ne!(base.hash(), estimated.hash());
+}
+
+fn required_text() -> String {
+    edited(&[
+        ("base_url = \"https://api.acme.test/v1\"\n", ""),
+        (
+            "base_url_override = \"deployment\"",
+            "base_url_override = \"required\"",
+        ),
+    ])
+}
+
+#[test]
+fn a_spec_that_requires_the_deployment_base_url_declares_none_and_the_others_must() {
+    let required = valid(&required_text());
+    assert!(required.spec().endpoint.base_url.is_none());
+    assert!(
+        !required
+            .spec()
+            .canonical_toml()
+            .unwrap()
+            .contains("base_url =")
+    );
+    rejects(
+        &edited(&[(
+            "base_url_override = \"deployment\"",
+            "base_url_override = \"required\"",
+        )]),
+        SpecError::RequiredBaseUrlPinned,
+    );
+    rejects(
+        &edited(&[("base_url = \"https://api.acme.test/v1\"\n", "")]),
+        SpecError::MissingBaseUrl,
+    );
+    let never = edited(&[
+        ("base_url = \"https://api.acme.test/v1\"\n", ""),
+        ("base_url_override = \"deployment\"\n", ""),
+    ]);
+    rejects(&never, SpecError::MissingBaseUrl);
+    assert!(
+        valid(BASE)
+            .spec()
+            .canonical_toml()
+            .unwrap()
+            .contains("base_url =")
+    );
+}
+
+#[test]
+fn a_deployment_of_a_required_spec_must_supply_its_base_url() {
+    let supplied = Url::parse("https://llm.example.test/v1").unwrap();
+    let required = valid(&required_text());
+    assert_eq!(required.deployment_base_url(None), Err(BaseUrlMissing));
+    assert_eq!(
+        required.deployment_base_url(Some(&supplied)),
+        Ok(supplied.clone())
+    );
+    assert_eq!(required.base_url(&supplied), Ok(&supplied));
+    let pinned = valid(BASE);
+    assert_eq!(
+        pinned.deployment_base_url(None).unwrap().as_str(),
+        "https://api.acme.test/v1"
+    );
+    assert_eq!(pinned.deployment_base_url(Some(&supplied)), Ok(supplied));
 }
