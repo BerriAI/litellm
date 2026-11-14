@@ -23,6 +23,8 @@ CREATE TABLE teams (
   ptu_share numeric CHECK (ptu_share > 0 AND ptu_share <= 1),
   store_policy jsonb,   -- P4：NULL 等于 honor 加 30 天（§8.15）
   logging_policy jsonb,   -- P8（§8.19.8）
+  allow_request_modification boolean NOT NULL DEFAULT false,   -- P8 H-T39-2：false = 请求体不得带 guardrails 等字段（fail closed）
+  disable_global_guardrails boolean NOT NULL DEFAULT false, opted_out_global_guardrails uuid[] NOT NULL DEFAULT '{}',   -- P8 H-T39-2：默认不退出任何全局 guardrail
   managed_by_provider_id uuid, scim_detached_at timestamptz,   -- P6；外键在身份块（identity_providers 晚于本表创建）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
@@ -123,6 +125,7 @@ CREATE TABLE api_keys (
   allowed_cidrs cidr[], allowed_routes text[],   -- P6 D44
   allowed_passthrough_routes text[], denied_passthrough_routes text[],   -- P4 passthrough_route_acl（Task 24）
   logging_policy jsonb,   -- P8（§8.19.8）
+  disable_global_guardrails boolean NOT NULL DEFAULT false,   -- P8 H-T39-2
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   CHECK ((state = 'blocked') = (cardinality(block_reasons) > 0)),
@@ -553,6 +556,7 @@ CREATE TABLE guardrail_configs (
   weight integer NOT NULL DEFAULT 1, run_in_parallel boolean NOT NULL DEFAULT false, scan_raw_request boolean NOT NULL DEFAULT false,
   stream_policy text, on_unreachable text, on_error text, timeout_ms integer CHECK (timeout_ms > 0),
   num_retries integer CHECK (num_retries >= 0), price_override jsonb, in_spend boolean NOT NULL DEFAULT false,
+  logging_only boolean NOT NULL DEFAULT false,   -- P8 Task 43：true = 只在事后由 logging_only 消费者检查，永不阻断请求
   owner_org uuid REFERENCES organizations (id), submitted_by_team uuid REFERENCES teams (id),
   status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','pending_review','rejected')),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
@@ -567,6 +571,8 @@ CREATE TABLE guardrail_results (
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(), request_id uuid NOT NULL, guardrail_id uuid NOT NULL, mode text NOT NULL,
   status text NOT NULL CHECK (status IN ('success','flagged','intervened','failed_open','failed_closed','not_run')),
   duration_ms integer NOT NULL CHECK (duration_ms >= 0), cost numeric NOT NULL DEFAULT 0 CHECK (cost >= 0),
+  units jsonb NOT NULL DEFAULT '{}',   -- 厂商计费的单元数，键为单元名
+  sources text[] NOT NULL DEFAULT '{}' CHECK (sources <@ ARRAY['default_on','enforced','org','team','project','key','model_group','deployment','request','policy']::text[]),   -- 该成员被挂载的来源（H-T39b-1），不进 UsageEvent
   org_id uuid NOT NULL, team_id uuid,
   PRIMARY KEY (created_at, request_id, guardrail_id, mode)
 ) PARTITION BY RANGE (created_at);
