@@ -23,7 +23,7 @@ use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::config::{invalid, parse};
+use litellm_infra_guardrails_core::config::{invalid, parse};
 
 const CATEGORY: &str = "tool_permission";
 const MAX_RULES: usize = 256;

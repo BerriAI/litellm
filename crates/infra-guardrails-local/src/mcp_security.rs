@@ -25,7 +25,7 @@ use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
 use url::Url;
 
-use crate::config::{invalid, parse};
+use litellm_infra_guardrails_core::config::{invalid, parse};
 
 const CATEGORY: &str = "mcp_security";
 const MAX_SERVERS: usize = 1024;
