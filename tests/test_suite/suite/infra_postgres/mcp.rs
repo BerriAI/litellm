@@ -619,7 +619,7 @@ async fn row_dek_is_wrapped_by_org_dek_and_kek_rotation_leaves_rows_untouched() 
 }
 
 #[tokio::test]
-async fn deleting_org_shreds_org_dek_and_user_credentials_become_unreadable() {
+async fn deleting_org_shreds_org_dek_and_purges_user_credentials() {
     bounded(async {
         let e = env("mcp_cred_org_delete").await;
         let (doomed, kept) = (e.org("doomed").await, e.org("kept").await);
@@ -656,9 +656,9 @@ async fn deleting_org_shreds_org_dek_and_user_credentials_become_unreadable() {
             &e.pools,
             sealer(&e.pools, ring(&[(&k1(), &e.material1)]), &k1()).await,
         );
-        assert_eq!(
-            fresh.get(user, server, API_KEY).await.unwrap_err(),
-            UserCredentialError::Unreadable
+        assert!(
+            fresh.get(user, server, API_KEY).await.unwrap().is_none(),
+            "the credentials of a deleted organization are purged with it"
         );
         assert_eq!(
             fresh.get(other, server, API_KEY).await.unwrap().unwrap().secret.expose(),
