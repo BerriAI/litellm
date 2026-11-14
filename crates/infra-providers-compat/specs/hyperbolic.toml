@@ -1,0 +1,61 @@
+# Hyperbolic (plan P5 Task 28, batch C5). Evidence: https://hyperbolic.ai/docs/inference/overview.md and https://hyperbolic.ai/docs/inference/text-apis.md (checked 2026-11-14, doc, not recorded).
+# The documented base is https://api.hyperbolic.ai/inference/v1, the reference gateway's api.hyperbolic.xyz/v1 is the previous API (the docs say base completion models of the previous API are gone), so text completion is not declared and a text completion request is bridged to chat.
+# Only the documented chat parameters are declared. tool_choice is documented with the single value auto, which the table cannot restrict, so it is not declared. n, seed and the penalties are not documented.
+schema_version = 1
+id = "hyperbolic"
+display_name = "Hyperbolic"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.hyperbolic.ai/inference/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+# The streaming section says include_usage puts the usage object in the final chunk.
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "stop", "stream", "stream_options", "tools", "response_format",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

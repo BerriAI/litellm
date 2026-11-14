@@ -1,8 +1,9 @@
-# Inception (plan P5 Task 25, batch C2). Evidence: reference litellm/llms/openai_like/providers.json and litellm/llms/inception (pre-rewrite gateway), no vendor documentation was checked.
-# Parameter table is the reference one, its four Inception own parameters (diffusing, realtime, reasoning_summary, reasoning_summary_wait) are declared as extra boolean parameters, the types are not from vendor documentation (E-P5E-1). text-completion-inception is a later variant task.
+# Inception (plan P5 Task 25, batch C2, FIM added by Task 28). The FIM page https://docs.inceptionlabs.ai/get-started/models (checked 2026-11-14, doc, not recorded) documents POST /v1/fim/completions with model, prompt, suffix and max_tokens, no streaming or other parameters. The Mercury API stays available through 2026-12-28 and then ends (same site). The chat part: reference litellm/llms/openai_like/providers.json and litellm/llms/inception (pre-rewrite gateway), no vendor documentation was checked.
+# Parameter table is the reference one, its four Inception own parameters (diffusing, realtime, reasoning_summary, reasoning_summary_wait) are declared as extra boolean parameters, the types are not from vendor documentation (E-P5E-1). The alias text-completion-inception names the FIM text completion of this spec.
 schema_version = 1
 id = "inception"
 display_name = "Inception"
+aliases = ["text-completion-inception"]
 family = "compat_config"
 trust = "builtin"
 
@@ -12,6 +13,7 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+text_completion = "/fim/completions"
 models = "/models"
 
 [auth]
@@ -23,6 +25,13 @@ format = "Bearer {key}"
 [protocols.chat]
 stream = true
 stream_usage = "none"
+
+# Streaming and streamed usage are not documented for FIM: not declared.
+[protocols.text_completion]
+
+[params.text_completion]
+output_cap = "max_tokens"
+supported = ["max_tokens", "suffix"]
 
 [params.chat]
 output_cap = "max_tokens"

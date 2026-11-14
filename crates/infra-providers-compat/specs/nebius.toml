@@ -1,0 +1,81 @@
+# Nebius Token Factory (plan P5 Task 28, batch C5). Evidence: https://docs.tokenfactory.nebius.com/api-reference/inference/create-chat-completion.md, create-completion.md and create-embeddings.md (checked 2026-11-14, doc, not recorded) for the base URL, the paths, Bearer auth, the parameter tables and the usage fields. The reference's max_completion_tokens to max_tokens rename is kept.
+# The pages list no seed and no best_of, so neither is declared. Both text completion and chat take stream_options.include_usage. The embeddings page states no maximum input count, so no max_batch is declared.
+schema_version = 1
+id = "nebius"
+display_name = "Nebius Token Factory"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.tokenfactory.nebius.com/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+text_completion = "/completions"
+embeddings = "/embeddings"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[protocols.text_completion]
+stream = true
+stream_usage = "stream_options"
+
+[protocols.embeddings]
+dimensions = true
+encoding_formats = ["float", "base64"]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "response_format", "user", "logprobs", "top_logprobs", "logit_bias", "presence_penalty",
+  "frequency_penalty", "reasoning_effort", "service_tier",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.text_completion]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "logprobs", "echo", "user",
+  "presence_penalty", "frequency_penalty", "logit_bias",
+]
+
+[params.embeddings]
+supported = ["encoding_format", "dimensions", "user"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

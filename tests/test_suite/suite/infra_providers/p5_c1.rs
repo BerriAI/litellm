@@ -6,11 +6,16 @@ use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::Usage;
 use litellm_infra_providers_compat::BUILTIN_SPECS;
-use litellm_infra_providers_compat::spec::{ProviderSpec, ServerTools, SpecProtocol};
-use litellm_ports::provider::{
-    ChatProvider, CostBoundProvider, FrozenBody, MessagesProvider, Outcome, ResponsesProvider,
+use litellm_infra_providers_compat::quirks::builtin_registry;
+use litellm_infra_providers_compat::spec::{
+    KnownIds, ProviderSpec, ServerTools, SpecError, SpecProtocol,
 };
-use litellm_protocol::{chat, messages, responses};
+use litellm_infra_providers_compat::validate::validate;
+use litellm_ports::provider::{
+    ChatProvider, CompletionProvider, CostBoundProvider, EmbeddingsProvider, FrozenBody,
+    MessagesProvider, Outcome, ResolvedCredentials, ResponsesProvider, UpstreamError,
+};
+use litellm_protocol::{chat, completions, embeddings, messages, responses};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
@@ -85,6 +90,7 @@ fn batch_ids() -> impl Iterator<Item = &'static str> {
         .chain(C3)
         .chain(C4_CHAT_RESPONSES_MESSAGES)
         .chain(C4_CHAT_RESPONSES)
+        .chain(C5)
 }
 
 fn chat_path(id: &str) -> String {
@@ -602,4 +608,266 @@ async fn cache_control_reaches_the_upstream_only_where_the_spec_preserves_it() {
         );
         assert!(part.to_string().contains("ab"), "{id}");
     }
+}
+
+const C5: [&str; 8] = [
+    "featherless_ai",
+    "hyperbolic",
+    "lambda_ai",
+    "llamafile",
+    "meta_llama",
+    "nano-gpt",
+    "nebius",
+    "wandb",
+];
+
+#[test]
+fn nano_gpt_and_nanogpt_share_one_spec_with_an_alias() {
+    assert!(BUILTIN_SPECS.iter().all(|(id, _)| *id != "nanogpt"));
+    assert!(
+        ProviderSpec::from_toml(spec_text("nano-gpt"))
+            .unwrap()
+            .aliases
+            .contains("nanogpt")
+    );
+}
+
+#[tokio::test]
+async fn c5_specs_refuse_what_the_vendor_pages_do_not_document_and_forward_what_they_do() {
+    let tool = json!({"tools": [{"type": "function", "function": {"name": "f"}}]});
+    for (id, extra) in [
+        ("featherless_ai", tool.clone()),
+        ("featherless_ai", json!({"n": 2})),
+        ("hyperbolic", json!({"tool_choice": "none"})),
+        ("hyperbolic", json!({"seed": 1})),
+        (
+            "meta_llama",
+            json!({"response_format": {"type": "json_object"}}),
+        ),
+        ("nebius", json!({"seed": 1})),
+        ("wandb", json!({"reasoning_effort": "low"})),
+    ] {
+        let (result, server) = send(id, extra.clone()).await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{id} {extra}"
+        );
+        assert!(server.requests().is_empty(), "{id} {extra}");
+    }
+    for (id, extra, field) in [
+        ("hyperbolic", tool, "tools"),
+        ("featherless_ai", json!({"seed": 1}), "seed"),
+        ("nebius", json!({"n": 2}), "n"),
+        (
+            "nebius",
+            json!({"reasoning_effort": "low"}),
+            "reasoning_effort",
+        ),
+    ] {
+        let (result, server) = send(id, extra.clone()).await;
+        result.unwrap();
+        assert_eq!(
+            server.requests()[0].json()[field],
+            extra[field],
+            "{id} {field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn v0_accepts_no_output_cap_and_a_hard_budget_refuses_it() {
+    for extra in [
+        json!({"max_tokens": 7}),
+        json!({"max_completion_tokens": 7}),
+        json!({"temperature": 0.5}),
+    ] {
+        let (result, server) = send("v0", extra.clone()).await;
+        assert_eq!(
+            result.unwrap_err().class,
+            UpstreamErrorClass::BadRequest,
+            "{extra}"
+        );
+        assert!(server.requests().is_empty(), "{extra}");
+    }
+    let (result, server) = send("v0", json!({"stream": false})).await;
+    result.unwrap();
+    assert!(server.requests()[0].json().get("max_tokens").is_none());
+    let target = Target::new("v0", "http://127.0.0.1:1/v1", "upstream-model");
+    let bound = adapter(spec_text("v0")).bound(
+        &target.view(),
+        &frozen(FrozenBody::Chat(request(json!({})))),
+        &price(),
+    );
+    assert!(bound.is_err());
+}
+
+async fn send_with(
+    id: &str,
+    credentials: ResolvedCredentials,
+) -> (Result<(), UpstreamError>, RecordingServer) {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(completion());
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new(id, &base, "upstream-model");
+    let view = target.view();
+    let span = tracing::Span::none();
+    let result = adapter(spec_text(id))
+        .chat(call(request(json!({})), &view, &credentials, &span))
+        .await
+        .map(|_| ());
+    (result, server)
+}
+
+#[tokio::test]
+async fn llamafile_runs_without_a_key_where_every_other_c5_spec_refuses_the_call() {
+    let (result, server) = send_with("llamafile", ResolvedCredentials::None).await;
+    result.unwrap();
+    assert!(server.requests()[0].header("authorization").is_none());
+    for id in C5.into_iter().filter(|id| *id != "llamafile") {
+        let (result, server) = send_with(id, ResolvedCredentials::None).await;
+        assert_eq!(result.unwrap_err().class, UpstreamErrorClass::Auth, "{id}");
+        assert!(server.requests().is_empty(), "{id}");
+    }
+    let (result, server) = send("llamafile", json!({})).await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+}
+
+#[test]
+fn only_the_builtin_llamafile_spec_may_reach_a_private_network() {
+    let text = spec_text("llamafile");
+    let validated = |text: &str| {
+        validate(
+            ProviderSpec::from_toml(text).unwrap(),
+            &KnownIds::default(),
+            &["o200k_base"],
+            builtin_registry(),
+        )
+    };
+    assert!(validated(text).is_ok());
+    for changed in [
+        text.replace("trust = \"builtin\"", "trust = \"unverified\""),
+        text.replace("id = \"llamafile\"", "id = \"acme_local\""),
+    ] {
+        let errors = validated(&changed).err().unwrap();
+        assert!(errors.contains(&SpecError::PrivateNetworkNotAllowed));
+    }
+    for id in C5.into_iter().filter(|id| *id != "llamafile") {
+        let spec = ProviderSpec::from_toml(spec_text(id)).unwrap();
+        assert!(!spec.endpoint.allow_private_network, "{id}");
+    }
+}
+
+fn completions_reply() -> Reply {
+    Reply::json(
+        200,
+        &json!({
+            "id": "c1", "object": "text_completion", "created": 1, "model": "m",
+            "choices": [{"index": 0, "text": "ok", "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        }),
+    )
+}
+
+async fn send_completion(id: &str, extra: Value) -> (Result<(), UpstreamError>, RecordingServer) {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(completions_reply());
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new(id, &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text(id));
+    let creds = adapter
+        .credentials_for(
+            Some(SpecProtocol::TextCompletion),
+            &SecretValue::new(SECRET),
+        )
+        .unwrap();
+    let span = tracing::Span::none();
+    let mut body = json!({"model": "client-name", "prompt": "hi"});
+    if let (Some(target), Value::Object(extra)) = (body.as_object_mut(), extra) {
+        target.extend(extra);
+    }
+    let request: completions::Request = serde_json::from_value(body).unwrap();
+    let result = adapter
+        .complete(call(request, &view, &creds, &span))
+        .await
+        .map(|outcome| assert!(matches!(outcome, Outcome::Complete(..))));
+    (result, server)
+}
+
+#[tokio::test]
+async fn nebius_text_completion_has_its_own_path_and_refuses_best_of() {
+    let (result, server) = send_completion("nebius", json!({"max_tokens": 5, "n": 2})).await;
+    result.unwrap();
+    let sent = server.requests();
+    assert_eq!(sent[0].path, "/v1/completions");
+    let body = sent[0].json();
+    assert_eq!((&body["max_tokens"], &body["n"]), (&json!(5), &json!(2)));
+    assert_eq!(body["model"], "upstream-model");
+    let (result, server) = send_completion("nebius", json!({"best_of": 2})).await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn nebius_embeddings_have_their_own_path_and_forward_dimensions() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({
+            "object": "list", "model": "m",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.5, 0.25]}],
+            "usage": {"prompt_tokens": 2, "total_tokens": 2}
+        }),
+    ));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new("nebius", &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text("nebius"));
+    let creds = adapter
+        .credentials_for(Some(SpecProtocol::Embeddings), &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let request: embeddings::Request = serde_json::from_value(
+        json!({"model": "client-name", "input": "hi", "dimensions": 256, "encoding_format": "float"}),
+    )
+    .unwrap();
+    adapter
+        .embed(call(request, &view, &creds, &span))
+        .await
+        .unwrap();
+    let sent = server.requests();
+    assert_eq!(sent[0].path, "/v1/embeddings");
+    let body = sent[0].json();
+    assert_eq!(
+        (&body["dimensions"], &body["model"]),
+        (&json!(256), &json!("upstream-model"))
+    );
+}
+
+#[tokio::test]
+async fn text_completion_inception_posts_to_the_fim_path_of_the_inception_spec() {
+    assert!(
+        BUILTIN_SPECS
+            .iter()
+            .all(|(id, _)| *id != "text-completion-inception")
+    );
+    let (result, server) =
+        send_completion("inception", json!({"suffix": "end", "max_tokens": 9})).await;
+    result.unwrap();
+    let sent = server.requests();
+    assert_eq!(sent[0].path, "/v1/fim/completions");
+    let body = sent[0].json();
+    assert_eq!(
+        (&body["suffix"], &body["max_tokens"]),
+        (&json!("end"), &json!(9))
+    );
+    let (result, server) = send_completion("inception", json!({"n": 2})).await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
 }

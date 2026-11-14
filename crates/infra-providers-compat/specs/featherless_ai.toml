@@ -1,0 +1,58 @@
+# Featherless AI (plan P5 Task 28, batch C5). Evidence: https://featherless.ai/docs/completions (checked 2026-11-14, doc, not recorded).
+# The documented chat parameters are declared, tools are not documented there and are not declared. The reference tool_choice, n and logit_bias are not on the page and are refused until recorded.
+# Text completion (/v1/completions) is documented as no longer officially supported: not declared, a text completion request is bridged to chat.
+schema_version = 1
+id = "featherless_ai"
+display_name = "Featherless AI"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.featherless.ai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+# The page says the last streamed chunk carries the usage object.
+[protocols.chat]
+stream = true
+stream_usage = "always"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "stop", "stream", "seed", "presence_penalty", "frequency_penalty",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[model_listing]
+kind = "openai_models"

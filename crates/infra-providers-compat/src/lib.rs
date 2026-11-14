@@ -74,6 +74,18 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("tensormesh", include_str!("../specs/tensormesh.toml")),
     ("zerogpu", include_str!("../specs/zerogpu.toml")),
     (
+        "featherless_ai",
+        include_str!("../specs/featherless_ai.toml"),
+    ),
+    ("hyperbolic", include_str!("../specs/hyperbolic.toml")),
+    ("lambda_ai", include_str!("../specs/lambda_ai.toml")),
+    ("llamafile", include_str!("../specs/llamafile.toml")),
+    ("meta_llama", include_str!("../specs/meta_llama.toml")),
+    ("nano-gpt", include_str!("../specs/nano-gpt.toml")),
+    ("nebius", include_str!("../specs/nebius.toml")),
+    ("v0", include_str!("../specs/v0.toml")),
+    ("wandb", include_str!("../specs/wandb.toml")),
+    (
         "openai",
         include_str!("../../infra-providers-openai/specs/openai.toml"),
     ),
