@@ -15,8 +15,8 @@ use litellm_domain::mcp::variable::{McpVariable, Resolved, VarScope, merge};
 use litellm_ports::clock::Clock;
 use litellm_ports::mcp::{
     AssertionRenewer, CredentialInvalidation, CredentialUser, CredentialUsers, IdJagDirectory,
-    LoginCapture, LoginCaptureSink, NewUserCredential, RenewError, SsoAssertion, SsoAssertionStore,
-    StoredSsoAssertion, StoredUserVariables, SubjectToken, TOKEN_TYPE_ID_TOKEN,
+    LoginCapture, LoginCaptureSink, LoginIdpKinds, NewUserCredential, RenewError, SsoAssertion,
+    SsoAssertionStore, StoredSsoAssertion, StoredUserVariables, SubjectToken, TOKEN_TYPE_ID_TOKEN,
     TOKEN_TYPE_REFRESH_TOKEN, TokenLock, UpstreamCredentialStore, UserCredentialError,
     UserCredentialKind, UserOAuth, UserOAuthError, UserVariableStore,
 };
@@ -658,6 +658,8 @@ pub enum SubjectError {
     Unavailable,
     #[error("the server does not authenticate with a token exchange")]
     NotExchange,
+    #[error("the caller logged in through SAML, which issues no refresh token")]
+    SamlLogin,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -673,6 +675,7 @@ pub struct SubjectRequest<'a> {
 pub struct SubjectService<G, S, R, L, D> {
     gate: G,
     assertions: Arc<SsoAssertions<S, R, L, D>>,
+    kinds: Arc<dyn LoginIdpKinds>,
 }
 
 fn is_exchange(auth: &UpstreamAuth) -> bool {
@@ -693,8 +696,13 @@ where
     pub fn new(
         gate: G,
         assertions: Arc<SsoAssertions<S, R, L, D>>,
+        kinds: Arc<dyn LoginIdpKinds>,
     ) -> SubjectService<G, S, R, L, D> {
-        SubjectService { gate, assertions }
+        SubjectService {
+            gate,
+            assertions,
+            kinds,
+        }
     }
 
     /// Servers that do not exchange tokens are never affected by the license.
@@ -731,7 +739,12 @@ where
                     .map(|token| subject_of(token.clone(), TOKEN_TYPE_ID_TOKEN))
                     .ok_or(SubjectError::MissingSubject),
                 SubjectSource::StoredAssertion => self.stored_subject(request, false).await,
-                SubjectSource::RefreshToken => self.stored_subject(request, true).await,
+                SubjectSource::RefreshToken => {
+                    if request.idp.is_some_and(|idp| self.kinds.is_saml(idp)) {
+                        return Err(SubjectError::SamlLogin);
+                    }
+                    self.stored_subject(request, true).await
+                }
             },
             _ => Err(SubjectError::NotExchange),
         }

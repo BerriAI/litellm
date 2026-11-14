@@ -216,6 +216,14 @@ fn subject_issue(row: &McpServerRow, error: SubjectError) -> AccessIssue {
         SubjectError::LicenseRequired => internal(row, "token exchange is not licensed"),
         SubjectError::Unavailable => internal(row, "the subject token is unavailable"),
         SubjectError::NotExchange => internal(row, "the server does not exchange tokens"),
+        SubjectError::SamlLogin => {
+            tracing::warn!(
+                server = %row.id,
+                reason = "the caller logged in through SAML, which issues no refresh token to exchange",
+                "mcp_auth_required"
+            );
+            AccessIssue::AuthRequired
+        }
     }
 }
 

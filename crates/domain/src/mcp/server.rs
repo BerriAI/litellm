@@ -102,6 +102,7 @@ pub struct McpServerDef {
 pub struct ServerWriteContext {
     pub platform_admin: bool,
     pub credential: Option<CredentialFacts>,
+    pub login_idp_saml: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -166,6 +167,7 @@ pub fn validate_server(def: &McpServerDef, ctx: &ServerWriteContext) -> Result<(
             platform_admin: ctx.platform_admin,
             server_owner_org: def.owner_org,
             credential: ctx.credential,
+            login_idp_saml: ctx.login_idp_saml,
         },
     )?;
     Ok(())
