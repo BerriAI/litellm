@@ -139,6 +139,11 @@ impl UsageParser for Anthropic {
     fn stream(&self, _ex: &Exchange<'_>) -> Box<dyn StreamUsage> {
         Box::new(AnthropicStream::default())
     }
+
+    fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
+        request_model(ex).filter(|model| !model.is_empty())
+    }
+
     fn request_limits(&self, ex: &Exchange<'_>) -> Option<RequestLimits> {
         let priced_differently = [
             &b"cache_control"[..],
@@ -385,6 +390,10 @@ impl UsageParser for Openai {
         Handler::Openai
     }
 
+    fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
+        request_model(ex).filter(|model| !model.is_empty())
+    }
+
     fn applies(&self, ex: &Exchange<'_>) -> bool {
         is_post(ex) && openai_route(ex.path).is_some()
     }
@@ -458,6 +467,10 @@ impl StreamUsage for CohereStream {
 impl UsageParser for Cohere {
     fn handler(&self) -> Handler {
         Handler::Cohere
+    }
+
+    fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
+        request_model(ex).filter(|model| !model.is_empty())
     }
 
     fn applies(&self, ex: &Exchange<'_>) -> bool {
@@ -784,6 +797,10 @@ impl UsageParser for Gemini {
         Handler::Gemini
     }
 
+    fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
+        model_in_path(ex.path)
+    }
+
     fn applies(&self, ex: &Exchange<'_>) -> bool {
         google_applies(ex, false)
     }
@@ -802,6 +819,10 @@ pub(super) struct Vertex;
 impl UsageParser for Vertex {
     fn handler(&self) -> Handler {
         Handler::Vertex
+    }
+
+    fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
+        model_in_path(ex.path)
     }
 
     fn applies(&self, ex: &Exchange<'_>) -> bool {

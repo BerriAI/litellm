@@ -8,6 +8,7 @@
 
 mod config;
 mod core;
+mod provider;
 mod usage;
 mod ws;
 
@@ -46,6 +47,7 @@ use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
+pub(crate) use provider::{credential, equip};
 pub(crate) use ws::{WsUpstream, sockets_for};
 
 use super::admission::e2e::Setup;
@@ -185,15 +187,20 @@ impl Drop for Capture {
 /// asked about.
 pub(crate) struct Creds {
     pub(crate) origins: Mutex<Vec<String>>,
+    pub(crate) owners: Mutex<Vec<(Option<OrgId>, CredentialId)>>,
 }
 
 impl PassthroughCredentials for Creds {
     fn resolve<'a>(
         &'a self,
-        _owner: Option<OrgId>,
-        _credential: CredentialId,
+        owner: Option<OrgId>,
+        credential: CredentialId,
         origin: &'a str,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, CredentialRefusal>> {
+        self.owners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((owner, credential));
         self.origins
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -239,7 +246,10 @@ pub(crate) struct Wiring {
 
 pub(crate) fn wire(rig: &Rig, anonymous_per_minute: u64) -> Wiring {
     let repo = Arc::new(PgPassthroughRepo::new(rig.pools()));
-    let table = Arc::new(RouteTable::new(Vec::new(), false));
+    let table = Arc::new(RouteTable::new(
+        litellm_domain::passthrough::provider::routes().unwrap(),
+        false,
+    ));
     let config = PassthroughConfigService::new(
         Arc::clone(&repo) as Arc<dyn PassthroughRepo>,
         Arc::clone(&table),
@@ -248,6 +258,7 @@ pub(crate) fn wire(rig: &Rig, anonymous_per_minute: u64) -> Wiring {
     );
     let creds = Arc::new(Creds {
         origins: Mutex::new(Vec::new()),
+        owners: Mutex::new(Vec::new()),
     });
     let upstream = litellm_infra_http::passthrough::HttpPassthroughUpstream::new(
         HttpClients::with_resolver(

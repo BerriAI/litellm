@@ -105,7 +105,7 @@ pub use stream::{
 
 pub(crate) use interactions::reject_foreign_pointers as reject_interaction_pointers;
 pub(crate) use media_gate::unique_keys;
-pub(crate) use pipeline::{deployment_url, price_version, zero_bound};
+pub(crate) use pipeline::{check_wildcard, deployment_url, price_version, zero_bound};
 pub(crate) use settle::{OwnedPricing, completed, failed, settle_with_retries};
 
 /// Settings of the call pipeline.

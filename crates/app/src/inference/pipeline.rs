@@ -916,7 +916,7 @@ pub(crate) fn price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppErro
 }
 
 /// A wildcard group with `catalog_only` serves a model only when the catalog prices it (§8.4.2.2).
-pub(super) fn check_wildcard(
+pub(crate) fn check_wildcard(
     snapshot: &Snapshot,
     p: &Principal,
     row: &ModelGroupRow,
