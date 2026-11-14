@@ -755,6 +755,10 @@ pub struct ParamTable {
     /// Parameters beyond the request type that the upstream documents (not listed in `supported`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, ExtraParam>,
+    /// The values a parameter may take, as the JSON the client sends: `name` for the whole value,
+    /// `name.member` for a member of an object value. Any other value is refused.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allowed_values: BTreeMap<String, Vec<toml::Value>>,
     #[serde(default)]
     pub model_rules: Vec<ParamRule>,
 }
@@ -1405,6 +1409,26 @@ pub enum SpecError {
     },
     #[error("{protocol} extra parameter `{name}` has a range that does not fit its type")]
     InvalidExtraParamRange {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} allowed_values key `{name}` is not a parameter or a parameter.member path")]
+    InvalidAllowedValuesKey {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} allowed_values `{name}` restricts a parameter the table does not support")]
+    AllowedValuesNotSupported {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} allowed_values `{name}` lists no value")]
+    AllowedValuesEmpty {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} allowed_values `{name}` lists a value the parameter cannot take")]
+    InvalidAllowedValue {
         protocol: SpecProtocol,
         name: String,
     },

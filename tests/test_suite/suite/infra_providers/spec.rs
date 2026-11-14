@@ -1804,3 +1804,46 @@ fn a_deployment_of_a_required_spec_must_supply_its_base_url() {
     );
     assert_eq!(pinned.deployment_base_url(Some(&supplied)), Ok(supplied));
 }
+
+#[test]
+fn allowed_values_name_a_supported_parameter_and_list_values_it_can_take() {
+    let restricted = |body: &str| appended(&format!("[params.chat.allowed_values]\n{body}"));
+    assert!(check(&restricted("n = [1]")).is_ok());
+    assert!(check(&restricted("\"stream_options.include_usage\" = [true]")).is_ok());
+    let chat = SpecProtocol::Chat;
+    rejects(
+        &restricted("logprobs = [true]"),
+        SpecError::AllowedValuesNotSupported {
+            protocol: chat,
+            name: "logprobs".to_owned(),
+        },
+    );
+    rejects(
+        &restricted("n = []"),
+        SpecError::AllowedValuesEmpty {
+            protocol: chat,
+            name: "n".to_owned(),
+        },
+    );
+    rejects(
+        &restricted("n = [\"one\"]"),
+        SpecError::InvalidAllowedValue {
+            protocol: chat,
+            name: "n".to_owned(),
+        },
+    );
+    rejects(
+        &restricted("\"stream_options.include.usage\" = [true]"),
+        SpecError::InvalidAllowedValuesKey {
+            protocol: chat,
+            name: "stream_options.include.usage".to_owned(),
+        },
+    );
+    rejects(
+        &restricted("\"stream_options.\" = [true]"),
+        SpecError::InvalidAllowedValuesKey {
+            protocol: chat,
+            name: "stream_options.".to_owned(),
+        },
+    );
+}

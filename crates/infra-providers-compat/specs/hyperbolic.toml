@@ -1,6 +1,6 @@
-# Hyperbolic (plan P5 Task 28, batch C5). Evidence: https://hyperbolic.ai/docs/inference/overview.md and https://hyperbolic.ai/docs/inference/text-apis.md (checked 2026-11-14, doc, not recorded).
+# Hyperbolic (plan P5 Task 28, batch C5, tool_choice restricted by E-P5E-5). Evidence: https://hyperbolic.ai/docs/inference/overview.md and https://hyperbolic.ai/docs/inference/text-apis.md (checked 2026-11-14, doc, not recorded).
 # The documented base is https://api.hyperbolic.ai/inference/v1, the reference gateway's api.hyperbolic.xyz/v1 is the previous API (the docs say base completion models of the previous API are gone), so text completion is not declared and a text completion request is bridged to chat.
-# Only the documented chat parameters are declared. tool_choice is documented with the single value auto, which the table cannot restrict, so it is not declared. n, seed and the penalties are not documented.
+# Only the documented chat parameters are declared. tool_choice is documented with the single value auto, so only auto is accepted. n, seed and the penalties are not documented.
 schema_version = 1
 id = "hyperbolic"
 display_name = "Hyperbolic"
@@ -28,9 +28,14 @@ stream_usage = "stream_options"
 [params.chat]
 output_cap = "max_tokens"
 supported = [
-  "max_tokens", "temperature", "top_p", "stop", "stream", "stream_options", "tools", "response_format",
+  "max_tokens", "temperature", "top_p", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "response_format",
 ]
 renames = { max_completion_tokens = "max_tokens" }
+
+# The page documents tool_choice with the single value auto (E-P5E-5).
+[params.chat.allowed_values]
+tool_choice = ["auto"]
 
 [usage]
 source = "upstream"

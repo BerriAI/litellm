@@ -1033,3 +1033,117 @@ async fn a_redirect_is_not_followed_so_the_key_stays_with_the_deployment_url() {
     assert_eq!(redirecting.requests().len(), 1);
     assert!(target.requests().is_empty());
 }
+
+async fn send_under(
+    id: &str,
+    extra: Value,
+    policy: litellm_domain::router::policy::UnsupportedPolicy,
+) -> (
+    Result<(), litellm_ports::provider::UpstreamError>,
+    RecordingServer,
+) {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(completion());
+    let base = format!("{}/v1", server.base_url());
+    let params = litellm_domain::router::policy::DeploymentParams {
+        unsupported_params: policy,
+        ..Default::default()
+    };
+    let target = Target::owned(id, &base, "upstream-model", None, params);
+    let view = target.view();
+    let adapter = adapter(spec_text(id));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let result = adapter
+        .chat(call(request(extra), &view, &creds, &span))
+        .await
+        .map(|_| ());
+    (result, server)
+}
+
+#[tokio::test]
+async fn hyperbolic_accepts_tool_choice_auto_only() {
+    let (result, server) = send("hyperbolic", json!({"tool_choice": "auto"})).await;
+    result.unwrap();
+    assert_eq!(server.requests()[0].json()["tool_choice"], "auto");
+    for value in [json!("none"), json!("required")] {
+        let (result, server) = send("hyperbolic", json!({"tool_choice": value})).await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{value}"
+        );
+        assert!(server.requests().is_empty(), "{value}");
+    }
+    let (result, server) = send("hyperbolic", json!({})).await;
+    result.unwrap();
+    assert!(server.requests()[0].json().get("tool_choice").is_none());
+}
+
+#[tokio::test]
+async fn a_value_outside_the_allowed_set_is_refused_whatever_the_unsupported_policy_is() {
+    use litellm_domain::router::policy::UnsupportedPolicy;
+    for policy in [UnsupportedPolicy::Reject, UnsupportedPolicy::Drop] {
+        let (result, server) =
+            send_under("hyperbolic", json!({"tool_choice": "none"}), policy).await;
+        assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+        assert!(server.requests().is_empty());
+    }
+    let (result, server) = send_under(
+        "hyperbolic",
+        json!({"seed": 7, "tool_choice": "auto"}),
+        UnsupportedPolicy::Drop,
+    )
+    .await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert!(body.get("seed").is_none());
+    assert_eq!(body["tool_choice"], "auto");
+    let (result, server) =
+        send_under("hyperbolic", json!({"seed": 7}), UnsupportedPolicy::Reject).await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn meta_llama_accepts_a_response_format_of_type_json_schema_only() {
+    let schema =
+        json!({"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}});
+    let (result, server) = send("meta_llama", json!({"response_format": schema})).await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["response_format"]["type"],
+        "json_schema"
+    );
+    for refused in [json!({"type": "json_object"}), json!({"type": "text"})] {
+        let (result, server) = send("meta_llama", json!({"response_format": refused})).await;
+        assert_eq!(
+            result.unwrap_err().class,
+            UpstreamErrorClass::BadRequest,
+            "{refused}"
+        );
+        assert!(server.requests().is_empty(), "{refused}");
+    }
+    let (result, server) = send("meta_llama", json!({})).await;
+    result.unwrap();
+    assert!(server.requests()[0].json().get("response_format").is_none());
+}
+
+#[tokio::test]
+async fn sarvam_takes_one_completion_and_authenticates_with_its_own_header() {
+    let (result, server) = send("sarvam", json!({"n": 1})).await;
+    result.unwrap();
+    let sent = server.requests();
+    assert_eq!(sent[0].path, "/v1/chat/completions");
+    assert_eq!(sent[0].header("api-subscription-key"), Some(SECRET));
+    assert!(sent[0].header("authorization").is_none());
+    let (result, server) = send("sarvam", json!({"n": 2})).await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
+    let (result, server) = send("sarvam", json!({})).await;
+    result.unwrap();
+    assert!(server.requests()[0].json().get("n").is_none());
+}
