@@ -53,7 +53,11 @@ async fn serve(app: Router) -> SocketAddr {
 /// Each provider route of the legacy gateway with the handler that reads its usage, then a
 /// plain registry route.
 const ENTRY_POINTS: [(&str, &str, Option<Handler>); 6] = [
-    ("/openai/ws", "/openai/ws/v1/realtime", Some(Handler::Openai)),
+    (
+        "/openai/ws",
+        "/openai/ws/v1/realtime",
+        Some(Handler::Openai),
+    ),
     (
         "/openai_passthrough",
         "/openai_passthrough/v1/realtime",
@@ -358,6 +362,46 @@ async fn ws_passthrough_accepts_the_sdk_subprotocol_key_and_never_sends_it_upstr
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(f.ws.connections(), 1);
+        for handshake in f.ws.handshakes() {
+            assert!(
+                !format!("{:?}", handshake.headers).contains(&key),
+                "the key went upstream: {:?}",
+                handshake.headers
+            );
+        }
+        f.site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn ws_passthrough_never_selects_or_forwards_a_key_bearing_subprotocol() {
+    bounded(async {
+        let f = open("pt_ws_key_not_selected", 1000, |_| {}).await;
+        let key = f.site.key().to_owned();
+        let mut req = format!("ws://{}/pt/registry/stream", f.addr)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "sec-websocket-protocol",
+            format!("openai-insecure-api-key.{key}, chat")
+                .parse()
+                .unwrap(),
+        );
+        let (mut socket, response) = tokio_tungstenite::connect_async(req)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            response
+                .headers()
+                .get("sec-websocket-protocol")
+                .map(|value| value.to_str().unwrap()),
+            Some("chat"),
+            "the key-bearing token is offered first and still never selected"
+        );
+        assert!(!format!("{response:?}").contains(&key));
+        socket.close(None).await.ok();
         for handshake in f.ws.handshakes() {
             assert!(
                 !format!("{:?}", handshake.headers).contains(&key),
