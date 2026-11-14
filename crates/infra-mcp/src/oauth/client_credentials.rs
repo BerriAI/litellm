@@ -69,6 +69,7 @@ impl<'a> Params<'a> {
                 audience,
                 resource,
                 token_endpoint_auth,
+                ..
             } => Ok(Params {
                 token_url,
                 scopes,

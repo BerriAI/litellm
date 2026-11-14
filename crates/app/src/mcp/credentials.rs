@@ -660,6 +660,8 @@ pub enum SubjectError {
     NotExchange,
     #[error("the caller logged in through SAML, which issues no refresh token")]
     SamlLogin,
+    #[error("the caller has no login identity provider, so no stored assertion can be used")]
+    NoLoginProvider,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -755,7 +757,7 @@ where
         request: &SubjectRequest<'_>,
         refresh: bool,
     ) -> Result<SubjectToken, SubjectError> {
-        let idp = request.idp.ok_or(SubjectError::MissingSubject)?;
+        let idp = request.idp.ok_or(SubjectError::NoLoginProvider)?;
         let assertion =
             self.assertions
                 .get(request.user, idp)

@@ -1367,6 +1367,9 @@ struct SecretsSnapshot {
     configured: McpServerId,
     plain: McpServerId,
     malformed: McpServerId,
+    referenced: McpServerId,
+    user_reference: McpServerId,
+    bad_reference: McpServerId,
     credential: CredentialId,
 }
 
@@ -1376,6 +1379,9 @@ impl SecretsSnapshot {
         let configured = env.server(None, "configured").await;
         let plain = env.server(None, "plain").await;
         let malformed = env.server(None, "malformed").await;
+        let referenced = env.server(None, "referenced").await;
+        let user_reference = env.server(None, "user_reference").await;
+        let bad_reference = env.server(None, "bad_reference").await;
         let credential = CredentialId::new(Ulid::new());
         sqlx::query!(
             "INSERT INTO credentials (id, name, credential_kind, ciphertext, wrapped_dek, kek_id)
@@ -1406,6 +1412,29 @@ impl SecretsSnapshot {
         .execute(&env.pool)
         .await
         .unwrap();
+        for (server, declared) in [
+            (
+                referenced,
+                serde_json::json!([{"name": "KEY", "scope": "global", "secret": true, "reference": "secret://env/MCP_KEY"}]),
+            ),
+            (
+                user_reference,
+                serde_json::json!([{"name": "KEY", "scope": "user", "secret": true, "reference": "secret://env/MCP_KEY"}]),
+            ),
+            (
+                bad_reference,
+                serde_json::json!([{"name": "KEY", "scope": "global", "secret": true, "reference": "not-a-reference"}]),
+            ),
+        ] {
+            sqlx::query!(
+                "UPDATE mcp_servers SET variables = $2::jsonb WHERE id = $1",
+                to_uuid(server.ulid()),
+                declared
+            )
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        }
         let snapshot = env.source.load_full().await.unwrap();
         SecretsSnapshot {
             env,
@@ -1413,6 +1442,9 @@ impl SecretsSnapshot {
             configured,
             plain,
             malformed,
+            referenced,
+            user_reference,
+            bad_reference,
             credential,
         }
     }
@@ -1597,6 +1629,27 @@ async fn tool_id_is_the_first_recorded_identity_of_the_tool_on_its_own_server() 
         assert_eq!(e.repo.tool_id(two, "echo").await.unwrap(), None);
         assert_eq!(e.repo.tool_id(one, "missing").await.unwrap(), None);
         e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn snapshot_carries_a_global_variable_reference_and_isolates_the_servers_that_misuse_it() {
+    bounded(async {
+        let s = SecretsSnapshot::load("mcp_server_variable_reference").await;
+        let reference = s.row(s.referenced).unwrap().variables[0].reference.clone();
+        assert_eq!(
+            reference.map(|r| r.to_string()),
+            Some("secret://env/MCP_KEY".to_owned())
+        );
+        assert!(s.row(s.configured).unwrap().variables.iter().all(|v| v.reference.is_none()));
+        assert!(
+            s.row(s.user_reference).is_none(),
+            "a user variable takes its value from the user, never from a reference"
+        );
+        assert!(s.row(s.bad_reference).is_none(), "a reference that does not parse");
+        assert!(s.row(s.plain).is_some());
+        s.env.close().await;
     })
     .await;
 }

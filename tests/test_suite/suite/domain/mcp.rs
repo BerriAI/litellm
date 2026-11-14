@@ -486,6 +486,7 @@ fn every_variant() -> Vec<UpstreamAuth> {
             audience: None,
             resource: None,
             token_endpoint_auth: ClientAuthMethod::ClientSecretBasic,
+            client_id: None,
         },
         UpstreamAuth::Oauth2AuthorizationCode {
             discovery: DiscoveryMode::PerServer,
@@ -647,6 +648,7 @@ fn credential_binding_rules_follow_the_variant() {
         audience: None,
         resource: None,
         token_endpoint_auth: method,
+        client_id: None,
     };
     assert_eq!(
         validate_auth(
@@ -1634,4 +1636,80 @@ fn a_whole_server_write_carries_the_saml_login_rule() {
         Err(ServerInvalid::Auth(AuthInvalid::RefreshTokenWithSamlLogin))
     );
     assert_eq!(validate_server(&def, &ctx()), Ok(()));
+}
+
+fn client_credentials_auth(method: ClientAuthMethod, client_id: Option<&str>) -> UpstreamAuth {
+    UpstreamAuth::Oauth2ClientCredentials {
+        token_url: Url::parse("https://idp.example.test/token").unwrap(),
+        scopes: Vec::new(),
+        audience: None,
+        resource: None,
+        token_endpoint_auth: method,
+        client_id: client_id.map(str::to_owned),
+    }
+}
+
+#[test]
+fn a_client_id_in_the_auth_parameters_is_for_private_key_jwt_and_none_only() {
+    let key = auth_ctx(None, facts(CredentialKind::OauthPrivateKey, None));
+    let secret = auth_ctx(None, facts(CredentialKind::OauthClientCredentials, None));
+    assert_eq!(
+        validate_auth(
+            &client_credentials_auth(ClientAuthMethod::PrivateKeyJwt, Some("c")),
+            &key
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_auth(
+            &client_credentials_auth(ClientAuthMethod::None, Some("c")),
+            &auth_ctx(None, None)
+        ),
+        Ok(())
+    );
+    for method in [
+        ClientAuthMethod::ClientSecretBasic,
+        ClientAuthMethod::ClientSecretPost,
+    ] {
+        assert_eq!(
+            validate_auth(&client_credentials_auth(method, Some("c")), &secret),
+            Err(AuthInvalid::ClientIdNotAllowed),
+            "{method:?}"
+        );
+        assert_eq!(
+            validate_auth(&client_credentials_auth(method, None), &secret),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        validate_auth(
+            &client_credentials_auth(ClientAuthMethod::PrivateKeyJwt, Some("")),
+            &key
+        ),
+        Err(AuthInvalid::Empty("client_id"))
+    );
+}
+
+#[test]
+fn the_client_id_is_optional_in_the_stored_parameters_and_never_written_when_absent() {
+    let stored = json!({
+        "kind": "oauth2_client_credentials",
+        "token_url": "https://idp.example.test/token",
+        "scopes": [],
+        "audience": null,
+        "resource": null,
+        "token_endpoint_auth": "private_key_jwt"
+    });
+    let parsed = UpstreamAuth::from_json(&stored).unwrap();
+    assert_eq!(
+        parsed,
+        client_credentials_auth(ClientAuthMethod::PrivateKeyJwt, None)
+    );
+    assert_eq!(
+        serde_json::to_value(&parsed).unwrap().get("client_id"),
+        None
+    );
+    let with_id = client_credentials_auth(ClientAuthMethod::PrivateKeyJwt, Some("c"));
+    let round = UpstreamAuth::from_json(&serde_json::to_value(&with_id).unwrap()).unwrap();
+    assert_eq!(round, with_id);
 }

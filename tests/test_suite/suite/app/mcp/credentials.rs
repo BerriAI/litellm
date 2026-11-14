@@ -330,6 +330,7 @@ fn var(name: &str, scope: VarScope) -> McpVariable {
         scope,
         secret: true,
         description: None,
+        reference: None,
     }
 }
 
@@ -1200,7 +1201,7 @@ mod sso {
         let idjag_stored = server(idjag_auth(SubjectSource::StoredAssertion));
         assert_eq!(
             service.subject(&req(env.user.id, &idjag_stored, None, None)).await.unwrap_err(),
-            SubjectError::MissingSubject,
+            SubjectError::NoLoginProvider,
             "no identity provider, no stored assertion to look for"
         );
         env.keep("login", None, Duration::from_secs(600)).await;
