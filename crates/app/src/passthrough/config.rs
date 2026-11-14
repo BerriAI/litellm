@@ -172,6 +172,7 @@ impl PassthroughTarget {
             allowed_headers: check_headers(&d.allowed_headers)?,
             provider_headers: ProviderHeaderDecl::default(),
             deployment: None,
+            group: None,
             response_id_fields: Vec::new(),
         })
     }

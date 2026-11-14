@@ -6,9 +6,12 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use litellm_domain::ids::OrgId;
+use litellm_domain::passthrough::provider::handler_of_prefix;
 use litellm_domain::passthrough::route::{
-    HttpMethod, PassthroughRoute, Resolution, RouteWarning, resolve, warnings, with_registry,
+    HttpMethod, PassthroughRoute, Resolution, RouteWarning, builtin_winner, resolve, warnings,
+    with_registry,
 };
+use litellm_domain::passthrough::usage::Handler;
 
 use super::PassthroughTarget;
 
@@ -127,6 +130,16 @@ impl RouteTable {
             state.org_only.resolve(method, path, false),
             Hit::Endpoint(_)
         )
+    }
+
+    /// The provider whose built-in wildcard route is the most specific built-in route of
+    /// `method` `path`. A path the gateway serves itself is not one.
+    pub fn provider(&self, method: HttpMethod, path: &str) -> Option<Handler> {
+        let winner = builtin_winner(&self.builtin, method, path)?;
+        winner
+            .include_subpath
+            .then(|| handler_of_prefix(&winner.path))
+            .flatten()
     }
 
     pub fn lookup(&self, method: HttpMethod, path: &str, audience: Audience) -> Hit {

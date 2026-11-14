@@ -53,7 +53,7 @@ async fn serve(app: Router) -> SocketAddr {
 /// Each provider route of the legacy gateway with the handler that reads its usage, then a
 /// plain registry route.
 const ENTRY_POINTS: [(&str, &str, Option<Handler>); 6] = [
-    ("/openai", "/openai/v1/realtime", Some(Handler::Openai)),
+    ("/openai/ws", "/openai/ws/v1/realtime", Some(Handler::Openai)),
     (
         "/openai_passthrough",
         "/openai_passthrough/v1/realtime",

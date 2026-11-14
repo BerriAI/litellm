@@ -64,6 +64,7 @@ use litellm_domain::cost::price::{Adjustments, Price, Prices, When};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::InstanceId;
 use litellm_domain::money::UnitPrice;
+use litellm_domain::passthrough::provider;
 use litellm_domain::passthrough::route::{HttpMethod, PassthroughRoute, RouteError};
 use litellm_domain::router::Timeouts;
 use litellm_domain::usage::StorageKind;
@@ -298,12 +299,13 @@ fn builtin_routes() -> Result<Vec<PassthroughRoute>, RouteError> {
         "/health/backlog",
         "/health/drain",
     ];
-    PREFIXES
+    let fixed: Vec<PassthroughRoute> = PREFIXES
         .into_iter()
         .flat_map(|prefix| COLLECTIONS.map(|path| format!("{prefix}{path}")))
         .chain(FIXED.map(str::to_owned))
         .map(|path| PassthroughRoute::builtin(&path, &HttpMethod::DEFAULT, false))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok(fixed.into_iter().chain(provider::routes()?).collect())
 }
 
 /// What the surface of the families is assembled from.

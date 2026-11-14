@@ -290,6 +290,11 @@ pub trait UsageParser: Send + Sync {
         None
     }
 
+    /// The model the request names, `None` when the route has none or the request is not readable.
+    fn request_model(&self, _ex: &Exchange<'_>) -> Option<String> {
+        None
+    }
+
     /// Whether a request is the creation of a provider batch: a POST to the batch collection
     /// itself. Known before the response, so the batch can be admitted before it is sent.
     fn batch_request(&self, _method: HttpMethod, _path: &str) -> bool {
