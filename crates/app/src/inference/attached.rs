@@ -16,6 +16,7 @@ use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::guardrails::block::GuardrailBlocked;
 use litellm_domain::guardrails::failure::GuardrailUnavailable;
 use litellm_domain::ids::{ModelGroupId, RequestId};
+use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{OperationKey, SettleItem};
@@ -32,6 +33,7 @@ use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::guardrails::binder::BoundGuardrails;
 use crate::identity::api_auth::ApiAuthentication;
+use crate::plugins::SettlementLog;
 
 /// When an attached operation runs relative to the main call: `Pre` before the upstream call is
 /// made (and before the cache is read), `During` beside it, `Post` after its response.
@@ -230,6 +232,8 @@ pub struct AttachedCall<'a> {
     /// The catalog and price version the call is priced by.
     pub snapshot: &'a Snapshot,
     pub price: PriceVersion,
+    /// The output token cap the call is admitted with.
+    pub max_output: u64,
 }
 
 /// The catalog entry an attached call is priced by.
@@ -307,6 +311,17 @@ pub trait AttachedRuntime: Send + Sync {
         call: &'a AttachedCall<'a>,
         item: &'a AttachedItem,
     ) -> BoxFuture<'a, AttachedRun>;
+
+    /// How a `During` or `Post` operation ended, from what the plugins of the call stated about
+    /// their hooks. An operation no plugin stated anything for was never invoked.
+    fn settle(
+        &self,
+        _call: &AttachedCall<'_>,
+        item: &AttachedItem,
+        _log: &SettlementLog,
+    ) -> AttachedRun {
+        AttachedRun::not_invoked(item.resource)
+    }
 }
 
 /// The runtime of a gateway with no attached operations.
@@ -337,7 +352,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         group: ModelGroupId,
         request: &Value,
         guardrails: &BoundGuardrails,
-        (snapshot, price): (&Snapshot, PriceVersion),
+        (snapshot, price, max_output): (&Snapshot, PriceVersion, u64),
     ) -> Result<AttachedPlan, AppError> {
         let call = AttachedCall {
             principal,
@@ -346,6 +361,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             guardrails,
             snapshot,
             price,
+            max_output,
         };
         self.svc.attached.plan(&call).await
     }
@@ -404,6 +420,65 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }
         }
         Ok(())
+    }
+
+    /// What the call costs the caller: the main call's `main` plus every billable attached
+    /// operation whose settlement is recorded (`x-litellm-response-cost`, §8.20.5).
+    pub(super) fn total_cost(
+        &self,
+        f: &Frozen<E>,
+        ticket: &Ticket,
+        (main, attempt): (Option<Money>, u16),
+    ) -> Option<Money> {
+        f.attached
+            .items()
+            .iter()
+            .filter(|item| item.charge == ChargePolicy::Billable)
+            .try_fold(main?, |sum, item| {
+                let at = if item.phase == Phase::Pre { 0 } else { attempt };
+                let key = key_of(f.request_id, at, item.slot);
+                ticket
+                    .recorded_cost(&key)
+                    .map_or(Some(sum), |cost| sum.checked_add(cost).ok())
+            })
+    }
+
+    /// Records how the `During` and `Post` operations of `attempt` ended, from what the plugins of
+    /// the call stated about their hooks. It replaces the not invoked record
+    /// [`CallPipeline::dispatch_attempt`] made, so the operations settle with what the checks cost.
+    pub(super) fn record_plugin_settlements(
+        &self,
+        f: &Frozen<E>,
+        ticket: &mut Ticket,
+        attempt: u16,
+    ) {
+        let call = AttachedCall {
+            principal: &f.principal,
+            group: f.requested.group,
+            request: &f.body,
+            guardrails: &f.guardrails,
+            snapshot: &f.snapshot,
+            price: f.price,
+            max_output: f.max_output,
+        };
+        for item in f
+            .attached
+            .items()
+            .iter()
+            .filter(|item| item.phase != Phase::Pre)
+        {
+            let key = key_of(f.request_id, attempt, item.slot);
+            if !ticket.is_dispatched(&key) {
+                continue;
+            }
+            let run = self.svc.attached.settle(&call, item, f.chain.settlements());
+            match self.attached_item(f, ticket, key, item, run) {
+                Ok(settle) => ticket.record(settle),
+                Err(error) => {
+                    tracing::error!(event = "attached_settlement_unbuilt", slot = key.slot.0, %error);
+                }
+            }
+        }
     }
 
     /// The settlement of the attached operation in `key` by how it `run`.
@@ -480,6 +555,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 guardrails: &f.guardrails,
                 snapshot: &f.snapshot,
                 price: f.price,
+                max_output: f.max_output,
             };
             let mut run = svc.attached.run(&call, item).await;
             let rewrite = run.rewrite.take();

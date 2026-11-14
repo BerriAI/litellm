@@ -36,6 +36,7 @@ use litellm_ports::egress::{
 use litellm_ports::guardrail::{
     GuardrailCx, GuardrailDriver, Metering, ModelCaller, ResolvedGuardrail, UnitMeter,
 };
+use litellm_ports::plugin::VendorCall;
 use litellm_ports::telemetry::ServiceMetrics;
 use tokio::time::Instant;
 use url::Url;
@@ -79,6 +80,7 @@ pub struct GuardrailResult {
     pub detection: Option<Detection>,
     /// The units the driver reported the vendor billed for the check.
     pub units: BTreeMap<GuardrailUnitName, u64>,
+    pub vendor: VendorCall,
 }
 
 /// A fail-closed refusal: 503 `guardrail_unavailable`, with the breaker's remaining open time
@@ -132,6 +134,7 @@ struct Evaluated {
     took: Duration,
     step: Step,
     units: BTreeMap<GuardrailUnitName, u64>,
+    called: bool,
 }
 
 struct Acc {
@@ -279,6 +282,7 @@ impl GuardrailRunner {
             policy: instance.failure,
             took: started.elapsed(),
             step,
+            called: meter.called(),
             units: meter.take(),
         }
     }
@@ -415,6 +419,7 @@ impl GuardrailRunner {
                 models: instance.models.0.as_ref(),
                 units,
             };
+            units.mark_called();
             let result = tokio::time::timeout(instance.failure.timeout(), driver.check(&cx))
                 .await
                 .unwrap_or(Err(DriverFailure::Unreachable));
@@ -488,8 +493,10 @@ impl GuardrailRunner {
             took,
             step,
             units,
+            called,
         } = ev;
         let mut detection = None;
+        let failed = matches!(step, Step::Failed { .. });
         let (status, flow) = match step {
             Step::NotRun => (GuardrailStatus::NotRun, Flow::Continue),
             Step::Failed {
@@ -520,6 +527,11 @@ impl GuardrailRunner {
             took,
             detection,
             units,
+            vendor: match (called, failed) {
+                (false, _) => VendorCall::NotCalled,
+                (true, true) => VendorCall::Failed,
+                (true, false) => VendorCall::Completed,
+            },
         });
         flow
     }
@@ -583,6 +595,7 @@ fn refused_unconfigured(guardrail: GuardrailId, started: Instant) -> Evaluated {
         took: started.elapsed(),
         step: failed(DriverFailure::ForcedClosed, &policy, None),
         units: BTreeMap::new(),
+        called: false,
     }
 }
 

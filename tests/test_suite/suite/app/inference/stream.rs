@@ -718,14 +718,9 @@ impl Plugin for ChunkGate {
     ) -> BoxFuture<'a, PluginResult> {
         let blocked = chunk.data.windows(6).any(|window| window == b"secret");
         Box::pin(std::future::ready(Ok(if blocked {
-            PluginOutcome::Reject {
-                status: 451,
-                code: "chunk_blocked".to_owned(),
-                message: "no".to_owned(),
-                detail: None,
-            }
+            PluginOutcome::reject(451, "chunk_blocked".to_owned(), "no".to_owned(), None)
         } else {
-            PluginOutcome::Continue
+            PluginOutcome::CONTINUE
         })))
     }
 }
@@ -1268,12 +1263,12 @@ impl Plugin for SlowGate {
     fn during_call<'a>(&'a self, _: &'a CallContextView) -> BoxFuture<'a, PluginResult> {
         Box::pin(async {
             tokio::time::sleep(Duration::from_millis(400)).await;
-            Ok(PluginOutcome::Reject {
-                status: 451,
-                code: "during_blocked".to_owned(),
-                message: "no".to_owned(),
-                detail: None,
-            })
+            Ok(PluginOutcome::reject(
+                451,
+                "during_blocked".to_owned(),
+                "no".to_owned(),
+                None,
+            ))
         })
     }
 }

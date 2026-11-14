@@ -9,13 +9,14 @@ use bytes::Bytes;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use litellm_app::plugins::{
-    FailureMode, PluginBinding, PluginChain, PluginChainError, PluginMode, PluginRejection,
+    FailureMode, Hook, PluginBinding, PluginChain, PluginChainError, PluginMode, PluginRejection,
     PreCallEffect,
 };
 use litellm_domain::ids::{ApiKeyId, OrgId, TeamId};
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_ports::plugin::{
     CallContextView, ChunkView, HookSet, Plugin, PluginError, PluginOutcome, PluginResult,
-    PrincipalSummary, ResponseView,
+    PluginSettlement, PrincipalSummary, ResponseView, VendorCall,
 };
 use litellm_test_suite::spans::set_thread_default;
 use tokio_util::sync::CancellationToken;
@@ -35,6 +36,8 @@ enum Step {
     Panic,
     RejectStatus(u16),
     SetMaxTokens(u64),
+    Paid(PluginSettlement),
+    PaidReject(PluginSettlement),
 }
 
 struct DropFlag(Arc<AtomicBool>);
@@ -82,12 +85,12 @@ impl ScriptedPlugin {
     }
 
     fn reject() -> PluginResult {
-        Ok(PluginOutcome::Reject {
-            status: 400,
-            code: "blocked".to_owned(),
-            message: "blocked by policy".to_owned(),
-            detail: None,
-        })
+        Ok(PluginOutcome::reject(
+            400,
+            "blocked".to_owned(),
+            "blocked by policy".to_owned(),
+            None,
+        ))
     }
 
     async fn run_generic(&self) -> PluginResult {
@@ -95,18 +98,22 @@ impl ScriptedPlugin {
         match &self.step {
             Step::Reject => Self::reject(),
             Step::Fail => Err(PluginError::Internal),
-            Step::RejectStatus(status) => Ok(PluginOutcome::Reject {
-                status: *status,
-                code: "odd".to_owned(),
-                message: "SECRET-MESSAGE".to_owned(),
-                detail: None,
-            }),
+            Step::Paid(settlement) => Ok(PluginOutcome::CONTINUE.settled(Some(settlement.clone()))),
+            Step::PaidReject(settlement) => {
+                Self::reject().map(|rejected| rejected.settled(Some(settlement.clone())))
+            }
+            Step::RejectStatus(status) => Ok(PluginOutcome::reject(
+                *status,
+                "odd".to_owned(),
+                "SECRET-MESSAGE".to_owned(),
+                None,
+            )),
             Step::Panic => panic!("plugin exploded with SECRET-PANIC"),
             Step::Sleep(d) => {
                 tokio::time::sleep(*d).await;
-                Ok(PluginOutcome::Continue)
+                Ok(PluginOutcome::CONTINUE)
             }
-            _ => Ok(PluginOutcome::Continue),
+            _ => Ok(PluginOutcome::CONTINUE),
         }
     }
 }
@@ -130,12 +137,12 @@ impl Plugin for ScriptedPlugin {
                 }
                 Step::SetMaxTokens(n) => {
                     ctx.request["max_tokens"] = (*n).into();
-                    Ok(PluginOutcome::Modify)
+                    Ok(PluginOutcome::MODIFY)
                 }
                 Step::AppendRequest(text) => {
                     let current = ctx.request["trace"].as_str().unwrap_or_default().to_owned();
                     ctx.request["trace"] = format!("{current}{text}").into();
-                    Ok(PluginOutcome::Modify)
+                    Ok(PluginOutcome::MODIFY)
                 }
                 _ => self.run_generic().await,
             }
@@ -161,7 +168,7 @@ impl Plugin for ScriptedPlugin {
             match &self.step {
                 Step::AppendRequest(text) => {
                     out.body["trace"] = (*text).into();
-                    Ok(PluginOutcome::Modify)
+                    Ok(PluginOutcome::MODIFY)
                 }
                 _ => self.run_generic().await,
             }
@@ -181,12 +188,12 @@ impl Plugin for ScriptedPlugin {
                     if String::from_utf8_lossy(&chunk.data).contains(needle) {
                         Self::reject()
                     } else {
-                        Ok(PluginOutcome::Continue)
+                        Ok(PluginOutcome::CONTINUE)
                     }
                 }
                 Step::UpperChunk => {
                     chunk.data = Bytes::from(chunk.data.to_ascii_uppercase());
-                    Ok(PluginOutcome::Modify)
+                    Ok(PluginOutcome::MODIFY)
                 }
                 _ => self.run_generic().await,
             }
@@ -278,7 +285,7 @@ async fn ordered_execution() {
 
 #[tokio::test]
 async fn pre_call_cannot_widen_principal() {
-    for outcome in [PluginOutcome::Modify, PluginOutcome::Continue] {
+    for outcome in [PluginOutcome::MODIFY, PluginOutcome::CONTINUE] {
         let chain = chain(vec![closed(ScriptedPlugin::new(
             "rewriter",
             PRE,
@@ -854,4 +861,61 @@ async fn fail_open_warning_carries_only_plugin_hook_and_cause() {
         !text.contains("SECRET"),
         "no request or plugin text in logs: {text}"
     );
+}
+
+const BOTH: HookSet = HookSet {
+    pre_call: false,
+    during_call: true,
+    post_call: true,
+    on_stream_chunk: false,
+};
+
+fn spent(units: u64) -> PluginSettlement {
+    PluginSettlement {
+        units: std::collections::BTreeMap::from([(GuardrailUnitName::new("units"), units)]),
+        vendor: VendorCall::Completed,
+    }
+}
+
+#[tokio::test]
+async fn a_paid_plugin_states_what_each_hook_cost_even_when_it_rejects() {
+    let chain = chain(vec![closed(ScriptedPlugin::new(
+        "paid",
+        BOTH,
+        Step::Paid(spent(3)),
+    ))]);
+    let upstream = CancellationToken::new();
+    let _task = chain.during_call(Arc::new(context()), upstream);
+    chain.await_during().await.unwrap();
+    chain.post_call(&context(), response()).await.unwrap();
+    assert_eq!(
+        chain.settlements().get("paid", Hook::DuringCall),
+        Some(spent(3))
+    );
+    assert_eq!(
+        chain.settlements().get("paid", Hook::PostCall),
+        Some(spent(3))
+    );
+
+    let rejecting = ScriptedPlugin::new("blocker", POST, Step::PaidReject(spent(2)));
+    let chain = self::chain(vec![closed(rejecting)]);
+    chain.post_call(&context(), response()).await.unwrap_err();
+    assert_eq!(
+        chain.settlements().get("blocker", Hook::PostCall),
+        Some(spent(2)),
+        "a check that refused the answer is still paid for"
+    );
+}
+
+#[tokio::test]
+async fn a_plugin_that_failed_or_timed_out_states_nothing() {
+    for step in [Step::Fail, Step::Sleep(Duration::from_secs(5))] {
+        let chain = chain(vec![binding(
+            ScriptedPlugin::new("flaky", POST, step),
+            FailureMode::FailOpen,
+            PluginMode::Blocking,
+        )]);
+        chain.post_call(&context(), response()).await.unwrap();
+        assert_eq!(chain.settlements().get("flaky", Hook::PostCall), None);
+    }
 }

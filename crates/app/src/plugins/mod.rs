@@ -5,6 +5,7 @@
 //! `pre_call` instead of trusting the plugin's self-report, and hands out only values the whole
 //! chain accepted. Neither errors nor logs carry plugin detail or request content.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -14,7 +15,8 @@ use std::time::Duration;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
 use litellm_ports::plugin::{
-    CallContextView, ChunkView, Plugin, PluginOutcome, PluginResult, RejectDetail, ResponseView,
+    CallContextView, ChunkView, Plugin, PluginAction, PluginOutcome, PluginResult,
+    PluginSettlement, RejectDetail, ResponseView,
 };
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -108,8 +110,8 @@ pub enum PluginChainError {
     FullBufferRequired { plugin_id: String },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Hook {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Hook {
     PreCall,
     DuringCall,
     PostCall,
@@ -142,28 +144,40 @@ impl PluginBinding {
     /// plugin completed and its changes may be applied, `Ok(false)` means a fail-open failure
     /// to skip it. A panic, a timeout, a `PluginError` and a `Reject` status outside 400..=599
     /// all count as the plugin's failure and follow its `failure_mode`.
-    async fn settle<F>(&self, hook: Hook, call: impl FnOnce() -> F) -> Result<bool, PluginRejection>
+    async fn settle<F>(
+        &self,
+        hook: Hook,
+        log: &SettlementLog,
+        call: impl FnOnce() -> F,
+    ) -> Result<bool, PluginRejection>
     where
         F: Future<Output = PluginResult>,
     {
         let guarded = AssertUnwindSafe(async { call().await }).catch_unwind();
         let failure = match tokio::time::timeout(self.timeout, guarded).await {
-            Ok(Ok(Ok(PluginOutcome::Continue | PluginOutcome::Modify))) => return Ok(true),
-            Ok(Ok(Ok(PluginOutcome::Reject {
-                status,
-                code,
-                message,
-                detail,
-            }))) if (400..=599).contains(&status) => {
-                return Err(PluginRejection::Rejected {
-                    plugin_id: self.plugin.id().to_owned(),
-                    status,
-                    code,
-                    message,
-                    detail,
-                });
+            Ok(Ok(Ok(PluginOutcome { action, settlement }))) => {
+                if let Some(settlement) = settlement {
+                    log.put(self.plugin.id(), hook, settlement);
+                }
+                match action {
+                    PluginAction::Continue | PluginAction::Modify => return Ok(true),
+                    PluginAction::Reject {
+                        status,
+                        code,
+                        message,
+                        detail,
+                    } if (400..=599).contains(&status) => {
+                        return Err(PluginRejection::Rejected {
+                            plugin_id: self.plugin.id().to_owned(),
+                            status,
+                            code,
+                            message,
+                            detail,
+                        });
+                    }
+                    PluginAction::Reject { .. } => Failure::InvalidStatus,
+                }
             }
-            Ok(Ok(Ok(PluginOutcome::Reject { .. }))) => Failure::InvalidStatus,
             Ok(Ok(Err(_))) => Failure::Error,
             Ok(Err(_)) => Failure::Panic,
             Err(_) => Failure::Timeout,
@@ -230,11 +244,34 @@ struct DuringRun {
     upstream: Option<Arc<Mutex<CancellationToken>>>,
 }
 
+/// What the paid plugins of a call stated about the cost of their hooks, by plugin and hook. A
+/// hook that ran again replaces its earlier statement.
+#[derive(Clone, Default)]
+pub struct SettlementLog(Arc<Mutex<BTreeMap<(String, Hook), PluginSettlement>>>);
+
+impl SettlementLog {
+    fn put(&self, plugin: &str, hook: Hook, settlement: PluginSettlement) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((plugin.to_owned(), hook), settlement);
+    }
+
+    pub fn get(&self, plugin: &str, hook: Hook) -> Option<PluginSettlement> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(plugin.to_owned(), hook))
+            .cloned()
+    }
+}
+
 /// Ordered plugins for one call.
 pub struct PluginChain {
     bindings: Vec<PluginBinding>,
     during: Mutex<Option<DuringRun>>,
     per_request: Mutex<Option<DuringRun>>,
+    settlements: SettlementLog,
 }
 
 impl PluginChain {
@@ -257,7 +294,17 @@ impl PluginChain {
             bindings,
             during: Mutex::new(None),
             per_request: Mutex::new(None),
+            settlements: SettlementLog::default(),
         })
+    }
+
+    /// What the paid plugins stated about their hooks so far.
+    pub fn settlements(&self) -> &SettlementLog {
+        &self.settlements
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
     }
 
     fn subscribed(&self, hook: Hook) -> impl Iterator<Item = &PluginBinding> {
@@ -277,7 +324,9 @@ impl PluginChain {
             let mut working = ctx.clone();
             let slot = &mut working;
             let applied = binding
-                .settle(Hook::PreCall, move || binding.plugin.pre_call(slot))
+                .settle(Hook::PreCall, &self.settlements, move || {
+                    binding.plugin.pre_call(slot)
+                })
                 .await?;
             if !applied {
                 continue;
@@ -314,8 +363,9 @@ impl PluginChain {
         let blocking_plugins = blocking_ids(&per_attempt);
         let (sender, result) = watch::channel(None);
         let cancel = upstream.clone();
+        let log = self.settlements.clone();
         let task = tokio::spawn(async move {
-            let verdict = run_during(per_attempt, ctx, move || cancel.cancel()).await;
+            let verdict = run_during(per_attempt, ctx, log, move || cancel.cancel()).await;
             sender.send_replace(Some(verdict));
         });
         let abort = task.abort_handle();
@@ -366,8 +416,9 @@ impl PluginChain {
         let (sender, result) = watch::channel(None);
         let cancel_target = Arc::clone(&current);
         let ctx = Arc::clone(ctx);
+        let log = self.settlements.clone();
         let task = tokio::spawn(async move {
-            let verdict = run_during(bindings, ctx, move || {
+            let verdict = run_during(bindings, ctx, log, move || {
                 cancel_target
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -412,7 +463,7 @@ impl PluginChain {
         for binding in self.subscribed(Hook::PostCall) {
             let mut working = out.clone();
             let applied = binding
-                .settle(Hook::PostCall, || {
+                .settle(Hook::PostCall, &self.settlements, || {
                     binding.plugin.post_call(ctx, &mut working)
                 })
                 .await?;
@@ -433,7 +484,7 @@ impl PluginChain {
         for binding in self.subscribed(Hook::StreamChunk) {
             let mut working = chunk.clone();
             let applied = binding
-                .settle(Hook::StreamChunk, || {
+                .settle(Hook::StreamChunk, &self.settlements, || {
                     binding.plugin.on_stream_chunk(ctx, &mut working)
                 })
                 .await?;
@@ -486,13 +537,14 @@ async fn wait_run(
 async fn run_during(
     bindings: Vec<PluginBinding>,
     ctx: Arc<CallContextView>,
+    log: SettlementLog,
     cancel_upstream: impl Fn() + Send + Sync,
 ) -> Result<(), PluginRejection> {
     let mut checks: FuturesUnordered<_> = bindings
         .iter()
         .map(|binding| async {
             let verdict = binding
-                .settle(Hook::DuringCall, || binding.plugin.during_call(&ctx))
+                .settle(Hook::DuringCall, &log, || binding.plugin.during_call(&ctx))
                 .await;
             match (binding.mode, verdict) {
                 (PluginMode::Blocking, Err(rejection)) => {

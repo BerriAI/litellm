@@ -15,6 +15,7 @@ use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::{
     Direction, GuardrailInput, McpPayload, RequestFacts, Role, ToolCall, ToolDef,
+    is_credential_name,
 };
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::integrations::consent::{DataCategory, declared_categories};
@@ -56,20 +57,6 @@ const RAW_HEADERS: [&str; 7] = [
     "content-length",
 ];
 const RAW_HEADER_PREFIXES: [&str; 2] = ["x-stainless-", "x-litellm-"];
-const CREDENTIAL_WORDS: [&str; 12] = [
-    "auth",
-    "cookie",
-    "key",
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "credential",
-    "session",
-    "bearer",
-    "jwt",
-    "signature",
-];
 const IDENTITY_WORDS: [&str; 8] = [
     "user", "customer", "team", "org", "email", "tenant", "account", "member",
 ];
@@ -370,7 +357,7 @@ fn names_any(name: &str, words: &[&str]) -> bool {
 }
 
 fn raw_header_allowed(name: &str, forwarded: &[String], identity: bool) -> bool {
-    if names_any(name, &CREDENTIAL_WORDS) {
+    if is_credential_name(name) {
         return false;
     }
     if RAW_HEADERS.contains(&name) {

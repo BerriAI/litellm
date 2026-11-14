@@ -40,7 +40,7 @@ use ulid::Ulid;
 
 use super::binder::{publish_all, wire};
 use crate::app::admission::e2e::{Setup, policy};
-use crate::app::inference::attached::{call, key_account, ops};
+use crate::app::inference::attached::{call, events, key_account, ops};
 use crate::app::inference::rig::{Rig, STUB, closed_base};
 use crate::app::inference::success::{PRICED_MODEL, expected_cost};
 use crate::infra_postgres::billing::monthly;
@@ -63,6 +63,8 @@ enum Answer {
 
 #[derive(Clone, Copy)]
 struct Case {
+    mounted: &'static [Mode],
+    supported: &'static [Mode],
     answer: Answer,
     priced: bool,
     in_spend: bool,
@@ -73,6 +75,8 @@ struct Case {
 impl Case {
     fn new(answer: Answer) -> Case {
         Case {
+            mounted: &[Mode::PreCall],
+            supported: &[Mode::PreCall],
             answer,
             priced: true,
             in_spend: true,
@@ -93,7 +97,7 @@ impl GuardrailDriver for PaidDriver {
     }
 
     fn supported_modes(&self) -> ModeSet {
-        ModeSet::of(&[Mode::PreCall])
+        ModeSet::of(self.case.supported)
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -171,7 +175,7 @@ fn budgeted() -> Setup {
     }
 }
 
-async fn run(name: &str, case: Case) -> Ran {
+async fn prepare(name: &str, case: Case) -> (Rig, Arc<AtomicU64>, GuardrailId) {
     let mut rig = Rig::open(name, budgeted()).await;
     let group = rig
         .group("main", ModelGroupKind::Exact, Default::default())
@@ -200,7 +204,11 @@ async fn run(name: &str, case: Case) -> Ran {
             priority: 0,
             weight: 1,
             status: "active".to_owned(),
-            modes: vec!["pre_call".to_owned()],
+            modes: case
+                .mounted
+                .iter()
+                .map(|mode| mode.name().to_owned())
+                .collect(),
         },
     )
     .await
@@ -212,7 +220,16 @@ async fn run(name: &str, case: Case) -> Ran {
     wire(&rig, registry, Arc::new(NoModelCalls));
     rig.attached
         .delegate(Arc::new(GuardrailAttached::new(Arc::new(SystemClock))));
-    let (request, outcome) = call(&rig, input()).await;
+    (rig, calls, guardrail)
+}
+
+async fn run(name: &str, case: Case) -> Ran {
+    run_input(name, case, input()).await
+}
+
+async fn run_input(name: &str, case: Case, body: Value) -> Ran {
+    let (rig, calls, guardrail) = prepare(name, case).await;
+    let (request, outcome) = call(&rig, body).await;
     Ran {
         rig,
         request,
@@ -471,6 +488,241 @@ async fn a_route_verdict_of_a_paid_check_refuses_the_request() {
         assert_eq!(rows[0].4, "cancelled", "the main call never ran");
         assert_eq!(rows[1].4, "settled", "the check ran and is paid for");
         ran.rig.close().await;
+    })
+    .await;
+}
+
+const DURING: &[Mode] = &[Mode::DuringCall];
+const POST: &[Mode] = &[Mode::PostCall];
+
+fn at(modes: &'static [Mode], answer: Answer) -> Case {
+    Case {
+        mounted: modes,
+        supported: modes,
+        ..Case::new(answer)
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_during_check_settles_at_the_units_the_vendor_reported() {
+    bounded(async {
+        let ran = run("gr_bill_during", at(DURING, Answer::Units(2))).await;
+        ran.outcome.as_ref().unwrap();
+        assert_eq!(
+            ran.calls.load(Ordering::SeqCst),
+            1,
+            "a guardrail mounted for during_call runs although the gateway has no static plugin"
+        );
+        let rows = ops(&ran.rig, ran.request).await;
+        assert_eq!(rows.len(), 2, "the main call and the check");
+        let check = &rows[1];
+        assert_eq!(check.2.as_deref(), Some("guardrail_during"));
+        assert_eq!(
+            check.11,
+            guardrail_cost(&ran.rig, BOUND_UNITS).amount(),
+            "a during check is bounded by the input, as a pre check is"
+        );
+        assert_eq!(check.4, "settled");
+        assert_eq!(check.5.as_deref(), Some("authoritative"));
+        assert_eq!(amount(check.10), guardrail_cost(&ran.rig, 2).amount());
+        assert_eq!(
+            key_account(&ran.rig).await,
+            (
+                expected_cost(&ran.rig).amount() + guardrail_cost(&ran.rig, 2).amount(),
+                Decimal::ZERO
+            ),
+            "the budget account holds the call and the check, with nothing left reserved"
+        );
+        ran.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_post_check_settles_at_the_reported_units_or_at_its_bound() {
+    bounded(async {
+        let counted = run("gr_bill_post_units", at(POST, Answer::Units(3))).await;
+        counted.outcome.as_ref().unwrap();
+        let rows = ops(&counted.rig, counted.request).await;
+        let check = &rows[1];
+        assert_eq!(check.2.as_deref(), Some("guardrail_post"));
+        assert_eq!(check.5.as_deref(), Some("authoritative"));
+        assert_eq!(amount(check.10), guardrail_cost(&counted.rig, 3).amount());
+        counted.rig.close().await;
+
+        let capped = json!({
+            "model": "main",
+            "max_tokens": 10,
+            "messages": [{ "role": "user", "content": "x".repeat(INPUT_CHARS) }],
+        });
+        let silent = run_input("gr_bill_post_bound", at(POST, Answer::Silent), capped).await;
+        silent.outcome.as_ref().unwrap();
+        let rows = ops(&silent.rig, silent.request).await;
+        let check = &rows[1];
+        assert_eq!(check.5.as_deref(), Some("contract_estimated"));
+        assert_eq!(
+            check.11,
+            guardrail_cost(&silent.rig, 1).amount(),
+            "10 output tokens at 64 characters each is one unit, not the {INPUT_CHARS} characters of the input"
+        );
+        assert_eq!(amount(check.10), check.11, "settled at the bound it reserved");
+        silent.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_post_check_that_blocks_the_answer_is_still_paid_for() {
+    bounded(async {
+        let ran = run("gr_bill_post_block", at(POST, Answer::Block(2))).await;
+        assert!(
+            matches!(ran.outcome, Err(AppError::GuardrailBlocked(_))),
+            "{:?}",
+            ran.outcome.as_ref().err()
+        );
+        let rows = ops(&ran.rig, ran.request).await;
+        assert_eq!(
+            rows[0].4, "settled",
+            "the call ran before the answer was checked"
+        );
+        assert_eq!(rows[1].4, "settled");
+        assert_eq!(amount(rows[1].10), guardrail_cost(&ran.rig, 2).amount());
+        ran.rig.close().await;
+    })
+    .await;
+}
+
+async fn hit(name: &str, case: Case) -> (Ran, RequestId) {
+    let (rig, calls, guardrail) = prepare(name, case).await;
+    let (first, outcome) = call(&rig, input()).await;
+    outcome.as_ref().unwrap();
+    rig.cache_reuse.store(true, Ordering::SeqCst);
+    let (request, outcome) = call(&rig, input()).await;
+    (
+        Ran {
+            rig,
+            request,
+            outcome,
+            calls,
+            guardrail,
+        },
+        first,
+    )
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_response_cache_hit_runs_the_post_check_and_bills_its_units() {
+    bounded(async {
+        let (ran, _) = hit("gr_bill_hit", at(POST, Answer::Units(2))).await;
+        ran.outcome.as_ref().unwrap();
+        assert_eq!(
+            ran.calls.load(Ordering::SeqCst),
+            2,
+            "the check ran on the miss and again on the hit"
+        );
+        assert_eq!(ran.rig.stub.calls.load(Ordering::SeqCst), 1);
+        let rows = ops(&ran.rig, ran.request).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].4, "settled");
+        assert_eq!(
+            rows[0].5.as_deref(),
+            Some("proven_zero"),
+            "the hit costs nothing"
+        );
+        let check = &rows[1];
+        assert_eq!(check.2.as_deref(), Some("guardrail_post"));
+        assert_eq!(check.4, "settled");
+        assert_eq!(check.5.as_deref(), Some("authoritative"));
+        assert_eq!(amount(check.10), guardrail_cost(&ran.rig, 2).amount());
+        ran.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_response_cache_hit_whose_check_never_reached_the_vendor_settles_not_invoked() {
+    bounded(async {
+        let (ran, _) = hit(
+            "gr_bill_hit_skipped",
+            Case {
+                mounted: POST,
+                supported: &[Mode::PreCall],
+                ..Case::new(Answer::Units(2))
+            },
+        )
+        .await;
+        ran.outcome.as_ref().unwrap();
+        assert_eq!(ran.calls.load(Ordering::SeqCst), 0, "the driver never ran");
+        let rows = ops(&ran.rig, ran.request).await;
+        let check = &rows[1];
+        assert_eq!(check.4, "settled");
+        assert_eq!(check.5.as_deref(), Some("proven_zero"));
+        assert_eq!(check.10.unwrap_or_default(), Decimal::ZERO);
+        assert_eq!(
+            check
+                .12
+                .as_ref()
+                .and_then(|evidence| evidence["reason"].as_str()),
+            Some("not_invoked")
+        );
+        ran.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_response_cost_header_is_the_sum_of_the_billable_spend_events() {
+    bounded(async {
+        let cases = [
+            ("pre", Case::new(Answer::Units(2))),
+            ("during", at(DURING, Answer::Units(3))),
+            ("post", at(POST, Answer::Units(1))),
+            (
+                "metered",
+                Case {
+                    in_spend: false,
+                    ..Case::new(Answer::Units(2))
+                },
+            ),
+        ];
+        for (label, case) in cases {
+            let ran = run(&format!("gr_bill_header_{label}"), case).await;
+            let header = ran
+                .outcome
+                .as_ref()
+                .unwrap()
+                .headers
+                .response_cost
+                .expect("a complete call reports its cost")
+                .amount();
+            let rows = events(&ran.rig, ran.request).await;
+            assert_eq!(rows.len(), 2, "{label}: the call and the check");
+            let billable: Decimal = rows
+                .iter()
+                .filter(|row| row.4 == "billable")
+                .map(|row| row.6)
+                .sum();
+            assert_eq!(header, billable, "{label}");
+            if label == "metered" {
+                assert!(
+                    rows.iter()
+                        .any(|row| row.4 == "metered_only" && row.6 > Decimal::ZERO),
+                    "the check is recorded with its cost"
+                );
+            } else {
+                assert!(
+                    header > expected_cost(&ran.rig).amount(),
+                    "{label}: the header counts the check, not the call alone"
+                );
+            }
+            ran.rig.close().await;
+        }
     })
     .await;
 }

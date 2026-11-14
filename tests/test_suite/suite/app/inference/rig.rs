@@ -1210,14 +1210,14 @@ impl litellm_ports::plugin::Plugin for Editor {
                 tokio::time::sleep(Duration::from_millis(400)).await;
             }
             Ok(if rejects {
-                litellm_ports::plugin::PluginOutcome::Reject {
-                    status: 451,
-                    code: "during_blocked".to_owned(),
-                    message: "no".to_owned(),
-                    detail: None,
-                }
+                litellm_ports::plugin::PluginOutcome::reject(
+                    451,
+                    "during_blocked".to_owned(),
+                    "no".to_owned(),
+                    None,
+                )
             } else {
-                litellm_ports::plugin::PluginOutcome::Continue
+                litellm_ports::plugin::PluginOutcome::CONTINUE
             })
         })
     }
@@ -1229,17 +1229,17 @@ impl litellm_ports::plugin::Plugin for Editor {
     ) -> BoxFuture<'a, litellm_ports::plugin::PluginResult> {
         if matches!(self.0, Edit::RejectAnswer) {
             return Box::pin(std::future::ready(Ok(
-                litellm_ports::plugin::PluginOutcome::Reject {
-                    status: 451,
-                    code: "answer_blocked".to_owned(),
-                    message: "no".to_owned(),
-                    detail: None,
-                },
+                litellm_ports::plugin::PluginOutcome::reject(
+                    451,
+                    "answer_blocked".to_owned(),
+                    "no".to_owned(),
+                    None,
+                ),
             )));
         }
         out.body["choices"][0]["message"]["content"] = json!("rewritten");
         Box::pin(std::future::ready(Ok(
-            litellm_ports::plugin::PluginOutcome::Modify,
+            litellm_ports::plugin::PluginOutcome::MODIFY,
         )))
     }
 
@@ -1251,22 +1251,19 @@ impl litellm_ports::plugin::Plugin for Editor {
         let outcome = match self.0 {
             Edit::SetTemperature => {
                 ctx.request["temperature"] = json!(0.25);
-                PluginOutcome::Modify
+                PluginOutcome::MODIFY
             }
             Edit::ChangeModel => {
                 ctx.request["model"] = json!("somewhere-else");
-                PluginOutcome::Modify
+                PluginOutcome::MODIFY
             }
             Edit::RewriteAnswer
             | Edit::RejectAnswer
             | Edit::RejectDuring
-            | Edit::RejectDuringLate => PluginOutcome::Continue,
-            Edit::Reject => PluginOutcome::Reject {
-                status: 451,
-                code: "blocked_by_policy".to_owned(),
-                message: "no".to_owned(),
-                detail: None,
-            },
+            | Edit::RejectDuringLate => PluginOutcome::CONTINUE,
+            Edit::Reject => {
+                PluginOutcome::reject(451, "blocked_by_policy".to_owned(), "no".to_owned(), None)
+            }
         };
         Box::pin(std::future::ready(Ok(outcome)))
     }

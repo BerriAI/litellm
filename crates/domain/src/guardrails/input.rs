@@ -140,6 +140,31 @@ pub struct RequestFacts {
     pub email: Option<String>,
     pub headers: Vec<(String, String)>,
     pub metadata: BTreeMap<String, String>,
+    /// The tags of the request, from its controls.
+    pub tags: Vec<String>,
+    /// The model name the client asked for.
+    pub model: Option<String>,
+}
+
+/// Words that make a header name a credential: its value never reaches a guardrail.
+const CREDENTIAL_WORDS: [&str; 12] = [
+    "auth",
+    "cookie",
+    "key",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "credential",
+    "session",
+    "bearer",
+    "jwt",
+    "signature",
+];
+
+/// Whether the header `name`, in lower case, can carry a credential.
+pub fn is_credential_name(name: &str) -> bool {
+    CREDENTIAL_WORDS.iter().any(|word| name.contains(word))
 }
 
 /// Instance parameters the framework reads for every driver (scan scope, routing and billing
