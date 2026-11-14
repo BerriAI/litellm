@@ -1147,3 +1147,20 @@ async fn sarvam_takes_one_completion_and_authenticates_with_its_own_header() {
     result.unwrap();
     assert!(server.requests()[0].json().get("n").is_none());
 }
+
+#[tokio::test]
+async fn a_deployment_url_with_userinfo_is_refused_even_where_its_host_is_reachable() {
+    let local = RecordingServer::start().await.unwrap();
+    local.queue(completion());
+    let url = format!(
+        "{}/v1",
+        local
+            .base_url()
+            .replacen("http://", "http://user:secret@", 1)
+    );
+    let error = chat_to(&adapter(spec_text("openai_like")), &url, json!({}))
+        .await
+        .unwrap_err();
+    assert!(!error.sent);
+    assert!(local.requests().is_empty());
+}
