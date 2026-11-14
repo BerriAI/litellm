@@ -19,7 +19,8 @@ use jiff::Timestamp;
 use litellm_domain::admission::models::Resolution;
 use litellm_domain::ids::{DeploymentId, ModelGroupId};
 use litellm_domain::jobs::bounds::{
-    BatchLine, BoundError, BoundsAggregate, GroupBound, ModelCaps, line_bound,
+    BatchLine, BoundError, BoundsAggregate, GroupBound, ModelCaps, is_stored_line_custom_id,
+    line_bound,
 };
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::state::managed_resource::{MinBindings, ResourceState};
@@ -409,14 +410,19 @@ impl FilesService {
             .max(1);
         let bounds = BoundsSlot::default();
         let lines = LinesSlot::default();
-        let keeps_lines = plan.purpose == "batch"
-            && self.some_target_takes_stored_lines(&up.principal, &plan.groups);
+        let stored_line_groups = if plan.purpose == "batch" {
+            self.stored_line_groups(&up.principal, &plan.groups)
+        } else {
+            Vec::new()
+        };
+        let keeps_lines = !stored_line_groups.is_empty();
         let tap = (plan.purpose == "batch").then(|| {
             self.jsonl_tap(
                 &up.principal,
                 limit.max_lines,
                 &bounds,
                 keeps_lines.then_some(&lines),
+                stored_line_groups,
             )
         });
         let fanout = Fanout::new(
@@ -475,16 +481,21 @@ impl FilesService {
         Ok(file_object(&provisioned.record))
     }
 
-    fn some_target_takes_stored_lines(
+    fn stored_line_groups(
         &self,
         principal: &Principal,
         groups: &[ModelGroupId],
-    ) -> bool {
+    ) -> Vec<ModelGroupId> {
         let snapshot = self.snapshot.load();
         groups
             .iter()
-            .flat_map(|group| group_deployments(&snapshot, principal, *group))
-            .any(|row| self.endpoint.takes_stored_lines(&row))
+            .copied()
+            .filter(|group| {
+                group_deployments(&snapshot, principal, *group)
+                    .iter()
+                    .any(|row| self.endpoint.takes_stored_lines(row))
+            })
+            .collect()
     }
 
     /// Keeps the lines the tap validated; a file whose lines cannot be kept is deleted, since a
@@ -568,6 +579,7 @@ impl FilesService {
         max_lines: Option<u64>,
         slot: &BoundsSlot,
         keep: Option<&LinesSlot>,
+        stored_line_groups: Vec<ModelGroupId>,
     ) -> Box<dyn Tap> {
         let computed_with = match &self.cfg.tokenizer {
             Some(tokenizer) => tokenizer.name().to_owned(),
@@ -582,6 +594,8 @@ impl FilesService {
             principal: Arc::clone(principal),
             slot: Arc::clone(slot),
             kept: keep.map(|slot| (Vec::new(), Arc::clone(slot))),
+            stored_line_groups,
+            number: 0,
             tokenizer: self.cfg.tokenizer.clone(),
             min_bytes_per_token: self.cfg.min_bytes_per_token,
             default_max_output: self.cfg.default_max_output_tokens,
@@ -789,7 +803,9 @@ struct LineModel {
 }
 
 /// Reads the lines of a batch input file as they pass: each must be a well-formed request to an
-/// allowed endpoint, for a model the caller may use, with a `custom_id` no other line has.
+/// allowed endpoint, for a model the caller may use, with a `custom_id` no other line has. For a
+/// model group with an upstream that takes its lines inline the `custom_id` must also be one that
+/// upstream accepts, and the refusal names the line.
 struct JsonlTap {
     buffer: Vec<u8>,
     aggregate: Option<BoundsAggregate>,
@@ -797,6 +813,8 @@ struct JsonlTap {
     principal: Arc<Principal>,
     slot: BoundsSlot,
     kept: Option<(Vec<u8>, LinesSlot)>,
+    stored_line_groups: Vec<ModelGroupId>,
+    number: u64,
     tokenizer: Option<Arc<dyn Tokenizer>>,
     min_bytes_per_token: NonZeroU64,
     default_max_output: u64,
@@ -844,6 +862,7 @@ impl JsonlTap {
     }
 
     async fn line(&mut self, raw: &[u8]) -> Result<(), AppError> {
+        self.number += 1;
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         if raw.iter().all(u8::is_ascii_whitespace) {
             return Ok(());
@@ -852,6 +871,14 @@ impl JsonlTap {
         let model = self
             .model_of(&line.model)
             .ok_or(AppError::Auth(AuthError::Forbidden))?;
+        if self.stored_line_groups.contains(&model.group)
+            && !is_stored_line_custom_id(&line.custom_id)
+        {
+            return Err(invalid(&format!(
+                "line {}: custom_id must be 1 to 64 characters of letters, digits, underscore or hyphen",
+                self.number
+            )));
+        }
         let counted = self.counted(&line).await;
         let bound = line_bound(&line, counted, &model.caps);
         let aggregate = self

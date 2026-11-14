@@ -12,6 +12,18 @@ use crate::ids::ModelGroupId;
 /// Lines one batch input file may have unless configured otherwise.
 pub const MAX_BATCH_LINES: u64 = 50_000;
 
+/// Longest `custom_id` an upstream that takes its batch lines inline accepts.
+const MAX_STORED_LINE_CUSTOM_ID_BYTES: usize = 64;
+
+/// Whether `id` is 1 to 64 characters of letters, digits, underscore or hyphen, the form an
+/// upstream that takes its batch lines inline accepts.
+pub fn is_stored_line_custom_id(id: &str) -> bool {
+    (1..=MAX_STORED_LINE_CUSTOM_ID_BYTES).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// The endpoints a batch line may call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BatchEndpoint {

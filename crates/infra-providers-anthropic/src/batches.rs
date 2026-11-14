@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use http::{HeaderValue, Method};
+use litellm_domain::jobs::bounds::is_stored_line_custom_id;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by};
@@ -41,7 +42,6 @@ const COLLECTION: [&str; 2] = ["messages", "batches"];
 const MAX_REQUESTS: usize = 100_000;
 const MAX_BODY_BYTES: usize = 256_000_000;
 const MAX_RESULTS_BYTES: usize = 256 * 1024 * 1024;
-const MAX_CUSTOM_ID_BYTES: usize = 64;
 
 fn bad_request() -> UpstreamError {
     refused(UpstreamErrorClass::BadRequest)
@@ -59,13 +59,6 @@ pub(crate) fn is_batch_id(id: &str) -> bool {
         && id
             .strip_prefix(ID_PREFIX)
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
-}
-
-fn is_custom_id(id: &str) -> bool {
-    (1..=MAX_CUSTOM_ID_BYTES).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn lines_of(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -94,7 +87,7 @@ fn translate(lines: &[u8], model: &str, d: &DeploymentView<'_>) -> Result<Bytes,
     let mut seen = BTreeSet::new();
     for line in lines_of(lines) {
         let parsed: InputLine = serde_json::from_slice(line).map_err(|_| bad_request())?;
-        if !is_custom_id(&parsed.custom_id)
+        if !is_stored_line_custom_id(&parsed.custom_id)
             || parsed.method != "POST"
             || parsed.url != ENDPOINT
             || !seen.insert(parsed.custom_id.clone())
