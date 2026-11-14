@@ -635,7 +635,7 @@ async fn a_metered_plugin_states_what_its_hooks_cost_and_a_free_one_states_nothi
         let plugin = Arc::new(GuardrailPlugin::new(runner, spec).unwrap());
         let chain = PluginChain::new(vec![plugin.binding(PluginMode::Blocking)], false).unwrap();
         let _task = chain.during_call(Arc::new(context()), CancellationToken::new());
-        let _ = chain.await_during().await;
+        drop(chain.await_during().await);
         let stated = chain
             .settlements()
             .get(&plugin_id(gid(1)), Hook::DuringCall);
