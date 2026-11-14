@@ -806,3 +806,231 @@ async fn drivers_see_who_sent_the_request_and_a_preset_endpoint_without_api_base
     })
     .await;
 }
+
+struct FactsDriver {
+    seen: Arc<Mutex<Vec<RequestFacts>>>,
+}
+
+impl GuardrailDriver for FactsDriver {
+    fn name(&self) -> &'static str {
+        "facts_probe"
+    }
+
+    fn supported_modes(&self) -> ModeSet {
+        ModeSet::of(&[Mode::PreCall])
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn check<'a>(
+        &'a self,
+        cx: &'a GuardrailCx<'a>,
+    ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
+        Box::pin(async move {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(cx.request.clone());
+            Ok(Verdict::Allow)
+        })
+    }
+
+    fn validate<'a>(
+        &'a self,
+        _cfg: &'a ResolvedGuardrail,
+    ) -> BoxFuture<'a, Result<(), ConfigError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Disclose {
+    declared: &'static [&'static str],
+    global: bool,
+    consented: Option<&'static [&'static str]>,
+}
+
+const CALLER_HEADERS: [(&str, &str); 6] = [
+    ("authorization", "Bearer sk-caller-secret"),
+    ("x-api-key", "caller-api-key"),
+    ("cookie", "session=abc"),
+    ("x-session-token", "tok-1"),
+    ("x-forwarded-token", "tok-2"),
+    ("x-custom-trace", "trace-1"),
+];
+
+async fn disclosed(name: &str, case: Disclose) -> (Result<(), AppError>, Vec<RequestFacts>) {
+    let mut rig = Rig::open(name, Setup::default()).await;
+    let (home, _proxy) = serving(&rig, "home-facts", true).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let registry = StaticGuardrailRegistry::new()
+        .register(
+            &["facts_probe"],
+            Arc::new(FactsDriver {
+                seen: Arc::clone(&seen),
+            }),
+        )
+        .unwrap();
+    let id = GuardrailFixture::instance(
+        rig.pg(),
+        &InstanceSpec {
+            owner_org: (!case.global).then_some(rig.stack.fx.org),
+            ..InstanceSpec::new("facts_probe", "facts_probe", None)
+        },
+    )
+    .await
+    .unwrap();
+    GuardrailFixture::set_params(rig.pg(), id, &json!({ "data_categories": case.declared }))
+        .await
+        .unwrap();
+    if let Some(categories) = case.consented {
+        GuardrailFixture::consent(rig.pg(), rig.stack.fx.org, id, categories)
+            .await
+            .unwrap();
+    }
+    GuardrailFixture::mount(rig.pg(), "model_group", home.ulid(), id)
+        .await
+        .unwrap();
+    publish_all(&mut rig).await;
+    wire(&rig, registry, Arc::new(NoModelCalls));
+    let outcome = rig
+        .call(
+            json!({ "model": "home-facts", "max_tokens": 5, "user": "alice",
+                    "litellm": { "num_retries": 0, "tags": ["prod"] },
+                    "messages": [{ "role": "user", "content": "hi" }] }),
+            &CALLER_HEADERS,
+        )
+        .await
+        .map(|_| ());
+    rig.close().await;
+    let facts = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    (outcome, facts)
+}
+
+fn names(facts: &RequestFacts) -> Vec<String> {
+    facts
+        .headers
+        .iter()
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_undeclared_category_sends_nothing_of_the_caller() {
+    bounded(async {
+        let (_, facts) = disclosed(
+            "binder_facts_undeclared",
+            Disclose {
+                declared: &[],
+                global: false,
+                consented: None,
+            },
+        )
+        .await;
+        let [facts] = facts.as_slice() else {
+            panic!("the guardrail ran once: {facts:?}");
+        };
+        assert!(facts.headers.is_empty());
+        assert_eq!(facts.end_user, None);
+        assert_eq!(facts.email, None);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn declared_categories_send_the_end_user_and_the_headers_but_never_a_credential() {
+    bounded(async {
+        let (_, facts) = disclosed(
+            "binder_facts_declared",
+            Disclose {
+                declared: &["identity", "headers"],
+                global: false,
+                consented: None,
+            },
+        )
+        .await;
+        let [facts] = facts.as_slice() else {
+            panic!("the guardrail ran once: {facts:?}");
+        };
+        assert_eq!(facts.end_user.as_deref(), Some("alice"));
+        assert_eq!(facts.model.as_deref(), Some("home-facts"));
+        assert_eq!(facts.tags, vec!["prod".to_owned()]);
+        let sent = names(facts);
+        assert!(sent.contains(&"x-custom-trace".to_owned()), "{sent:?}");
+        for credential in [
+            "authorization",
+            "x-api-key",
+            "cookie",
+            "x-session-token",
+            "x-forwarded-token",
+        ] {
+            assert!(
+                !sent.contains(&credential.to_owned()),
+                "{credential} left the gateway: {sent:?}"
+            );
+        }
+        assert!(
+            facts
+                .headers
+                .iter()
+                .all(|(_, value)| !value.contains("caller-secret")
+                    && !value.contains("caller-api-key")
+                    && !value.contains("session=")),
+            "{:?}",
+            facts.headers
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_gateway_wide_guardrail_gets_the_caller_only_for_the_classes_the_org_consented_to() {
+    bounded(async {
+        let (_, unconsented) = disclosed(
+            "binder_facts_unconsented",
+            Disclose {
+                declared: &["identity", "headers"],
+                global: true,
+                consented: None,
+            },
+        )
+        .await;
+        assert!(
+            unconsented.is_empty(),
+            "an unconsented gateway-wide guardrail never sees the request: {unconsented:?}"
+        );
+        let (_, partial) = disclosed(
+            "binder_facts_partial_consent",
+            Disclose {
+                declared: &["identity", "headers"],
+                global: true,
+                consented: Some(&["content", "identity"]),
+            },
+        )
+        .await;
+        assert!(
+            partial.is_empty(),
+            "a consent that does not cover the declared classes does not admit the guardrail"
+        );
+        let (_, consented) = disclosed(
+            "binder_facts_consented",
+            Disclose {
+                declared: &["identity", "headers"],
+                global: true,
+                consented: Some(&["content", "identity", "headers"]),
+            },
+        )
+        .await;
+        let [facts] = consented.as_slice() else {
+            panic!("the guardrail ran once: {consented:?}");
+        };
+        assert_eq!(facts.end_user.as_deref(), Some("alice"));
+        assert!(names(facts).contains(&"x-custom-trace".to_owned()));
+    })
+    .await;
+}

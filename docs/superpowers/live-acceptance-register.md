@@ -522,5 +522,5 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | `live::reco::roundtrip` | `LITELLM_TEST_RECO_API_BASE`、`LITELLM_TEST_RECO_TENANT_ID` | 真实 Reco 租户端点接受 `X-Reco-Tenant-Id` 并返回可解析的判定 |
 | `live::wingback::roundtrip` | `LITELLM_TEST_WINGBACK_API_KEY` | 默认端点 `https://api.wingback.ai/connectors` 返回可解析的判定 |
 | `live::qostodian_nexus::roundtrip` | `LITELLM_TEST_QOSTODIAN_API_BASE` | 真实 Nexus 网关返回可解析的判定 |
-| 入站头、end_user 与 email 的来源 | 无 | 调用路径上目前没有这三项，`headers` 类别今天不发送头，`identity` 只发送 `user_id`。流水线把入站头交给绑定器后才能验收 `request_headers` 的端到端行为（E-T45-3） |
+| 入站头、end_user 与 email 的来源 | 真实厂商往返用上面各行的变量 | 流水线已把入站头与 end_user 经 `BindCtx.caller` 交给绑定器（E-T45-10）：实例声明 `headers` 或 `identity` 且组织同意（组织自有实例视为同意）才进 `RequestFacts`，凭证类头名一律剔除。真实厂商是否收到 `request_headers`、`end_user_id` 需在上面各行的往返用例里补断言。`email` 在调用路径上仍没有来源（`Principal` 不带邮箱），恒为空 |
 | mTLS 客户端证书 | 无 | `EgressFactory` 没有客户端证书支持，V1 未实现（E-T45-8） |

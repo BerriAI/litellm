@@ -734,6 +734,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     ClientHeaders::default(),
                     None,
                     None,
+                    &[],
                 ),
                 Instant::now(),
                 principal,

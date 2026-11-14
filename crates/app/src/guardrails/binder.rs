@@ -13,7 +13,7 @@ use litellm_domain::controls::RequestControls;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::failure::{FailurePolicy, OnFail};
-use litellm_domain::guardrails::input::{RequestFacts, ScanScope};
+use litellm_domain::guardrails::input::{RequestFacts, ScanScope, is_credential_name};
 use litellm_domain::guardrails::mounts::{
     FrozenGuardrailSet, MountSource, ResolveOptions, TeamGuardrailFlags,
 };
@@ -30,15 +30,28 @@ use url::Url;
 
 use super::plugin::{GuardrailPlugin, GuardrailPluginSpec};
 use super::resolver::{
-    GuardrailBindError, GuardrailResolver, ResolveRequest, ResolveStage, ResolvedGuardrails,
+    Disclosure, GuardrailBindError, GuardrailResolver, ResolveRequest, ResolveStage,
+    ResolvedGuardrails,
 };
 use super::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
 use crate::auth::Principal;
 use crate::plugins::{PluginBinding, PluginMode};
 
+/// What the inference pipeline knows of the caller that a guardrail may be given, once the
+/// instance declares the class and the organization consented to it ([`Disclosure`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallerFacts<'a> {
+    pub headers: &'a [(String, String)],
+    pub end_user: Option<&'a str>,
+    pub email: Option<&'a str>,
+    /// The model name the client asked for.
+    pub model: Option<&'a str>,
+}
+
 /// What the binder needs of one request. The guardrail fields of the body are in
 /// `controls.guardrails`.
 pub struct BindCtx<'a> {
+    pub caller: CallerFacts<'a>,
     pub request_id: RequestId,
     pub principal: &'a Principal,
     pub group: &'a ModelGroupRow,
@@ -64,13 +77,13 @@ struct SessionPin {
 struct Bound {
     plugin: Arc<GuardrailPlugin>,
     sticky: bool,
-    /// Set when the guardrail costs money and checks `pre_call`: that check is an attached
-    /// operation, run after admission.
+    /// Set when the guardrail costs money: its `pre_call` check is an attached operation run
+    /// after admission, its `during_call` and `post_call` checks settle as attached operations.
     metering: Option<Metering>,
 }
 
-/// A guardrail whose `pre_call` check is an attached operation.
-pub struct AttachedPre<'a> {
+/// A guardrail that costs money, with how it is metered.
+pub struct MeteredGuardrail<'a> {
     pub plugin: &'a Arc<GuardrailPlugin>,
     pub metering: &'a Metering,
 }
@@ -94,13 +107,17 @@ impl BoundGuardrails {
         }
     }
 
-    /// The guardrails whose `pre_call` check runs as an attached operation, in set order.
-    pub fn attached_pre(&self) -> impl Iterator<Item = AttachedPre<'_>> {
-        self.plugins.iter().filter_map(|bound| {
-            bound.metering.as_ref().map(|metering| AttachedPre {
-                plugin: &bound.plugin,
-                metering,
-            })
+    /// The guardrails that cost money and check in `mode`, in set order.
+    pub fn metered(&self, mode: Mode) -> impl Iterator<Item = MeteredGuardrail<'_>> {
+        self.plugins.iter().filter_map(move |bound| {
+            bound
+                .metering
+                .as_ref()
+                .filter(|_| bound.plugin.runs(mode))
+                .map(|metering| MeteredGuardrail {
+                    plugin: &bound.plugin,
+                    metering,
+                })
         })
     }
 
@@ -293,12 +310,30 @@ fn endpoint_of(
     }
 }
 
-fn facts_of(principal: &Principal) -> RequestFacts {
+fn facts_of(
+    principal: &Principal,
+    (caller, tags): (CallerFacts<'_>, &[String]),
+    open: Disclosure,
+) -> RequestFacts {
     RequestFacts {
         key: principal.key,
         org: Some(principal.org),
         team: Some(principal.team),
         user: principal.user,
+        end_user: caller.end_user.filter(|_| open.identity).map(str::to_owned),
+        email: caller.email.filter(|_| open.identity).map(str::to_owned),
+        tags: tags.to_vec(),
+        model: caller.model.map(str::to_owned),
+        headers: if open.headers {
+            caller
+                .headers
+                .iter()
+                .filter(|(name, _)| !is_credential_name(&name.to_ascii_lowercase()))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        },
         ..RequestFacts::default()
     }
 }
@@ -362,15 +397,14 @@ impl SnapshotGuardrailBinder {
         let params = params_of(row, resolved.overrides.get(&id));
         let sticky = sticky_of(&params);
         let in_spend = params.get("in_spend").and_then(Value::as_bool);
-        let instance = instance_of(row, params, (models.clone(), facts_of(ctx.principal)))?;
-        let metering = self
-            .runner
-            .metering(&instance)
-            .filter(|_| modes.contains(&Mode::PreCall))
-            .map(|metering| Metering {
-                in_spend: in_spend.unwrap_or(metering.in_spend),
-                ..metering
-            });
+        let open = resolved.disclosure.get(&id).copied().unwrap_or_default();
+        let facts = facts_of(ctx.principal, (ctx.caller, &ctx.controls.tags), open);
+        let instance = instance_of(row, params, (models.clone(), facts))?;
+        let metering = self.runner.metering(&instance).map(|metering| Metering {
+            in_spend: in_spend.unwrap_or(metering.in_spend),
+            ..metering
+        });
+        let pre_attached = metering.is_some() && modes.contains(&Mode::PreCall);
         let plugin = GuardrailPlugin::new(
             Arc::clone(&self.runner),
             GuardrailPluginSpec {
@@ -381,7 +415,8 @@ impl SnapshotGuardrailBinder {
                 protocol: ctx.protocol,
                 model: ctx.group.id,
                 streaming: ctx.stream,
-                pre_attached: metering.is_some(),
+                pre_attached,
+                metered: metering.is_some(),
             },
         )?;
         Ok(Some(Bound {
@@ -443,5 +478,8 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
 }
 
 fn source_names(sources: &[MountSource]) -> Vec<String> {
-    sources.iter().map(|source| format!("{source:?}")).collect()
+    sources
+        .iter()
+        .map(|source| source.as_str().to_owned())
+        .collect()
 }

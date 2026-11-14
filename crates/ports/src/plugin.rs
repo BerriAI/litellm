@@ -4,12 +4,15 @@
 //! working copy of the context, so the chain, not the plugin, decides whether a change is
 //! acceptable.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::block::GuardrailBlocked;
 use litellm_domain::guardrails::failure::GuardrailUnavailable;
 use litellm_domain::ids::{ApiKeyId, GuardrailId, OrgId, TeamId};
+use litellm_domain::usage::GuardrailUnitName;
 
 /// Which pipeline hooks a plugin subscribes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,7 +86,7 @@ pub enum RejectDetail {
 
 /// What a plugin decided about the call.
 #[derive(Debug, Clone, PartialEq)]
-pub enum PluginOutcome {
+pub enum PluginAction {
     Continue,
     Reject {
         status: u16,
@@ -93,6 +96,68 @@ pub enum PluginOutcome {
     },
     /// The plugin changed the view it was given.
     Modify,
+}
+
+/// How far a paid plugin's vendor got in one hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VendorCall {
+    NotCalled,
+    Completed,
+    Failed,
+}
+
+impl VendorCall {
+    pub fn called(self) -> bool {
+        !matches!(self, VendorCall::NotCalled)
+    }
+}
+
+/// What a paid plugin's hook cost: the units the vendor reported and whether it was called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSettlement {
+    pub units: BTreeMap<GuardrailUnitName, u64>,
+    pub vendor: VendorCall,
+}
+
+/// What a plugin decided about the call and what it cost. `settlement` is `None` for a plugin
+/// that costs nothing and `Some` from every hook of a paid one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginOutcome {
+    pub action: PluginAction,
+    pub settlement: Option<PluginSettlement>,
+}
+
+impl PluginOutcome {
+    pub const CONTINUE: PluginOutcome = PluginOutcome {
+        action: PluginAction::Continue,
+        settlement: None,
+    };
+
+    pub const MODIFY: PluginOutcome = PluginOutcome {
+        action: PluginAction::Modify,
+        settlement: None,
+    };
+
+    pub fn reject(
+        status: u16,
+        code: String,
+        message: String,
+        detail: Option<RejectDetail>,
+    ) -> PluginOutcome {
+        PluginOutcome {
+            action: PluginAction::Reject {
+                status,
+                code,
+                message,
+                detail,
+            },
+            settlement: None,
+        }
+    }
+
+    pub fn settled(self, settlement: Option<PluginSettlement>) -> PluginOutcome {
+        PluginOutcome { settlement, ..self }
+    }
 }
 
 /// A plugin's own failure. Carries no detail, so nothing from the request can leak through it.
@@ -107,7 +172,7 @@ pub enum PluginError {
 pub type PluginResult = Result<PluginOutcome, PluginError>;
 
 fn proceed<'a>() -> BoxFuture<'a, PluginResult> {
-    std::future::ready(Ok(PluginOutcome::Continue)).boxed()
+    std::future::ready(Ok(PluginOutcome::CONTINUE)).boxed()
 }
 
 /// A pipeline plugin. Every hook defaults to `Continue`; `hooks` declares which ones run.

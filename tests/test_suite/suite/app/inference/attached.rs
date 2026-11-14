@@ -21,6 +21,7 @@ use litellm_app::inference::{
     AttachedRuntime, CallPipeline, ChatEndpoint, Phase, PricedAs, expand,
 };
 use litellm_app::ops::PgHealthFeed;
+use litellm_app::plugins::SettlementLog;
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::{
     AttachedRole, CallEnd, ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin,
@@ -142,6 +143,18 @@ impl AttachedRuntime for ScriptedAttached {
             None => AttachedRun::not_invoked(item.resource),
         };
         Box::pin(std::future::ready(run))
+    }
+
+    fn settle(
+        &self,
+        call: &AttachedCall<'_>,
+        item: &AttachedItem,
+        log: &SettlementLog,
+    ) -> AttachedRun {
+        match self.delegated() {
+            Some(runtime) => runtime.settle(call, item, log),
+            None => AttachedRun::not_invoked(item.resource),
+        }
     }
 }
 
@@ -1232,23 +1245,28 @@ async fn cache_hit_settles_primary_zero_but_cache_embedding_attached_still_settl
         let recorded = events(&rig, request).await;
         assert_eq!(
             recorded.len(),
-            2,
-            "the main call and the embedding: {recorded:?}"
+            3,
+            "the main call, the post check that was not invoked and the embedding: {recorded:?}"
         );
         assert_eq!(
             (recorded[0].1.as_str(), recorded[0].6, recorded[0].9),
             ("primary", Decimal::ZERO, true)
         );
-        assert_eq!(recorded[1].2.as_deref(), Some("cache_embedding"));
-        assert_eq!(recorded[1].6, embedding_cost(&rig, 300).amount());
+        assert_eq!(recorded[1].2.as_deref(), Some("guardrail_post"));
+        assert_eq!(
+            (recorded[1].5.as_deref(), recorded[1].6),
+            (Some("proven_zero"), Decimal::ZERO)
+        );
+        assert_eq!(recorded[2].2.as_deref(), Some("cache_embedding"));
+        assert_eq!(recorded[2].6, embedding_cost(&rig, 300).amount());
         let rows = ops(&rig, request).await;
         let post = rows
             .iter()
             .find(|row| row.2.as_deref() == Some("guardrail_post"))
             .unwrap();
         assert_eq!(
-            post.4, "cancelled",
-            "never dispatched, so its reservation is released"
+            post.4, "settled",
+            "a hit still runs the output checks, so the check is dispatched and ends not invoked"
         );
         rig.close().await;
     })

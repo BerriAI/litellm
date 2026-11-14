@@ -28,6 +28,10 @@ const BYTES_PER_SECOND_DIVISOR: Decimal = Decimal::ONE_THOUSAND;
 const RERANK_DOCUMENTS_PER_UNIT: u64 = 100;
 const REQUESTS_PER_CALL: u64 = 1;
 
+/// The most characters one output token of a response is assumed to carry when a guardrail check
+/// of the response is bounded from the output token cap.
+pub const GUARDRAIL_OUTPUT_CHARS_PER_TOKEN: u64 = 64;
+
 /// The image tier a request selects; `Auto` bills the highest tier of the entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageTierBound {
