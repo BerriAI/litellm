@@ -83,7 +83,7 @@ const BOUND: &str = "0.05";
 /// The configuration deadline of the test authenticator (`AuthConfig::default`).
 const DEADLINE: Duration = Duration::from_secs(120);
 
-type Service = AdmissionService<
+pub(in crate::app) type Service = AdmissionService<
     PgBillingRepo,
     RedisLimiter,
     PgEndUserRepo,
@@ -3702,7 +3702,7 @@ impl Stack {
         self.publish().await;
     }
 
-    async fn publish(&mut self) {
+    pub(in crate::app) async fn publish(&mut self) {
         let mut tx = self.fx.h.pool.begin().await.unwrap();
         bump(&mut tx, &ConfigScope::Global).await.unwrap();
         tx.commit().await.unwrap();

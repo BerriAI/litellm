@@ -1,6 +1,7 @@
 //! MCP gateway use cases (design §8.10).
 
 pub mod authz;
+pub mod call;
 pub mod catalog;
 pub mod credentials;
 pub mod discovery;
