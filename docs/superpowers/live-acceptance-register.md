@@ -751,10 +751,10 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | featherless_ai chat | `LITELLM_TEST_FEATHERLESS_AI_API_KEY` | `/v1/completions` 官方不再支持，实现不声明，页面列出的 `top_k`、`min_p`、`repetition_penalty` 是否需要 `extra` 声明，`tools` 是否被接受，`stream_options` 是否被接受（实现拒绝），流式末块 `usage` 与 `cost` 字段 |
-| hyperbolic chat | `LITELLM_TEST_HYPERBOLIC_API_KEY` | 基址 `https://api.hyperbolic.ai/inference/v1` 是否可达，`tool_choice` 页面只写 `auto`（实现不声明，等引擎形态裁定），`n`、`seed`、惩罚项是否被接受，`include_usage` 是否出现在最终块 |
+| hyperbolic chat | `LITELLM_TEST_HYPERBOLIC_API_KEY` | 基址 `https://api.hyperbolic.ai/inference/v1` 是否可达，`tool_choice` 页面只写 `auto`（实现只接受 `auto`，E-P5E-5），其它取值上游是否真的拒绝，`n`、`seed`、惩罚项是否被接受，`include_usage` 是否出现在最终块 |
 | lambda_ai chat | `LITELLM_TEST_LAMBDA_AI_API_KEY` | 文档迁到 `docs.lambda.com` 后页上没有推理 API，基址 `https://api.lambda.ai/v1` 来自参考实现，是否仍可用，参数表与流式用量 |
 | llamafile chat | 本地 llamafile 服务 | 默认端口 8080 的 `/v1/chat/completions`，是否不要求密钥，流式用量，参数表 |
-| meta_llama chat | `LITELLM_TEST_META_LLAMA_API_KEY` | `https://api.llama.com/compat/v1` 是否仍服务，现行文档写 `https://api.meta.ai/v1`，`response_format` 只在 `json_schema` 时被接受（实现不声明） |
+| meta_llama chat | `LITELLM_TEST_META_LLAMA_API_KEY` | `https://api.llama.com/compat/v1` 是否仍服务，现行文档写 `https://api.meta.ai/v1`，`response_format` 只在 `json_schema` 时被接受（实现只接受该类型，E-P5E-5） |
 | nano-gpt chat | `LITELLM_TEST_NANO_GPT_API_KEY` | 基址 `https://api.nano-gpt.com/api/v1`，`n`、`logit_bias`、`logprobs` 等参考实现参数是否被接受，`include_usage` 与 `usage.cost` |
 | nebius chat、text completion、embeddings | `LITELLM_TEST_NEBIUS_API_KEY` | 基址 `https://api.tokenfactory.nebius.com/v1`，`seed`、`best_of` 页面没有列出（实现拒绝），embeddings 的单次输入上限页面没有写（实现不声明 `max_batch`），`service_tier` 值 |
 | v0 chat | `LITELLM_TEST_V0_API_KEY` | `https://v0.app/docs/api/model` 返回 404，基址 `https://api.v0.dev/v1` 与只有 `stream`、`tools`、`tool_choice` 的参数表来自参考实现，是否接受输出上限参数 |
@@ -768,3 +768,12 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | openai_like chat、responses、messages、text completion、embeddings | `LITELLM_TEST_OPENAI_LIKE_BASE_URL` 与 `LITELLM_TEST_OPENAI_LIKE_API_KEY` | 对一个真实的 OpenAI 形上游，基址由 deployment 给出，Bearer 鉴权，各端点路径是否都在基址之后追加，responses 在 `store: false` 下是否仍接受 `previous_response_id`，messages 端点是否用 Bearer，流式用量（实现按估算），错误状态码（实现 `proven_zero` 为空） |
+
+## 54. P5 引擎增量登记（取值受限的参数，E-P5E-5）
+
+取值限制来自 2026-11-14 读到的厂商页（doc，未录制）。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| sarvam chat | `LITELLM_TEST_SARVAM_API_KEY` | 页面把 `Authorization: Bearer` 与 `api-subscription-key` 并列且标后者可选，实现用后者，是否两者都被接受，`n > 1` 是否确实 400（实现在本地拒绝），`reasoning_effort` 的取值，流式 `usage`（页面没写，实现按估算），模型列表路径（页面没写，实现不声明） |
+| hyperbolic `tool_choice`、meta_llama `response_format` | 各自的密钥 | 实现只放行页面写明的取值（`auto`、`json_schema`），其余取值是否其实被上游接受，若接受可放宽 |
