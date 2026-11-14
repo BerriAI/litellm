@@ -1631,3 +1631,79 @@ async fn an_inline_batch_serves_the_one_model_group_its_deployment_belongs_to() 
     })
     .await;
 }
+
+fn invalid_reason(error: AppError) -> String {
+    match error {
+        AppError::InvalidRequest { reason } => reason,
+        other => panic!("expected a 400, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_inline_upstream_refuses_the_whole_file_naming_the_line_with_a_custom_id_it_cannot_take()
+{
+    bounded(async {
+        let f = F::open_inline("files_inline_custom_id", 1).await;
+        let owner = f.w.owner().await;
+        let longest = "a".repeat(64);
+        let ok = vec![
+            batch_line("c1", MODEL),
+            batch_line(&longest, MODEL),
+            batch_line("Mixed_case-9", MODEL),
+        ];
+        let stored = f.put(&owner, batch_file(&ok)).await.unwrap();
+        assert!(f.kept_lines(&stored.id).await.is_some());
+        let held = f.held(&owner).await;
+        let too_long = "a".repeat(65);
+        let cases = [
+            ("space", "bad id", 3),
+            ("dot", "a.b", 3),
+            ("slash", "a/b", 3),
+            ("non-ascii", "caf\u{e9}", 3),
+            ("empty", "", 3),
+            ("65 characters", too_long.as_str(), 3),
+        ];
+        for (name, id, number) in cases {
+            let lines = vec![
+                batch_line("c1", MODEL),
+                String::new(),
+                batch_line(id, MODEL),
+                batch_line("c4", MODEL),
+            ];
+            let error = f.put(&owner, batch_file(&lines)).await.unwrap_err();
+            let reason = invalid_reason(error);
+            assert!(
+                reason.starts_with(&format!("line {number}:")),
+                "{name}: {reason}"
+            );
+            assert_eq!(f.held(&owner).await, held, "{name}: nothing more is held");
+        }
+        let listed = f
+            .files
+            .list(&owner, None, 100, Some("batch"))
+            .await
+            .unwrap();
+        assert_eq!(listed.data.len(), 1, "only the valid file was stored");
+        f.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_upstream_that_takes_files_as_they_are_keeps_every_custom_id() {
+    bounded(async {
+        let f = F::open("files_plain_custom_id", 1, FilesConfig::default()).await;
+        let owner = f.w.owner().await;
+        let lines = vec![
+            batch_line("bad id", MODEL),
+            batch_line(&"a".repeat(200), MODEL),
+            batch_line("", MODEL),
+        ];
+        let stored = f.put(&owner, batch_file(&lines)).await.unwrap();
+        assert_eq!(f.row(&stored.id).await.state, ResourceState::Active);
+        f.close().await;
+    })
+    .await;
+}
