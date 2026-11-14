@@ -1553,3 +1553,145 @@ async fn disabling_a_disabled_user_is_a_no_op() {
     })
     .await;
 }
+
+async fn mcp_server(pool: &PgPool, name: &str) -> Uuid {
+    let id = to_uuid(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO mcp_servers (id, name, transport, url, auth)
+         VALUES ($1, $2, 'http', 'https://mcp.example.test/rpc', '{\"kind\":\"none\"}'::jsonb)",
+        id,
+        name
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn identity_provider(pool: &PgPool, name: &str) -> Uuid {
+    let id = to_uuid(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO identity_providers (id, name, kind, config, max_role)
+         VALUES ($1, $2, 'oidc', '{}'::jsonb, 'member')",
+        id,
+        name
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn seed_mcp_state(pool: &PgPool, user: UserId, org: OrgId, server: Uuid, idp: Uuid) {
+    let (user, org) = (to_uuid(user.ulid()), to_uuid(org.ulid()));
+    sqlx::query!(
+        "INSERT INTO mcp_user_variables (id, user_id, org_id, server_id, ciphertext, dek_wrapped)
+         VALUES ($1, $2, $3, $4, '\\x00'::bytea, '\\x00'::bytea)",
+        to_uuid(Ulid::new()),
+        user,
+        org,
+        server
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO mcp_sso_assertions (id, user_id, org_id, idp_id, ciphertext, dek_wrapped, expires_at)
+         VALUES ($1, $2, $3, $4, '\\x00'::bytea, '\\x00'::bytea, now() + interval '1 hour')",
+        to_uuid(Ulid::new()),
+        user,
+        org,
+        idp
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO mcp_user_credentials (id, user_id, org_id, server_id, kind, ciphertext, dek_wrapped)
+         VALUES ($1, $2, $3, $4, 'api_key', '\\x00'::bytea, '\\x00'::bytea)",
+        to_uuid(Ulid::new()),
+        user,
+        org,
+        server
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// How many variables, assertions and credentials the organization holds.
+async fn org_mcp_state(pool: &PgPool, org: OrgId) -> (i64, i64, i64) {
+    let row = sqlx::query!(
+        r#"SELECT (SELECT count(*) FROM mcp_user_variables WHERE org_id = $1) AS "variables!",
+                  (SELECT count(*) FROM mcp_sso_assertions WHERE org_id = $1) AS "assertions!",
+                  (SELECT count(*) FROM mcp_user_credentials WHERE org_id = $1) AS "credentials!""#,
+        to_uuid(org.ulid())
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (row.variables, row.assertions, row.credentials)
+}
+
+/// How many variables, assertions and credentials the user holds, in every organization.
+async fn user_mcp_state(pool: &PgPool, user: UserId) -> (i64, i64, i64) {
+    let row = sqlx::query!(
+        r#"SELECT (SELECT count(*) FROM mcp_user_variables WHERE user_id = $1) AS "variables!",
+                  (SELECT count(*) FROM mcp_sso_assertions WHERE user_id = $1) AS "assertions!",
+                  (SELECT count(*) FROM mcp_user_credentials WHERE user_id = $1) AS "credentials!""#,
+        to_uuid(user.ulid())
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (row.variables, row.assertions, row.credentials)
+}
+
+#[tokio::test]
+async fn deleting_an_organization_purges_its_users_mcp_state_and_only_its_own() {
+    bounded(async {
+        let h = harness("cascade_org_mcp_state").await;
+        let gone = h.org("gone").await;
+        let kept = h.org("kept").await;
+        let server = mcp_server(&h.pool, "tools").await;
+        let idp = identity_provider(&h.pool, "login").await;
+        let in_gone = h.user("u@example.test", None).await;
+        let in_kept = h.user("v@example.test", None).await;
+        seed_mcp_state(&h.pool, in_gone, gone, server, idp).await;
+        seed_mcp_state(&h.pool, in_kept, kept, server, idp).await;
+        assert_eq!(org_mcp_state(&h.pool, gone).await, (1, 1, 1));
+
+        h.tenancy.delete_org(&h.root, gone).await.unwrap();
+        assert_eq!(org_mcp_state(&h.pool, gone).await, (0, 0, 0));
+        assert_eq!(org_mcp_state(&h.pool, kept).await, (1, 1, 1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn disabling_a_user_purges_their_mcp_state_in_every_organization_and_only_theirs() {
+    bounded(async {
+        let h = harness("cascade_user_mcp_state").await;
+        let a = h.org("a").await;
+        let b = h.org("b").await;
+        let (first, second) = (
+            mcp_server(&h.pool, "first").await,
+            mcp_server(&h.pool, "second").await,
+        );
+        let (idp_one, idp_two) = (
+            identity_provider(&h.pool, "one").await,
+            identity_provider(&h.pool, "two").await,
+        );
+        let user = h.user("u@example.test", None).await;
+        let other = h.user("v@example.test", None).await;
+        seed_mcp_state(&h.pool, user, a, first, idp_one).await;
+        seed_mcp_state(&h.pool, user, b, second, idp_two).await;
+        seed_mcp_state(&h.pool, other, a, first, idp_two).await;
+        assert_eq!(user_mcp_state(&h.pool, user).await, (2, 2, 2));
+
+        h.tenancy.disable_user(&h.root, user).await.unwrap();
+        assert_eq!(user_mcp_state(&h.pool, user).await, (0, 0, 0));
+        assert_eq!(user_mcp_state(&h.pool, other).await, (1, 1, 1));
+    })
+    .await;
+}

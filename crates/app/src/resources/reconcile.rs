@@ -213,7 +213,11 @@ impl ManagedResourceService {
             .map_err(store_error)?;
         for row in pending {
             let Some(deleter) = self.deleter_of(&row.kind) else {
-                tracing::warn!(event = "no_deleter_for_kind", kind = %row.kind);
+                if self.orphan_without_deleter(&row, now).await? {
+                    report.orphaned += 1;
+                } else {
+                    report.pending += 1;
+                }
                 continue;
             };
             match self.drive_deletion(deleter, &row, true).await? {
@@ -223,6 +227,32 @@ impl ManagedResourceService {
             }
         }
         Ok(report)
+    }
+
+    /// A resource whose kind has no deleter on this instance waits `no_deleter_timeout` (another
+    /// instance of a rolling deployment may serve the kind) and then goes to `orphaned` with an
+    /// alert. Whether it was orphaned just now is returned. An orphan stays one and is deleted
+    /// as soon as a deleter exists.
+    async fn orphan_without_deleter(
+        &self,
+        row: &ResourceRow,
+        now: Timestamp,
+    ) -> Result<bool, AppError> {
+        let timeout = SignedDuration::try_from(self.cfg.no_deleter_timeout)
+            .map_err(|_| AppError::Internal("the no-deleter timeout is out of range"))?;
+        let before = now
+            .checked_sub(timeout)
+            .map_err(|_| AppError::Internal("the no-deleter timeout is out of range"))?;
+        let since = row.deleted_at.unwrap_or(row.created_at);
+        if row.state != ResourceState::Deleting || since > before {
+            tracing::warn!(event = "no_deleter_for_kind", kind = %row.kind, resource = %row.id);
+            return Ok(false);
+        }
+        self.move_or_conflict(row, ResourceEvent::RetriesExhausted)
+            .await?;
+        tracing::error!(event = "managed_resource_orphaned_without_deleter", resource = %row.id,
+            kind = %row.kind, team = %row.owner.team);
+        Ok(true)
     }
 
     async fn stale_creating(&self, now: Timestamp) -> Result<Vec<ResourceRow>, AppError> {
