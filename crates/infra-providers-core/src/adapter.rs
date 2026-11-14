@@ -58,7 +58,7 @@ use crate::quirks::{
 };
 use crate::spec::{
     AuthKind, ContentMode, KEY_PLACEHOLDER, ModelListingKind, ProtocolsSpec, SpecProtocol,
-    SpecService, StreamFormat, StreamUsage, UsageSourceSpec, ValidatedSpec, model_of,
+    SpecService, StreamFormat, StreamUsage, UnreadableUsageSpec, UsageSourceSpec, ValidatedSpec, model_of,
 };
 
 /// Largest successful non-streaming response body read.
@@ -850,7 +850,6 @@ impl Upstream {
         if self.spec.spec().usage.source == UsageSourceSpec::Estimated || usage.is_empty() {
             return Ok(Usage::estimated());
         }
-        let value = Value::Object(usage.clone());
         let named: UsageMapping = self
             .spec
             .spec()
@@ -858,6 +857,34 @@ impl Upstream {
             .mapping
             .parse()
             .map_err(|_| malformed())?;
+        let normalized = match self.normalize(protocol, named, Value::Object(usage.clone()), tier) {
+            Ok(normalized) => normalized,
+            Err(Unread::Refused) => return Err(malformed()),
+            Err(Unread::Unreadable) => return self.unreadable(),
+        };
+        if protocol == SpecProtocol::Embeddings {
+            return Ok(normalized);
+        }
+        self.with_extras(normalized, usage)
+    }
+
+    fn unreadable(&self) -> Result<Usage, UpstreamError> {
+        match self.spec.spec().usage.unreadable {
+            UnreadableUsageSpec::Malformed => Err(malformed()),
+            UnreadableUsageSpec::Estimated => {
+                tracing::warn!(spec = %self.spec.spec().id, "compat_usage_unreadable_estimated");
+                Ok(Usage::estimated())
+            }
+        }
+    }
+
+    fn normalize(
+        &self,
+        protocol: SpecProtocol,
+        named: UsageMapping,
+        value: Value,
+        tier: Option<&str>,
+    ) -> Result<Usage, Unread> {
         let mapping = match protocol {
             SpecProtocol::Messages => UsageMapping::Anthropic,
             SpecProtocol::Responses if named == UsageMapping::Xai => UsageMapping::Xai,
@@ -865,7 +892,7 @@ impl Upstream {
             SpecProtocol::Embeddings => return embeddings_usage(value),
             SpecProtocol::Chat | SpecProtocol::TextCompletion => named,
         };
-        let run = |tier: Option<&str>| -> Result<Result<Usage, UsageError>, UpstreamError> {
+        let run = |tier: Option<&str>| -> Result<Result<Usage, UsageError>, Unread> {
             Ok(match mapping {
                 UsageMapping::OpenAiChat => {
                     from_value::<OpenAiChatUsage>(value.clone())?.normalize(tier)
@@ -881,7 +908,7 @@ impl Upstream {
                 UsageMapping::Anthropic => from_value::<AnthropicUsage>(value.clone())?.normalize(),
                 UsageMapping::Gemini | UsageMapping::BedrockConverse | UsageMapping::CohereV2 => {
                     tracing::error!(spec = %self.spec.spec().id, "compat_usage_mapping_not_openai_shaped");
-                    return Err(malformed());
+                    return Err(Unread::Refused);
                 }
             })
         };
@@ -900,11 +927,10 @@ impl Upstream {
             }
             other => other,
         };
-        let normalized = normalized.map_err(|err| {
+        normalized.map_err(|err| {
             tracing::warn!(error = %err, "compat_usage_not_normalized");
-            malformed()
-        })?;
-        self.with_extras(normalized, usage)
+            Unread::Unreadable
+        })
     }
 
     /// The hook's provider-specific meters, which replace the figures of the same name. A name the
@@ -1154,14 +1180,19 @@ fn object_of(raw: &RawValue) -> Result<Map<String, Value>, UpstreamError> {
     }
 }
 
-fn from_value<T: DeserializeOwned>(value: Value) -> Result<T, UpstreamError> {
-    serde_json::from_value(value).map_err(|_| malformed())
+enum Unread {
+    Unreadable,
+    Refused,
+}
+
+fn from_value<T: DeserializeOwned>(value: Value) -> Result<T, Unread> {
+    serde_json::from_value(value).map_err(|_| Unread::Unreadable)
 }
 
 /// Embeddings bill input only.
-fn embeddings_usage(value: Value) -> Result<Usage, UpstreamError> {
+fn embeddings_usage(value: Value) -> Result<Usage, Unread> {
     let usage: embeddings::Usage = from_value(value)?;
-    let input = usage.prompt_tokens.ok_or_else(malformed)?;
+    let input = usage.prompt_tokens.ok_or(Unread::Unreadable)?;
     Ok(Usage {
         input_uncached: input,
         requests: 1,

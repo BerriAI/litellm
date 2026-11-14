@@ -1727,3 +1727,18 @@ fn protocol_auth_is_checked_like_the_spec_auth() {
     );
     assert!(check(&appended("[auth.chat]\nheader = \"x-api-key\"\nstatic_headers = { \"anthropic-version\" = \"2023-06-01\" }")).is_ok());
 }
+
+#[test]
+fn the_default_unreadable_usage_setting_does_not_change_the_spec_hash() {
+    let base = valid(BASE);
+    let spelled = valid(&edited(&[(
+        "mapping = \"openai_chat\"",
+        "mapping = \"openai_chat\"\nunreadable = \"malformed\"",
+    )]));
+    assert_eq!(base.hash(), spelled.hash());
+    let estimated = valid(&edited(&[(
+        "mapping = \"openai_chat\"",
+        "mapping = \"openai_chat\"\nunreadable = \"estimated\"",
+    )]));
+    assert_ne!(base.hash(), estimated.hash());
+}
