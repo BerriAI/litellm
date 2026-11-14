@@ -1654,7 +1654,11 @@ async fn fireworks_responses_usage_under_other_field_names_settles_estimated() {
         let usage = responses_usage("fireworks_ai", &server, stream)
             .await
             .unwrap();
-        assert_eq!(usage.usage_source, UsageSource::Estimated, "stream {stream}");
+        assert_eq!(
+            usage.usage_source,
+            UsageSource::Estimated,
+            "stream {stream}"
+        );
         assert_eq!(usage.input_uncached, 0, "stream {stream}");
     }
 }

@@ -58,7 +58,8 @@ use crate::quirks::{
 };
 use crate::spec::{
     AuthKind, ContentMode, KEY_PLACEHOLDER, ModelListingKind, ProtocolsSpec, SpecProtocol,
-    SpecService, StreamFormat, StreamUsage, UnreadableUsageSpec, UsageSourceSpec, ValidatedSpec, model_of,
+    SpecService, StreamFormat, StreamUsage, UnreadableUsageSpec, UsageSourceSpec, ValidatedSpec,
+    model_of,
 };
 
 /// Largest successful non-streaming response body read.
