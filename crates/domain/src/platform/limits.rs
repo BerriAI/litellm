@@ -1,0 +1,13 @@
+//! Numeric limits of the platform features that the design fixes (§8.23).
+
+/// Largest skill archive accepted, before and after unpacking (§8.23.4).
+pub const MAX_ZIP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Skills one organization may hold (§8.23.4).
+pub const MAX_ORG_SKILLS: usize = 10_000;
+
+/// Skills the public discovery index lists (§8.23.4).
+pub const MAX_PUBLIC_SKILLS_INDEX: usize = 1_000;
+
+/// Largest stored chunk of a blob (§8.23.4).
+pub const BLOB_CHUNK_BYTES: usize = 8 * 1024 * 1024;
