@@ -8,6 +8,7 @@ use rand::RngCore;
 
 mod compose;
 mod crypto;
+mod docker;
 mod helm;
 mod terraform_modules;
 
