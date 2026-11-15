@@ -19,9 +19,7 @@ use litellm_domain::ids::{DeploymentId, ModelGroupId, OperationId};
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{BillingError, SettleItem, SettleOutcome};
-use litellm_ports::cache::{
-    CacheEntry, CacheError, CacheKey, CacheStore, RetentionSource,
-};
+use litellm_ports::cache::{CacheEntry, CacheError, CacheKey, CacheStore, RetentionSource};
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::Protocol;
 use litellm_ports::secrets::{Envelope, TeamDekRepo};

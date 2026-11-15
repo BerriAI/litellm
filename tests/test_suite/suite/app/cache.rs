@@ -142,8 +142,7 @@ impl Rig {
     async fn cold_cache_with_l1(&self, world: &World) -> (TestCache, Arc<MemoryCache>) {
         let l1 = Arc::new(MemoryCache::new(1 << 20));
         (
-            self.build(world, Arc::clone(&l1), Arc::new(NoLimits))
-                .await,
+            self.build(world, Arc::clone(&l1), Arc::new(NoLimits)).await,
             l1,
         )
     }
