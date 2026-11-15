@@ -10,6 +10,7 @@ mod compose;
 mod crypto;
 mod docker;
 mod helm;
+mod homebrew;
 mod helm_render;
 mod terraform_modules;
 
