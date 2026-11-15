@@ -8,6 +8,7 @@ pub mod bench_upstream;
 pub mod catalog_sync;
 pub mod db;
 pub mod deps;
+pub mod gates;
 pub mod gen_integrations;
 pub mod k6_quantiles;
 pub mod p8_guards;

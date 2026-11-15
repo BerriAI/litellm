@@ -18,7 +18,7 @@
 //! `--smoke` (5 s at 20 req/s, no warm-up, one run) is always `non_conforming`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -61,7 +61,7 @@ use litellm_util::secret::SecretValue;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::watch;
@@ -76,6 +76,7 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{Layer, Registry};
 use ulid::Ulid;
 use url::Url;
+use xtask::gates::calibration::{Attestation, Calibration};
 
 /// adr_007 §4 dataset: organizations, teams per organization, keys per team.
 const ORGS: usize = 1000;
@@ -116,25 +117,6 @@ const WAIT_SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
 const DRAIN_LIMIT: Duration = Duration::from_secs(60);
 const POOL_TIMEOUT: Duration = Duration::from_secs(30);
 const PG_ADMIN_VAR: &str = "LITELLM_TEST_PG_ADMIN_URL";
-/// adr_007 §3 envelope, milliseconds: (p50, p99) of R, r, p and C.
-const ENVELOPE: Calibration = Calibration {
-    net: Primitive {
-        p50_ms: 0.25,
-        p99_ms: 0.80,
-    },
-    redis: Primitive {
-        p50_ms: 0.30,
-        p99_ms: 1.00,
-    },
-    statement: Primitive {
-        p50_ms: 0.40,
-        p99_ms: 1.20,
-    },
-    commit: Primitive {
-        p50_ms: 1.50,
-        p99_ms: 4.00,
-    },
-};
 /// Sentinel of the shared phase index outside the measured phases.
 const NOT_MEASURING: usize = usize::MAX;
 /// Size of the sealed event body of `--content redacted`.
@@ -146,10 +128,6 @@ enum BenchError {
     Config(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("calibration file: {0}")]
-    Calibration(#[from] toml::de::Error),
-    #[error("environment attestation file: {0}")]
-    Attestation(toml::de::Error),
     #[error("report: {0}")]
     Report(#[from] toml::ser::Error),
     #[error("postgres: {0}")]
@@ -158,7 +136,7 @@ enum BenchError {
     Pool(#[from] PoolError),
     #[error("catalog: {0}")]
     Catalog(String),
-    #[error("database rebuild: {0}")]
+    #[error("xtask: {0}")]
     Xtask(#[from] xtask::XtaskError),
     #[error("task: {0}")]
     Join(#[from] tokio::task::JoinError),
@@ -238,168 +216,6 @@ struct Cli {
     /// the settlement transaction, plan D28).
     #[arg(long, value_enum, default_value_t = ContentTier::None)]
     content: ContentTier,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Primitive {
-    p50_ms: f64,
-    p99_ms: f64,
-}
-
-/// The adr_007 §3 calibration primitives.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Calibration {
-    #[serde(rename = "R")]
-    net: Primitive,
-    #[serde(rename = "r")]
-    redis: Primitive,
-    #[serde(rename = "p")]
-    statement: Primitive,
-    #[serde(rename = "C")]
-    commit: Primitive,
-}
-
-impl Calibration {
-    fn load(path: &Path) -> Result<Calibration, BenchError> {
-        let c: Calibration = toml::from_str(&std::fs::read_to_string(path)?)?;
-        let all = [c.net, c.redis, c.statement, c.commit];
-        if all.iter().any(|p| {
-            !(p.p50_ms.is_finite() && p.p99_ms.is_finite() && p.p50_ms > 0.0) || p.p99_ms < p.p50_ms
-        }) {
-            return Err(BenchError::Config(
-                "calibration values must be finite, positive and p99 ≥ p50".to_owned(),
-            ));
-        }
-        Ok(c)
-    }
-
-    /// Every primitive at or below its envelope value at both percentiles (adr_007 §3).
-    fn within_envelope(&self) -> bool {
-        let pairs = [
-            (self.net, ENVELOPE.net),
-            (self.redis, ENVELOPE.redis),
-            (self.statement, ENVELOPE.statement),
-            (self.commit, ENVELOPE.commit),
-        ];
-        pairs
-            .iter()
-            .all(|(m, e)| m.p50_ms <= e.p50_ms && m.p99_ms <= e.p99_ms)
-    }
-
-    /// `H_adm = 2p + C` (lock statement and one statement after it, then the commit), p50.
-    fn h_adm_ms(&self) -> f64 {
-        2.0 * self.statement.p50_ms + self.commit.p50_ms
-    }
-
-    /// `H_set = 3p + C` (lock statement and two statements after it, then the commit), p50.
-    fn h_set_ms(&self) -> f64 {
-        3.0 * self.statement.p50_ms + self.commit.p50_ms
-    }
-
-    /// `Θ_max = 1 / (H_adm + H_set)` in requests per second.
-    fn theta_max_rps(&self) -> f64 {
-        1000.0 / (self.h_adm_ms() + self.h_set_ms())
-    }
-}
-
-/// One host role of the adr_007 §2 topology.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Host {
-    count: u32,
-    vcpu: u32,
-    memory_gib: u32,
-    instance_type: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NetworkFacts {
-    single_availability_zone: bool,
-    single_subnet: bool,
-    bandwidth_gbps: u32,
-    arch: String,
-    os: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GatewayFacts {
-    host: Host,
-    tokio_worker_threads: u32,
-    cargo_profile: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PgBouncerFacts {
-    host: Host,
-    version: String,
-    pool_mode: String,
-    default_pool_size: u32,
-    max_client_conn: u32,
-    max_prepared_statements: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PostgresFacts {
-    primary: Host,
-    standby: Host,
-    version: String,
-    pg_test_fsync_fdatasync_8k_avg_ms: f64,
-    synchronous_commit: String,
-    synchronous_standby_names: String,
-    fsync: String,
-    full_page_writes: String,
-    wal_sync_method: String,
-    wal_level: String,
-    commit_delay: u32,
-    wal_buffers: String,
-    shared_buffers: String,
-    max_wal_size: String,
-    checkpoint_timeout: String,
-    checkpoint_completion_target: f64,
-    wal_compression: String,
-    max_connections: u32,
-    autovacuum: String,
-    standby_hot_standby: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RedisFacts {
-    host: Host,
-    version: String,
-    primaries: u32,
-    replicas: u32,
-    cluster_mode: bool,
-    appendonly: String,
-}
-
-/// The operator's statement of the adr_007 §2 topology (`--environment-attestation`). Every
-/// field is required: a file missing one is rejected, so a run is never labelled
-/// `conforming` by inference. The content is copied into the report.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Attestation {
-    attested_by: String,
-    attested_at: String,
-    network: NetworkFacts,
-    gateway: GatewayFacts,
-    pgbouncer: PgBouncerFacts,
-    postgres: PostgresFacts,
-    redis: RedisFacts,
-    mock_upstream: Host,
-    load_generator: Host,
-}
-
-impl Attestation {
-    fn load(path: &Path) -> Result<Attestation, BenchError> {
-        toml::from_str(&std::fs::read_to_string(path)?).map_err(BenchError::Attestation)
-    }
 }
 
 /// Whether the settlements carry a sealed event body (`--content`).

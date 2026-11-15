@@ -9,7 +9,7 @@ use litellm_test_suite::pg::TestDb;
 use toml::{Table, Value};
 
 /// The adr_007 §3 envelope (p50 and p99, milliseconds) as a calibration file.
-const ENVELOPE: &str = "\
+pub(crate) const ENVELOPE: &str = "\
 [R]
 p50_ms = 0.25
 p99_ms = 0.80
@@ -28,7 +28,7 @@ p99_ms = 4.00
 ";
 
 /// An attestation with every adr_007 §2 field present (the §2 values).
-const ATTESTATION: &str = r#"
+pub(crate) const ATTESTATION: &str = r#"
 attested_by = "test-suite"
 attested_at = "2026-11-01T00:00:00Z"
 mock_upstream = { count = 1, vcpu = 8, memory_gib = 16, instance_type = "c-8" }
