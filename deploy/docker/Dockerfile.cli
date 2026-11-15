@@ -1,0 +1,20 @@
+ARG BASE_DIGEST
+ARG RUNTIME_DIGEST
+
+FROM docker.io/library/rust:1.98.0-bookworm@${BASE_DIGEST} AS builder
+ENV CARGO_INCREMENTAL=0
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends musl-tools \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+RUN set -eu; \
+    target="$(uname -m)-unknown-linux-musl"; \
+    rustup target add "$target"; \
+    cargo build --profile release-fast --locked --target "$target" -p litellm-cli --bin litellm; \
+    install -D "target/$target/release-fast/litellm" /out/litellm
+
+FROM gcr.io/distroless/static-debian12:nonroot@${RUNTIME_DIGEST}
+COPY --from=builder /out/litellm /litellm
+USER 65532:65532
+ENTRYPOINT ["/litellm"]
