@@ -22,6 +22,7 @@ use litellm_app::guardrails::binder::NoModelCalls;
 use litellm_app::inference::{CallResponse, ChatEndpoint, ClientStream, ResponseBody};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::cost::apply::{PricingContext, apply};
+use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Blocked, Verdict};
@@ -76,6 +77,7 @@ struct Case {
     row: &'static str,
     stream_policy: Option<&'static str>,
     params: Option<&'static str>,
+    output_chars_per_token: u64,
 }
 
 impl Case {
@@ -90,6 +92,7 @@ impl Case {
             row: PRICED_ROW,
             stream_policy: None,
             params: None,
+            output_chars_per_token: GUARDRAIL_OUTPUT_CHARS_PER_TOKEN,
         }
     }
 }
@@ -252,8 +255,10 @@ async fn prepare_group(
     }
     publish_all(&mut rig).await;
     wire(&rig, registry, Arc::new(NoModelCalls));
-    rig.attached
-        .delegate(Arc::new(GuardrailAttached::new(Arc::new(SystemClock))));
+    rig.attached.delegate(Arc::new(GuardrailAttached::new(
+        Arc::new(SystemClock),
+        case.output_chars_per_token,
+    )));
     (rig, calls, guardrail)
 }
 
@@ -603,6 +608,32 @@ async fn a_post_check_settles_at_the_reported_units_or_at_its_bound() {
         );
         assert_eq!(amount(check.10), check.11, "settled at the bound it reserved");
         silent.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_post_check_bound_follows_the_configured_characters_per_token() {
+    bounded(async {
+        let capped = json!({
+            "model": "main",
+            "max_tokens": 10,
+            "messages": [{ "role": "user", "content": "hi" }],
+        });
+        let case = Case {
+            output_chars_per_token: 3 * CHARS_PER_UNIT,
+            ..at(POST, Answer::Silent)
+        };
+        let ran = run_input("gr_bill_post_chars_per_token", case, capped).await;
+        ran.outcome.as_ref().unwrap();
+        let rows = ops(&ran.rig, ran.request).await;
+        assert_eq!(
+            rows[1].11,
+            guardrail_cost(&ran.rig, 30).amount(),
+            "10 output tokens at three units of characters each"
+        );
+        ran.rig.close().await;
     })
     .await;
 }

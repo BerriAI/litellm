@@ -125,6 +125,7 @@ use crate::infra_postgres::billing::{
 use crate::support::LogBuf;
 
 const DAY: Duration = Duration::from_secs(86_400);
+const GUARDRAIL_RESULTS_RETENTION_DAYS: u32 = 90;
 
 /// The fixed past month the cases attach a partition for (static DDL, any year works).
 const PAST_MONTH: &str = "spend_events_p202001";
@@ -242,6 +243,7 @@ fn maintenance_at<C: Clock>(
         ahead_months: DEFAULT_AHEAD_MONTHS,
         retention_months,
         max_bytes: None,
+        guardrail_results_retention_days: GUARDRAIL_RESULTS_RETENTION_DAYS,
         month_margin: DEFAULT_MONTH_MARGIN,
     }
 }
@@ -462,11 +464,11 @@ async fn partitions_are_created_three_partitions_ahead() {
         // BEGIN + fence + lock_timeout + the partition function, per write transaction.
         assert_eq!(
             statement_counts(&cap, "partitions.ensure_txn"),
-            vec![counted(4, 0); 4]
+            vec![counted(4, 0); 5]
         );
         assert_eq!(
             statement_counts(&cap, "partitions.drop_txn"),
-            vec![counted(4, 0)]
+            vec![counted(4, 0); 2]
         );
         for span in cap.closed("partitions.ensure_txn") {
             assert!(span.contains_key("db.lock_held_us"), "{span:?}");
@@ -1992,4 +1994,90 @@ mod lifecycle_and_ptu {
         })
         .await;
     }
+}
+
+async fn guardrail_result_at(l: &Ledger, at: &str) {
+    sqlx::query!(
+        "INSERT INTO guardrail_results (created_at, request_id, guardrail_id, mode, status, duration_ms, org_id)
+         VALUES ($1::text::timestamptz, gen_random_uuid(), gen_random_uuid(), 'pre_call', 'success', 1, $2)",
+        at,
+        to_uuid(l.tenant.org)
+    )
+    .execute(&l.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn guardrail_results_partitions_expire_whole_and_rollups_stay() {
+    bounded(async {
+        let l = Ledger::open("jobs_p2_guardrail_results_retention", 2).await;
+        let (lock, lease, _) = leases(&l, "partition_maintenance").await;
+        sqlx::query!(
+            "CREATE TABLE guardrail_results_p202602 PARTITION OF guardrail_results
+               FOR VALUES FROM ('2026-02-01 00:00:00+00') TO ('2026-03-01 00:00:00+00')"
+        )
+        .execute(&l.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "CREATE TABLE guardrail_results_p202603 PARTITION OF guardrail_results
+               FOR VALUES FROM ('2026-03-01 00:00:00+00') TO ('2026-04-01 00:00:00+00')"
+        )
+        .execute(&l.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "CREATE TABLE guardrail_results_p202604 PARTITION OF guardrail_results
+               FOR VALUES FROM ('2026-04-01 00:00:00+00') TO ('2026-05-01 00:00:00+00')"
+        )
+        .execute(&l.pool)
+        .await
+        .unwrap();
+        for at in ["2026-02-10T00:00:00Z", "2026-03-05T00:00:00Z", "2026-04-20T00:00:00Z"] {
+            guardrail_result_at(&l, at).await;
+        }
+        sqlx::query!(
+            "INSERT INTO guardrail_rollups (day, subject_kind, subject_id, org_id, team_id, decision, count)
+             VALUES ('2026-02-10', 'guardrail', gen_random_uuid(), $1, $2, 'success', 7)",
+            to_uuid(l.tenant.org),
+            to_uuid(l.tenant.team)
+        )
+        .execute(&l.pool)
+        .await
+        .unwrap();
+
+        let clock = FixedClock(ts("2026-06-15T00:00:00Z"));
+        maintenance_at(&l, DEFAULT_RETENTION_MONTHS, clock)
+            .run_once(&lease)
+            .await
+            .unwrap();
+
+        let kept = attached(&l, PartitionedTable::GuardrailResults).await;
+        assert!(!kept.contains(&"guardrail_results_p202602".to_owned()), "{kept:?}");
+        for name in ["guardrail_results_p202603", "guardrail_results_p202604"] {
+            assert!(kept.contains(&name.to_owned()), "{name}: {kept:?}");
+        }
+        let days = sqlx::query_scalar!(
+            r#"SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS "day!" FROM guardrail_results ORDER BY 1"#
+        )
+        .fetch_all(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            days,
+            vec!["2026-03-05", "2026-04-20"],
+            "a partition goes whole once it ended, and not before, even when some of its rows are older than the retention"
+        );
+        let rollups = sqlx::query_scalar!(r#"SELECT count FROM guardrail_rollups"#)
+            .fetch_all(&l.pool)
+            .await
+            .unwrap();
+        assert_eq!(rollups, vec![7], "rollups are kept for ever");
+        lock.release(&lease).await.unwrap();
+        lock.close().await;
+        l.close().await;
+    })
+    .await;
 }

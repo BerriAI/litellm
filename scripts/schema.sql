@@ -576,6 +576,7 @@ CREATE TABLE guardrail_results (
   org_id uuid NOT NULL, team_id uuid,
   PRIMARY KEY (created_at, request_id, guardrail_id, mode)
 ) PARTITION BY RANGE (created_at);
+-- 按月分区由 partition_maintenance 预建，整个已结束的分区按 [guardrails] results_retention_days 丢弃（H-T43-2 方案 B）；guardrail_rollups 永久保留
 CREATE TABLE guardrail_results_default PARTITION OF guardrail_results DEFAULT;
 CREATE INDEX guardrail_results_request ON guardrail_results (request_id);
 CREATE TABLE guardrail_rollups (

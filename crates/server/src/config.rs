@@ -40,6 +40,7 @@ use litellm_app::session::WsResponsesConfig;
 use litellm_app::uploads::{BodyLimits, UploadRoute};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::controls::rules::Capability;
+use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
 use litellm_domain::ids::OrgId;
 use litellm_domain::keys::RotationPolicy;
@@ -233,6 +234,8 @@ pub(crate) struct BootstrapConfig {
     pub(crate) cache: CacheSection,
     #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
+    #[serde(default)]
+    pub(crate) guardrails: GuardrailsSection,
     #[serde(default)]
     pub(crate) telemetry: TelemetrySection,
     #[serde(default)]
@@ -2002,6 +2005,37 @@ impl Default for CostBoundSection {
         }
     }
 }
+
+/// `[guardrails]` (plan Task 43): the characters one output token of a response is assumed to carry
+/// when a guardrail check of the response is bounded, and how long `guardrail_results` partitions
+/// are kept after they end. `guardrail_rollups` is kept for ever.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct GuardrailsSection {
+    #[serde(deserialize_with = "de_output_chars_per_token")]
+    pub(crate) output_chars_per_token: u64,
+    #[serde(deserialize_with = "de_results_retention_days")]
+    pub(crate) results_retention_days: u32,
+}
+
+impl Default for GuardrailsSection {
+    fn default() -> Self {
+        GuardrailsSection {
+            output_chars_per_token: GUARDRAIL_OUTPUT_CHARS_PER_TOKEN,
+            results_retention_days: 90,
+        }
+    }
+}
+
+fn de_output_chars_per_token<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    bounded(d, MAX_OUTPUT_CHARS_PER_TOKEN, "output_chars_per_token")
+}
+
+fn de_results_retention_days<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    bounded(d, MAX_RETENTION_DAYS, "results_retention_days")
+}
+
+const MAX_OUTPUT_CHARS_PER_TOKEN: u64 = 4096;
 
 /// `[cache]` (plan Task 26): the in-process L1 and the bound on a lookup.
 #[derive(Debug, Deserialize)]

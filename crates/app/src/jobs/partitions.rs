@@ -47,6 +47,8 @@ pub struct PartitionMaintenance<P, C> {
     pub ahead_months: i32,
     pub retention_months: u32,
     pub max_bytes: Option<u64>,
+    /// Days a `guardrail_results` partition is kept after it ends (`[guardrails] results_retention_days`).
+    pub guardrail_results_retention_days: u32,
     /// Cross-month margin of the size cap ([`DEFAULT_MONTH_MARGIN`]).
     pub month_margin: Duration,
 }
@@ -101,11 +103,32 @@ impl<P: PartitionMaintenanceRepo, C: Clock> Job for PartitionMaintenance<P, C> {
         if let Some(max_bytes) = self.max_bytes {
             self.cap_size(lease, now, floor, max_bytes).await?;
         }
+        self.drop_expired_guardrail_results(lease, now).await?;
         Ok(())
     }
 }
 
 impl<P: PartitionMaintenanceRepo, C: Clock> PartitionMaintenance<P, C> {
+    /// Drops the `guardrail_results` partitions that ended before `now` minus the retention days;
+    /// `guardrail_rollups` is not partitioned and is never touched.
+    async fn drop_expired_guardrail_results(
+        &self,
+        lease: &LeaderLease,
+        now: Timestamp,
+    ) -> Result<(), JobError> {
+        let t = PartitionedTable::GuardrailResults;
+        let cutoff = now
+            .checked_sub(jiff::SignedDuration::from_hours(
+                24 * i64::from(self.guardrail_results_retention_days),
+            ))
+            .map_err(|e| RunFailure::failed(e).into_job_error("partition_maintenance_failed"))?;
+        let dropped = self.repo.drop_before(lease, t, cutoff).await?;
+        if dropped > 0 {
+            tracing::info!(event = "partitions_dropped", table = t.name(), dropped);
+        }
+        Ok(())
+    }
+
     /// Drops `spend_events` months oldest first while the table is over `max_bytes`, never a
     /// month at or after the one of `now − month_margin` or the earliest open operation's.
     async fn cap_size(
