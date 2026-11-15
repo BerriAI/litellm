@@ -16,7 +16,7 @@ use litellm_app::billing::settle_item_cache_hit;
 use litellm_app::cache::key::cache_key;
 use litellm_app::cache::{
     Bypass, CacheControls, CacheDecision, CacheProvenance, CacheRequest, CachedResponse,
-    KeyedControls, MissReason, ResponseCache, RetentionNotRecorded,
+    KeyedControls, MissReason, ResponseCache,
 };
 use litellm_app::secrets::TeamSealer;
 use litellm_domain::admission::scopes::AllowedModels;
@@ -131,7 +131,7 @@ impl Rig {
     }
 
     async fn cache(&self, world: &World) -> TestCache {
-        self.cache_with(world, Arc::new(RetentionNotRecorded)).await
+        self.cache_with(world, Arc::new(NoLimits)).await
     }
 
     /// A cache with the same L2 and an empty L1, as another instance would have.
@@ -142,7 +142,7 @@ impl Rig {
     async fn cold_cache_with_l1(&self, world: &World) -> (TestCache, Arc<MemoryCache>) {
         let l1 = Arc::new(MemoryCache::new(1 << 20));
         (
-            self.build(world, Arc::clone(&l1), Arc::new(RetentionNotRecorded))
+            self.build(world, Arc::clone(&l1), Arc::new(NoLimits))
                 .await,
             l1,
         )
@@ -1246,6 +1246,18 @@ impl RetentionSource for Retention {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let limits = self.limits.clone();
         Box::pin(async move { limits })
+    }
+}
+
+struct NoLimits;
+
+impl RetentionSource for NoLimits {
+    fn limits<'a>(
+        &'a self,
+        _org: OrgId,
+        _team: TeamId,
+    ) -> BoxFuture<'a, Result<RetentionLimits, RetentionError>> {
+        Box::pin(async { Ok(RetentionLimits::default()) })
     }
 }
 
