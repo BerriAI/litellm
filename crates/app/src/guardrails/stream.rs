@@ -16,12 +16,14 @@ use litellm_domain::guardrails::input::{Direction, OnOversize, ScanScope};
 use litellm_domain::guardrails::mounts::FrozenGuardrailSet;
 use litellm_domain::guardrails::stream::{StreamPolicy, StreamPolicyError};
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
+use litellm_ports::plugin::PluginSettlement;
 use litellm_ports::provider::Protocol;
 use tokio_util::sync::CancellationToken;
 
 use super::chunk::{
     ChunkClass, ToolFragment, aggregate_body, classify_chunk, replace_aggregate_body,
 };
+use super::plugin::settlement_of;
 use super::runner::{GuardrailInstance, GuardrailResult, GuardrailRunner};
 pub use super::stage::{AbortCause, LATE_EDIT_REASON, TOOL_EDIT_REASON, TokenMap};
 use super::stage::{Checker, Edge, Plan, Results, Stage, refused};
@@ -352,6 +354,12 @@ impl StreamGuard {
     /// The most severe result each guardrail reached over the whole stream.
     pub fn results(&self) -> Vec<GuardrailResult> {
         self.results.all()
+    }
+
+    /// What the checks so far cost, whether the stream finished or a guardrail or the client
+    /// stopped it: the units of every check that ended, for the settlement of a streamed check.
+    pub fn settlement(&self) -> PluginSettlement {
+        settlement_of(&self.results.all())
     }
 
     /// The frames that may be sent for one chunk, none while text or a tool call is held.

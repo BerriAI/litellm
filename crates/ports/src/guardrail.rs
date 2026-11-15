@@ -3,13 +3,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
-use litellm_domain::guardrails::input::GuardrailInput;
+use litellm_domain::guardrails::input::{GuardrailInput, RequestFacts};
 use litellm_domain::guardrails::mounts::MountCandidate;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{ApiKeyId, GuardrailId, ModelGroupId, OrgId, ProjectId, TeamId};
@@ -137,19 +138,31 @@ pub struct Metering {
     pub free_on_failure: bool,
 }
 
-/// The units one check was billed, reported by the driver from the vendor's answer.
+/// The units one check was billed, reported by the driver from the vendor's answer, and whether
+/// the runner handed the check to the driver at all.
 #[derive(Debug, Default)]
-pub struct UnitMeter(Mutex<BTreeMap<GuardrailUnitName, u64>>);
+pub struct UnitMeter {
+    units: Mutex<BTreeMap<GuardrailUnitName, u64>>,
+    called: AtomicBool,
+}
 
 impl UnitMeter {
     pub fn report(&self, unit: GuardrailUnitName, count: u64) {
-        let mut units = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut units = self.units.lock().unwrap_or_else(PoisonError::into_inner);
         let total = units.entry(unit).or_default();
         *total = total.saturating_add(count);
     }
 
     pub fn take(&self) -> BTreeMap<GuardrailUnitName, u64> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *self.units.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub fn mark_called(&self) {
+        self.called.store(true, Ordering::Release);
+    }
+
+    pub fn called(&self) -> bool {
+        self.called.load(Ordering::Acquire)
     }
 }
 
@@ -157,6 +170,8 @@ pub struct GuardrailCx<'a> {
     pub cfg: &'a ResolvedGuardrail,
     pub mode: Mode,
     pub input: &'a GuardrailInput,
+    pub request: &'a RequestFacts,
+    pub now: jiff::Timestamp,
     pub egress: &'a dyn Egress,
     pub models: &'a dyn ModelCaller,
     pub units: &'a UnitMeter,

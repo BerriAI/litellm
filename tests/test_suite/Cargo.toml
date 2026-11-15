@@ -96,6 +96,7 @@ parquet.workspace = true
 arrow-array.workspace = true
 litellm-infra-guardrails-core.workspace = true
 litellm-infra-guardrails-local.workspace = true
+litellm-infra-guardrails-saas.workspace = true
 litellm-infra-identity.workspace = true
 litellm-infra-mcp.workspace = true
 rmcp.workspace = true

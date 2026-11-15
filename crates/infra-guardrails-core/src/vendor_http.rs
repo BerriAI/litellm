@@ -6,6 +6,7 @@ use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, Method};
 use litellm_domain::guardrails::failure::DriverFailure;
+use litellm_domain::identity::webhook::{SIGNATURE_HEADER, signature_headers};
 use litellm_ports::egress::{Egress, EgressError};
 use litellm_util::secret::SecretValue;
 use serde_json::Value;
@@ -48,10 +49,18 @@ pub fn endpoint(base: &Url, path: &str) -> Result<Url, DriverFailure> {
     Ok(url)
 }
 
+/// The secrets and the clock reading the body of a call is signed with.
+pub struct Signing<'a> {
+    pub secret: &'a SecretValue,
+    pub secret_next: Option<&'a SecretValue>,
+    pub now: i64,
+}
+
 pub struct VendorCall<'a> {
     egress: &'a dyn Egress,
     base: &'a Url,
     headers: HeaderMap,
+    signing: Option<Signing<'a>>,
 }
 
 impl<'a> VendorCall<'a> {
@@ -60,7 +69,15 @@ impl<'a> VendorCall<'a> {
             egress,
             base,
             headers: HeaderMap::new(),
+            signing: None,
         }
+    }
+
+    /// Signs the exact bytes of every body this call sends, one header value per secret. A
+    /// secret that cannot sign fails the call, so a body never goes out unsigned.
+    pub fn signed(mut self, signing: Signing<'a>) -> VendorCall<'a> {
+        self.signing = Some(signing);
+        self
     }
 
     pub fn header(mut self, name: HeaderName, value: HeaderValue) -> VendorCall<'a> {
@@ -80,6 +97,21 @@ impl<'a> VendorCall<'a> {
             .body(Bytes::from(payload))
             .map_err(|_| DriverFailure::Error)?;
         request.headers_mut().extend(self.headers.clone());
+        if let Some(signing) = &self.signing {
+            let values = signature_headers(
+                signing.secret,
+                signing.secret_next,
+                signing.now,
+                request.body(),
+            )
+            .map_err(|_| DriverFailure::Error)?;
+            for value in values {
+                request.headers_mut().append(
+                    HeaderName::from_static(SIGNATURE_HEADER),
+                    HeaderValue::from_str(&value).map_err(|_| DriverFailure::Error)?,
+                );
+            }
+        }
         let response = self
             .egress
             .send(request)

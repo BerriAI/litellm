@@ -426,7 +426,7 @@ git commit -m "feat(xtask): add zero-python repository scan and pre-commit hook"
 
 允许边（行依赖列，其余一律禁止，逐条来自 §5.2）：
 - util → 无；protocol → util；domain → util；ports → util、protocol、domain；app → util、protocol、domain、ports；api-http → util、protocol、domain、app；server → util、protocol、domain、ports、app、任意 infra、api-http；client → util、protocol；cli → util、client；license-signer → util、domain、`infra-license`；test-support → util、protocol、domain、ports、app；sandbox-runner → util、domain、ports、`infra-http`、`infra-secrets`。
-- infra-X → util、protocol、domain、ports；以及 `infra-http`、`infra-cloud-auth`、`infra-secrets`（X 自身除外）；以及族边：`infra-providers-{openai,compat,anthropic,aws,google,azure-ai,native,media,search,vector,agents}` → `infra-providers-core`；`infra-integrations-{tracing,logs,sinks,metrics,finops}` → `infra-integrations-core`；`infra-guardrails-{hosted-api,cloud,local}` → `infra-guardrails-core`；`infra-integrations-core`、`infra-guardrails-core` → `infra-plugins`。
+- infra-X → util、protocol、domain、ports；以及 `infra-http`、`infra-cloud-auth`、`infra-secrets`（X 自身除外）；以及族边：`infra-providers-{openai,compat,anthropic,aws,google,azure-ai,native,media,search,vector,agents}` → `infra-providers-core`；`infra-integrations-{tracing,logs,sinks,metrics,finops}` → `infra-integrations-core`；`infra-guardrails-{saas,cloud,local}` → `infra-guardrails-core`；`infra-integrations-core`、`infra-guardrails-core` → `infra-plugins`。
 - test-suite → 除 server 外的任意 crate；tool（xtask）→ 任意非 dev-only 生产 crate。
 - 任何生产 crate（除 test-support、test-suite、tool 外）依赖 test-support、test-suite 或 tool → `Forbidden`。
 - 自依赖 → `SelfDependency`；任何环 → `Cycle`（DFS，`path` 从字典序最小节点开始并以该节点结束）；无法分类的 workspace 成员 → `UnknownWorkspaceCrate`。

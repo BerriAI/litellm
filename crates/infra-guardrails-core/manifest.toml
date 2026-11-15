@@ -97,3 +97,101 @@ config_schema = "McpSecurityConfig"
 secrets = []
 request_overridable = []
 data_categories = ["tools"]
+
+[[driver]]
+id = "generic_guardrail_api"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "generic_api::GenericGuardrailApiDriver"
+supported_modes = ["pre_call", "post_call", "during_call", "pre_mcp_call", "during_mcp_call", "post_mcp_call"]
+inspects = ["texts", "images", "tools", "tool_calls", "structured_messages", "mcp_args"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "GenericGuardrailApiConfig"
+secrets = ["api_key", "hmac_secret", "hmac_secret_next"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "deepkeep"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "deepkeep::DeepkeepDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "images", "tools", "tool_calls", "structured_messages"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "DeepkeepConfig"
+secrets = ["api_key", "hmac_secret", "hmac_secret_next"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "qostodian_nexus"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "qostodian::QostodianNexusDriver"
+supported_modes = ["pre_call", "post_call", "during_call", "pre_mcp_call", "during_mcp_call", "post_mcp_call"]
+inspects = ["texts", "images", "tools", "tool_calls", "structured_messages", "mcp_args"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "QostodianNexusConfig"
+secrets = ["api_key", "hmac_secret", "hmac_secret_next"]
+request_overridable = []
+data_categories = ["content", "headers"]
+default_api_base = "http://nexus:8800"
+
+[[driver]]
+id = "reco"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "reco::RecoDriver"
+supported_modes = ["pre_call"]
+inspects = ["texts", "images", "tools", "tool_calls", "structured_messages"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "RecoConfig"
+secrets = ["api_key", "hmac_secret", "hmac_secret_next"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "wingback"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "wingback::WingbackDriver"
+supported_modes = ["pre_call", "post_call", "during_call", "pre_mcp_call", "during_mcp_call", "post_mcp_call"]
+inspects = ["texts", "images", "tools", "tool_calls", "structured_messages", "mcp_args"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "WingbackConfig"
+secrets = ["integration_api_key", "hmac_secret", "hmac_secret_next"]
+request_overridable = []
+data_categories = ["content"]
+default_api_base = "https://api.wingback.ai/connectors"
+
+[[driver]]
+id = "cel_rule"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "cel::CelRuleDriver"
+supported_modes = ["pre_call", "post_call", "during_call", "logging_only", "pre_mcp_call", "during_mcp_call", "post_mcp_call", "realtime_input_transcription"]
+inspects = ["texts", "images", "tool_calls", "structured_messages", "mcp_args"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "CelRuleConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content", "tools"]

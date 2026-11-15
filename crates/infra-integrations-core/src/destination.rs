@@ -130,9 +130,9 @@ pub fn config_failure(error: &ConfigError) -> DeliveryError {
     match error {
         ConfigError::UrlRefused => permanent("endpoint_refused"),
         ConfigError::MissingSecret { .. } => permanent("missing_secret"),
-        ConfigError::InvalidField { .. } | ConfigError::UnsupportedTransport => {
-            permanent("config_invalid")
-        }
+        ConfigError::InvalidField { .. }
+        | ConfigError::Rejected { .. }
+        | ConfigError::UnsupportedTransport => permanent("config_invalid"),
     }
 }
 

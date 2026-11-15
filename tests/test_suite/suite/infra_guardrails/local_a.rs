@@ -4,7 +4,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::input::{
-    Direction, GuardrailInput, ScanScope, TextPath, TextRef, ToolCall, ToolDef,
+    Direction, GuardrailInput, RequestFacts, ScanScope, TextPath, TextRef, ToolCall, ToolDef,
 };
 use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Verdict};
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
@@ -88,6 +88,8 @@ async fn run(driver: &dyn GuardrailDriver, config: Value, mode: Mode, texts: &[&
         input: &input,
         egress: &NoEgress,
         models: &NoModels,
+        request: &RequestFacts::default(),
+        now: jiff::Timestamp::UNIX_EPOCH,
         units: &UnitMeter::default(),
     };
     driver.check(&cx).await.unwrap()
@@ -371,6 +373,8 @@ async fn run_tools(
         input: &input,
         egress: &NoEgress,
         models: &NoModels,
+        request: &RequestFacts::default(),
+        now: jiff::Timestamp::UNIX_EPOCH,
         units: &UnitMeter::default(),
     };
     driver.check(&cx).await.unwrap()
@@ -1239,5 +1243,41 @@ mod d21_licensing {
             w.close().await;
         })
         .await;
+    }
+}
+
+#[tokio::test]
+async fn local_drivers_accept_the_framework_params_and_still_refuse_their_own_unknown_keys() {
+    let drivers: [(&str, Box<dyn GuardrailDriver>); 4] = [
+        ("hide-secrets", Box::new(HideSecretsDriver::new())),
+        (
+            "block_code_execution",
+            Box::new(BlockCodeExecutionDriver::new()),
+        ),
+        ("mcp_security", Box::new(McpSecurityDriver::new())),
+        ("tool_permission", Box::new(ToolPermissionDriver::new())),
+    ];
+    for (name, driver) in &drivers {
+        let framework: serde_json::Map<String, Value> =
+            litellm_domain::guardrails::input::FRAMEWORK_PARAMS
+                .iter()
+                .map(|key| ((*key).to_owned(), json!(1)))
+                .collect();
+        assert_eq!(
+            driver
+                .validate(&cfg(Value::Object(framework.clone())))
+                .await,
+            Ok(()),
+            "{name}: the keys the framework reads are not the driver's"
+        );
+        let mut mixed = framework;
+        mixed.insert("surprise".to_owned(), json!(1));
+        assert_eq!(
+            driver.validate(&cfg(Value::Object(mixed))).await,
+            Err(ConfigError::InvalidField {
+                path: "surprise".to_owned()
+            }),
+            "{name}: a key of the driver's own stays refused"
+        );
     }
 }

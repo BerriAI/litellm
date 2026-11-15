@@ -1,0 +1,7 @@
+retrieved = "2026-11-13"
+design = "docs/superpowers/specs/2026-10-31-rust-rewrite-design.md section 8.20.10"
+reference = "litellm/proxy/guardrails/guardrail_hooks/wingback/wingback.py"
+endpoint = "generic protocol, default api_base https://api.wingback.ai/connectors"
+auth = "x-api-key from the integration_api_key secret (optional)"
+extra_config = "app_id, sent as additional_provider_specific_params.wingback_app_id"
+modes = "inherited from the generic driver"

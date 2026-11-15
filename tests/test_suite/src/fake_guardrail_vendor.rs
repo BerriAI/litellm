@@ -46,6 +46,8 @@ pub enum Behavior {
     Delayed(Duration, Box<Behavior>),
     /// Starts a body and breaks the connection before it ends.
     Truncated,
+    /// Answers 302 pointing at `Location`.
+    Redirect(String),
 }
 
 /// One request as the vendor saw it.
@@ -82,6 +84,10 @@ async fn respond(behavior: Behavior) -> Response {
         tokio::time::sleep(wait).await;
         behavior = *next;
     }
+    let location = match &behavior {
+        Behavior::Redirect(to) => Some(to.clone()),
+        _ => None,
+    };
     let (status, body) = match behavior {
         Behavior::Json(value) => (200, Body::from(value.to_string())),
         Behavior::Status(code) => (code, Body::from("{}")),
@@ -93,10 +99,14 @@ async fn respond(behavior: Behavior) -> Response {
                 Err(std::io::Error::other("vendor hung up")),
             ])),
         ),
+        Behavior::Redirect(_) => (302, Body::empty()),
         Behavior::Delayed(..) => (500, Body::empty()),
     };
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if let Some(location) = location.and_then(|to| header::HeaderValue::from_str(&to).ok()) {
+        response.headers_mut().insert(header::LOCATION, location);
+    }
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
@@ -230,6 +240,23 @@ impl LoopbackEgressProvider {
     }
 }
 
+fn egress_with(endpoint: &Url, policy: UrlPolicy) -> Result<Arc<dyn Egress>, EgressError> {
+    let origin = PoolKey::origin_of(endpoint).ok_or(EgressError::Policy)?;
+    let clients = HttpClients::new(HttpConfig::default()).map_err(|_| EgressError::Connect)?;
+    let client = clients
+        .client(
+            PoolKey {
+                purpose: "guardrail-test".to_owned(),
+                origin,
+                tls: TlsProfile::Default,
+                credential: None,
+            },
+            policy,
+        )
+        .map_err(|e| egress_error(&e))?;
+    Ok(Arc::new(LoopbackEgress { client }))
+}
+
 impl EgressProvider for LoopbackEgressProvider {
     fn egress_for(
         &self,
@@ -238,21 +265,23 @@ impl EgressProvider for LoopbackEgressProvider {
         _credential: Option<CredentialId>,
     ) -> Result<Arc<dyn Egress>, EgressError> {
         self.provided.fetch_add(1, Ordering::SeqCst);
-        let origin = PoolKey::origin_of(endpoint).ok_or(EgressError::Policy)?;
         let loopback = "127.0.0.0/8".parse().map_err(|_| EgressError::Policy)?;
-        let clients = HttpClients::new(HttpConfig::default()).map_err(|_| EgressError::Connect)?;
-        let client = clients
-            .client(
-                PoolKey {
-                    purpose: "guardrail-test".to_owned(),
-                    origin,
-                    tls: TlsProfile::Default,
-                    credential: None,
-                },
-                UrlPolicy::with_allowed(vec![loopback]),
-            )
-            .map_err(|e| egress_error(&e))?;
-        Ok(Arc::new(LoopbackEgress { client }))
+        egress_with(endpoint, UrlPolicy::with_allowed(vec![loopback]))
+    }
+}
+
+/// A real vendor over the public internet: every internal address is refused, as in production.
+#[derive(Debug, Default)]
+pub struct PublicEgressProvider;
+
+impl EgressProvider for PublicEgressProvider {
+    fn egress_for(
+        &self,
+        _scope: &IntegrationScope,
+        endpoint: &Url,
+        _credential: Option<CredentialId>,
+    ) -> Result<Arc<dyn Egress>, EgressError> {
+        egress_with(endpoint, UrlPolicy::public_only())
     }
 }
 

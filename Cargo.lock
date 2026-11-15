@@ -1347,6 +1347,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cel-interpreter"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a76c07820046cc8239526fceec6df147a979ae48644dbad274fc3ce38ab0973b"
+dependencies = [
+ "cel-parser",
+ "nom",
+ "paste",
+ "serde",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "cel-parser"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3848,7 +3861,9 @@ dependencies = [
  "litellm-domain",
  "litellm-ports",
  "litellm-util",
+ "serde",
  "serde_json",
+ "serde_path_to_error",
  "thiserror 2.0.21",
  "url",
 ]
@@ -3857,15 +3872,34 @@ dependencies = [
 name = "litellm-infra-guardrails-local"
 version = "0.1.0"
 dependencies = [
+ "cel-interpreter",
+ "cel-parser",
  "futures-util",
  "litellm-domain",
+ "litellm-infra-guardrails-core",
  "litellm-ports",
  "regex",
  "serde",
  "serde_json",
- "serde_path_to_error",
+ "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "litellm-infra-guardrails-saas"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "http",
+ "litellm-domain",
+ "litellm-infra-guardrails-core",
+ "litellm-ports",
+ "serde",
+ "serde_json",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4514,6 +4548,7 @@ dependencies = [
  "litellm-infra-cloud-auth",
  "litellm-infra-guardrails-core",
  "litellm-infra-guardrails-local",
+ "litellm-infra-guardrails-saas",
  "litellm-infra-http",
  "litellm-infra-identity",
  "litellm-infra-integrations-core",

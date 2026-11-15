@@ -4,6 +4,7 @@
 //! JSON verdict envelope (design §8.20.4, §8.20.9). Vendor families depend on this crate and
 //! never on each other.
 
+pub mod config;
 pub mod envelope;
 pub mod vendor_http;
 

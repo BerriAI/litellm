@@ -1,10 +1,12 @@
 //! The unified check input (§8.20.1) and the scan scope that bounds what a driver sees.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use super::failure::GuardrailStatus;
 use super::stream::StreamScope;
-use crate::ids::ModelGroupId;
+use crate::ids::{ApiKeyId, ModelGroupId, OrgId, TeamId, UserId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -125,6 +127,64 @@ impl GuardrailInput {
         self.texts.iter().map(|t| t.text.chars().count()).sum()
     }
 }
+
+/// Who sent the request being checked and what its headers were. Drivers that send data to a
+/// third party take only the parts their declared data categories allow.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestFacts {
+    pub key: Option<ApiKeyId>,
+    pub org: Option<OrgId>,
+    pub team: Option<TeamId>,
+    pub user: Option<UserId>,
+    pub end_user: Option<String>,
+    pub email: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub metadata: BTreeMap<String, String>,
+    /// The tags of the request, from its controls.
+    pub tags: Vec<String>,
+    /// The model name the client asked for.
+    pub model: Option<String>,
+}
+
+/// Words that make a header name a credential: its value never reaches a guardrail.
+const CREDENTIAL_WORDS: [&str; 12] = [
+    "auth",
+    "cookie",
+    "key",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "credential",
+    "session",
+    "bearer",
+    "jwt",
+    "signature",
+];
+
+/// Whether the header `name`, in lower case, can carry a credential.
+pub fn is_credential_name(name: &str) -> bool {
+    CREDENTIAL_WORDS.iter().any(|word| name.contains(word))
+}
+
+/// Instance parameters the framework reads for every driver (scan scope, routing and billing
+/// switches), which a driver's own configuration parser must leave alone.
+pub const FRAMEWORK_PARAMS: [&str; 14] = [
+    "latest_role_message_only",
+    "only_scan_new_messages",
+    "skip_system_message",
+    "skip_tool_message",
+    "scan_only_tool_results",
+    "inspect_embeddings",
+    "max_input_chars",
+    "on_oversize",
+    "skip_unscannable_attachments",
+    "stream_scope",
+    "logging_only_scope",
+    "sticky_session_routing",
+    "in_spend",
+    "data_categories",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OnOversize {

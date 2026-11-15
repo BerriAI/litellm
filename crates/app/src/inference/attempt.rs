@@ -729,9 +729,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }
             Err(error) => {
                 if upstream_cancel.is_cancelled() {
+                    let during = f.chain.await_during().await;
+                    self.record_plugin_settlements(f, &mut ticket, attempt);
                     self.settle_cancelled(f, target, ticket, admitted, &deployment, fallback)
                         .await;
-                    return f.chain.await_during().await.map_or_else(
+                    return during.map_or_else(
                         |rejection| Err(plugin_error(rejection)),
                         |()| Err(AppError::PluginAborted),
                     );
@@ -876,7 +878,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let upstream_cancel = stop
             .upstream
             .map_or_else(CancellationToken::new, CancellationToken::child_token);
-        if !self.svc.plugins.is_empty() {
+        if !f.chain.is_empty() {
             let plugin_stop = stop
                 .upstream
                 .map_or_else(|| upstream_cancel.clone(), Clone::clone);
@@ -1155,10 +1157,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .try_fold(Money::ZERO, |sum, item| sum.checked_add(item.cost.total))
             .ok();
         let mut headers = self.headers(&f, served, Some(deployment.id), fallback, &ticket, row);
-        headers.response_cost = cost;
         let tokens = tokens_of(&usage);
         let reusable = serde_json::to_value(&resp).ok();
-        let final_resp = match self.after_upstream(&f, resp, &ticket).await {
+        let checked = self
+            .after_upstream(&f, resp, &mut ticket, admitted.key.attempt_index)
+            .await;
+        let cost = self.total_cost(&f, &ticket, (cost, admitted.key.attempt_index));
+        headers.response_cost = cost;
+        let final_resp = match checked {
             Ok(response) => response,
             Err(rejection) => {
                 if let Err(error) = settle_with_retries(

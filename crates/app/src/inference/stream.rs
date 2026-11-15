@@ -1366,7 +1366,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         stored: Option<E::Resp>,
     ) -> Spent {
         let LiveAttempt {
-            ticket,
+            mut ticket,
             admitted,
             in_flight,
             probe,
@@ -1379,6 +1379,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         } = live;
         upstream_cancel.cancel();
         let attempt = admitted.key.attempt_index;
+        self.record_plugin_settlements(f, &mut ticket, attempt);
         let served = matches!(ending, Ending::Completed(_));
         let billed = self
             .settle_ending(

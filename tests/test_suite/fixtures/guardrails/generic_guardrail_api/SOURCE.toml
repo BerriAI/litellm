@@ -1,0 +1,11 @@
+# Provenance of the wire contract the webhook guardrail family is tested against.
+# Read from the reference implementation (not enterprise/) on the date below. No sample is a
+# recording of a real vendor, the tests build every request and answer themselves.
+retrieved = "2026-11-13"
+design = "docs/superpowers/specs/2026-10-31-rust-rewrite-design.md sections 8.20.9, 8.20.10"
+reference = "litellm/proxy/guardrails/guardrail_hooks/generic_guardrail_api/generic_guardrail_api.py"
+endpoint = "POST {api_base}/beta/litellm_basic_guardrail_api"
+auth = "x-api-key from the api_key secret (optional), X-LiteLLM-Signature t=<unix>,v1=<hex> over the exact body when hmac_secret is set"
+verdict_field = "action: BLOCKED | NONE | GUARDRAIL_INTERVENED, blocked_reason, texts"
+modes = "pre_call, post_call, during_call, pre_mcp_call, during_mcp_call, post_mcp_call"
+request_headers = "reference allowlist host, accept-encoding, connection, accept, content-type, user-agent, x-stainless-*, x-litellm-*, content-length, plus the instance list; every other header is the value [present]"

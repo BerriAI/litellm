@@ -6,16 +6,18 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_app::guardrails::plugin::{BLOCKED_CODE, GuardrailPlugin, GuardrailPluginSpec};
+use litellm_app::guardrails::plugin::{
+    BLOCKED_CODE, GuardrailPlugin, GuardrailPluginSpec, plugin_id,
+};
 use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
 use litellm_app::guardrails::view::{ChunkText, GuardrailView, view_for};
 use litellm_app::plugins::{
-    DuringScope, FailureMode, PluginBinding, PluginChain, PluginMode, PluginRejection,
+    DuringScope, FailureMode, Hook, PluginBinding, PluginChain, PluginMode, PluginRejection,
     PreCallEffect,
 };
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{DriverFailure, FailurePolicy, OnFail};
-use litellm_domain::guardrails::input::{Direction, GuardrailInput, ScanScope};
+use litellm_domain::guardrails::input::{Direction, GuardrailInput, RequestFacts, ScanScope};
 use litellm_domain::guardrails::mounts::{FrozenMember, MountSource};
 use litellm_domain::guardrails::verdict::{
     AppliedEdits, BlockPresentation, BlockStatus, Blocked, EditError, GuardrailEdits, TextEdit,
@@ -33,7 +35,7 @@ use litellm_ports::guardrail::{
 use litellm_ports::integration::ConfigError;
 use litellm_ports::plugin::{
     CallContextView, HookSet, Plugin, PluginOutcome, PluginResult, PrincipalSummary, RejectDetail,
-    ResponseView,
+    ResponseView, VendorCall,
 };
 use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::NoopServiceMetrics;
@@ -206,12 +208,14 @@ fn spec(modes: &[Mode], failure: FailurePolicy, protocol: Protocol) -> Guardrail
             failure,
             scan: ScanScope::default(),
             models: RequestModels(Arc::new(NoModels)),
+            request: RequestFacts::default(),
         },
         modes: modes.iter().copied().collect::<BTreeSet<_>>(),
         protocol,
         model: model(),
         streaming: false,
         pre_attached: false,
+        metered: false,
     }
 }
 
@@ -347,7 +351,7 @@ impl Plugin for Counting {
 
     fn during_call<'a>(&'a self, _ctx: &'a CallContextView) -> BoxFuture<'a, PluginResult> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(PluginOutcome::Continue) })
+        Box::pin(async { Ok(PluginOutcome::CONTINUE) })
     }
 }
 
@@ -612,4 +616,29 @@ pub(in crate::app) fn post_call_block_binding() -> PluginBinding {
         FailurePolicy::default(),
     );
     built.plugin.binding(PluginMode::Blocking)
+}
+
+#[tokio::test]
+async fn a_metered_plugin_states_what_its_hooks_cost_and_a_free_one_states_nothing() {
+    for (metered, behavior, expected) in [
+        (true, Behavior::Allow, Some(VendorCall::Completed)),
+        (true, Behavior::Unreachable, Some(VendorCall::Failed)),
+        (false, Behavior::Allow, None),
+    ] {
+        let (runner, _calls) = runner(behavior);
+        let mut spec = spec(
+            &[Mode::DuringCall],
+            FailurePolicy::default(),
+            Protocol::Chat,
+        );
+        spec.metered = metered;
+        let plugin = Arc::new(GuardrailPlugin::new(runner, spec).unwrap());
+        let chain = PluginChain::new(vec![plugin.binding(PluginMode::Blocking)], false).unwrap();
+        let _task = chain.during_call(Arc::new(context()), CancellationToken::new());
+        drop(chain.await_during().await);
+        let stated = chain
+            .settlements()
+            .get(&plugin_id(gid(1)), Hook::DuringCall);
+        assert_eq!(stated.map(|settlement| settlement.vendor), expected);
+    }
 }
