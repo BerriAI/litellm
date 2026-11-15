@@ -9,6 +9,7 @@ use rand::RngCore;
 mod compose;
 mod crypto;
 mod helm;
+mod terraform_modules;
 
 pub(crate) const NETWORK_VAR: &str = "LITELLM_TEST_NETWORK";
 
