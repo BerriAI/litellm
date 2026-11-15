@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO workflow_runs (id, org_id, team_id, owner_principal, session_id, workflow_type)\n         VALUES ($1, $2, $3, 'principal', $4, 'build')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9a5554861e5304d99826bcffbeccb87532b2a8b5363c0a002d599bcd5736febd"
+}

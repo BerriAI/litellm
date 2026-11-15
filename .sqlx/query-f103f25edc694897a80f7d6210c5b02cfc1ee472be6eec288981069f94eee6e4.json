@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, name, limit_policy, version, allowed_models, model_aliases, blocked, allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, store_policy, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
+  "query": "SELECT id, org_id, name, limit_policy, version, allowed_models, model_aliases, blocked, allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, store_policy, body_retention_days, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -80,6 +80,11 @@
       },
       {
         "ordinal": 15,
+        "name": "body_retention_days",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 16,
         "name": "is_system",
         "type_info": "Bool"
       }
@@ -105,8 +110,9 @@
       true,
       true,
       true,
+      true,
       false
     ]
   },
-  "hash": "47532a06b0cd06cba61f386f4f0ec43bb76f957c1d2cb7a11ca2311edac60b89"
+  "hash": "f103f25edc694897a80f7d6210c5b02cfc1ee472be6eec288981069f94eee6e4"
 }

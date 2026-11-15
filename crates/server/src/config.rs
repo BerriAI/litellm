@@ -232,7 +232,7 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) cache: CacheSection,
     #[serde(default)]
-    pub(crate) retention: RetentionSection,
+    pub(crate) retention: PlatformRetentionSection,
     #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
     #[serde(default)]
@@ -2059,14 +2059,14 @@ impl Default for CacheSection {
 /// none gets, in days. `0` keeps nothing.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-pub(crate) struct RetentionSection {
+pub(crate) struct PlatformRetentionSection {
     pub(crate) request_log_days: u32,
     pub(crate) body_days: u32,
 }
 
-impl Default for RetentionSection {
+impl Default for PlatformRetentionSection {
     fn default() -> Self {
-        RetentionSection {
+        PlatformRetentionSection {
             request_log_days: 30,
             body_days: 7,
         }

@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT column_name::text AS \"column_name!\", is_nullable::text AS \"is_nullable!\", column_default\n           FROM information_schema.columns\n          WHERE table_schema = current_schema() AND table_name = 'spend_events'\n            AND column_name = ANY($1::text[])",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "column_name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "is_nullable!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "column_default",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      true
+    ]
+  },
+  "hash": "4de45387600ba44fc8b7c8b4187288509fc2c9dfd144c1171cbecd42a0318c66"
+}
