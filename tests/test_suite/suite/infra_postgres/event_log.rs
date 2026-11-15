@@ -195,11 +195,11 @@ fn lease(epoch: i64) -> LeaderLease {
     }
 }
 
-pub(super) fn u(n: u64) -> Ulid {
+pub(crate) fn u(n: u64) -> Ulid {
     Ulid::from_parts(n, u128::from(n))
 }
 
-pub(super) fn usage_event(n: u64, org: Ulid, team: Ulid, key: Option<Ulid>) -> UsageEvent {
+pub(crate) fn usage_event(n: u64, org: Ulid, team: Ulid, key: Option<Ulid>) -> UsageEvent {
     UsageEvent {
         event_id: EventId::new(u(1000 + n)),
         operation_id: OperationId::new(u(2000 + n)),
@@ -244,6 +244,7 @@ pub(super) fn usage_event(n: u64, org: Ulid, team: Ulid, key: Option<Ulid>) -> U
         timeline: None,
         error: None,
         adjusts_event_id: None,
+        controls: None,
     }
 }
 

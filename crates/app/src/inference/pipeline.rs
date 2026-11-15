@@ -24,7 +24,7 @@ use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::router::ContinuityDomain;
 use litellm_domain::usage::Usage;
-use litellm_domain::usage::event::TraceRef;
+use litellm_domain::usage::event::{EventControls, TraceRef};
 use litellm_ports::billing::OperationKey;
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::plugin::{CallContextView, PrincipalSummary, RejectDetail, ResponseView};
@@ -116,6 +116,9 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) parent: Option<OperationKey>,
     /// The `Capability` controls the request used, for the usage event (§8.4.1.4).
     pub(super) controls_used: Vec<String>,
+    /// What the request asked of the destinations that receive its events, once the policy and the
+    /// licence allow it.
+    pub(super) event_controls: EventControls,
     pub(super) cancel: CancellationToken,
     pub(super) started: Instant,
     pub(super) deadline: Instant,
@@ -583,6 +586,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &rows,
             requested.captured.as_deref(),
         );
+        let event_controls = svc.event_controls.resolve(&principal, &controls);
         let policy = call_policy(&settings, &controls);
         let deadline = started + Duration::from_millis(policy.budget_ms);
         let attached = self
@@ -640,6 +644,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             bound,
             unboundable,
             controls_used,
+            event_controls,
             deadline,
             chain: Arc::new(chain),
             view: Arc::new(view),
@@ -1569,6 +1574,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             timeline: None,
             error: None,
             payload: None,
+            controls: f.event_controls.clone(),
         }
     }
 }

@@ -35,7 +35,8 @@ pub use entitlement::{DEFERRED_RECHECK, EntitlementSweeper, resume_entitled};
 pub use export::{EXPORT_CHECK_EVERY, EXPORT_JOB, ExportJob, ExportServices};
 pub use payloads::{
     CallContent, ContentCapture, ContentPlan, ContentRecorder, LoggingPolicySource, NoContent,
-    PayloadError, PayloadStore, REDACTION_VERSION, SnapshotPolicies,
+    NoEventControls, PayloadError, PayloadStore, PolicyEventControls, REDACTION_VERSION,
+    RequestEventControls, SnapshotPolicies,
 };
 pub use retention::{EventLogRetention, MAX_PURGE_BATCHES, PURGE_BATCH};
 pub use secret_opener::{CredentialRows, IntegrationSecrets, SecretOpenError, SecretOpener};

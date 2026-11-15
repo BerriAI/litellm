@@ -403,6 +403,8 @@ pub struct EventMeta {
     /// The sealed body of the event, written in the settlement transaction and referenced by
     /// the event's outbox row.
     pub payload: Option<crate::event_payloads::SealedPayload>,
+    /// What the request asked of the destinations that receive the event.
+    pub controls: litellm_domain::usage::event::EventControls,
 }
 
 /// One operation's settlement event with the metered usage and its priced cost.

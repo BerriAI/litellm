@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ids::{ApiKeyId, EventId, OrgId, TeamId};
+use crate::ids::{ApiKeyId, EventId, IntegrationId, OrgId, TeamId};
 use crate::usage::event::UsageEvent;
 
 /// Names match the `event_outbox.kind` CHECK one for one.
@@ -109,4 +109,41 @@ pub struct IntegrationEvent {
     pub key: Option<ApiKeyId>,
     pub body: EventBody,
     pub content: Option<EventContent>,
+}
+
+/// What replaces the input or the output of a call whose request masks it.
+pub const MASKED: &str = "[REDACTED]";
+
+impl IntegrationEvent {
+    /// Whether the request this event belongs to leaves the destination `id` out (§8.19.5). Only a
+    /// usage event carries the request's controls, so audit, alert and every other event reach the
+    /// destination whatever a request asked.
+    pub fn left_out_of(&self, id: IntegrationId) -> bool {
+        match &self.body {
+            EventBody::Usage(usage) => usage
+                .controls
+                .as_ref()
+                .is_some_and(|controls| controls.disables(id)),
+            EventBody::Other(_) => false,
+        }
+    }
+
+    /// The event with the content its request masks replaced (§8.19.8: every destination).
+    pub fn masked(mut self) -> IntegrationEvent {
+        let EventBody::Usage(usage) = &self.body else {
+            return self;
+        };
+        let Some(controls) = &usage.controls else {
+            return self;
+        };
+        if let Some(content) = &mut self.content {
+            if controls.mask_input {
+                content.messages = Value::String(MASKED.to_owned());
+            }
+            if controls.mask_output {
+                content.response = Value::String(MASKED.to_owned());
+            }
+        }
+        self
+    }
 }

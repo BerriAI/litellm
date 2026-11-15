@@ -3,7 +3,7 @@ use crate::support::bounded;
 pub(crate) mod billing;
 mod catalog;
 mod credentials;
-mod event_log;
+pub(crate) mod event_log;
 mod export_runs;
 mod guardrails;
 mod identity;

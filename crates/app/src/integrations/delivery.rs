@@ -535,6 +535,7 @@ where
             limit,
             watermark,
             &round.rec.scope,
+            round.rec.id,
             &round.consented,
             policy,
         ))
@@ -938,6 +939,7 @@ fn assemble(
     limit: u32,
     watermark: u64,
     scope: &IntegrationScope,
+    id: IntegrationId,
     consented: &BTreeSet<OrgId>,
     policy: BatchPolicy,
 ) -> Plan {
@@ -945,7 +947,10 @@ fn assemble(
     let read_end = read.last().map_or(watermark, |event| event.seq);
     let mut deliverable: Vec<IntegrationEvent> = read
         .into_iter()
-        .filter(|event| delivers_to(scope, event, &|org| consented.contains(&org)))
+        .filter(|event| {
+            delivers_to(scope, event, &|org| consented.contains(&org)) && !event.left_out_of(id)
+        })
+        .map(IntegrationEvent::masked)
         .collect();
     let (taken, bytes) = fit(&deliverable, policy);
     let rest = deliverable.split_off(taken);

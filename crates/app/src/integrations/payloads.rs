@@ -11,8 +11,11 @@ use futures_util::future::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
 use litellm_domain::detect::pii::{self, PiiEntity};
 use litellm_domain::detect::{Finding, mask, secrets};
+use litellm_domain::controls::RequestControls;
 use litellm_domain::ids::TeamId;
 use litellm_domain::integrations::EventContent;
+use litellm_domain::license::feature::FeatureId;
+use litellm_domain::usage::event::EventControls;
 use litellm_domain::integrations::policy::{
     ContentMode, LoggingPolicy, RedactionRule, RequestOverride, effective_content,
     header_permitted, merge,
@@ -25,6 +28,7 @@ use serde_json::{Value, json};
 
 use crate::auth::Principal;
 use crate::config::SnapshotHandle;
+use crate::license::{RuntimeDecision, RuntimeGate};
 use crate::secrets::TeamSealer;
 
 /// Written into `event_payloads.redaction_version`: bumped when the redaction output changes.
@@ -524,5 +528,75 @@ impl<E: Envelope, R: TeamDekRepo, P: PayloadRepo> CallContent for ContentRecorde
                 }
             }
         })
+    }
+}
+
+/// What a request asks of the destinations that receive its events, once the policy and the
+/// licence allow it (§8.19.5, §8.19.8).
+pub trait RequestEventControls: Send + Sync {
+    fn resolve(&self, principal: &Principal, controls: &RequestControls) -> EventControls;
+}
+
+fn masks_of(controls: &RequestControls) -> EventControls {
+    EventControls {
+        mask_input: controls.trace.mask_input == Some(true),
+        mask_output: controls.trace.mask_output == Some(true),
+        ..EventControls::default()
+    }
+}
+
+/// Honors no request to leave destinations out (the masks still apply).
+pub struct NoEventControls;
+
+impl RequestEventControls for NoEventControls {
+    fn resolve(&self, _: &Principal, controls: &RequestControls) -> EventControls {
+        masks_of(controls)
+    }
+}
+
+/// A request may leave destinations out only when the key or team policy allows it
+/// (`allow_request_disable`) and the licence covers `request_callback_override`; without the
+/// licence the request is ignored and the gate alerts. `no-log` is ignored altogether when
+/// `[logging] global_disable_no_log_param` is set.
+pub struct PolicyEventControls {
+    policies: Arc<dyn LoggingPolicySource>,
+    gate: Arc<dyn RuntimeGate>,
+    ignore_no_log: bool,
+}
+
+impl PolicyEventControls {
+    pub fn new(
+        policies: Arc<dyn LoggingPolicySource>,
+        gate: Arc<dyn RuntimeGate>,
+        ignore_no_log: bool,
+    ) -> PolicyEventControls {
+        PolicyEventControls {
+            policies,
+            gate,
+            ignore_no_log,
+        }
+    }
+}
+
+impl RequestEventControls for PolicyEventControls {
+    fn resolve(&self, principal: &Principal, controls: &RequestControls) -> EventControls {
+        let masks = masks_of(controls);
+        let requested = &controls.disable_integrations;
+        if requested.is_empty() || !self.policies.policy(principal).allow_request_disable {
+            return masks;
+        }
+        let scope = format!("request_callback_override:{}", principal.org);
+        if self
+            .gate
+            .runtime(FeatureId::RequestCallbackOverride, &scope)
+            != RuntimeDecision::Allowed
+        {
+            return masks;
+        }
+        EventControls {
+            no_log: requested.no_log && !self.ignore_no_log,
+            disabled: requested.ids.clone(),
+            ..masks
+        }
     }
 }

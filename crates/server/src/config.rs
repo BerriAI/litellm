@@ -237,6 +237,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) guardrails: GuardrailsSection,
     #[serde(default)]
+    pub(crate) logging: LoggingSection,
+    #[serde(default)]
     pub(crate) telemetry: TelemetrySection,
     #[serde(default)]
     pub(crate) session: SessionSection,
@@ -2036,6 +2038,14 @@ fn de_results_retention_days<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::
 }
 
 const MAX_OUTPUT_CHARS_PER_TOKEN: u64 = 4096;
+
+/// `[logging]` (design §8.19.5): `global_disable_no_log_param` makes the gateway ignore the client
+/// `no-log` shorthand of `x-litellm-disable-integrations`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct LoggingSection {
+    pub(crate) global_disable_no_log_param: bool,
+}
 
 /// `[cache]` (plan Task 26): the in-process L1 and the bound on a lookup.
 #[derive(Debug, Deserialize)]

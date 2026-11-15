@@ -284,6 +284,7 @@ fn usage_event() -> UsageEvent {
         timeline: None,
         error: None,
         adjusts_event_id: None,
+        controls: None,
     }
 }
 

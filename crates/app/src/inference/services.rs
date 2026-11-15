@@ -40,7 +40,7 @@ use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::guardrails::binder::GuardrailBinder;
 use crate::identity::api_auth::ApiAuthentication;
-use crate::integrations::CallContent;
+use crate::integrations::{CallContent, RequestEventControls};
 use crate::jobs::async_jobs::AsyncJobService;
 use crate::plugins::PluginBinding;
 use crate::resources::ManagedResourceService;
@@ -335,6 +335,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub capabilities: Arc<dyn CapabilitySource>,
     pub credentials: Arc<dyn CredentialResolver>,
     pub content: Arc<dyn CallContent>,
+    /// What a request asks of the destinations that receive its events (§8.19.5).
+    pub event_controls: Arc<dyn RequestEventControls>,
     /// The effort tier to thinking budget table the bridges convert with (§7.1).
     pub effort: Arc<crate::bridge::EffortTable>,
     /// The stored Responses of the Responses endpoint (§8.15).

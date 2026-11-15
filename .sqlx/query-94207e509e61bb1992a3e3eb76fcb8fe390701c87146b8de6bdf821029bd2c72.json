@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_log (seq, event_day, event_id, kind, org_id, team_id, key_id, metadata)\n         VALUES ($1, current_date, gen_random_uuid(), 'admin_audit', $2, $3, $4, $5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "94207e509e61bb1992a3e3eb76fcb8fe390701c87146b8de6bdf821029bd2c72"
+}

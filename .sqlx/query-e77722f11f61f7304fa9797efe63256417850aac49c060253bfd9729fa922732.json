@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE event_log_watermark SET high = 4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "e77722f11f61f7304fa9797efe63256417850aac49c060253bfd9729fa922732"
+}

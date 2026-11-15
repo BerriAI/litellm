@@ -5,5 +5,6 @@ mod entitlement;
 mod export;
 mod payloads;
 mod poison;
+mod request_controls;
 mod retention;
 mod sequencer;

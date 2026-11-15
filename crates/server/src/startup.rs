@@ -40,7 +40,9 @@ use litellm_app::inference::models::Models;
 use litellm_app::inference::{
     BoundedCache, CredentialResolver, PipelineServices, PlatformCapabilities, Tokenizers,
 };
-use litellm_app::integrations::{ContentRecorder, PayloadStore, SnapshotPolicies};
+use litellm_app::integrations::{
+    ContentRecorder, PayloadStore, PolicyEventControls, SnapshotPolicies,
+};
 use litellm_app::jobs::{
     ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup,
     JobScheduler, KeyLifecycle, ModelDiscovery, PartitionMaintenance, PriceBackfill, ProbeServices,
@@ -998,7 +1000,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             snapshot: snapshot.clone(),
             clock: SystemClock,
             ids: UlidGen,
-            gate,
+            gate: Arc::clone(&gate),
         },
         AdmissionConfig {
             config_deadline: cfg.config_sync.deadline,
@@ -1028,6 +1030,11 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             Arc::clone(&clock),
         ),
         Arc::clone(&clock),
+    ));
+    let event_controls = Arc::new(PolicyEventControls::new(
+        Arc::new(SnapshotPolicies::new(snapshot.clone())),
+        gate,
+        cfg.logging.global_disable_no_log_param,
     ));
     let tasks = TaskTracker::new();
     let sessions = Arc::new(SessionSummaries::new(
@@ -1075,6 +1082,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         rng,
         capabilities: Arc::new(capabilities),
         content,
+        event_controls,
         credentials,
         effort: Arc::new(cfg.bridge.effort_table()),
         responses,
