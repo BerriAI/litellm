@@ -777,3 +777,17 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 |---|---|---|
 | sarvam chat | `LITELLM_TEST_SARVAM_API_KEY` | 页面把 `Authorization: Bearer` 与 `api-subscription-key` 并列且标后者可选，实现用后者，是否两者都被接受，`n > 1` 是否确实 400（实现在本地拒绝），`reasoning_effort` 的取值，流式 `usage`（页面没写，实现按估算），模型列表路径（页面没写，实现不声明） |
 | hyperbolic `tool_choice`、meta_llama `response_format` | 各自的密钥 | 实现只放行页面写明的取值（`auto`、`json_schema`），其余取值是否其实被上游接受，若接受可放宽 |
+
+## 55. P5 Task 29 登记（批 C6 的 6 份纯配置 spec，E-P5T29-1 至 E-P5T29-4）
+
+下列事实取自 2026-11-15 读到的厂商页（doc，未录制）与改写前网关的配置。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| hostinger_router chat、embeddings、messages、responses | `LITELLM_TEST_HOSTINGER_ROUTER_API_KEY` | 厂商页只有 chat completions 与 Bearer（`sk-hstgr-` 前缀），参数表、用量字段、错误码、messages 与 responses 路径、模型规则（`claude-sonnet-5` 走 messages、`gpt-5.2` 走 responses）都来自参考实现，messages 端点用 Bearer 还是 `x-api-key`，余额不足的状态码 |
+| novita chat、embeddings | `LITELLM_TEST_NOVITA_API_KEY` | 基址 `https://api.novita.ai/openai/v1`，embeddings 路径页面没写（实现取 `/embeddings`），`max_tokens` 是否真的是硬上限且计入推理 token（实现按页面声明被强制），`X-Novita-Source` 头是否被接受，流式末块 `usage`，输入数上限，错误页的 400、401、403、429 是否未执行请求（实现 `proven_zero` 为空） |
+| novita rerank | `LITELLM_TEST_NOVITA_API_KEY` | 路径是 `/openai/v1/rerank` 还是 `/v3/openai/rerank`，响应 `usage` 三个字段是否计费，实现未声明 |
+| lm_studio chat、embeddings | 本地 LM Studio 服务 | `/v1/chat/completions` 与 `/v1/embeddings`，开启 API token 后 Bearer 是否被接受，`json_object` 是否确实被拒绝（实现只放行 `json_schema`），`tool_choice`、`stream_options` 是否被接受（实现不声明），流式用量 |
+| nscale chat、images | `LITELLM_TEST_NSCALE_API_KEY` | `max_tokens` 与 `max_completion_tokens` 哪一个是上限（实现发 `max_tokens`），`tool_choice` 只接受 `auto` 与 `none`，图像 `size` 的取值与 `n` 的上限，`response_format` 是否被图像端点接受（页面只有 `b64_json`），指南页在访问码之后没读 |
+| scaleway chat、transcription、rerank | `LITELLM_TEST_SCALEWAY_API_KEY` | 官方 OpenAPI schema 对抓取返回 403 没读到，chat 参数表只含指南页出现的八个，`/rerank` 的响应形状与计费字段，转写响应是否带 `duration` 或 `usage`，转写 `response_format` 取值与文件限制，流式用量 |
+| xinference chat | 自建 Xinference 服务 | 鉴权开启时 Bearer 是否被接受，示例响应里 `usage` 为 `-1` 是否真实出现（真实出现时类型化响应拒绝负数，调用已执行却以 malformed 失败，需要引擎改动，等裁定），`stream`、`tools`、`reasoning_effort` 是否按页面工作，图像端点的 `url` 是否总是服务器本地路径，`b64_json` 何时出现，`n` 与 `size` |
