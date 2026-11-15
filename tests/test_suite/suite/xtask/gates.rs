@@ -528,3 +528,79 @@ fn a_verdict_without_a_source_tip_or_k6_version_is_refused() {
     no_k6.k6_version = String::new();
     assert!(evaluate(&no_k6).is_err());
 }
+
+use ::xtask::gates::compare::{diff, warnings};
+
+fn g4_verdict(p50_ms: f64, p99_ms: f64) -> ::xtask::gates::verdict::Verdict {
+    evaluate(&inputs(three(|| vec![g4(p50_ms, p99_ms)]))).unwrap()
+}
+
+#[test]
+fn compare_reports_margin_shrink_per_metric() {
+    let deltas = diff(&g4_verdict(2.0, 8.0), &g4_verdict(2.0, 12.0)).unwrap();
+    let p99 = deltas.iter().find(|d| d.metric == "g4.session_txn.p99").unwrap();
+    assert_eq!((p99.base, p99.head), (8.0, 12.0));
+    assert!((p99.margin_shrink - 4.0 / 17.0).abs() < 1e-9, "{}", p99.margin_shrink);
+    let p50 = deltas.iter().find(|d| d.metric == "g4.session_txn.p50").unwrap();
+    assert!(p50.margin_shrink.abs() < 1e-12);
+    let improved = diff(&g4_verdict(2.0, 8.0), &g4_verdict(2.0, 4.0)).unwrap();
+    let p99 = improved.iter().find(|d| d.metric == "g4.session_txn.p99").unwrap();
+    assert!(p99.margin_shrink < 0.0);
+}
+
+#[test]
+fn compare_uses_the_worst_run_of_each_side() {
+    let mut runs = three(|| vec![g4(2.0, 8.0)]);
+    runs[2] = run(vec![g4(2.0, 9.0)]);
+    let base = evaluate(&inputs(runs)).unwrap();
+    let deltas = diff(&base, &g4_verdict(2.0, 12.0)).unwrap();
+    let p99 = deltas.iter().find(|d| d.metric == "g4.session_txn.p99").unwrap();
+    assert_eq!(p99.base, 9.0);
+}
+
+#[test]
+fn compare_only_reports_metrics_present_on_both_sides() {
+    let base = g4_verdict(2.0, 8.0);
+    let head = evaluate(&inputs(three(|| {
+        vec![g4(2.0, 8.0), Measurement::G8 { max_startup_s: 1.0 }]
+    })))
+    .unwrap();
+    let deltas = diff(&base, &head).unwrap();
+    assert!(deltas.iter().all(|d| d.gate == "g4"));
+    assert!(!deltas.is_empty());
+}
+
+#[test]
+fn compare_never_changes_a_gate_conclusion() {
+    let base = g4_verdict(2.0, 8.0);
+    let head = g4_verdict(2.0, 20.0);
+    let (base_before, head_before) = (base.clone(), head.clone());
+    let deltas = diff(&base, &head).unwrap();
+    assert!(!warnings(&deltas, 0.2).is_empty());
+    assert_eq!(base, base_before);
+    assert_eq!(head, head_before);
+    assert_eq!(base.gate("g4").unwrap().conclusion, Conclusion::Pass);
+    assert_eq!(head.gate("g4").unwrap().conclusion, Conclusion::Fail);
+}
+
+#[test]
+fn compare_warns_only_at_or_above_the_threshold() {
+    let deltas = diff(&g4_verdict(2.0, 8.0), &g4_verdict(2.0, 12.0)).unwrap();
+    let warned: Vec<&str> = warnings(&deltas, 0.2).iter().map(|d| d.metric.as_str()).collect();
+    assert_eq!(warned, ["g4.session_txn.p99"]);
+    assert!(warnings(&deltas, 0.3).is_empty());
+}
+
+#[test]
+fn compare_refuses_verdicts_from_different_environments() {
+    let base = g4_verdict(2.0, 8.0);
+    let mut other = g4_verdict(2.0, 8.0);
+    if let Some(attestation) = other.attestation.as_mut() {
+        attestation.gateway.tokio_worker_threads += 4;
+    }
+    assert!(diff(&base, &other).is_err());
+    let mut unattested = g4_verdict(2.0, 8.0);
+    unattested.attestation = None;
+    assert!(diff(&base, &unattested).is_err());
+    assert!(diff(&unattested, &base).is_err());
+}
