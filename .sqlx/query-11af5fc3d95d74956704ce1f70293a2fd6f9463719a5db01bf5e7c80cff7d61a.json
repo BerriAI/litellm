@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO subscription_accounts (id, owner_org, name, provider, account_id, monthly_fee, billing_period_start)\n         VALUES ($1, $2, $3, 'provider', $3, 10, date '2026-11-01')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "11af5fc3d95d74956704ce1f70293a2fd6f9463719a5db01bf5e7c80cff7d61a"
+}

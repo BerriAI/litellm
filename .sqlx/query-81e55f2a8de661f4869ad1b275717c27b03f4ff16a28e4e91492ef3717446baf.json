@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE skills SET deleted_at = now() WHERE name = $1 AND owner_org IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "81e55f2a8de661f4869ad1b275717c27b03f4ff16a28e4e91492ef3717446baf"
+}

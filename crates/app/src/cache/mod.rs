@@ -14,14 +14,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
 use litellm_domain::cache::{RetentionLimits, cache_ttl};
-use litellm_domain::ids::{DeploymentId, ModelGroupId, OperationId, OrgId, TeamId};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, OperationId};
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{BillingError, SettleItem, SettleOutcome};
 use litellm_ports::cache::{
-    CacheEntry, CacheError, CacheKey, CacheStore, RetentionError, RetentionSource,
+    CacheEntry, CacheError, CacheKey, CacheStore, RetentionSource,
 };
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::Protocol;

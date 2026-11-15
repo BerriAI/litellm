@@ -472,11 +472,12 @@ async fn blob_chunk_over_8mib_is_rejected() {
 
 macro_rules! named_table_is_unique_among_live_rows {
     ($pool:expr, $insert:literal, $delete:literal) => {{
-        let (a, b) = (tenant($pool).await, tenant($pool).await);
+        let pool: &PgPool = $pool;
+        let (a, b) = (tenant(pool).await, tenant(pool).await);
         let (org_a, org_b) = (Some(to_uuid(a.org)), Some(to_uuid(b.org)));
         let insert = |owner: Option<Uuid>, name: &'static str| async move {
             sqlx::query!($insert, new_id(), owner, name)
-                .execute($pool)
+                .execute(pool)
                 .await
         };
         insert(None, "shared").await.unwrap();
@@ -486,7 +487,7 @@ macro_rules! named_table_is_unique_among_live_rows {
         insert(org_b, "shared").await.unwrap();
         let err = insert(org_a, "shared").await.unwrap_err();
         assert_eq!(sqlstate(err).as_deref(), Some(UNIQUE_VIOLATION));
-        sqlx::query!($delete, "shared").execute($pool).await.unwrap();
+        sqlx::query!($delete, "shared").execute(pool).await.unwrap();
         insert(None, "shared").await.unwrap();
     }};
 }

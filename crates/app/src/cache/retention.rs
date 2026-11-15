@@ -22,7 +22,7 @@ pub struct RetentionDefaults {
 
 /// Reads the limits from the current snapshot. An organization or team the snapshot does not
 /// hold is unreadable, so the caller writes nothing.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SnapshotRetention {
     snapshot: SnapshotHandle,
     defaults: RetentionDefaults,

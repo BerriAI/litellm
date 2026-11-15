@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO search_tools (id, name, provider) VALUES ($1, 'web', 'provider')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "adcfe49b6a2fa0c970301b44fd1b6b765e25ebf689e59c1f512fd0a88b4c79c8"
+}

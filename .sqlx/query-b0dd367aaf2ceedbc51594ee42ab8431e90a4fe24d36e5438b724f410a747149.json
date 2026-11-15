@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE subscription_accounts SET deleted_at = now() WHERE name = $1 AND owner_org IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b0dd367aaf2ceedbc51594ee42ab8431e90a4fe24d36e5438b724f410a747149"
+}

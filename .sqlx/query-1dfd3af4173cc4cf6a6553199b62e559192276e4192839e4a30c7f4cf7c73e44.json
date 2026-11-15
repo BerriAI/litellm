@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO blobs (blob_id, chunk_no, data, sealed_by_team) VALUES ($1, 1, $2, $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1dfd3af4173cc4cf6a6553199b62e559192276e4192839e4a30c7f4cf7c73e44"
+}
