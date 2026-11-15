@@ -88,6 +88,15 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("openai_like", include_str!("../specs/openai_like.toml")),
     ("sarvam", include_str!("../specs/sarvam.toml")),
     (
+        "hostinger_router",
+        include_str!("../specs/hostinger_router.toml"),
+    ),
+    ("lm_studio", include_str!("../specs/lm_studio.toml")),
+    ("novita", include_str!("../specs/novita.toml")),
+    ("nscale", include_str!("../specs/nscale.toml")),
+    ("scaleway", include_str!("../specs/scaleway.toml")),
+    ("xinference", include_str!("../specs/xinference.toml")),
+    (
         "openai",
         include_str!("../../infra-providers-openai/specs/openai.toml"),
     ),

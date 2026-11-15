@@ -1,0 +1,53 @@
+# Xinference (plan P5 Task 29, batch C6, E-P5E-4). Evidence: https://inference.readthedocs.io/en/latest/getting_started/using_xinference.html, user_guide/client_api.html, user_guide/auth_system.html, models/model_abilities/chat.html and image.html (checked 2026-11-15, doc, not recorded). The server is the user's own, its address is only known to the deployment: base_url_override = "required" pins none (the pages' examples use http://127.0.0.1:9997/v1). The API reference proper (the server's /docs page) is not reachable without a server, so the REST parameter list is only what the guide pages show.
+# Authentication is a Bearer key when the server's auth system is on, the pages do not say a key is always required, so the key is optional. The chat pages show model, messages, max_tokens, max_completion_tokens, temperature, reasoning_effort (400 on an invalid value, 501 when the model does not declare it), stream, stream_options.include_usage and tools. The sample usage on the chat page holds -1 in all three counts: the typed chat response refuses a negative count before the spec's usage.unreadable applies, so such an answer fails as malformed after the call ran, which only an engine change could settle as estimated (awaiting a user ruling, E-P5T29-3). Not declared: the image service (the sample answer carries a server-local file path as url and the page documents neither size, n nor response_format), embeddings (not in the plan row) and anything else the pages do not show. allow_private_network is not set because xinference is not in the built-in local list of the validator, so a deployment can only be a public https address until that list is ruled on.
+schema_version = 1
+id = "xinference"
+display_name = "Xinference"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+optional = true
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = ["max_tokens", "temperature", "stream", "stream_options", "tools", "reasoning_effort"]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
