@@ -1,6 +1,8 @@
 //! The single usage event type (§6.4): the source of both the `spend_events`
 //! row and the `event_outbox(kind = usage)` metadata.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::billing::{
@@ -8,7 +10,7 @@ use crate::billing::{
 };
 use crate::cost::version::PriceVersion;
 use crate::ids::{
-    ApiKeyId, EndUserId, EventId, OperationId, OrgId, ProjectId, RequestId, TeamId, UserId,
+    ApiKeyId, EndUserId, EventId, IntegrationId, OperationId, OrgId, ProjectId, RequestId, TeamId, UserId,
 };
 use crate::money::Money;
 use crate::resource::ResourceRef;
@@ -64,6 +66,32 @@ pub struct UsageEvent {
     /// The event a `spend_adjustment` adds to; its `price_version.overrides` is the revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adjusts_event_id: Option<EventId>,
+    /// What the request asked of the destinations that receive this event; `None` when it asked
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<EventControls>,
+}
+
+/// The request-level logging controls that survive the policy and licence checks (§8.19.5,
+/// §8.19.8): the destinations the request is left out of, and the content it masks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EventControls {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_log: bool,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled: BTreeSet<IntegrationId>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mask_input: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mask_output: bool,
+}
+
+impl EventControls {
+    /// Whether the request leaves the destination `id` out.
+    pub fn disables(&self, id: IntegrationId) -> bool {
+        self.no_log || self.disabled.contains(&id)
+    }
 }
 
 /// The W3C trace context a request arrived with: its trace id and the span id of the caller's

@@ -534,6 +534,7 @@ pub(crate) struct Rig {
     pub(in crate::app) pipe: Pipe,
     pub(in crate::app) svc: Arc<PipelineServices<Api>>,
     pub(in crate::app) attached: Arc<super::attached::ScriptedAttached>,
+    pub(in crate::app) event_controls: Arc<EventControlSlot>,
     pub(crate) stub: Arc<StubChat>,
     pub(in crate::app) stub_messages: Arc<StubMessages>,
     pub(in crate::app) stub_embed: Arc<StubEmbeddings>,
@@ -585,6 +586,30 @@ impl GuardrailBinder for GuardrailSlot {
     ) -> BoxFuture<'a, Result<BoundGuardrails, GuardrailBindError>> {
         let inner = Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner));
         Box::pin(async move { inner.bind(ctx).await })
+    }
+}
+
+/// What requests ask of the destinations that receive their events: nothing is honored until a
+/// test installs a policy.
+pub(crate) struct EventControlSlot(Mutex<Arc<dyn litellm_app::integrations::RequestEventControls>>);
+
+impl EventControlSlot {
+    pub(crate) fn install(
+        &self,
+        controls: Arc<dyn litellm_app::integrations::RequestEventControls>,
+    ) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = controls;
+    }
+}
+
+impl litellm_app::integrations::RequestEventControls for EventControlSlot {
+    fn resolve(
+        &self,
+        principal: &Principal,
+        controls: &litellm_domain::controls::RequestControls,
+    ) -> litellm_domain::usage::event::EventControls {
+        let inner = Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        inner.resolve(principal, controls)
     }
 }
 
@@ -769,6 +794,9 @@ impl Rig {
         };
         let metrics = Arc::new(MetricsRegistry::with_prometheus(whitelist, prometheus).unwrap());
         let attached = Arc::new(super::attached::ScriptedAttached::default());
+        let event_controls = Arc::new(EventControlSlot(Mutex::new(Arc::new(
+            litellm_app::integrations::NoEventControls,
+        ))));
         let guardrails = Arc::new(GuardrailSlot(Mutex::new(Arc::new(NoGuardrails))));
         let plans = Arc::new(Mutex::new(Vec::new()));
         let admit_delay = Arc::new(AtomicU64::new(0));
@@ -924,6 +952,7 @@ impl Rig {
             resources,
             jobs,
             content: Arc::new(litellm_app::integrations::NoContent),
+            event_controls: Arc::clone(&event_controls) as Arc<_>,
             cfg,
             sessions: Arc::new(SessionSummaries::new(
                 Arc::clone(&sessions_store) as Arc<_>,
@@ -937,6 +966,7 @@ impl Rig {
         Rig {
             pipe: CallPipeline::new(Arc::clone(&svc)),
             attached,
+            event_controls,
             svc,
             sealer,
             responses_repo,

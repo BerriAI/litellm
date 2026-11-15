@@ -109,6 +109,7 @@ pub(super) fn usage(n: u64) -> UsageEvent {
         }),
         error: None,
         adjusts_event_id: None,
+        controls: None,
     }
 }
 

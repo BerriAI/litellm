@@ -1647,6 +1647,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }),
             error: None,
             payload: None,
+            controls: f.event_controls.clone(),
         }
     }
 

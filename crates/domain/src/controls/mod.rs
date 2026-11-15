@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::admission::priority::effective_class;
 use crate::guardrails::mounts::RequestGuardrails;
-use crate::ids::DeploymentId;
+use crate::ids::{DeploymentId, IntegrationId};
 use crate::router::Timeouts;
 
 use rules::{ControlField, ControlRule, HeaderKind, rule_of};
@@ -69,10 +69,45 @@ pub struct RequestControls {
     pub credentials: Option<RequestCredentials>,
     pub logging: LoggingControls,
     pub search_tool: Option<String>,
+    pub disable_integrations: DisabledIntegrations,
     #[serde(skip)]
     pub headers: HeaderControls,
     #[serde(skip)]
     pub guardrails: RequestGuardrails,
+}
+
+/// The destinations a request asks to be left out of (§8.19.5): `no-log` stands for every optional
+/// destination, every other entry is the id of an integration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisabledIntegrations {
+    pub no_log: bool,
+    pub ids: BTreeSet<IntegrationId>,
+}
+
+impl DisabledIntegrations {
+    pub const NO_LOG: &'static str = "no-log";
+
+    pub fn is_empty(&self) -> bool {
+        !self.no_log && self.ids.is_empty()
+    }
+}
+
+impl<'de> Deserialize<'de> for DisabledIntegrations {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let entries = Vec::<String>::deserialize(d)?;
+        let mut parsed = DisabledIntegrations::default();
+        for entry in entries {
+            if entry == DisabledIntegrations::NO_LOG {
+                parsed.no_log = true;
+                continue;
+            }
+            let id = entry
+                .parse::<IntegrationId>()
+                .map_err(|_| serde::de::Error::custom("not an integration id"))?;
+            parsed.ids.insert(id);
+        }
+        Ok(parsed)
+    }
 }
 
 /// Controls that exist only as `x-litellm-*` headers (A.3.13.1).
@@ -711,6 +746,7 @@ fn is_set(field: ControlField, c: &RequestControls) -> bool {
         ControlField::LoggingRedact => c.logging.redact == Some(true),
         ControlField::LoggingRedactOptOut => c.logging.redact == Some(false),
         ControlField::SearchTool => c.search_tool.is_some(),
+        ControlField::DisableIntegrations => !c.disable_integrations.is_empty(),
         ControlField::MinQualityTier => c.headers.min_quality_tier.is_some(),
         ControlField::AdaptiveRouterModel => c.headers.adaptive_router_model.is_some(),
         ControlField::AgentId => c.headers.agent_id.is_some(),

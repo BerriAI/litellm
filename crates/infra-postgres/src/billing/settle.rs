@@ -28,7 +28,7 @@ use litellm_domain::limits::{
 use litellm_domain::money::Money;
 use litellm_domain::resource::{ResourceKind, ResourceRef};
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
+use litellm_domain::usage::event::{EventControls, UsageEvent, UsageEventStatus};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{
     Accrual, BillingError, EventMeta, ExpireOutcome, Lease, SettleEffect, SettleItem,
@@ -1440,6 +1440,7 @@ fn usage_event(a: &Applied, s: &Settlement) -> Result<UsageEvent, DbError> {
         timeline: s.meta.timeline,
         error: s.meta.error,
         adjusts_event_id: None,
+        controls: (s.meta.controls != EventControls::default()).then(|| s.meta.controls.clone()),
     })
 }
 

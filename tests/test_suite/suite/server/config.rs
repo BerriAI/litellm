@@ -542,3 +542,28 @@ async fn check_config_bounds_the_guardrail_keys() {
     );
     assert_eq!(code, Some(0), "{stderr}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn check_config_reads_the_global_no_log_switch_as_a_boolean() {
+    let fx = Fixture::new("server_config_no_log_switch");
+    let mut valid = fx.config();
+    set(
+        &mut valid,
+        "logging.global_disable_no_log_param",
+        toml::Value::Boolean(true),
+    );
+    let (code, stderr) = check_config(
+        "server_config_no_log_switch_valid",
+        &toml::to_string(&valid).unwrap(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let text = with(
+        &fx,
+        "logging.global_disable_no_log_param",
+        toml::Value::Integer(1),
+    );
+    let (code, stderr) = check_config("server_config_no_log_switch_type", &text);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("global_disable_no_log_param"), "{stderr}");
+}
