@@ -252,3 +252,132 @@ fn reason_cell_is_present_exactly_for_not_applicable_rows() {
         assert_eq!(row.reason_cell.is_some(), not_applicable, "{}", row.id.0);
     }
 }
+
+fn inventory_ids() -> BTreeSet<String> {
+    inventory().rows.into_iter().map(|row| row.id.0).collect()
+}
+
+fn ledger_with(evidence: &str) -> ::xtask::parity::ledger::Ledger {
+    ::xtask::parity::ledger::Ledger::parse(&format!(
+        "[meta]\nbaseline = \"a713ed6bab\"\n{evidence}"
+    ))
+    .unwrap()
+}
+
+const REPLAY_EVIDENCE: &str = "[[evidence]]\nid = \"e1\"\nrows = [\"A1:openai\"]\ntests = [\"e2e::replay::openai\"]\nkind = \"replay\"\nfresh = \"hours72\"\n";
+
+#[test]
+fn ledger_rejects_unknown_row_ids() {
+    let ledger = ledger_with(
+        "[[evidence]]\nid = \"e1\"\nrows = [\"A1:no_such_provider\"]\ntests = [\"t::a\"]\nkind = \"local\"\nfresh = \"hours72\"\n",
+    );
+    let err = ledger.expand(&inventory_ids()).unwrap_err().to_string();
+    assert!(err.contains("A1:no_such_provider"), "{err}");
+}
+
+#[test]
+fn ledger_accepts_a_known_row_and_maps_it_to_its_evidence() {
+    let ledger = ledger_with(REPLAY_EVIDENCE);
+    let expanded = ledger.expand(&inventory_ids()).unwrap();
+    assert_eq!(expanded.len(), 1);
+    assert_eq!(expanded["A1:openai"][0].id, "e1");
+}
+
+#[test]
+fn selector_without_reviewer_is_rejected() {
+    let ledger = ledger_with(
+        "[[evidence]]\nid = \"e1\"\nrows = [\"A2-g01:*\"]\ntests = [\"t::a\"]\nkind = \"local\"\nfresh = \"hours72\"\nnote = \"covers the domain\"\n",
+    );
+    assert!(ledger.expand(&inventory_ids()).is_err());
+    let no_note = ledger_with(
+        "[[evidence]]\nid = \"e1\"\nrows = [\"A2-g01:*\"]\ntests = [\"t::a\"]\nkind = \"local\"\nfresh = \"hours72\"\nreviewer = \"r\"\n",
+    );
+    assert!(no_note.expand(&inventory_ids()).is_err());
+}
+
+#[test]
+fn selector_expands_to_every_row_of_the_domain() {
+    let inv = inventory();
+    let ledger = ledger_with(
+        "[[evidence]]\nid = \"e1\"\nrows = [\"A2-g01:*\"]\ntests = [\"t::a\"]\nkind = \"local\"\nfresh = \"hours72\"\nreviewer = \"r\"\nnote = \"covers the domain\"\n",
+    );
+    let ids: BTreeSet<String> = inv.rows.iter().map(|row| row.id.0.clone()).collect();
+    let expanded = ledger.expand(&ids).unwrap();
+    let domain_rows = ids.iter().filter(|id| id.starts_with("A2-g01:")).count();
+    assert_eq!(domain_rows, inv.a2_domain_counts[0].1);
+    assert_eq!(expanded.len(), domain_rows);
+    assert!(expanded.keys().all(|id| id.starts_with("A2-g01:")));
+}
+
+#[test]
+fn selector_that_matches_no_row_is_rejected() {
+    let ledger = ledger_with(
+        "[[evidence]]\nid = \"e1\"\nrows = [\"A2-g99:*\"]\ntests = [\"t::a\"]\nkind = \"local\"\nfresh = \"hours72\"\nreviewer = \"r\"\nnote = \"n\"\n",
+    );
+    assert!(ledger.expand(&inventory_ids()).is_err());
+}
+
+#[test]
+fn bench_evidence_requires_an_artifact_and_replay_evidence_requires_tests() {
+    use ::xtask::parity::ledger::Ledger;
+    let head = "[meta]\nbaseline = \"a713ed6bab\"\n[[evidence]]\nid = \"e1\"\nrows = [\"A1:openai\"]\nfresh = \"days7\"\n";
+    assert!(Ledger::parse(&format!("{head}kind = \"bench\"\n")).is_err());
+    assert!(Ledger::parse(&format!("{head}kind = \"bench\"\nartifact = \"docs/bench/results/x/verdict.toml\"\n")).is_ok());
+    assert!(Ledger::parse(&format!("{head}kind = \"drill\"\nartifact = \" \"\n")).is_err());
+    assert!(Ledger::parse(&format!("{head}kind = \"rehearsal\"\nartifact = \"docs/release/rehearsals/x.toml\"\n")).is_ok());
+    assert!(Ledger::parse(&format!("{head}kind = \"replay\"\n")).is_err());
+    assert!(Ledger::parse(&format!("{head}kind = \"live\"\ntests = []\n")).is_err());
+    assert!(Ledger::parse(&format!("{head}kind = \"sdk\"\ntests = [\"sdk::a\"]\n")).is_ok());
+}
+
+#[test]
+fn duplicate_evidence_ids_are_rejected() {
+    let text = format!("[meta]\nbaseline = \"a713ed6bab\"\n{REPLAY_EVIDENCE}{REPLAY_EVIDENCE}");
+    let err = ::xtask::parity::ledger::Ledger::parse(&text).unwrap_err().to_string();
+    assert!(err.contains("duplicate"), "{err}");
+}
+
+#[test]
+fn ledger_rejects_unknown_fields_and_unknown_kinds() {
+    use ::xtask::parity::ledger::Ledger;
+    let head = "[meta]\nbaseline = \"a713ed6bab\"\n[[evidence]]\nid = \"e1\"\nrows = [\"A1:openai\"]\ntests = [\"t\"]\nfresh = \"days7\"\n";
+    assert!(Ledger::parse(&format!("{head}kind = \"local\"\nstatus = \"已验收\"\n")).is_err());
+    assert!(Ledger::parse(&format!("{head}kind = \"manual\"\n")).is_err());
+    assert!(Ledger::parse("[meta]\nbaseline = \"\"\n").is_err());
+}
+
+#[test]
+fn waiver_with_equal_proposer_and_approver_is_rejected() {
+    use ::xtask::parity::ledger::parse_waivers;
+    let waiver = |proposer: &str, approver: &str| {
+        format!("[[waiver]]\nrow = \"A1:vllm\"\nreason = \"in-process mode\"\nproposer = \"{proposer}\"\napprover = \"{approver}\"\nanchor = \"A1:vllm\"\n")
+    };
+    assert!(parse_waivers(&waiver("p", "p")).is_err());
+    let parsed = parse_waivers(&waiver("p", "q")).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].approver, "q");
+    assert!(parse_waivers("waiver = []\n").unwrap().is_empty());
+}
+
+#[test]
+fn empty_approvers_fail_closed_in_strict_mode_only() {
+    use ::xtask::parity::ledger::{load_approvers, parse_approvers};
+    assert!(parse_approvers("approvers = []\n", true).is_err());
+    assert!(parse_approvers("", true).is_err());
+    assert!(parse_approvers("approvers = []\n", false).unwrap().0.is_empty());
+    assert_eq!(parse_approvers("approvers = [\"a\", \"b\"]\n", true).unwrap().0, ["a", "b"]);
+    assert!(parse_approvers("approvers = [\"a\", \"a\"]\n", false).is_err());
+    assert!(parse_approvers("approvers = [\" \"]\n", false).is_err());
+    let dir = litellm_test_suite::dist_dir("parity_approvers_missing").unwrap();
+    assert!(load_approvers(&dir.join("absent.toml"), false).is_err());
+}
+
+#[test]
+fn shipped_parity_files_load_and_the_ledger_baseline_is_the_design_baseline() {
+    use ::xtask::parity::ledger::{Ledger, load_approvers, load_waivers};
+    let root = workspace_root().join("docs/parity");
+    let ledger = Ledger::load(&root.join("ledger.toml")).unwrap();
+    load_waivers(&root.join("waivers.toml")).unwrap();
+    load_approvers(&root.join("approvers.toml"), false).unwrap();
+    assert_eq!(ledger.meta_baseline, inventory().baseline_commit);
+}
