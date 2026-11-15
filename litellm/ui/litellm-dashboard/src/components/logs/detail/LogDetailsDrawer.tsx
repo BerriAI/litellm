@@ -221,7 +221,7 @@ export function LogDetailsDrawer({
   // Reset transient UI state when the drawer opens or closes.
   useEffect(() => {
     if (open) {
-      setIsSidebarCollapsed(false);
+      setIsSidebarCollapsed(window.innerWidth < 768);
     } else {
       if (isSessionMode) setSelectedSessionRequestId(null);
       setSessionSortMode("duration");
@@ -307,7 +307,7 @@ export function LogDetailsDrawer({
       <SheetContent
         side="right"
         showCloseButton={false}
-        className="gap-0 overflow-hidden p-0 data-[side=right]:w-[60%] data-[side=right]:sm:max-w-none"
+        className="gap-0 overflow-hidden p-0 data-[side=right]:sm:max-w-none !w-full sm:!w-[60%]"
       >
         <SheetTitle className="sr-only">
           {logEntry?.request_id
