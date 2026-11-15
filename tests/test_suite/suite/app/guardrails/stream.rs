@@ -28,6 +28,7 @@ use litellm_domain::guardrails::verdict::{
 };
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
 use litellm_domain::integrations::IntegrationScope;
+use litellm_domain::state::response::ResponseState;
 use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
@@ -1643,6 +1644,7 @@ async fn a_stored_stream_keeps_the_text_the_guardrail_masked() {
         let stored = responses::row(&w.rig, &id)
             .await
             .expect("the response is stored");
+        assert_eq!(stored.status, ResponseState::Completed);
         let items = responses::items(&w.rig, &stored, true).await;
         assert_eq!(
             items,
