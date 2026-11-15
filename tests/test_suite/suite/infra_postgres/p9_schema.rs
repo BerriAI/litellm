@@ -441,6 +441,16 @@ async fn grants_unique_covers_every_resource_column() {
         let err = grant_to_org(&pool, resource, org, user).await.unwrap_err();
         assert_eq!(sqlstate(err).as_deref(), Some(UNIQUE_VIOLATION));
     }
+    let others = [
+        Resource::ModelGroup(model_group(&pool).await),
+        Resource::Prompt(prompt(&pool, None, "second").await),
+        Resource::Skill(skill(&pool).await),
+        Resource::SearchTool(search_tool(&pool).await),
+        Resource::Plugin(plugin(&pool).await),
+    ];
+    for resource in others {
+        grant_to_org(&pool, resource, org, user).await.unwrap();
+    }
 }
 
 #[tokio::test]
