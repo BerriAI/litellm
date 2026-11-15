@@ -18460,9 +18460,9 @@ async def test_a_provider_set_after_setup_reaches_callbacks_in_both_fields(
     assert request_params == {"metadata": {}}
 
 
-@pytest.mark.parametrize("stream", (False, True))
+@pytest.mark.parametrize("stream", (False, True, None))
 def test_printed_logging_stream_flag_keeps_container_field_free(
-    stream: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    stream: bool | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from litellm.litellm_core_utils.litellm_logging import (
         create_dummy_standard_logging_payload,
@@ -18479,5 +18479,6 @@ def test_printed_logging_stream_flag_keeps_container_field_free(
     printed: Final = TypeAdapter(Mapping[str, object]).validate_json(capsys.readouterr().out)
     assert printed["is_stream"] is stream
     assert "stream" not in printed
+    assert printed["model_parameters"] == original["model_parameters"]
     assert printed["id"] == payload["id"]
     assert payload == original
