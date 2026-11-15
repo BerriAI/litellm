@@ -331,6 +331,21 @@ impl GuardrailFixture {
         Ok(id)
     }
 
+    pub async fn set_params(
+        pool: &PgPool,
+        id: GuardrailId,
+        params: &serde_json::Value,
+    ) -> Result<(), SupportError> {
+        sqlx::query!(
+            "UPDATE guardrail_configs SET params = $1 WHERE id = $2",
+            params,
+            to_uuid(id.ulid())
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn instance(pool: &PgPool, spec: &InstanceSpec) -> Result<GuardrailId, SupportError> {
         let id = Ulid::new();
         sqlx::query!(

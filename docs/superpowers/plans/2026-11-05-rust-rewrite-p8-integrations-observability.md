@@ -987,6 +987,10 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - **E-T39-8**：`resolution_adds_no_pg_round_trip_per_request` 用确定性证明代替 `pg_stat_database` 计数：发布快照后关闭所有连接池，解析仍然成功。
 - **E-T39-9**（用户裁定，关闭 H-T39-1）：`enforced` 的全局实例对未同意（或同意类别不覆盖驱动 `data_categories`）的组织 fail closed：该组织的每个请求得 403 `guardrail_consent_required`，文本提示平台强制的 guardrail 需要组织管理员同意，不含实例名与配置。非 `enforced` 的全局实例对未同意组织仍静默不挂载。实现在 `Library::admit`。
 - **保留问题 H-T39-2**：`allow_request_modification`、`disable_global_guardrails`、`opted_out_global_guardrails` 在 `schema.sql` 的 teams 与 api_keys 里没有列，快照也没有。解析器按入参接收，持久化位置待决（Task 44 的管理 API 需要先定）。
+- **H-T39-2 已关闭（用户裁定，2026-11-14）**：`scripts/schema.sql` 增加 `teams.allow_request_modification`、`teams.disable_global_guardrails`、`teams.opted_out_global_guardrails`、`api_keys.disable_global_guardrails`，缺省为关闭值（false、空集合）。快照与 binder 读取这些列属 Task 44，binder 在那之前仍对每个请求使用 false 与空的 opt-out（E-T39b-6）。
+- **H-T39b-1 已关闭（用户裁定，2026-11-14）**：成员来源不进 `UsageEvent`，记入 `guardrail_results.sources`（`MountSource` 的持久化名集合，`MountSource::as_str`）。`guardrail_results` 另有 `units`（厂商计费单元，jsonb），`guardrail_configs.logging_only`（实例只在事后检查）。写入这些行的消费者属 Task 43 余项。
+- **开放问题 H-T43-2**：`guardrail_results` 与 `guardrail_rollups` 的保留期与分区未裁定。现状：`guardrail_results` 按 `created_at` 范围分区，只有默认分区，没有保留任务。方案 A：沿用 `event_log` 的按日分区函数与保留任务，保留期取组织 `logging_policy.retention_days`（可审计，要按组织分区裁剪，成本最高）。方案 B：固定按月分区，全局保留期配置（默认 90 天），`guardrail_rollups` 永久保留（实现最简，租户无法缩短保留）。方案 C：不分区，定时 `DELETE`（最易写，大表上违反本计划对 DML 的限制精神）。推荐 B 加 rollups 永久。
+- **E-T45-10**：入站头与 end_user 经 `BindCtx.caller`（`CallerFacts`）交给绑定器，`ResolvedGuardrails.disclosure` 按实例给出 `identity`、`headers` 两类是否开放（声明且同意）。`email` 无来源，恒为 `None`。end_user 取 key 的 end_user 来源，缺省取 `DEFAULT_SOURCES`，不读 team 的来源配置。
 - **E-T39b-1**：`GuardrailBinder` 与 `BindCtx` 在新文件 `crates/app/src/guardrails/binder.rs`（plan 文件清单没有列它，因为 `BindCtx` 引用 app 的 `Principal`，trait 不能放 ports）。`BindCtx { principal, group, controls, protocol, stream }` 没有 `request_fields`：请求体里的 `guardrails`、`policies`、`disable_global_guardrails`、`opted_out_global_guardrails` 在 `parse_body` 里由 `RequestGuardrails::take_from` 从 body 取出（有意义的值才算出现，永不转发上游），存入 `RequestControls.guardrails`（serde skip），binder 从那里读。生产实现叫 `SnapshotGuardrailBinder`（读快照，不碰数据库，plan 称 `DbGuardrailBinder`），`NoGuardrails` 是无 guardrail 的构造点。
 - **E-T39b-2**：`BoundGuardrails` 没有 `pre_edits`，且 `route` 不在 bind 时确定：Modify 的写回由 `PluginChain` 的视图完成，`Route` 判决要在 pre_call 之后才存在，所以 `BoundGuardrails::route()` 在 `run_pre_call` 之后读各插件的判决（按集合顺序取第一个），没有判决时回落到会话已有的钉选。`pipeline.rs::freeze` 在 `run_pre_call` 之后对目标组重新解析：`group_row` 授权（无权、通配符组、设置不可读都是同一个 `AuthError::Forbidden` 403，文本不含目标名），`judge_controls` 对目标组重判，准入上界、`max_output`、部署行都基于目标组重新计算。
 - **E-T39b-3**：会话钉选写入 `RoutePins`（ports，生产实现 `infra-redis::RedisRoutePins`，键 `aff:{org:<id>}:<sha256 hex 会话 id>`，TTL 为构造参数，默认接线 3600 s）。只有目标授权通过后才写，写失败只记 WARN。`sticky_session_routing` 读实例 `params`，缺省 true（设计表里唯一的缺省值）。集合为空或请求没有 `session_id` 时不读不写 Redis，所以没有 guardrail 的请求零额外往返。
@@ -1097,7 +1101,9 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - **E-T43-2**：`GuardrailRunner` 不再持有共享的 `Arc<dyn ModelCaller>`，每个 `GuardrailInstance` 带请求级的 `RequestModels`，由 `RequestModelsFactory::for_request(principal, parent)` 在绑定时生成。生产实现 `PipelineModels` 经 `CallPipeline::run_internal` 以原请求的 principal 发起独立请求，`parent_operation_id` 指向原请求主 operation，来源 `system`，不再执行 guardrail。无模型调用的网关用 `NoModelCalls`。
 - **E-T43-3**：judge 驱动的模型调用上界尚未定义（Task 58、59 落地时定），目前 `Metering.units` 为空表示只有模型调用成本，附属 operation 的上界为零，模型调用作为独立请求按自身准入与结算计费。
 - **E-T43-4**：`TargetRef` 增加 `Guardrail`，计费明细的 `family` 暂用 `moderations`（`EndpointFamily` 没有 guardrail 家族，未新增以免牵动持久化与指标标签）。
-- **E-T43-5（未做）**：during_call 与 post_call 检查的计费（需要把插件链的单元数送到结算事务）、实例 `price_override`、`logging_only` 消费者与结果表（Step 1 中 `logging_only::*`、`results::*` 与 `billing::streaming_checks_are_bounded_by_the_maximum_check_count`、`billing::response_cost_header_includes_in_spend_guardrail_cost`、`billing::llm_judge_call_bills_to_its_model_group_under_the_original_scope` 的完整版）。顺序影响：免费的 `pre_call` 先在插件链执行，计费的 `pre_call` 在准入后执行，二者的相对顺序不再是挂载顺序。
+- **E-T43-6（用户裁定 A，2026-11-14，取代"命中时 post_call 不执行"的早先设想）**：响应缓存命中仍执行 `post_call`，缓存保存的是上游原始响应，命中必须重新执行 `post_call` 才能交付脱敏或检查后的响应。结算与其他调用一样依插件声明的事实（单元数、厂商是否被调用）：没有调用厂商的检查（本地驱动或被跳过）按未调用结算为零，调用了厂商的付费检查按实际单元数计费，缓存查找本身不计费。结算事实经 `PluginOutcome.settlement` 的新类型字段送达（`PluginSettlement { units, vendor: VendorCall }`，付费的插件每个 hook 都必须声明，免费插件为 `None`），插件链按 `(plugin, hook)` 记入 `SettlementLog`，`GuardrailAttached::plan` 冻结 `GuardrailDuring`、`GuardrailPost` 草案，`AttachedRuntime::settle` 在 `dispatch_attempt` 之后用声明替换未调用记录；流式中止按已结束检查的单元数（`StreamGuard::settlement`）结算。`post_call` 的上界取输出 token 上限乘 `GUARDRAIL_OUTPUT_CHARS_PER_TOKEN`（64，见保留问题 H-T43-1）。
+- **保留问题 H-T43-1**：`GUARDRAIL_OUTPUT_CHARS_PER_TOKEN`（post_call 上界的字符换算，当前 64）是工程取值，设计没有给出；取值过低会使实际单元数超过预占，过高会增大预占，需用户确认或改为配置项。
+- **E-T43-5（余项）**：实例 `price_override`、`logging_only` 消费者与结果表（Step 1 中 `logging_only::*`、`results::*` 与 `billing::streaming_checks_are_bounded_by_the_maximum_check_count`、`billing::response_cost_header_includes_in_spend_guardrail_cost`、`billing::llm_judge_call_bills_to_its_model_group_under_the_original_scope` 的完整版）。顺序影响：免费的 `pre_call` 先在插件链执行，计费的 `pre_call` 在准入后执行，二者的相对顺序不再是挂载顺序。
 
 ### Task 44: `apply_guardrail` 端点与 guardrail 管理 API（§8.20.7、§8.22.6 guardrail 各行、§8.11.6）
 
@@ -1130,6 +1136,19 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `cargo test --profile release-fast --test test_suite infra_guardrails::generic_api`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): generic guardrail webhook driver with signing and data categories`。
 
+**实现期裁定（Task 45）**
+
+- **E-T45-1**：复用 Task 15 的签名与出站。族 crate 之间与对 `infra-integrations-core` 的依赖都被 §5.2 禁止，所以 `sink::sign` 的多 secret 逻辑下移为 domain 的 `identity::webhook::signature_headers` 与 `SIGNATURE_HEADER`，`sink::sign` 与 guardrail 的 `VendorCall::signed` 都委托它（签名覆盖实际发送的字节，空 secret 与只有 `hmac_secret_next` 都是 `Error`，绝不无签发送）。`UrlPolicy`、连接时 IP 校验、禁止重定向、响应体上限由运行器给出的 `Egress` 提供，驱动不另建客户端。驱动自己再加一道：`api_base` 必须是 https，除非实例带 `allow_insecure_http: true`，且不得含 userinfo、query、fragment。**该开关只能由 platform_admin 为全局实例设置，由 Task 44 的写路径强制**，本任务只负责驱动侧拒绝。
+- **E-T45-2**：数据类别。实例可发送的类别是 manifest 基线与实例 `data_categories` 的并集（`domain::integrations::consent::declared_categories`），驱动只发送这个集合内的数据，其余类别在发送前剥离。解析器对全局实例的同意检查改为覆盖这个并集（原先只比 manifest 基线），否则全局 webhook 可以靠实例配置多发 tools 而无同意。`data_categories` 列入 `FRAMEWORK_PARAMS`，驱动的配置解析器不再把它当未知键。基线：五个驱动都是 `content`，`qostodian_nexus` 另含 `headers`。
+- **E-T45-3**：请求事实。`GuardrailCx` 增加 `request: &RequestFacts` 与 `now`，`GuardrailInstance` 增加 `request`，绑定器从 `Principal` 填 key、org、team、user。`request_data` 恒含不透明 id（`key_id`、`org_id`、`team_id`，无 hash），只有声明 `identity` 才含 `user_id`、`end_user_id`、`user_email`。`request_headers` 只在声明 `headers` 时发送：默认白名单（沿用旧实现）加实例 `forwarded_headers` 的值原样，其余为 `[present]`，名称含 authorization、cookie、api-key、apikey、token、secret、password、credential 的头永不发送原值，即使被列入白名单。静态头 `headers` 不得使用认证类名称或覆盖 Host、Content-Type、签名头。**未落地**：调用路径上目前没有入站头、end_user 与 email 的来源，`BindCtx` 也没有携带入站头，所以 `headers` 类别今天不发送任何头，`identity` 只发送 `user_id`。接入入站头需要流水线把它们交给绑定器，登记为开放项。
+- **E-T45-4**：不扩权。`GuardrailEdits` 只能表达 `texts` 改写与 `drop_tool_calls`，因此响应里的 `texts` 必须与发送的 texts 一一对齐（长度、位置），多出或缺少都是 `Error`。响应若重复 `images`、`tools`、`tool_calls`、`structured_messages`，必须与发送内容完全相同，否则 `Error`（fail closed，不静默丢弃改写）。未知字段忽略，`Route` 永不由 webhook 产生（`capabilities().route = false`）。旧协议里靠这些字段改写图片或工具的响应因此不被接受，登记为 V1 的已知差异。
+- **E-T45-5**：HMAC 签名在实例有 `hmac_secret` 时启用（`hmac_secret_next` 同时存在则每个 secret 一个头值），没有 `hmac_secret` 时只靠 `x-api-key` 认证，与旧行为一致，也因为第三方厂商并不校验网关的 HMAC。
+- **E-T45-6**：预设端点。manifest 新增可选 `default_api_base`，生成到 `DriverKind::default_api_base`，绑定器在实例没有 `api_base` 时使用它（`wingback` 为 `https://api.wingback.ai/connectors`，`qostodian_nexus` 为 `http://nexus:8800`）。默认的 Nexus 端点是明文内网地址，实例必须同时带 `allow_insecure_http` 且平台网络例外放行，所以默认配置的 `qostodian_nexus` 在 `validate` 就被拒绝。
+- **E-T45-7**：线上格式。tools 与 tool_calls 用 OpenAI 形状，图片只发元数据 `{media_type, size_bytes}`（视图从不交出字节），MCP 载荷只在 MCP 三模式、声明 `tools` 时作为 `mcp` 发送。`reco` 的 tenant 必须是 UUID，作为 `X-Reco-Tenant-Id` 头发送，`deepkeep` 的 `firewall_id` 与 `wingback` 的 `app_id` 进入 `additional_provider_specific_params`。secret 名：`api_key`（wingback 为 `integration_api_key`）、`hmac_secret`、`hmac_secret_next`。
+- **E-T45-8**：未做。mTLS 客户端证书（`tls_client` 凭证）属于出站工厂，`EgressFactory` 目前没有客户端证书支持，驱动层无从实现。整体超时最大 30 s 的上限属于实例写路径（Task 44），connect 2 s 属于出站工厂。模板里"超时为 `Unreachable`"由 `runner::timeout_follows_on_unreachable_policy` 覆盖，驱动层测试用状态码与断流覆盖。驱动不输出日志，"日志里没有 secret"以 `Debug` 与错误文本断言代替。
+- **E-T45-9**：族名。`xtask deps` 的 `GUARDRAIL_FAMILY` 由 `hosted-api` 改为 `saas`（D10 的族划分），设计 §5.1、§5.2 与 P0 计划同步。
+- **发现 F-45-1**：`infra-guardrails-local` 的四个驱动用 `deny_unknown_fields` 解析 `params`，而 `max_input_chars`、`on_oversize`、`stream_scope` 等通用键也在 `params` 里，所以带这些键的实例 `validate` 会失败。本任务的公共 `config::parse`（`infra-guardrails-core`）已把 `FRAMEWORK_PARAMS` 排除在外，local 四个驱动尚未改用，需要用户裁定是否在后续任务里统一。
+
 ### Task 46: `cel_rule` 驱动与沙箱（§8.20.8）
 
 **Files:**
@@ -1145,6 +1164,16 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `cargo test --profile release-fast --test test_suite infra_guardrails::cel_rule`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): cel rule driver with static cost estimation and isolated execution`。
+
+- **E-T46-1**：解释器。依赖 `cel-interpreter 0.10.0`（`default-features = false`，与 Task 6 的 `cel-parser 0.10.1` 同一 AST，MIT，纯 Rust，`xtask deps` 通过）。执行用 `Value::resolve` 求值通过 `check_program` 的同一份 AST，不走 `Program::compile`。解释器对"推导式范围不是 list 或 map"会 `todo!()` panic，消息含请求内容，所以执行前每个推导式范围被包上 `@range_guard`，池线程另有 `catch_unwind` 兜底，`panicked` 计数在正常运行下为 0。
+- **E-T46-2**：函数语义（写回设计 §8.20.8）。命名空间 `re`、`json`、`url`、`code`、`text` 绑定为 null 变量，函数以短名注册（名称跨命名空间唯一，静态检查保证只有 `ALLOWED_FUNCTIONS` 与标准内建可达）。`matches` 被覆盖为带 `size_limit` 的 `regex`。`re.replace` 的替换串是字面量。`json.schema_valid` 只支持五个关键字，其余运行时报错，不默认通过。
+- **E-T46-3**：配置与规则列表。`program` 与 `rules` 二选一，规则列表不支持 `modify`（没有 `texts` 的来源），规则代价为各 `when` 之和，`max_cost` 实例只能下调。`on_oversize` 是框架键，驱动自读，`fail_closed` 返回 `ForcedClosed`，`evaluate_prefix` 下超过 64 KiB 的 JSON 参数仍是 `ForcedClosed`。
+- **E-T46-4**：契约改动。`ConfigError::Rejected { path, reason }`（保存时 422 带估算值与上限的数字，`InvalidField` 只带路径）；`RequestFacts.metadata`（被实例 allowlist 点名的键才进入 `request.metadata`，绑定器尚未填充）。
+- **E-T46-5**：池。全部实例共用一个池，硬期限含排队时间，排队中被放弃的作业不记 runaway，运行中被放弃的线程记 runaway 并替换，live 达到 2 × 池大小时按 `Unreachable`，队列上限每线程 64。运行统计在 `PoolStats`，指标接入留给装配任务。
+- **发现 F-46-1**：设计与计划对 `request` 的字段不一致（设计含 `tags`，计划只列四个 id 与 metadata）。按计划（更严格）不加 `tags` 的数据来源，`request.tags` 恒为空列表，`request.model` 是模型组 id。需要用户或绑定器的所有者裁定是否要真实的模型名与 tags。
+- **F-46-1 已裁定（用户，2026-11-14，按设计）**：`request.tags` 取请求控制项的 tags，`request.model` 取客户端请求的模型名（`RequestFacts.tags`、`RequestFacts.model`，由 binder 经 `CallerFacts.model` 与 `controls.tags` 填充），没有生产者时 `tags` 为空、`model` 退回模型组 id。
+- **F-46-3 已裁定（用户，2026-11-14）**：`cel_rule` 的 `max_cost` 只能低于缺省 10^7（高于或为 0 以 `InvalidField` 拒绝）；`json.schema_valid` 的 schema 含不支持的关键字（含 `properties`、`items` 之下的）在保存时以 `ConfigError::Rejected` 拒绝（`CelRejection::UnsupportedSchemaKeyword`），不再等到运行时失败。
+- **发现 F-46-2**：旧 `custom_code` 的名称不在 manifest 的 id、别名、legacy_names 里，`cel_rule` 的配置拒绝 `custom_code` 与 `code` 键。
 
 ---
 
@@ -1653,8 +1682,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 | §8.20.5 计费 | 价格来源、附属 operation、`in_spend`、`logging_only` 计费 | 43（前置计费，余项见 E-T43-5）、50 |
 | §8.20.6 错误映射 | 各场景新行为 | 42、61 |
 | §8.20.7 apply_guardrail | 端点与测试端点 | 44 |
-| §8.20.8 CEL | 语义、函数、沙箱三层 | 6、46 |
-| §8.20.9 webhook 安全 | 九行要求 | 45（同一函数用于 20、63） |
+| §8.20.8 CEL | 语义、函数、沙箱三层，加 Task 46 回写的配置形状、函数语义、`on_oversize`、`request` 变量、池与缓存六行 | 6、46（契约改动：`ConfigError::Rejected`、`RequestFacts.metadata`） |
+| §8.20.9 webhook 安全 | 九行要求，加 Task 45 回写的类别并集、请求事实、响应回写与预设端点四行 | 45（同一函数用于 20、63；契约改动：`GuardrailCx.request` 与 `now`、`GuardrailInstance.request`、解析器同意检查按类别并集、manifest `default_api_base`、domain `signature_headers`，见 E-T45-1 至 E-T45-9） |
 | §8.20.10 64 个驱动 | 逐个注册名 | 45、47 至 60，`custom_code` 为 46，P7 归属两个为 61 |
 | §8.20.10 新增驱动 | cel_rule、sensitive_data_routing、prompt_injection_heuristic、google_text_moderation、llama_guard、llm_guard | 46、49、51、58、56 |
 | §8.20.11 企业 hook 行为 | 八个能力 | 47（secret_detection）、48（banned_keywords、blocked_user_list）、51（google_text_moderation）、56（llm_guard）、58（llama_guard）、59（openai_moderation 预设）、52（aporia 并入） |

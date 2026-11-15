@@ -12,16 +12,28 @@ pub enum DriverKind {
     BlockCodeExecution,
     ToolPermission,
     McpSecurity,
+    GenericGuardrailApi,
+    Deepkeep,
+    QostodianNexus,
+    Reco,
+    Wingback,
+    CelRule,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 6] = [
+    pub const ALL: [DriverKind; 12] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
         DriverKind::BlockCodeExecution,
         DriverKind::ToolPermission,
         DriverKind::McpSecurity,
+        DriverKind::GenericGuardrailApi,
+        DriverKind::Deepkeep,
+        DriverKind::QostodianNexus,
+        DriverKind::Reco,
+        DriverKind::Wingback,
+        DriverKind::CelRule,
     ];
 
     pub fn name(self) -> &'static str {
@@ -32,6 +44,12 @@ impl DriverKind {
             DriverKind::BlockCodeExecution => "block_code_execution",
             DriverKind::ToolPermission => "tool_permission",
             DriverKind::McpSecurity => "mcp_security",
+            DriverKind::GenericGuardrailApi => "generic_guardrail_api",
+            DriverKind::Deepkeep => "deepkeep",
+            DriverKind::QostodianNexus => "qostodian_nexus",
+            DriverKind::Reco => "reco",
+            DriverKind::Wingback => "wingback",
+            DriverKind::CelRule => "cel_rule",
         }
     }
 
@@ -44,6 +62,12 @@ impl DriverKind {
             "block_code_execution" => Some(DriverKind::BlockCodeExecution),
             "tool_permission" => Some(DriverKind::ToolPermission),
             "mcp_security" => Some(DriverKind::McpSecurity),
+            "generic_guardrail_api" => Some(DriverKind::GenericGuardrailApi),
+            "deepkeep" => Some(DriverKind::Deepkeep),
+            "qostodian_nexus" => Some(DriverKind::QostodianNexus),
+            "reco" => Some(DriverKind::Reco),
+            "wingback" => Some(DriverKind::Wingback),
+            "cel_rule" => Some(DriverKind::CelRule),
             _ => None,
         }
     }
@@ -56,6 +80,12 @@ impl DriverKind {
             DriverKind::BlockCodeExecution => &[DataCategory::Content],
             DriverKind::ToolPermission => &[DataCategory::Tools],
             DriverKind::McpSecurity => &[DataCategory::Tools],
+            DriverKind::GenericGuardrailApi => &[DataCategory::Content],
+            DriverKind::Deepkeep => &[DataCategory::Content],
+            DriverKind::QostodianNexus => &[DataCategory::Content, DataCategory::Headers],
+            DriverKind::Reco => &[DataCategory::Content],
+            DriverKind::Wingback => &[DataCategory::Content],
+            DriverKind::CelRule => &[DataCategory::Content, DataCategory::Tools],
         }
     }
 
@@ -67,6 +97,12 @@ impl DriverKind {
             DriverKind::BlockCodeExecution => &[],
             DriverKind::ToolPermission => &[],
             DriverKind::McpSecurity => &[],
+            DriverKind::GenericGuardrailApi => &[],
+            DriverKind::Deepkeep => &[],
+            DriverKind::QostodianNexus => &[],
+            DriverKind::Reco => &[],
+            DriverKind::Wingback => &[],
+            DriverKind::CelRule => &[],
         }
     }
 
@@ -78,6 +114,29 @@ impl DriverKind {
             DriverKind::BlockCodeExecution => None,
             DriverKind::ToolPermission => None,
             DriverKind::McpSecurity => None,
+            DriverKind::GenericGuardrailApi => None,
+            DriverKind::Deepkeep => None,
+            DriverKind::QostodianNexus => None,
+            DriverKind::Reco => None,
+            DriverKind::Wingback => None,
+            DriverKind::CelRule => None,
+        }
+    }
+
+    pub fn default_api_base(self) -> Option<&'static str> {
+        match self {
+            DriverKind::McpEndUserPermission => None,
+            DriverKind::McpJwtSigner => None,
+            DriverKind::HideSecrets => None,
+            DriverKind::BlockCodeExecution => None,
+            DriverKind::ToolPermission => None,
+            DriverKind::McpSecurity => None,
+            DriverKind::GenericGuardrailApi => None,
+            DriverKind::Deepkeep => None,
+            DriverKind::QostodianNexus => Some("http://nexus:8800"),
+            DriverKind::Reco => None,
+            DriverKind::Wingback => Some("https://api.wingback.ai/connectors"),
+            DriverKind::CelRule => None,
         }
     }
 }

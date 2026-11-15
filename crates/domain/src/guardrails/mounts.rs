@@ -22,7 +22,33 @@ pub enum MountSource {
     Policy,
 }
 
+persisted_names!(MountSource, as_str, {
+    DefaultOn => "default_on",
+    Enforced => "enforced",
+    Org => "org",
+    Team => "team",
+    Project => "project",
+    Key => "key",
+    ModelGroup => "model_group",
+    Deployment => "deployment",
+    Request => "request",
+    Policy => "policy",
+});
+
 impl MountSource {
+    pub const ALL: [MountSource; 10] = [
+        MountSource::DefaultOn,
+        MountSource::Enforced,
+        MountSource::Org,
+        MountSource::Team,
+        MountSource::Project,
+        MountSource::Key,
+        MountSource::ModelGroup,
+        MountSource::Deployment,
+        MountSource::Request,
+        MountSource::Policy,
+    ];
+
     /// Global -> org -> team -> project -> key -> model group -> request.
     fn level(self) -> u8 {
         match self {

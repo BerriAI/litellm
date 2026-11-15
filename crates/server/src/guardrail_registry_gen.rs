@@ -23,5 +23,29 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["mcp_security"],
         Arc::new(litellm_infra_guardrails_local::mcp_security::McpSecurityDriver::new()),
     )?;
+    let registry = registry.register(
+        &["generic_guardrail_api"],
+        Arc::new(litellm_infra_guardrails_saas::generic_api::GenericGuardrailApiDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["deepkeep"],
+        Arc::new(litellm_infra_guardrails_saas::deepkeep::DeepkeepDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["qostodian_nexus"],
+        Arc::new(litellm_infra_guardrails_saas::qostodian::QostodianNexusDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["reco"],
+        Arc::new(litellm_infra_guardrails_saas::reco::RecoDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["wingback"],
+        Arc::new(litellm_infra_guardrails_saas::wingback::WingbackDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["cel_rule"],
+        Arc::new(litellm_infra_guardrails_local::cel::CelRuleDriver::new()),
+    )?;
     Ok(registry)
 }

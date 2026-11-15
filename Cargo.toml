@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "crates/api-http", "crates/protocol", "crates/infra-providers-core", "crates/infra-providers-openai", "crates/infra-providers-compat", "crates/infra-providers-anthropic", "crates/infra-providers-aws", "crates/infra-providers-google", "crates/infra-providers-azure-ai", "crates/infra-providers-native", "crates/infra-cache-memory", "crates/infra-license", "crates/infra-identity", "crates/infra-mcp", "crates/infra-integrations-core", "crates/infra-integrations-sinks", "crates/infra-integrations-tracing", "crates/infra-integrations-finops", "crates/infra-guardrails-core", "crates/infra-guardrails-local", "crates/license-signer", "crates/server", "xtask", "tests/test_suite"]
+members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "crates/api-http", "crates/protocol", "crates/infra-providers-core", "crates/infra-providers-openai", "crates/infra-providers-compat", "crates/infra-providers-anthropic", "crates/infra-providers-aws", "crates/infra-providers-google", "crates/infra-providers-azure-ai", "crates/infra-providers-native", "crates/infra-cache-memory", "crates/infra-license", "crates/infra-identity", "crates/infra-mcp", "crates/infra-integrations-core", "crates/infra-integrations-sinks", "crates/infra-integrations-tracing", "crates/infra-integrations-finops", "crates/infra-guardrails-core", "crates/infra-guardrails-local", "crates/infra-guardrails-saas", "crates/license-signer", "crates/server", "xtask", "tests/test_suite"]
 exclude = ["vendor"]
 
 [workspace.package]
@@ -42,6 +42,7 @@ litellm-infra-integrations-tracing = { path = "crates/infra-integrations-tracing
 litellm-infra-integrations-finops = { path = "crates/infra-integrations-finops" }
 litellm-infra-guardrails-core = { path = "crates/infra-guardrails-core" }
 litellm-infra-guardrails-local = { path = "crates/infra-guardrails-local" }
+litellm-infra-guardrails-saas = { path = "crates/infra-guardrails-saas" }
 litellm-infra-identity = { path = "crates/infra-identity" }
 litellm-infra-mcp = { path = "crates/infra-mcp" }
 litellm-license-signer = { path = "crates/license-signer" }
@@ -130,6 +131,7 @@ regex = "1"
 aho-corasick = "1"
 unicode-normalization = "0.1"
 cel-parser = "0.10.1"
+cel-interpreter = { version = "0.10.0", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "with-serde"] }
 prost = "=0.14.4"

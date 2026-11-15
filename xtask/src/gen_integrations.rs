@@ -73,6 +73,8 @@ pub struct DriverEntry {
     pub data_categories: Vec<String>,
     #[serde(default)]
     pub license_feature: Option<String>,
+    #[serde(default)]
+    pub default_api_base: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -129,6 +131,11 @@ fn check_entry(e: &DriverEntry) -> Result<(), XtaskError> {
         && FeatureId::from_str(feature).is_err()
     {
         return Err(invalid(id, &format!("unknown license feature `{feature}`")));
+    }
+    if let Some(base) = &e.default_api_base
+        && !url::Url::parse(base).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+    {
+        return Err(invalid(id, "default_api_base must be an http or https URL"));
     }
     match (e.owner, &e.crate_name, &e.driver) {
         (Owner::P8, Some(_), Some(_)) if !e.supported_modes.is_empty() => Ok(()),
@@ -264,6 +271,17 @@ fn render_driver_kind(m: &Manifest) -> String {
             Some(feature) => out.push_str(&format!(
                 "            DriverKind::{variant} => Some(FeatureId::{}),\n",
                 variant_of(feature)
+            )),
+            None => out.push_str(&format!("            DriverKind::{variant} => None,\n")),
+        }
+    }
+    out.push_str(
+        "        }\n    }\n\n    pub fn default_api_base(self) -> Option<&'static str> {\n        match self {\n",
+    );
+    for (variant, entry) in &variants {
+        match &entry.default_api_base {
+            Some(base) => out.push_str(&format!(
+                "            DriverKind::{variant} => Some(\"{base}\"),\n"
             )),
             None => out.push_str(&format!("            DriverKind::{variant} => None,\n")),
         }

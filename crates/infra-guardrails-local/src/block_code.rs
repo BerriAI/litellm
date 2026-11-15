@@ -17,7 +17,7 @@ use litellm_ports::guardrail::{
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
 
-use crate::config::{invalid, parse};
+use litellm_infra_guardrails_core::config::{invalid, parse};
 
 const MASK_PLACEHOLDER: &str = "[CODE_BLOCK_REDACTED]";
 const DEFAULT_THRESHOLD: f32 = 0.5;

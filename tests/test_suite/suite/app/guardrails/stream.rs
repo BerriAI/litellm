@@ -17,7 +17,7 @@ use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::{
     DriverFailure, FailurePolicy, GuardrailStatus, GuardrailUnavailable,
 };
-use litellm_domain::guardrails::input::{OnOversize, ScanScope};
+use litellm_domain::guardrails::input::{OnOversize, RequestFacts, ScanScope};
 use litellm_domain::guardrails::mounts::{
     FrozenGuardrailSet, MountCandidate, MountCandidates, MountSource, ResolveOptions, resolve,
 };
@@ -27,6 +27,7 @@ use litellm_domain::guardrails::verdict::{
 };
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
 use litellm_domain::integrations::IntegrationScope;
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
 use litellm_ports::clock::Clock;
@@ -35,6 +36,7 @@ use litellm_ports::guardrail::{
     ModelCallRequest, ModelCaller, ResolvedGuardrail,
 };
 use litellm_ports::integration::ConfigError;
+use litellm_ports::plugin::VendorCall;
 use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::NoopServiceMetrics;
 use litellm_test_suite::fake_guardrail_vendor::LoopbackEgressProvider;
@@ -43,6 +45,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
+const BILLED_UNIT: &str = "contentPolicyUnits";
 const SECRET: &str = "sk-ABCDEFGHIJKLMNOPQRSTUV12";
 const HEAD: &str = "sk-ABCDEFGHIJ";
 const TAIL: &str = "KLMNOPQRSTUV12";
@@ -60,6 +63,7 @@ enum Probe {
     Observe,
     Mask,
     BlockSecret(BlockStatus),
+    BilledBlockSecret(BlockStatus),
     Gated(Arc<Semaphore>),
 }
 
@@ -122,7 +126,10 @@ impl GuardrailDriver for ProbeDriver {
                         .forget();
                     Ok(Verdict::Allow)
                 }
-                Probe::BlockSecret(status) => {
+                Probe::BlockSecret(status) | Probe::BilledBlockSecret(status) => {
+                    if matches!(self.probe, Probe::BilledBlockSecret(_)) {
+                        cx.units.report(GuardrailUnitName::new(BILLED_UNIT), 1);
+                    }
                     if secrets::scan(&text).is_empty() {
                         return Ok(Verdict::Allow);
                     }
@@ -246,6 +253,7 @@ fn instance(id: GuardrailId, scan: ScanScope) -> GuardrailInstance {
         failure: FailurePolicy::default(),
         scan,
         models: RequestModels(Arc::new(NoModels)),
+        request: RequestFacts::default(),
     }
 }
 
@@ -1523,4 +1531,32 @@ async fn a_new_tool_call_is_still_checked_after_an_oversize_one() {
         .await
         .unwrap_err();
     assert!(matches!(abort.cause, AbortCause::Blocked(_)));
+}
+
+#[tokio::test]
+async fn a_stream_stopped_by_a_guardrail_reports_the_units_of_every_check_that_ran() {
+    let rig = rig(Probe::BilledBlockSecret(BlockStatus::Forbidden));
+    let Built { mut guard, .. } =
+        guard_for(&rig, Protocol::Chat, StreamPolicy::BufferUntilModerated);
+    guard.push(chat_text("fine so far")).await.unwrap();
+    guard
+        .push(chat_text(&format!("then {SECRET}")))
+        .await
+        .unwrap_err();
+    let settlement = guard.settlement();
+    assert_eq!(
+        settlement.units,
+        BTreeMap::from([(GuardrailUnitName::new(BILLED_UNIT), 2)]),
+        "the check that stopped the stream is billed with the one before it"
+    );
+    assert_eq!(settlement.vendor, VendorCall::Completed);
+}
+
+#[tokio::test]
+async fn a_stream_that_was_never_checked_reports_no_vendor_call() {
+    let rig = rig(Probe::BilledBlockSecret(BlockStatus::Forbidden));
+    let Built { guard, .. } = guard_for(&rig, Protocol::Chat, StreamPolicy::BufferUntilModerated);
+    let settlement = guard.settlement();
+    assert!(settlement.units.is_empty());
+    assert_eq!(settlement.vendor, VendorCall::NotCalled);
 }

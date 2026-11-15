@@ -1,0 +1,8 @@
+retrieved = "2026-11-13"
+design = "docs/superpowers/specs/2026-10-31-rust-rewrite-design.md section 8.20.10"
+reference = "litellm/proxy/guardrails/guardrail_hooks/deepkeep/deepkeep.py"
+endpoint = "POST {api_base}/v3/openai/beta/litellm_basic_guardrail_api"
+auth = "X-API-Key from the api_key secret (required)"
+extra_config = "firewall_id, sent as additional_provider_specific_params.firewall_id"
+verdict_field = "action: BLOCKED | NONE | GUARDRAIL_INTERVENED, blocked_reason, texts"
+modes = "pre_call, post_call, during_call"

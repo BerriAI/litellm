@@ -3,11 +3,11 @@
 //! identifiers a receiver deduplicates on.
 
 use http::header::HeaderName;
-use litellm_domain::identity::webhook::{WebhookSigError, signature_header};
+use litellm_domain::identity::webhook::{SIGNATURE_HEADER, WebhookSigError, signature_headers};
 use litellm_domain::ids::EventId;
 use litellm_util::secret::SecretValue;
 
-pub const SIGNATURE: HeaderName = HeaderName::from_static("x-litellm-signature");
+pub const SIGNATURE: HeaderName = HeaderName::from_static(SIGNATURE_HEADER);
 pub const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
 pub const EVENT_ID: HeaderName = HeaderName::from_static("x-litellm-event-id");
 
@@ -19,12 +19,8 @@ pub fn sign(
     now: i64,
     body: &[u8],
 ) -> Result<Vec<(HeaderName, String)>, WebhookSigError> {
-    std::iter::once(secret)
-        .chain(secret_next)
-        .map(|secret| {
-            signature_header(secret.expose().as_bytes(), now, body).map(|value| (SIGNATURE, value))
-        })
-        .collect()
+    signature_headers(secret, secret_next, now, body)
+        .map(|values| values.into_iter().map(|value| (SIGNATURE, value)).collect())
 }
 
 /// `Idempotency-Key` and `X-LiteLLM-Event-Id`, both the id of the first event of the batch, so

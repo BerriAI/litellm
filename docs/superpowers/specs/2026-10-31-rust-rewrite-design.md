@@ -224,7 +224,7 @@ PG 准入和结算均在成功响应的关键路径上。流式内容可以在�
 │   ├── infra-integrations-core/  # 集成驱动公共件、manifest.toml（§8.19.6）
 │   ├── infra-integrations-{tracing,logs,sinks,metrics,finops}/  # 租户出站集成驱动，按族拆分（§8.19）
 │   ├── infra-guardrails-core/    # guardrail 驱动公共件、manifest.toml、CEL 求值器（§8.20）
-│   ├── infra-guardrails-{hosted-api,cloud,local}/  # guardrail 驱动，按族拆分（§8.20.10）
+│   ├── infra-guardrails-{saas,cloud,local}/  # guardrail 驱动，按族拆分（§8.20.10）
 │   ├── infra-identity/           # OIDC、SAML、SCIM v2、JWT 校验、OAuth2 introspection（§8.21）
 │   ├── infra-alerting/           # Slack、MS Teams、email（SMTP/SendGrid/Resend）、PagerDuty、webhook（§8.22）
 │   ├── infra-license/            # 授权与吊销列表的验签、内嵌公钥集合（§8.17）
@@ -318,7 +318,7 @@ bin 共三个：网关 `litellm-server`、独立服务 `sandbox-runner`、客户
 - `api-http` **不得**依赖任何 `infra-*` 与 `ports`，通过 `app` 暴露的服务接口工作；依赖 `protocol` 仅用于请求与响应的序列化。
 - 协议桥接器放在 `app::bridge`（需要 domain 的 `Usage` 归一化与有损字段记录）；provider 适配器不依赖桥接器。
 
-infra 内部允许依赖 `infra-http`、`infra-cloud-auth`、`infra-secrets`，禁止自依赖与环。额外仅允许以下有向边：具体的 `infra-providers-{openai,compat,anthropic,aws,google,azure-ai,native,media,search,vector,agents}` 依赖 `infra-providers-core`；`infra-integrations-{tracing,logs,sinks,metrics,finops}` 依赖 `infra-integrations-core`；`infra-guardrails-{hosted-api,cloud,local}` 依赖 `infra-guardrails-core`；`infra-integrations-core`、`infra-guardrails-core` 依赖 `infra-plugins` 的公共件。任何 core 都不得反向依赖具体的族 crate，族 crate 之间不得互相依赖。`infra-sandbox-client`、`infra-a2a`、`infra-identity`、`infra-license`、`infra-alerting` 只使用上述公共 infra 依赖。需要 embedding 的 infra（语义缓存）不得依赖 provider crate，embedding 由 app 层通过 `EmbeddingsProvider` port 计算后作为参数传入缓存接口。CI 同时校验这些有向边和整张 crate 图无环，不能把 `infra-providers-*` 全部互相放行
+infra 内部允许依赖 `infra-http`、`infra-cloud-auth`、`infra-secrets`，禁止自依赖与环。额外仅允许以下有向边：具体的 `infra-providers-{openai,compat,anthropic,aws,google,azure-ai,native,media,search,vector,agents}` 依赖 `infra-providers-core`；`infra-integrations-{tracing,logs,sinks,metrics,finops}` 依赖 `infra-integrations-core`；`infra-guardrails-{saas,cloud,local}` 依赖 `infra-guardrails-core`；`infra-integrations-core`、`infra-guardrails-core` 依赖 `infra-plugins` 的公共件。任何 core 都不得反向依赖具体的族 crate，族 crate 之间不得互相依赖。`infra-sandbox-client`、`infra-a2a`、`infra-identity`、`infra-license`、`infra-alerting` 只使用上述公共 infra 依赖。需要 embedding 的 infra（语义缓存）不得依赖 provider crate，embedding 由 app 层通过 `EmbeddingsProvider` port 计算后作为参数传入缓存接口。CI 同时校验这些有向边和整张 crate 图无环，不能把 `infra-providers-*` 全部互相放行
 
 - 可见性默认 `pub(crate)`，跨 crate API 显式 `pub`；测试所需的 pub 边界见 §11。
 
@@ -4247,7 +4247,8 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 - 价格来源：价格目录中 `mode = "guardrail"` 的条目（旧 `bedrock/guardrails` 与 `bedrock/{region}/guardrails`，`model_prices_and_context_window.json`），字段 `guardrail_cost_per_unit: {unit → USD}`。当前只有 Bedrock 单元：contentPolicyUnits 0.00015、contentPolicyImageUnits 0.00075、topicPolicyUnits 0.00015、sensitiveInformationPolicyUnits 0.0001、sensitiveInformationPolicyFreeUnits 0、contextualGroundingPolicyUnits 0.0001、automatedReasoningPolicyUnits 0.00017、wordPolicyUnits 0（旧计算 `litellm_core_utils/llm_cost_calc/guardrail_cost.py`）。Azure Prompt Shield 由实例配置 `cost_tier` 与 `price_per_1000_text_records`（1 text record = 1000 字符），旧系统 `guardrail_cost_in_spend = false`（只展示不计入）。其他驱动无价格。
 - 新系统：价格进入 §8.8 的 `price_version`（目录 + 覆盖），实例可配 `price_override` 与 `in_spend`（默认 true；Azure Prompt Shield 默认 false 以对等旧行为）。
 - **计费路径**：有价格的 guardrail 调用是请求的附属 operation（§8.18.8，`role = Attached(GuardrailPre/During/Post)`，slot 在第 2 步冻结），在主调用的同一准入事务中预占（上界 = 输入字符数按驱动单元规则换算 × 单价，图片按张数；流式多次检查按 §8.18.8 的最大检查次数界定），在同一结算事务中结算（`Authoritative`：驱动返回的单元数；驱动契约声明失败不计费时 `ProvenZero`；无法取得单元数时 `PartialEvidence` 按上界）。pre_call 阶段被阻断的请求，主 operation `abort_before_dispatch → cancelled`，guardrail 附属 operation 正常结算（已产生费用）。`logging_only` 的调用在 `guardrail_logging` 消费者中形成附属 operation（`role = Attached(GuardrailLogging)`，`parent_operation_id` 指向原请求主 operation，作用域与周期同原请求）；事后检查无法拒绝已完成的请求，因此该 operation 准入时不做硬预算拒绝，越过硬限额只告警并阻止该作用域的新准入（与 §8.18.7.5 存储计量同一规则）。
-- **实现形态（Task 43）**：驱动经 `GuardrailDriver::metering` 声明是否计费（目录条目 `provider/model`、每个计量单位的换算基础 `Chars{per_unit}` 或 `Images`、`in_spend` 缺省、`free_on_failure`），实例参数 `in_spend` 覆盖缺省。步骤 2 对每个计费的 `pre_call` 检查按输入字符数（受 `max_input_chars` 限制）与图片数冻结上界，目录无该条目则无法界定、请求以 `Unboundable` 拒绝。检查结束时驱动经 `GuardrailCx.units` 报告厂商计费的单元数：有数则 `Authoritative`，无数但检查完成则 `ContractEstimated` 按上界，失败且驱动声明 `free_on_failure` 则 `ProvenZero`，检查未执行（模式或流式范围不符、超限跳过）则按未调用结算。`Route` 判决无法在请求已准入到模型组之后生效，计费的 `pre_call` 检查返回 `Route` 时 fail closed（503 `guardrail_unavailable`）。during_call 与 post_call 的计费、`price_override` 与 `logging_only` 的计费尚未实现。
+- **实现形态（Task 43）**：驱动经 `GuardrailDriver::metering` 声明是否计费（目录条目 `provider/model`、每个计量单位的换算基础 `Chars{per_unit}` 或 `Images`、`in_spend` 缺省、`free_on_failure`），实例参数 `in_spend` 覆盖缺省。步骤 2 对每个计费的 `pre_call` 检查按输入字符数（受 `max_input_chars` 限制）与图片数冻结上界，目录无该条目则无法界定、请求以 `Unboundable` 拒绝。检查结束时驱动经 `GuardrailCx.units` 报告厂商计费的单元数：有数则 `Authoritative`，无数但检查完成则 `ContractEstimated` 按上界，失败且驱动声明 `free_on_failure` 则 `ProvenZero`，检查未执行（模式或流式范围不符、超限跳过）则按未调用结算。`Route` 判决无法在请求已准入到模型组之后生效，计费的 `pre_call` 检查返回 `Route` 时 fail closed（503 `guardrail_unavailable`）。`price_override` 与 `logging_only` 的计费尚未实现。
+- **during_call 与 post_call 的计费（Task 43 余项，用户裁定 A，2026-11-14）**：计费的驱动对其挂载的每个请求路径模式各冻结一个附属 operation（`GuardrailPre`、`GuardrailDuring`、`GuardrailPost`），`during_call` 的上界按请求输入字符数，`post_call` 的上界按输出 token 上限乘 `GUARDRAIL_OUTPUT_CHARS_PER_TOKEN` 换算的字符数，各受实例 `max_input_chars` 限制，检查次数为 1。这两种检查仍由插件链执行，插件的每个 hook 经 `PluginOutcome.settlement`（`PluginSettlement { units, vendor: NotCalled | Completed | Failed }`）声明所花费用，链按 `(plugin, hook)` 记入 `SettlementLog`，管道在响应检查结束后（含检查拒绝、流结束、上游被 during 检查取消）调用 `AttachedRuntime::settle` 把它换成该 operation 的结算，替换 `dispatch_attempt` 记下的未调用记录：有单元数则 `Authoritative`，无单元数但厂商已调用则按上界 `ContractEstimated`，失败且驱动声明 `free_on_failure` 则 `ProvenZero`，厂商未被调用（检查被跳过、超限拒绝、熔断器断开）或插件没有任何声明则按未调用零结算。**响应缓存命中仍执行 `post_call`**（缓存保存的是上游原始响应，命中必须重新执行 `post_call` 才能交付脱敏或检查后的响应）：命中时先派发该请求的 `During` 与 `Post` 附属 operation，再按同一规则结算，没有调用厂商的检查（本地驱动或被跳过）按未调用结算为零，调用了厂商的付费检查按实际单元数计费，缓存查找本身不计费。流式检查中止（客户端断开或 guardrail 拦截）时，`StreamGuard::settlement` 给出已结束检查的单元数之和，按该单元数结算。
 - UsageEvent 明细为 `UsageDetail::Service`（计量单位 `GuardrailUnits{unit}`，§6.4），资源维度 `(guardrail, guardrail_id)`（`TargetRef::Guardrail`，`family = moderations`）；`in_spend = false` 对应 `ChargePolicy::MeteredOnly`。rollup 维度 `(resource_kind = guardrail, resource_id)`，替代旧 `LiteLLM_DailyGuardrailUsageUnits`；`resource_budgets` 可对 guardrail 设预算。LLM 型驱动（`llama_guard`、`llm_as_a_judge`、`semantic_guard` 的 embedding、`decision_model`）的模型调用同样是附属 operation，明细为 `UsageDetail::Llm`，资源维度为其模型组。
 - 响应头 `x-litellm-response-cost` 包含 in_spend 的 guardrail 费用（旧 `common_request_processing.py:3433`）。
 
@@ -4310,6 +4311,18 @@ pub struct GuardrailBlocked {
 3. **执行隔离**：在专用的有界线程池（默认 `min(4, cpu)` 线程）上执行，带 50 ms 软期限（超出计数并告警）与 1 s 硬期限；cel-rust 无法中断，超过硬期限的求值结果被丢弃、按 `on_error` 处理，该线程被标记为"失控"并从池中替换（线程继续运行直到结束，池的总线程上限 = 2 × 池大小，达到上限时该驱动的全部实例按 `on_unreachable` 处理并告警）。由于编译期估算已限定最坏代价，硬期限只是防御性兜底。
 4. 内存：输入上限 + 拼接长度估算限定了结果大小；另设单次求值结果 ≤ 1 MiB（Modify 的 texts）。
 
+**P8 Task 46 回写 [执行期裁定]**：
+
+| 项 | 取值 |
+|---|---|
+| 实例配置 | `program`（表达式）或 `rules`（`[{when, action, reason}]`）二选一，另有 `request_metadata_keys`（≤ 32 个键）与 `max_cost`（实例只能下调，上限 10^7）。规则列表的 `action` 只有 `allow`、`block`、`flag`，`modify` 需要 `texts`，只能用表达式形式。规则列表的代价是各 `when` 之和，超限时拒绝并带数字。保存失败为 `ConfigError::Rejected { path, reason }`（422，`reason` 含估算值与上限）。 |
+| 执行 | 解释器使用 `cel-interpreter 0.10.0`（`default-features = false`，与 `cel-parser 0.10.1` 同一 AST）。执行的是通过 `check_program` 的同一份 AST，不再经 `Program::compile`，所以静态估算与求值用同一个解析器。解释器对"推导式范围不是 list 或 map"会 `todo!()` panic 且消息含请求内容，因此每个推导式范围在执行前包上 `@range_guard`，非 list/map 返回求值错误；池线程另有 `catch_unwind` 兜底并计入 `panicked`。 |
+| 函数语义 | `re.match` 是未锚定搜索；`re.replace` 的替换串是字面量，不展开 `$1`；`matches` 与 `re.*` 共用带 `size_limit` 的 `regex`（线性时间），编译结果缓存 256 条；`re.find_all` 与 `url.extract` 最多返回 1 000 项；`json.parse` 对非法 JSON 返回 null，对超过 64 KiB 或嵌套超过 64 层的输入报错；`json.schema_valid` 支持 `type`、`required`、`properties`、`items`、`enum`，其他关键字运行时报错而不是默认通过；`url.is_valid` 要求有 host，`url.domain` 取 host（不含端口，非法为空串）；`code.detect` 是围栏块声明或猜测的语言（置信度 ≥ 0.5），`code.languages` 另加每个块正文命中的全部语言，`code.contains_language` 的第三参数是最小置信度（double）。 |
+| `on_oversize` | 框架键，驱动自读。`fail_closed` 返回 `ForcedClosed`（`on_error` 不能放宽），`skip` 返回 Allow，`evaluate_prefix` 把 texts 与 structured_messages 截到 256 KiB（字符边界）、列表截到 1 000 项后求值，Modify 的 span 只覆盖已检查的前缀。单个 JSON 参数超过 64 KiB 没有可求值的前缀，`evaluate_prefix` 下仍为 `ForcedClosed`。 |
+| `request` 变量 | `model`（客户端请求的模型名，没有生产者时为模型组 id）、`user_id`、`team_id`、`end_user_id`、`tags`（请求控制项的 tags，没有生产者时为空列表）与 `metadata`（`RequestFacts.metadata` 中被实例 allowlist 点名的键）。`RequestFacts` 新增 `metadata`，绑定器尚未填充。 |
+| 池 | 驱动的全部实例共用一个池。硬期限含排队时间。排队中被放弃的作业不运行也不记 runaway，运行中被放弃的线程记 runaway 并补一个替换线程，调用方取消同样按放弃处理。总线程数达到 2 × 池大小时新作业按 `Unreachable` 处理，队列上限为每线程 64 个，线程栈 16 MiB。`PoolStats` 提供软期限、硬期限、饱和、panic、runaway 计数，Prometheus 指标由装配任务接入。 |
+| 缓存 | 编译结果按实例 id 缓存，配置不相等就重新编译，修改实例后不会再跑旧程序。 |
+
 #### 8.20.9 webhook（generic_guardrail_api）的安全要求
 
 旧协议：POST `{api_base}/beta/litellm_basic_guardrail_api`，头 `x-api-key`，请求含 texts、images、tools、tool_calls、structured_messages、model、`request_data`（key hash、alias、user、team、end_user、org）、`request_headers`（白名单头原值，其余为 `"[present]"`），响应 `{action: BLOCKED|NONE|GUARDRAIL_INTERVENED, blocked_reason, texts, …}`（`generic_guardrail_api.py:50-671`）。新系统保持请求/响应 JSON 兼容（`schema_version = 1`），增加：
@@ -4324,6 +4337,9 @@ pub struct GuardrailBlocked {
 | 头部 | 只转发白名单头的原值（与旧一致），`Authorization`、`Cookie`、`x-api-key` 永不转发原值 |
 | 不扩权 | 响应只能改写请求中出现的 texts/images/tools/structured_messages 位置（逐项校验长度与位置）；不能修改 model、principal、metadata、tags、路由参数；未知字段忽略；`Route` 结果只来自 sensitive_data_routing 驱动，不来自 webhook |
 | 失败 | 按 §8.20.4；签名、超时、错误全部计入熔断 |
+| 类别的取值（P8 Task 45 回写） | 实例可发送的类别是 manifest 基线与实例 `data_categories` 的并集，解析器要求组织同意覆盖整个并集；驱动只发送并集内的数据。`request_data` 恒含不透明 id（`key_id`、`org_id`、`team_id`），声明 `identity` 才含 `user_id`、`end_user_id`、`user_email`；`request_headers` 只在声明 `headers` 时发送，名称含 authorization、cookie、api-key、token、secret、password、credential 的头永不发送原值。 |
+| 响应的回写（P8 Task 45 回写） | 只有 `texts` 可以改写，且必须与发送的 texts 一一对齐；响应重复 `images`、`tools`、`tool_calls`、`structured_messages` 时必须与发送内容完全相同，否则按错误处理。V1 不接受靠这些字段改写图片或工具的响应。 |
+| 预设端点（P8 Task 45 回写） | manifest 的 `default_api_base` 是实例没有 `api_base` 时的端点（`wingback` 与 `qostodian_nexus`）；`api_base` 必须是 https，除非实例带 `allow_insecure_http`（仅 platform_admin 可为全局实例设置）。mTLS 客户端证书在 V1 未实现。 |
 
 同一安全要求适用于：logging webhook（§8.19.9）、认证 webhook（§8.21 自定义认证；额外要求：返回的 principal 映射只能选择已存在的实体，且不能高于 webhook 配置时绑定的最大角色）、告警 webhook（§8.22）。
 

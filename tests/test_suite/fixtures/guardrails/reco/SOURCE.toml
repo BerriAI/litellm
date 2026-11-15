@@ -1,0 +1,6 @@
+retrieved = "2026-11-13"
+design = "docs/superpowers/specs/2026-10-31-rust-rewrite-design.md section 8.20.10"
+reference = "litellm/proxy/guardrails/guardrail_hooks/reco/reco.py"
+endpoint = "generic protocol at the configured api_base (required)"
+auth = "tenant header X-Reco-Tenant-Id, the value must be a UUID"
+modes = "pre_call only"

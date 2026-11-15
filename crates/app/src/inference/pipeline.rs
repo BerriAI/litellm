@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use litellm_domain::admission::end_user::RequestIdentities;
+use litellm_domain::admission::end_user::{DEFAULT_SOURCES, RequestIdentities, pick_end_user};
 use litellm_domain::admission::models::{
     ModelGroupKind, Resolution, ResolvedModel, UnknownModelPolicy,
 };
@@ -18,7 +18,7 @@ use litellm_domain::controls::{ControlError, RequestControls, check_controls, pa
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::guardrails::mounts::RequestGuardrails;
-use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId, ResponseId};
+use litellm_domain::ids::{DeploymentId, EndUserRef, ModelGroupId, RequestId, ResponseId};
 use litellm_domain::money::Money;
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::ResourceRef;
@@ -57,7 +57,7 @@ use crate::cache::{CacheDecision, CacheRequest, MissReason};
 use crate::catalog::{lookup, prices_capture};
 use crate::config::Snapshot;
 use crate::error::AppError;
-use crate::guardrails::binder::{BindCtx, BoundGuardrails};
+use crate::guardrails::binder::{BindCtx, BoundGuardrails, CallerFacts};
 use crate::identity::api_auth::ApiAuthentication;
 use crate::plugins::{PluginBinding, PluginChain};
 use crate::resources::ResourceRefSet;
@@ -238,6 +238,17 @@ pub(super) fn tenant_dims(principal: &Principal, tags: &[String]) -> TenantDims 
     }
 }
 
+/// What `freeze` takes of the inbound call: its id, cancellation, client-chosen values, trace, the parent
+/// operation of a guardrail sub-call and the request headers.
+pub(super) type FreezeOrigin<'a> = (
+    RequestId,
+    &'a CancellationToken,
+    ClientHeaders,
+    Option<TraceRef>,
+    Option<OperationKey>,
+    &'a [(String, String)],
+);
+
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     pub fn new(svc: Arc<PipelineServices<A>>) -> CallPipeline<E, A> {
         CallPipeline::with_shape(svc, AdmissionShape::CALL)
@@ -409,6 +420,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     inbound.client_headers(),
                     inbound.trace,
                     parent,
+                    inbound.headers.as_slice(),
                 ),
                 started,
                 principal,
@@ -465,13 +477,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// request and its bound (§4.2, §8.4).
     pub(super) async fn freeze(
         &self,
-        origin: (
-            RequestId,
-            &CancellationToken,
-            ClientHeaders,
-            Option<TraceRef>,
-            Option<OperationKey>,
-        ),
+        origin: FreezeOrigin<'_>,
         started: Instant,
         principal: Arc<Principal>,
         source: Source<E::Req>,
@@ -504,8 +510,20 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let guardrails = if origin.4.is_some() {
             BoundGuardrails::none()
         } else {
+            let ids = identities::<E>(&req, &controls);
+            let sources = match principal.key_admission.end_user_sources.as_slice() {
+                [] => DEFAULT_SOURCES.as_slice(),
+                own => own,
+            };
+            let end_user = pick_end_user(sources, &ids);
             svc.guardrails
                 .bind(&BindCtx {
+                    caller: CallerFacts {
+                        headers: origin.5,
+                        end_user: end_user.as_ref().map(EndUserRef::as_str),
+                        email: None,
+                        model: Some(E::model(&req)),
+                    },
                     request_id: origin.0,
                     principal: &principal,
                     group: &row,
@@ -573,7 +591,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 requested.group,
                 &value,
                 &guardrails,
-                (&snapshot, price),
+                (&snapshot, price, max_output),
             )
             .await?;
         let frozen = Frozen {
@@ -1240,7 +1258,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Ok(response) => response,
             Err(_) => return Ok(Cached::Miss(ticket)),
         };
-        let response = self.after_upstream(f, response, &ticket).await;
+        let dispatched = self.dispatch_attempt(f, &mut ticket, &[], 0).await;
+        let response = match dispatched {
+            Ok(()) => self.after_upstream(f, response, &mut ticket, 0).await,
+            Err(failure) => Err(failure.into()),
+        };
         let response = match response {
             Ok(response) => response,
             Err(error) => {
@@ -1271,7 +1293,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(error);
             }
         };
-        let headers = self.headers(f, served_group, None, false, &ticket, row);
+        let mut headers = self.headers(f, served_group, None, false, &ticket, row);
+        headers.response_cost = self.total_cost(f, &ticket, (Some(Money::ZERO), 0));
         let tokens = tokens_of(&entry.usage);
         settle_with_retries(
             &*svc.admission,
@@ -1311,7 +1334,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         };
         let response = E::mock_response(&f.req, E::model(&f.req), &mock, &id, created)
             .map_err(|_| AppError::Internal("mock response"))?;
-        let response = match self.after_upstream(&f, response, &ticket).await {
+        let dispatched = self.dispatch_attempt(&f, &mut ticket, &[], 0).await;
+        let response = match dispatched {
+            Ok(()) => self.after_upstream(&f, response, &mut ticket, 0).await,
+            Err(failure) => Err(failure.into()),
+        };
+        let response = match response {
             Ok(response) => response,
             Err(error) => {
                 svc.admission.abandon(ticket).await;
@@ -1394,11 +1422,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         &self,
         f: &Frozen<E>,
         response: E::Resp,
-        _ticket: &Ticket,
+        ticket: &mut Ticket,
+        attempt: u16,
     ) -> Result<E::Resp, AppError> {
-        if self.svc.plugins.is_empty() {
+        if f.chain.is_empty() {
             return Ok(response);
         }
+        let checked = self.check_response(f, response).await;
+        self.record_plugin_settlements(f, ticket, attempt);
+        checked
+    }
+
+    async fn check_response(&self, f: &Frozen<E>, response: E::Resp) -> Result<E::Resp, AppError> {
         f.chain.await_during().await.map_err(plugin_error)?;
         let body =
             serde_json::to_value(&response).map_err(|_| AppError::Internal("response encoding"))?;

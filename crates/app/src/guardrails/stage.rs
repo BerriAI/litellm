@@ -70,7 +70,8 @@ fn rank(status: GuardrailStatus) -> u8 {
     }
 }
 
-/// One result per guardrail for the whole stream: the most severe status any check reached.
+/// One result per guardrail for the whole stream: the most severe status any check reached, and
+/// the units of every check, the ones that stopped the stream included.
 #[derive(Default)]
 pub(super) struct Results(BTreeMap<GuardrailId, GuardrailResult>);
 
@@ -84,6 +85,11 @@ impl Results {
                 Entry::Occupied(mut slot) => {
                     let kept = slot.get_mut();
                     kept.took = kept.took.saturating_add(result.took);
+                    for (unit, count) in result.units {
+                        let total = kept.units.entry(unit).or_default();
+                        *total = total.saturating_add(count);
+                    }
+                    kept.vendor = kept.vendor.max(result.vendor);
                     if rank(result.status) > rank(kept.status) {
                         kept.status = result.status;
                     }

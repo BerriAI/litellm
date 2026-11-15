@@ -731,3 +731,16 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 事项 | 说明 |
 |---|---|
 | `infra_mcp::oauth::keycloak_authorization_code_with_identity_binding` | 需要 `LITELLM_TEST_KEYCLOAK_URL`、`..._ADMIN_USER`、`..._ADMIN_PASSWORD`（G9）。用例在 `lgwtest-` 前缀的 realm 中创建要求 PKCE 的 confidential client 与用户 alice，经 `Browser` 完成登录，以 `enforce` 绑定走通授权码交换，并断言同一浏览器会话（仍是 alice）为另一个网关用户完成授权时返回 `PrincipalMismatch`。id_token 校验用 `FakeIdTokenVerifier` 加载 realm 的 JWKS（真实校验器见 E-T13-2，落在 Task 25b）。local 模式 skip 并写 `skipped.tsv`，release 前必须在 Keycloak 可用后跑通。 |
+
+## 51. P8 Task 45 登记（webhook guardrail 的真实厂商往返）
+
+代码与用例已写全，缺环境变量时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。用例在 `tests/test_suite/suite/infra_guardrails/generic_api.rs` 的 `live` 模块，经公网出站（`PublicEgressProvider`，内网地址一律拒绝）。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| `live::deepkeep::roundtrip` | `LITELLM_TEST_DEEPKEEP_API_BASE`、`LITELLM_TEST_DEEPKEEP_API_KEY`、`LITELLM_TEST_DEEPKEEP_FIREWALL_ID` | 真实 DeepKeep 防火墙返回的是可解析的判定，不是失败 |
+| `live::reco::roundtrip` | `LITELLM_TEST_RECO_API_BASE`、`LITELLM_TEST_RECO_TENANT_ID` | 真实 Reco 租户端点接受 `X-Reco-Tenant-Id` 并返回可解析的判定 |
+| `live::wingback::roundtrip` | `LITELLM_TEST_WINGBACK_API_KEY` | 默认端点 `https://api.wingback.ai/connectors` 返回可解析的判定 |
+| `live::qostodian_nexus::roundtrip` | `LITELLM_TEST_QOSTODIAN_API_BASE` | 真实 Nexus 网关返回可解析的判定 |
+| 入站头、end_user 与 email 的来源 | 真实厂商往返用上面各行的变量 | 流水线已把入站头与 end_user 经 `BindCtx.caller` 交给绑定器（E-T45-10）：实例声明 `headers` 或 `identity` 且组织同意（组织自有实例视为同意）才进 `RequestFacts`，凭证类头名一律剔除。真实厂商是否收到 `request_headers`、`end_user_id` 需在上面各行的往返用例里补断言。`email` 在调用路径上仍没有来源（`Principal` 不带邮箱），恒为空 |
+| mTLS 客户端证书 | 无 | `EgressFactory` 没有客户端证书支持，V1 未实现（E-T45-8） |

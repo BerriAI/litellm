@@ -15,7 +15,8 @@ use litellm_domain::guardrails::failure::{
     DriverFailure, FailurePolicy, GuardrailStatus, GuardrailUnavailable, OnFail,
 };
 use litellm_domain::guardrails::input::{
-    Direction, GuardrailInput, OnOversize, ScanScope, TextPath, TextRef, UnscannableRef,
+    Direction, GuardrailInput, OnOversize, RequestFacts, ScanScope, TextPath, TextRef,
+    UnscannableRef,
 };
 use litellm_domain::guardrails::mounts::{
     FrozenGuardrailSet, MountCandidate, MountCandidates, MountSource, ResolveOptions, resolve,
@@ -381,6 +382,7 @@ fn vendor_instance(
         failure,
         scan,
         models: RequestModels(Arc::new(NoModels)),
+        request: RequestFacts::default(),
     }
 }
 
@@ -402,6 +404,7 @@ fn local_instance(
         failure,
         scan: ScanScope::default(),
         models: RequestModels(Arc::new(NoModels)),
+        request: RequestFacts::default(),
     }
 }
 

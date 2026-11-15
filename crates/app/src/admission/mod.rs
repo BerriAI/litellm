@@ -810,6 +810,12 @@ impl Ticket {
         self.ops.iter().find(|op| op.key == *key).map(|op| op.id)
     }
 
+    /// Whether the operation admitted for `key` is dispatched.
+    pub fn is_dispatched(&self, key: &OperationKey) -> bool {
+        self.operation(key)
+            .is_some_and(|op| self.dispatched.contains(&op))
+    }
+
     /// What each effect of the plan's `admit_effects` did, in plan order.
     pub fn admit_effects(&self) -> &[AdmitEffectResult] {
         &self.admit_effects
@@ -825,6 +831,12 @@ impl Ticket {
     /// the same operation replaces the earlier one.
     pub fn record(&mut self, item: SettleItem) {
         self.recorded.insert(item.op, item);
+    }
+
+    /// The priced cost of the attached operation of `key` whose settlement is already recorded.
+    pub fn recorded_cost(&self, key: &OperationKey) -> Option<Money> {
+        let op = self.operation(key)?;
+        self.recorded.get(&op).map(|item| item.cost.total)
     }
 
     /// The rate-limit headers of the success response (D-H1).

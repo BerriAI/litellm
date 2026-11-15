@@ -15,7 +15,7 @@ use litellm_domain::guardrails::mounts::{
     may_modify, resolve,
 };
 use litellm_domain::ids::{DeploymentId, GuardrailId, OrgId};
-use litellm_domain::integrations::consent::DataCategory;
+use litellm_domain::integrations::consent::{DataCategory, declared_categories};
 use litellm_domain::license::feature::FeatureId;
 use litellm_ports::clock::RandomDraw;
 use litellm_ports::config::{GuardrailConfigRow, GuardrailConfigs, MountScope};
@@ -100,10 +100,20 @@ pub struct ResolveRequest<'a> {
     pub requested: &'a [RequestedGuardrail],
 }
 
+/// What of the caller an instance may be given: its identity (`end_user`, `email`) and its
+/// request headers. A class is open only when the instance declares it and, for a gateway-wide
+/// instance, the organization consented to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Disclosure {
+    pub identity: bool,
+    pub headers: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedGuardrails {
     pub set: FrozenGuardrailSet,
     pub instances: BTreeMap<GuardrailId, GuardrailConfigRow>,
+    pub disclosure: BTreeMap<GuardrailId, Disclosure>,
     /// Request-supplied parameter overrides the license and the driver allow, by instance.
     pub overrides: BTreeMap<GuardrailId, Map<String, Value>>,
 }
@@ -113,6 +123,7 @@ impl ResolvedGuardrails {
         ResolvedGuardrails {
             set: FrozenGuardrailSet::default(),
             instances: BTreeMap::new(),
+            disclosure: BTreeMap::new(),
             overrides: BTreeMap::new(),
         }
     }
@@ -241,7 +252,7 @@ impl<'a> Library<'a> {
     }
 
     /// A gateway-wide instance reaches an organization's data only after that organization
-    /// consented to every class of data the driver declares.
+    /// consented to every class of data the driver and the instance declare.
     fn consented(&self, row: &GuardrailConfigRow) -> Result<bool, GuardrailBindError> {
         let Some(consent) = self
             .own
@@ -250,10 +261,32 @@ impl<'a> Library<'a> {
             return Ok(false);
         };
         let rule = self.rule(row)?;
-        Ok(rule
-            .data_categories
+        let declared = declared_categories(rule.data_categories, &row.params)
+            .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: row.id })?;
+        Ok(declared
             .iter()
             .all(|category| consent.categories.contains(category)))
+    }
+
+    /// The classes of the caller `row` may be given: the ones it declares and the organization
+    /// may share with it (an instance the organization owns needs no consent).
+    fn disclosure(&self, row: &GuardrailConfigRow) -> Result<Disclosure, GuardrailBindError> {
+        let declared = declared_categories(self.rule(row)?.data_categories, &row.params)
+            .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: row.id })?;
+        let open = |category: DataCategory| {
+            declared.contains(&category)
+                && match row.owner_org {
+                    Some(owner) => owner == self.org,
+                    None => self
+                        .own
+                        .and_then(|own| own.consents.iter().find(|c| c.guardrail == row.id))
+                        .is_some_and(|consent| consent.categories.contains(&category)),
+                }
+        };
+        Ok(Disclosure {
+            identity: open(DataCategory::Identity),
+            headers: open(DataCategory::Headers),
+        })
     }
 
     fn admitted(
@@ -414,9 +447,14 @@ impl GuardrailResolver {
         let (candidates, instances) = self.gate_members(&library, candidates, &opts)?;
         let mut overrides = self.overrides(&library, &picks, &replaced, org)?;
         overrides.retain(|id, _| instances.contains_key(id));
+        let disclosure = instances
+            .values()
+            .map(|row| Ok((row.id, library.disclosure(row)?)))
+            .collect::<Result<_, GuardrailBindError>>()?;
         Ok(ResolvedGuardrails {
             set: resolve(&candidates, &opts),
             instances,
+            disclosure,
             overrides,
         })
     }

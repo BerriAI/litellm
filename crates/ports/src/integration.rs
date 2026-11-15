@@ -64,6 +64,8 @@ pub enum ConfigError {
     UrlRefused,
     #[error("missing secret {name}")]
     MissingSecret { name: String },
+    #[error("field {path} rejected: {reason}")]
+    Rejected { path: String, reason: String },
 }
 
 /// The fields a kind's configuration may carry, generated from the manifest (§8.19.6).
