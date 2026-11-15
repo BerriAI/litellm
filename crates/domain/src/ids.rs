@@ -159,6 +159,14 @@ define_ulid_id!(
     ScimGroupId,
     EmailDomainClaimId,
     JwtKeyMappingId,
+    PromptId,
+    PolicyId,
+    SkillId,
+    MemoryId,
+    HarnessSessionId,
+    RouterProfileId,
+    WorkflowRunId,
+    ShadowEvalJobId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).

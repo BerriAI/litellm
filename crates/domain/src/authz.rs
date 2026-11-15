@@ -166,6 +166,23 @@ pub enum AdminResource {
     SandboxInstances,
     /// Integrations, their exports, the logging policy and the plugin consents (§8.22.6).
     Integrations,
+    /// Platform resources of §8.23 and §8.24 (P9). Global rows are platform_admin only, an
+    /// organization's private rows are its org_admin's; `UiPlugins` are global only.
+    Agents,
+    ClaudeCodePlugins,
+    Memories,
+    PolicyAttachments,
+    Policies,
+    Prompts,
+    ProviderBudgets,
+    RouterProfiles,
+    SandboxProfiles,
+    SandboxTools,
+    SearchTools,
+    ShadowEvals,
+    Skills,
+    SubscriptionAccounts,
+    UiPlugins,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -192,6 +209,10 @@ pub enum Action {
     McpTerminateSession,
     McpRevokeUserCredential,
     ManageOwnMcpCredential,
+    /// Dry-run of a resource before it is applied (`policy:test`, §8.23.2): org_admin and above.
+    Test(AdminResource),
+    /// Publishes a global resource (an agent's `make-public`, §8.23.7): platform_admin only.
+    MakePublic(AdminResource),
 }
 
 /// `org = None` denotes a global resource.
@@ -391,6 +412,8 @@ fn self_service_allows(
         | Action::DebugLogin
         | Action::McpPin
         | Action::McpMakePublic
+        | Action::Test(_)
+        | Action::MakePublic(_)
         | Action::McpSubmit
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
@@ -417,6 +440,8 @@ fn required_scope(action: &Action) -> KeyScope {
         | Action::DebugLogin
         | Action::McpPin
         | Action::McpMakePublic
+        | Action::Test(_)
+        | Action::MakePublic(_)
         | Action::McpSubmit
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
@@ -488,7 +513,8 @@ fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target)
             !matches!(
                 action,
                 Action::Inference | Action::Mcp | Action::Write(AdminResource::GatedConfigs)
-            ) && !(matches!(action, Action::McpMakePublic) && target.org.is_some())
+            ) && !(matches!(action, Action::McpMakePublic | Action::MakePublic(_))
+                && target.org.is_some())
         }
         Role::PlatformViewer => matches!(
             action,
@@ -540,7 +566,21 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::McpUserCredentials
         | AdminResource::McpPermissions
         | AdminResource::McpToolPrices
-        | AdminResource::Integrations => true,
+        | AdminResource::Integrations
+        | AdminResource::Agents
+        | AdminResource::ClaudeCodePlugins
+        | AdminResource::Memories
+        | AdminResource::PolicyAttachments
+        | AdminResource::Policies
+        | AdminResource::Prompts
+        | AdminResource::ProviderBudgets
+        | AdminResource::RouterProfiles
+        | AdminResource::SandboxProfiles
+        | AdminResource::SandboxTools
+        | AdminResource::SearchTools
+        | AdminResource::ShadowEvals
+        | AdminResource::Skills
+        | AdminResource::SubscriptionAccounts => true,
         AdminResource::EmailDomains
         | AdminResource::AuthPolicy
         | AdminResource::Sessions
@@ -559,7 +599,8 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::McpCatalog
         | AdminResource::Tools
         | AdminResource::OauthClients
-        | AdminResource::SandboxInstances => false,
+        | AdminResource::SandboxInstances
+        | AdminResource::UiPlugins => false,
         // Provider-bound: decided by `org_admin_provider_allows`.
         AdminResource::IdentityProviders
         | AdminResource::RoleMappings
@@ -610,6 +651,8 @@ fn within_owner_ceiling(action: &Action, target: &Target) -> bool {
         | Action::DebugLogin
         | Action::McpPin
         | Action::McpMakePublic
+        | Action::Test(_)
+        | Action::MakePublic(_)
         | Action::McpSubmit
         | Action::McpReviewSubmission
         | Action::ManageOwnMcpCredential => true,
@@ -648,6 +691,8 @@ fn org_admin_provider_allows(action: &Action, target: &Target) -> bool {
             | Action::DebugLogin
             | Action::McpPin
             | Action::McpMakePublic
+            | Action::Test(_)
+            | Action::MakePublic(_)
             | Action::McpSubmit
             | Action::McpReviewSubmission
             | Action::McpTerminateSession
@@ -671,6 +716,7 @@ fn org_admin_allows(action: &Action) -> bool {
         }
         Action::Write(AdminResource::McpUserCredentials) => false,
         Action::Write(r) => org_manages(*r),
+        Action::Test(AdminResource::Policies) => true,
         // Claiming issues a key, so it follows `keys:write` (ruling D27-a).
         Action::ClaimKey => org_manages(AdminResource::Keys),
         Action::RotateKey
@@ -689,6 +735,8 @@ fn org_admin_allows(action: &Action) -> bool {
         | Action::ReadEntitlements
         | Action::DebugLogin
         | Action::McpMakePublic
+        | Action::Test(_)
+        | Action::MakePublic(_)
         | Action::McpSubmit
         | Action::ManageOwnMcpCredential => false,
     }
@@ -726,6 +774,8 @@ fn team_admin_allows(action: &Action) -> bool {
         | Action::DebugLogin
         | Action::McpPin
         | Action::McpMakePublic
+        | Action::Test(_)
+        | Action::MakePublic(_)
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential
@@ -752,6 +802,8 @@ fn project_admin_allows(action: &Action) -> bool {
         | Action::McpSubmit
         | Action::McpPin
         | Action::McpMakePublic
+        | Action::Test(_)
+        | Action::MakePublic(_)
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential
@@ -777,6 +829,8 @@ fn member_allows(action: &Action) -> bool {
         | Action::DebugLogin
         | Action::McpPin
         | Action::McpMakePublic
+        | Action::Test(_)
+        | Action::MakePublic(_)
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential
@@ -810,6 +864,8 @@ fn viewer_allows(action: &Action) -> bool {
         | Action::McpSubmit
         | Action::McpPin
         | Action::McpMakePublic
+        | Action::Test(_)
+        | Action::MakePublic(_)
         | Action::McpReviewSubmission
         | Action::McpTerminateSession
         | Action::McpRevokeUserCredential

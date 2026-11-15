@@ -69,6 +69,7 @@ pub enum UsageOrigin {
     RagSubcall,
     Estimator,
     Probe,
+    PolicyTemplateAssist,
     System,
 }
 
@@ -118,6 +119,7 @@ persisted_names!(UsageOrigin, name, {
     RagSubcall => "rag_subcall",
     Estimator => "estimator",
     Probe => "probe",
+    PolicyTemplateAssist => "policy_template_assist",
     System => "system",
 });
 
