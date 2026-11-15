@@ -384,7 +384,8 @@ pub fn validate_allowed_origins(
     } else {
         Err(CredentialError::InvalidOrigin)
     }
-} 
+}
+
 fn declares_ca_cert_path(service_account_json: &str) -> bool {
     serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(service_account_json)
         .is_ok_and(|file| file.get("ca_cert_path").is_some_and(|path| !path.is_null()))
