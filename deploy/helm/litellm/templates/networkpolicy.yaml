@@ -1,0 +1,84 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- range $target := (list "postgres" "redis") }}
+{{- if not (index $.Values.networkPolicy.egress $target).cidrs }}
+{{- fail (printf "networkPolicy.egress.%s.cidrs is required, an egress rule without destinations would allow every destination" $target) }}
+{{- end }}
+{{- end }}
+{{- if not .Values.networkPolicy.egress.providers.cidrs }}
+{{- fail "networkPolicy.egress.providers.cidrs must not be empty" }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "litellm.fullname" . }}
+  labels:
+    {{- include "litellm.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "litellm.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingress.namespaceSelector | nindent 12 }}
+        - podSelector:
+            {{- toYaml .Values.networkPolicy.ingress.monitoringPodSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.server.listenPort }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        {{- range .Values.networkPolicy.egress.postgres.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.egress.postgres.port }}
+    - to:
+        {{- range .Values.networkPolicy.egress.redis.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.egress.redis.port }}
+    - to:
+        {{- range .Values.networkPolicy.egress.providers.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- if .Values.networkPolicy.egress.cloudMetadata.enabled }}
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 80
+    {{- end }}
+    {{- with .Values.networkPolicy.egress.k8sServicePods }}
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+    {{- end }}
+{{- end }}

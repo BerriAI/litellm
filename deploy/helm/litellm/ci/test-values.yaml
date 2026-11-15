@@ -11,3 +11,12 @@ secrets:
     existingSecret: litellm-test
   kek:
     existingSecret: litellm-test
+
+networkPolicy:
+  egress:
+    postgres:
+      cidrs:
+        - 192.0.2.10/32
+    redis:
+      cidrs:
+        - 192.0.2.11/32
