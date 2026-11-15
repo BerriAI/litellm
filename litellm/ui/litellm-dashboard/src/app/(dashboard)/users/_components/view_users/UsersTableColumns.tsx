@@ -34,9 +34,17 @@ interface UserRowActionsProps {
   onUserClick: (userId: string, openInEditMode?: boolean) => void;
   onDeleteUser: (user: UserInfo) => void;
   onResetPassword: (userId: string) => void;
+  onAdjustBudget?: (user: UserInfo) => void;
 }
 
-function UserRowActions({ user, canViewUserUsage, onUserClick, onDeleteUser, onResetPassword }: UserRowActionsProps) {
+function UserRowActions({
+  user,
+  canViewUserUsage,
+  onUserClick,
+  onDeleteUser,
+  onResetPassword,
+  onAdjustBudget,
+}: UserRowActionsProps) {
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
   const writeDenied = Boolean(controlPlane && !controlPlane.canWrite);
@@ -60,6 +68,12 @@ function UserRowActions({ user, canViewUserUsage, onUserClick, onDeleteUser, onR
           <Pencil />
           {t("users.table.rowActions.edit")}
         </DropdownMenuItem>
+        {onAdjustBudget && (
+          <DropdownMenuItem disabled={writeDenied} title={writeHint} onClick={() => onAdjustBudget(user)}>
+            <Pencil />
+            {t("users.table.rowActions.adjustBudget")}
+          </DropdownMenuItem>
+        )}
         <DropdownMenuItem
           disabled={Boolean(controlPlane)}
           title={controlPlane ? t("controlPlane.actionUnavailable") : undefined}
@@ -108,6 +122,7 @@ export interface UsersTableColumnsDeps {
   onUserClick: (userId: string, openInEditMode?: boolean) => void;
   onDeleteUser: (user: UserInfo) => void;
   onResetPassword: (userId: string) => void;
+  onAdjustBudget?: (user: UserInfo) => void;
   t: TFunction;
 }
 
@@ -118,6 +133,7 @@ export const getUsersTableColumns = ({
   onUserClick,
   onDeleteUser,
   onResetPassword,
+  onAdjustBudget,
   t,
 }: UsersTableColumnsDeps): ColumnDef<UserInfo>[] => {
   const baseColumns: ColumnDef<UserInfo>[] = [
@@ -325,6 +341,7 @@ export const getUsersTableColumns = ({
             onUserClick={onUserClick}
             onDeleteUser={onDeleteUser}
             onResetPassword={onResetPassword}
+            onAdjustBudget={onAdjustBudget}
           />
         </div>
       ),
