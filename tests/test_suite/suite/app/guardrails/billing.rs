@@ -1039,10 +1039,13 @@ async fn a_stream_policy_the_gateway_cannot_run_refuses_only_streams() {
             };
             let (rig, calls, _) = prepare(&format!("gr_bill_stream_policy_{label}"), case).await;
             let (_, refused) = call(&rig, streamed_input()).await;
-            assert!(
-                matches!(refused, Err(AppError::GuardrailBind(_))),
-                "{label}: {:?}",
-                refused.as_ref().err()
+            let Err(AppError::GuardrailBind(bind)) = &refused else {
+                panic!("{label}: {:?}", refused.as_ref().err());
+            };
+            assert_eq!(
+                bind.status(),
+                503,
+                "{label}: the instance cannot serve a stream"
             );
             let (_, served) = call(&rig, input()).await;
             served.as_ref().unwrap();
@@ -1102,6 +1105,28 @@ async fn a_post_call_guardrail_keeps_a_cut_stream_from_continuing() {
         let rows = ops(&rig, request).await;
         assert_eq!(rows.len(), 2, "no attempt was added");
         assert_eq!(amount(rows[1].10), guardrail_cost(&rig, 2).amount());
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_guardrail_scoped_to_plain_calls_does_not_check_a_stream() {
+    bounded(async {
+        let case = Case {
+            params: Some(r#"{"stream_scope":"non_streaming"}"#),
+            ..streaming("buffer_until_moderated", Answer::Units(1))
+        };
+        let (rig, calls, _) = prepare("gr_bill_stream_scope", case).await;
+        script(&rig, vec![role(), text("alpha"), text("beta")]);
+        let (_, outcome) = call(&rig, streamed_input()).await;
+        let frames = drain(stream_of(outcome)).await;
+        assert!(
+            frames.iter().any(|frame| frame.contains("beta")),
+            "{frames:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "the stream is not checked");
         rig.close().await;
     })
     .await;
