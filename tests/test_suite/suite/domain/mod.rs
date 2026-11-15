@@ -39,6 +39,7 @@ mod p5_service_tier;
 mod p5_service_units;
 mod p5_training_override;
 mod passthrough;
+mod platform;
 mod persist;
 mod ratelimit;
 mod resilience;

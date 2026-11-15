@@ -592,6 +592,7 @@ impl World {
                 end_user_cap: 0,
                 end_user_default_policy: None,
                 logging_policy: None,
+                request_log_retention_days: None,
                 is_system: false,
             },
             teams: Vec::new(),
