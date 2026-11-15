@@ -869,3 +869,258 @@ async fn spend_events_agent_columns_are_nullable_and_default_null() {
         assert_eq!(row.column_default, None, "{}", row.column_name);
     }
 }
+
+async fn router_profile(pool: &PgPool) -> Uuid {
+    let id = new_id();
+    sqlx::query!(
+        "INSERT INTO router_profiles (id, name, kind, config) VALUES ($1, $2, 'semantic', '{}'::jsonb)",
+        id,
+        format!("profile-{id}")
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn model_group_with_kind(
+    pool: &PgPool,
+    kind: &str,
+    router_profile_id: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        "INSERT INTO model_groups (id, name, kind, router_profile_id) VALUES ($1, $2, $3, $4)",
+        new_id(),
+        format!("group-{}", Ulid::new()),
+        kind,
+        router_profile_id
+    )
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+async fn shadow_leg(
+    pool: &PgPool,
+    target_type: &str,
+    target_id: Uuid,
+    direction: &str,
+    baseline_model: Option<&str>,
+    router: Uuid,
+) -> Result<Uuid, sqlx::Error> {
+    let id = new_id();
+    sqlx::query!(
+        "INSERT INTO shadow_eval_jobs (id, group_id, target_type, target_id, router_group_ids, direction,
+                                       baseline_model, judge_model, shadow_percentage, ends_at)
+         VALUES ($1, $1, $2, $3, ARRAY[$4::uuid], $5, $6, 'judge', 10, now() + interval '7 days')",
+        id,
+        target_type,
+        target_id,
+        router,
+        direction,
+        baseline_model
+    )
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn smart_router_kind_requires_profile_id() {
+    let db = TestDb::fresh("p9_schema_smart_router_kind").unwrap();
+    let pool = db.pool().await.unwrap();
+    let profile = router_profile(&pool).await;
+    model_group_with_kind(&pool, "smart_router", Some(profile))
+        .await
+        .unwrap();
+    model_group_with_kind(&pool, "exact", None).await.unwrap();
+    for (kind, profile_id) in [
+        ("smart_router", None),
+        ("exact", Some(profile)),
+        ("wildcard", Some(profile)),
+    ] {
+        let err = model_group_with_kind(&pool, kind, profile_id)
+            .await
+            .unwrap_err();
+        assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION), "{kind}");
+    }
+    let err = model_group_with_kind(&pool, "router", Some(profile))
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION));
+}
+
+#[tokio::test]
+async fn router_profile_name_is_unique_per_owner() {
+    let db = TestDb::fresh("p9_schema_router_profile_name").unwrap();
+    let pool = db.pool().await.unwrap();
+    named_table_is_unique_among_live_rows!(
+        &pool,
+        "INSERT INTO router_profiles (id, owner_org, name, kind, config) VALUES ($1, $2, $3, 'quality', '{}'::jsonb)",
+        "UPDATE router_profiles SET deleted_at = now() WHERE name = $1 AND owner_org IS NULL"
+    );
+}
+
+#[tokio::test]
+async fn only_one_active_shadow_leg_per_target_and_direction() {
+    let db = TestDb::fresh("p9_schema_shadow_leg").unwrap();
+    let pool = db.pool().await.unwrap();
+    let router = model_group(&pool).await;
+    let target = new_id();
+    let first = shadow_leg(&pool, "key", target, "forward", None, router)
+        .await
+        .unwrap();
+    let err = shadow_leg(&pool, "key", target, "forward", None, router)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(UNIQUE_VIOLATION));
+    shadow_leg(&pool, "key", target, "reverse", Some("baseline"), router)
+        .await
+        .unwrap();
+    shadow_leg(&pool, "team", target, "forward", None, router)
+        .await
+        .unwrap();
+    sqlx::query!(
+        "UPDATE shadow_eval_jobs SET stopped_at = now() WHERE id = $1",
+        first
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    shadow_leg(&pool, "key", target, "forward", None, router)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn shadow_eval_job_rejects_inconsistent_direction_and_out_of_range_sampling() {
+    let db = TestDb::fresh("p9_schema_shadow_job_checks").unwrap();
+    let pool = db.pool().await.unwrap();
+    let router = model_group(&pool).await;
+    let err = shadow_leg(&pool, "key", new_id(), "reverse", None, router)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION));
+    let err = shadow_leg(&pool, "key", new_id(), "forward", Some("baseline"), router)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION));
+    let err = shadow_leg(&pool, "org", new_id(), "forward", None, router)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION));
+    let job = shadow_leg(&pool, "key", new_id(), "forward", None, router)
+        .await
+        .unwrap();
+    let err = sqlx::query!(
+        "UPDATE shadow_eval_jobs SET shadow_percentage = 100.5 WHERE id = $1",
+        job
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION));
+}
+
+#[tokio::test]
+async fn adaptive_cells_upsert_adds_deltas() {
+    let db = TestDb::fresh("p9_schema_adaptive_cells").unwrap();
+    let pool = db.pool().await.unwrap();
+    let (profile, group) = (router_profile(&pool).await, model_group(&pool).await);
+    for (alpha, beta, samples) in [(1.0_f64, 0.5_f64, 2_i64), (2.0, 0.25, 3)] {
+        sqlx::query!(
+            "INSERT INTO adaptive_router_cells (router_profile_id, request_type, model_group_id, alpha_delta, beta_delta, total_samples)
+             VALUES ($1, 'writing', $2, $3, $4, $5)
+             ON CONFLICT (router_profile_id, request_type, model_group_id) DO UPDATE SET
+               alpha_delta = adaptive_router_cells.alpha_delta + EXCLUDED.alpha_delta,
+               beta_delta = adaptive_router_cells.beta_delta + EXCLUDED.beta_delta,
+               total_samples = adaptive_router_cells.total_samples + EXCLUDED.total_samples",
+            profile,
+            group,
+            alpha,
+            beta,
+            samples
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let cell = sqlx::query!(
+        "SELECT alpha_delta, beta_delta, total_samples FROM adaptive_router_cells
+          WHERE router_profile_id = $1 AND model_group_id = $2",
+        profile,
+        group
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (cell.alpha_delta, cell.beta_delta, cell.total_samples),
+        (3.0, 0.75, 5)
+    );
+    let err = sqlx::query!(
+        "INSERT INTO adaptive_router_cells (router_profile_id, request_type, model_group_id) VALUES ($1, 'poetry', $2)",
+        profile,
+        group
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION));
+}
+
+#[tokio::test]
+async fn rollup_session_hash_over_256_chars_is_stored_as_digest_form() {
+    let db = TestDb::fresh("p9_schema_rollup_hash").unwrap();
+    let pool = db.pool().await.unwrap();
+    let ids = tenant(&pool).await;
+    let router = model_group(&pool).await;
+    let insert = |session_hash: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query!(
+                "INSERT INTO smart_router_session_rollups
+                   (router_group_id, principal_kind, principal_id, session_hash, org_id, router_type,
+                    first_turn_at, last_turn_at, last_group)
+                 VALUES ($1, 'api_key', $2, $3, $4, 'complexity', now(), now(), 'target')",
+                router,
+                to_uuid(ids.key),
+                session_hash,
+                to_uuid(ids.org)
+            )
+            .execute(&pool)
+            .await
+        }
+    };
+    insert("s".repeat(256)).await.unwrap();
+    insert(format!("sha256:{}", "ab".repeat(32))).await.unwrap();
+    let err = insert("s".repeat(257)).await.unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION));
+}
+
+#[tokio::test]
+async fn provider_budget_is_unique_per_owner_and_provider_with_a_valid_period() {
+    let db = TestDb::fresh("p9_schema_provider_budget").unwrap();
+    let pool = db.pool().await.unwrap();
+    let ids = tenant(&pool).await;
+    let insert = |owner: Option<Uuid>, period: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query!(
+                "INSERT INTO provider_budgets (id, owner_org, provider, budget_limit, time_period)
+                 VALUES ($1, $2, 'provider', 100, $3)",
+                new_id(),
+                owner,
+                period
+            )
+            .execute(&pool)
+            .await
+        }
+    };
+    insert(None, "1d").await.unwrap();
+    let err = insert(None, "30d").await.unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(UNIQUE_VIOLATION));
+    insert(Some(to_uuid(ids.org)), "1mo").await.unwrap();
+    let err = insert(None, "daily").await.unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION));
+}
