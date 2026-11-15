@@ -335,9 +335,16 @@ async fn memory_row_requires_team_or_user() {
         .await
         .unwrap_err();
     assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION));
-    memory(&pool, org_a, None, Some(to_uuid(a.user)), "user-row", team_a)
-        .await
-        .unwrap();
+    memory(
+        &pool,
+        org_a,
+        None,
+        Some(to_uuid(a.user)),
+        "user-row",
+        team_a,
+    )
+    .await
+    .unwrap();
     let err = memory(&pool, org_a, Some(to_uuid(b.team)), None, "cross", team_a)
         .await
         .unwrap_err();
@@ -377,10 +384,7 @@ async fn grants_resource_check_accepts_exactly_one_resource_column() {
     for resource in resources {
         grant_to_org(&pool, resource, org, user).await.unwrap();
     }
-    let (group, prompt_id) = (
-        model_group(&pool).await,
-        prompt(&pool, None, "other").await,
-    );
+    let (group, prompt_id) = (model_group(&pool).await, prompt(&pool, None, "other").await);
     let two = sqlx::query!(
         "INSERT INTO grants (id, model_group_id, prompt_id, org_id, created_by_user_id)
          VALUES ($1, $2, $3, $4, $5)",
@@ -434,9 +438,7 @@ async fn grants_unique_covers_every_resource_column() {
     ];
     for resource in resources {
         grant_to_org(&pool, resource, org, user).await.unwrap();
-        let err = grant_to_org(&pool, resource, org, user)
-            .await
-            .unwrap_err();
+        let err = grant_to_org(&pool, resource, org, user).await.unwrap_err();
         assert_eq!(sqlstate(err).as_deref(), Some(UNIQUE_VIOLATION));
     }
 }
@@ -578,10 +580,13 @@ async fn retention_columns_reject_negative_values_and_default_to_null() {
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query!("UPDATE teams SET body_retention_days = 0 WHERE id = $1", team)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query!(
+        "UPDATE teams SET body_retention_days = 0 WHERE id = $1",
+        team
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -784,10 +789,14 @@ async fn agent_key_must_belong_to_an_existing_agent() {
     .unwrap_err();
     assert_eq!(sqlstate(err).as_deref(), Some(FOREIGN_KEY_VIOLATION));
     let owned = agent(&pool, None, "actor").await.unwrap();
-    sqlx::query!("UPDATE api_keys SET agent_id = $1 WHERE id = $2", owned, key)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query!(
+        "UPDATE api_keys SET agent_id = $1 WHERE id = $2",
+        owned,
+        key
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

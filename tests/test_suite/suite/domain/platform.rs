@@ -52,12 +52,9 @@ fn scope_of(role: Role) -> RoleScope {
     match role {
         Role::PlatformAdmin | Role::PlatformViewer | Role::BillingAdmin => RoleScope::Platform,
         Role::OrgAdmin => RoleScope::Org(org(1)),
-        Role::TeamAdmin | Role::Member | Role::Viewer => {
-            RoleScope::Team(litellm_domain::ids::TeamId::new(Ulid::from_parts(
-                1_793_491_200_000,
-                7,
-            )))
-        }
+        Role::TeamAdmin | Role::Member | Role::Viewer => RoleScope::Team(
+            litellm_domain::ids::TeamId::new(Ulid::from_parts(1_793_491_200_000, 7)),
+        ),
         Role::ProjectAdmin => RoleScope::Project(litellm_domain::ids::ProjectId::new(
             Ulid::from_parts(1_793_491_200_000, 9),
         )),
@@ -196,7 +193,10 @@ fn top_k_is_deterministic_on_ties() {
     let first = top_k(&[1.0, 0.0], &items, 3);
     assert_eq!(first, top_k(&[1.0, 0.0], &reversed, 3));
     assert_eq!(
-        first.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(),
+        first
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>(),
         ["a", "b", "c"]
     );
 }
@@ -353,7 +353,11 @@ fn admin_resource_variants_do_not_widen_any_existing_role_mapping() {
             )),
             "{resource:?}"
         );
-        let own = authorize(&subject(Role::OrgAdmin), &Action::Write(resource), &in_org(1));
+        let own = authorize(
+            &subject(Role::OrgAdmin),
+            &Action::Write(resource),
+            &in_org(1),
+        );
         assert_eq!(
             allowed(own),
             resource != AdminResource::UiPlugins,
@@ -361,11 +365,7 @@ fn admin_resource_variants_do_not_widen_any_existing_role_mapping() {
         );
     }
     let team_admin = subject(Role::TeamAdmin);
-    let teams_read = authorize(
-        &team_admin,
-        &Action::Read(AdminResource::Teams),
-        &in_org(1),
-    );
+    let teams_read = authorize(&team_admin, &Action::Read(AdminResource::Teams), &in_org(1));
     assert!(allowed(teams_read));
     let credentials = authorize(
         &team_admin,
