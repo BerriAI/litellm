@@ -1,0 +1,60 @@
+# CompactifAI (plan P5 Task 30, batch D1). Evidence: reference litellm/llms/compactifai (pre-rewrite gateway) for the base URL https://api.compactif.ai/v1 and the OpenAI-compatible chat endpoint, and the reference's provider page listing GET /v1/models (checked 2026-11-16, not recorded). docs.compactif.ai was not read, no vendor page documents the parameters, usage fields or errors.
+# The reference hook only turns a lone tool call into the message content when litellm itself converted a response format into a tool, and renames the response model for its own cost lookup. This spec sends response_format as it is, so neither applies and the spec is config only. The parameter table is the OpenAI-shaped union of the other config-only specs, unverified. The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+schema_version = 1
+id = "compactifai"
+display_name = "CompactifAI"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.compactif.ai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "parallel_tool_calls", "response_format", "seed", "user", "logprobs", "top_logprobs", "logit_bias",
+  "presence_penalty", "frequency_penalty",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

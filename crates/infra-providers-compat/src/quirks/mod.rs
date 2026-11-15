@@ -11,6 +11,8 @@ pub use litellm_infra_providers_core::quirks::*;
 
 mod deepseek;
 mod fireworks_ai;
+mod flat_text;
+mod friendliai;
 mod groq;
 mod mistral;
 mod together_ai;
@@ -26,6 +28,9 @@ pub static BUILTIN_QUIRKS: QuirkRegistry = phf::phf_map! {
     "groq" => &groq::GROQ,
     "fireworks_ai" => &fireworks_ai::FIREWORKS_AI,
     "together_ai" => &together_ai::TOGETHER_AI,
+    "friendliai" => &friendliai::FRIENDLIAI,
+    "heroku" => &flat_text::HEROKU,
+    "modelscope" => &flat_text::MODELSCOPE,
 };
 
 pub fn builtin_registry() -> &'static QuirkRegistry {

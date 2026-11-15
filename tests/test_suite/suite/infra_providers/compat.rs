@@ -44,6 +44,8 @@ use ulid::Ulid;
 use url::Url;
 
 const KEY: &str = "test-key";
+const PART_D_QUIRKS: [&str; 3] = ["friendliai", "heroku", "modelscope"];
+
 const IDS: [&str; 6] = [
     "mistral",
     "deepseek",
@@ -318,8 +320,9 @@ fn builtin_specs_validate() {
         .filter(|s| s.spec().family == Family::CompatQuirks)
         .map(|s| s.spec().id.as_str())
         .collect();
-    assert_eq!(ids, BTreeSet::from(IDS));
-    assert_eq!(builtin_registry().len(), IDS.len());
+    let expected: BTreeSet<&str> = IDS.into_iter().chain(PART_D_QUIRKS).collect();
+    assert_eq!(ids, expected);
+    assert_eq!(builtin_registry().len(), expected.len());
     for (id, text) in BUILTIN_SPECS.iter().filter(|(id, _)| IDS.contains(id)) {
         let spec = set.get(id).unwrap();
         assert_eq!(spec.spec().family, Family::CompatQuirks);

@@ -100,6 +100,7 @@ fn batch_ids() -> impl Iterator<Item = &'static str> {
         .chain(C4_CHAT_RESPONSES)
         .chain(C5)
         .chain(C6)
+        .chain(D1)
 }
 
 fn chat_path(id: &str) -> String {
@@ -1553,4 +1554,211 @@ async fn xinference_forwards_what_its_pages_show_and_refuses_the_rest() {
         );
         assert!(server.requests().is_empty(), "{refused}");
     }
+}
+
+const D1: [&str; 5] = [
+    "amazon_nova",
+    "compactifai",
+    "friendliai",
+    "heroku",
+    "modelscope",
+];
+
+#[tokio::test]
+async fn heroku_and_modelscope_flatten_a_list_of_text_parts_and_keep_a_list_with_an_image() {
+    let image = json!({"type": "image_url", "image_url": {"url": "https://example.test/a.png"}});
+    for id in ["heroku", "modelscope"] {
+        let (result, server) = send(
+            id,
+            user_content(json!([{"type": "text", "text": "ab"}, {"type": "text", "text": "cd"}])),
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(
+            server.requests()[0].json()["messages"][0]["content"],
+            "abcd",
+            "{id}"
+        );
+        let mixed = json!([{"type": "text", "text": "a"}, image.clone()]);
+        let (result, server) = send(id, user_content(mixed.clone())).await;
+        result.unwrap();
+        assert_eq!(
+            server.requests()[0].json()["messages"][0]["content"],
+            mixed,
+            "{id}"
+        );
+        let (result, server) = send(id, user_content(json!("plain"))).await;
+        result.unwrap();
+        assert_eq!(
+            server.requests()[0].json()["messages"][0]["content"],
+            "plain",
+            "{id}"
+        );
+    }
+    for id in ["amazon_nova", "compactifai", "friendliai"] {
+        let list = json!([{"type": "text", "text": "ab"}]);
+        let (result, server) = send(id, user_content(list.clone())).await;
+        result.unwrap();
+        assert_eq!(
+            server.requests()[0].json()["messages"][0]["content"],
+            list,
+            "{id}"
+        );
+    }
+}
+
+fn echoed_reply() -> Value {
+    json!({
+        "messages": [
+            {"role": "user", "content": "weather?"},
+            {
+                "role": "assistant", "content": null, "reasoning_content": "think",
+                "thinking_blocks": [{"type": "thinking", "thinking": "t", "signature": "s"}],
+                "reasoning_items": [{"id": "r1"}],
+                "provider_specific_fields": {"a": 1},
+                "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "provider_specific_fields": {"b": 2},
+                    "function": {
+                        "name": "f", "arguments": "{}", "provider_specific_fields": {"c": 3}
+                    }
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
+        ]
+    })
+}
+
+#[tokio::test]
+async fn friendliai_removes_the_fields_a_returned_message_carries_and_keeps_the_rest() {
+    let (result, server) = send("friendliai", echoed_reply()).await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    let assistant = &body["messages"][1];
+    for field in [
+        "thinking_blocks",
+        "reasoning_items",
+        "provider_specific_fields",
+    ] {
+        assert!(assistant.get(field).is_none(), "{field}");
+    }
+    let call = &assistant["tool_calls"][0];
+    assert!(call.get("provider_specific_fields").is_none());
+    assert!(call["function"].get("provider_specific_fields").is_none());
+    assert_eq!(assistant["reasoning_content"], "think");
+    assert_eq!(call["function"]["name"], "f");
+    assert_eq!(call["id"], "call_1");
+    assert_eq!(body["messages"][2]["content"], "sunny");
+    let (result, server) = send("compactifai", echoed_reply()).await;
+    result.unwrap();
+    assert!(
+        server.requests()[0].json()["messages"][1]
+            .get("provider_specific_fields")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn heroku_forwards_its_own_parameters_and_refuses_the_ones_it_ignores() {
+    let (result, server) = send(
+        "heroku",
+        json!({"top_k": 5, "extended_thinking": {"enabled": true, "budget_tokens": 2048}}),
+    )
+    .await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["top_k"], 5);
+    assert_eq!(body["extended_thinking"]["budget_tokens"], 2048);
+    for refused in [
+        json!({"top_k": -1}),
+        json!({"frequency_penalty": 0.5}),
+        json!({"logprobs": true}),
+    ] {
+        let (result, server) = send("heroku", refused.clone()).await;
+        assert_eq!(
+            result.unwrap_err().class,
+            UpstreamErrorClass::BadRequest,
+            "{refused}"
+        );
+        assert!(server.requests().is_empty(), "{refused}");
+    }
+}
+
+#[test]
+fn heroku_pins_no_address_and_a_deployment_without_one_is_refused() {
+    let spec = validated("heroku");
+    assert!(spec.deployment_base_url(None).is_err());
+    let own = Url::parse("https://us.inference.example.test").unwrap();
+    assert_eq!(spec.deployment_base_url(Some(&own)).unwrap(), own);
+}
+
+async fn chat_reply_of(id: &str, upstream: Value, extra: Value) -> (chat::Response, Usage) {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(200, &upstream));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new(id, &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text(id));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    match adapter
+        .chat(call(request(extra), &view, &creds, &span))
+        .await
+        .unwrap()
+    {
+        Outcome::Complete(response, usage) => (response, usage),
+        Outcome::Stream(_) => panic!("a complete response was expected"),
+    }
+}
+
+#[tokio::test]
+async fn amazon_nova_answers_with_the_upstream_model_and_settles_from_the_token_counts() {
+    let upstream = json!({
+        "id": "c1", "object": "chat.completion", "created": 1, "model": "nova-2-lite-v1",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5, "cost": 99.5}
+    });
+    let (response, usage) = chat_reply_of(
+        "amazon_nova",
+        upstream,
+        json!({"reasoning_effort": "low", "max_completion_tokens": 9}),
+    )
+    .await;
+    assert_eq!(response.model, "nova-2-lite-v1");
+    assert_eq!(
+        (usage.input_uncached, usage.output_text, usage.usage_source),
+        (3, 2, UsageSource::Upstream)
+    );
+}
+
+#[tokio::test]
+async fn compactifai_sends_a_response_format_as_it_is_and_keeps_a_lone_tool_call_a_tool_call() {
+    let upstream = json!({
+        "id": "c1", "object": "chat.completion", "created": 1, "model": "m",
+        "choices": [{"index": 0, "message": {
+            "role": "assistant", "content": null,
+            "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{\"a\":1}"}}]
+        }, "finish_reason": "tool_calls"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    });
+    let (response, _) = chat_reply_of(
+        "compactifai",
+        upstream,
+        json!({"response_format": {"type": "json_object"}}),
+    )
+    .await;
+    let message = &response.choices[0].message;
+    assert_eq!(message.tool_calls.as_ref().map(Vec::len), Some(1));
+    let (result, server) = send(
+        "compactifai",
+        json!({"response_format": {"type": "json_object"}}),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["response_format"]["type"],
+        "json_object"
+    );
 }
