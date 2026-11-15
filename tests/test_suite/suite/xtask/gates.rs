@@ -191,3 +191,340 @@ fn faster_environment_tightens_every_ceiling() {
     assert!(fast50 < slow50 && fast99 < slow99);
     assert!(g5_model_per_minute(&faster) > g5_model_per_minute(&ENVELOPE));
 }
+
+mod verdict_support {
+    use ::xtask::gates::calibration::{Attestation, Calibration, ENVELOPE};
+    use ::xtask::gates::ceilings::{Quantile, Shape, g1_ceiling_ms};
+    use ::xtask::gates::verdict::{Measurement, RunInput, ShapeLatency, Traffic, VerdictInputs};
+
+    use crate::bench::ATTESTATION;
+
+    pub fn attestation() -> Attestation {
+        toml::from_str(ATTESTATION).unwrap()
+    }
+
+    pub fn traffic(requests: u64, failed_requests: u64, dropped_iterations: u64) -> Option<Traffic> {
+        Some(Traffic {
+            requests,
+            failed_requests,
+            dropped_iterations,
+        })
+    }
+
+    pub fn g1_within(factor: f64) -> Measurement {
+        let shapes = [
+            Shape::CallNonStream,
+            Shape::CallStream,
+            Shape::AsyncJobCreate,
+            Shape::ResourceCreate,
+            Shape::BackgroundCreate,
+            Shape::PollOrResourceGet,
+        ]
+        .into_iter()
+        .map(|shape| ShapeLatency {
+            shape,
+            p50_ms: g1_ceiling_ms(shape, Quantile::P50, &ENVELOPE) * factor,
+            p99_ms: g1_ceiling_ms(shape, Quantile::P99, &ENVELOPE) * factor,
+        })
+        .collect();
+        Measurement::G1 { shapes }
+    }
+
+    pub fn g4(p50_ms: f64, p99_ms: f64) -> Measurement {
+        Measurement::G4 { p50_ms, p99_ms }
+    }
+
+    pub fn g3(
+        completed_rps: f64,
+        hot_p50_ms: f64,
+        hot_p99_ms: f64,
+        theta_hot_rps: f64,
+    ) -> Measurement {
+        Measurement::G3 {
+            completed_rps,
+            hot_p50_ms,
+            hot_p99_ms,
+            theta_hot_rps,
+        }
+    }
+
+    pub fn all_gates_passing() -> Vec<Measurement> {
+        vec![
+            g1_within(0.5),
+            Measurement::G2 {
+                added_p50_ms: 1.0,
+                added_p99_ms: 5.0,
+            },
+            g3(150.0, 10.0, 40.0, 190.0),
+            g4(2.0, 8.0),
+            Measurement::G5 {
+                min_bucket_jobs_per_instance_minute: 20_000.0,
+            },
+            Measurement::G6a {
+                p50_ms: 20.0,
+                p99_ms: 80.0,
+            },
+            Measurement::G6b {
+                events_per_s: 60_000.0,
+            },
+            Measurement::G6c {
+                p50_ms: 100.0,
+                p99_ms: 400.0,
+            },
+            Measurement::G7 {
+                max_rss_bytes: 90_000_000,
+            },
+            Measurement::G8 { max_startup_s: 1.0 },
+            Measurement::G9 {
+                uncertain: 0,
+                stale_non_terminal: 0,
+            },
+        ]
+    }
+
+    pub fn run(measurements: Vec<Measurement>) -> RunInput {
+        RunInput {
+            calibration_before: ENVELOPE,
+            calibration_after: ENVELOPE,
+            traffic: traffic(100_000, 0, 0),
+            measurements,
+        }
+    }
+
+    pub fn inputs(runs: Vec<RunInput>) -> VerdictInputs {
+        VerdictInputs {
+            source_tip: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            k6_version: "k6 v0.0.0 (test)".to_owned(),
+            attestation: Some(attestation()),
+            runs,
+        }
+    }
+
+    pub fn three(measurements: impl Fn() -> Vec<Measurement>) -> Vec<RunInput> {
+        (0..3).map(|_| run(measurements())).collect()
+    }
+
+    pub fn slower(base: &Calibration, commit_p99_ms: f64) -> Calibration {
+        let mut slower = *base;
+        slower.commit.p99_ms = commit_p99_ms;
+        slower
+    }
+}
+
+use ::xtask::gates::verdict::{Advice, Conclusion, Environment, Measurement, evaluate};
+use verdict_support::{all_gates_passing, g1_within, g3, g4, inputs, run, slower, three, traffic};
+
+#[test]
+fn outside_envelope_yields_no_verdict() {
+    let mut runs = three(|| vec![g4(2.0, 8.0)]);
+    runs[1].calibration_after = slower(&ENVELOPE, 4.5);
+    let verdict = evaluate(&inputs(runs)).unwrap();
+    let gate = verdict.gate("g4").unwrap();
+    assert_eq!(gate.environment, Environment::NonConforming);
+    assert_eq!(gate.conclusion, Conclusion::NoVerdict);
+
+    let mut failing = three(|| vec![g4(2.0, 999.0)]);
+    failing[0].calibration_before = slower(&ENVELOPE, 4.5);
+    let verdict = evaluate(&inputs(failing)).unwrap();
+    assert_eq!(verdict.gate("g4").unwrap().conclusion, Conclusion::NoVerdict);
+
+    let mut unattested = inputs(three(|| vec![g4(2.0, 8.0)]));
+    unattested.attestation = None;
+    let verdict = evaluate(&unattested).unwrap();
+    assert_eq!(verdict.gate("g4").unwrap().conclusion, Conclusion::NoVerdict);
+}
+
+#[test]
+fn calibration_inside_the_envelope_is_never_declared_invalid_afterwards() {
+    let verdict = evaluate(&inputs(three(|| vec![g4(2.0, 999.0)]))).unwrap();
+    let gate = verdict.gate("g4").unwrap();
+    assert_eq!(gate.environment, Environment::Conforming);
+    assert_eq!(gate.conclusion, Conclusion::Fail);
+}
+
+#[test]
+fn one_failing_run_of_three_fails_the_gate() {
+    let mut runs = three(|| vec![g4(2.0, 8.0)]);
+    runs[1] = run(vec![g4(2.0, 17.5)]);
+    let verdict = evaluate(&inputs(runs)).unwrap();
+    let gate = verdict.gate("g4").unwrap();
+    assert_eq!(gate.conclusion, Conclusion::Fail);
+    assert_eq!(gate.runs.iter().filter(|r| r.passed).count(), 2);
+
+    let all = evaluate(&inputs(three(|| vec![g4(2.0, 16.9)]))).unwrap();
+    assert_eq!(all.gate("g4").unwrap().conclusion, Conclusion::Pass);
+
+    let two = evaluate(&inputs(vec![run(vec![g4(2.0, 8.0)]), run(vec![g4(2.0, 8.0)])])).unwrap();
+    assert_eq!(two.gate("g4").unwrap().conclusion, Conclusion::NoVerdict);
+}
+
+#[test]
+fn dropped_iterations_fail_the_run() {
+    let mut runs = three(|| vec![g4(2.0, 8.0)]);
+    runs[2].traffic = traffic(100_000, 0, 1);
+    let verdict = evaluate(&inputs(runs)).unwrap();
+    assert_eq!(verdict.gate("g4").unwrap().conclusion, Conclusion::Fail);
+}
+
+#[test]
+fn error_ratio_above_one_in_ten_thousand_fails_the_run_and_exactly_that_passes() {
+    let with = |failed: u64| {
+        let mut runs = three(|| vec![g4(2.0, 8.0)]);
+        runs[0].traffic = traffic(10_000, failed, 0);
+        evaluate(&inputs(runs)).unwrap().gate("g4").unwrap().conclusion
+    };
+    assert_eq!(with(1), Conclusion::Pass);
+    assert_eq!(with(2), Conclusion::Fail);
+}
+
+#[test]
+fn a_run_with_no_request_counters_or_no_requests_fails_for_request_driven_gates() {
+    let mut missing = three(|| vec![g4(2.0, 8.0)]);
+    missing[0].traffic = None;
+    assert_eq!(
+        evaluate(&inputs(missing)).unwrap().gate("g4").unwrap().conclusion,
+        Conclusion::Fail
+    );
+    let mut empty = three(|| vec![g4(2.0, 8.0)]);
+    empty[0].traffic = traffic(0, 0, 0);
+    assert_eq!(
+        evaluate(&inputs(empty)).unwrap().gate("g4").unwrap().conclusion,
+        Conclusion::Fail
+    );
+}
+
+#[test]
+fn an_infinite_latency_fails_the_run() {
+    let verdict = evaluate(&inputs(three(|| vec![g4(2.0, f64::INFINITY)]))).unwrap();
+    assert_eq!(verdict.gate("g4").unwrap().conclusion, Conclusion::Fail);
+}
+
+#[test]
+fn a_g1_run_missing_a_shape_fails() {
+    let mut measurement = g1_within(0.5);
+    if let Measurement::G1 { shapes } = &mut measurement {
+        shapes.pop();
+    }
+    let verdict = evaluate(&inputs(three(|| vec![measurement.clone()]))).unwrap();
+    assert_eq!(verdict.gate("g1").unwrap().conclusion, Conclusion::Fail);
+}
+
+#[test]
+fn g3_failure_with_efficiency_below_0_7_says_fix_the_implementation() {
+    let verdict = evaluate(&inputs(three(|| vec![g3(120.0, 10.0, 40.0, 100.0)]))).unwrap();
+    let gate = verdict.gate("g3").unwrap();
+    assert_eq!(gate.conclusion, Conclusion::Fail);
+    assert_eq!(gate.advice, Some(Advice::FixImplementation));
+    let efficiency = gate.runs[0].efficiency.unwrap();
+    assert!((efficiency - 0.5).abs() < 1e-9, "{efficiency}");
+}
+
+#[test]
+fn g3_failure_with_efficiency_at_or_above_0_7_says_sharding_review() {
+    let verdict = evaluate(&inputs(three(|| vec![g3(120.0, 10.0, 40.0, 150.0)]))).unwrap();
+    let gate = verdict.gate("g3").unwrap();
+    assert_eq!(gate.conclusion, Conclusion::Fail);
+    assert_eq!(gate.advice, Some(Advice::ShardingReview));
+}
+
+#[test]
+fn a_passing_g3_carries_theta_hot_and_efficiency_but_no_advice() {
+    let verdict = evaluate(&inputs(three(|| vec![g3(150.0, 10.0, 40.0, 190.0)]))).unwrap();
+    let gate = verdict.gate("g3").unwrap();
+    assert_eq!(gate.conclusion, Conclusion::Pass);
+    assert_eq!(gate.advice, None);
+    assert_eq!(gate.runs[0].theta_hot_rps, Some(190.0));
+}
+
+#[test]
+fn g6_requires_all_three_of_a_b_c() {
+    let a = || Measurement::G6a {
+        p50_ms: 20.0,
+        p99_ms: 80.0,
+    };
+    let b = || Measurement::G6b {
+        events_per_s: 60_000.0,
+    };
+    let c = |p99_ms: f64| Measurement::G6c {
+        p50_ms: 100.0,
+        p99_ms,
+    };
+
+    let partial = evaluate(&inputs(three(|| vec![a(), b()]))).unwrap();
+    assert_eq!(partial.gate("g6a").unwrap().conclusion, Conclusion::Pass);
+    assert_eq!(partial.gate("g6b").unwrap().conclusion, Conclusion::Pass);
+    assert_eq!(partial.gate("g6").unwrap().conclusion, Conclusion::NoVerdict);
+
+    let complete = evaluate(&inputs(three(|| vec![a(), b(), c(400.0)]))).unwrap();
+    assert_eq!(complete.gate("g6").unwrap().conclusion, Conclusion::Pass);
+
+    let slow_lag = evaluate(&inputs(three(|| vec![a(), b(), c(1_500.0)]))).unwrap();
+    assert_eq!(slow_lag.gate("g6c").unwrap().conclusion, Conclusion::Fail);
+    assert_eq!(slow_lag.gate("g6").unwrap().conclusion, Conclusion::Fail);
+}
+
+#[test]
+fn every_gate_is_present_and_missing_ones_have_no_verdict() {
+    let verdict = evaluate(&inputs(three(|| vec![g4(2.0, 8.0)]))).unwrap();
+    let names: Vec<&str> = verdict.gates.iter().map(|g| g.gate.as_str()).collect();
+    assert_eq!(
+        names,
+        ["g1", "g2", "g3", "g4", "g5", "g6a", "g6b", "g6c", "g6", "g7", "g8", "g9"]
+    );
+    assert!(!verdict.all_pass());
+    assert_eq!(verdict.gate("g7").unwrap().conclusion, Conclusion::NoVerdict);
+}
+
+#[test]
+fn all_gates_passing_in_three_runs_passes_everything() {
+    let verdict = evaluate(&inputs(three(all_gates_passing))).unwrap();
+    assert!(verdict.all_pass(), "{:?}", verdict.gates);
+}
+
+#[test]
+fn idle_memory_at_the_limit_slow_startup_and_a_stale_operation_fail() {
+    let at_limit = evaluate(&inputs(three(|| {
+        vec![Measurement::G7 {
+            max_rss_bytes: 150_000_000,
+        }]
+    })))
+    .unwrap();
+    assert_eq!(at_limit.gate("g7").unwrap().conclusion, Conclusion::Fail);
+    let slow = evaluate(&inputs(three(|| vec![Measurement::G8 { max_startup_s: 2.0 }]))).unwrap();
+    assert_eq!(slow.gate("g8").unwrap().conclusion, Conclusion::Fail);
+    let stale = evaluate(&inputs(three(|| {
+        vec![Measurement::G9 {
+            uncertain: 0,
+            stale_non_terminal: 1,
+        }]
+    })))
+    .unwrap();
+    assert_eq!(stale.gate("g9").unwrap().conclusion, Conclusion::Fail);
+}
+
+#[test]
+fn verdict_records_tip_sha_and_tool_versions() {
+    let mut runs = three(|| vec![g4(2.0, 8.0)]);
+    runs[0].calibration_before = slower(&ENVELOPE, 3.0);
+    runs[0].calibration_after = slower(&ENVELOPE, 3.5);
+    let verdict = evaluate(&inputs(runs)).unwrap();
+    let text = verdict.to_toml().unwrap();
+    assert!(text.contains("0123456789abcdef0123456789abcdef01234567"));
+    assert!(text.contains("k6 v0.0.0 (test)"));
+    assert_eq!(verdict.calibration.len(), 3);
+    assert!((verdict.calibration[0].used.commit.p99_ms - 3.5).abs() < 1e-9);
+    assert!((verdict.calibration[0].before.commit.p99_ms - 3.0).abs() < 1e-9);
+    assert!(verdict.attestation.is_some());
+    let reread = ::xtask::gates::verdict::Verdict::from_toml(&text).unwrap();
+    assert_eq!(reread, verdict);
+}
+
+#[test]
+fn a_verdict_without_a_source_tip_or_k6_version_is_refused() {
+    let mut no_tip = inputs(three(|| vec![g4(2.0, 8.0)]));
+    no_tip.source_tip = " ".to_owned();
+    assert!(evaluate(&no_tip).is_err());
+    let mut no_k6 = inputs(three(|| vec![g4(2.0, 8.0)]));
+    no_k6.k6_version = String::new();
+    assert!(evaluate(&no_k6).is_err());
+}
