@@ -11,6 +11,7 @@ pub mod deps;
 pub mod gen_integrations;
 pub mod k6_quantiles;
 pub mod p8_guards;
+pub mod parity;
 pub mod license_keys;
 pub mod replay;
 pub mod repo;
@@ -71,4 +72,6 @@ pub enum XtaskError {
     /// An invalid driver manifest.
     #[error("manifest error: {0}")]
     Manifest(String),
+    #[error("parity error: {0}")]
+    Parity(String),
 }
