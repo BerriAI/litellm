@@ -51,14 +51,15 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::bound::{Exposure, SpecCostBound};
-use crate::params::{self, ParamShape, ParamTarget};
+use crate::params::{self, ContentRefused, ParamShape, ParamTarget};
 use crate::quirks::{
     ChunkAction, CompatQuirks, QuirkCx, QuirkRegistry, UpstreamChunk, UpstreamRequest,
     UpstreamResponse,
 };
 use crate::spec::{
-    AuthKind, KEY_PLACEHOLDER, ModelListingKind, ProtocolsSpec, SpecProtocol, SpecService,
-    StreamFormat, StreamUsage, UsageSourceSpec, ValidatedSpec, model_of,
+    AuthKind, ContentMode, KEY_PLACEHOLDER, ModelListingKind, ProtocolsSpec, SpecProtocol,
+    SpecService, StreamFormat, StreamUsage, UnreadableUsageSpec, UsageSourceSpec, ValidatedSpec,
+    model_of,
 };
 
 /// Largest successful non-streaming response body read.
@@ -262,6 +263,13 @@ impl CompatAdapter {
         let report = params::apply(spec, &model, &mut req, &d.row.params, &matrix, policy)
             .map_err(|_| refused(UpstreamErrorClass::BadRequest))?;
         req.gateway_fields(&spec.spec().protocols);
+        let mode = spec
+            .spec()
+            .params
+            .table(W::PROTOCOL)
+            .and_then(|table| table.content);
+        req.apply_content(mode)
+            .map_err(|_| refused(UpstreamErrorClass::BadRequest))?;
         let cx = QuirkCx {
             spec,
             protocol: W::PROTOCOL.protocol(),
@@ -843,7 +851,6 @@ impl Upstream {
         if self.spec.spec().usage.source == UsageSourceSpec::Estimated || usage.is_empty() {
             return Ok(Usage::estimated());
         }
-        let value = Value::Object(usage.clone());
         let named: UsageMapping = self
             .spec
             .spec()
@@ -851,6 +858,34 @@ impl Upstream {
             .mapping
             .parse()
             .map_err(|_| malformed())?;
+        let normalized = match self.normalize(protocol, named, Value::Object(usage.clone()), tier) {
+            Ok(normalized) => normalized,
+            Err(Unread::Refused) => return Err(malformed()),
+            Err(Unread::Unreadable) => return self.unreadable(),
+        };
+        if protocol == SpecProtocol::Embeddings {
+            return Ok(normalized);
+        }
+        self.with_extras(normalized, usage)
+    }
+
+    fn unreadable(&self) -> Result<Usage, UpstreamError> {
+        match self.spec.spec().usage.unreadable {
+            UnreadableUsageSpec::Malformed => Err(malformed()),
+            UnreadableUsageSpec::Estimated => {
+                tracing::warn!(spec = %self.spec.spec().id, "compat_usage_unreadable_estimated");
+                Ok(Usage::estimated())
+            }
+        }
+    }
+
+    fn normalize(
+        &self,
+        protocol: SpecProtocol,
+        named: UsageMapping,
+        value: Value,
+        tier: Option<&str>,
+    ) -> Result<Usage, Unread> {
         let mapping = match protocol {
             SpecProtocol::Messages => UsageMapping::Anthropic,
             SpecProtocol::Responses if named == UsageMapping::Xai => UsageMapping::Xai,
@@ -858,7 +893,7 @@ impl Upstream {
             SpecProtocol::Embeddings => return embeddings_usage(value),
             SpecProtocol::Chat | SpecProtocol::TextCompletion => named,
         };
-        let run = |tier: Option<&str>| -> Result<Result<Usage, UsageError>, UpstreamError> {
+        let run = |tier: Option<&str>| -> Result<Result<Usage, UsageError>, Unread> {
             Ok(match mapping {
                 UsageMapping::OpenAiChat => {
                     from_value::<OpenAiChatUsage>(value.clone())?.normalize(tier)
@@ -874,7 +909,7 @@ impl Upstream {
                 UsageMapping::Anthropic => from_value::<AnthropicUsage>(value.clone())?.normalize(),
                 UsageMapping::Gemini | UsageMapping::BedrockConverse | UsageMapping::CohereV2 => {
                     tracing::error!(spec = %self.spec.spec().id, "compat_usage_mapping_not_openai_shaped");
-                    return Err(malformed());
+                    return Err(Unread::Refused);
                 }
             })
         };
@@ -893,11 +928,10 @@ impl Upstream {
             }
             other => other,
         };
-        let normalized = normalized.map_err(|err| {
+        normalized.map_err(|err| {
             tracing::warn!(error = %err, "compat_usage_not_normalized");
-            malformed()
-        })?;
-        self.with_extras(normalized, usage)
+            Unread::Unreadable
+        })
     }
 
     /// The hook's provider-specific meters, which replace the figures of the same name. A name the
@@ -1147,14 +1181,19 @@ fn object_of(raw: &RawValue) -> Result<Map<String, Value>, UpstreamError> {
     }
 }
 
-fn from_value<T: DeserializeOwned>(value: Value) -> Result<T, UpstreamError> {
-    serde_json::from_value(value).map_err(|_| malformed())
+enum Unread {
+    Unreadable,
+    Refused,
+}
+
+fn from_value<T: DeserializeOwned>(value: Value) -> Result<T, Unread> {
+    serde_json::from_value(value).map_err(|_| Unread::Unreadable)
 }
 
 /// Embeddings bill input only.
-fn embeddings_usage(value: Value) -> Result<Usage, UpstreamError> {
+fn embeddings_usage(value: Value) -> Result<Usage, Unread> {
     let usage: embeddings::Usage = from_value(value)?;
-    let input = usage.prompt_tokens.ok_or_else(malformed)?;
+    let input = usage.prompt_tokens.ok_or(Unread::Unreadable)?;
     Ok(Usage {
         input_uncached: input,
         requests: 1,
@@ -1264,6 +1303,10 @@ trait Wire: ParamTarget + Send + 'static {
     fn streaming(&self) -> bool;
     /// Fields the gateway sets on every upstream call of the protocol (§8.4, §8.15).
     fn gateway_fields(&mut self, _protocols: &ProtocolsSpec) {}
+    /// Shapes message content by the spec's `content` mode (chat only).
+    fn apply_content(&mut self, _mode: Option<ContentMode>) -> Result<(), ContentRefused> {
+        Ok(())
+    }
     fn wrap_response(resp: Self::Resp) -> UpstreamResponse;
     fn unwrap_response(resp: UpstreamResponse) -> Option<Self::Resp>;
 
@@ -1328,6 +1371,9 @@ impl Wire for chat::Request {
     }
     fn streaming(&self) -> bool {
         self.stream == Some(true)
+    }
+    fn apply_content(&mut self, mode: Option<ContentMode>) -> Result<(), ContentRefused> {
+        params::apply_content(self, mode)
     }
     fn gateway_fields(&mut self, protocols: &ProtocolsSpec) {
         if self.streaming()

@@ -1,4 +1,4 @@
-//! Token providers of plan P5 Task 14: client credentials, Databricks M2M, IBM IAM and GDCH. The
+//! Token providers of plan P5 Task 14: client credentials, Databricks M2M, IBM IAM, GDCH and workload identity. The
 //! replies of the loopback server claim nothing about any provider's bytes, the cases check the
 //! requests this repository builds and how it keeps and refreshes the tokens (live cases skip,
 //! E-LIVE-1).
@@ -16,6 +16,7 @@ use litellm_infra_cloud_auth::client_credentials::{ClientCredentialsAuth, Databr
 use litellm_infra_cloud_auth::gdch::GdchAuth;
 use litellm_infra_cloud_auth::ibm_iam::{IBM_IAM_ENDPOINT, IbmIamAuth};
 use litellm_infra_cloud_auth::token_http::TokenEgress;
+use litellm_infra_cloud_auth::workload_identity::{FederationTarget, WorkloadIdentityAuth};
 use litellm_infra_http::{Egress, UrlPolicy};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
@@ -370,4 +371,188 @@ async fn a_failure_status_is_an_error_even_with_a_token_shaped_body() {
         &serde_json::json!({ "access_token": "looks-valid", "expires_in": 3600 }),
     ));
     assert!(credentials_against(&server).await.token().await.is_err());
+}
+
+#[test]
+fn gdch_refuses_a_service_account_file_that_names_a_ca_cert_path() {
+    let key = test_key();
+    let mut account: serde_json::Value = serde_json::from_str(
+        service_account(&key, "https://token.acme.test/authenticate").expose(),
+    )
+    .unwrap();
+    assert!(
+        GdchAuth::new(
+            public(),
+            &SecretValue::new(account.to_string()),
+            "aud".to_owned()
+        )
+        .is_ok()
+    );
+    account["ca_cert_path"] = serde_json::json!("/etc/gdch/ca.pem");
+    let error = GdchAuth::new(
+        public(),
+        &SecretValue::new(account.to_string()),
+        "aud".to_owned(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("ca_cert_path"), "{error}");
+}
+
+fn identity_file(name: &str, content: &str) -> std::path::PathBuf {
+    let dir = std::path::absolute("dist/test_workload_identity").unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, content).unwrap();
+    path
+}
+
+fn anthropic_target(workspace_id: Option<&str>) -> FederationTarget {
+    FederationTarget::Anthropic {
+        federation_rule_id: "fdrl_1".to_owned(),
+        organization_id: "org-uuid-1".to_owned(),
+        service_account_id: "svac_1".to_owned(),
+        workspace_id: workspace_id.map(str::to_owned),
+    }
+}
+
+fn openai_target() -> FederationTarget {
+    FederationTarget::Openai {
+        identity_provider_id: "idp_1".to_owned(),
+        service_account_id: "sa_1".to_owned(),
+    }
+}
+
+fn json_body(request: &http::Request<Bytes>) -> serde_json::Value {
+    serde_json::from_slice(request.body()).unwrap()
+}
+
+#[tokio::test]
+async fn anthropic_exchange_posts_the_jwt_bearer_grant_as_json_to_the_fixed_endpoint() {
+    let path = identity_file("anthropic_exchange.jwt", "header.claims.sig\n");
+    let auth =
+        WorkloadIdentityAuth::new(public(), anthropic_target(Some("wrkspc_1")), path).unwrap();
+    let request = auth.request().await.unwrap();
+    assert_eq!(request.method(), http::Method::POST);
+    assert_eq!(request.uri(), "https://api.anthropic.com/v1/oauth/token");
+    assert_eq!(header(&request, "content-type"), Some("application/json"));
+    assert!(request.headers().get("authorization").is_none());
+    assert_eq!(
+        json_body(&request),
+        serde_json::json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": "header.claims.sig",
+            "federation_rule_id": "fdrl_1",
+            "organization_id": "org-uuid-1",
+            "service_account_id": "svac_1",
+            "workspace_id": "wrkspc_1",
+        })
+    );
+
+    let path = identity_file("anthropic_no_workspace.jwt", "a.b.c");
+    let auth = WorkloadIdentityAuth::new(public(), anthropic_target(None), path).unwrap();
+    let body = json_body(&auth.request().await.unwrap());
+    assert!(body.get("workspace_id").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn openai_exchange_posts_the_token_exchange_grant_as_json_to_the_fixed_endpoint() {
+    let path = identity_file("openai_exchange.jwt", "  header.claims.sig  \n");
+    let auth = WorkloadIdentityAuth::new(public(), openai_target(), path).unwrap();
+    let request = auth.request().await.unwrap();
+    assert_eq!(request.method(), http::Method::POST);
+    assert_eq!(request.uri(), "https://auth.openai.com/oauth/token");
+    assert_eq!(header(&request, "content-type"), Some("application/json"));
+    assert_eq!(
+        json_body(&request),
+        serde_json::json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            "subject_token": "header.claims.sig",
+            "identity_provider_id": "idp_1",
+            "service_account_id": "sa_1",
+        })
+    );
+}
+
+#[tokio::test]
+async fn workload_identity_reads_the_token_file_on_every_exchange() {
+    let path = identity_file("rotating.jwt", "first.jwt.value");
+    let auth = WorkloadIdentityAuth::new(public(), openai_target(), path.clone()).unwrap();
+    let first = json_body(&auth.request().await.unwrap());
+    assert_eq!(first["subject_token"], "first.jwt.value");
+    std::fs::write(&path, "second.jwt.value").unwrap();
+    let second = json_body(&auth.request().await.unwrap());
+    assert_eq!(second["subject_token"], "second.jwt.value");
+}
+
+#[tokio::test]
+async fn workload_identity_fails_closed_without_a_usable_token_file() {
+    let missing = std::path::absolute("dist/test_workload_identity/never_written.jwt").unwrap();
+    let _ = std::fs::remove_file(&missing);
+    let oversized = "x".repeat(33 * 1024);
+    let cases = [
+        missing,
+        identity_file("empty.jwt", ""),
+        identity_file("blank.jwt", " \n\t"),
+        identity_file("oversized.jwt", &oversized),
+    ];
+    for path in cases {
+        let auth = WorkloadIdentityAuth::new(public(), openai_target(), path.clone()).unwrap();
+        let error = auth.request().await.unwrap_err();
+        assert!(matches!(error, CloudAuthError::Token(_)));
+        assert!(!format!("{error} {error:?}").contains(path.to_str().unwrap()));
+        assert!(auth.token().await.is_err());
+    }
+}
+
+#[test]
+fn workload_identity_refuses_an_incomplete_target_or_a_relative_token_file() {
+    let absolute = std::path::absolute("dist/test_workload_identity/shape.jwt").unwrap();
+    assert!(
+        WorkloadIdentityAuth::new(
+            public(),
+            openai_target(),
+            std::path::PathBuf::from("relative/token")
+        )
+        .is_err()
+    );
+    let incomplete = [
+        FederationTarget::Openai {
+            identity_provider_id: " ".to_owned(),
+            service_account_id: "sa_1".to_owned(),
+        },
+        FederationTarget::Openai {
+            identity_provider_id: "idp_1".to_owned(),
+            service_account_id: String::new(),
+        },
+        FederationTarget::Anthropic {
+            federation_rule_id: String::new(),
+            organization_id: "o".to_owned(),
+            service_account_id: "s".to_owned(),
+            workspace_id: None,
+        },
+        FederationTarget::Anthropic {
+            federation_rule_id: "f".to_owned(),
+            organization_id: String::new(),
+            service_account_id: "s".to_owned(),
+            workspace_id: None,
+        },
+        FederationTarget::Anthropic {
+            federation_rule_id: "f".to_owned(),
+            organization_id: "o".to_owned(),
+            service_account_id: String::new(),
+            workspace_id: None,
+        },
+    ];
+    for target in incomplete {
+        assert!(WorkloadIdentityAuth::new(public(), target, absolute.clone()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn workload_identity_debug_carries_no_jwt() {
+    let jwt = "eyJhbGciOiJSUzI1NiJ9.JWTMARKER.sig";
+    let path = identity_file("secret.jwt", jwt);
+    let auth = WorkloadIdentityAuth::new(public(), anthropic_target(None), path).unwrap();
+    assert!(!format!("{auth:?}").contains("JWTMARKER"));
 }

@@ -39,6 +39,9 @@ pub const DEFAULT_API_VERSION: &str = "2024-05-01-preview";
 const CHAT_SPEC: &str = include_str!("../specs/azure_ai.toml");
 const CLAUDE_SPEC: &str = include_str!("../specs/azure_ai_claude.toml");
 const SERVICES_SPEC: &str = include_str!("../specs/azure_ai_services.toml");
+const COMPLETION_TOKENS_SPEC: &str = include_str!("../specs/azure_ai_max_completion_tokens.toml");
+const COHERE_EMBED_PREFIX: &str = "cohere-embed";
+pub const COHERE_EMBED_MAX_BATCH: u32 = 96;
 pub const DEFAULT_IMAGES_API_VERSION: &str = "2025-04-01-preview";
 pub const DEFAULT_RESPONSES_API_VERSION: &str = "preview";
 const IMAGES_VERSION_KEY: &str = "images_api_version";
@@ -76,6 +79,33 @@ pub fn shape_of(model: &str) -> Shape {
 
 fn shape_of_deployment(d: &DeploymentView<'_>) -> Shape {
     shape_of(&upstream_model_of(d.row, d.captured_model))
+}
+
+/// Whether a model takes `max_completion_tokens` instead of `max_tokens`: the o-series and the gpt
+/// families from gpt-5 on, so a later name of those families gets the current behavior.
+pub fn takes_max_completion_tokens(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    let digits = |rest: &str| {
+        rest.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+    };
+    let o_series = model
+        .strip_prefix('o')
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    let new_gpt = model
+        .strip_prefix("gpt-")
+        .and_then(|rest| digits(rest).parse::<u32>().ok())
+        .is_some_and(|major| major >= 5);
+    o_series || new_gpt
+}
+
+fn takes_max_completion_tokens_deployment(d: &DeploymentView<'_>) -> bool {
+    takes_max_completion_tokens(&upstream_model_of(d.row, d.captured_model))
+}
+
+fn is_cohere_embed(model: &str) -> bool {
+    model.to_ascii_lowercase().starts_with(COHERE_EMBED_PREFIX)
 }
 
 fn sold_by_azure(model: &str) -> bool {
@@ -330,6 +360,7 @@ macro_rules! guard_family {
 
 pub struct AzureAiAdapter {
     chat: Arc<CompatAdapter>,
+    chat_completion_tokens: Arc<CompatAdapter>,
     claude: Arc<CompatAdapter>,
     services: Arc<CompatAdapter>,
     host: OnceLock<Arc<AzureAuth>>,
@@ -339,6 +370,12 @@ impl AzureAiAdapter {
     pub fn new(deps: &CompatDeps) -> Result<AzureAiAdapter, BuildError> {
         Ok(AzureAiAdapter {
             chat: Arc::new(build_builtin(CHAT_SPEC, &[], deps, &NO_QUIRKS)?),
+            chat_completion_tokens: Arc::new(build_builtin(
+                COMPLETION_TOKENS_SPEC,
+                &[],
+                deps,
+                &NO_QUIRKS,
+            )?),
             claude: Arc::new(build_builtin(CLAUDE_SPEC, &[], deps, &NO_QUIRKS)?),
             services: Arc::new(build_builtin(SERVICES_SPEC, &[], deps, &NO_QUIRKS)?),
             host: OnceLock::new(),
@@ -394,6 +431,9 @@ impl AzureAiAdapter {
 
     fn inner(&self, d: &DeploymentView<'_>) -> &CompatAdapter {
         match shape_of_deployment(d) {
+            Shape::Chat if takes_max_completion_tokens_deployment(d) => {
+                &self.chat_completion_tokens
+            }
             Shape::Chat => &self.chat,
             Shape::Messages => &self.claude,
         }
@@ -435,6 +475,16 @@ impl Provider for AzureAiAdapter {
 
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
         let own = self.inner(d).capabilities(d);
+        let own = if is_cohere_embed(&upstream_model_of(d.row, d.captured_model)) {
+            Capabilities {
+                max_batch: Some(own.max_batch.map_or(COHERE_EMBED_MAX_BATCH, |batch| {
+                    batch.min(COHERE_EMBED_MAX_BATCH)
+                })),
+                ..own
+            }
+        } else {
+            own
+        };
         let family = family_of_deployment(d);
         if family.is_empty() {
             return own;
@@ -483,7 +533,8 @@ impl ChatProvider for AzureAiAdapter {
             guard!(call, Shape::Chat);
             let base = chat_base(call.deployment);
             let mapped = chat_credentials(&base, call.credentials);
-            retarget!(call, base, mapped, self.chat, chat)
+            let adapter = self.inner(call.deployment);
+            retarget!(call, base, mapped, adapter, chat)
         })
     }
 }

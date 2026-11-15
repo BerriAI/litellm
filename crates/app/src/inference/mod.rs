@@ -229,6 +229,11 @@ pub trait CallEndpoint: Send + Sync + 'static {
     ) -> Option<Result<(litellm_protocol::chat::Request, LossyReport), BridgeError>> {
         None
     }
+    /// Whether the client asked for the model's reasoning back, which only generateContent makes
+    /// optional.
+    fn asks_for_thoughts(_req: &Self::Req) -> bool {
+        true
+    }
     /// A chat response as this endpoint's response.
     fn from_chat_response(
         _resp: litellm_protocol::chat::Response,

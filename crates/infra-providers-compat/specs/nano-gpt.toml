@@ -1,0 +1,63 @@
+# NanoGPT (plan P5 Task 28, batch C5). Evidence: https://docs.nano-gpt.com/api-reference/endpoint/chat-completion (checked 2026-11-14, doc, not recorded) for the base URL, the path, Bearer auth, max_tokens, tools and include_usage, and the reference litellm/llms/openai_like/providers.json for the rest.
+# nanogpt is an alias of the same upstream. The page documents https://api.nano-gpt.com/api/v1 and says https://nano-gpt.com serves the same paths for IPv6-only clients, which is the reference host. A text completion path is not documented, a text completion request is bridged to chat.
+schema_version = 1
+id = "nano-gpt"
+aliases = ["nanogpt"]
+display_name = "NanoGPT"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.nano-gpt.com/api/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+# The page says usage appears only when requested, with stream_options.include_usage for streams.
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "parallel_tool_calls", "response_format", "seed", "user", "logprobs", "top_logprobs", "logit_bias",
+  "presence_penalty", "frequency_penalty",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

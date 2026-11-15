@@ -25,6 +25,7 @@ pub mod identity;
 pub mod oci;
 pub mod rds;
 pub mod token_http;
+pub mod workload_identity;
 
 pub use error::CloudAuthError;
 pub use identity::CloudIdentities;
