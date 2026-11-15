@@ -11,6 +11,10 @@ use xtask::bench_upstream::serve as serve_bench_upstream;
 use xtask::catalog_sync::{SyncOptions, SyncOutcome, run as run_catalog_sync};
 use xtask::db::{DbKind, reset, sqlx_prepare, target_from_env};
 use xtask::deps::{CrateGraph, cargo_metadata, check};
+use xtask::gates::compare::{
+    DEFAULT_WARN_MARGIN_SHRINK, diff as diff_verdicts, warnings as margin_warnings,
+};
+use xtask::gates::verdict::Verdict;
 use xtask::gen_integrations::run as run_gen_integrations;
 use xtask::k6_quantiles::compute as compute_k6_quantiles;
 use xtask::p8_guards::{exit_code as p8_guards_exit_code, run as run_p8_guards};
@@ -43,6 +47,7 @@ fn main() -> ExitCode {
         Some("bench-upstream") => bench_upstream_command(args.get(1..).unwrap_or_default()),
         Some("ttfb-probe") => ttfb_probe_command(args.get(1..).unwrap_or_default()),
         Some("k6-quantiles") => k6_quantiles_command(args.get(1..).unwrap_or_default()),
+        Some("bench-compare") => bench_compare_command(args.get(1..).unwrap_or_default()),
         Some("license") => license_command(args.get(1..).unwrap_or_default()),
         Some("license-keys") => license_keys_command(args.get(1..).unwrap_or_default()),
         Some(name) => {
@@ -327,6 +332,46 @@ fn k6_quantiles_command(flags: &[String]) -> ExitCode {
 fn print_k6_quantiles(raw: &str) -> Result<(), XtaskError> {
     let file = std::io::BufReader::new(std::fs::File::open(raw)?);
     println!("{:#}", compute_k6_quantiles(file)?.to_json());
+    Ok(())
+}
+
+const BENCH_COMPARE_USAGE: &str = "usage: xtask bench-compare --base <verdict.toml> --head <verdict.toml> [--warn-margin-shrink <fraction>]";
+
+fn bench_compare_command(flags: &[String]) -> ExitCode {
+    let parsed = match flags {
+        [b, base, h, head] if b == "--base" && h == "--head" => {
+            Some((base, head, DEFAULT_WARN_MARGIN_SHRINK))
+        }
+        [b, base, h, head, w, value]
+            if b == "--base" && h == "--head" && w == "--warn-margin-shrink" =>
+        {
+            value.parse::<f64>().ok().map(|threshold| (base, head, threshold))
+        }
+        _ => None,
+    };
+    let Some((base, head, threshold)) = parsed else {
+        eprintln!("{BENCH_COMPARE_USAGE}");
+        return ExitCode::from(2);
+    };
+    finish("bench-compare", print_bench_compare(base, head, threshold))
+}
+
+fn print_bench_compare(base: &str, head: &str, threshold: f64) -> Result<(), XtaskError> {
+    let base = Verdict::from_toml(&std::fs::read_to_string(base)?)?;
+    let head = Verdict::from_toml(&std::fs::read_to_string(head)?)?;
+    let deltas = diff_verdicts(&base, &head)?;
+    for delta in &deltas {
+        println!(
+            "{} {} base={} head={} margin_shrink={:.4}",
+            delta.gate, delta.metric, delta.base, delta.head, delta.margin_shrink
+        );
+    }
+    for delta in margin_warnings(&deltas, threshold) {
+        println!(
+            "WARN {} {} margin shrank by {:.4}",
+            delta.gate, delta.metric, delta.margin_shrink
+        );
+    }
     Ok(())
 }
 
