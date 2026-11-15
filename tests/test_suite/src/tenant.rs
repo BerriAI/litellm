@@ -346,6 +346,21 @@ impl GuardrailFixture {
         Ok(())
     }
 
+    pub async fn set_stream_policy(
+        pool: &PgPool,
+        id: GuardrailId,
+        policy: &str,
+    ) -> Result<(), SupportError> {
+        sqlx::query!(
+            "UPDATE guardrail_configs SET stream_policy = $1 WHERE id = $2",
+            policy,
+            to_uuid(id.ulid())
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn instance(pool: &PgPool, spec: &InstanceSpec) -> Result<GuardrailId, SupportError> {
         let id = Ulid::new();
         sqlx::query!(

@@ -5,6 +5,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
+use litellm_app::guardrails::binder::NoModelCalls;
 use litellm_app::guardrails::chunk::{ChunkClass, ToolFragment, classify_chunk};
 use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
 use litellm_app::guardrails::stream::{
@@ -40,10 +41,15 @@ use litellm_ports::plugin::VendorCall;
 use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::NoopServiceMetrics;
 use litellm_test_suite::fake_guardrail_vendor::LoopbackEgressProvider;
+use litellm_test_suite::tenant::{GuardrailFixture, InstanceSpec};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
+
+use super::binder::{publish_all, wire};
+use crate::app::responses;
+use crate::support::bounded;
 
 const BILLED_UNIT: &str = "contentPolicyUnits";
 const SECRET: &str = "sk-ABCDEFGHIJKLMNOPQRSTUV12";
@@ -1539,11 +1545,17 @@ async fn a_stream_stopped_by_a_guardrail_reports_the_units_of_every_check_that_r
     let Built { mut guard, .. } =
         guard_for(&rig, Protocol::Chat, StreamPolicy::BufferUntilModerated);
     guard.push(chat_text("fine so far")).await.unwrap();
-    guard
+    let abort = guard
         .push(chat_text(&format!("then {SECRET}")))
         .await
         .unwrap_err();
-    let settlement = guard.settlement();
+    assert_eq!(
+        abort.guardrail,
+        Some(gid(1)),
+        "the check that blocked is named"
+    );
+    let [(stopped, settlement)] = guard.settlements().try_into().unwrap();
+    assert_eq!(stopped, gid(1));
     assert_eq!(
         settlement.units,
         BTreeMap::from([(GuardrailUnitName::new(BILLED_UNIT), 2)]),
@@ -1556,7 +1568,93 @@ async fn a_stream_stopped_by_a_guardrail_reports_the_units_of_every_check_that_r
 async fn a_stream_that_was_never_checked_reports_no_vendor_call() {
     let rig = rig(Probe::BilledBlockSecret(BlockStatus::Forbidden));
     let Built { guard, .. } = guard_for(&rig, Protocol::Chat, StreamPolicy::BufferUntilModerated);
-    let settlement = guard.settlement();
-    assert!(settlement.units.is_empty());
-    assert_eq!(settlement.vendor, VendorCall::NotCalled);
+    assert!(
+        guard.settlements().is_empty(),
+        "a guardrail that never checked states nothing"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stored_stream_keeps_the_text_the_guardrail_masked() {
+    bounded(async {
+        let mut w = responses::world("gr_stream_store_masked").await;
+        let registry = StaticGuardrailRegistry::new()
+            .register(
+                &["stream_probe"],
+                Arc::new(ProbeDriver {
+                    probe: Probe::Mask,
+                    seen: Arc::default(),
+                }),
+            )
+            .unwrap();
+        let guardrail = GuardrailFixture::instance(
+            w.rig.pg(),
+            &InstanceSpec {
+                name: "stream_probe".to_owned(),
+                driver: "stream_probe".to_owned(),
+                owner_org: Some(w.rig.stack.fx.org),
+                group_name: None,
+                default_on: false,
+                enforced: false,
+                priority: 0,
+                weight: 1,
+                status: "active".to_owned(),
+                modes: vec!["post_call".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+        GuardrailFixture::mount(w.rig.pg(), "org", w.rig.stack.fx.org.ulid(), guardrail)
+            .await
+            .unwrap();
+        GuardrailFixture::set_stream_policy(w.rig.pg(), guardrail, "buffer_until_moderated")
+            .await
+            .unwrap();
+        publish_all(&mut w.rig).await;
+        wire(&w.rig, registry, Arc::new(NoModelCalls));
+        w.rig.stub_responses.script(responses::stream_of(
+            &format!("the key is {SECRET} ok"),
+            &w.rig.stub_responses.usage,
+        ));
+        let mut body = responses::streamed(
+            responses::create(
+                &w.rig,
+                json!({"model": responses::MODEL, "input": "hi", "stream": true}),
+            )
+            .await
+            .unwrap(),
+        );
+        let created = responses::next_frame(&mut body).await.unwrap();
+        let id = responses::id_of_event(&created);
+        let mut sent = vec![created];
+        while let Some(frame) = responses::next_frame(&mut body).await {
+            sent.push(frame);
+        }
+        assert!(
+            sent.iter().all(|frame| !frame.contains(SECRET)),
+            "the client never sees the secret: {sent:?}"
+        );
+        let delivered = sent
+            .iter()
+            .find(|frame| frame.contains("event: response.output_item.done"))
+            .map(|frame| responses::data_of(frame)["item"].clone())
+            .expect("the finished item reaches the client");
+        let stored = responses::row(&w.rig, &id)
+            .await
+            .expect("the response is stored");
+        let items = responses::items(&w.rig, &stored, true).await;
+        assert_eq!(
+            items,
+            vec![delivered],
+            "the store holds what the client was sent"
+        );
+        let envelope = responses::envelope(&w.rig, &stored).await.to_string();
+        assert!(
+            !envelope.contains(SECRET) && !items[0].to_string().contains(SECRET),
+            "no stored form of the response carries the masked secret"
+        );
+        w.rig.close().await;
+    })
+    .await;
 }

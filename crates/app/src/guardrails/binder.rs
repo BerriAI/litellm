@@ -4,19 +4,23 @@
 //! after `pre_call`, re-authorizes the target and recomputes the bound, and
 //! [`BoundGuardrails::pin`] records a sticky session's target for the requests that follow.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::controls::RequestControls;
 use litellm_domain::guardrails::Mode;
+use litellm_domain::guardrails::block::{GuardrailBlocked, GuardrailRef};
 use litellm_domain::guardrails::driver_kind::DriverKind;
-use litellm_domain::guardrails::failure::{FailurePolicy, OnFail};
+use litellm_domain::guardrails::failure::{
+    DriverFailure, FailurePolicy, GuardrailUnavailable, OnFail,
+};
 use litellm_domain::guardrails::input::{RequestFacts, ScanScope, is_credential_name};
 use litellm_domain::guardrails::mounts::{
     FrozenGuardrailSet, MountSource, ResolveOptions, TeamGuardrailFlags,
 };
+use litellm_domain::guardrails::stream::StreamPolicy;
 use litellm_domain::ids::{GuardrailId, ModelGroupId, OrgId, RequestId};
 use litellm_domain::integrations::IntegrationScope;
 use litellm_ports::config::{GuardrailConfigRow, ModelGroupRow};
@@ -34,8 +38,13 @@ use super::resolver::{
     ResolvedGuardrails,
 };
 use super::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
+use super::stream::{
+    AbortCause, StageSpec, StreamAbort, StreamGuard, StreamGuardConfig, StreamLimits,
+};
 use crate::auth::Principal;
+use crate::error::AppError;
 use crate::plugins::{PluginBinding, PluginMode};
+use tokio_util::sync::CancellationToken;
 
 /// What the inference pipeline knows of the caller that a guardrail may be given, once the
 /// instance declares the class and the organization consented to it ([`Disclosure`]).
@@ -80,6 +89,8 @@ struct Bound {
     /// Set when the guardrail costs money: its `pre_call` check is an attached operation run
     /// after admission, its `during_call` and `post_call` checks settle as attached operations.
     metering: Option<Metering>,
+    /// How the guardrail checks the response of a stream; `None` when it does not.
+    stream: Option<StreamPolicy>,
 }
 
 /// A guardrail that costs money, with how it is metered.
@@ -94,6 +105,16 @@ pub struct BoundGuardrails {
     plugins: Vec<Bound>,
     pinned: Option<ModelGroupId>,
     session: Option<SessionPin>,
+    stream: Mutex<Option<StreamGuard>>,
+}
+
+fn closed() -> AppError {
+    AppError::GuardrailUnavailable {
+        cause: GuardrailUnavailable {
+            cause: DriverFailure::ForcedClosed,
+        },
+        retry_after: None,
+    }
 }
 
 impl BoundGuardrails {
@@ -104,6 +125,45 @@ impl BoundGuardrails {
             plugins: Vec::new(),
             pinned: None,
             session: None,
+            stream: Mutex::new(None),
+        }
+    }
+
+    /// The guard that checks the response of the stream, handed out once to the call that serves
+    /// it.
+    pub fn take_stream_guard(&self) -> Option<StreamGuard> {
+        self.stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// The error a stream the guard stopped ends with. A stop no guardrail's check caused, or one
+    /// caused by a guardrail this request is not bound to, fails closed.
+    pub fn stream_abort_error(&self, abort: StreamAbort) -> AppError {
+        let StreamAbort {
+            cause, guardrail, ..
+        } = abort;
+        match (cause, guardrail) {
+            (AbortCause::Unavailable(refusal), _) => AppError::GuardrailUnavailable {
+                cause: refusal.error,
+                retry_after: refusal.retry_after,
+            },
+            (AbortCause::Blocked(blocked), Some(id)) => self
+                .plugins
+                .iter()
+                .find(|bound| bound.plugin.guardrail() == id)
+                .map_or_else(closed, |bound| {
+                    AppError::GuardrailBlocked(Box::new(GuardrailBlocked::new(
+                        GuardrailRef {
+                            id,
+                            name: bound.plugin.name().to_owned(),
+                            mode: Mode::PostCall,
+                        },
+                        *blocked,
+                    )))
+                }),
+            (AbortCause::Blocked(_), None) => closed(),
         }
     }
 
@@ -209,6 +269,7 @@ pub struct SnapshotGuardrailBinder {
     pins: Arc<dyn RoutePins>,
     pin_ttl: Duration,
     models: Arc<dyn RequestModelsFactory>,
+    stream_limits: StreamLimits,
 }
 
 impl SnapshotGuardrailBinder {
@@ -218,6 +279,7 @@ impl SnapshotGuardrailBinder {
         pins: Arc<dyn RoutePins>,
         pin_ttl: Duration,
         models: Arc<dyn RequestModelsFactory>,
+        stream_limits: StreamLimits,
     ) -> SnapshotGuardrailBinder {
         SnapshotGuardrailBinder {
             resolver,
@@ -225,6 +287,7 @@ impl SnapshotGuardrailBinder {
             pins,
             pin_ttl,
             models,
+            stream_limits,
         }
     }
 
@@ -338,6 +401,18 @@ fn facts_of(
     }
 }
 
+fn stream_policy_of(
+    row: &GuardrailConfigRow,
+    params: &Value,
+) -> Result<StreamPolicy, GuardrailBindError> {
+    match StreamPolicy::from_config(row.stream_policy.as_deref(), params) {
+        Ok(StreamPolicy::Reversible { .. }) | Err(_) => {
+            Err(GuardrailBindError::InvalidInstance { guardrail: row.id })
+        }
+        Ok(policy) => Ok(policy),
+    }
+}
+
 fn sticky_of(params: &Value) -> bool {
     params
         .get("sticky_session_routing")
@@ -396,6 +471,9 @@ impl SnapshotGuardrailBinder {
             .ok_or(GuardrailBindError::InvalidInstance { guardrail: id })?;
         let params = params_of(row, resolved.overrides.get(&id));
         let sticky = sticky_of(&params);
+        let stream = (ctx.stream && modes.contains(&Mode::PostCall))
+            .then(|| stream_policy_of(row, &params))
+            .transpose()?;
         let in_spend = params.get("in_spend").and_then(Value::as_bool);
         let open = resolved.disclosure.get(&id).copied().unwrap_or_default();
         let facts = facts_of(ctx.principal, (ctx.caller, &ctx.controls.tags), open);
@@ -420,10 +498,54 @@ impl SnapshotGuardrailBinder {
             },
         )?;
         Ok(Some(Bound {
+            stream: stream.filter(|_| plugin.checks_stream()),
             plugin: Arc::new(plugin),
             sticky,
             metering,
         }))
+    }
+
+    fn stream_guard(
+        &self,
+        ctx: &BindCtx<'_>,
+        plugins: &[Bound],
+    ) -> Result<Option<StreamGuard>, GuardrailBindError> {
+        let checked: Vec<(&Bound, StreamPolicy)> = plugins
+            .iter()
+            .filter_map(|bound| bound.stream.map(|policy| (bound, policy)))
+            .collect();
+        if checked.is_empty() {
+            return Ok(None);
+        }
+        let instances: BTreeMap<GuardrailId, GuardrailInstance> = checked
+            .iter()
+            .filter_map(|(bound, _)| {
+                bound
+                    .plugin
+                    .instance()
+                    .map(|instance| (bound.plugin.guardrail(), instance.clone()))
+            })
+            .collect();
+        let stages = checked
+            .iter()
+            .map(|(bound, policy)| StageSpec::Checked {
+                set: bound.plugin.set().clone(),
+                policy: *policy,
+                requires_full_response: false,
+                full_buffer_limit: None,
+            })
+            .collect();
+        StreamGuard::new(StreamGuardConfig {
+            protocol: ctx.protocol,
+            runner: Arc::clone(&self.runner),
+            instances: Arc::new(instances),
+            stages,
+            model: ctx.group.id,
+            limits: self.stream_limits,
+            upstream: CancellationToken::new(),
+        })
+        .map(Some)
+        .map_err(GuardrailBindError::from)
     }
 }
 
@@ -463,7 +585,9 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
                 ttl: self.pin_ttl,
             });
             let pinned = self.pinned(session.as_ref()).await;
+            let stream = Mutex::new(self.stream_guard(ctx, &plugins)?);
             Ok(BoundGuardrails {
+                stream,
                 bindings: plugins
                     .iter()
                     .map(|bound| bound.plugin.binding(PluginMode::Blocking))

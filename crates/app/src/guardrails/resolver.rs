@@ -23,6 +23,7 @@ use litellm_ports::guardrail::{PolicyAttachment, PolicySource, ResolveCtx};
 use serde_json::{Map, Value};
 
 use crate::config::{Snapshot, SnapshotHandle};
+use crate::guardrails::stream::StreamGuardError;
 use crate::guardrails::view::GuardrailProtocolUnsupported;
 use crate::license::{RuntimeDecision, RuntimeGate};
 
@@ -51,6 +52,8 @@ pub enum GuardrailBindError {
     InvalidInstance { guardrail: GuardrailId },
     #[error(transparent)]
     ProtocolUnsupported(#[from] GuardrailProtocolUnsupported),
+    #[error(transparent)]
+    StreamUnsupported(#[from] StreamGuardError),
 }
 
 impl GuardrailBindError {
@@ -64,6 +67,7 @@ impl GuardrailBindError {
             GuardrailBindError::UnknownDriver { .. }
             | GuardrailBindError::InvalidInstance { .. } => 503,
             GuardrailBindError::ProtocolUnsupported(_) => GuardrailProtocolUnsupported::STATUS,
+            GuardrailBindError::StreamUnsupported(_) => StreamGuardError::STATUS,
         }
     }
 
@@ -77,6 +81,7 @@ impl GuardrailBindError {
             GuardrailBindError::UnknownDriver { .. }
             | GuardrailBindError::InvalidInstance { .. } => "guardrail_unavailable",
             GuardrailBindError::ProtocolUnsupported(_) => GuardrailProtocolUnsupported::CODE,
+            GuardrailBindError::StreamUnsupported(_) => "guardrail_stream_unsupported",
         }
     }
 }

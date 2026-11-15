@@ -104,6 +104,9 @@ impl StreamGuardError {
 pub struct StreamAbort {
     pub cause: AbortCause,
     pub emitted: bool,
+    /// The guardrail whose check stopped the stream; `None` when the stream itself could not be
+    /// carried or scanned.
+    pub guardrail: Option<GuardrailId>,
 }
 
 struct Lane {
@@ -356,10 +359,20 @@ impl StreamGuard {
         self.results.all()
     }
 
-    /// What the checks so far cost, whether the stream finished or a guardrail or the client
-    /// stopped it: the units of every check that ended, for the settlement of a streamed check.
-    pub fn settlement(&self) -> PluginSettlement {
-        settlement_of(&self.results.all())
+    /// What the checks of each guardrail cost so far, whether the stream finished or a guardrail
+    /// or the client stopped it: the units of every check that ended, for the settlement of a
+    /// streamed check. A guardrail that was never checked has no entry.
+    pub fn settlements(&self) -> Vec<(GuardrailId, PluginSettlement)> {
+        self.results
+            .all()
+            .iter()
+            .map(|result| {
+                (
+                    result.guardrail,
+                    settlement_of(std::slice::from_ref(result)),
+                )
+            })
+            .collect()
     }
 
     /// The frames that may be sent for one chunk, none while text or a tool call is held.
@@ -396,9 +409,14 @@ impl StreamGuard {
                 self.ended = true;
                 self.upstream.cancel();
                 tracing::warn!(emitted = self.emitted, "a guardrail stopped the stream");
+                let guardrail = match &cause {
+                    AbortCause::Unavailable(refusal) => Some(refusal.guardrail),
+                    AbortCause::Blocked(_) => self.results.stopper(),
+                };
                 Err(StreamAbort {
                     cause,
                     emitted: self.emitted,
+                    guardrail,
                 })
             }
         }
