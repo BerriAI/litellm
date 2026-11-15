@@ -228,16 +228,26 @@ CREATE TABLE subscription_accounts (
 );
 CREATE UNIQUE INDEX subscription_accounts_owner_name_live ON subscription_accounts (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX subscription_accounts_owner_account_live ON subscription_accounts (owner_org, provider, account_id) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE router_profiles (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  kind text NOT NULL CHECK (kind IN ('semantic','complexity','adaptive','quality')), config jsonb NOT NULL,
+  default_target text, tags text[] NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX router_profiles_owner_name_live ON router_profiles (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 CREATE TABLE model_groups (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL,
   aliases text[] NOT NULL DEFAULT '{}', admission jsonb NOT NULL DEFAULT '{}',   -- D14：domain GroupAdmission
   -- P3 D26、D27：通配 group（§8.4.2.2）；三个 jsonb 只经 domain RoutingPolicy、CachePolicy、WildcardPolicy 读写
-  kind text NOT NULL DEFAULT 'exact' CHECK (kind IN ('exact','wildcard')),
+  kind text NOT NULL DEFAULT 'exact' CHECK (kind IN ('exact','wildcard','smart_router')),
+  router_profile_id uuid REFERENCES router_profiles (id),   -- P9（§8.24.1）
   routing_policy jsonb NOT NULL DEFAULT '{}', cache_policy jsonb NOT NULL DEFAULT '{}', wildcard jsonb,
   public boolean NOT NULL DEFAULT false, routing_preferences jsonb,   -- P9（§8.23.17、§8.24.5）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
-  CHECK ((kind = 'wildcard') = (wildcard IS NOT NULL))
+  CHECK ((kind = 'wildcard') = (wildcard IS NOT NULL)),
+  CHECK ((kind = 'smart_router') = (router_profile_id IS NOT NULL))
 );
 -- 软删除（R4）：名称只在未删除的行中唯一
 CREATE UNIQUE INDEX model_groups_owner_name ON model_groups (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
@@ -292,6 +302,105 @@ CREATE TABLE harness_sessions (
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id)
 );
 CREATE INDEX harness_sessions_team ON harness_sessions (team_id, status);
+-- P9 智能路由、provider 预算路由与影子评估（§8.24）
+CREATE TABLE router_profile_embeddings (
+  profile_id uuid NOT NULL REFERENCES router_profiles (id), version bigint NOT NULL CHECK (version >= 1),
+  utterance_idx integer NOT NULL CHECK (utterance_idx >= 0), route_name text NOT NULL, vector real[] NOT NULL CHECK (cardinality(vector) > 0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (profile_id, version, utterance_idx)
+);
+CREATE TABLE adaptive_router_cells (
+  router_profile_id uuid NOT NULL REFERENCES router_profiles (id), request_type text NOT NULL CHECK (request_type IN
+    ('code_generation','code_understanding','technical_design','analytical_reasoning','writing','factual_lookup','general')),
+  model_group_id uuid NOT NULL REFERENCES model_groups (id),
+  alpha_delta double precision NOT NULL DEFAULT 0, beta_delta double precision NOT NULL DEFAULT 0,
+  total_samples bigint NOT NULL DEFAULT 0 CHECK (total_samples >= 0), updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (router_profile_id, request_type, model_group_id)
+);
+CREATE TABLE adaptive_router_sessions (
+  router_profile_id uuid NOT NULL REFERENCES router_profiles (id), org_id uuid NOT NULL REFERENCES organizations (id),
+  session_hash text NOT NULL CHECK (char_length(session_hash) <= 256), model_group_id uuid NOT NULL REFERENCES model_groups (id),
+  classified_type text NOT NULL,
+  misalignment_count integer NOT NULL DEFAULT 0, stagnation_count integer NOT NULL DEFAULT 0, disengagement_count integer NOT NULL DEFAULT 0,
+  satisfaction_count integer NOT NULL DEFAULT 0, failure_count integer NOT NULL DEFAULT 0, loop_count integer NOT NULL DEFAULT 0,
+  exhaustion_count integer NOT NULL DEFAULT 0, turn_count integer NOT NULL DEFAULT 0, last_processed_turn integer NOT NULL DEFAULT -1,
+  clean_credit_awarded boolean NOT NULL DEFAULT false, terminal_status integer, last_activity_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (router_profile_id, org_id, session_hash, model_group_id)
+);
+CREATE INDEX adaptive_router_sessions_activity ON adaptive_router_sessions (last_activity_at);
+CREATE TABLE smart_router_session_rollups (
+  router_group_id uuid NOT NULL REFERENCES model_groups (id), principal_kind text NOT NULL CHECK (principal_kind IN ('api_key','user')),
+  principal_id uuid NOT NULL, session_hash text NOT NULL CHECK (char_length(session_hash) <= 256),
+  org_id uuid NOT NULL REFERENCES organizations (id), router_type text NOT NULL,
+  first_turn_at timestamptz NOT NULL, last_turn_at timestamptz NOT NULL, last_group text NOT NULL, models jsonb NOT NULL DEFAULT '{}',
+  turns integer NOT NULL DEFAULT 0, unordered_turns integer NOT NULL DEFAULT 0, covered_turns integer NOT NULL DEFAULT 0,
+  cache_hits integer NOT NULL DEFAULT 0, same_turns integer NOT NULL DEFAULT 0, same_hits integer NOT NULL DEFAULT 0,
+  first_visit_turns integer NOT NULL DEFAULT 0, first_visit_hits integer NOT NULL DEFAULT 0,
+  return_turns integer NOT NULL DEFAULT 0, return_hits integer NOT NULL DEFAULT 0,
+  return_expired_misses integer NOT NULL DEFAULT 0, return_within_ttl_misses integer NOT NULL DEFAULT 0,
+  ttl_5m_turns integer NOT NULL DEFAULT 0, ttl_1h_turns integer NOT NULL DEFAULT 0, total_tokens bigint NOT NULL DEFAULT 0,
+  cost numeric NOT NULL DEFAULT 0, saved_cost numeric NOT NULL DEFAULT 0,
+  estimated_turns integer NOT NULL DEFAULT 0, estimated_actual_cost numeric NOT NULL DEFAULT 0, estimated_saved_cost numeric NOT NULL DEFAULT 0,
+  estimated_baseline_models jsonb NOT NULL DEFAULT '{}', classifier_cost numeric NOT NULL DEFAULT 0,
+  classifier_cost_recorded_turns integer NOT NULL DEFAULT 0, tier_turns jsonb NOT NULL DEFAULT '{}', baseline_models jsonb NOT NULL DEFAULT '{}',
+  PRIMARY KEY (router_group_id, principal_kind, principal_id, session_hash)
+);
+CREATE INDEX smart_router_session_rollups_last_turn ON smart_router_session_rollups (last_turn_at);
+CREATE TABLE smart_router_daily_rollups (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, day date NOT NULL, principal_id uuid NOT NULL, user_id uuid,
+  router_group_id uuid NOT NULL REFERENCES model_groups (id), org_id uuid NOT NULL REFERENCES organizations (id), router_type text NOT NULL,
+  turns integer NOT NULL DEFAULT 0, total_tokens bigint NOT NULL DEFAULT 0, token_recorded_turns integer NOT NULL DEFAULT 0,
+  cost numeric NOT NULL DEFAULT 0, saved_cost numeric NOT NULL DEFAULT 0,
+  estimated_turns integer NOT NULL DEFAULT 0, estimated_actual_cost numeric NOT NULL DEFAULT 0, estimated_saved_cost numeric NOT NULL DEFAULT 0,
+  classifier_cost numeric NOT NULL DEFAULT 0, classifier_cost_recorded_turns integer NOT NULL DEFAULT 0,
+  UNIQUE NULLS NOT DISTINCT (day, principal_id, user_id, router_group_id)
+);
+CREATE TABLE autorouter_baseline_comparisons (
+  scope text PRIMARY KEY, team_id uuid NOT NULL REFERENCES teams (id), key_id uuid, session_hash text NOT NULL CHECK (char_length(session_hash) <= 256),
+  router_group_id uuid NOT NULL REFERENCES model_groups (id), initial_equivalent boolean NOT NULL,
+  revision bigint NOT NULL DEFAULT 0, published_revision bigint NOT NULL DEFAULT 0, history text, attempted_at timestamptz,
+  retired boolean NOT NULL DEFAULT false, updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX autorouter_baseline_comparisons_updated ON autorouter_baseline_comparisons (updated_at);
+CREATE TABLE autorouter_baseline_observations (
+  request_id uuid PRIMARY KEY, scope text NOT NULL, team_id uuid NOT NULL REFERENCES teams (id), started_at timestamptz NOT NULL,
+  revision bigint NOT NULL, data text NOT NULL, publication text, conflicted boolean NOT NULL DEFAULT false
+);
+CREATE INDEX autorouter_baseline_observations_order ON autorouter_baseline_observations (scope, started_at, request_id);
+CREATE TABLE shadow_eval_jobs (
+  id uuid PRIMARY KEY, group_id uuid NOT NULL, owner_org uuid REFERENCES organizations (id),
+  target_type text NOT NULL CHECK (target_type IN ('key','team','user')), target_id uuid NOT NULL,
+  router_group_ids uuid[] NOT NULL CHECK (cardinality(router_group_ids) BETWEEN 1 AND 4), models text[] NOT NULL DEFAULT '{}',
+  direction text NOT NULL CHECK (direction IN ('forward','reverse')), baseline_model text, judge_model text NOT NULL,
+  shadow_percentage numeric NOT NULL CHECK (shadow_percentage >= 0.1 AND shadow_percentage <= 100),
+  max_turns integer NOT NULL DEFAULT 10000 CHECK (max_turns > 0), max_budget numeric CHECK (max_budget > 0),
+  created_at timestamptz NOT NULL DEFAULT now(), created_by_user_id uuid REFERENCES users (id), ends_at timestamptz NOT NULL,
+  stopped_at timestamptz, stopped_by_user_id uuid REFERENCES users (id),
+  CHECK ((direction = 'reverse') = (baseline_model IS NOT NULL))
+);
+CREATE UNIQUE INDEX shadow_eval_jobs_one_active_leg ON shadow_eval_jobs (target_type, target_id, direction) WHERE stopped_at IS NULL;
+CREATE INDEX shadow_eval_jobs_group ON shadow_eval_jobs (group_id);
+CREATE TABLE shadow_eval_attempts (
+  id uuid PRIMARY KEY, job_id uuid NOT NULL REFERENCES shadow_eval_jobs (id), request_id uuid NOT NULL,
+  outcome text NOT NULL CHECK (outcome IN ('real','shadow','tie','error')), router_group_id uuid REFERENCES model_groups (id),
+  tier text, real_model text, shadow_model text, confidence double precision CHECK (confidence >= 0 AND confidence <= 1),
+  judge_cost numeric NOT NULL DEFAULT 0, shadow_cost numeric NOT NULL DEFAULT 0, real_cost numeric,
+  real_classifier_cost numeric NOT NULL DEFAULT 0, shadow_classifier_cost numeric NOT NULL DEFAULT 0,
+  real_cache_hit boolean NOT NULL DEFAULT false, error text, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX shadow_eval_attempts_job ON shadow_eval_attempts (job_id);
+CREATE TABLE shadow_eval_funnel (
+  job_id uuid PRIMARY KEY REFERENCES shadow_eval_jobs (id), not_sampled bigint NOT NULL DEFAULT 0 CHECK (not_sampled >= 0),
+  unjudgeable bigint NOT NULL DEFAULT 0 CHECK (unjudgeable >= 0), shed bigint NOT NULL DEFAULT 0 CHECK (shed >= 0),
+  withheld bigint NOT NULL DEFAULT 0 CHECK (withheld >= 0)
+);
+CREATE TABLE provider_budgets (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), provider text NOT NULL CHECK (provider <> ''),
+  budget_limit numeric CHECK (budget_limit > 0), time_period text NOT NULL CHECK (time_period ~ '^[0-9]+(s|m|h|d|mo)$'),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  UNIQUE NULLS NOT DISTINCT (owner_org, provider)
+);
 -- 授权（D19）：P2 只有 model_group 资源列；后续阶段随资源表扩展资源列与 CHECK
 -- MCP 核心表（§8.10.4；P7）：grants 的资源列需要它们，故位于 grants 之前
 CREATE TABLE mcp_stdio_specs (
@@ -688,6 +797,7 @@ CREATE TABLE spend_events (
   mock boolean NOT NULL DEFAULT false, routing_decision jsonb,
   free_units bigint NOT NULL DEFAULT 0 CHECK (free_units >= 0),
   agent_actor_id uuid, agent_target_id uuid, agent_billing_id uuid,   -- P9（§8.23.7）：agent 归因，写入点在 P9 Task 30
+  baseline_cost numeric, saved_spend numeric,   -- P9（§8.24.7）：仅展示，不进预算；NULL = 不估计
   CHECK ((kind = 'spend_adjustment') = (adjusts_event_id IS NOT NULL)),
   PRIMARY KEY (event_at, event_id)
 ) PARTITION BY RANGE (event_at);
