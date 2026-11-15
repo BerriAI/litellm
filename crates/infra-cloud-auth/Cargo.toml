@@ -19,7 +19,7 @@ azure_identity.workspace = true
 http.workspace = true
 bytes.workspace = true
 jiff.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 thiserror.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

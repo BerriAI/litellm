@@ -93,6 +93,7 @@ pub enum Trust {
 #[serde(rename_all = "snake_case")]
 pub enum BaseUrlOverride {
     Deployment,
+    Required,
     #[default]
     Never,
 }
@@ -100,7 +101,8 @@ pub enum BaseUrlOverride {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointSpec {
-    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
     #[serde(default)]
     pub base_url_override: BaseUrlOverride,
     #[serde(default)]
@@ -663,21 +665,60 @@ pub struct Clamp {
     pub when: Option<ClampWhen>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// How a chat request's message content is shaped on the way out. Without a mode the content is
+/// forwarded as sent, less any `cache_control` marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CacheControlMode {
-    #[default]
-    Strip,
-    Preserve,
+pub enum ContentMode {
+    /// A content list of text parts becomes one string, a part of any other type is refused.
+    FlattenText,
+    /// `cache_control` markers are forwarded instead of removed.
+    PreserveCacheControl,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtraKind {
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Object,
+    Array,
+}
+
+/// A parameter the upstream documents that the request types do not name: forwarded as sent when
+/// its value has the declared type and lies within the declared range, refused otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ContentSpec {
-    #[serde(default)]
-    pub list_to_string: bool,
-    #[serde(default)]
-    pub cache_control: CacheControlMode,
+pub struct ExtraParam {
+    #[serde(rename = "type")]
+    pub kind: ExtraKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+}
+
+impl ExtraParam {
+    pub fn admits(&self, value: &serde_json::Value) -> bool {
+        let typed = match self.kind {
+            ExtraKind::String => value.is_string(),
+            ExtraKind::Integer => value.is_i64() || value.is_u64(),
+            ExtraKind::Number => value.is_number(),
+            ExtraKind::Boolean => value.is_boolean(),
+            ExtraKind::Object => value.is_object(),
+            ExtraKind::Array => value.is_array(),
+        };
+        let Some(number) = value.as_f64().filter(|_| typed) else {
+            return typed && self.min.is_none() && self.max.is_none();
+        };
+        self.min.is_none_or(|min| number >= min) && self.max.is_none_or(|max| number <= max)
+    }
+
+    pub fn numeric(&self) -> bool {
+        matches!(self.kind, ExtraKind::Integer | ExtraKind::Number)
+    }
 }
 
 /// Narrows or widens a protocol's support table for matching models.
@@ -710,7 +751,14 @@ pub struct ParamTable {
     #[serde(default)]
     pub fixed: BTreeMap<String, toml::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<ContentSpec>,
+    pub content: Option<ContentMode>,
+    /// Parameters beyond the request type that the upstream documents (not listed in `supported`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, ExtraParam>,
+    /// The values a parameter may take, as the JSON the client sends: `name` for the whole value,
+    /// `name.member` for a member of an object value. Any other value is refused.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allowed_values: BTreeMap<String, Vec<toml::Value>>,
     #[serde(default)]
     pub model_rules: Vec<ParamRule>,
 }
@@ -749,12 +797,30 @@ pub enum UsageSourceSpec {
     Estimated,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadableUsageSpec {
+    #[default]
+    Malformed,
+    Estimated,
+}
+
+impl UnreadableUsageSpec {
+    fn is_default(&self) -> bool {
+        *self == UnreadableUsageSpec::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageSpec {
     pub source: UsageSourceSpec,
     /// A `domain::usage::normalize::UsageMapping` id.
     pub mapping: String,
+    /// What a usage object that cannot be deserialized or normalized settles as: `malformed`
+    /// fails the call, `estimated` bills the admission bound.
+    #[serde(default, skip_serializing_if = "UnreadableUsageSpec::is_default")]
+    pub unreadable: UnreadableUsageSpec,
     #[serde(default)]
     pub extras: Vec<String>,
     #[serde(default)]
@@ -1038,12 +1104,17 @@ pub struct RuleOverlap {
 #[error("the spec does not let a deployment override its base_url")]
 pub struct OverrideRefused;
 
+/// The deployment names no base URL and the spec has none of its own (§7.4.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the deployment must supply a base_url")]
+pub struct BaseUrlMissing;
+
 /// A spec that passed every §7.4.3 rule; only `validate` builds one.
 #[derive(Debug, Clone)]
 pub struct ValidatedSpec {
     pub(crate) spec: ProviderSpec,
     pub(crate) hash: [u8; 32],
-    pub(crate) base_url: Url,
+    pub(crate) base_url: Option<Url>,
     pub(crate) overlaps: Vec<RuleOverlap>,
     pub(crate) endpoint_rules: Vec<(GlobMatcher, ProtocolSet)>,
     /// Aligned with each table's `model_rules`.
@@ -1130,6 +1201,7 @@ impl ValidatedSpec {
             .iter()
             .chain(table.renames.keys())
             .chain(table.fixed.keys())
+            .chain(table.extra.keys())
             .cloned()
             .collect();
         let globs = self
@@ -1203,10 +1275,21 @@ impl ValidatedSpec {
     /// The base URL a deployment's calls use (§7.4.7).
     pub fn base_url<'a>(&'a self, deployment: &'a Url) -> Result<&'a Url, OverrideRefused> {
         match self.spec.endpoint.base_url_override {
-            BaseUrlOverride::Deployment => Ok(deployment),
-            BaseUrlOverride::Never if *deployment == self.base_url => Ok(&self.base_url),
-            BaseUrlOverride::Never => Err(OverrideRefused),
+            BaseUrlOverride::Deployment | BaseUrlOverride::Required => Ok(deployment),
+            BaseUrlOverride::Never => match &self.base_url {
+                Some(pinned) if pinned == deployment => Ok(pinned),
+                _ => Err(OverrideRefused),
+            },
         }
+    }
+
+    /// The base URL a new deployment gets: the one it supplies, else the spec's own. A spec that
+    /// requires the deployment to supply one has no own, so a deployment without it is refused.
+    pub fn deployment_base_url(&self, supplied: Option<&Url>) -> Result<Url, BaseUrlMissing> {
+        supplied
+            .or(self.base_url.as_ref())
+            .cloned()
+            .ok_or(BaseUrlMissing)
     }
 
     /// The adapter capabilities of one deployment (§7.2). `params` is the matrix of the
@@ -1280,6 +1363,10 @@ pub enum SpecError {
     InvalidUrl(String),
     #[error("base_url must be https")]
     InsecureBaseUrl,
+    #[error("endpoint.base_url is required unless base_url_override is `required`")]
+    MissingBaseUrl,
+    #[error("a spec whose base_url_override is `required` cannot pin an endpoint.base_url")]
+    RequiredBaseUrlPinned,
     #[error("allow_private_network is only for built-in local providers")]
     PrivateNetworkNotAllowed,
     #[error("`{0}` has a placeholder other than `{{key}}` in auth.format")]
@@ -1308,8 +1395,43 @@ pub enum SpecError {
     },
     #[error("params.{0} is set but the protocol is not declared")]
     ParamsWithoutProtocol(SpecProtocol),
-    #[error("params.{0}.content is not applied by the adapter")]
+    #[error("params.{0}.content is only applied to chat")]
     ContentUnsupported(SpecProtocol),
+    #[error("{protocol} extra parameter `{name}` is not a plain lowercase name")]
+    InvalidExtraParamName {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} extra parameter `{name}` is a field the request type already names")]
+    ExtraParamShadowsField {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} extra parameter `{name}` has a range that does not fit its type")]
+    InvalidExtraParamRange {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} allowed_values key `{name}` is not a parameter or a parameter.member path")]
+    InvalidAllowedValuesKey {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} allowed_values `{name}` restricts a parameter the table does not support")]
+    AllowedValuesNotSupported {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} allowed_values `{name}` lists no value")]
+    AllowedValuesEmpty {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} allowed_values `{name}` lists a value the parameter cannot take")]
+    InvalidAllowedValue {
+        protocol: SpecProtocol,
+        name: String,
+    },
     #[error("{protocol} rename target `{name}` collides with another parameter")]
     RenameConflict {
         protocol: SpecProtocol,

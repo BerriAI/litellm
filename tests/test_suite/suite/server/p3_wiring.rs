@@ -616,11 +616,22 @@ async fn inference_request_is_served_through_the_real_serve_path() {
         .into_iter()
         .find(|line| line["message"] == "pipeline_services_ready")
         .expect("pipeline_services_ready");
+    let config_only = litellm_infra_providers_compat::BUILTIN_SPECS
+        .iter()
+        .filter(|(_, text)| {
+            litellm_infra_providers_compat::spec::ProviderSpec::from_toml(text)
+                .unwrap()
+                .family
+                == litellm_infra_providers_compat::spec::Family::CompatConfig
+        })
+        .count();
     assert_eq!(ready["fields"]["call_resolver"], true);
     assert_eq!(ready["fields"]["capability_source"], true);
     assert_eq!(
         ready["fields"]["providers"],
-        litellm_infra_providers_compat::quirks::builtin_registry().len() + NATIVE_PROVIDERS.len(),
+        litellm_infra_providers_compat::quirks::builtin_registry().len()
+            + config_only
+            + NATIVE_PROVIDERS.len(),
         "the compat specs and the native adapters"
     );
 }

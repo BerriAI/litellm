@@ -185,7 +185,53 @@ pub struct GdchServiceAccountPayload {
 pub struct WorkloadIdentityPayload {
     pub provider: WorkloadProvider,
     pub audience: String,
-    pub token_file: Option<String>,
+    pub token_file: String,
+    pub federation_rule_id: Option<String>,
+    pub organization_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub identity_provider_id: Option<String>,
+    pub service_account_id: Option<String>,
+}
+
+impl WorkloadIdentityPayload {
+    fn validate(&self) -> Result<(), CredentialError> {
+        type Field<'a> = (&'static str, &'a Option<String>);
+        let invalid = |field, reason| CredentialError::InvalidWorkloadIdentity { field, reason };
+        if !std::path::Path::new(&self.token_file).is_absolute() {
+            return Err(invalid("token_file", "must be an absolute path"));
+        }
+        let (required, foreign): (Vec<Field>, Vec<Field>) = match self.provider {
+            WorkloadProvider::Anthropic => (
+                vec![
+                    ("federation_rule_id", &self.federation_rule_id),
+                    ("organization_id", &self.organization_id),
+                    ("service_account_id", &self.service_account_id),
+                ],
+                vec![("identity_provider_id", &self.identity_provider_id)],
+            ),
+            WorkloadProvider::Openai => (
+                vec![
+                    ("identity_provider_id", &self.identity_provider_id),
+                    ("service_account_id", &self.service_account_id),
+                ],
+                vec![
+                    ("federation_rule_id", &self.federation_rule_id),
+                    ("organization_id", &self.organization_id),
+                    ("workspace_id", &self.workspace_id),
+                ],
+            ),
+        };
+        if let Some((field, _)) = required
+            .iter()
+            .find(|(_, v)| v.as_ref().is_none_or(|v| v.trim().is_empty()))
+        {
+            return Err(invalid(field, "is required for this provider"));
+        }
+        if let Some((field, _)) = foreign.iter().find(|(_, v)| v.is_some()) {
+            return Err(invalid(field, "does not apply to this provider"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -273,6 +319,15 @@ pub enum CredentialError {
     InternalAddress { field: &'static str },
     #[error("invalid SAML SP keypair: {reason}")]
     InvalidKeypair { reason: &'static str },
+    #[error(
+        "a gdch service account file with `ca_cert_path` is not supported, only public CAs are trusted"
+    )]
+    GdchCustomCa,
+    #[error("invalid workload identity: `{field}` {reason}")]
+    InvalidWorkloadIdentity {
+        field: &'static str,
+        reason: &'static str,
+    },
     #[error("owner_user requires an organization scope")]
     OwnerUserRequiresOrg,
     #[error("an integration credential needs at least one allowed origin")]
@@ -329,6 +384,10 @@ pub fn validate_allowed_origins(
     } else {
         Err(CredentialError::InvalidOrigin)
     }
+} 
+fn declares_ca_cert_path(service_account_json: &str) -> bool {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(service_account_json)
+        .is_ok_and(|file| file.get("ca_cert_path").is_some_and(|path| !path.is_null()))
 }
 
 /// Parses `json` as the payload of `kind` and checks its structure (https URLs, AWS key pair,
@@ -368,9 +427,19 @@ pub fn parse_payload(
         }
         CredentialKind::OciApiKey => CredentialPayload::OciApiKey(from_json(json)?),
         CredentialKind::GdchServiceAccount => {
-            CredentialPayload::GdchServiceAccount(from_json(json)?)
+            let p: GdchServiceAccountPayload = from_json(json)?;
+            if let SecretField::Inline(file) = &p.service_account_json
+                && declares_ca_cert_path(file.expose())
+            {
+                return Err(CredentialError::GdchCustomCa);
+            }
+            CredentialPayload::GdchServiceAccount(p)
         }
-        CredentialKind::WorkloadIdentity => CredentialPayload::WorkloadIdentity(from_json(json)?),
+        CredentialKind::WorkloadIdentity => {
+            let p: WorkloadIdentityPayload = from_json(json)?;
+            p.validate()?;
+            CredentialPayload::WorkloadIdentity(p)
+        }
         CredentialKind::IntegrationSecret => {
             let p: IntegrationSecretPayload = from_json(json)?;
             if p.values.is_empty() {

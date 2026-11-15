@@ -814,6 +814,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             unsupported: row.params.unsupported_params,
             catalog_max_output,
             created: u64::try_from(svc.clock.now().as_second()).unwrap_or(0),
+            reasoning_requested: E::asks_for_thoughts(request),
         }))
     }
 

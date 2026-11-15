@@ -8,7 +8,6 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::DeploymentParams;
 use litellm_infra_providers_openai::{Flavor, OpenAiFamilies};
 use litellm_ports::passthrough::{FaultKind, UpstreamFault};
@@ -19,6 +18,7 @@ use litellm_ports::provider::{
 use litellm_ports::session::{RealtimeProvider, SessionOpen};
 use litellm_protocol::{audio, images};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
+use litellm_test_suite::spans::EventCapture;
 use litellm_util::secret::SecretValue;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -186,7 +186,9 @@ async fn a_deployment_without_a_version_uses_the_default_one() {
 
 #[tokio::test]
 async fn a_client_api_version_is_used_only_when_the_deployment_lists_it() {
+    let events = EventCapture::install();
     let rig = Rig::azure("img", params(Some("2025-04-01-preview"), &["2024-10-21"])).await;
+    rig.server.queue(one_image());
     rig.server.queue(one_image());
     let view = rig.target.view();
     let span = tracing::Span::none();
@@ -201,18 +203,47 @@ async fn a_client_api_version_is_used_only_when_the_deployment_lists_it() {
         rig.server.requests()[0].query.as_deref(),
         Some("api-version=2024-10-21")
     );
-    let refused = rig
-        .adapter
+    assert!(
+        events
+            .with_message("azure_client_api_version_ignored")
+            .is_empty()
+    );
+    rig.adapter
         .generate(with_client_version(
             call(generate_request(), &view, &rig.creds, &span),
             "2020-01-01",
         ))
         .await
-        .err()
         .unwrap();
-    assert_eq!(refused.class, UpstreamErrorClass::BadRequest);
-    assert!(!refused.sent);
-    assert_eq!(rig.server.requests().len(), 1);
+    assert_eq!(
+        rig.server.requests()[1].query.as_deref(),
+        Some("api-version=2025-04-01-preview")
+    );
+    let traced = events.with_message("azure_client_api_version_ignored");
+    assert_eq!(traced.len(), 1);
+    assert_eq!(traced[0]["requested"], "\"2020-01-01\"");
+}
+
+#[tokio::test]
+async fn an_ignored_client_api_version_is_escaped_and_bounded_in_the_trace() {
+    let events = EventCapture::install();
+    let rig = Rig::azure("img", params(Some("2025-04-01-preview"), &[])).await;
+    rig.server.queue(one_image());
+    rig.server.queue(one_image());
+    let view = rig.target.view();
+    let span = tracing::Span::none();
+    for requested in ["2020\nforged=1".to_owned(), "9".repeat(500)] {
+        rig.adapter
+            .generate(with_client_version(
+                call(generate_request(), &view, &rig.creds, &span),
+                &requested,
+            ))
+            .await
+            .unwrap();
+    }
+    let traced = events.with_message("azure_client_api_version_ignored");
+    assert_eq!(traced[0]["requested"], "\"2020\\nforged=1\"");
+    assert_eq!(traced[1]["requested"], format!("\"{}\"", "9".repeat(64)));
 }
 
 #[tokio::test]

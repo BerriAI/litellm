@@ -8,7 +8,7 @@ use litellm_domain::cost::bound::{
     BoundInputs, BoundUnit, Unboundable, UpperBound, apply_estimate_margin, image_service_unit,
     output_cap, price_upper_bound, token_bound_usage, unit_upper_bound,
 };
-use litellm_domain::cost::catalog::{CatalogEntry, Capabilities as CatalogCapabilities};
+use litellm_domain::cost::catalog::{Capabilities as CatalogCapabilities, CatalogEntry};
 use litellm_domain::cost::price::Prices;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::usage::{ServiceTier, ServiceUnit, Usage};

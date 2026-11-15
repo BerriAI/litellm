@@ -10,11 +10,13 @@ use litellm_domain::ids::{CatalogVersionId, DeploymentId, ModelGroupId};
 use litellm_domain::money::Quantity;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, UnsupportedPolicy};
 use litellm_infra_providers_compat::bound::SpecCostBound;
-use litellm_infra_providers_compat::params::{ParamReport, apply, to_upstream_json};
+use litellm_infra_providers_compat::params::{
+    ContentRefused, ParamReport, apply, apply_content, to_upstream_json,
+};
 use litellm_infra_providers_compat::quirks::{CompatQuirks, QuirkRegistry};
 use litellm_infra_providers_compat::spec::{
-    KnownIds, OverrideRefused, ProviderSpec, RuleOverlap, SpecError, SpecProtocol, ValidatedSpec,
-    spec_hash,
+    BaseUrlMissing, ContentMode, KnownIds, OverrideRefused, ProviderSpec, RuleOverlap, SpecError,
+    SpecProtocol, ValidatedSpec, spec_hash,
 };
 use litellm_infra_providers_compat::validate::{validate, validate_appended};
 use litellm_ports::clock::Clock;
@@ -1461,12 +1463,252 @@ fn function_call_output_files_and_unreadable_content_fail_closed() {
     );
 }
 
+const WITH_CONTENT: (&str, &str) = (
+    "renames = { max_completion_tokens = \"max_tokens\" }",
+    "renames = { max_completion_tokens = \"max_tokens\" }\ncontent = \"flatten_text\"",
+);
+
 #[test]
-fn content_options_are_refused_until_applied() {
-    rejects(
-        &appended("[params.chat.content]\nlist_to_string = true"),
-        SpecError::ContentUnsupported(SpecProtocol::Chat),
+fn only_the_two_content_modes_parse_and_only_on_chat() {
+    assert!(check(&edited(&[WITH_CONTENT])).is_ok());
+    assert!(
+        check(&edited(&[(
+            WITH_CONTENT.0,
+            "renames = { max_completion_tokens = \"max_tokens\" }\ncontent = \"preserve_cache_control\""
+        )]))
+        .is_ok()
     );
+    for refused in ["list_to_string", "strip", ""] {
+        let text = edited(&[(
+            WITH_CONTENT.0,
+            &format!(
+                "renames = {{ max_completion_tokens = \"max_tokens\" }}\ncontent = \"{refused}\""
+            ),
+        )]);
+        assert!(matches!(
+            check(&text).unwrap_err().as_slice(),
+            [SpecError::Parse(_)]
+        ));
+    }
+    rejects(
+        &appended("[protocols.responses]\n[params.responses]\ncontent = \"flatten_text\""),
+        SpecError::ContentUnsupported(SpecProtocol::Responses),
+    );
+}
+
+fn with_extra(declaration: &str) -> ValidatedSpec {
+    valid(&appended(declaration))
+}
+
+fn apply_extra(
+    spec: &ValidatedSpec,
+    body: &str,
+    policy: UnsupportedPolicy,
+) -> Result<ParamReport, UnsupportedParam> {
+    let d = DeploymentParams::default();
+    apply_chat(
+        spec,
+        &mut chat_request(body),
+        &d,
+        &full_matrix(spec, &d),
+        policy,
+    )
+}
+
+#[test]
+fn a_declared_extra_parameter_is_forwarded_as_sent() {
+    let spec = with_extra("[params.chat.extra.diffusing]\ntype = \"boolean\"");
+    let d = DeploymentParams::default();
+    let mut req = chat_request(r#"{"model":"m","messages":[],"diffusing":true}"#);
+    let report = apply_chat(
+        &spec,
+        &mut req,
+        &d,
+        &full_matrix(&spec, &d),
+        UnsupportedPolicy::Reject,
+    )
+    .unwrap();
+    assert!(report.dropped.is_empty());
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_upstream_json(&req, &report).unwrap()).unwrap();
+    assert_eq!(body["diffusing"], true);
+}
+
+#[test]
+fn an_undeclared_extra_parameter_is_still_refused_or_dropped_by_policy() {
+    let spec = with_extra("[params.chat.extra.diffusing]\ntype = \"boolean\"");
+    let body = r#"{"model":"m","messages":[],"diffusing":true,"realtime":true}"#;
+    assert_eq!(
+        apply_extra(&spec, body, UnsupportedPolicy::Reject),
+        Err(UnsupportedParam {
+            name: "realtime".to_owned()
+        })
+    );
+    let report = apply_extra(&spec, body, UnsupportedPolicy::Drop).unwrap();
+    assert_eq!(report.dropped, vec!["realtime".to_owned()]);
+}
+
+#[test]
+fn a_declared_extra_parameter_of_the_wrong_type_or_outside_its_range_is_refused() {
+    let spec = with_extra(
+        "[params.chat.extra.diffusing]\ntype = \"boolean\"\n\n[params.chat.extra.k]\ntype = \"integer\"\nmin = 1\nmax = 10",
+    );
+    let refused = |body: &str| {
+        let outcome = apply_extra(&spec, body, UnsupportedPolicy::Drop);
+        assert!(outcome.is_err(), "{body}");
+    };
+    refused(r#"{"model":"m","messages":[],"diffusing":"yes"}"#);
+    refused(r#"{"model":"m","messages":[],"k":0}"#);
+    refused(r#"{"model":"m","messages":[],"k":11}"#);
+    refused(r#"{"model":"m","messages":[],"k":5.5}"#);
+    refused(r#"{"model":"m","messages":[],"k":"5"}"#);
+    for k in [1, 5, 10] {
+        let body = format!(r#"{{"model":"m","messages":[],"k":{k}}}"#);
+        assert!(
+            apply_extra(&spec, &body, UnsupportedPolicy::Reject).is_ok(),
+            "{k}"
+        );
+    }
+}
+
+#[test]
+fn a_deployment_can_remove_a_declared_extra_parameter() {
+    let spec = with_extra("[params.chat.extra.diffusing]\ntype = \"boolean\"");
+    let narrowed = DeploymentParams {
+        params_remove: BTreeSet::from(["diffusing".to_owned()]),
+        ..DeploymentParams::default()
+    };
+    let mut req = chat_request(r#"{"model":"m","messages":[],"diffusing":true}"#);
+    let report = apply_chat(
+        &spec,
+        &mut req,
+        &narrowed,
+        &full_matrix(&spec, &narrowed),
+        UnsupportedPolicy::Drop,
+    )
+    .unwrap();
+    assert_eq!(report.dropped, vec!["diffusing".to_owned()]);
+    assert!(req.extra.is_empty());
+}
+
+#[test]
+fn extra_parameter_declarations_are_validated() {
+    let name = |name: &str| SpecError::InvalidExtraParamName {
+        protocol: SpecProtocol::Chat,
+        name: name.to_owned(),
+    };
+    let range = |name: &str| SpecError::InvalidExtraParamRange {
+        protocol: SpecProtocol::Chat,
+        name: name.to_owned(),
+    };
+    rejects(
+        &appended("[params.chat.extra.temperature]\ntype = \"number\""),
+        SpecError::ExtraParamShadowsField {
+            protocol: SpecProtocol::Chat,
+            name: "temperature".to_owned(),
+        },
+    );
+    rejects(
+        &appended("[params.chat.extra.model]\ntype = \"string\""),
+        SpecError::ExtraParamShadowsField {
+            protocol: SpecProtocol::Chat,
+            name: "model".to_owned(),
+        },
+    );
+    rejects(
+        &appended("[params.chat.extra.Bad-Name]\ntype = \"string\""),
+        name("Bad-Name"),
+    );
+    rejects(
+        &appended("[params.chat.extra.\"\"]\ntype = \"string\""),
+        name(""),
+    );
+    rejects(
+        &appended("[params.chat.extra.label]\ntype = \"string\"\nmax = 3"),
+        range("label"),
+    );
+    rejects(
+        &appended("[params.chat.extra.k]\ntype = \"integer\"\nmin = 5\nmax = 1"),
+        range("k"),
+    );
+    rejects(
+        &appended("[params.chat.extra.k]\ntype = \"integer\"\nmin = 0.5"),
+        range("k"),
+    );
+    rejects(
+        &edited(&[(
+            "supported = [\"temperature\"",
+            "supported = [\"diffusing\", \"temperature\"",
+        )]),
+        SpecError::UnknownParam {
+            protocol: SpecProtocol::Chat,
+            name: "diffusing".to_owned(),
+        },
+    );
+    assert!(
+        check(&appended(
+            "[params.chat.extra.w]\ntype = \"number\"\nmin = 0.5\nmax = 2"
+        ))
+        .is_ok()
+    );
+}
+
+fn shaped(body: &str, mode: Option<ContentMode>) -> Result<serde_json::Value, ContentRefused> {
+    let mut req = chat_request(body);
+    apply_content(&mut req, mode)?;
+    Ok(serde_json::to_value(&req).unwrap())
+}
+
+const TWO_TEXT_PARTS: &str = r#"{"model":"m","messages":[{"role":"user","content":[
+    {"type":"text","text":"ab","cache_control":{"type":"ephemeral"}},{"type":"text","text":"cd"}]}]}"#;
+
+#[test]
+fn flatten_text_joins_text_parts_and_refuses_other_parts() {
+    let out = shaped(TWO_TEXT_PARTS, Some(ContentMode::FlattenText)).unwrap();
+    assert_eq!(out["messages"][0]["content"], "abcd");
+    let plain = r#"{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null}]}"#;
+    let out = shaped(plain, Some(ContentMode::FlattenText)).unwrap();
+    assert_eq!(out["messages"][0]["content"], "hi");
+    assert!(out["messages"][1]["content"].is_null());
+    let image = r#"{"model":"m","messages":[{"role":"user","content":[
+        {"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"https://x.test/a.png"}}]}]}"#;
+    assert_eq!(
+        shaped(image, Some(ContentMode::FlattenText)),
+        Err(ContentRefused)
+    );
+    let untyped = r#"{"model":"m","messages":[{"role":"user","content":[{"text":"a"}]}]}"#;
+    assert_eq!(
+        shaped(untyped, Some(ContentMode::FlattenText)),
+        Err(ContentRefused)
+    );
+}
+
+const MARKED: &str = r#"{"model":"m","messages":[
+    {"role":"system","content":"s","cache_control":{"type":"ephemeral"}},
+    {"role":"user","content":[{"type":"text","text":"ab","cache_control":{"type":"ephemeral"}}]}]}"#;
+
+#[test]
+fn cache_control_is_removed_unless_the_mode_preserves_it() {
+    for mode in [None, Some(ContentMode::FlattenText)] {
+        let out = shaped(MARKED, mode).unwrap();
+        assert!(
+            out["messages"][0].get("cache_control").is_none(),
+            "{mode:?}"
+        );
+        let part = &out["messages"][1]["content"];
+        assert!(
+            part.is_string() || part[0].get("cache_control").is_none(),
+            "{mode:?}"
+        );
+    }
+    let kept = shaped(MARKED, Some(ContentMode::PreserveCacheControl)).unwrap();
+    assert_eq!(kept["messages"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(
+        kept["messages"][1]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    let stripped = shaped(MARKED, None).unwrap();
+    assert_eq!(stripped["messages"][1]["content"][0]["text"], "ab");
 }
 
 #[test]
@@ -1484,4 +1726,124 @@ fn protocol_auth_is_checked_like_the_spec_auth() {
         SpecError::Placeholder("auth.chat.header".to_owned()),
     );
     assert!(check(&appended("[auth.chat]\nheader = \"x-api-key\"\nstatic_headers = { \"anthropic-version\" = \"2023-06-01\" }")).is_ok());
+}
+
+#[test]
+fn the_default_unreadable_usage_setting_is_left_out_of_the_canonical_spec() {
+    let base = valid(BASE);
+    assert!(!base.spec().canonical_toml().unwrap().contains("unreadable"));
+    let estimated = valid(&edited(&[(
+        "mapping = \"openai_chat\"",
+        "mapping = \"openai_chat\"\nunreadable = \"estimated\"",
+    )]));
+    let canonical = estimated.spec().canonical_toml().unwrap();
+    assert!(canonical.contains("unreadable = \"estimated\""));
+    assert_ne!(base.hash(), estimated.hash());
+}
+
+fn required_text() -> String {
+    edited(&[
+        ("base_url = \"https://api.acme.test/v1\"\n", ""),
+        (
+            "base_url_override = \"deployment\"",
+            "base_url_override = \"required\"",
+        ),
+    ])
+}
+
+#[test]
+fn a_spec_that_requires_the_deployment_base_url_declares_none_and_the_others_must() {
+    let required = valid(&required_text());
+    assert!(required.spec().endpoint.base_url.is_none());
+    assert!(
+        !required
+            .spec()
+            .canonical_toml()
+            .unwrap()
+            .contains("base_url =")
+    );
+    rejects(
+        &edited(&[(
+            "base_url_override = \"deployment\"",
+            "base_url_override = \"required\"",
+        )]),
+        SpecError::RequiredBaseUrlPinned,
+    );
+    rejects(
+        &edited(&[("base_url = \"https://api.acme.test/v1\"\n", "")]),
+        SpecError::MissingBaseUrl,
+    );
+    let never = edited(&[
+        ("base_url = \"https://api.acme.test/v1\"\n", ""),
+        ("base_url_override = \"deployment\"\n", ""),
+    ]);
+    rejects(&never, SpecError::MissingBaseUrl);
+    assert!(
+        valid(BASE)
+            .spec()
+            .canonical_toml()
+            .unwrap()
+            .contains("base_url =")
+    );
+}
+
+#[test]
+fn a_deployment_of_a_required_spec_must_supply_its_base_url() {
+    let supplied = Url::parse("https://llm.example.test/v1").unwrap();
+    let required = valid(&required_text());
+    assert_eq!(required.deployment_base_url(None), Err(BaseUrlMissing));
+    assert_eq!(
+        required.deployment_base_url(Some(&supplied)),
+        Ok(supplied.clone())
+    );
+    assert_eq!(required.base_url(&supplied), Ok(&supplied));
+    let pinned = valid(BASE);
+    assert_eq!(
+        pinned.deployment_base_url(None).unwrap().as_str(),
+        "https://api.acme.test/v1"
+    );
+    assert_eq!(pinned.deployment_base_url(Some(&supplied)), Ok(supplied));
+}
+
+#[test]
+fn allowed_values_name_a_supported_parameter_and_list_values_it_can_take() {
+    let restricted = |body: &str| appended(&format!("[params.chat.allowed_values]\n{body}"));
+    assert!(check(&restricted("n = [1]")).is_ok());
+    assert!(check(&restricted("\"stream_options.include_usage\" = [true]")).is_ok());
+    let chat = SpecProtocol::Chat;
+    rejects(
+        &restricted("logprobs = [true]"),
+        SpecError::AllowedValuesNotSupported {
+            protocol: chat,
+            name: "logprobs".to_owned(),
+        },
+    );
+    rejects(
+        &restricted("n = []"),
+        SpecError::AllowedValuesEmpty {
+            protocol: chat,
+            name: "n".to_owned(),
+        },
+    );
+    rejects(
+        &restricted("n = [\"one\"]"),
+        SpecError::InvalidAllowedValue {
+            protocol: chat,
+            name: "n".to_owned(),
+        },
+    );
+    rejects(
+        &restricted("\"stream_options.include.usage\" = [true]"),
+        SpecError::InvalidAllowedValuesKey {
+            protocol: chat,
+            name: "stream_options.include.usage".to_owned(),
+        },
+    );
+    rejects(
+        &restricted("\"stream_options.\" = [true]"),
+        SpecError::InvalidAllowedValuesKey {
+            protocol: chat,
+            name: "stream_options.".to_owned(),
+        },
+    );
 }

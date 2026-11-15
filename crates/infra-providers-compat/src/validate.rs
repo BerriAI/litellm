@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use litellm_infra_providers_core::quirks::QuirkRegistry;
-use litellm_infra_providers_core::spec::{KnownIds, ProviderSpec, SpecError, ValidatedSpec};
+use litellm_infra_providers_core::spec::{
+    Family, KnownIds, ProviderSpec, SpecError, ValidatedSpec,
+};
 use litellm_ports::catalog::StoredSpec;
 
 pub use litellm_infra_providers_core::validate::*;
@@ -29,7 +31,7 @@ pub struct SpecSet {
 }
 
 impl SpecSet {
-    /// Validates `BUILTIN_SPECS`; every id and alias must be unique. A spec whose hook is in
+    /// Validates `BUILTIN_SPECS`; every id and alias must be unique. A `compat_config` spec, or one whose hook is in
     /// `builtin_registry()` is served by this crate. Any other is validated with `native`, the
     /// hooks of the crate that serves it, and is pinned but not listed by `iter`.
     pub fn builtin(
@@ -44,10 +46,11 @@ impl SpecSet {
                 if spec.id != id {
                     return Err(invalid(vec![SpecError::InvalidId(spec.id)]));
                 }
-                let served = spec
-                    .quirks
-                    .as_deref()
-                    .is_some_and(|hook| builtin_registry().contains_key(hook));
+                let served = spec.family == Family::CompatConfig
+                    || spec
+                        .quirks
+                        .as_deref()
+                        .is_some_and(|hook| builtin_registry().contains_key(hook));
                 let registry = if served { builtin_registry() } else { native };
                 let known = KnownIds::new(set.names());
                 let valid = validate(spec, &known, tokenizers, registry).map_err(invalid)?;

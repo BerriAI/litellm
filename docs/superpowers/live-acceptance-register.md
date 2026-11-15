@@ -399,7 +399,7 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 |---|---|---|
 | 真实 Azure OpenAI 接受白名单内的客户端 `api-version` | G16 的 azure 项 | 本地用例只证明 URL 上的版本取自客户端且在 `client_api_versions` 内 |
 | 真实 Anthropic 接受合并后的 `anthropic-beta` | G16 的 anthropic 项 | 本地用例只证明头值为 deployment 配置与客户端请求的并集再经引导白名单过滤 |
-| Azure SDK 默认附带的 `api-version` 不在白名单时的处理 | 无 | A.3.13.4 的两句话互相矛盾（"否则 400"与"按 deployment 版本处理并写 trace"），现按已实现并测试的 `resolve_api_version` 返回 400，待设计方裁定 |
+| Azure SDK 默认附带的 `api-version` 不在白名单时的处理 | 无 | 用户裁定 2026-11-14（E-P5T20-6）：不报错，按 deployment 版本处理并把客户端的值写入 trace，已回写设计 A.3.13.4，本地用例覆盖，无需 live |
 
 ## 17. P6 Task 33 覆盖率与依赖审计登记
 
@@ -530,7 +530,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | `e2e::p5_token_live::gigachat` | `LITELLM_TEST_GIGACHAT_CLIENT_ID`、`LITELLM_TEST_GIGACHAT_CLIENT_SECRET` | 同上，含该服务是否要求 Basic 头而不是表单体认证 |
 | `e2e::p5_token_live::databricks_m2m` | `LITELLM_TEST_DATABRICKS_HOST`、`LITELLM_TEST_DATABRICKS_CLIENT_ID`、`LITELLM_TEST_DATABRICKS_CLIENT_SECRET` | `/oidc/v1/token` 的 Basic 认证与 `all-apis` scope 的真实字节验收 |
 | `e2e::p5_token_live::ibm_iam` | `LITELLM_TEST_IBM_IAM_API_KEY` | `iam.cloud.ibm.com/identity/token` 的 apikey 授权真实字节验收 |
-| GDCH 令牌交换 | 无 live 用例 | 缺 GDCH 环境。已知缺口：GDCH 服务账号文件的 `ca_cert_path` 没有被使用，出站客户端只信任平台根证书，使用私有 CA 的 GDCH 令牌服务会连接失败（fail closed） |
+| GDCH 令牌交换 | 无 live 用例 | 缺 GDCH 环境。用户裁定 2026-11-14（E-P5T14-5）：GDCH 只支持公共 CA，带 `ca_cert_path` 的服务账号文件在创建时被拒绝（400），运行时同样拒绝，无需 live |
 | `workload_identity` | 无 | 等待用户裁定：现有凭证载荷缺少联合交换所需的字段，见 Task 14 报告 |
 
 ## 30. P5 Task 15 登记（OCI 请求签名）
@@ -557,7 +557,7 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | mistral `audio/transcriptions` | `LITELLM_TEST_MISTRAL_API_KEY` | 请求是否为 multipart、响应 `usage.prompt_audio_seconds` 的真实字节，以便决定是否用 hook 读取 |
 | xai `/stt` 与 `images/generations` | `LITELLM_TEST_XAI_API_KEY` | `/stt` 的字段顺序要求（选项字段在 `file` 之前）与 `duration`；图片同步响应是否带用量；目录价缺口见设计 E-P5T18-4 |
 | together_ai `rerank` | `LITELLM_TEST_TOGETHER_AI_API_KEY` | 响应 `usage` 的字段与计费单位（文档未写），决定是否改读 `usage.prompt_tokens` |
-| fireworks_ai `responses` | `LITELLM_TEST_FIREWORKS_AI_API_KEY` | 响应 `usage` 字段名（文档写 `prompt_tokens`，OpenAI 形是 `input_tokens`）、流式事件、`store=false` 是否被接受 |
+| fireworks_ai `responses` | `LITELLM_TEST_FIREWORKS_AI_API_KEY` | 响应 `usage` 字段名（文档写 `prompt_tokens`，OpenAI 形是 `input_tokens`），spec 声明 `usage.unreadable = "estimated"`（UD-21）：读不到时按准入上界结算，录制后改回 `malformed` 并固定字段名；另核对流式事件、`store=false` 是否被接受 |
 | fireworks_ai `rerank`、mistral `tts` 与 `mod` | 无 | 线格式不是引擎的 OpenAI 或 Cohere 形，转 S2（Task 19），随该任务登记 |
 
 ## 33. P5 Task 18 登记（xai 图片输出价覆盖，E-P5T18-5）
@@ -620,6 +620,8 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | azure_ai img、imgedit（Task 20b，仅 gpt-image 已实现） | 同上 | `gpt-image*` 走 `{resource}/openai/deployments/{model}/images/generations 或 edits?api-version=`（默认 `2025-04-01-preview`，微软页示例主机为 `.openai.azure.com`，Foundry 主机 `.services.ai.azure.com` 是否接受该路径待核对）。flux 与 MAI 的线格式未记录，现一律拒绝，variation 无依据，一律拒绝 |
 | azure_ai vs（Task 20b，未实现） | 同上 | 参考实现是 Azure AI Search 的线格式，官方文档未核对，且没有对应的 `SpecService`，不发明，保持未实现 |
 | azure_ai resp（Task 20b，仅 Azure 销售的模型已实现） | 同上 | 路径 `{resource}/openai/v1/responses?api-version=preview`，微软页示例主机为 `.openai.azure.com`，`.services.ai.azure.com` 是否接受、是否需要 `api-version`、usage 字段名待核对。非 Azure 销售的模型（claude、deepseek、llama、gpt-oss 等）一律拒绝 |
+| azure_ai chat 的输出上限参数名（E-P5T20-7，UD-38） | `LITELLM_TEST_AZURE_AI_ENDPOINT`、`LITELLM_TEST_AZURE_AI_API_KEY` | `gpt-5*` 与 o 系列部署在 Foundry `/models/chat/completions` 上是否接受 `max_completion_tokens` 并拒绝 `max_tokens`，其余模型是否接受 `max_tokens` 而拒绝 `max_completion_tokens` |
+| azure_ai Cohere embed 批上限（E-P5T20-7，UD-40） | 同上 | `Cohere-embed-*` 在 Foundry `/models/embeddings` 上超过 96 条是否被拒，96 来自 Cohere 官方 Embed 参考页（2026-11-14），微软页未读到逐字句子 |
 
 ## 39. P5 Task 21a 登记（bedrock 的 rerank、img、imgedit、resp 已实现，stt 与 rt 未实现，E-P5T21-1 至 E-P5T21-4）
 
@@ -689,7 +691,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 |---|---|---|
 | anthropic files | `LITELLM_TEST_ANTHROPIC_*` | `POST /v1/files` 的表单字段 `expires_in_seconds` 与 `file`（页面 curl 示例只有 `file`，参考页写明 `expires_in_seconds`），`Content-Type` 部件头可省（页面写明省略时自动检测），响应 `expires_at` 为 RFC 3339 或 null，`downloadable` 为假的文件下载返回 400（页面写明，实现读作 BadRequest），`content` 请求带 `Accept: application/json` 头是否被接受（实现沿用技能请求的头），过期文件的 404，工作区隔离（同一个 key 能读该工作区的全部文件，归属由网关的文件托管资源决定），OpenAI `purpose` 为 `user_data` 与 `vision` 的映射是设计裁定，待用户确认，64 MiB 缓冲上限与读取上限（Files API 上限 500 MB） |
 | cohere rerank | `LITELLM_TEST_COHERE_*` | v2 请求体字段（`documents` 只收字符串，`top_n`、`max_tokens_per_doc`，页面不写 `return_documents`，网关回填），`meta.billed_units` 中 `search_units` 与 `input_tokens` 是否会同时出现（实现只计 `search_units`），v5 模型是否按 tokens 计价而目录价是 `input_cost_per_query`，search unit 的计数定义（页面未写，旧文档写一个查询最多 100 篇文档且超过 500 tokens 的文档切块计数，实现的上界按 `ceil(documents/100)`），`max_tokens_per_doc` 的截断是否影响计费，`relevant_spans` 与 `priority` 未转发，`rerank-v5.0-*` 的目录价键 |
-| anthropic batch（未实现，待裁定） | 同上 | 批次创建需要内联全部请求，Files API 不能读回上传文件，网关没有输入行存储，见设计 E-P5T23-1 的 A、B、C 三个方案。已核对的线格式：`processing_status` 为 `in_progress`、`canceling`、`ended`，`request_counts` 的五个键，结果 JSONL 行与四种 `result.type`，`results_url` 的形态未核对（实现不跟随，按 id 派生 `/v1/messages/batches/{id}/results`），批次折扣 50% 对应目录的 `_batches` 档 |
+| anthropic batch（已实现，用户裁定 2026-11-13，待验项见 §45） | 同上 | 批次创建需要内联全部请求，Files API 不能读回上传文件，网关保存上传时校验过的输入行，见设计 E-P5T23-1。已核对的线格式：`processing_status` 为 `in_progress`、`canceling`、`ended`，`request_counts` 的五个键，结果 JSONL 行与四种 `result.type`，`results_url` 的形态未核对（实现不跟随，按 id 派生 `/v1/messages/batches/{id}/results`），批次折扣 50% 对应目录的 `_batches` 档 |
 | cohere ocr（未实现） | 同上 | 官方文档站没有 OCR 端点，不发明 |
 
 ## 45. P5 Task 21b 登记（bedrock 的 batch 与 files，E-P5T21-6，用户裁定 2026-11-12，vs 不实现）
@@ -744,3 +746,102 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | `live::qostodian_nexus::roundtrip` | `LITELLM_TEST_QOSTODIAN_API_BASE` | 真实 Nexus 网关返回可解析的判定 |
 | 入站头、end_user 与 email 的来源 | 真实厂商往返用上面各行的变量 | 流水线已把入站头与 end_user 经 `BindCtx.caller` 交给绑定器（E-T45-10）：实例声明 `headers` 或 `identity` 且组织同意（组织自有实例视为同意）才进 `RequestFacts`，凭证类头名一律剔除。真实厂商是否收到 `request_headers`、`end_user_id` 需在上面各行的往返用例里补断言。`email` 在调用路径上仍没有来源（`Principal` 不带邮箱），恒为空 |
 | mTLS 客户端证书 | 无 | `EgressFactory` 没有客户端证书支持，V1 未实现（E-T45-8） |
+
+## 52. P5 Task 23 登记（anthropic 的 batch，E-P5T23-1，用户裁定 2026-11-13，方案 B）
+
+下列事实取自 Anthropic 文档（2026-11-12 与 2026-11-13，创建批次参考页、批量处理页、Files API 页，文档示例，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，读不到的用量按准入上界结算（ContractEstimated），未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| anthropic batch 创建 | `LITELLM_TEST_ANTHROPIC_*` | `POST /v1/messages/batches` 请求体 `requests[{custom_id, params}]`，`params` 与 Messages 请求体同形但不含 `stream`。待核对：`custom_id` 的正则 `^[a-zA-Z0-9_-]{1,64}$` 与网关对不符合的整批拒绝，`max_tokens: 0` 不能进批次的假设，创建响应是否带完整批次对象（实现要求 `id`、`processing_status` 与 `request_counts` 的五个键，缺任何一个按 malformed），批量 API 对 chat 参数（thinking、tools、`output_config`、`cache_control`）是否有额外限制（实现按 chat 调用同一规则翻译，上游拒绝时表现为整批 400），请求数 100000 与请求体 256 MB 的上限（实现取 256000000 字节） |
+| anthropic batch 轮询与取消 | 同上 | `processing_status` 取值 `in_progress`、`canceling`、`ended`（其余按 in_progress）。待核对：已结束的批次里 `cancel_initiated_at` 是否保留（实现用它区分 cancelled 与 completed），已结束批次取消时的状态码（实现把 400 与 409 读作 AlreadyTerminal，与其他提供商同一假设），全部行过期的批次的计数形状（实现在 `expired` 等于总数时报 expired） |
+| anthropic batch 结果 | 同上 | `GET /v1/messages/batches/{id}/results` 的响应类型（实现与同适配器的其他调用一样发 `Accept: application/json`，页面写明响应是 JSONL），每行 `result.type` 的四个取值（未知取值按 malformed），结果不保证按输入顺序（实现以 `custom_id` 对应，不重排），成功行的 `message.usage` 是否含 cache 创建与读取以及 `server_tool_use`，结果的可读窗口（创建后 29 天），超过 256 MiB 的结果不能读取，成功行数与计数 `succeeded` 不等时作业不结算 |
+| anthropic batch 计费 | 同上 | 目录 `_batches` 档价格与页面写明的 50% 折扣由目录承担，适配器不算价。待核对：批次与 prompt cache 同用时 cache 命中为尽力而为（页面说明），账单以结果行的用量为准 |
+| 用户待确认 | 无 | "译后的输入行"的解释：网关保存的是上传 tap 校验过的原始行，翻译为 Messages params 在适配器提交时做（设计 E-P5T23-1） |
+
+## 53. P5 Task 24 登记（批 C1 的 11 份纯配置 spec，E-P5T24-1、E-P5T24-2）
+
+下列事实取自 Cerebras、AI21、AiHubMix、Chutes 的文档与改写前网关的配置（2026-11-13，文档示例，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| c1 chat（11 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达（abliteration、aihubmix、anyscale、apertis、charity_engine、chutes、clf_ai_gateway、cognition、crusoe 只有参考实现的基址）。anyscale 的托管服务已停。待核对：每家的错误状态码（实现 `proven_zero` 为空），流式 `usage` 是否出现（实现按估算），输出上限名 `max_tokens` 是否被接受（统一改名是设计裁定），输出上限是否被强制（只有 cerebras 有官方说明，其余硬预算下不可界定），`ai21` 的 `n` 流式时必须为 1 与带 `tools` 时 `stream` 必须为 false（文档写明，实现未预先拒绝，由上游返回 400） |
+
+## 54. P5 Task 25 登记（批 C2 的 12 份纯配置 spec，E-P5T25-1、E-P5T25-2）
+
+下列事实只取自改写前网关的配置（2026-11-13，未核对厂商文档，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| c2 chat（12 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达，每家的错误状态码（实现 `proven_zero` 为空），流式 `usage` 是否出现（实现按估算），`max_tokens` 是否被接受，输出上限是否被强制（实现按不可界定），datarobot 的 `/api/v2/genai/llmgw/chat/completions` 与专用部署路径，gradient_ai 的 serverless 与 agent 两种路径，inception 与 gradient_ai 的自有参数（已按 E-P5E-1 声明类型，见 §50），helicone 与 github 的基址形状 |
+
+## 55. P5 Task 26 登记（批 C3 的 10 份纯配置 spec，E-P5T26-1、E-P5T26-2）
+
+下列事实只取自改写前网关的配置与计划（2026-11-13，未核对厂商文档，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| c3 chat（10 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达（maritalk 的 `chat.maritaca.ai/api` 只来自计划），每家的错误状态码（实现 `proven_zero` 为空），流式 `usage`（实现按估算），输出上限是否被强制（实现按不可界定）。publicai 的内容列表打平与 streamlake 的 cache_control 保留（已实现，E-P5E-2，见 §50），scx-ai 温度上限 1.99 是否仍是上游的限制，streamlake 的 `max_completion_tokens` 是否被接受 |
+
+## 56. P5 Task 27 登记（批 C4 的 13 份多协议纯配置 spec，E-P5T27-1、E-P5T27-2）
+
+下列事实只取自改写前网关的配置与计划（2026-11-13，未核对厂商文档，未录制）。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| c4 chat、responses、messages（13 个） | `LITELLM_TEST_<PROVIDER>_*` | 基址与 Bearer 鉴权是否可达，responses 与 messages 的路径是否在基址之后追加，messages 端点是否用 Bearer 而不是 `x-api-key`，每家的错误状态码（实现 `proven_zero` 为空），流式 `usage`（实现按估算），输出上限是否被强制（实现按不可界定），responses 在 `store: false` 下是否仍接受 `previous_response_id`，各家 responses 与 messages 的参数表是否比实现声明的窄 |
+
+## 57. P5 引擎增量登记（声明式额外参数与内容模式，E-P5E-1、E-P5E-2）
+
+下列类型与行为取自参数名与改写前网关的实现（2026-11-13，未核对厂商文档，未录制）。缺凭证时 skip，验收行保持"实现中"。类型声明错误时合法值会被拒绝（失败关闭），所以这些都需要 live 确认。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| gradient_ai agent 参数 | `LITELLM_TEST_GRADIENT_AI_*` | `k` 是否为整数及其取值范围，`kb_filters` 是否为数组，`retrieval_method` 与 `instruction_override` 是否为字符串，`include_functions_info`、`include_retrieval_info`、`include_guardrails_info`、`provide_citations`、`filter_kb_content_by_query_metadata` 是否为布尔，agent 端点是否真的接受这些字段 |
+| inception 自有参数 | `LITELLM_TEST_INCEPTION_*` | `diffusing`、`realtime`、`reasoning_summary`、`reasoning_summary_wait` 是否都是布尔（`reasoning_summary_wait` 可能是数值） |
+| publicai 内容打平 | `LITELLM_TEST_PUBLICAI_*` | 上游是否拒绝 content 列表，打平后文本是否需要分隔符（实现无分隔符拼接，与参考实现一致） |
+| streamlake cache_control | `LITELLM_TEST_STREAMLAKE_*` | 上游是否接受并使用 `cache_control` 标记 |
+| 默认剥离 cache_control | 全部 chat spec | 默认剥离是本次引入的行为，需要确认没有 compat 家族的上游依赖被转发的 `cache_control` |
+
+## 58. P5 Task 14 登记（workload_identity，E-P5T14-6）
+
+下列事实取自厂商文档（2026-11-14，未录制）。缺凭证时 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| anthropic 联邦交换 | `LITELLM_TEST_ANTHROPIC_WIF_*` | `jwt-bearer` 交换的真实应答含 `access_token` 与 `expires_in`，`workspace_id` 在规则覆盖多个工作区时是否必填，令牌是否以 `Authorization: Bearer` 被 `/v1/messages` 接受，带 `jti` 的 JWT 重用时的失败状态 |
+| openai 联邦交换 | `LITELLM_TEST_OPENAI_WIF_*` | `token-exchange` 交换的真实应答，换得的令牌用于 API 请求时的头（文档没写）与是否需要 `OpenAI-Organization` 或项目头，`expires_in` 是否不超过一小时 |
+
+## 59. P5 Task 28 登记（批 C5 的 9 份纯配置 spec 与 inception FIM，E-P5T28-1 至 E-P5T28-4）
+
+下列事实取自 2026-11-14 读到的厂商页（doc，未录制）与改写前网关的配置。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| featherless_ai chat | `LITELLM_TEST_FEATHERLESS_AI_API_KEY` | `/v1/completions` 官方不再支持，实现不声明，页面列出的 `top_k`、`min_p`、`repetition_penalty` 是否需要 `extra` 声明，`tools` 是否被接受，`stream_options` 是否被接受（实现拒绝），流式末块 `usage` 与 `cost` 字段 |
+| hyperbolic chat | `LITELLM_TEST_HYPERBOLIC_API_KEY` | 基址 `https://api.hyperbolic.ai/inference/v1` 是否可达，`tool_choice` 页面只写 `auto`（实现只接受 `auto`，E-P5E-5），其它取值上游是否真的拒绝，`n`、`seed`、惩罚项是否被接受，`include_usage` 是否出现在最终块 |
+| lambda_ai chat | `LITELLM_TEST_LAMBDA_AI_API_KEY` | 文档迁到 `docs.lambda.com` 后页上没有推理 API，基址 `https://api.lambda.ai/v1` 来自参考实现，是否仍可用，参数表与流式用量 |
+| llamafile chat | 本地 llamafile 服务 | 默认端口 8080 的 `/v1/chat/completions`，是否不要求密钥，流式用量，参数表 |
+| meta_llama chat | `LITELLM_TEST_META_LLAMA_API_KEY` | `https://api.llama.com/compat/v1` 是否仍服务，现行文档写 `https://api.meta.ai/v1`，`response_format` 只在 `json_schema` 时被接受（实现只接受该类型，E-P5E-5） |
+| nano-gpt chat | `LITELLM_TEST_NANO_GPT_API_KEY` | 基址 `https://api.nano-gpt.com/api/v1`，`n`、`logit_bias`、`logprobs` 等参考实现参数是否被接受，`include_usage` 与 `usage.cost` |
+| nebius chat、text completion、embeddings | `LITELLM_TEST_NEBIUS_API_KEY` | 基址 `https://api.tokenfactory.nebius.com/v1`，`seed`、`best_of` 页面没有列出（实现拒绝），embeddings 的单次输入上限页面没有写（实现不声明 `max_batch`），`service_tier` 值 |
+| v0 chat | `LITELLM_TEST_V0_API_KEY` | `https://v0.app/docs/api/model` 返回 404，基址 `https://api.v0.dev/v1` 与只有 `stream`、`tools`、`tool_choice` 的参数表来自参考实现，是否接受输出上限参数 |
+| wandb chat | `LITELLM_TEST_WANDB_API_KEY` | 页面只有 `model` 与 `messages`，其余参数来自参考实现，`reasoning_effort` 按目录能力开放（实现不声明），流式用量，`OpenAI-Project` 头 |
+| inception FIM | `LITELLM_TEST_INCEPTION_API_KEY` | `POST /v1/fim/completions` 只带 `model`、`prompt`、`suffix`、`max_tokens`，响应形状与 `usage`，是否流式。Mercury API 到 2026-12-28 终止，之后该行不可录制 |
+
+## 60. P5 Task 29 登记（openai_like 与由 deployment 提供基址的模式，E-P5E-4）
+
+没有厂商文档，行为取自改写前网关的 `openai_like` 实现与本网关的安全契约（2026-11-14，未录制）。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| openai_like chat、responses、messages、text completion、embeddings | `LITELLM_TEST_OPENAI_LIKE_BASE_URL` 与 `LITELLM_TEST_OPENAI_LIKE_API_KEY` | 对一个真实的 OpenAI 形上游，基址由 deployment 给出，Bearer 鉴权，各端点路径是否都在基址之后追加，responses 在 `store: false` 下是否仍接受 `previous_response_id`，messages 端点是否用 Bearer，流式用量（实现按估算），错误状态码（实现 `proven_zero` 为空） |
+
+## 61. P5 引擎增量登记（取值受限的参数，E-P5E-5）
+
+取值限制来自 2026-11-14 读到的厂商页（doc，未录制）。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| sarvam chat | `LITELLM_TEST_SARVAM_API_KEY` | 页面把 `Authorization: Bearer` 与 `api-subscription-key` 并列且标后者可选，实现用后者，是否两者都被接受，`n > 1` 是否确实 400（实现在本地拒绝），`reasoning_effort` 的取值，流式 `usage`（页面没写，实现按估算），模型列表路径（页面没写，实现不声明） |
+| hyperbolic `tool_choice`、meta_llama `response_format` | 各自的密钥 | 实现只放行页面写明的取值（`auto`、`json_schema`），其余取值是否其实被上游接受，若接受可放宽 |
