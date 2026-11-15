@@ -73,12 +73,25 @@ fn rank(status: GuardrailStatus) -> u8 {
 /// One result per guardrail for the whole stream: the most severe status any check reached, and
 /// the units of every check, the ones that stopped the stream included.
 #[derive(Default)]
-pub(super) struct Results(BTreeMap<GuardrailId, GuardrailResult>);
+pub(super) struct Results {
+    by_guardrail: BTreeMap<GuardrailId, GuardrailResult>,
+    stopper: Option<GuardrailId>,
+}
 
 impl Results {
     pub(super) fn merge(&mut self, results: Vec<GuardrailResult>) {
+        self.stopper = results
+            .iter()
+            .rev()
+            .find(|result| {
+                matches!(
+                    result.status,
+                    GuardrailStatus::Intervened | GuardrailStatus::FailedClosed
+                )
+            })
+            .map(|result| result.guardrail);
         for result in results {
-            match self.0.entry(result.guardrail) {
+            match self.by_guardrail.entry(result.guardrail) {
                 Entry::Vacant(slot) => {
                     slot.insert(result);
                 }
@@ -102,7 +115,13 @@ impl Results {
     }
 
     pub(super) fn all(&self) -> Vec<GuardrailResult> {
-        self.0.values().cloned().collect()
+        self.by_guardrail.values().cloned().collect()
+    }
+
+    /// The guardrail that intervened or failed closed in the check merged last, which is the one
+    /// that stopped the stream when a check did.
+    pub(super) fn stopper(&self) -> Option<GuardrailId> {
+        self.stopper
     }
 }
 

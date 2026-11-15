@@ -4060,6 +4060,8 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 | `incremental_diff`（`streaming_transform_mode`） | 驱动返回增量改写 | 视驱动 |
 | `reversible`（llm_shield_proxy、presidio `output_parse_pii`） | 请求时 mask 成 token，响应流中按 token 还原（需要 holdback 覆盖最长 token） | 小 |
 
+**流式检查的接线裁定（Task 43 续，实现期回写）**：① 提交点前的检查：网关在返回响应之前，先把开头的 chunk 经 `StreamGuard` 检查，提交点前被阻断（`StreamAbort.emitted = false`）时调用以真实 HTTP 状态失败，该尝试按 `aborted_by_plugin` 结算，已结束检查的单元数照常计费，此后的阻断才是流内错误帧；② 持久化的 Responses 流保存的是 guardrail 放行后的内容（被改写的 `output_item.done` 与终结事件），不是上游原文，守卫放行的帧读不回时流以内部错误结束，不保存；③ `reversible` 策略在 token 映射存在之前被绑定器拒绝为 `InvalidInstance`（503），不静默降级为其他策略；④ 一个 `during_call` 流式检查若在驱动调用进行中被客户端断开打断，该次检查的单元数无从得知，按未调用结算为零（只有已结束的检查计费）。
+
 **执行顺序**：同一模式内先执行策略引擎的 pipeline（§8.20.3），再按 `priority`（默认按挂载层级：global → org → team → project → key → model group → 请求参数）顺序执行串行 guardrail；`run_in_parallel = true` 的在串行组之后并发执行（旧 `P/utils.py:3292`）；`scan_raw_request = true` 的使用全部 guardrail 执行前的快照，返回的修改被丢弃（`P/utils.py:2672-2720`）；多个 `Route` 结果只取第一个，且在全部 guardrail 完成后生效（`P/utils.py:3237-3262`）。同名多实例（旧 router `guardrail_list` 负载均衡，`P/utils.py:2456-2575`）对应实例组 `guardrail_configs.group_name`，按权重随机。
 
 #### 8.20.3 挂载与解析

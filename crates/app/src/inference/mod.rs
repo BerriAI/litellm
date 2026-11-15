@@ -277,6 +277,12 @@ pub trait CallEndpoint: Send + Sync + 'static {
         None
     }
 
+    /// A chunk of this endpoint read back from the data of its event, for a stream whose Response
+    /// is stored from what a guardrail let through.
+    fn chunk_from_data(_data: &str) -> Option<Self::Chunk> {
+        None
+    }
+
     /// The complete output item a stream event announces, kept in case the stream is cut.
     fn output_item(_chunk: &Self::Chunk) -> Option<serde_json::Value> {
         None

@@ -224,8 +224,22 @@ impl GuardrailPlugin {
         self.guardrail
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn set(&self) -> &FrozenGuardrailSet {
+        &self.set
+    }
+
     pub fn runs(&self, mode: Mode) -> bool {
         self.modes.contains(&mode)
+    }
+
+    /// Whether the guardrail checks the response of a stream: it is mounted for `post_call` and
+    /// its `stream_scope` covers streams.
+    pub fn checks_stream(&self) -> bool {
+        self.modes.contains(&Mode::PostCall) && self.scan.stream_scope.applies(true)
     }
 
     pub fn instance(&self) -> Option<&GuardrailInstance> {

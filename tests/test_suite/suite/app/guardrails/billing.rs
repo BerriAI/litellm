@@ -10,14 +10,16 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use litellm_app::SystemClock;
 use litellm_app::admission::AdmissionFailure;
 use litellm_app::error::AppError;
 use litellm_app::guardrails::billing::GuardrailAttached;
 use litellm_app::guardrails::binder::NoModelCalls;
-use litellm_app::inference::{CallResponse, ChatEndpoint};
+use litellm_app::inference::{CallResponse, ChatEndpoint, ClientStream, ResponseBody};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::cost::apply::{PricingContext, apply};
 use litellm_domain::guardrails::Mode;
@@ -25,6 +27,7 @@ use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Blocked, Verdict};
 use litellm_domain::ids::{GuardrailId, ModelGroupId, RequestId};
 use litellm_domain::money::{Money, Quantity};
+use litellm_domain::router::policy::RoutingPolicy;
 use litellm_domain::usage::{GuardrailUnitName, ServiceUnit, Usage};
 use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_infra_postgres::ids::to_uuid;
@@ -33,7 +36,7 @@ use litellm_ports::guardrail::{
     UnitRule,
 };
 use litellm_ports::integration::ConfigError;
-use litellm_test_suite::tenant::{GuardrailFixture, InstanceSpec};
+use litellm_test_suite::tenant::{GroupPolicy, GuardrailFixture, InstanceSpec};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -41,7 +44,7 @@ use ulid::Ulid;
 use super::binder::{publish_all, wire};
 use crate::app::admission::e2e::{Setup, policy};
 use crate::app::inference::attached::{call, events, key_account, ops};
-use crate::app::inference::rig::{Rig, STUB, closed_base};
+use crate::app::inference::rig::{Rig, STUB, Scripted, closed_base, default_script, delta};
 use crate::app::inference::success::{PRICED_MODEL, expected_cost};
 use crate::infra_postgres::billing::monthly;
 use crate::support::bounded;
@@ -57,6 +60,7 @@ enum Answer {
     Units(u64),
     Silent,
     Block(u64),
+    BlockOnSecond(u64),
     Route,
     Fail,
 }
@@ -70,6 +74,8 @@ struct Case {
     in_spend: bool,
     free_on_failure: bool,
     row: &'static str,
+    stream_policy: Option<&'static str>,
+    params: Option<&'static str>,
 }
 
 impl Case {
@@ -82,8 +88,22 @@ impl Case {
             in_spend: true,
             free_on_failure: false,
             row: PRICED_ROW,
+            stream_policy: None,
+            params: None,
         }
     }
+}
+
+fn refusal() -> Verdict {
+    Verdict::Block(Blocked {
+        guardrail: "paid_probe".to_owned(),
+        reason: "refused".to_owned(),
+        categories: Vec::new(),
+        detection: None,
+        presentation: BlockPresentation::Error {
+            status: BlockStatus::BadRequest,
+        },
+    })
 }
 
 struct PaidDriver {
@@ -127,7 +147,7 @@ impl GuardrailDriver for PaidDriver {
         cx: &'a GuardrailCx<'a>,
     ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
         Box::pin(async move {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            let nth = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             match self.case.answer {
                 Answer::Units(count) => {
                     cx.units.report(GuardrailUnitName::new(UNIT), count);
@@ -136,15 +156,11 @@ impl GuardrailDriver for PaidDriver {
                 Answer::Silent => Ok(Verdict::Allow),
                 Answer::Block(count) => {
                     cx.units.report(GuardrailUnitName::new(UNIT), count);
-                    Ok(Verdict::Block(Blocked {
-                        guardrail: "paid_probe".to_owned(),
-                        reason: "refused".to_owned(),
-                        categories: Vec::new(),
-                        detection: None,
-                        presentation: BlockPresentation::Error {
-                            status: BlockStatus::BadRequest,
-                        },
-                    }))
+                    Ok(refusal())
+                }
+                Answer::BlockOnSecond(count) => {
+                    cx.units.report(GuardrailUnitName::new(UNIT), count);
+                    Ok(if nth < 2 { Verdict::Allow } else { refusal() })
                 }
                 Answer::Fail => Err(DriverFailure::Error),
                 Answer::Route => Ok(Verdict::Route(ModelGroupId::new(Ulid::new()))),
@@ -176,12 +192,19 @@ fn budgeted() -> Setup {
 }
 
 async fn prepare(name: &str, case: Case) -> (Rig, Arc<AtomicU64>, GuardrailId) {
+    prepare_group(name, case, (GroupPolicy::default(), 1, PRICED_MODEL)).await
+}
+
+async fn prepare_group(
+    name: &str,
+    case: Case,
+    (group_policy, deployments, model): (GroupPolicy, usize, &str),
+) -> (Rig, Arc<AtomicU64>, GuardrailId) {
     let mut rig = Rig::open(name, budgeted()).await;
-    let group = rig
-        .group("main", ModelGroupKind::Exact, Default::default())
-        .await;
-    rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
-        .await;
+    let group = rig.group("main", ModelGroupKind::Exact, group_policy).await;
+    for _ in 0..deployments {
+        rig.deployment(group, STUB, closed_base(), model).await;
+    }
     let calls = Arc::new(AtomicU64::new(0));
     let registry = StaticGuardrailRegistry::new()
         .register(
@@ -216,6 +239,17 @@ async fn prepare(name: &str, case: Case) -> (Rig, Arc<AtomicU64>, GuardrailId) {
     GuardrailFixture::mount(rig.pg(), "org", rig.stack.fx.org.ulid(), guardrail)
         .await
         .unwrap();
+    if let Some(policy) = case.stream_policy {
+        GuardrailFixture::set_stream_policy(rig.pg(), guardrail, policy)
+            .await
+            .unwrap();
+    }
+    if let Some(params) = case.params {
+        let params: Value = serde_json::from_str(params).unwrap();
+        GuardrailFixture::set_params(rig.pg(), guardrail, &params)
+            .await
+            .unwrap();
+    }
     publish_all(&mut rig).await;
     wire(&rig, registry, Arc::new(NoModelCalls));
     rig.attached
@@ -723,6 +757,352 @@ async fn the_response_cost_header_is_the_sum_of_the_billable_spend_events() {
             }
             ran.rig.close().await;
         }
+    })
+    .await;
+}
+
+fn streaming(policy: &'static str, answer: Answer) -> Case {
+    Case {
+        stream_policy: Some(policy),
+        ..at(POST, answer)
+    }
+}
+
+fn streamed_input() -> Value {
+    json!({
+        "model": "main",
+        "stream": true,
+        "messages": [{ "role": "user", "content": "hi" }],
+    })
+}
+
+fn role() -> Scripted {
+    delta(json!({ "role": "assistant", "content": "" }))
+}
+
+fn text(text: &str) -> Scripted {
+    delta(json!({ "content": text }))
+}
+
+fn script(rig: &Rig, steps: Vec<Scripted>) {
+    rig.stub.scripts.lock().unwrap().push_back(steps);
+}
+
+fn stream_of(outcome: Result<CallResponse<ChatEndpoint>, AppError>) -> ClientStream {
+    match outcome.unwrap().body {
+        ResponseBody::Stream(body) => body,
+        ResponseBody::Complete(_) => panic!("a stream was expected"),
+    }
+}
+
+async fn next_frame(body: &mut ClientStream) -> Option<String> {
+    tokio::time::timeout(Duration::from_secs(20), body.next())
+        .await
+        .expect("the stream stalled")
+        .map(|frame| String::from_utf8_lossy(&frame).into_owned())
+}
+
+async fn drain(mut body: ClientStream) -> Vec<String> {
+    let mut frames = Vec::new();
+    while let Some(frame) = next_frame(&mut body).await {
+        frames.push(frame);
+    }
+    frames
+}
+
+async fn settled_ops(rig: &Rig, n: i64) {
+    for _ in 0..500 {
+        if rig.stack.in_state("settled").await >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{n} operations were not settled in time");
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_client_that_leaves_mid_stream_pays_for_the_checks_that_ran() {
+    bounded(async {
+        let (rig, calls, _) = prepare(
+            "gr_bill_leave",
+            streaming("buffer_until_moderated", Answer::Units(2)),
+        )
+        .await;
+        script(
+            &rig,
+            vec![role(), text("alpha"), text("beta"), Scripted::Stall],
+        );
+        let (request, outcome) = call(&rig, streamed_input()).await;
+        let mut body = stream_of(outcome);
+        assert!(next_frame(&mut body).await.is_some());
+        assert!(next_frame(&mut body).await.unwrap().contains("alpha"));
+        assert!(next_frame(&mut body).await.unwrap().contains("beta"));
+        drop(body);
+        settled_ops(&rig, 2).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "one check per piece of text"
+        );
+        let rows = ops(&rig, request).await;
+        assert_eq!(rows.len(), 2, "the main call and the check");
+        let check = &rows[1];
+        assert_eq!(check.2.as_deref(), Some("guardrail_post"));
+        assert_eq!(check.5.as_deref(), Some("authoritative"));
+        assert_eq!(
+            amount(check.10),
+            guardrail_cost(&rig, 4).amount(),
+            "two checks of two units, not the bound"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stream_a_guardrail_blocks_pays_for_the_check_that_blocked() {
+    bounded(async {
+        let (rig, calls, _) = prepare(
+            "gr_bill_stream_block",
+            streaming("buffer_until_moderated", Answer::BlockOnSecond(3)),
+        )
+        .await;
+        script(
+            &rig,
+            vec![
+                role(),
+                text("alpha"),
+                text("beta"),
+                text("gamma"),
+                Scripted::Stall,
+            ],
+        );
+        let (request, outcome) = call(&rig, streamed_input()).await;
+        let frames = drain(stream_of(outcome)).await;
+        let last = frames.last().expect("the stream ends with the error");
+        assert!(last.contains("guardrail_blocked"), "{frames:?}");
+        assert!(
+            frames.iter().all(|frame| !frame.contains("beta")),
+            "the blocked text never reaches the client"
+        );
+        settled_ops(&rig, 2).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "nothing is checked after the block"
+        );
+        let rows = ops(&rig, request).await;
+        let check = &rows[1];
+        assert_eq!(check.5.as_deref(), Some("authoritative"));
+        assert_eq!(
+            amount(check.10),
+            guardrail_cost(&rig, 6).amount(),
+            "the first check and the one that blocked, three units each"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_guardrail_that_blocks_before_any_frame_fails_the_call_with_its_own_error() {
+    bounded(async {
+        let (rig, calls, _) = prepare(
+            "gr_bill_stream_open_block",
+            streaming("incremental_diff", Answer::Block(3)),
+        )
+        .await;
+        script(
+            &rig,
+            vec![role(), text("alpha"), text("beta"), Scripted::Stall],
+        );
+        let (request, outcome) = call(&rig, streamed_input()).await;
+        assert!(
+            matches!(outcome, Err(AppError::GuardrailBlocked(_))),
+            "the client gets the refusal as the response, not as a frame of a 200 stream"
+        );
+        settled_ops(&rig, 2).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "nothing is checked after the block"
+        );
+        let rows = ops(&rig, request).await;
+        assert_eq!(
+            amount(rows[1].10),
+            guardrail_cost(&rig, 3).amount(),
+            "the check that blocked is paid"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_finished_stream_settles_each_check_once() {
+    bounded(async {
+        let (rig, calls, _) = prepare(
+            "gr_bill_stream_done",
+            streaming("buffer_until_moderated", Answer::Units(2)),
+        )
+        .await;
+        let mut steps = vec![role(), text("alpha"), text("beta")];
+        steps.extend(default_script(&rig.stub.usage).split_off(2));
+        script(&rig, steps);
+        let (request, outcome) = call(&rig, streamed_input()).await;
+        let frames = drain(stream_of(outcome)).await;
+        assert!(frames.iter().any(|frame| frame.contains("beta")));
+        settled_ops(&rig, 2).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let rows = ops(&rig, request).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(amount(rows[1].10), guardrail_cost(&rig, 4).amount());
+        assert_eq!(
+            key_account(&rig).await,
+            (
+                expected_cost(&rig).amount() + guardrail_cost(&rig, 4).amount(),
+                Decimal::ZERO
+            ),
+            "the budget account holds the call and the two checks once"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stream_whose_checks_never_reached_the_vendor_settles_at_zero() {
+    bounded(async {
+        let skipped = Case {
+            supported: &[Mode::PreCall],
+            ..streaming("buffer_until_moderated", Answer::Units(2))
+        };
+        let scoped = Case {
+            params: Some(r#"{"stream_scope":"non_streaming"}"#),
+            ..streaming("buffer_until_moderated", Answer::Units(2))
+        };
+        for (label, case) in [("unsupported", skipped), ("scoped_out", scoped)] {
+            let (rig, calls, _) = prepare(&format!("gr_bill_stream_zero_{label}"), case).await;
+            let (request, outcome) = call(&rig, streamed_input()).await;
+            drain(stream_of(outcome)).await;
+            settled_ops(&rig, 2).await;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "{label}: the driver never ran"
+            );
+            let rows = ops(&rig, request).await;
+            let check = &rows[1];
+            assert_eq!(check.5.as_deref(), Some("proven_zero"), "{label}");
+            assert_eq!(check.10.unwrap_or_default(), Decimal::ZERO, "{label}");
+            rig.close().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_holdback_tail_is_sent_when_the_upstream_ends() {
+    bounded(async {
+        let case = Case {
+            params: Some(r#"{"stream_holdback_chars":3}"#),
+            ..streaming("holdback", Answer::Units(1))
+        };
+        let (rig, _, _) = prepare("gr_bill_stream_tail", case).await;
+        script(&rig, vec![role(), text("alpha")]);
+        let (_, outcome) = call(&rig, streamed_input()).await;
+        let frames = drain(stream_of(outcome)).await.concat();
+        assert!(frames.contains("\"al\""), "{frames}");
+        assert!(
+            frames.contains("\"pha\""),
+            "the held tail is released at the end: {frames}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stream_policy_the_gateway_cannot_run_refuses_only_streams() {
+    bounded(async {
+        for (label, policy) in [("unknown", "no_such_policy"), ("reversible", "reversible")] {
+            let case = Case {
+                params: Some(r#"{"stream_holdback_chars":8}"#),
+                ..streaming(policy, Answer::Units(1))
+            };
+            let (rig, calls, _) = prepare(&format!("gr_bill_stream_policy_{label}"), case).await;
+            let (_, refused) = call(&rig, streamed_input()).await;
+            assert!(
+                matches!(refused, Err(AppError::GuardrailBind(_))),
+                "{label}: {:?}",
+                refused.as_ref().err()
+            );
+            let (_, served) = call(&rig, input()).await;
+            served.as_ref().unwrap();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "{label}: the plain call is checked"
+            );
+            rig.close().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_post_call_guardrail_keeps_a_cut_stream_from_continuing() {
+    bounded(async {
+        let mut routing = RoutingPolicy::default();
+        routing.retry.base_ms = 1;
+        routing.retry.max_ms = 1;
+        routing.mid_stream_continuation = true;
+        let group = GroupPolicy {
+            routing,
+            ..GroupPolicy::default()
+        };
+        let (rig, calls, _) = prepare_group(
+            "gr_bill_stream_cut",
+            streaming("buffer_until_moderated", Answer::Units(2)),
+            (group, 2, "anthropic.claude-3-5-haiku-20241022-v1:0"),
+        )
+        .await;
+        script(
+            &rig,
+            vec![
+                role(),
+                text("Hello wor"),
+                Scripted::Fail(litellm_ports::provider::UpstreamError {
+                    class: litellm_domain::router::UpstreamErrorClass::Overloaded,
+                    status: Some(529),
+                    provider_code: None,
+                    retry_after: None,
+                    sent: true,
+                }),
+            ],
+        );
+        let (request, outcome) = call(&rig, streamed_input()).await;
+        let frames = drain(stream_of(outcome)).await;
+        assert!(frames.iter().any(|frame| frame.contains("Hello wor")));
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            1,
+            "a blocking post_call guardrail disqualifies the continuation"
+        );
+        settled_ops(&rig, 2).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let rows = ops(&rig, request).await;
+        assert_eq!(rows.len(), 2, "no attempt was added");
+        assert_eq!(amount(rows[1].10), guardrail_cost(&rig, 2).amount());
+        rig.close().await;
     })
     .await;
 }

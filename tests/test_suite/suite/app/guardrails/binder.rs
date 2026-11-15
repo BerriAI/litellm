@@ -20,6 +20,7 @@ use litellm_app::guardrails::resolver::{
     DriverFacts, DriverRule, GuardrailResolver, NoPolicySource,
 };
 use litellm_app::guardrails::runner::GuardrailRunner;
+use litellm_app::guardrails::stream::StreamLimits;
 use litellm_app::plugins::PluginRejection;
 use litellm_app::{OsRandom, SystemClock};
 use litellm_domain::admission::models::ModelGroupKind;
@@ -55,6 +56,8 @@ use crate::app::inference::rig::{Edit, Rig, STUB, base_of, binding, closed_base,
 use crate::app::inference::success::PRICED_MODEL;
 use crate::support::bounded;
 use litellm_infra_postgres::ids::to_uuid;
+
+const STREAM_BUFFER: usize = 4096;
 
 struct RouteDriver {
     name: &'static str,
@@ -266,6 +269,9 @@ fn wire_with(
             Arc::clone(&pins) as Arc<dyn RoutePins>,
             Duration::from_secs(3600),
             models,
+            StreamLimits {
+                max_buffer: STREAM_BUFFER,
+            },
         )));
     pins
 }

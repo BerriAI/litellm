@@ -368,6 +368,71 @@ fn guardrail_status_names_match_the_design() {
 }
 
 #[test]
+fn stream_policy_is_read_from_the_column_and_the_parameters() {
+    use litellm_domain::guardrails::stream::StreamPolicyParseError;
+    use serde_json::json;
+
+    let none = json!({});
+    assert_eq!(
+        StreamPolicy::from_config(None, &none),
+        Ok(StreamPolicy::Sampled { every: 5 })
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("sampled"), &json!({ "sampling_rate": 3 })),
+        Ok(StreamPolicy::Sampled { every: 3 })
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("sampled"), &none),
+        Ok(StreamPolicy::Sampled { every: 5 })
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("holdback"), &json!({ "stream_holdback_chars": 40 })),
+        Ok(StreamPolicy::Holdback { chars: 40 })
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("reversible"), &json!({ "stream_holdback_chars": 8 })),
+        Ok(StreamPolicy::Reversible { holdback_chars: 8 })
+    );
+    for (name, policy) in [
+        ("buffer_until_moderated", StreamPolicy::BufferUntilModerated),
+        ("end_of_stream_only", StreamPolicy::EndOfStreamOnly),
+        ("incremental_diff", StreamPolicy::IncrementalDiff),
+    ] {
+        assert_eq!(StreamPolicy::from_config(Some(name), &none), Ok(policy));
+    }
+    assert_eq!(
+        StreamPolicy::from_config(Some("holdback"), &none),
+        Err(StreamPolicyParseError::Param("stream_holdback_chars")),
+        "a holdback has no default length"
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("holdback"), &json!({ "stream_holdback_chars": 0 })),
+        Err(StreamPolicyParseError::Invalid(
+            StreamPolicyError::ZeroHoldback
+        ))
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("sampled"), &json!({ "sampling_rate": 0 })),
+        Err(StreamPolicyParseError::Invalid(
+            StreamPolicyError::ZeroSampling
+        ))
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("sampled"), &json!({ "sampling_rate": "often" })),
+        Err(StreamPolicyParseError::Param("sampling_rate"))
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("sampled"), &json!({ "sampling_rate": 4294967296u64 })),
+        Err(StreamPolicyParseError::Param("sampling_rate")),
+        "a count that does not fit is refused, not truncated"
+    );
+    assert_eq!(
+        StreamPolicy::from_config(Some("hold_back"), &none),
+        Err(StreamPolicyParseError::Unknown)
+    );
+}
+
+#[test]
 fn stream_policy_zero_holdback_is_rejected() {
     assert_eq!(
         StreamPolicy::Holdback { chars: 0 }.validate(),

@@ -44,8 +44,10 @@ use crate::admission::Ticket;
 use crate::billing::{settle_item_mock, settle_item_partial_usage};
 use crate::error::AppError;
 use crate::guardrails::errors::guardrail_field;
+use crate::guardrails::plugin::plugin_id;
+use crate::guardrails::stream::StreamGuard;
 use crate::identity::api_auth::ApiAuthentication;
-use crate::plugins::PluginChain;
+use crate::plugins::{Hook, PluginChain};
 use crate::router::{AttemptFailure, InFlight};
 
 /// The SSE frames of a stream that has passed its commit point.
@@ -577,6 +579,32 @@ pub(super) fn wrap_chunk(
     }
 }
 
+/// The `type` of an event's data, which names the event in the protocols that name them.
+fn event_type(data: &str) -> Option<String> {
+    serde_json::from_str::<Value>(data)
+        .ok()?
+        .get("type")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Whether the stream stores its Response, so that its closing event goes out with the settlement.
+fn persists<E: CallEndpoint>(run: &Run<E>) -> bool {
+    run.f.meta.as_ref().is_some_and(|meta| meta.persists())
+}
+
+/// States what the guard's checks cost, per guardrail, for the settlement of the post operations.
+fn state_guard_settlements<E: CallEndpoint>(f: &Frozen<E>, guard: Option<&StreamGuard>) {
+    let Some(guard) = guard else {
+        return;
+    };
+    for (guardrail, settlement) in guard.settlements() {
+        f.chain
+            .settlements()
+            .put(&plugin_id(guardrail), Hook::PostCall, settlement);
+    }
+}
+
 /// The error of a call whose upstream a blocking plugin stopped: that plugin's rejection.
 pub(super) async fn stopped_by_plugin(chain: &PluginChain) -> AppError {
     chain
@@ -738,6 +766,12 @@ struct Run<E: CallEndpoint> {
     held: Option<E::Chunk>,
     /// The output items the stream has finished, kept for the Response a cut stream leaves.
     items: Vec<Value>,
+    /// Checks the response text of the stream for the guardrails mounted for `post_call`.
+    guard: Option<StreamGuard>,
+    /// The frames of the opening chunks, checked before the response was returned.
+    unsent: Vec<Bytes>,
+    /// The closing event of a guarded stream that stores its Response, as the guard let it through.
+    rewritten: Option<E::Chunk>,
 }
 
 /// What a stream that stores its Response closes with: the Response to save, the frames that
@@ -922,7 +956,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             issued_at_ms: u64::try_from(self.svc.clock.now().as_millisecond()).unwrap_or(0),
         };
         let (tx, rx) = mpsc::channel(CLIENT_BACKLOG);
-        let run = Run {
+        let guard = f.guardrails.take_stream_guard();
+        let mut run = Run {
             f,
             live,
             target,
@@ -941,16 +976,39 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             excluded: BTreeSet::new(),
             held: None,
             items: Vec::new(),
+            guard,
+            unsent: Vec::new(),
+            rewritten: None,
         };
+        match Box::pin(self.frames_of(&mut run, opening)).await {
+            Ok(frames) => run.unsent = frames,
+            Err(error) => return Err(Box::pin(self.refuse_opening(run, error)).await),
+        }
         let pipeline = CallPipeline::<E, A>::new(Arc::clone(&self.svc));
         self.svc.tasks.spawn(
-            async move { pipeline.carry(run, opening).await }.instrument(tracing::Span::current()),
+            async move { pipeline.carry(run, Vec::new()).await }
+                .instrument(tracing::Span::current()),
         );
         Ok(CallResponse {
             status: 200,
             headers,
             body: ResponseBody::Stream(client_stream(rx)),
         })
+    }
+
+    /// Ends a call whose opening chunks were refused before any frame went out: the attempt is
+    /// settled as aborted by a plugin and the call fails with the refusal's own status.
+    async fn refuse_opening(&self, mut run: Run<E>, error: AppError) -> AppError {
+        let outcome = self
+            .outcome_of(&mut run, End::Cut(Cut::Stopped(error)))
+            .await;
+        let ending = outcome.ending(run.live.mock);
+        let error = outcome.into_error().unwrap_or(AppError::Cancelled);
+        drop(run.feed);
+        state_guard_settlements(&run.f, run.guard.as_ref());
+        self.settle_attempt(&run.f, &run.target, run.live, ending, None, None)
+            .await;
+        error
     }
 
     /// Runs a committed stream to its end and settles it.
@@ -967,6 +1025,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let every = run.f.keepalive;
         let stall = self.svc.cfg.stream_write_timeout;
         let mut due = every.map(|every| tokio::time::Instant::now() + every);
+        let unsent = std::mem::take(&mut run.unsent);
+        if !unsent.is_empty()
+            && let Some(end) = self.send(run, unsent, &mut due).await
+        {
+            return end;
+        }
         let opening = self.stitched(run, opening);
         if !opening.is_empty()
             && let Some(end) = self.forward(run, opening, &mut due).await
@@ -1002,6 +1066,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                         return end;
                     }
                     if let Some(end) = self.close_with_usage(run, &mut due).await {
+                        return end;
+                    }
+                    if !persists(run)
+                        && let Some(end) = self.finish_guard(run, &mut due).await
+                    {
                         return end;
                     }
                     return match run.f.chain.await_during().await {
@@ -1066,12 +1135,45 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         chunks: Vec<E::Chunk>,
         due: &mut Option<tokio::time::Instant>,
     ) -> Option<End> {
-        chunks.iter().for_each(|chunk| run.record(chunk));
-        let chunks = Self::withhold(run, chunks);
-        let frames = match self.encode(run, chunks).await {
+        let frames = match self.frames_of(run, chunks).await {
             Ok(frames) => frames,
             Err(error) => return Some(End::Cut(Cut::Stopped(error))),
         };
+        self.send(run, frames, due).await
+    }
+
+    /// The frames of `chunks`, ready to send.
+    async fn frames_of(
+        &self,
+        run: &mut Run<E>,
+        chunks: Vec<E::Chunk>,
+    ) -> Result<Vec<Bytes>, AppError> {
+        chunks.iter().for_each(|chunk| run.record(chunk));
+        let chunks = Self::withhold(run, chunks);
+        self.encode(run, chunks).await
+    }
+
+    /// What the guard still holds once the upstream has finished, sent to the client; `Some`
+    /// when the stream can go no further.
+    async fn finish_guard(
+        &self,
+        run: &mut Run<E>,
+        due: &mut Option<tokio::time::Instant>,
+    ) -> Option<End> {
+        let frames = match self.release_guard(run).await {
+            Ok(frames) => frames,
+            Err(error) => return Some(End::Cut(Cut::Stopped(error))),
+        };
+        self.send(run, frames, due).await
+    }
+
+    /// Sends `frames`; `Some` when the client is gone.
+    async fn send(
+        &self,
+        run: &mut Run<E>,
+        frames: Vec<Bytes>,
+        due: &mut Option<tokio::time::Instant>,
+    ) -> Option<End> {
         for frame in frames {
             if !deliver(
                 &run.tx,
@@ -1119,38 +1221,104 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             if let Some(meta) = &run.f.meta {
                 E::restamp_chunk(&mut chunk, meta);
             }
-            let kept = run
-                .f
-                .meta
-                .as_ref()
-                .filter(|meta| meta.persists())
-                .and_then(|_| E::output_item(&chunk));
             let name = E::event_name(&chunk);
             let data =
                 serde_json::to_string(&chunk).map_err(|_| AppError::Internal("chunk encoding"))?;
-            let mut data = wrap_chunk(&*svc.sealer, &run.provenance, data);
-            if !svc.plugins.is_empty() {
-                let view = ChunkView {
-                    index: run.index,
-                    data: Bytes::from(data),
-                };
-                let out = run
-                    .f
-                    .chain
-                    .on_chunk(&run.f.view, view)
-                    .await
-                    .map_err(plugin_error)?;
-                data = String::from_utf8(out.data.to_vec())
-                    .map_err(|_| AppError::Internal("a plugin produced an invalid chunk"))?;
+            match run.guard.as_mut() {
+                None => {
+                    let kept = run
+                        .f
+                        .meta
+                        .as_ref()
+                        .filter(|meta| meta.persists())
+                        .and_then(|_| E::output_item(&chunk));
+                    run.items.extend(kept);
+                    let data = wrap_chunk(&*svc.sealer, &run.provenance, data);
+                    frames.push(self.frame_data(run, name, data).await?);
+                }
+                Some(guard) => {
+                    let released = guard
+                        .push(Bytes::from(data))
+                        .await
+                        .map_err(|abort| run.f.guardrails.stream_abort_error(abort))?;
+                    frames.extend(self.frame_released(run, released).await?);
+                }
             }
-            run.index += 1;
-            run.items.extend(kept);
-            frames.push(
-                sse::encode_event(name.as_deref(), &data)
-                    .map_err(|_| AppError::Internal("chunk framing"))?,
-            );
         }
         Ok(frames)
+    }
+
+    /// What the guard still holds once the stream has finished, framed.
+    async fn release_guard(&self, run: &mut Run<E>) -> Result<Vec<Bytes>, AppError> {
+        let Some(guard) = run.guard.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let released = guard
+            .finish()
+            .await
+            .map_err(|abort| run.f.guardrails.stream_abort_error(abort))?;
+        self.frame_released(run, released).await
+    }
+
+    /// The frames of the chunks the guard let through, which are not the chunks that went in: it
+    /// holds some back, releases them later and may add some. The event of each is the `type` the
+    /// protocols that name events carry in their data.
+    async fn frame_released(
+        &self,
+        run: &mut Run<E>,
+        released: Vec<Bytes>,
+    ) -> Result<Vec<Bytes>, AppError> {
+        let named = matches!(E::PROTOCOL, Protocol::Messages | Protocol::Responses);
+        let mut frames = Vec::with_capacity(released.len());
+        for out in released {
+            let data = std::str::from_utf8(&out)
+                .map_err(|_| AppError::Internal("a guardrail produced an invalid chunk"))?
+                .to_owned();
+            let name = named.then(|| event_type(&data)).flatten();
+            if persists(run) {
+                self.keep_released(run, &data)?;
+            }
+            let data = wrap_chunk(&*self.svc.sealer, &run.provenance, data);
+            frames.push(self.frame_data(run, name, data).await?);
+        }
+        Ok(frames)
+    }
+
+    /// Keeps what a guardrail let through for the Response the stream stores, so that text it
+    /// masked is not stored as the upstream sent it.
+    fn keep_released(&self, run: &mut Run<E>, data: &str) -> Result<(), AppError> {
+        let chunk = E::chunk_from_data(data)
+            .ok_or(AppError::Internal("a guardrail produced an invalid chunk"))?;
+        run.items.extend(E::output_item(&chunk));
+        if E::kind(&chunk) == EventKind::Terminal {
+            run.rewritten = Some(chunk);
+        }
+        Ok(())
+    }
+
+    /// One chunk's data through the `on_stream_chunk` plugins, framed.
+    async fn frame_data(
+        &self,
+        run: &mut Run<E>,
+        name: Option<String>,
+        mut data: String,
+    ) -> Result<Bytes, AppError> {
+        if !self.svc.plugins.is_empty() {
+            let view = ChunkView {
+                index: run.index,
+                data: Bytes::from(data),
+            };
+            let out = run
+                .f
+                .chain
+                .on_chunk(&run.f.view, view)
+                .await
+                .map_err(plugin_error)?;
+            data = String::from_utf8(out.data.to_vec())
+                .map_err(|_| AppError::Internal("a plugin produced an invalid chunk"))?;
+        }
+        run.index += 1;
+        sse::encode_event(name.as_deref(), &data).map_err(|_| AppError::Internal("chunk framing"))
     }
 
     /// How the stream ended, with the evidence of what was forwarded when it was cut.
@@ -1233,6 +1401,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         drop(run.feed);
         let report = (completed || failure.is_some()).then_some((run.ttft, failure));
         let upstream = (!run.live.mock).then(|| run.live.started.elapsed());
+        state_guard_settlements(&run.f, run.guard.as_ref());
         let spent = self
             .settle_attempt(&run.f, &run.target, run.live, ending, report, response)
             .await;
@@ -1318,23 +1487,34 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             return nothing(None);
         };
         let held = run.held.take();
-        let items = std::mem::take(&mut run.items);
-        let partial = |reason: &str| E::partial_response(&run.f.req, &meta, items.clone(), reason);
-        let resp = match (ending, held.as_ref()) {
-            (Ending::Completed(_) | Ending::Mock, Some(chunk)) => {
-                E::terminal_response(chunk).or_else(|| partial("stream_ended_early"))
-            }
-            (Ending::Completed(_) | Ending::Mock, None) => partial("stream_ended_early"),
-            (Ending::Partial(evidence), _) => incomplete_reason(evidence.reason).and_then(partial),
-            (Ending::Failed(_), _) => None,
-        };
-        let closing = held.filter(|_| matches!(ending, Ending::Completed(_) | Ending::Mock));
-        let frames = match closing {
+        let guarded = run.guard.is_some();
+        let terminal = held
+            .as_ref()
+            .filter(|_| !guarded)
+            .and_then(E::terminal_response);
+        let finished = matches!(ending, Ending::Completed(_) | Ending::Mock);
+        let mut frames = match held.filter(|_| finished) {
             Some(chunk) => match self.encode(run, vec![chunk]).await {
                 Ok(frames) => frames,
                 Err(error) => return nothing(Some(error)),
             },
             None => Vec::new(),
+        };
+        if finished {
+            match self.release_guard(run).await {
+                Ok(released) => frames.extend(released),
+                Err(error) => return nothing(Some(error)),
+            }
+        }
+        let terminal =
+            terminal.or_else(|| run.rewritten.take().as_ref().and_then(E::terminal_response));
+        let items = std::mem::take(&mut run.items);
+        let partial = |reason: &str| E::partial_response(&run.f.req, &meta, items.clone(), reason);
+        let resp = match (ending, terminal) {
+            (Ending::Completed(_) | Ending::Mock, Some(resp)) => Some(resp),
+            (Ending::Completed(_) | Ending::Mock, None) => partial("stream_ended_early"),
+            (Ending::Partial(evidence), _) => incomplete_reason(evidence.reason).and_then(partial),
+            (Ending::Failed(_), _) => None,
         };
         let Some(resp) = resp else {
             return StoredEnd {
