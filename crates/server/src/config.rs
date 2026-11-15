@@ -232,6 +232,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) cache: CacheSection,
     #[serde(default)]
+    pub(crate) retention: RetentionSection,
+    #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
     #[serde(default)]
     pub(crate) telemetry: TelemetrySection,
@@ -2049,6 +2051,24 @@ impl Default for CacheSection {
         CacheSection {
             l1_capacity_bytes: NonZeroU64::new(268_435_456).unwrap_or(NonZeroU64::MIN),
             lookup_timeout: Duration::from_millis(200),
+        }
+    }
+}
+
+/// `[retention]` (plan P9 Task 4, design §8.26.4): the retention an organization or team that sets
+/// none gets, in days. `0` keeps nothing.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RetentionSection {
+    pub(crate) request_log_days: u32,
+    pub(crate) body_days: u32,
+}
+
+impl Default for RetentionSection {
+    fn default() -> Self {
+        RetentionSection {
+            request_log_days: 30,
+            body_days: 7,
         }
     }
 }

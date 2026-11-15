@@ -326,6 +326,12 @@ l1_capacity_bytes = 268435456
 # A cache lookup that takes longer is a miss.
 lookup_timeout = "200ms"
 
+[retention]
+# Days request logs are kept for an organization that sets no retention. 0 keeps nothing.
+request_log_days = 30
+# Days request and response bodies are kept for a team that sets no retention. 0 keeps nothing.
+body_days = 7
+
 [telemetry.metrics]
 # The dedicated metrics port: GET /metrics, plus /health/live and /health/ready over the same
 # readiness state, apart from the data and admin port (which never serve /metrics). A listen
