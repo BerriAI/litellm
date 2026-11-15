@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
-  "required": ["image", "role", "replicaCount", "server", "postgres", "terminationGracePeriodSeconds", "config", "secrets", "drain", "probes", "resources", "podSecurityContext", "containerSecurityContext"],
+  "required": ["image", "role", "replicaCount", "server", "postgres", "terminationGracePeriodSeconds", "config", "secrets", "drain", "networkPolicy", "probes", "resources", "podSecurityContext", "containerSecurityContext"],
   "definitions": {
     "duration": {
       "type": "string",
@@ -14,6 +14,15 @@
       "properties": {
         "existingSecret": { "type": "string" },
         "key": { "type": "string", "minLength": 1 }
+      }
+    },
+    "egressTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cidrs", "port"],
+      "properties": {
+        "cidrs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
       }
     },
     "probe": {
@@ -40,7 +49,7 @@
         "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
       }
     },
-    "role": { "enum": ["all"] },
+    "role": { "enum": ["all", "split"] },
     "replicaCount": { "type": "integer", "minimum": 1 },
     "server": {
       "type": "object",
@@ -128,6 +137,126 @@
     },
     "podSecurityContext": { "type": "object" },
     "containerSecurityContext": { "type": "object" },
+        "autoscaling": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "minReplicas", "maxReplicas", "targetCPUUtilizationPercentage"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minReplicas": { "type": "integer", "minimum": 1 },
+        "maxReplicas": { "type": "integer", "minimum": 1 },
+        "targetCPUUtilizationPercentage": { "type": "integer", "minimum": 1, "maximum": 100 }
+      }
+    },
+    "keda": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "minReplicaCount", "maxReplicaCount", "pollingInterval", "cooldownPeriod", "triggers"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minReplicaCount": { "type": "integer", "minimum": 1 },
+        "maxReplicaCount": { "type": "integer", "minimum": 1 },
+        "pollingInterval": { "type": "integer", "minimum": 1 },
+        "cooldownPeriod": { "type": "integer", "minimum": 0 },
+        "triggers": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["minAvailable"],
+      "properties": {
+        "minAvailable": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "ingress", "egress"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "ingress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["namespaceSelector", "monitoringPodSelector"],
+          "properties": {
+            "namespaceSelector": { "type": "object" },
+            "monitoringPodSelector": { "type": "object" }
+          }
+        },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["postgres", "redis", "providers", "cloudMetadata", "k8sServicePods"],
+          "properties": {
+            "postgres": { "$ref": "#/definitions/egressTarget" },
+            "redis": { "$ref": "#/definitions/egressTarget" },
+            "providers": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["cidrs"],
+              "properties": {
+                "cidrs": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+              }
+            },
+            "cloudMetadata": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["enabled"],
+              "properties": {
+                "enabled": { "type": "boolean" }
+              }
+            },
+            "k8sServicePods": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+          }
+        }
+      },
+      "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+      "then": {
+        "properties": {
+          "egress": {
+            "properties": {
+              "postgres": { "properties": { "cidrs": { "minItems": 1 } } },
+              "redis": { "properties": { "cidrs": { "minItems": 1 } } }
+            }
+          }
+        }
+      }
+    },
+    "serviceMonitor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "path", "interval"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "path": { "type": "string", "minLength": 1 },
+        "interval": { "$ref": "#/definitions/duration" }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "className", "annotations", "host", "tls", "adminPaths"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "className": { "type": "string" },
+        "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
+        "host": { "type": "string" },
+        "tls": { "type": "array", "items": { "type": "object" } },
+        "adminPaths": { "type": "array", "items": { "type": "string", "pattern": "^/" } }
+      }
+    },
+    "httpRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "parentRefs", "hostnames", "adminPaths"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "parentRefs": { "type": "array", "items": { "type": "object" } },
+        "hostnames": { "type": "array", "items": { "type": "string" } },
+        "adminPaths": { "type": "array", "items": { "type": "string", "pattern": "^/" } }
+      }
+    },
     "podAnnotations": { "type": "object" },
     "nodeSelector": { "type": "object" },
     "tolerations": { "type": "array" },

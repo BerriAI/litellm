@@ -1,0 +1,17 @@
+{{- if gt (int .Values.replicaCount) 1 }}
+{{- range $role := (include "litellm.roles" . | fromJsonArray) }}
+{{- $ctx := dict "root" $ "role" $role }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "litellm.roleFullname" $ctx }}
+  labels:
+    {{- include "litellm.roleLabels" $ctx | nindent 4 }}
+spec:
+  minAvailable: {{ $.Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "litellm.roleSelectorLabels" $ctx | nindent 6 }}
+{{- end }}
+{{- end }}

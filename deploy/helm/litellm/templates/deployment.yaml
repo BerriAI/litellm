@@ -1,63 +1,65 @@
-{{- include "litellm.assertTerminationGrace" . }}
-{{- include "litellm.assertStartupWindow" . }}
-{{- include "litellm.assertBootstrap" . }}
+{{- range $role := (include "litellm.roles" . | fromJsonArray) }}
+{{- $ctx := dict "root" $ "role" $role }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "litellm.fullname" . }}
+  name: {{ include "litellm.roleFullname" $ctx }}
   labels:
-    {{- include "litellm.labels" . | nindent 4 }}
+    {{- include "litellm.roleLabels" $ctx | nindent 4 }}
 spec:
-  replicas: {{ .Values.replicaCount }}
+  {{- if not (or $.Values.autoscaling.enabled $.Values.keda.enabled) }}
+  replicas: {{ $.Values.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
-      {{- include "litellm.selectorLabels" . | nindent 6 }}
+      {{- include "litellm.roleSelectorLabels" $ctx | nindent 6 }}
   template:
     metadata:
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        {{- with .Values.podAnnotations }}
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") $ | sha256sum }}
+        {{- with $.Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
       labels:
-        {{- include "litellm.selectorLabels" . | nindent 8 }}
+        {{- include "litellm.roleSelectorLabels" $ctx | nindent 8 }}
     spec:
-      serviceAccountName: {{ include "litellm.serviceAccountName" . }}
+      serviceAccountName: {{ include "litellm.serviceAccountName" $ }}
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ $.Values.terminationGracePeriodSeconds }}
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
       containers:
         - name: server
-          image: {{ include "litellm.image" . | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "litellm.image" $ | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
           args:
             - --config
             - /etc/litellm/litellm.toml
             - --role
-            - {{ .Values.role | quote }}
+            - {{ $role | quote }}
           ports:
             - name: http
-              containerPort: {{ .Values.server.listenPort }}
+              containerPort: {{ $.Values.server.listenPort }}
               protocol: TCP
           env:
-            {{- include "litellm.env" . | nindent 12 }}
+            {{- include "litellm.env" $ | nindent 12 }}
           startupProbe:
             httpGet:
               path: /health/ready
               port: http
-            {{- toYaml .Values.probes.startup | nindent 12 }}
+            {{- toYaml $.Values.probes.startup | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /health/ready
               port: http
-            {{- toYaml .Values.probes.readiness | nindent 12 }}
+            {{- toYaml $.Values.probes.readiness | nindent 12 }}
           livenessProbe:
             httpGet:
               path: /health/live
               port: http
-            {{- toYaml .Values.probes.liveness | nindent 12 }}
-          {{- if .Values.drain.enabled }}
+            {{- toYaml $.Values.probes.liveness | nindent 12 }}
+          {{- if $.Values.drain.enabled }}
           lifecycle:
             preStop:
               exec:
@@ -68,9 +70,9 @@ spec:
                   - drain
           {{- end }}
           resources:
-            {{- toYaml .Values.resources | nindent 12 }}
+            {{- toYaml $.Values.resources | nindent 12 }}
           securityContext:
-            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+            {{- toYaml $.Values.containerSecurityContext | nindent 12 }}
           volumeMounts:
             - name: config
               mountPath: /etc/litellm
@@ -80,18 +82,19 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: {{ include "litellm.fullname" . }}
+            name: {{ include "litellm.fullname" $ }}
         - name: tmp
           emptyDir: {}
-      {{- with .Values.nodeSelector }}
+      {{- with $.Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with $.Values.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.tolerations }}
+      {{- with $.Values.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}

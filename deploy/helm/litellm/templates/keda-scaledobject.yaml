@@ -1,0 +1,24 @@
+{{- if .Values.keda.enabled }}
+{{- if not .Values.keda.triggers }}
+{{- fail "keda.enabled needs at least one entry in keda.triggers" }}
+{{- end }}
+{{- range $role := (include "litellm.roles" . | fromJsonArray) }}
+{{- $ctx := dict "root" $ "role" $role }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "litellm.roleFullname" $ctx }}
+  labels:
+    {{- include "litellm.roleLabels" $ctx | nindent 4 }}
+spec:
+  scaleTargetRef:
+    name: {{ include "litellm.roleFullname" $ctx }}
+  minReplicaCount: {{ $.Values.keda.minReplicaCount }}
+  maxReplicaCount: {{ $.Values.keda.maxReplicaCount }}
+  pollingInterval: {{ $.Values.keda.pollingInterval }}
+  cooldownPeriod: {{ $.Values.keda.cooldownPeriod }}
+  triggers:
+    {{- toYaml $.Values.keda.triggers | nindent 4 }}
+{{- end }}
+{{- end }}

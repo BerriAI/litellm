@@ -121,3 +121,66 @@ podAnnotations: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+keda:
+  enabled: false
+  minReplicaCount: 2
+  maxReplicaCount: 10
+  pollingInterval: 30
+  cooldownPeriod: 300
+  triggers: []
+
+podDisruptionBudget:
+  minAvailable: 1
+
+networkPolicy:
+  enabled: true
+  ingress:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ingress
+    monitoringPodSelector:
+      matchLabels:
+        app.kubernetes.io/name: prometheus
+  egress:
+    postgres:
+      cidrs: []
+      port: 5432
+    redis:
+      cidrs: []
+      port: 6379
+    providers:
+      cidrs:
+        - 0.0.0.0/0
+    # Off by default. Turn it on only when pods get cloud credentials from the metadata service
+    # (IRSA, Workload Identity or node identity). A compromised pod can then read those tokens.
+    cloudMetadata:
+      enabled: false
+    k8sServicePods: []
+
+serviceMonitor:
+  enabled: false
+  path: /metrics
+  interval: 30s
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: ""
+  tls: []
+  adminPaths:
+    - /admin
+
+httpRoute:
+  enabled: false
+  parentRefs: []
+  hostnames: []
+  adminPaths:
+    - /admin
