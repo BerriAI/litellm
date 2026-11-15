@@ -891,6 +891,8 @@ fn classify(id: &str, status: u16, body: &Value) -> Option<UpstreamErrorClass> {
     )
 }
 
+const PART_D_QUIRKS: [&str; 3] = ["friendliai", "heroku", "modelscope"];
+
 const SIX: [&str; 6] = [
     "mistral",
     "deepseek",
@@ -972,8 +974,11 @@ fn builtin_specs_pin_every_provider_spec() {
         "azure",
         "deepseek",
         "fireworks_ai",
+        "friendliai",
         "groq",
+        "heroku",
         "mistral",
+        "modelscope",
         "openai",
         "together_ai",
         "xai",
@@ -1001,6 +1006,7 @@ fn builtin_specs_pin_every_provider_spec() {
     let expected: BTreeSet<&str> = SIX
         .iter()
         .copied()
+        .chain(PART_D_QUIRKS)
         .chain(config_only.iter().copied())
         .collect();
     assert_eq!(served, expected, "openai and azure have their own adapters");

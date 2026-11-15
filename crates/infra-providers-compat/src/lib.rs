@@ -96,6 +96,11 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("nscale", include_str!("../specs/nscale.toml")),
     ("scaleway", include_str!("../specs/scaleway.toml")),
     ("xinference", include_str!("../specs/xinference.toml")),
+    ("amazon_nova", include_str!("../specs/amazon_nova.toml")),
+    ("compactifai", include_str!("../specs/compactifai.toml")),
+    ("friendliai", include_str!("../specs/friendliai.toml")),
+    ("heroku", include_str!("../specs/heroku.toml")),
+    ("modelscope", include_str!("../specs/modelscope.toml")),
     (
         "openai",
         include_str!("../../infra-providers-openai/specs/openai.toml"),
