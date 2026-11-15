@@ -639,3 +639,233 @@ async fn allowed_arrays_default_to_empty_on_every_principal_table() {
         assert!(row.3.is_empty() && row.4.is_empty());
     }
 }
+
+async fn agent(pool: &PgPool, owner: Option<Uuid>, name: &str) -> Result<Uuid, sqlx::Error> {
+    let id = new_id();
+    sqlx::query!(
+        "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind)
+         VALUES ($1, $2, $3, '{}'::jsonb, '1.0', 'a2a')",
+        id,
+        owner,
+        name
+    )
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+async fn sandbox_profile(pool: &PgPool, image: Option<&str>) -> Result<Uuid, sqlx::Error> {
+    let id = new_id();
+    sqlx::query!(
+        "INSERT INTO sandbox_profiles (id, name, backend, image, max_session_seconds, max_turn_seconds)
+         VALUES ($1, $2, 'docker', $3, 600, 60)",
+        id,
+        format!("profile-{id}"),
+        image
+    )
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn agent_name_unique_per_owner_org() {
+    let db = TestDb::fresh("p9_schema_agent_name").unwrap();
+    let pool = db.pool().await.unwrap();
+    named_table_is_unique_among_live_rows!(
+        &pool,
+        "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind)
+         VALUES ($1, $2, $3, '{}'::jsonb, '1.0', 'a2a')",
+        "UPDATE agents SET deleted_at = now() WHERE name = $1 AND owner_org IS NULL"
+    );
+    named_table_is_unique_among_live_rows!(
+        &pool,
+        "INSERT INTO sandbox_profiles (id, owner_org, name, backend, max_session_seconds, max_turn_seconds)
+         VALUES ($1, $2, $3, 'docker', 600, 60)",
+        "UPDATE sandbox_profiles SET deleted_at = now() WHERE name = $1 AND owner_org IS NULL"
+    );
+}
+
+#[tokio::test]
+async fn public_agent_must_be_global() {
+    let db = TestDb::fresh("p9_schema_agent_public").unwrap();
+    let pool = db.pool().await.unwrap();
+    let ids = tenant(&pool).await;
+    let org = to_uuid(ids.org);
+    let private = agent(&pool, Some(org), "private").await.unwrap();
+    let err = sqlx::query!(
+        "UPDATE agents SET visibility = 'public', public = true WHERE id = $1",
+        private
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION));
+    let global = agent(&pool, None, "global").await.unwrap();
+    sqlx::query!(
+        "UPDATE agents SET visibility = 'public', public = true WHERE id = $1",
+        global
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let err = sqlx::query!("UPDATE agents SET public = false WHERE id = $1", global)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION));
+}
+
+#[tokio::test]
+async fn sandbox_profile_image_requires_digest_form() {
+    let db = TestDb::fresh("p9_schema_sandbox_image").unwrap();
+    let pool = db.pool().await.unwrap();
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    sandbox_profile(&pool, Some(&digest)).await.unwrap();
+    for bad in [
+        "ubuntu:latest",
+        "registry.example.test/runner@sha256:abc",
+        &format!("sha256:{}", "AB".repeat(32)),
+        &format!("sha256:{}", "ab".repeat(31)),
+    ] {
+        let err = sandbox_profile(&pool, Some(bad)).await.unwrap_err();
+        assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn harness_session_status_accepts_lost_and_rejects_unknown() {
+    let db = TestDb::fresh("p9_schema_harness_status").unwrap();
+    let pool = db.pool().await.unwrap();
+    let ids = tenant(&pool).await;
+    let profile = sandbox_profile(&pool, None).await.unwrap();
+    for status in ["creating", "ready", "running", "closed", "failed", "lost"] {
+        sqlx::query!(
+            "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at)
+             VALUES ($1, $2, $3, 'principal', 'claude_code', $4, $5, now() + interval '1 hour')",
+            new_id(),
+            to_uuid(ids.org),
+            to_uuid(ids.team),
+            profile,
+            status
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let err = sqlx::query!(
+        "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at)
+         VALUES ($1, $2, $3, 'principal', 'claude_code', $4, 'zombie', now() + interval '1 hour')",
+        new_id(),
+        to_uuid(ids.org),
+        to_uuid(ids.team),
+        profile
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(CHECK_VIOLATION));
+}
+
+#[tokio::test]
+async fn agent_key_must_belong_to_an_existing_agent() {
+    let db = TestDb::fresh("p9_schema_agent_key").unwrap();
+    let pool = db.pool().await.unwrap();
+    let ids = tenant(&pool).await;
+    let key = to_uuid(ids.key);
+    let err = sqlx::query!(
+        "UPDATE api_keys SET agent_id = $1 WHERE id = $2",
+        new_id(),
+        key
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(FOREIGN_KEY_VIOLATION));
+    let owned = agent(&pool, None, "actor").await.unwrap();
+    sqlx::query!("UPDATE api_keys SET agent_id = $1 WHERE id = $2", owned, key)
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn agent_resource_is_grantable_once_and_a_member_of_exactly_one_kind() {
+    let db = TestDb::fresh("p9_schema_agent_grant").unwrap();
+    let pool = db.pool().await.unwrap();
+    let ids = tenant(&pool).await;
+    let (org, user) = (to_uuid(ids.org), to_uuid(ids.user));
+    let owned = agent(&pool, None, "shared").await.unwrap();
+    let grant = |agent_id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query!(
+                "INSERT INTO grants (id, agent_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+                new_id(),
+                agent_id,
+                org,
+                user
+            )
+            .execute(&pool)
+            .await
+        }
+    };
+    grant(owned).await.unwrap();
+    let err = grant(owned).await.unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some(UNIQUE_VIOLATION));
+    let group = sqlx::query!(
+        "INSERT INTO access_groups (id, name) VALUES ($1, 'ag') RETURNING id",
+        new_id()
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap()
+    .id;
+    sqlx::query!(
+        "INSERT INTO access_group_members (id, access_group_id, agent_id) VALUES ($1, $2, $3)",
+        new_id(),
+        group,
+        owned
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let both = sqlx::query!(
+        "INSERT INTO access_group_members (id, access_group_id, agent_id, model_group_id) VALUES ($1, $2, $3, $4)",
+        new_id(),
+        group,
+        owned,
+        model_group(&pool).await
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(both).as_deref(), Some(CHECK_VIOLATION));
+}
+
+#[tokio::test]
+async fn spend_events_agent_columns_are_nullable_and_default_null() {
+    let db = TestDb::fresh("p9_schema_spend_agent").unwrap();
+    let pool = db.pool().await.unwrap();
+    let rows = sqlx::query!(
+        "SELECT column_name::text AS \"column_name!\", is_nullable::text AS \"is_nullable!\", column_default
+           FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = 'spend_events'
+            AND column_name = ANY($1::text[])",
+        &[
+            "agent_actor_id".to_owned(),
+            "agent_target_id".to_owned(),
+            "agent_billing_id".to_owned(),
+            "baseline_cost".to_owned(),
+            "saved_spend".to_owned(),
+        ]
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 5);
+    for row in rows {
+        assert_eq!(row.is_nullable, "YES", "{}", row.column_name);
+        assert_eq!(row.column_default, None, "{}", row.column_name);
+    }
+}
