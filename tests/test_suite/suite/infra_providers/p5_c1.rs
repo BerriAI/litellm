@@ -2,25 +2,30 @@
 //! against the spec the gateway ships, not a stand-in. What the specs declare comes from the
 //! reference gateway and the vendors' API references, checked 2026-11-13, doc, not recorded.
 
+use bytes::Bytes;
+use futures_util::StreamExt;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::router::UpstreamErrorClass;
-use litellm_domain::usage::{Usage, UsageSource};
+use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_infra_http::UrlPolicy;
 use litellm_infra_providers_compat::BUILTIN_SPECS;
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::spec::{
-    KnownIds, ProviderSpec, ServerTools, SpecError, SpecProtocol,
+    KnownIds, ProviderSpec, ServerTools, SpecError, SpecProtocol, ValidatedSpec,
 };
 use litellm_infra_providers_compat::validate::validate;
 use litellm_ports::provider::{
-    ChatProvider, CompletionProvider, CostBoundProvider, EmbeddingsProvider, FrozenBody,
-    MessagesProvider, Outcome, ResolvedCredentials, ResponsesProvider, UpstreamError,
+    AudioProvider, ChatProvider, CompletionProvider, CostBoundProvider, EmbeddingsProvider,
+    FrozenBody, ImagesProvider, MessagesProvider, Outcome, Protocol, ProtocolSet, RerankProvider,
+    ResolvedCredentials, ResponsesProvider, Upload, UploadPart, UpstreamError,
 };
-use litellm_protocol::{chat, completions, embeddings, messages, responses};
+use litellm_protocol::{audio, chat, completions, embeddings, images, messages, rerank, responses};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use url::Url;
 
 use super::p5_services::{BASE, adapter, deps, frozen};
 use super::wire::{SECRET, Target, call, price};
@@ -94,6 +99,7 @@ fn batch_ids() -> impl Iterator<Item = &'static str> {
         .chain(C4_CHAT_RESPONSES_MESSAGES)
         .chain(C4_CHAT_RESPONSES)
         .chain(C5)
+        .chain(C6)
 }
 
 fn chat_path(id: &str) -> String {
@@ -1163,4 +1169,388 @@ async fn a_deployment_url_with_userinfo_is_refused_even_where_its_host_is_reacha
         .unwrap_err();
     assert!(!error.sent);
     assert!(local.requests().is_empty());
+}
+
+const C6: [&str; 6] = [
+    "hostinger_router",
+    "lm_studio",
+    "novita",
+    "nscale",
+    "scaleway",
+    "xinference",
+];
+
+fn validated(id: &str) -> ValidatedSpec {
+    validate(
+        ProviderSpec::from_toml(spec_text(id)).unwrap(),
+        &KnownIds::default(),
+        &["o200k_base"],
+        builtin_registry(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn hostinger_router_model_rules_select_the_endpoints_by_glob_and_the_last_match_wins() {
+    let spec = validated("hostinger_router");
+    let only = |protocol: Protocol| ProtocolSet::EMPTY.with(protocol);
+    assert_eq!(
+        spec.endpoints_for("claude-sonnet-5"),
+        only(Protocol::Messages)
+    );
+    assert_eq!(spec.endpoints_for("gpt-5.2"), only(Protocol::Responses));
+    assert_eq!(
+        spec.endpoints_for("any-other-model"),
+        only(Protocol::Chat).with(Protocol::Embeddings)
+    );
+}
+
+async fn embed_once(id: &str) -> RecordingServer {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({
+            "object": "list", "model": "m",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.5, 0.25]}],
+            "usage": {"prompt_tokens": 2, "total_tokens": 2}
+        }),
+    ));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new(id, &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text(id));
+    let creds = adapter
+        .credentials_for(Some(SpecProtocol::Embeddings), &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let request: embeddings::Request =
+        serde_json::from_value(json!({"model": "client-name", "input": "hi"})).unwrap();
+    adapter
+        .embed(call(request, &view, &creds, &span))
+        .await
+        .unwrap();
+    server
+}
+
+#[tokio::test]
+async fn novita_sends_its_attribution_header_on_chat_and_embeddings_and_no_other_spec_does() {
+    let (result, server) = send("novita", json!({})).await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].header("x-novita-source"),
+        Some("litellm")
+    );
+    let embedded = embed_once("novita").await;
+    let sent = embedded.requests();
+    assert_eq!(sent[0].path, "/v1/embeddings");
+    assert_eq!(sent[0].header("x-novita-source"), Some("litellm"));
+    assert_eq!(
+        sent[0].header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    let (result, server) = send("nebius", json!({})).await;
+    result.unwrap();
+    assert!(server.requests()[0].header("x-novita-source").is_none());
+}
+
+#[test]
+fn only_the_c6_spec_that_documents_an_enforced_cap_is_bounded_under_a_hard_budget() {
+    let target = Target::new("novita", "http://127.0.0.1:1/v1", "deepseek/deepseek-v3.2");
+    let bound = adapter(spec_text("novita")).bound(
+        &target.view(),
+        &frozen(FrozenBody::Chat(request(json!({"max_tokens": 16})))),
+        &price(),
+    );
+    assert!(bound.is_ok(), "{bound:?}");
+    for id in C6.into_iter().filter(|id| *id != "novita") {
+        assert!(chat_bound(id).is_err(), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn lm_studio_and_xinference_run_without_a_key_and_the_other_c6_specs_refuse_the_call() {
+    for id in ["lm_studio", "xinference"] {
+        let (result, server) = send_with(id, ResolvedCredentials::None).await;
+        result.unwrap();
+        assert!(
+            server.requests()[0].header("authorization").is_none(),
+            "{id}"
+        );
+        let (result, server) = send(id, json!({})).await;
+        result.unwrap();
+        assert_eq!(
+            server.requests()[0].header("authorization"),
+            Some(format!("Bearer {SECRET}").as_str()),
+            "{id}"
+        );
+    }
+    for id in C6
+        .into_iter()
+        .filter(|id| !["lm_studio", "xinference"].contains(id))
+    {
+        let (result, server) = send_with(id, ResolvedCredentials::None).await;
+        assert_eq!(result.unwrap_err().class, UpstreamErrorClass::Auth, "{id}");
+        assert!(server.requests().is_empty(), "{id}");
+    }
+}
+
+#[test]
+fn a_self_hosted_c6_spec_pins_no_address_and_a_deployment_without_one_is_refused() {
+    for id in ["lm_studio", "xinference"] {
+        let spec = validated(id);
+        assert!(spec.deployment_base_url(None).is_err(), "{id}");
+        let own = Url::parse("http://10.0.0.7:1234/v1").unwrap();
+        assert_eq!(spec.deployment_base_url(Some(&own)).unwrap(), own, "{id}");
+    }
+    for id in C6
+        .into_iter()
+        .filter(|id| !["lm_studio", "xinference"].contains(id))
+    {
+        assert!(validated(id).deployment_base_url(None).is_ok(), "{id}");
+    }
+}
+
+#[test]
+fn only_the_builtin_lm_studio_spec_may_reach_a_private_network() {
+    let text = spec_text("lm_studio");
+    let check = |text: &str| {
+        validate(
+            ProviderSpec::from_toml(text).unwrap(),
+            &KnownIds::default(),
+            &["o200k_base"],
+            builtin_registry(),
+        )
+    };
+    assert!(check(text).is_ok());
+    for changed in [
+        text.replace("trust = \"builtin\"", "trust = \"unverified\""),
+        text.replace("id = \"lm_studio\"", "id = \"acme_local\""),
+    ] {
+        let errors = check(&changed).err().unwrap();
+        assert!(errors.contains(&SpecError::PrivateNetworkNotAllowed));
+    }
+    for id in C6.into_iter().filter(|id| *id != "lm_studio") {
+        let spec = ProviderSpec::from_toml(spec_text(id)).unwrap();
+        assert!(!spec.endpoint.allow_private_network, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn lm_studio_takes_a_json_schema_response_format_and_refuses_json_object() {
+    let schema =
+        json!({"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}});
+    let (result, server) = send("lm_studio", json!({"response_format": schema})).await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["response_format"]["type"],
+        "json_schema"
+    );
+    let (result, server) = send(
+        "lm_studio",
+        json!({"response_format": {"type": "json_object"}}),
+    )
+    .await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn lm_studio_declares_chat_and_embeddings_and_no_decision_service() {
+    let spec = ProviderSpec::from_toml(spec_text("lm_studio")).unwrap();
+    assert_eq!(
+        spec.protocols.declared().collect::<Vec<_>>(),
+        [SpecProtocol::Chat, SpecProtocol::Embeddings]
+    );
+    assert!(spec.services.is_empty());
+}
+
+#[tokio::test]
+async fn nscale_accepts_tool_choice_auto_or_none_and_refuses_the_rest() {
+    for accepted in [json!("auto"), json!("none")] {
+        let (result, server) = send("nscale", json!({"tool_choice": accepted})).await;
+        result.unwrap();
+        assert_eq!(server.requests()[0].json()["tool_choice"], accepted);
+    }
+    for refused in [
+        json!("required"),
+        json!({"type": "function", "function": {"name": "f"}}),
+    ] {
+        let (result, server) = send("nscale", json!({"tool_choice": refused})).await;
+        assert_eq!(
+            result.unwrap_err().class,
+            UpstreamErrorClass::BadRequest,
+            "{refused}"
+        );
+        assert!(server.requests().is_empty(), "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn nscale_image_generation_posts_to_its_path_and_bills_the_images_it_returns() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({"created": 1, "data": [{"b64_json": "aGk="}, {"b64_json": "aGk="}]}),
+    ));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new("nscale", &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text("nscale"));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let request: images::GenerateRequest = serde_json::from_value(
+        json!({"model": "client-name", "prompt": "a cat", "n": 2, "size": "512x512"}),
+    )
+    .unwrap();
+    let Outcome::Complete(response, usage) = adapter
+        .generate(call(request, &view, &creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("a response, not a stream");
+    };
+    assert_eq!(response.data.len(), 2);
+    let produced: Decimal = usage
+        .service
+        .iter()
+        .filter(|(unit, _)| matches!(unit, ServiceUnit::ImageCount { .. }))
+        .map(|(_, quantity)| quantity.value())
+        .sum();
+    assert_eq!(produced, Decimal::from(2));
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/images/generations");
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    let body = sent.json();
+    assert_eq!(
+        (&body["model"], &body["n"], &body["prompt"]),
+        (&json!("upstream-model"), &json!(2), &json!("a cat"))
+    );
+}
+
+#[tokio::test]
+async fn scaleway_transcription_is_a_multipart_upload_metered_in_seconds() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({"text": "hello", "duration": 12.25}),
+    ));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new("scaleway", &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text("scaleway"));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let upload = Upload {
+        fields: serde_json::from_value::<audio::TranscriptionRequest>(
+            json!({"model": "client-name", "language": "en"}),
+        )
+        .unwrap(),
+        files: vec![UploadPart {
+            field: "file".to_owned(),
+            filename: Some("a.wav".to_owned()),
+            content_type: Some("audio/wav".to_owned()),
+            body: futures_util::stream::once(std::future::ready(Ok(Bytes::from_static(
+                b"RIFFdata",
+            ))))
+            .boxed(),
+        }],
+    };
+    let Outcome::Complete(response, usage) = adapter
+        .transcribe(call(upload, &view, &creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("a response, not a stream");
+    };
+    assert_eq!(response.text, "hello");
+    assert_eq!(
+        usage
+            .service
+            .get(&ServiceUnit::AudioInSeconds)
+            .map(|quantity| quantity.value()),
+        Some(Decimal::new(1225, 2))
+    );
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/audio/transcriptions");
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    let body = sent.text();
+    assert!(
+        body.contains("name=\"model\"\r\n\r\nupstream-model\r\n"),
+        "{body}"
+    );
+    assert!(body.contains("name=\"language\"\r\n\r\nen\r\n"), "{body}");
+    assert!(body.contains("RIFFdata"));
+}
+
+#[tokio::test]
+async fn scaleway_rerank_posts_the_query_and_documents_and_reads_no_usage_it_did_not_record() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({
+            "id": "r1",
+            "results": [{"index": 1, "relevance_score": 0.9}],
+            "usage": {"total_tokens": 7}
+        }),
+    ));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new("scaleway", &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text("scaleway"));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let request: rerank::Request = serde_json::from_value(
+        json!({"model": "client-name", "query": "q", "documents": ["a", "b"], "top_n": 1}),
+    )
+    .unwrap();
+    let (response, usage) = adapter
+        .rerank(call(request, &view, &creds, &span))
+        .await
+        .unwrap();
+    assert_eq!(response.results.len(), 1);
+    assert_eq!(usage.input_uncached, 0);
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/rerank");
+    assert_eq!(
+        sent.json(),
+        json!({"model": "upstream-model", "query": "q", "documents": ["a", "b"], "top_n": 1})
+    );
+}
+
+#[tokio::test]
+async fn xinference_forwards_what_its_pages_show_and_refuses_the_rest() {
+    let (result, server) = send(
+        "xinference",
+        json!({"reasoning_effort": "low", "stream_options": {"include_usage": true}, "temperature": 0.5}),
+    )
+    .await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["reasoning_effort"], "low");
+    assert_eq!(body["stream_options"]["include_usage"], true);
+    for refused in [
+        json!({"tool_choice": "auto"}),
+        json!({"seed": 1}),
+        json!({"n": 2}),
+    ] {
+        let (result, server) = send("xinference", refused.clone()).await;
+        assert_eq!(
+            result.unwrap_err().class,
+            UpstreamErrorClass::BadRequest,
+            "{refused}"
+        );
+        assert!(server.requests().is_empty(), "{refused}");
+    }
 }

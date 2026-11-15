@@ -1,0 +1,64 @@
+# Nscale (plan P5 Task 29, batch C6). Evidence: https://docs.nscale.com/api-reference/inference/create-chat-completion.md and create-image.md (OpenAPI pages, server https://inference.api.nscale.com, POST /v1/chat/completions and /v1/images/generations, HTTP bearer auth, checked 2026-11-15, doc, not recorded). The guide pages under docs.nscale.com/docs sit behind an access code and were not read. The reference (litellm/llms/nscale) names the same base with /v1.
+# The chat page documents both max_tokens and max_completion_tokens without saying which one is the cap, max_tokens is kept (reference) and the other renamed to it, and does not say the cap is enforced. tool_choice is documented as auto and none only (required is not supported), so only those two strings are accepted and the object form is refused. Usage is a required object of the three token counts, streamed usage comes with stream_options.include_usage. The image page documents model, prompt, size and n, answers created and data[].b64_json with no usage, so the images are metered by count. It lists errors 400, 401, 404, 429, 500, 502 and 503 and never says a request was not processed: nothing settles at zero on a status.
+schema_version = 1
+id = "nscale"
+display_name = "Nscale"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://inference.api.nscale.com/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+image_generations = "/images/generations"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "response_format", "seed", "logprobs", "top_logprobs", "logit_bias", "presence_penalty",
+  "frequency_penalty", "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.chat.allowed_values]
+tool_choice = ["auto", "none"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.images_generate]
+units = "count"
+
+[capabilities]
+tools = true
