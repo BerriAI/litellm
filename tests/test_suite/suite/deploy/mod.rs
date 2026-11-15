@@ -6,6 +6,7 @@ use litellm_test_suite::live::{evaluate, mode, skip_log};
 use litellm_test_suite::workspace_root;
 use rand::RngCore;
 
+mod compose;
 mod crypto;
 mod helm;
 
