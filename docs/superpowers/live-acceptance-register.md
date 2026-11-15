@@ -791,3 +791,15 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | nscale chat、images | `LITELLM_TEST_NSCALE_API_KEY` | `max_tokens` 与 `max_completion_tokens` 哪一个是上限（实现发 `max_tokens`），`tool_choice` 只接受 `auto` 与 `none`，图像 `size` 的取值与 `n` 的上限，`response_format` 是否被图像端点接受（页面只有 `b64_json`），指南页在访问码之后没读 |
 | scaleway chat、transcription、rerank | `LITELLM_TEST_SCALEWAY_API_KEY` | 官方 OpenAPI schema 对抓取返回 403 没读到，chat 参数表只含指南页出现的八个，`/rerank` 的响应形状与计费字段，转写响应是否带 `duration` 或 `usage`，转写 `response_format` 取值与文件限制，流式用量 |
 | xinference chat | 自建 Xinference 服务 | 鉴权开启时 Bearer 是否被接受，示例响应里 `usage` 为 `-1` 是否真实出现（真实出现时类型化响应拒绝负数，调用已执行却以 malformed 失败，需要引擎改动，等裁定），`stream`、`tools`、`reasoning_effort` 是否按页面工作，图像端点的 `url` 是否总是服务器本地路径，`b64_json` 何时出现，`n` 与 `size` |
+
+## 56. P5 Task 30 批 1 登记（D1 的 amazon_nova、compactifai、friendliai、heroku、modelscope，E-P5T30-1 至 E-P5T30-4）
+
+下列事实取自 2026-11-16 读到的厂商页（doc，未录制）与改写前网关的配置。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| amazon_nova chat | `LITELLM_TEST_AMAZON_NOVA_API_KEY` | 官方文档不可读，基址 `https://api.nova.amazon.com/v1` 与参数表来自参考实现，输出上限用 `max_tokens` 还是 `max_completion_tokens`，`reasoning_effort` 取值（AWS 页写 low 与 high，第三方写 low、medium、high），流式 `usage`，响应是否带 `usage.cost` |
+| compactifai chat | `LITELLM_TEST_COMPACTIFAI_API_KEY` | 基址 `https://api.compactif.ai/v1`、`/models` 路径与参数表来自参考实现，`response_format` 是否被接受，工具调用与 JSON 模式，流式用量 |
+| friendliai chat | `LITELLM_TEST_FRIENDLIAI_API_KEY` | 路径 `/serverless/v1/chat/completions`，回传 `reasoning_content` 是否被接受，`tools` 与 `response_format` 同时出现时的 422，页面只列 200 与 422，其它状态码，`reasoning_effort` 取值，是否需要 `X-Friendli-Team` |
+| heroku chat | 一个带 Managed Inference 的 Heroku 应用（`INFERENCE_URL`、`INFERENCE_KEY`） | `content` 为列表（含 `image_url`）时是否被接受，页面写默认 `tool_choice` 为 `required`，`temperature` 超过 1.0 的状态，流式用量与错误码，`reasoning` 对象（响应）的形状，`allow_ignored_params` 未声明 |
+| modelscope chat | `LITELLM_TEST_MODELSCOPE_API_KEY` | 页面无正文，参数表来自参考实现，视觉模型的 `image_url` 列表，打平文本列表是否需要分隔符（实现无分隔符拼接，与参考实现一致），流式用量，限流状态 |
