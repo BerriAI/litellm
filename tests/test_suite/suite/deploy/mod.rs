@@ -7,6 +7,7 @@ use litellm_test_suite::workspace_root;
 use rand::RngCore;
 
 mod crypto;
+mod helm;
 
 pub(crate) const NETWORK_VAR: &str = "LITELLM_TEST_NETWORK";
 
@@ -112,4 +113,8 @@ pub(crate) fn check_config_passes(case: &str, bootstrap_toml: &str) {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+pub(crate) fn at<'a>(value: &'a serde_yaml::Value, path: &str) -> &'a serde_yaml::Value {
+    path.split('.').fold(value, |current, key| &current[key])
 }
