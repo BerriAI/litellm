@@ -28,7 +28,8 @@ use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
 use litellm_app::auth::Authenticator;
 use litellm_app::billing::{ExpiredOpHook, RecoveryLoop};
-use litellm_app::cache::{ResponseCache, RetentionNotRecorded};
+use litellm_app::cache::ResponseCache;
+use litellm_app::cache::retention::{RetentionDefaults, SnapshotRetention};
 use litellm_app::catalog::CatalogRefreshJob;
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::seed::{SeedError, SeedImporter};
@@ -1000,7 +1001,13 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             Arc::clone(&team_sealer),
             snapshot.clone(),
             Arc::clone(&clock),
-            Arc::new(RetentionNotRecorded),
+            Arc::new(SnapshotRetention::new(
+                snapshot.clone(),
+                RetentionDefaults {
+                    request_log_days: cfg.retention.request_log_days,
+                    body_days: cfg.retention.body_days,
+                },
+            )),
         ),
         cfg.cache.lookup_timeout,
     );

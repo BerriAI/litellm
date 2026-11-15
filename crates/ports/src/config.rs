@@ -145,6 +145,9 @@ pub struct OrgRow {
     pub end_user_default_policy: Option<LimitPolicy>,
     /// The organization's logging policy (§8.19.8); `None` leaves the defaults.
     pub logging_policy: Option<LoggingPolicy>,
+    /// How long request logs may be kept, in days; `None` takes the platform default and `0`
+    /// keeps nothing (§8.26.4).
+    pub request_log_retention_days: Option<u32>,
     /// The platform system organization (D30).
     pub is_system: bool,
 }
@@ -172,6 +175,9 @@ pub struct TeamRow {
     pub logging_policy: Option<LoggingPolicy>,
     /// The team's retention control for stored Responses (§8.15); `honor` when none is set.
     pub store_policy: StorePolicy,
+    /// How long request and response bodies may be kept, in days; `None` takes the platform
+    /// default and `0` keeps nothing (§8.26.4).
+    pub body_retention_days: Option<u32>,
     /// The organization's `org-system` team (D30).
     pub is_system: bool,
 }

@@ -333,7 +333,8 @@ async fn fetch_orgs(
 ) -> Result<BTreeMap<OrgId, OrgRow>, SnapshotError> {
     let rows = sqlx::query!(
         "SELECT id, name, limit_policy, version, allowed_models, end_user_auto_create, \
-         end_user_cap, end_user_default_policy, logging_policy, is_system FROM organizations \
+         end_user_cap, end_user_default_policy, logging_policy, request_log_retention_days, \
+         is_system FROM organizations \
          WHERE deleted_at IS NULL AND id = ANY($1) ORDER BY id",
         ids
     )
@@ -357,6 +358,10 @@ async fn fetch_orgs(
                 r.end_user_default_policy,
             )?,
             logging_policy: logging_policy("organizations", r.id, r.logging_policy)?,
+            request_log_retention_days: r
+                .request_log_retention_days
+                .map(|days| unsigned("organizations", r.id, "request_log_retention_days", days))
+                .transpose()?,
             is_system: r.is_system,
         };
         out.insert(row.id, row);
@@ -425,7 +430,7 @@ async fn fetch_teams(
     let rows = sqlx::query!(
         "SELECT id, org_id, name, limit_policy, version, allowed_models, model_aliases, blocked, \
          allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, \
-         store_policy, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
+         store_policy, body_retention_days, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
     )
     .fetch_all(conn)
@@ -454,6 +459,10 @@ async fn fetch_teams(
                 .map(|value| json("teams", r.id, "store_policy", value))
                 .transpose()?
                 .unwrap_or_default(),
+            body_retention_days: r
+                .body_retention_days
+                .map(|days| unsigned("teams", r.id, "body_retention_days", days))
+                .transpose()?,
             is_system: r.is_system,
         });
     }
