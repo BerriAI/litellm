@@ -11,6 +11,8 @@ CREATE TABLE organizations (
   end_user_default_policy jsonb,
   allowed_cidrs cidr[], auth_policy jsonb NOT NULL DEFAULT '{}',   -- P6：allowed_cidrs 为 NULL = 未配置该层
   logging_policy jsonb,   -- P8：NULL = 不覆盖上层的日志策略（§8.19.8）
+  public_skills_index boolean NOT NULL DEFAULT false, skill_search_embedding_model text,   -- P9（§8.23.4、§8.23.7）
+  request_log_retention_days integer CHECK (request_log_retention_days >= 0),   -- P9：NULL 取平台默认，0 为不保留
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
@@ -26,6 +28,9 @@ CREATE TABLE teams (
   allow_request_modification boolean NOT NULL DEFAULT false,   -- P8 H-T39-2：false = 请求体不得带 guardrails 等字段（fail closed）
   disable_global_guardrails boolean NOT NULL DEFAULT false, opted_out_global_guardrails uuid[] NOT NULL DEFAULT '{}',   -- P8 H-T39-2：默认不退出任何全局 guardrail
   managed_by_provider_id uuid, scim_detached_at timestamptz,   -- P6；外键在身份块（identity_providers 晚于本表创建）
+  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：空 = 不受限
+  allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
+  body_retention_days integer CHECK (body_retention_days >= 0),   -- P9：NULL 取平台默认，0 为不保留
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
   UNIQUE (id, org_id) -- 复合外键目标（PF10）：账本行的 team 必须属于其 org
@@ -41,6 +46,8 @@ CREATE TABLE users (
   password_hash text, password_changed_at timestamptz, managed_by_provider_id uuid,   -- P6；外键在身份块
   platform_role_granted_by_provider_id uuid,   -- P6；外键在身份块；仅 IdP 角色同步授予的平台角色有值
   display_name text CHECK (display_name IS NULL OR char_length(display_name) BETWEEN 1 AND 128),   -- P6 Task 24；SSO webhook 返回的显示名
+  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：空 = 不受限
+  allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
   CHECK (platform_role_granted_by_provider_id IS NULL OR platform_role IS NOT NULL)
@@ -49,6 +56,8 @@ CREATE UNIQUE INDEX users_email_live ON users (lower(email)) WHERE deleted_at IS
 CREATE TABLE projects (
   id uuid PRIMARY KEY, org_id uuid NOT NULL, team_id uuid NOT NULL, name text NOT NULL, limit_policy jsonb,
   allowed_models text[] NOT NULL DEFAULT '{}', priority_class text,
+  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：空 = 不受限
+  allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id), UNIQUE (id, team_id)
@@ -126,6 +135,8 @@ CREATE TABLE api_keys (
   allowed_passthrough_routes text[], denied_passthrough_routes text[],   -- P4 passthrough_route_acl（Task 24）
   logging_policy jsonb,   -- P8（§8.19.8）
   disable_global_guardrails boolean NOT NULL DEFAULT false,   -- P8 H-T39-2
+  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：空 = 不受限
+  allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   CHECK ((state = 'blocked') = (cardinality(block_reasons) > 0)),
@@ -170,12 +181,23 @@ CREATE TABLE credentials (
 );
 CREATE UNIQUE INDEX credentials_owner_name ON credentials (owner_org, name) NULLS NOT DISTINCT;
 CREATE INDEX credentials_kek ON credentials (kek_id);
+CREATE TABLE subscription_accounts (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  provider text NOT NULL CHECK (provider <> ''), account_id text NOT NULL CHECK (account_id <> ''), label text,
+  monthly_fee numeric NOT NULL CHECK (monthly_fee >= 0), currency text NOT NULL DEFAULT 'USD' CHECK (currency ~ '^[A-Z]{3}$'),
+  billing_period_start date NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX subscription_accounts_owner_name_live ON subscription_accounts (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX subscription_accounts_owner_account_live ON subscription_accounts (owner_org, provider, account_id) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 CREATE TABLE model_groups (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL,
   aliases text[] NOT NULL DEFAULT '{}', admission jsonb NOT NULL DEFAULT '{}',   -- D14：domain GroupAdmission
   -- P3 D26、D27：通配 group（§8.4.2.2）；三个 jsonb 只经 domain RoutingPolicy、CachePolicy、WildcardPolicy 读写
   kind text NOT NULL DEFAULT 'exact' CHECK (kind IN ('exact','wildcard')),
   routing_policy jsonb NOT NULL DEFAULT '{}', cache_policy jsonb NOT NULL DEFAULT '{}', wildcard jsonb,
+  public boolean NOT NULL DEFAULT false,   -- P9（§8.23.17）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
   CHECK ((kind = 'wildcard') = (wildcard IS NOT NULL))
@@ -191,6 +213,7 @@ CREATE TABLE deployments (
   -- P3 D26、D27：endpoint 只经 domain Endpoint、params 只经 DeploymentParams 读写；通配 group 下 upstream_model 含 {capture}
   upstream_model text NOT NULL, protocol text, weight integer NOT NULL DEFAULT 1 CHECK (weight >= 0),
   region text, tags text[] NOT NULL DEFAULT '{}', params jsonb NOT NULL DEFAULT '{}',
+  subscription_account_id uuid REFERENCES subscription_accounts (id),   -- P9（§8.23.20）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
@@ -257,13 +280,126 @@ CREATE TABLE access_groups (
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   UNIQUE NULLS NOT DISTINCT (owner_org, name)
 );
+-- P9 平台资源表（§8.23）：grants 的资源列需要它们，故位于 grants 之前。名称只在存活行中唯一（R4）
+CREATE TABLE blobs (
+  blob_id uuid NOT NULL, chunk_no integer NOT NULL CHECK (chunk_no >= 0),
+  data bytea NOT NULL CHECK (octet_length(data) <= 8388608), sealed_by_team uuid NOT NULL REFERENCES teams (id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (blob_id, chunk_no)
+);
+CREATE TABLE prompts (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  source_kind text NOT NULL CHECK (source_kind IN ('inline','dotprompt','gitlab','bitbucket','generic_api','arize_phoenix','langfuse','humanloop')),
+  source_config jsonb NOT NULL DEFAULT '{}', credential_id uuid REFERENCES credentials (id), tracked_refs text[] NOT NULL DEFAULT '{}',
+  description text, managed_by text CHECK (managed_by IN ('seed')),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX prompts_owner_name_live ON prompts (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE prompt_versions (
+  id uuid PRIMARY KEY, prompt_id uuid NOT NULL REFERENCES prompts (id), environment text NOT NULL DEFAULT 'development' CHECK (environment <> ''),
+  version_no integer NOT NULL CHECK (version_no >= 1), template jsonb NOT NULL,
+  content_hash text NOT NULL CHECK (content_hash ~ '^[0-9a-f]{64}$'), source_ref text, source_commit text,
+  origin text NOT NULL CHECK (origin IN ('api','sync','on_demand')), created_by_user_id uuid REFERENCES users (id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (prompt_id, environment, version_no)
+);
+CREATE TABLE policies (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  version_no integer NOT NULL CHECK (version_no >= 1), status text NOT NULL CHECK (status IN ('draft','published','production')),
+  parent_version_id uuid REFERENCES policies (id), inherit_policy_name text, description text,
+  guardrails_add text[] NOT NULL DEFAULT '{}', guardrails_remove text[] NOT NULL DEFAULT '{}',
+  condition jsonb, pipeline jsonb, published_at timestamptz, production_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  UNIQUE NULLS NOT DISTINCT (owner_org, name, version_no)
+);
+CREATE UNIQUE INDEX policies_one_production ON policies (owner_org, name) NULLS NOT DISTINCT WHERE status = 'production';
+CREATE TABLE policy_attachments (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), policy_name text NOT NULL CHECK (policy_name <> ''),
+  is_global boolean NOT NULL DEFAULT false, team_patterns text[] NOT NULL DEFAULT '{}', key_patterns text[] NOT NULL DEFAULT '{}',
+  model_patterns text[] NOT NULL DEFAULT '{}', tags text[] NOT NULL DEFAULT '{}', priority integer, is_default boolean NOT NULL DEFAULT false,
+  scope_orgs uuid[] NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  CHECK (owner_org IS NULL OR cardinality(scope_orgs) = 0)
+);
+CREATE TABLE skills (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  team_id uuid REFERENCES teams (id), owner_principal text, display_title text, description text, instructions text,
+  visibility text NOT NULL DEFAULT 'private' CHECK (visibility IN ('private','public')),
+  latest_version text, archive_blob_id uuid, archive_sha256 text CHECK (archive_sha256 ~ '^[0-9a-f]{64}$'),
+  archive_size bigint CHECK (archive_size >= 0), metadata jsonb NOT NULL DEFAULT '{}', embedding real[],
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  CHECK ((archive_blob_id IS NULL) = (archive_sha256 IS NULL) AND (archive_blob_id IS NULL) = (archive_size IS NULL))
+);
+CREATE UNIQUE INDEX skills_owner_name_live ON skills (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE search_tools (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  provider text NOT NULL CHECK (provider <> ''), credential_id uuid REFERENCES credentials (id),
+  params jsonb NOT NULL DEFAULT '{}', info jsonb NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE INDEX search_tools_owner_name ON search_tools (owner_org, name) WHERE deleted_at IS NULL;
+CREATE TABLE claude_code_plugins (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name ~ '^[a-z0-9]+(-[a-z0-9]+)*$'),
+  plugin_version text, description text, manifest jsonb NOT NULL, enabled boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX claude_code_plugins_owner_name_live ON claude_code_plugins (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE ui_plugins (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
+  display_name text, url text NOT NULL CHECK (url <> ''), credential_id uuid REFERENCES credentials (id), enabled boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX ui_plugins_owner_name_live ON ui_plugins (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE TABLE memories (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), team_id uuid, user_id uuid REFERENCES users (id),
+  key text NOT NULL CHECK (key <> ''), value_ciphertext bytea NOT NULL, dek_team_id uuid NOT NULL REFERENCES teams (id),
+  metadata jsonb NOT NULL DEFAULT '{}', created_by_user_id uuid REFERENCES users (id),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
+  CHECK (num_nonnulls(team_id, user_id) >= 1),
+  UNIQUE (org_id, key)
+);
+CREATE INDEX memories_org_key_prefix ON memories (org_id, key text_pattern_ops);
+CREATE TABLE workflow_runs (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), team_id uuid NOT NULL, owner_principal text NOT NULL,
+  session_id text NOT NULL, workflow_type text NOT NULL CHECK (workflow_type <> ''), status text NOT NULL DEFAULT 'pending' CHECK (status <> ''),
+  input jsonb, output jsonb, metadata jsonb, next_seq bigint NOT NULL DEFAULT 1 CHECK (next_seq >= 1),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
+  UNIQUE (org_id, session_id)
+);
+CREATE INDEX workflow_runs_type_status ON workflow_runs (org_id, workflow_type, status);
+CREATE TABLE workflow_events (
+  id uuid PRIMARY KEY, run_id uuid NOT NULL REFERENCES workflow_runs (id) ON DELETE CASCADE,
+  event_type text NOT NULL CHECK (event_type <> ''), step_name text NOT NULL, sequence_number bigint NOT NULL CHECK (sequence_number >= 1),
+  data jsonb, created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (run_id, sequence_number)
+);
+CREATE TABLE workflow_messages (
+  id uuid PRIMARY KEY, run_id uuid NOT NULL REFERENCES workflow_runs (id) ON DELETE CASCADE,
+  role text NOT NULL CHECK (role <> ''), content text NOT NULL, sequence_number bigint NOT NULL CHECK (sequence_number >= 1),
+  session_id text, created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (run_id, sequence_number)
+);
 CREATE TABLE grants (
   id uuid PRIMARY KEY, model_group_id uuid REFERENCES model_groups (id),
   mcp_server_id uuid REFERENCES mcp_servers (id), mcp_toolset_id uuid REFERENCES mcp_toolsets (id), access_group_id uuid REFERENCES access_groups (id),
+  search_tool_id uuid REFERENCES search_tools (id), claude_code_plugin_id uuid REFERENCES claude_code_plugins (id),
+  prompt_id uuid REFERENCES prompts (id), skill_id uuid REFERENCES skills (id),
   org_id uuid REFERENCES organizations (id), team_id uuid REFERENCES teams (id), project_id uuid REFERENCES projects (id),
   created_by_user_id uuid NOT NULL REFERENCES users (id), created_at timestamptz NOT NULL DEFAULT now(),
-  CHECK (num_nonnulls(model_group_id, mcp_server_id, mcp_toolset_id, access_group_id) = 1), CHECK (num_nonnulls(org_id, team_id, project_id) = 1),
-  UNIQUE NULLS NOT DISTINCT (model_group_id, mcp_server_id, mcp_toolset_id, access_group_id, org_id, team_id, project_id)
+  CHECK (num_nonnulls(model_group_id, mcp_server_id, mcp_toolset_id, access_group_id, search_tool_id, claude_code_plugin_id, prompt_id, skill_id) = 1),
+  CHECK (num_nonnulls(org_id, team_id, project_id) = 1),
+  UNIQUE NULLS NOT DISTINCT (model_group_id, mcp_server_id, mcp_toolset_id, access_group_id, search_tool_id, claude_code_plugin_id, prompt_id, skill_id,
+    org_id, team_id, project_id)
 );
 CREATE TABLE audit_log (
   id uuid PRIMARY KEY, at timestamptz NOT NULL DEFAULT clock_timestamp(), actor_kind text NOT NULL CHECK (actor_kind IN ('user','key','master_key','system')),
