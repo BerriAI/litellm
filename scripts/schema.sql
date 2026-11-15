@@ -681,7 +681,7 @@ CREATE TABLE billing_operations (
   captured_model text,                       -- P8 D13：租约恢复事件按该模型补价
   charge_policy text NOT NULL CHECK (charge_policy IN ('billable','metered_only')),
   origin text NOT NULL CHECK (origin IN ('user','router_classifier','router_embedding','compaction','shadow_eval','judge',
-    'harness','rag_subcall','estimator','probe','system')),
+    'harness','rag_subcall','estimator','probe','policy_template_assist','system')),
   settlement_contract text NOT NULL CHECK (settlement_contract IN ('metered','price_contract')),
   state text NOT NULL CHECK (state IN ('reserved','dispatched','async_pending','uncertain','settled','cancelled')),
   settlement_basis text CHECK (settlement_basis IN ('authoritative','proven_zero','contract_estimated','partial_evidence','unknown')),
