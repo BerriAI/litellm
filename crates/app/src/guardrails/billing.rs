@@ -12,8 +12,7 @@ use futures_util::future::BoxFuture;
 use litellm_domain::billing::{AttachedRole, CallEnd, ChargePolicy};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, GUARDRAIL_OUTPUT_CHARS_PER_TOKEN, Unboundable, UpperBound,
-    price_upper_bound, unit_upper_bound,
+    BoundInputs, BoundUnit, Unboundable, UpperBound, price_upper_bound, unit_upper_bound,
 };
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::guardrails::Mode;
@@ -44,11 +43,17 @@ const UNPRICED: Unboundable = Unboundable {
 
 pub struct GuardrailAttached {
     clock: Arc<dyn Clock>,
+    output_chars_per_token: u64,
 }
 
 impl GuardrailAttached {
-    pub fn new(clock: Arc<dyn Clock>) -> GuardrailAttached {
-        GuardrailAttached { clock }
+    /// `output_chars_per_token` is the most characters one output token of a response is assumed to
+    /// carry when a check of the response is bounded from the output token cap.
+    pub fn new(clock: Arc<dyn Clock>, output_chars_per_token: u64) -> GuardrailAttached {
+        GuardrailAttached {
+            clock,
+            output_chars_per_token,
+        }
     }
 
     fn usage_bound(
@@ -99,10 +104,9 @@ impl GuardrailAttached {
     ) -> Result<AttachedDraft, AppError> {
         let (chars, images) = match mode {
             Mode::PostCall => (
-                guard.plugin.capped_chars(
-                    call.max_output
-                        .saturating_mul(GUARDRAIL_OUTPUT_CHARS_PER_TOKEN),
-                ),
+                guard
+                    .plugin
+                    .capped_chars(call.max_output.saturating_mul(self.output_chars_per_token)),
                 0,
             ),
             _ => guard.plugin.inspected_size(call.request),

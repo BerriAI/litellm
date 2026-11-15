@@ -24,6 +24,7 @@ use litellm_app::guardrails::stream::StreamLimits;
 use litellm_app::plugins::PluginRejection;
 use litellm_app::{OsRandom, SystemClock};
 use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::RequestFacts;
@@ -661,7 +662,7 @@ async fn a_guardrail_model_call_is_billed_to_the_caller_and_not_guardrailed_agai
         models.connect(&rig.svc);
         wire(&rig, registry, models);
         rig.attached
-            .delegate(Arc::new(GuardrailAttached::new(Arc::new(SystemClock))));
+            .delegate(Arc::new(GuardrailAttached::new(Arc::new(SystemClock), GUARDRAIL_OUTPUT_CHARS_PER_TOKEN)));
 
         let (request, outcome) = call(&rig, body("home-judged", "hi", None)).await;
         assert!(reached_upstream(&outcome), "{outcome:?}");

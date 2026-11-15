@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS \"day!\" FROM guardrail_results ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "day!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b077180d1d945bc7ab9c72baf3544ea2b4cdd9ee2115751e0a5402e2877e6c0c"
+}

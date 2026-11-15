@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO guardrail_results (created_at, request_id, guardrail_id, mode, status, duration_ms, org_id)\n         VALUES ($1::text::timestamptz, gen_random_uuid(), gen_random_uuid(), 'pre_call', 'success', 1, $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1a8c44a32795065967d55912967e92d1b552328d00d9a28c9fad04c724cb0fbc"
+}

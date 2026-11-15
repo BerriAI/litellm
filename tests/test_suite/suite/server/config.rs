@@ -506,3 +506,39 @@ async fn check_config_validates_the_org_egress_switch() {
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains(key), "{stderr}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn check_config_bounds_the_guardrail_keys() {
+    let fx = Fixture::new("server_config_guardrails");
+    for (key, value) in [
+        ("guardrails.output_chars_per_token", 0),
+        ("guardrails.output_chars_per_token", 4097),
+        ("guardrails.results_retention_days", 0),
+        ("guardrails.results_retention_days", 3651),
+    ] {
+        let text = with(&fx, key, toml::Value::Integer(value));
+        let (code, stderr) = check_config(&format!("server_config_{key}_{value}"), &text);
+        assert_eq!(code, Some(2), "{key}={value}: {stderr}");
+        assert!(
+            stderr.contains(key.rsplit('.').next().unwrap()),
+            "{key}={value}: {stderr}"
+        );
+    }
+    let mut valid = fx.config();
+    set(
+        &mut valid,
+        "guardrails.output_chars_per_token",
+        toml::Value::Integer(128),
+    );
+    set(
+        &mut valid,
+        "guardrails.results_retention_days",
+        toml::Value::Integer(30),
+    );
+    let (code, stderr) = check_config(
+        "server_config_guardrails_valid",
+        &toml::to_string(&valid).unwrap(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+}
