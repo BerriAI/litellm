@@ -841,6 +841,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 30: D1 消息转换与响应覆盖批（13 个）
 
+**状态（批 1 已实现 amazon_nova、compactifai、friendliai、heroku、modelscope，E-P5T30-1 至 E-P5T30-4，已回写设计 §7.4.2，live 登记 §56）**：amazon_nova 与 compactifai 的参考钩子没有需要保留的行为，实现为纯配置 spec（台账 mode 改为 spec），heroku 与 modelscope 共用 `quirks/flat_text.rs`，friendliai 有自己的钩子，测试并入 `infra_providers/p5_c1.rs`。其余 8 个（nadir、oobabooga、sambanova、deepinfra、ovhcloud、moonshot、zai、bigmodel）未做。
+
 批内：amazon_nova、compactifai、friendliai、heroku、modelscope、nadir、oobabooga、sambanova、deepinfra、ovhcloud、moonshot、zai、bigmodel（zai 子类）。
 
 - [ ] **Step 1: 核对并写失败测试**：BT-D 通用用例（`d1`），钩子用例 `amazon_nova_quirk_transform_response_override`、`compactifai_quirk_transform_response_override`、`nadir_quirk_transform_response_override`、`oobabooga_quirk_transform_response_override`、`friendliai_quirk_message_conversion`、`heroku_quirk_message_conversion`、`modelscope_quirk_message_conversion`、`sambanova_quirk_message_conversion`、`deepinfra_quirk_tool_message_content_conversion`、`ovhcloud_quirk_custom_stream_parser`、`moonshot_quirk_required_tool_choice_injects_a_message`、`moonshot_quirk_reasoning_content_backfill`、`zai_quirk_json_schema_unsupported_rewrites_the_prompt`、`zai_quirk_cache_control_stripped`、`bigmodel_inherits_the_zai_hook`，另加 `amazon_nova_own_cost_calculation_is_not_used_for_settlement`（Nova API 的自有成本计算不参与结算，OD-15）。
