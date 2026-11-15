@@ -113,6 +113,7 @@ zeroize.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util.workspace = true
 http-body-util.workspace = true
+serde_yaml = "0.9.34"
 
 [lints]
 workspace = true
