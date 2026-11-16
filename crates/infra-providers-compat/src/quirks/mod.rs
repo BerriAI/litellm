@@ -16,6 +16,7 @@ mod flat_text;
 mod friendliai;
 mod groq;
 mod mistral;
+mod moonshot;
 mod together_ai;
 mod xai;
 
@@ -34,6 +35,7 @@ pub static BUILTIN_QUIRKS: QuirkRegistry = phf::phf_map! {
     "modelscope" => &flat_text::MODELSCOPE,
     "sambanova" => &flat_text::SAMBANOVA,
     "deepinfra" => &deepinfra::DEEPINFRA,
+    "moonshot" => &moonshot::MOONSHOT,
 };
 
 pub fn builtin_registry() -> &'static QuirkRegistry {

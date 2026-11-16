@@ -1556,7 +1556,7 @@ async fn xinference_forwards_what_its_pages_show_and_refuses_the_rest() {
     }
 }
 
-const D1: [&str; 9] = [
+const D1: [&str; 10] = [
     "amazon_nova",
     "compactifai",
     "friendliai",
@@ -1566,12 +1566,13 @@ const D1: [&str; 9] = [
     "oobabooga",
     "sambanova",
     "deepinfra",
+    "moonshot",
 ];
 
 #[tokio::test]
 async fn heroku_and_modelscope_flatten_a_list_of_text_parts_and_keep_a_list_with_an_image() {
     let image = json!({"type": "image_url", "image_url": {"url": "https://example.test/a.png"}});
-    for id in ["heroku", "modelscope", "sambanova"] {
+    for id in ["heroku", "modelscope", "sambanova", "moonshot"] {
         let (result, server) = send(
             id,
             user_content(json!([{"type": "text", "text": "ab"}, {"type": "text", "text": "cd"}])),
@@ -1941,6 +1942,81 @@ async fn nadir_settles_from_the_token_counts_whatever_cost_its_metadata_quotes()
         json!({"tools": [{"type": "function", "function": {"name": "f"}}]}),
     )
     .await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn moonshot_caps_the_temperature_at_one_and_raises_a_low_one_for_several_choices() {
+    for (extra, expected) in [
+        (json!({"temperature": 1.5}), 1.0),
+        (json!({"temperature": 0.5}), 0.5),
+        (json!({"temperature": 0.1}), 0.1),
+        (json!({"temperature": 0.1, "n": 2}), 0.3),
+        (json!({"temperature": 0.0, "n": 3}), 0.3),
+        (json!({"temperature": 0.6, "n": 2}), 0.6),
+        (json!({"temperature": 1.8, "n": 2}), 1.0),
+    ] {
+        let (result, server) = send("moonshot", extra.clone()).await;
+        result.unwrap();
+        assert_eq!(
+            server.requests()[0].json()["temperature"].as_f64(),
+            Some(expected),
+            "{extra}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn moonshot_sends_a_required_tool_choice_as_a_user_message_except_for_kimi_k3_1_pro() {
+    let tools = json!([{"type": "function", "function": {"name": "f"}}]);
+    let (result, server) = send_to_model(
+        "moonshot",
+        "kimi-k2",
+        json!({"tools": tools, "tool_choice": "required"}),
+    )
+    .await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert!(body.get("tool_choice").is_none());
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(
+        messages[1]["content"],
+        "Please select a tool to handle the current issue."
+    );
+    assert!(body.get("tools").is_some());
+    let (result, server) = send_to_model(
+        "moonshot",
+        "kimi-k3.1-pro",
+        json!({"tools": tools, "tool_choice": "required"}),
+    )
+    .await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["tool_choice"], "required");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    let (result, server) = send_to_model(
+        "moonshot",
+        "kimi-k2",
+        json!({"tools": tools, "tool_choice": "auto"}),
+    )
+    .await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["tool_choice"], "auto");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn moonshot_takes_the_three_documented_reasoning_efforts_and_refuses_others() {
+    for accepted in ["low", "high", "max"] {
+        let (result, server) = send("moonshot", json!({"reasoning_effort": accepted})).await;
+        result.unwrap();
+        assert_eq!(server.requests()[0].json()["reasoning_effort"], accepted);
+    }
+    let (result, server) = send("moonshot", json!({"reasoning_effort": "medium"})).await;
     assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
     assert!(server.requests().is_empty());
 }

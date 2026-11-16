@@ -105,6 +105,7 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("oobabooga", include_str!("../specs/oobabooga.toml")),
     ("sambanova", include_str!("../specs/sambanova.toml")),
     ("deepinfra", include_str!("../specs/deepinfra.toml")),
+    ("moonshot", include_str!("../specs/moonshot.toml")),
     (
         "openai",
         include_str!("../../infra-providers-openai/specs/openai.toml"),
