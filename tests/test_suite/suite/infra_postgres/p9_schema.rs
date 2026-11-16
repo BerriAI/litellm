@@ -537,18 +537,14 @@ async fn owner_org_name_is_unique_with_nulls_not_distinct_for_every_named_resour
 }
 
 #[tokio::test]
-async fn search_tools_may_share_a_name() {
-    let db = TestDb::fresh("p9_schema_search_same_name").unwrap();
+async fn search_tool_name_is_unique_per_owner_among_live_rows() {
+    let db = TestDb::fresh("p9_schema_search_name").unwrap();
     let pool = db.pool().await.unwrap();
-    for _ in 0..2 {
-        sqlx::query!(
-            "INSERT INTO search_tools (id, name, provider) VALUES ($1, 'web', 'provider')",
-            new_id()
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
+    named_table_is_unique_among_live_rows!(
+        &pool,
+        "INSERT INTO search_tools (id, owner_org, name, provider) VALUES ($1, $2, $3, 'provider')",
+        "UPDATE search_tools SET deleted_at = now() WHERE name = $1 AND owner_org IS NULL"
+    );
 }
 
 #[tokio::test]
