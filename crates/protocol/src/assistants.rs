@@ -143,7 +143,7 @@ pub struct Run {
     pub thread_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assistant_id: Option<String>,
-    /// `null` until the run reaches a terminal or `requires_action` state.
+    /// `null` until the run reaches a terminal state; a run stopped at `requires_action` carries none.
     #[serde(default, skip_serializing_if = "Nullable::is_absent")]
     pub usage: Nullable<RunUsage>,
     #[serde(default, skip_serializing_if = "Nullable::is_absent")]
