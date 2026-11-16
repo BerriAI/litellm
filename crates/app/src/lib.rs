@@ -21,6 +21,7 @@ pub mod license;
 pub mod mcp;
 pub mod ops;
 pub mod passthrough;
+pub mod platform;
 pub mod plugins;
 pub mod pricing;
 pub mod providers;
