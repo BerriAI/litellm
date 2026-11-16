@@ -32,4 +32,4 @@ Memorystore has AUTH enabled and server authentication TLS by default, so the Re
 
 ## Not done yet
 
-There is no external HTTPS load balancer. The chart has no Ingress until plan Task 36, and a bare `LoadBalancer` Service would expose the gateway without TLS, so `service_type` only accepts `ClusterIP` and `NodePort`. The one-off `db-init` Job also comes from the chart in Task 36, until then run `litellm-server db init` yourself before the first start. The server health command used by the chart depends on Task 3 and the image on Task 32.
+There is no external HTTPS load balancer. The chart now ships an optional Ingress and HTTPRoute, but this module does not enable them or create a load balancer, and a bare `LoadBalancer` Service would expose the gateway without TLS, so `service_type` only accepts `ClusterIP` and `NodePort`. The chart runs `litellm-server db init` as a pre-install Helm hook, so the first `terraform apply` initializes an empty database and later applies run no DDL. The server health command used by the chart depends on Task 3 and the image on Task 32.

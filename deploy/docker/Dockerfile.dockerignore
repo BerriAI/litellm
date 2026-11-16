@@ -1,0 +1,9 @@
+.git
+.worktrees
+.superpowers
+.codegraph
+target
+dist
+**/node_modules
+.env
+**/.env
