@@ -14,6 +14,7 @@ use litellm_ports::billing::OperationKey;
 use litellm_ports::provider::UpstreamError;
 use litellm_protocol::{chat, embeddings};
 use serde_json::Value;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
@@ -150,19 +151,28 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
         opts: SubCallOpts,
     ) -> Result<CallResponse<E>, SubCallError> {
         let window = Self::window(parent, opts)?;
-        let cancel = parent.cancel.child_token();
-        let pipeline = CallPipeline::<E, A>::new(Arc::clone(&self.services));
-        let run = pipeline.run_internal(
-            Arc::clone(&parent.principal),
-            internal_inbound("/internal/subcall", cancel.clone()),
-            request,
-            Self::call_of(parent),
-        );
-        let outcome = tokio::time::timeout(window, run).await;
-        cancel.cancel();
-        outcome
-            .map_err(|_| SubCallError::Timeout)?
-            .map_err(SubCallError::from)
+        let services = Arc::clone(&self.services);
+        let principal = Arc::clone(&parent.principal);
+        let inbound = internal_inbound("/internal/subcall", parent.cancel.child_token());
+        let call = Self::call_of(parent);
+        let (reply, outcome) = oneshot::channel();
+        self.services.tasks.spawn(async move {
+            let pipeline = CallPipeline::<E, A>::new(services);
+            let result = pipeline
+                .run_internal(principal, inbound, request, call)
+                .await;
+            if reply.send(result).is_err() {
+                tracing::debug!("a subcall finished after its caller stopped waiting");
+            }
+        });
+        tokio::select! {
+            biased;
+            () = parent.cancel.cancelled() => Err(SubCallError::Cancelled),
+            () = tokio::time::sleep(window) => Err(SubCallError::Timeout),
+            received = outcome => received
+                .map_err(|_| SubCallError::Internal("task_lost"))?
+                .map_err(SubCallError::from),
+        }
     }
 
     /// A non-streamed chat completion as a child of `parent`.
