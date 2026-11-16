@@ -15,6 +15,7 @@ use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::subcall::{SubCallError, SubCallOpts, SubCallParent, SubCallRunner};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::UsageOrigin;
+use litellm_domain::ids::ModelGroupId;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::RoutingPolicy;
 use litellm_domain::router::retry::RetryPolicy;
@@ -34,16 +35,18 @@ use crate::support::bounded;
 const MODEL: &str = "gpt-4o";
 const EMBED_MODEL: &str = "text-embedding-3-small";
 
-fn quick() -> GroupPolicy {
-    GroupPolicy {
-        routing: RoutingPolicy {
-            retry: RetryPolicy {
-                base_ms: 1,
-                max_ms: 1,
-                ..RetryPolicy::default()
-            },
-            ..RoutingPolicy::default()
+fn quick(fallbacks: Vec<ModelGroupId>) -> GroupPolicy {
+    let mut routing = RoutingPolicy {
+        retry: RetryPolicy {
+            base_ms: 1,
+            max_ms: 1,
+            ..RetryPolicy::default()
         },
+        ..RoutingPolicy::default()
+    };
+    routing.fallbacks.generic = fallbacks;
+    GroupPolicy {
+        routing,
         ..GroupPolicy::default()
     }
 }
@@ -70,10 +73,16 @@ fn opts() -> SubCallOpts {
 
 async fn stocked(name: &str, setup: Setup) -> Rig {
     let mut rig = Rig::open(name, setup).await;
-    let chat_group = rig.group("chat", ModelGroupKind::Exact, quick()).await;
+    let backup = rig
+        .group("backup", ModelGroupKind::Exact, quick(Vec::new()))
+        .await;
+    rig.deployment(backup, STUB, closed_base(), MODEL).await;
+    let chat_group = rig
+        .group("chat", ModelGroupKind::Exact, quick(vec![backup]))
+        .await;
     rig.deployment(chat_group, STUB, closed_base(), MODEL).await;
     rig.deployment(chat_group, STUB, closed_base(), MODEL).await;
-    let embed_group = rig.group("embed", ModelGroupKind::Exact, quick()).await;
+    let embed_group = rig.group("embed", ModelGroupKind::Exact, quick(Vec::new())).await;
     rig.deployment(embed_group, STUB_EMBED, closed_base(), EMBED_MODEL)
         .await;
     rig.publish().await;
@@ -288,6 +297,25 @@ async fn an_expired_parent_deadline_is_a_timeout_before_any_call() {
         let outcome = runner(&rig).chat(&parent, request("chat"), opts()).await;
         assert!(matches!(outcome, Err(SubCallError::Timeout)), "{outcome:?}");
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_parent_deadline_shorter_than_the_timeout_bounds_the_call() {
+    bounded(async {
+        let rig = stocked("subcall_window", Setup::default()).await;
+        let mut parent = parent_of(&rig, UsageOrigin::Judge).await;
+        parent.deadline = Instant::now() + Duration::from_millis(300);
+        rig.pause_next_call();
+        let started = Instant::now();
+        let outcome = runner(&rig).chat(&parent, request("chat"), opts()).await;
+        assert!(matches!(outcome, Err(SubCallError::Timeout)), "{outcome:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        rig.release_call();
+        drained(&rig).await;
         rig.close().await;
     })
     .await;
