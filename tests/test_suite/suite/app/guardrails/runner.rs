@@ -1314,3 +1314,53 @@ async fn local_drivers_refuse_an_input_beyond_their_default_cap_unless_the_insta
     let outcome = run_one(&rig, raised, &heuristic(20_001)).await;
     assert_eq!(statuses(&outcome), vec![GuardrailStatus::Success]);
 }
+
+#[tokio::test]
+async fn the_checks_of_tools_do_not_stop_at_a_text_length_cap() {
+    use litellm_domain::guardrails::input::ToolDef;
+    use litellm_infra_guardrails_local::mcp_security::McpSecurityDriver;
+    use litellm_infra_guardrails_local::tool_permission::ToolPermissionDriver;
+    let rig = rig(vec![
+        Arc::new(ToolPermissionDriver::new()),
+        Arc::new(McpSecurityDriver::new()),
+    ]);
+    let tool = |name: &str, kind: &str, server: Option<&str>| ToolDef {
+        name: name.to_owned(),
+        description: None,
+        parameters: None,
+        kind: Some(kind.to_owned()),
+        server: server.map(str::to_owned),
+        url: None,
+        connector_id: None,
+        path: TextPath::new("/tools/0".to_owned()),
+    };
+    let huge = "x".repeat(4_000_001);
+    let with_tool = |tool: ToolDef| GuardrailInput {
+        tools: vec![tool],
+        ..input(&[&huge])
+    };
+    for (id, driver, config, tool) in [
+        (
+            gid(1),
+            "tool_permission",
+            json!({ "rules": [] }),
+            tool("delete_all", "function", None),
+        ),
+        (
+            gid(2),
+            "mcp_security",
+            json!({ "registered_servers": [{"label": "github", "url": "https://github.test/mcp"}] }),
+            tool("mcp", "mcp", Some("evil")),
+        ),
+    ] {
+        let mut skipping = local_instance(id, driver, closed());
+        skipping.cfg.config = config;
+        skipping.scan.on_oversize = OnOversize::Skip;
+        let outcome = run_one(&rig, skipping, &with_tool(tool)).await;
+        let blocked = outcome.verdict.as_ref().err().map(|r| r.error.cause);
+        assert!(
+            outcome.verdict.is_err() && blocked != Some(DriverFailure::ForcedClosed),
+            "{driver}: a long text must not skip the check of the tools"
+        );
+    }
+}
