@@ -1162,6 +1162,34 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 **依赖录制与 live 的内容**：全部批次的响应字节、流式聚合与计费条款（R 类，登记欠账）。**可用本机请求捕获、桩与文档夹具完整覆盖的部分**：请求构造、`base_url` 与 URL 安全、凭证注入、错误分类、`proven_zero` 声明、cost_unbounded、结算算术、免费额度并发、令牌刷新与单飞、spec 加载与信任、台账一致性。
 
+## 推迟项与已裁定的实现约束（用户裁定 2026-11-16）
+
+本节记录用户 2026-11-16 对计划范围的裁定。provider 台账（`provider_ledger.toml`）及其测试规则不改，台账只记已有行的 provider，推迟项在下表写理由、来源与核对日期，行不删除。来源页的核对日期均为 2026-11-15，来自 `research/p5` 调研笔记，页面摘要由抓取工具生成，凡未直接读到的内容在"理由"列标注未核实。
+
+### 推迟项
+
+| 台账行 | 裁定 | 理由 | 来源与日期 |
+|---|---|---|---|
+| perplexity | 不再实现 Sonar chat completions，改为 Agent API（`POST /v1/agent`，Responses 形，`/v1/responses` 为别名），作为独立任务，厂商给出的 `cost` 只记录，不参与结算（OD-15） | Sonar Chat Completions 支持已在 2026-09-27 结束，同步与流式请求被厂商改写为 Agent API 请求，异步 Sonar 请求不再支持。Agent API 的输出是类型化的 `output` 数组而不是 `choices`，用量字段为 `input_tokens`、`output_tokens`、`total_tokens` 加 `tool_calls_details`，输出上限不在请求字段中，不能声明被强制，工具调用计费需要单独的单位声明，流式事件名未核实 | `docs.perplexity.ai/docs/agent-api/migrate-from-sonar`、`docs.perplexity.ai/docs/agent-api/quickstart`，2026-11-15 |
+| microsoft_365_copilot | 推迟 | Copilot Chat API 只支持委托权限（工作或学校账号），"Application: Not supported"，而计划的 Graph 令牌来自 `ClientCredentialsAuth`（应用流），应用令牌调不通。需要委托用户令牌，是另一种凭证类型和按终端用户身份的问题。接口在 `/beta`，页面标注预览，不支持生产 | `learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/api/ai-services/chat/copilotconversation-chat` 与同目录 `overview`，页面日期 2025-09-26 与 2026-06-18，核对 2026-11-15 |
+| google_pse | 推迟 | Custom Search JSON API 对新客户关闭，计划于 2027-01-01 下线，Google 指向 Vertex AI Search。新客户关闭日期与下线日期来自多篇厂商博客（商业利益相关），未在 Google 自己的概览页核实 | 搜索结果（非厂商一手来源），`developers.google.com/custom-search/v1/reference/rest/v1/cse/list` 只给出接口参数，核对 2026-11-15 |
+| duckduckgo | 推迟 | 没有官方的结果列表式网页搜索 API，官方免费接口只有 Instant Answer API（`api.duckduckgo.com`，返回即时答案框，文档描述为不再维护），改写前网关的 duckduckgo 用哪个后端未核实 | 搜索结果（`apis.io/apis/duckduckgo/duckduckgo-instant-answers-api/`，非厂商一手来源），核对 2026-11-15 |
+| hosted_vllm 的 video、files、images（含 imgedit） | 推迟，不声明这些端点 | vLLM 文档的 OpenAI 兼容服务列表只有 Completions、Chat、Chat batch、Responses、Embeddings、Transcriptions、Translations，没有 `/v1/videos`、`/v1/files`、图像端点，上游不存在可对照的线格式 | `docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/`，2026-11-15 |
+| sail | 推迟 | 没有找到厂商基址，搜索只返回通用的 OpenAI 兼容说明，不知道计划行指哪家公司的 Sail，需要先确认厂商身份 | 搜索结果，2026-11-15，全部未核实 |
+
+### 已裁定的实现约束（不是推迟，写进对应任务的 Step 1）
+
+| 提供方 | 约束 | 来源与日期 |
+|---|---|---|
+| reducto | 固定 `settings.model`（pin model），不接受客户端覆盖，`input` 里的 URL 由 Reducto 抓取，不得带网关凭证转发，`UrlResult` 的结果 URL 经 `UrlPolicy`，计费单位 `usage.num_pages` | `docs.reducto.ai/api-reference/parse`，2026-11-15 |
+| black_forest_labs（BFL） | 创建响应里的 `polling_url` 是厂商给的，发送 `x-key` 之前必须校验主机属于配置的区域端点族（`api.bfl.ai`、`api.eu.bfl.ai`、`api.us.bfl.ai`），结果 URL 经 `UrlPolicy` | `docs.bfl.ml/quick_start/generating_images`，2026-11-15 |
+| fal_ai | `status_url`、`response_url`、`cancel_url` 是厂商返回的，发送 `Authorization: Key` 之前必须校验主机为 `queue.fal.run` | `fal.ai/docs/model-apis/model-endpoints/queue`，2026-11-15 |
+| azure_ai 的 Document Intelligence | `Operation-Location` 是厂商返回的，轮询并带密钥之前必须校验与配置的端点主机相同，`urlSource` 是客户端给的 URL，由 Azure 抓取，不得带网关凭证 | `learn.microsoft.com/en-us/rest/api/aiservices/document-models/analyze-document`，2026-11-15 |
+| manus | 文件上传的 presigned 地址是厂商签发的，对它的 PUT 不得带 Manus 凭证，主机经 `UrlPolicy`，用 v2（`POST /v2/file.upload`），v1 在移除路径上 | `open.manus.ai/docs/v2/upload-file.md`，`open.manus.ai/docs/v1/create-file.md`，2026-11-15 |
+| aws_textract | 只接受 `Document.Bytes`，不接受 `S3Object`（租户给的桶名由网关的角色去读，是 confused deputy 风险），不暴露 `HumanLoopConfig`（Amazon A2I 于 2026-07 进入维护模式，对非既有客户失败） | `docs.aws.amazon.com/textract/latest/dg/API_AnalyzeDocument.html`、`API_DetectDocumentText.html`，2026-11-15 |
+| alibaba（dashscope 家族） | 租户工作区主机 `https://{WorkspaceId}.{region}.maas.aliyuncs.com` 经 `UrlPolicy`，并以 `*.maas.aliyuncs.com` 作为允许名单，区域键之间不可互换，模型、端点与密钥必须同区域 | `alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope`，`.../qwen-api-via-openai-chat-completions`，2026-11-15 |
+
+
 ## 开放决策
 
 下列事项设计没有明确判据，计划不自行发明，需要设计方决定。每项给出推荐，推荐值是各任务当前的执行依据，设计方否决时按否决结果改任务。
