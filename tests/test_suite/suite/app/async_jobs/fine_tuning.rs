@@ -145,9 +145,7 @@ impl FineTuningProvider for StubTuning {
                     let label = match terminal {
                         JobTerminal::Completed => "succeeded",
                         JobTerminal::Failed => "failed",
-                        JobTerminal::Cancelled | JobTerminal::Expired | JobTerminal::Stopped => {
-                            "cancelled"
-                        }
+                        JobTerminal::Cancelled | JobTerminal::Expired => "cancelled",
                     };
                     JobPoll::Terminal(job(label, true), terminal)
                 }

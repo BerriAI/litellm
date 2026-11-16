@@ -97,7 +97,6 @@ fn terminal_maps_to_operation_event() {
         JobTerminal::Failed,
         JobTerminal::Cancelled,
         JobTerminal::Expired,
-        JobTerminal::Stopped,
     ] {
         for basis in usable {
             let result = terminal_to_event(terminal, basis);
