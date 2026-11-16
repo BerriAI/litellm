@@ -263,7 +263,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         path: &[ModelGroupId],
         class: UpstreamErrorClass,
     ) -> Option<ResolvedModel> {
-        if f.controls.disable_fallbacks == Some(true) {
+        if f.controls.disable_fallbacks == Some(true) || f.single_attempt() {
             return None;
         }
         let request_list = match class {
@@ -482,6 +482,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         error: &litellm_ports::provider::UpstreamError,
         retries: &mut BTreeMap<UpstreamErrorClass, u32>,
     ) -> Option<Duration> {
+        if f.single_attempt() {
+            return None;
+        }
         let used = retries.entry(error.class).or_default();
         let jitter = u16::try_from(self.svc.rng.draw() % 2001).unwrap_or(1000);
         let delay = next_delay(

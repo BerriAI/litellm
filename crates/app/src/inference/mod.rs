@@ -88,7 +88,7 @@ pub use media::MediaUploads;
 pub use messages::MessagesEndpoint;
 pub use moderations::ModerationsEndpoint;
 pub use ocr::{OcrDocuments, OcrEndpoint};
-pub use pipeline::CallPipeline;
+pub use pipeline::{CallPipeline, InternalCall};
 pub use rerank::RerankEndpoint;
 pub use responses::{
     ConversationUse, Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget,

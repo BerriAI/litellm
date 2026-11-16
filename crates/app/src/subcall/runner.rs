@@ -1,0 +1,236 @@
+//! The in-process entry for subcalls: `CallPipeline::run_internal` with the subcall rules fixed
+//! (one attempt, no fallback, not streamed, bounded by a timeout and by the parent's deadline and
+//! cancellation), and the failure told apart so the caller can decide what a refused subcall
+//! means to it.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use litellm_domain::billing::{Slot, UsageOrigin};
+use litellm_domain::ids::RequestId;
+use litellm_ports::billing::OperationKey;
+use litellm_ports::provider::UpstreamError;
+use litellm_protocol::{chat, embeddings};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+use ulid::Ulid;
+
+use crate::admission::AdmissionFailure;
+use crate::auth::{Principal, RequestContext};
+use crate::error::AppError;
+use crate::identity::api_auth::ApiAuthentication;
+use crate::inference::{
+    CallPipeline, CallResponse, ChatEndpoint, EmbeddingsEndpoint, Inbound, InternalCall,
+    PipelineServices, ResponseBody,
+};
+
+/// The request a subcall belongs to: whose principal it runs as, which request it is a child of,
+/// what its usage is booked as, and when the parent gives up.
+#[derive(Debug, Clone)]
+pub struct SubCallParent {
+    pub principal: Arc<Principal>,
+    pub request_id: RequestId,
+    pub origin: UsageOrigin,
+    pub cancel: CancellationToken,
+    pub deadline: Instant,
+}
+
+/// What a caller may choose about a subcall. Everything else is fixed: one attempt, no
+/// fallback, not streamed.
+#[derive(Debug, Clone, Copy)]
+pub struct SubCallOpts {
+    pub timeout: Duration,
+}
+
+/// Why a subcall gave no answer. A refused admission is told apart from every other failure: the
+/// caller decides what a denied subcall means to it, and a denial is never swallowed here.
+#[derive(Debug, thiserror::Error)]
+pub enum SubCallError {
+    #[error("the subcall was not admitted")]
+    BudgetDenied(AdmissionFailure),
+    #[error("the subcall timed out")]
+    Timeout,
+    #[error("the upstream failed the subcall")]
+    Upstream(UpstreamError),
+    #[error("the subcall was cancelled")]
+    Cancelled,
+    #[error("the subcall failed: {0}")]
+    Internal(&'static str),
+}
+
+impl From<AppError> for SubCallError {
+    fn from(error: AppError) -> SubCallError {
+        match error {
+            AppError::Admission(failure) => SubCallError::BudgetDenied(failure),
+            AppError::Upstream(error) => SubCallError::Upstream(error),
+            AppError::Cancelled => SubCallError::Cancelled,
+            AppError::ModelNotFound | AppError::ModelUnavailable { .. } | AppError::Routing(_) => {
+                SubCallError::Internal("model_unavailable")
+            }
+            AppError::Auth(_) | AppError::Control(_) | AppError::InvalidRequest { .. } => {
+                SubCallError::Internal("rejected")
+            }
+            _ => SubCallError::Internal("failed"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubCallReply {
+    pub text: String,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmbedReply {
+    pub vectors: Vec<Vec<f32>>,
+    pub tokens_in: u64,
+}
+
+/// The inbound of a call the gateway makes itself: it names no credentials and no client, and
+/// `cancel` is the only link to whoever started it.
+pub(crate) fn internal_inbound(route: &str, cancel: CancellationToken) -> Inbound {
+    Inbound {
+        creds: None,
+        ctx: RequestContext {
+            peer: [127, 0, 0, 1].into(),
+            client_ip: [127, 0, 0, 1].into(),
+            method: "POST".to_owned(),
+            route: route.to_owned(),
+            trusted_peer: false,
+            identity_headers: BTreeMap::new(),
+            webhook_headers: BTreeMap::new(),
+        },
+        headers: Vec::new(),
+        api_version: None,
+        body: Bytes::from_static(b"{}"),
+        request_id: RequestId::from_ulid(Ulid::new()),
+        trace: None,
+        cancel,
+    }
+}
+
+pub struct SubCallRunner<A: ApiAuthentication> {
+    services: Arc<PipelineServices<A>>,
+}
+
+impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
+    pub fn new(services: Arc<PipelineServices<A>>) -> SubCallRunner<A> {
+        SubCallRunner { services }
+    }
+
+    fn call_of(parent: &SubCallParent) -> InternalCall {
+        InternalCall {
+            parent: OperationKey {
+                request_id: parent.request_id,
+                attempt_index: 0,
+                part_index: 0,
+                slot: Slot::PRIMARY,
+            },
+            origin: parent.origin,
+            single_attempt: true,
+        }
+    }
+
+    fn window(parent: &SubCallParent, opts: SubCallOpts) -> Result<Duration, SubCallError> {
+        let left = parent.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(SubCallError::Timeout);
+        }
+        Ok(opts.timeout.min(left))
+    }
+
+    async fn run<E: crate::inference::CallEndpoint>(
+        &self,
+        parent: &SubCallParent,
+        request: E::Req,
+        opts: SubCallOpts,
+    ) -> Result<CallResponse<E>, SubCallError> {
+        let window = Self::window(parent, opts)?;
+        let cancel = parent.cancel.child_token();
+        let pipeline = CallPipeline::<E, A>::new(Arc::clone(&self.services));
+        let run = pipeline.run_internal(
+            Arc::clone(&parent.principal),
+            internal_inbound("/internal/subcall", cancel.clone()),
+            request,
+            Self::call_of(parent),
+        );
+        let outcome = tokio::time::timeout(window, run).await;
+        cancel.cancel();
+        outcome
+            .map_err(|_| SubCallError::Timeout)?
+            .map_err(SubCallError::from)
+    }
+
+    /// A non-streamed chat completion as a child of `parent`.
+    pub async fn chat(
+        &self,
+        parent: &SubCallParent,
+        request: chat::Request,
+        opts: SubCallOpts,
+    ) -> Result<SubCallReply, SubCallError> {
+        if request.stream == Some(true) {
+            return Err(SubCallError::Internal("streaming_not_supported"));
+        }
+        let CallResponse { body, .. } = self.run::<ChatEndpoint>(parent, request, opts).await?;
+        let ResponseBody::Complete(response) = body else {
+            return Err(SubCallError::Internal("not_complete"));
+        };
+        let value = serde_json::to_value(response)
+            .map_err(|_| SubCallError::Internal("unreadable_reply"))?;
+        reply_of(&value).ok_or(SubCallError::Internal("unreadable_reply"))
+    }
+
+    /// The embeddings of `request.input` as floats, as a child of `parent`.
+    pub async fn embed(
+        &self,
+        parent: &SubCallParent,
+        mut request: embeddings::Request,
+        opts: SubCallOpts,
+    ) -> Result<EmbedReply, SubCallError> {
+        request.encoding_format = Some(embeddings::EncodingFormat::Float);
+        let CallResponse { body, .. } = self
+            .run::<EmbeddingsEndpoint>(parent, request, opts)
+            .await?;
+        let ResponseBody::Complete(response) = body else {
+            return Err(SubCallError::Internal("not_complete"));
+        };
+        let mut data = response.data;
+        data.sort_by_key(|embedding| embedding.index);
+        let vectors = data
+            .into_iter()
+            .map(|embedding| match embedding.embedding {
+                embeddings::Vector::Floats(floats) => {
+                    Some(floats.into_iter().map(|f| f as f32).collect())
+                }
+                embeddings::Vector::Base64(_) => None,
+            })
+            .collect::<Option<Vec<Vec<f32>>>>()
+            .ok_or(SubCallError::Internal("unreadable_reply"))?;
+        Ok(EmbedReply {
+            vectors,
+            tokens_in: response.usage.prompt_tokens.unwrap_or_default(),
+        })
+    }
+}
+
+fn reply_of(response: &Value) -> Option<SubCallReply> {
+    let text = response
+        .pointer("/choices/0/message/content")?
+        .as_str()?
+        .to_owned();
+    let count = |pointer: &str| {
+        response
+            .pointer(pointer)
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+    };
+    Some(SubCallReply {
+        text,
+        tokens_in: count("/usage/prompt_tokens"),
+        tokens_out: count("/usage/completion_tokens"),
+    })
+}
