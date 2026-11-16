@@ -19,6 +19,7 @@ mod mistral;
 mod moonshot;
 mod together_ai;
 mod xai;
+mod zai;
 
 pub use mistral::MAGISTRAL_REASONING_PROMPT;
 
@@ -36,6 +37,8 @@ pub static BUILTIN_QUIRKS: QuirkRegistry = phf::phf_map! {
     "sambanova" => &flat_text::SAMBANOVA,
     "deepinfra" => &deepinfra::DEEPINFRA,
     "moonshot" => &moonshot::MOONSHOT,
+    "zai" => &zai::ZAI,
+    "bigmodel" => &zai::BIGMODEL,
 };
 
 pub fn builtin_registry() -> &'static QuirkRegistry {
