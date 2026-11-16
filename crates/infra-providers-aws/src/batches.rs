@@ -282,7 +282,12 @@ fn status_of(
     let failed = wire.failed.unwrap_or(0);
     let has_rows = match terminal {
         Some(JobTerminal::Completed) => true,
-        Some(JobTerminal::Cancelled | JobTerminal::Failed | JobTerminal::Expired) => successful > 0,
+        Some(
+            JobTerminal::Cancelled
+            | JobTerminal::Failed
+            | JobTerminal::Expired
+            | JobTerminal::Stopped,
+        ) => successful > 0,
         None => false,
     };
     let file = |prefix: &str, wanted: bool| {
