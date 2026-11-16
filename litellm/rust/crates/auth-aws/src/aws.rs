@@ -226,18 +226,24 @@ pub struct AwsAuthConfig {
     pub require_session_attribution: bool,
 }
 
+fn wrap_non_empty_secret(value: Option<String>) -> Option<SecretValue> {
+    value
+        .filter(|value| !value.is_empty())
+        .map(SecretValue::new)
+}
+
 impl AwsAuthConfig {
     fn with_environment(self, env_lookup: &(dyn Fn(&str) -> Option<String> + Sync)) -> Self {
         Self {
             access_key_id: self
                 .access_key_id
-                .or_else(|| env_lookup(AWS_ACCESS_KEY_ID).map(SecretValue::new)),
+                .or_else(|| wrap_non_empty_secret(env_lookup(AWS_ACCESS_KEY_ID))),
             secret_access_key: self
                 .secret_access_key
-                .or_else(|| env_lookup(AWS_SECRET_ACCESS_KEY).map(SecretValue::new)),
+                .or_else(|| wrap_non_empty_secret(env_lookup(AWS_SECRET_ACCESS_KEY))),
             session_token: self
                 .session_token
-                .or_else(|| env_lookup(AWS_SESSION_TOKEN).map(SecretValue::new)),
+                .or_else(|| wrap_non_empty_secret(env_lookup(AWS_SESSION_TOKEN))),
             region_name: self.region_name.or_else(|| env_lookup(AWS_REGION_NAME)),
             session_name: self.session_name.or_else(|| env_lookup(AWS_SESSION_NAME)),
             profile_name: self.profile_name.or_else(|| env_lookup(AWS_PROFILE_NAME)),
@@ -1647,6 +1653,39 @@ mod tests {
             classify_auth(AwsAuthConfig::default(), &no_env),
             AwsAuthFlow::DefaultChain
         );
+    }
+
+    #[rstest::rstest]
+    #[case::all_three("", "", "", AwsAuthFlow::DefaultChain)]
+    #[case::access_key("", "sk", "token", AwsAuthFlow::DefaultChain)]
+    #[case::secret_key("ak", "", "token", AwsAuthFlow::DefaultChain)]
+    #[case::session_token(
+        "ak",
+        "sk",
+        "",
+        AwsAuthFlow::StaticKeys {
+            access_key_id: "ak".into(),
+            secret_access_key: "sk".into(),
+            region_name: "us-west-2".into(),
+        }
+    )]
+    fn empty_ambient_credentials_count_as_unset(
+        #[case] access_key: &str,
+        #[case] secret_key: &str,
+        #[case] session_token: &str,
+        #[case] expected: AwsAuthFlow,
+    ) {
+        let env = |key: &str| match key {
+            AWS_ACCESS_KEY_ID => Some(access_key.to_string()),
+            AWS_SECRET_ACCESS_KEY => Some(secret_key.to_string()),
+            AWS_SESSION_TOKEN => Some(session_token.to_string()),
+            _ => None,
+        };
+        let config = AwsAuthConfig {
+            region_name: Some("us-west-2".into()),
+            ..Default::default()
+        };
+        assert_eq!(classify_auth(config, &env), expected);
     }
 
     #[rstest::rstest]
