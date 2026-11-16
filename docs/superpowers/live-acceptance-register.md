@@ -390,7 +390,7 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 |---|---|---|
 | 真实 Azure OpenAI 接受白名单内的客户端 `api-version` | G16 的 azure 项 | 本地用例只证明 URL 上的版本取自客户端且在 `client_api_versions` 内 |
 | 真实 Anthropic 接受合并后的 `anthropic-beta` | G16 的 anthropic 项 | 本地用例只证明头值为 deployment 配置与客户端请求的并集再经引导白名单过滤 |
-| Azure SDK 默认附带的 `api-version` 不在白名单时的处理 | 无 | 用户裁定 2026-11-14（E-P5T20-6）：不报错，按 deployment 版本处理并把客户端的值写入 trace，已回写设计 A.3.13.4，本地用例覆盖，无需 live |
+| Azure SDK 默认附带的 `api-version` 不在白名单时的处理 | 无 | 用户裁定 2026-11-16（UD-46，取代 2026-11-14 的 E-P5T20-6）：返回 400，已回写设计 A.3.13.4，本地用例覆盖，无需 live，代码待回退（e3c1ab5774） |
 
 ## 17. P6 Task 33 覆盖率与依赖审计登记
 
