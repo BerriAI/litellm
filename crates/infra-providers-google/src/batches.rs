@@ -216,7 +216,7 @@ fn status_of(
     let successful = counts.map_or(0, |(successful, _, _)| successful);
     let has_rows = match terminal {
         Some(JobTerminal::Completed | JobTerminal::Cancelled) => true,
-        Some(JobTerminal::Failed | JobTerminal::Expired) => successful > 0,
+        Some(JobTerminal::Failed | JobTerminal::Expired | JobTerminal::Stopped) => successful > 0,
         None => false,
     };
     let failed = counts.map_or(0, |(_, failed, _)| failed);
