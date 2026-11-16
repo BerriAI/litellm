@@ -15,7 +15,6 @@ use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::subcall::{SubCallError, SubCallOpts, SubCallParent, SubCallRunner};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::UsageOrigin;
-use litellm_domain::ids::RequestId;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::RoutingPolicy;
 use litellm_domain::router::retry::RetryPolicy;
@@ -25,9 +24,9 @@ use litellm_protocol::{chat, embeddings};
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
-use ulid::Ulid;
 
 use crate::app::admission::e2e::{Setup, policy};
+use crate::app::inference::attached::call;
 use crate::app::inference::rig::{Api, Rig, STUB, STUB_EMBED, chat as chat_body, closed_base};
 use crate::infra_postgres::billing::monthly;
 use crate::support::bounded;
@@ -73,6 +72,7 @@ async fn stocked(name: &str, setup: Setup) -> Rig {
     let mut rig = Rig::open(name, setup).await;
     let chat_group = rig.group("chat", ModelGroupKind::Exact, quick()).await;
     rig.deployment(chat_group, STUB, closed_base(), MODEL).await;
+    rig.deployment(chat_group, STUB, closed_base(), MODEL).await;
     let embed_group = rig.group("embed", ModelGroupKind::Exact, quick()).await;
     rig.deployment(embed_group, STUB_EMBED, closed_base(), EMBED_MODEL)
         .await;
@@ -80,7 +80,12 @@ async fn stocked(name: &str, setup: Setup) -> Rig {
     rig
 }
 
+/// The parent is a request the gateway has really admitted: the ledger refuses a child of an
+/// operation it never saw.
 async fn parent_of(rig: &Rig, origin: UsageOrigin) -> SubCallParent {
+    let (request_id, outcome) = call(rig, chat_body("chat")).await;
+    outcome.unwrap();
+    rig.stub.calls.store(0, Ordering::SeqCst);
     let inbound = rig.inbound(json!({}), &[]);
     let principal: Arc<Principal> = rig
         .services()
@@ -90,7 +95,7 @@ async fn parent_of(rig: &Rig, origin: UsageOrigin) -> SubCallParent {
         .unwrap();
     SubCallParent {
         principal,
-        request_id: RequestId::from_ulid(Ulid::new()),
+        request_id,
         origin,
         cancel: CancellationToken::new(),
         deadline: Instant::now() + Duration::from_secs(60),
@@ -162,12 +167,16 @@ async fn hard_budget_denies_the_subcall_not_bypasses_it() {
         let rig = stocked(
             "subcall_budget",
             Setup {
-                team_policy: Some(policy(Some(monthly("0.0000001")), None)),
+                team_policy: Some(policy(Some(monthly("100.00")), None)),
                 ..Setup::default()
             },
         )
         .await;
         let parent = parent_of(&rig, UsageOrigin::RouterClassifier).await;
+        sqlx::query!("UPDATE budget_accounts SET hard_limit = settled WHERE scope_kind = 'team'")
+            .execute(rig.pg())
+            .await
+            .unwrap();
         let outcome = runner(&rig).chat(&parent, request("chat"), opts()).await;
         assert!(
             matches!(
@@ -189,12 +198,12 @@ async fn hard_budget_denies_the_subcall_not_bypasses_it() {
 async fn subcall_never_retries_and_never_falls_back() {
     bounded(async {
         let rig = stocked("subcall_single", Setup::default()).await;
+        let parent = parent_of(&rig, UsageOrigin::RouterClassifier).await;
         *rig.stub.fail.lock().unwrap() = Some(server_failure());
         let normal = rig.call(chat_body("chat"), &[]).await;
         assert!(normal.is_err());
         let with_retries = rig.stub.calls.swap(0, Ordering::SeqCst);
         assert!(with_retries > 1, "a normal call retries: {with_retries}");
-        let parent = parent_of(&rig, UsageOrigin::RouterClassifier).await;
         let outcome = runner(&rig).chat(&parent, request("chat"), opts()).await;
         assert!(
             matches!(outcome, Err(SubCallError::Upstream(_))),
@@ -303,7 +312,6 @@ async fn parent_cancel_cancels_the_in_flight_subcall_and_settles_partial_evidenc
 async fn requests_counter_counts_only_origin_user() {
     bounded(async {
         let rig = stocked("subcall_requests", Setup::default()).await;
-        rig.call(chat_body("chat"), &[]).await.unwrap();
         let parent = parent_of(&rig, UsageOrigin::RouterClassifier).await;
         runner(&rig)
             .chat(&parent, request("chat"), opts())
