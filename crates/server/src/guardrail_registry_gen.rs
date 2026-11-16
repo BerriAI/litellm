@@ -47,5 +47,17 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["cel_rule"],
         Arc::new(litellm_infra_guardrails_local::cel::CelRuleDriver::new()),
     )?;
+    let registry = registry.register(
+        &["prompt_injection_heuristic"],
+        Arc::new(
+            litellm_infra_guardrails_local::prompt_injection::PromptInjectionHeuristicDriver::new(),
+        ),
+    )?;
+    let registry = registry.register(
+        &["sensitive_data_routing"],
+        Arc::new(
+            litellm_infra_guardrails_local::sensitive_routing::SensitiveDataRoutingDriver::new(),
+        ),
+    )?;
     Ok(registry)
 }
