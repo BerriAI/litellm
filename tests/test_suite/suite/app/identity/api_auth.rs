@@ -16,6 +16,7 @@ use litellm_app::UlidGen;
 use litellm_app::admin::keys::OwnerRef;
 use litellm_app::auth::{
     ApiCredentials, AuthConfig, AuthError, CredentialMode, Credentials, Principal, RequestContext,
+    Selected, Selection,
 };
 use litellm_app::identity::api_auth::{
     ApiAuthentication, ApiAuthenticator, BearerAuthentication, ExternalAuthentication,
@@ -3459,4 +3460,82 @@ fn consumed_lists_every_gateway_credential_header_in_both_modes() {
     )
     .unwrap();
     assert_eq!(names(&delegate_bearer), ["authorization"]);
+}
+
+struct SystemBearer {
+    key: ApiKeyId,
+}
+
+impl BearerAuthentication for SystemBearer {
+    fn recognizes(&self, _: &Credentials) -> bool {
+        true
+    }
+
+    async fn select(&self, _: &Credentials) -> Result<Selection, AuthError> {
+        Ok(Selection::inference(
+            AuthMethod::System,
+            Selected::Key(self.key),
+        ))
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_system_method_selected_from_outside_is_unauthenticated_on_every_surface() {
+    bounded(async {
+        let fx = fixture("api_auth_system_method").await;
+        let issued = fx.issue("k-1").await;
+        let run = start(&fx, "api_auth_system_method", AuthConfig::default()).await;
+        let plain = ApiAuthenticator::new(run.authenticator());
+        let creds = Credentials::Bearer(issued.secret.clone());
+        let control = plain
+            .authenticate_inference(Some(&creds), &ctx([203, 0, 113, 9]))
+            .await
+            .unwrap();
+        assert_eq!(control.via, AuthMethod::VirtualKey);
+        let api = ApiAuthenticator::new(run.authenticator()).with_bearer(SystemBearer {
+            key: issued.key,
+        });
+        assert_eq!(
+            api.authenticate_inference(Some(&creds), &ctx([203, 0, 113, 9]))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        assert_eq!(
+            api.authenticate_admin(Some(&creds), &ctx([203, 0, 113, 9]))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        run.stop().await;
+    })
+    .await;
+}
+
+#[test]
+fn auth_method_system_appears_only_where_the_gateway_builds_or_matches_it() {
+    let root = litellm_test_suite::workspace_root();
+    let allowed = [
+        "crates/domain/src/authz.rs",
+        "crates/app/src/auth/mod.rs",
+        "crates/app/src/mcp/authz.rs",
+        "crates/app/src/mcp/server_credentials.rs",
+    ];
+    let mut stack = vec![root.join("crates")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                let relative = path.strip_prefix(&root).unwrap().to_string_lossy().into_owned();
+                assert!(
+                    !source.contains("AuthMethod::System") || allowed.contains(&relative.as_str()),
+                    "{relative}"
+                );
+            }
+        }
+    }
 }

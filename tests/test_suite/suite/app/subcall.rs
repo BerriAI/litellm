@@ -104,7 +104,7 @@ async fn parent_of(rig: &Rig, origin: UsageOrigin) -> SubCallParent {
         .unwrap();
     SubCallParent {
         principal,
-        request_id,
+        request_id: Some(request_id),
         origin,
         cancel: CancellationToken::new(),
         deadline: Instant::now() + Duration::from_secs(60),
@@ -141,14 +141,14 @@ async fn subcall_usage_event_carries_origin_and_parent_request_id() {
         assert_eq!(reply.text, "original");
         let rows = sqlx::query!(
             "SELECT origin, parent_request_id, request_id FROM spend_events WHERE parent_request_id = $1",
-            to_uuid(parent.request_id.ulid())
+            to_uuid(parent.request_id.unwrap().ulid())
         )
         .fetch_all(rig.pg())
         .await
         .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].origin, "router_classifier");
-        assert_ne!(rows[0].request_id, to_uuid(parent.request_id.ulid()));
+        assert_ne!(rows[0].request_id, to_uuid(parent.request_id.unwrap().ulid()));
         rig.close().await;
     })
     .await;
@@ -166,7 +166,7 @@ async fn subcall_bills_to_the_parent_principal_team_and_key() {
             .unwrap();
         let row = sqlx::query!(
             "SELECT org_id, team_id, key_id FROM spend_events WHERE parent_request_id = $1",
-            to_uuid(parent.request_id.ulid())
+            to_uuid(parent.request_id.unwrap().ulid())
         )
         .fetch_one(rig.pg())
         .await
@@ -396,7 +396,7 @@ async fn embed_returns_float_vectors_in_input_order_as_a_child_call() {
         assert!(reply.tokens_in > 0);
         let origin = sqlx::query_scalar!(
             "SELECT origin FROM spend_events WHERE parent_request_id = $1",
-            to_uuid(parent.request_id.ulid())
+            to_uuid(parent.request_id.unwrap().ulid())
         )
         .fetch_one(rig.pg())
         .await
@@ -430,4 +430,158 @@ fn run_internal_does_not_accept_credentials_from_the_network() {
             }
         }
     }
+}
+
+fn team_row_id(rig: &Rig) -> uuid::Uuid {
+    to_uuid(rig.stack.fx.team.ulid())
+}
+
+async fn mark_system(rig: &Rig, org: litellm_domain::ids::OrgId) -> uuid::Uuid {
+    let team = sqlx::query_scalar!(
+        "SELECT id FROM teams WHERE org_id = $1 ORDER BY id LIMIT 1",
+        to_uuid(org.ulid())
+    )
+    .fetch_one(rig.pg())
+    .await
+    .unwrap();
+    sqlx::query!("UPDATE teams SET is_system = true WHERE id = $1", team)
+        .execute(rig.pg())
+        .await
+        .unwrap();
+    team
+}
+
+async fn open_with_chat(case: &str) -> (Rig, litellm_domain::ids::ModelGroupId) {
+    let mut rig = Rig::open(case, Setup::default()).await;
+    let group = rig
+        .group("chat", ModelGroupKind::Exact, quick(Vec::new()))
+        .await;
+    rig.deployment(group, STUB, closed_base(), MODEL).await;
+    (rig, group)
+}
+
+fn system_parent(
+    rig: &Rig,
+    org: Option<litellm_domain::ids::OrgId>,
+) -> Result<SubCallParent, SubCallError> {
+    SubCallParent::system(
+        &rig.services().snapshot.load(),
+        org,
+        UsageOrigin::RouterEmbedding,
+        CancellationToken::new(),
+        Instant::now() + Duration::from_secs(60),
+    )
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn system_subcall_bills_org_system_for_private_resources() {
+    bounded(async {
+        let (mut rig, _) = open_with_chat("subcall_org_system").await;
+        let org = rig.org();
+        let system_team = mark_system(&rig, org).await;
+        rig.bump_org(org).await;
+        rig.publish().await;
+        let parent = system_parent(&rig, Some(org)).unwrap();
+        assert_eq!(
+            to_uuid(parent.principal.team.ulid()),
+            system_team
+        );
+        assert_eq!(
+            parent.principal.via,
+            litellm_domain::authz::AuthMethod::System
+        );
+        assert!(parent.principal.key.is_none() && parent.request_id.is_none());
+        runner(&rig)
+            .chat(&parent, request("chat"), opts())
+            .await
+            .unwrap();
+        let row = sqlx::query!(
+            "SELECT org_id, team_id, key_id, origin, parent_request_id FROM spend_events WHERE team_id = $1",
+            system_team
+        )
+        .fetch_one(rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(row.org_id, to_uuid(org.ulid()));
+        assert_eq!((row.key_id, row.parent_request_id), (None, None));
+        assert_eq!(row.origin, "router_embedding");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn system_subcall_bills_platform_system_for_global_resources() {
+    bounded(async {
+        let (mut rig, group) = open_with_chat("subcall_platform_system").await;
+        let platform = rig.other_org().await;
+        let platform_team = mark_system(&rig, platform).await;
+        sqlx::query!(
+            "UPDATE organizations SET is_system = true WHERE id = $1",
+            to_uuid(platform.ulid())
+        )
+        .execute(rig.pg())
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO grants (id, model_group_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+            to_uuid(ulid::Ulid::new()),
+            to_uuid(group.ulid()),
+            to_uuid(platform.ulid()),
+            to_uuid(rig.stack.fx.owner.ulid())
+        )
+        .execute(rig.pg())
+        .await
+        .unwrap();
+        rig.bump_org(platform).await;
+        rig.publish().await;
+        let parent = system_parent(&rig, None).unwrap();
+        assert_eq!(parent.principal.org, platform);
+        runner(&rig)
+            .chat(&parent, request("chat"), opts())
+            .await
+            .unwrap();
+        let team = sqlx::query_scalar!(
+            "SELECT team_id FROM spend_events WHERE origin = 'router_embedding'"
+        )
+        .fetch_one(rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(team, platform_team);
+        assert_ne!(team, team_row_id(&rig));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn system_parent_without_a_usable_system_team_is_refused() {
+    bounded(async {
+        let (mut rig, _) = open_with_chat("subcall_no_system").await;
+        rig.publish().await;
+        let org = rig.org();
+        for outcome in [system_parent(&rig, Some(org)), system_parent(&rig, None)] {
+            assert!(
+                matches!(outcome, Err(SubCallError::Internal("no_system_team"))),
+                "{outcome:?}"
+            );
+        }
+        let team = mark_system(&rig, org).await;
+        sqlx::query!("UPDATE teams SET blocked = true WHERE id = $1", team)
+            .execute(rig.pg())
+            .await
+            .unwrap();
+        rig.bump_org(org).await;
+        rig.publish().await;
+        assert!(matches!(
+            system_parent(&rig, Some(org)),
+            Err(SubCallError::Internal("no_system_team"))
+        ));
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
 }
