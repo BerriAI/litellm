@@ -9,6 +9,7 @@ CREATE TABLE organizations (
   allowed_models text[] NOT NULL DEFAULT '{}', is_system boolean NOT NULL DEFAULT false,
   end_user_auto_create boolean NOT NULL DEFAULT true, end_user_cap integer NOT NULL DEFAULT 100000 CHECK (end_user_cap >= 0),
   end_user_default_policy jsonb,
+  blocked_end_users text[] NOT NULL DEFAULT '{}',   -- P8：这些外部 end_user id 在准入时按 blocked 处理（设计 §8.20.11 blocked_user_list）
   allowed_cidrs cidr[], auth_policy jsonb NOT NULL DEFAULT '{}',   -- P6：allowed_cidrs 为 NULL = 未配置该层
   logging_policy jsonb,   -- P8：NULL = 不覆盖上层的日志策略（§8.19.8）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),

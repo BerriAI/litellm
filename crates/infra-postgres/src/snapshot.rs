@@ -330,7 +330,8 @@ async fn fetch_orgs(
 ) -> Result<BTreeMap<OrgId, OrgRow>, SnapshotError> {
     let rows = sqlx::query!(
         "SELECT id, name, limit_policy, version, allowed_models, end_user_auto_create, \
-         end_user_cap, end_user_default_policy, logging_policy, is_system FROM organizations \
+         end_user_cap, end_user_default_policy, blocked_end_users, logging_policy, is_system \
+         FROM organizations \
          WHERE deleted_at IS NULL AND id = ANY($1) ORDER BY id",
         ids
     )
@@ -353,6 +354,7 @@ async fn fetch_orgs(
                 "end_user_default_policy",
                 r.end_user_default_policy,
             )?,
+            blocked_end_users: r.blocked_end_users.into_iter().collect(),
             logging_policy: logging_policy("organizations", r.id, r.logging_policy)?,
             is_system: r.is_system,
         };

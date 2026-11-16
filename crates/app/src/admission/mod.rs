@@ -924,7 +924,7 @@ fn end_user_facts(row: &EndUserRow, org: &OrgRow) -> EntityFacts {
         scope: LimitScope::owner(ScopeKind::EndUser, row.id.to_string()),
         policy: effective.policy.cloned(),
         policy_version: effective.version,
-        blocked: row.blocked,
+        blocked: row.blocked || org.blocked_end_users.contains(row.external_id.as_str()),
         expired: false,
         allowed_models: AllowedModels::Inherit,
     }
