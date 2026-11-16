@@ -1,0 +1,60 @@
+# Moonshot AI (plan P5 Task 30, batch D1). Evidence: https://platform.kimi.ai/docs/guide/migrating-from-openai-to-kimi (checked 2026-11-16, doc, not recorded) for the base https://api.moonshot.ai/v1, POST /v1/chat/completions, temperature 0 to 1, the n above 1 temperature rule, kimi-k3.1-pro taking tool_choice required, reasoning_effort low, high and max on K3.1 Pro, usage prompt_tokens, completion_tokens and total_tokens (also per choice) and stream_options.include_usage. The page does not describe the auth header (Bearer is the reference's), the content list rule, the reasoning_content rule for tool-call turns or error statuses. Parameter list is the reference's (the OpenAI list without the legacy functions).
+# The hook caps the temperature at 1, raises it to 0.3 for n above 1, sends tool_choice required as a closing user message for every model but kimi-k3.1-pro and flattens text-only content lists. NOT implemented, awaiting a user ruling because it needs the catalog's reasoning flag inside a hook (an engine change): the reference drops temperature and fills reasoning_content (" " when none is stored) on assistant tool-call turns for catalog reasoning models only. Without it a reasoning model that needs reasoning_content answers 400 upstream and the call does not run on, and temperature is only dropped by the client. reasoning_effort is limited to the page's three values. The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+schema_version = 1
+id = "moonshot"
+display_name = "Moonshot AI"
+family = "compat_quirks"
+quirks = "moonshot"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.moonshot.ai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "parallel_tool_calls", "response_format", "seed", "user", "logprobs", "top_logprobs", "logit_bias",
+  "presence_penalty", "frequency_penalty", "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.chat.allowed_values]
+reasoning_effort = ["low", "high", "max"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

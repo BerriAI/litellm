@@ -3,7 +3,7 @@
 //! list with any other part (an image) is sent as it is. The specs share this hook.
 
 use litellm_ports::provider::{Protocol, ProtocolSet};
-use litellm_protocol::chat::{Content, ContentPart};
+use litellm_protocol::chat::{self, Content, ContentPart};
 
 use super::{
     CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamRequest, chat_mut, content_of,
@@ -36,20 +36,30 @@ impl CompatQuirks for FlatText {
             return Ok(QuirkReport::NONE);
         };
         let mut report = QuirkReport::default();
-        for message in &mut body.messages {
-            let Some(Content::Parts(parts)) = content_of(self.id, message)? else {
-                continue;
-            };
-            let Some(text) = joined_text(&parts) else {
-                continue;
-            };
-            set_content(self.id, message, &Content::Text(text))?;
-            if report.rewritten.is_empty() {
-                report.rewritten.push("messages.content");
-            }
+        if flatten_text_lists(self.id, &mut body.messages)? {
+            report.rewritten.push("messages.content");
         }
         Ok(report)
     }
+}
+
+/// Turns every content list of text parts into one string; a list with any other part stays.
+pub(super) fn flatten_text_lists(
+    quirk: &'static str,
+    messages: &mut [chat::Message],
+) -> Result<bool, QuirkError> {
+    let mut flattened = false;
+    for message in messages {
+        let Some(Content::Parts(parts)) = content_of(quirk, message)? else {
+            continue;
+        };
+        let Some(text) = joined_text(&parts) else {
+            continue;
+        };
+        set_content(quirk, message, &Content::Text(text))?;
+        flattened = true;
+    }
+    Ok(flattened)
 }
 
 fn joined_text(parts: &[ContentPart]) -> Option<String> {

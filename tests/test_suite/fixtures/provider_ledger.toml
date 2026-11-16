@@ -1292,7 +1292,7 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 30（D1）"
 tier = "T1"
-status = "not_started"
+status = "implemented"
 deferred_to = ""
 note = ""
 
