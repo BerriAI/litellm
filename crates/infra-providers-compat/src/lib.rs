@@ -101,6 +101,10 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("friendliai", include_str!("../specs/friendliai.toml")),
     ("heroku", include_str!("../specs/heroku.toml")),
     ("modelscope", include_str!("../specs/modelscope.toml")),
+    ("nadir", include_str!("../specs/nadir.toml")),
+    ("oobabooga", include_str!("../specs/oobabooga.toml")),
+    ("sambanova", include_str!("../specs/sambanova.toml")),
+    ("deepinfra", include_str!("../specs/deepinfra.toml")),
     (
         "openai",
         include_str!("../../infra-providers-openai/specs/openai.toml"),

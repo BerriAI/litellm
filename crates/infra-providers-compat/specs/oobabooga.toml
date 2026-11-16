@@ -1,0 +1,56 @@
+# oobabooga text-generation-webui (plan P5 Task 30, batch D1). Evidence: https://github.com/oobabooga/text-generation-webui/wiki/12-%E2%80%90-OpenAI-API (checked 2026-11-16, doc, not recorded) for POST /v1/chat/completions, the example Authorization: Bearer header when the server runs with --api-key, and the parameters its examples show (messages, temperature, top_p, top_k, max_tokens, stream, tools). The server is the user's own, so base_url_override = "required" pins no address (the page's 127.0.0.1:5000 is only its default).
+# The reference sends the key as Authorization: Token <key>, the vendor page shows Bearer, the page wins and the key is optional (the server only checks one when started with --api-key). The reference hook keeps only choices[0].message.content and rewrites created and model, the typed response needs none of that. The page documents no usage fields, a response without usage settles as estimated, and no streamed usage. The page gives no full parameter list (it points at the server's own /docs page), only the shown ones are declared. allow_private_network is not set: oobabooga is not in the validator's built-in local list, a deployment can only be a public https address until that list is ruled on (awaiting a user ruling).
+schema_version = 1
+id = "oobabooga"
+display_name = "oobabooga text-generation-webui"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+optional = true
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = ["max_tokens", "temperature", "top_p", "stream", "tools"]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.chat.extra.top_k]
+type = "integer"
+min = 0
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

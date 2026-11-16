@@ -44,7 +44,13 @@ use ulid::Ulid;
 use url::Url;
 
 const KEY: &str = "test-key";
-const PART_D_QUIRKS: [&str; 3] = ["friendliai", "heroku", "modelscope"];
+const PART_D_QUIRKS: [&str; 5] = [
+    "deepinfra",
+    "friendliai",
+    "heroku",
+    "modelscope",
+    "sambanova",
+];
 
 const IDS: [&str; 6] = [
     "mistral",

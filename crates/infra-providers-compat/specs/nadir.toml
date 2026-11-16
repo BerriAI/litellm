@@ -1,0 +1,51 @@
+# Nadir (plan P5 Task 30, batch D1). Evidence: reference litellm/llms/nadir and litellm/constants.py (pre-rewrite gateway) for the base URL https://api.getnadir.com/v1 and the parameter list, the reference's provider page (checked 2026-11-16) for the OpenAI-compatible /chat/completions endpoint. No vendor page was found or readable: docs.getnadir.com does not resolve and a search returned nothing from the vendor.
+# The reference hook copies the response's nadir_metadata.cost.total_cost_usd into its own response-cost slot. A cost the upstream quotes never changes the settled amount here (OD-15), so there is nothing to copy and the spec is config only, the metadata field passes through unread. The parameter list is the reference's. The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+schema_version = 1
+id = "nadir"
+display_name = "Nadir"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.getnadir.com/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "frequency_penalty", "max_tokens", "presence_penalty", "response_format", "stream", "temperature", "top_p",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"

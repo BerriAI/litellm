@@ -1,6 +1,6 @@
-//! Heroku (https://devcenter.heroku.com/articles/heroku-inference-api-v1-chat-completions) and
-//! ModelScope take a message's content as a string: a list of text parts becomes one string, a
-//! list with any other part (an image) is sent as it is. Both specs share this hook.
+//! Heroku (https://devcenter.heroku.com/articles/heroku-inference-api-v1-chat-completions),
+//! ModelScope and SambaNova take a message's content as a string: a list of text parts becomes one string, a
+//! list with any other part (an image) is sent as it is. The specs share this hook.
 
 use litellm_ports::provider::{Protocol, ProtocolSet};
 use litellm_protocol::chat::{Content, ContentPart};
@@ -16,6 +16,7 @@ pub struct FlatText {
 
 pub static HEROKU: FlatText = FlatText { id: "heroku" };
 pub static MODELSCOPE: FlatText = FlatText { id: "modelscope" };
+pub static SAMBANOVA: FlatText = FlatText { id: "sambanova" };
 
 impl CompatQuirks for FlatText {
     fn id(&self) -> &'static str {
