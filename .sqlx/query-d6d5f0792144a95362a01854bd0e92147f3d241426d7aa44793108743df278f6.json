@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT s.event_id, s.operation_id, s.request_id, s.attempt_index, s.part_index, s.slot,\n                  s.role, s.attached_role, s.origin, s.parent_operation_id, s.parent_request_id,\n                  s.user_id, s.tags, s.charge_policy, s.resource_kind, s.resource_id, s.provider,\n                  s.settlement_basis, s.status, s.catalog_version_id, s.overrides_revision,\n                  s.cost, s.price_missing, s.detail,\n                  (extract(epoch FROM s.event_at) * 1000000)::bigint AS \"event_at_us!\",\n                  o.team_id, o.org_id, o.key_id, o.project_id, o.membership_id, o.end_user_id,\n                  o.tag_ids, o.session_id\n             FROM unnest($1::bigint[], $2::uuid[]) AS k(event_at_us, event_id)\n             JOIN spend_events s\n               ON s.event_at = timestamptz 'epoch' + k.event_at_us * interval '1 microsecond'\n              AND s.event_id = k.event_id\n             JOIN billing_operations o ON o.id = s.operation_id\n            WHERE s.kind = 'usage'",
+  "query": "SELECT s.event_id, s.operation_id, s.request_id, s.attempt_index, s.part_index, s.slot,\n                  s.role, s.attached_role, s.origin, s.parent_operation_id, s.parent_request_id,\n                  s.user_id, s.tags, s.charge_policy, s.resource_kind, s.resource_id, s.provider,\n                  s.settlement_basis, s.status, s.catalog_version_id, s.overrides_revision,\n                  s.cost, s.price_missing, s.detail,\n                  (extract(epoch FROM s.event_at) * 1000000)::bigint AS \"event_at_us!\",\n                  o.team_id, o.org_id, o.key_id, o.project_id, o.membership_id, o.end_user_id,\n                  o.tag_ids, o.session_id, s.event_controls\n             FROM unnest($1::bigint[], $2::uuid[]) AS k(event_at_us, event_id)\n             JOIN spend_events s\n               ON s.event_at = timestamptz 'epoch' + k.event_at_us * interval '1 microsecond'\n              AND s.event_id = k.event_id\n             JOIN billing_operations o ON o.id = s.operation_id\n            WHERE s.kind = 'usage'",
   "describe": {
     "columns": [
       {
@@ -167,6 +167,11 @@
         "ordinal": 32,
         "name": "session_id",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 33,
+        "name": "event_controls",
+        "type_info": "Jsonb"
       }
     ],
     "parameters": {
@@ -208,8 +213,9 @@
       true,
       true,
       false,
+      true,
       true
     ]
   },
-  "hash": "0395510f0060c2f9c6e95577fb59f70fcf2128f2d1549c13a0b3dc8e85d3401d"
+  "hash": "d6d5f0792144a95362a01854bd0e92147f3d241426d7aa44793108743df278f6"
 }

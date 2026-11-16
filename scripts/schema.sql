@@ -305,6 +305,7 @@ CREATE TABLE billing_operations (
     'router_classifier','router_embedding','cache_embedding','tool_filter_embedding','compaction','rag_embedding','rag_rerank','rag_vector_search')),
   parent_operation_id uuid,                  -- 逻辑引用，不建外键：父子可能在不同批次归档（Task 12）
   captured_model text,                       -- P8 D13：租约恢复事件按该模型补价
+  event_controls jsonb,                      -- P8 Task 16b：请求的 no-log、禁用目的地与脱敏旗标，准入时写入，NULL 表示请求没有提出；读不出按 no-log 处理（fail closed）
   charge_policy text NOT NULL CHECK (charge_policy IN ('billable','metered_only')),
   origin text NOT NULL CHECK (origin IN ('user','router_classifier','router_embedding','compaction','shadow_eval','judge',
     'harness','rag_subcall','estimator','probe','system')),
@@ -417,6 +418,7 @@ CREATE TABLE spend_events (
   cost numeric NOT NULL CHECK (cost >= 0), price_missing boolean NOT NULL,
   detail jsonb NOT NULL, cost_breakdown jsonb NOT NULL, evidence jsonb,
   credential_source text, controls_used jsonb NOT NULL DEFAULT '[]',
+  event_controls jsonb,   -- 随 operation 复制，补价事件沿用
   -- P3 D26：补价事件（§8.4.2.3）、requested/served group（§6.3）、缓存命中与 mock（§8.5、A.3.13.6）、路由决策（§8.14.1）
   kind text NOT NULL DEFAULT 'usage' CHECK (kind IN ('usage','spend_adjustment')), adjusts_event_id uuid,
   requested_group_id uuid, served_group_id uuid, cache_hit boolean NOT NULL DEFAULT false,

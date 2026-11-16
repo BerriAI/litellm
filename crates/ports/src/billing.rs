@@ -109,6 +109,12 @@ pub enum AdmitEffect {
     /// resource is identified while it is still being produced (design §8.15) and recovery finds
     /// the row of an operation whose executor was lost (§8.18.4.1). Idempotent.
     BindResponse { id: ResponseId },
+    /// Stores on every operation of the batch what the request asked of the destinations that
+    /// receive its events, so that the event of a settled, recovered or repriced operation carries
+    /// it whatever path produces the event. Idempotent.
+    StoreEventControls {
+        controls: litellm_domain::usage::event::EventControls,
+    },
     /// Checks that the stored input bounds of the batch file `file` still are the ones the batch
     /// was priced from (`expected`, `bounds_digest`), so that a file replaced between the read
     /// and the admission cannot be run on a bound it does not have (design §8.18.6.4).
@@ -147,6 +153,7 @@ pub enum AdmitEffectResult {
     Bound,
     BoundsVerified,
     EnqueuedReserved,
+    EventControlsStored,
 }
 
 /// Why an [`AdmitEffect`] refused the admission. Every cause of `ParentNotFound` reads the same
@@ -403,8 +410,6 @@ pub struct EventMeta {
     /// The sealed body of the event, written in the settlement transaction and referenced by
     /// the event's outbox row.
     pub payload: Option<crate::event_payloads::SealedPayload>,
-    /// What the request asked of the destinations that receive the event.
-    pub controls: litellm_domain::usage::event::EventControls,
 }
 
 /// One operation's settlement event with the metered usage and its priced cost.

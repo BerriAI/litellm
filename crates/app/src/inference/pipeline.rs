@@ -25,7 +25,7 @@ use litellm_domain::resource::ResourceRef;
 use litellm_domain::router::ContinuityDomain;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::event::{EventControls, TraceRef};
-use litellm_ports::billing::OperationKey;
+use litellm_ports::billing::{AdmitEffect, OperationKey};
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::plugin::{CallContextView, PrincipalSummary, RejectDetail, ResponseView};
 use litellm_ports::provider::{
@@ -1136,6 +1136,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 .meta
                 .iter()
                 .flat_map(|meta| E::admit_effects(meta, key.attempt_index))
+                .chain((f.event_controls != EventControls::default()).then(|| {
+                    AdmitEffect::StoreEventControls {
+                        controls: f.event_controls.clone(),
+                    }
+                }))
                 .collect(),
             served_group: group,
             deployment: deployment.map(|d| d.id),
@@ -1574,7 +1579,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             timeline: None,
             error: None,
             payload: None,
-            controls: f.event_controls.clone(),
         }
     }
 }
