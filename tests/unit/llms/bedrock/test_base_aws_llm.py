@@ -13,13 +13,16 @@ import respx
 from fastapi.testclient import TestClient
 
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Dict, Final, Optional
 from unittest.mock import MagicMock, Mock, patch
 
-from botocore.awsrequest import AWSPreparedRequest, AWSRequest
+from botocore.awsrequest import AWSPreparedRequest, AWSRequest, AWSResponse
+from urllib3.response import HTTPResponse
 from botocore.auth import SigV4Auth
 from botocore.credentials import Credentials
 from botocore.exceptions import ClientError, NoCredentialsError
@@ -252,6 +255,103 @@ def test_get_credentials_ambient_fallback_resolves_aws_external_id():
         )
 
     assert mock_role.call_args.kwargs["aws_external_id"] == "ext-from-env"
+
+
+SHARED_FILE_ACCESS_KEY: Final = "AKIDEXAMPLESHAREDFILE"
+BLANK_AWS_CREDENTIAL_ENV: Final = MappingProxyType(
+    {"AWS_ACCESS_KEY_ID": "", "AWS_SECRET_ACCESS_KEY": "", "AWS_SESSION_TOKEN": ""}
+)
+
+
+@pytest.fixture
+def shared_credentials_file_env(tmp_path: Path) -> Dict[str, str]:
+    """An environment whose default boto3 chain finds keys only in a shared credentials file."""
+    credentials_file: Final = tmp_path / "credentials"
+    credentials_file.write_text(
+        f"[default]\naws_access_key_id = {SHARED_FILE_ACCESS_KEY}\naws_secret_access_key = shared-file-secret\n"
+    )
+    config_file: Final = tmp_path / "config"
+    config_file.write_text("")
+    return {
+        **_os_environ_without_aws_keys(),
+        "AWS_SHARED_CREDENTIALS_FILE": str(credentials_file),
+        "AWS_CONFIG_FILE": str(config_file),
+        "AWS_EC2_METADATA_DISABLED": "true",
+    }
+
+
+@pytest.mark.parametrize(
+    "credential_env,expected_access_key",
+    [
+        pytest.param(BLANK_AWS_CREDENTIAL_ENV, SHARED_FILE_ACCESS_KEY, id="all-three-blank"),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": "AKIDEXAMPLEENV", "AWS_SECRET_ACCESS_KEY": "env-secret", "AWS_SESSION_TOKEN": ""},
+            "AKIDEXAMPLEENV",
+            id="only-the-session-token-blank",
+        ),
+    ],
+)
+def test_blank_aws_credential_env_vars_count_as_unset(
+    shared_credentials_file_env: Dict[str, str],
+    credential_env: Mapping[str, str],
+    expected_access_key: str,
+):
+    with patch.dict(os.environ, {**shared_credentials_file_env, **credential_env}, clear=True):
+        headers, _ = BaseAWSLLM()._sign_request(
+            service_name="bedrock",
+            headers={},
+            optional_params={"aws_region_name": "us-west-2"},
+            request_data={"messages": [{"role": "user", "content": [{"text": "hi"}]}]},
+            api_base="https://bedrock-runtime.us-west-2.amazonaws.com/model/example-model/converse",
+        )
+
+    lowered: Final = {name.lower(): value for name, value in headers.items()}
+    assert lowered["authorization"].startswith(f"AWS4-HMAC-SHA256 Credential={expected_access_key}/")
+    assert "x-amz-security-token" not in lowered
+
+
+_STS_REPLIES: Final = MappingProxyType(
+    {
+        "GetCallerIdentity": (
+            "<GetCallerIdentityResponse><GetCallerIdentityResult>"
+            "<Arn>arn:aws:sts::123456789012:assumed-role/host-role/session</Arn>"
+            "<UserId>AROAEXAMPLE:session</UserId><Account>123456789012</Account>"
+            "</GetCallerIdentityResult></GetCallerIdentityResponse>"
+        ),
+        "AssumeRole": (
+            "<AssumeRoleResponse><AssumeRoleResult><Credentials>"
+            "<AccessKeyId>ASIAASSUMED</AccessKeyId><SecretAccessKey>assumed-secret</SecretAccessKey>"
+            "<SessionToken>assumed-token</SessionToken><Expiration>2100-01-01T00:00:00Z</Expiration>"
+            "</Credentials></AssumeRoleResult></AssumeRoleResponse>"
+        ),
+    }
+)
+
+
+def test_assume_role_with_blank_aws_credential_env_vars_signs_with_the_default_chain(
+    shared_credentials_file_env: Dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    signing_access_keys: Final[Dict[str, str]] = {}
+
+    def answer_sts_locally(request: AWSPreparedRequest, event_name: str, **_: object) -> AWSResponse:
+        operation: Final = event_name.rsplit(".", 1)[-1]
+        authorization: Final = request.headers["Authorization"].decode()
+        signing_access_keys[operation] = authorization.split("Credential=", 1)[1].split("/", 1)[0]
+        payload: Final = _STS_REPLIES[operation].encode()
+        return AWSResponse(request.url, 200, {}, HTTPResponse(body=BytesIO(payload), preload_content=False))
+
+    with patch.dict(os.environ, {**shared_credentials_file_env, **BLANK_AWS_CREDENTIAL_ENV}, clear=True):
+        session: Final = boto3.Session()
+        monkeypatch.setattr(boto3, "DEFAULT_SESSION", session)
+        session.events.register("before-send.sts", answer_sts_locally)
+        credentials: Final = BaseAWSLLM().get_credentials(
+            aws_role_name="arn:aws:iam::123456789012:role/target-role",
+            aws_region_name="us-west-2",
+        )
+
+    assert credentials.access_key == "ASIAASSUMED"
+    assert signing_access_keys.get("AssumeRole") == SHARED_FILE_ACCESS_KEY, signing_access_keys
 
 
 def _capturing_sts_client(captured: Dict[str, Any]) -> MagicMock:
