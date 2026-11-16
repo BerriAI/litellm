@@ -1042,3 +1042,100 @@ async fn a_gateway_wide_guardrail_gets_the_caller_only_for_the_classes_the_org_c
     })
     .await;
 }
+
+async fn sensitive_instance(rig: &Rig, name: &str, on: ModelGroupId, target: ModelGroupId) {
+    let id = GuardrailFixture::instance(
+        rig.pg(),
+        &InstanceSpec {
+            name: name.to_owned(),
+            driver: "sensitive_data_routing".to_owned(),
+            owner_org: Some(rig.stack.fx.org),
+            group_name: None,
+            default_on: false,
+            enforced: false,
+            priority: 0,
+            weight: 1,
+            status: "active".to_owned(),
+            modes: vec!["pre_call".to_owned()],
+        },
+    )
+    .await
+    .unwrap();
+    GuardrailFixture::mount(rig.pg(), "model_group", on.ulid(), id)
+        .await
+        .unwrap();
+    GuardrailFixture::set_params(
+        rig.pg(),
+        id,
+        &json!({ "route_to_model_group": target.to_string() }),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn sensitive_data_routing_is_authorized_by_the_binder_and_pins_the_session() {
+    bounded(async {
+        let mut rig = Rig::open("binder_sensitive_routing", Setup::default()).await;
+        let (home, home_proxy) = serving(&rig, "home-sensitive", true).await;
+        let (home_shut, home_shut_proxy) = serving(&rig, "home-sensitive-shut", true).await;
+        let (secure, secure_proxy) = serving(&rig, "secure-sensitive", true).await;
+        let (shut, shut_proxy) = serving(&rig, "closed-sensitive", false).await;
+        let registry = StaticGuardrailRegistry::new()
+            .register(
+                &["sensitive_data_routing"],
+                Arc::new(
+                    litellm_infra_guardrails_local::sensitive_routing::SensitiveDataRoutingDriver::new(),
+                ),
+            )
+            .unwrap();
+        sensitive_instance(&rig, "route_secure", home, secure).await;
+        sensitive_instance(&rig, "route_closed", home_shut, shut).await;
+        publish_all(&mut rig).await;
+        let pins = wire(&rig, registry, Arc::new(NoModelCalls));
+        let secret = format!("my key is {}{}", "AKIA", "ABCDEFGH12345678");
+
+        let first = rig
+            .call(body("home-sensitive", &secret, Some("s-1")), &[])
+            .await;
+        assert!(reached_upstream(&first), "{first:?}");
+        assert_eq!(secure_proxy.captured_requests().len(), 1);
+        assert!(home_proxy.captured_requests().is_empty());
+
+        let follow_up = rig
+            .call(body("home-sensitive", "hello again", Some("s-1")), &[])
+            .await;
+        assert!(reached_upstream(&follow_up), "{follow_up:?}");
+        assert_eq!(
+            secure_proxy.captured_requests().len(),
+            2,
+            "the session stays on the sensitive-data group"
+        );
+        assert_eq!(
+            pins.get(rig.stack.fx.org, "s-1").await.unwrap(),
+            Some(secure)
+        );
+
+        let clean = rig
+            .call(body("home-sensitive", "hello", Some("s-2")), &[])
+            .await;
+        assert!(reached_upstream(&clean), "{clean:?}");
+        assert_eq!(home_proxy.captured_requests().len(), 1);
+
+        let refused = rig
+            .call(body("home-sensitive-shut", &secret, None), &[])
+            .await;
+        assert!(
+            matches!(
+                refused.as_ref().expect_err("the target is not the caller's"),
+                AppError::Auth(AuthError::Forbidden)
+            ),
+            "{refused:?}"
+        );
+        assert!(shut_proxy.captured_requests().is_empty());
+        assert!(home_shut_proxy.captured_requests().is_empty());
+        rig.close().await;
+    })
+    .await;
+}

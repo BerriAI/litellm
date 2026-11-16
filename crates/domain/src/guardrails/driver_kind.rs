@@ -18,10 +18,12 @@ pub enum DriverKind {
     Reco,
     Wingback,
     CelRule,
+    PromptInjectionHeuristic,
+    SensitiveDataRouting,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 12] = [
+    pub const ALL: [DriverKind; 14] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -34,6 +36,8 @@ impl DriverKind {
         DriverKind::Reco,
         DriverKind::Wingback,
         DriverKind::CelRule,
+        DriverKind::PromptInjectionHeuristic,
+        DriverKind::SensitiveDataRouting,
     ];
 
     pub fn name(self) -> &'static str {
@@ -50,6 +54,8 @@ impl DriverKind {
             DriverKind::Reco => "reco",
             DriverKind::Wingback => "wingback",
             DriverKind::CelRule => "cel_rule",
+            DriverKind::PromptInjectionHeuristic => "prompt_injection_heuristic",
+            DriverKind::SensitiveDataRouting => "sensitive_data_routing",
         }
     }
 
@@ -68,6 +74,8 @@ impl DriverKind {
             "reco" => Some(DriverKind::Reco),
             "wingback" => Some(DriverKind::Wingback),
             "cel_rule" => Some(DriverKind::CelRule),
+            "prompt_injection_heuristic" => Some(DriverKind::PromptInjectionHeuristic),
+            "sensitive_data_routing" => Some(DriverKind::SensitiveDataRouting),
             _ => None,
         }
     }
@@ -86,6 +94,8 @@ impl DriverKind {
             DriverKind::Reco => &[DataCategory::Content],
             DriverKind::Wingback => &[DataCategory::Content],
             DriverKind::CelRule => &[DataCategory::Content, DataCategory::Tools],
+            DriverKind::PromptInjectionHeuristic => &[DataCategory::Content],
+            DriverKind::SensitiveDataRouting => &[DataCategory::Content],
         }
     }
 
@@ -103,6 +113,8 @@ impl DriverKind {
             DriverKind::Reco => &[],
             DriverKind::Wingback => &[],
             DriverKind::CelRule => &[],
+            DriverKind::PromptInjectionHeuristic => &[],
+            DriverKind::SensitiveDataRouting => &[],
         }
     }
 
@@ -120,6 +132,8 @@ impl DriverKind {
             DriverKind::Reco => None,
             DriverKind::Wingback => None,
             DriverKind::CelRule => None,
+            DriverKind::PromptInjectionHeuristic => None,
+            DriverKind::SensitiveDataRouting => None,
         }
     }
 
@@ -137,6 +151,8 @@ impl DriverKind {
             DriverKind::Reco => None,
             DriverKind::Wingback => Some("https://api.wingback.ai/connectors"),
             DriverKind::CelRule => None,
+            DriverKind::PromptInjectionHeuristic => None,
+            DriverKind::SensitiveDataRouting => None,
         }
     }
 }

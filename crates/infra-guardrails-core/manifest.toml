@@ -195,3 +195,35 @@ config_schema = "CelRuleConfig"
 secrets = []
 request_overridable = []
 data_categories = ["content", "tools"]
+
+[[driver]]
+id = "prompt_injection_heuristic"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "prompt_injection::PromptInjectionHeuristicDriver"
+supported_modes = ["pre_call"]
+inspects = ["texts"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "PromptInjectionHeuristicConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "sensitive_data_routing"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "sensitive_routing::SensitiveDataRoutingDriver"
+supported_modes = ["pre_call"]
+inspects = ["texts"]
+capabilities = ["route"]
+cost_units = []
+config_schema = "SensitiveDataRoutingConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]

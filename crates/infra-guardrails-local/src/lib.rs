@@ -7,4 +7,6 @@ pub mod block_code;
 pub mod cel;
 pub mod hide_secrets;
 pub mod mcp_security;
+pub mod prompt_injection;
+pub mod sensitive_routing;
 pub mod tool_permission;
