@@ -196,7 +196,10 @@ async fn subcall_never_retries_and_never_falls_back() {
         assert!(with_retries > 1, "a normal call retries: {with_retries}");
         let parent = parent_of(&rig, UsageOrigin::RouterClassifier).await;
         let outcome = runner(&rig).chat(&parent, request("chat"), opts()).await;
-        assert!(matches!(outcome, Err(SubCallError::Upstream(_))), "{outcome:?}");
+        assert!(
+            matches!(outcome, Err(SubCallError::Upstream(_))),
+            "{outcome:?}"
+        );
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
         rig.close().await;
     })
@@ -220,7 +223,10 @@ async fn subcall_failure_is_typed_and_never_a_panic() {
         streaming.stream = Some(true);
         let refused = runner(&rig).chat(&parent, streaming, opts()).await;
         assert!(
-            matches!(refused, Err(SubCallError::Internal("streaming_not_supported"))),
+            matches!(
+                refused,
+                Err(SubCallError::Internal("streaming_not_supported"))
+            ),
             "{refused:?}"
         );
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
@@ -280,7 +286,10 @@ async fn parent_cancel_cancels_the_in_flight_subcall_and_settles_partial_evidenc
         }
         parent.cancel.cancel();
         let outcome = call.await;
-        assert!(matches!(outcome, Err(SubCallError::Cancelled)), "{outcome:?}");
+        assert!(
+            matches!(outcome, Err(SubCallError::Cancelled)),
+            "{outcome:?}"
+        );
         rig.release_call();
         assert_eq!(rig.stack.in_state("dispatched").await, 0);
         assert_eq!(rig.stack.in_state("reserved").await, 0);
