@@ -3712,6 +3712,7 @@ version = "0.1.0"
 dependencies = [
  "cel-interpreter",
  "cel-parser",
+ "fancy-regex",
  "futures-util",
  "litellm-domain",
  "litellm-infra-guardrails-core",

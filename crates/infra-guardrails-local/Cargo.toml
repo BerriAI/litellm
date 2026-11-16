@@ -14,6 +14,7 @@ futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
+fancy-regex.workspace = true
 cel-interpreter.workspace = true
 cel-parser.workspace = true
 thiserror.workspace = true

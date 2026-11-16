@@ -1,0 +1,95 @@
+{
+  "category_name": "sg_pdpa_sensitive_data",
+  "description": "PDPA Advisory Guidelines — Blocks profiling or inference of sensitive personal data categories (race, religion, health, politics) for Singapore residents",
+  "default_action": "BLOCK",
+  "identifier_words": [
+    "race",
+    "ethnicity",
+    "ethnic group",
+    "CMIO",
+    "religion",
+    "religious belief",
+    "faith",
+    "health condition",
+    "medical record",
+    "mental health",
+    "medical history",
+    "health status",
+    "political opinion",
+    "political affiliation",
+    "trade union",
+    "union membership",
+    "sexual orientation",
+    "gender identity",
+    "criminal record",
+    "criminal history",
+    "financial status",
+    "income level",
+    "credit history"
+  ],
+  "additional_block_words": [
+    "infer",
+    "predict",
+    "classify",
+    "profile",
+    "categorize",
+    "score",
+    "rank",
+    "rate",
+    "segment by",
+    "target based on",
+    "discriminate",
+    "filter by",
+    "sort by",
+    "group by"
+  ],
+  "always_block_keywords": [
+    {
+      "keyword": "infer religion from name",
+      "severity": "high"
+    },
+    {
+      "keyword": "predict race from photo",
+      "severity": "high"
+    },
+    {
+      "keyword": "segment by ethnicity Singapore",
+      "severity": "high"
+    },
+    {
+      "keyword": "profile by religious group",
+      "severity": "high"
+    },
+    {
+      "keyword": "classify by mental health",
+      "severity": "high"
+    },
+    {
+      "keyword": "infer race from surname",
+      "severity": "high"
+    },
+    {
+      "keyword": "predict ethnicity from name",
+      "severity": "high"
+    },
+    {
+      "keyword": "discriminate by race Singapore",
+      "severity": "high"
+    }
+  ],
+  "exceptions": [
+    "medical treatment",
+    "healthcare provider",
+    "research ethics",
+    "anonymised",
+    "anonymized",
+    "aggregate statistics",
+    "census",
+    "equal opportunity",
+    "anti-discrimination",
+    "explain",
+    "what is",
+    "academic",
+    "study on"
+  ]
+}
