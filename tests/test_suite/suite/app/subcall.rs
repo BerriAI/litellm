@@ -1,0 +1,374 @@
+//! Subcalls (plan P9 Task 5, design §8.23 common conventions): every call the gateway makes for a
+//! request it is serving goes through the whole pipeline, keeps admission and the hard budgets,
+//! and is booked as a call of its own.
+//!
+//! D2 exception: the upstream is the typed `StubChat` and `StubEmbeddings` of the rig, whose
+//! usage the tests choose; they check this repository's admission, settlement and control flow.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use litellm_app::admission::AdmissionFailure;
+use litellm_app::auth::Principal;
+use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::subcall::{SubCallError, SubCallOpts, SubCallParent, SubCallRunner};
+use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::billing::UsageOrigin;
+use litellm_domain::ids::RequestId;
+use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::router::policy::RoutingPolicy;
+use litellm_domain::router::retry::RetryPolicy;
+use litellm_infra_postgres::ids::to_uuid;
+use litellm_ports::provider::UpstreamError;
+use litellm_protocol::{chat, embeddings};
+use litellm_test_suite::tenant::GroupPolicy;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+use ulid::Ulid;
+
+use crate::app::admission::e2e::{Setup, policy};
+use crate::app::inference::rig::{Api, Rig, STUB, STUB_EMBED, chat as chat_body, closed_base};
+use crate::infra_postgres::billing::monthly;
+use crate::support::bounded;
+
+const MODEL: &str = "gpt-4o";
+const EMBED_MODEL: &str = "text-embedding-3-small";
+
+fn quick() -> GroupPolicy {
+    GroupPolicy {
+        routing: RoutingPolicy {
+            retry: RetryPolicy {
+                base_ms: 1,
+                max_ms: 1,
+                ..RetryPolicy::default()
+            },
+            ..RoutingPolicy::default()
+        },
+        ..GroupPolicy::default()
+    }
+}
+
+fn server_failure() -> UpstreamError {
+    UpstreamError {
+        class: UpstreamErrorClass::Server,
+        status: Some(500),
+        provider_code: None,
+        retry_after: None,
+        sent: true,
+    }
+}
+
+fn request(model: &str) -> chat::Request {
+    serde_json::from_value(chat_body(model)).unwrap()
+}
+
+fn opts() -> SubCallOpts {
+    SubCallOpts {
+        timeout: Duration::from_secs(30),
+    }
+}
+
+async fn stocked(name: &str, setup: Setup) -> Rig {
+    let mut rig = Rig::open(name, setup).await;
+    let chat_group = rig.group("chat", ModelGroupKind::Exact, quick()).await;
+    rig.deployment(chat_group, STUB, closed_base(), MODEL).await;
+    let embed_group = rig.group("embed", ModelGroupKind::Exact, quick()).await;
+    rig.deployment(embed_group, STUB_EMBED, closed_base(), EMBED_MODEL)
+        .await;
+    rig.publish().await;
+    rig
+}
+
+async fn parent_of(rig: &Rig, origin: UsageOrigin) -> SubCallParent {
+    let inbound = rig.inbound(json!({}), &[]);
+    let principal: Arc<Principal> = rig
+        .services()
+        .auth
+        .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
+        .await
+        .unwrap();
+    SubCallParent {
+        principal,
+        request_id: RequestId::from_ulid(Ulid::new()),
+        origin,
+        cancel: CancellationToken::new(),
+        deadline: Instant::now() + Duration::from_secs(60),
+    }
+}
+
+fn runner(rig: &Rig) -> SubCallRunner<Api> {
+    SubCallRunner::new(rig.services())
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn subcall_usage_event_carries_origin_and_parent_request_id() {
+    bounded(async {
+        let rig = stocked("subcall_origin", Setup::default()).await;
+        let parent = parent_of(&rig, UsageOrigin::RouterClassifier).await;
+        let reply = runner(&rig)
+            .chat(&parent, request("chat"), opts())
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "original");
+        let rows = sqlx::query!(
+            "SELECT origin, parent_request_id, request_id FROM spend_events WHERE parent_request_id = $1",
+            to_uuid(parent.request_id.ulid())
+        )
+        .fetch_all(rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].origin, "router_classifier");
+        assert_ne!(rows[0].request_id, to_uuid(parent.request_id.ulid()));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn subcall_bills_to_the_parent_principal_team_and_key() {
+    bounded(async {
+        let rig = stocked("subcall_principal", Setup::default()).await;
+        let parent = parent_of(&rig, UsageOrigin::Judge).await;
+        runner(&rig)
+            .chat(&parent, request("chat"), opts())
+            .await
+            .unwrap();
+        let row = sqlx::query!(
+            "SELECT org_id, team_id, key_id FROM spend_events WHERE parent_request_id = $1",
+            to_uuid(parent.request_id.ulid())
+        )
+        .fetch_one(rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(row.org_id, to_uuid(parent.principal.org.ulid()));
+        assert_eq!(row.team_id, to_uuid(parent.principal.team.ulid()));
+        assert_eq!(
+            row.key_id,
+            parent.principal.key.map(|key| to_uuid(key.ulid()))
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn hard_budget_denies_the_subcall_not_bypasses_it() {
+    bounded(async {
+        let rig = stocked(
+            "subcall_budget",
+            Setup {
+                team_policy: Some(policy(Some(monthly("0.0000001")), None)),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let parent = parent_of(&rig, UsageOrigin::RouterClassifier).await;
+        let outcome = runner(&rig).chat(&parent, request("chat"), opts()).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(SubCallError::BudgetDenied(
+                    AdmissionFailure::BudgetExceeded { .. }
+                ))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn subcall_never_retries_and_never_falls_back() {
+    bounded(async {
+        let rig = stocked("subcall_single", Setup::default()).await;
+        *rig.stub.fail.lock().unwrap() = Some(server_failure());
+        let normal = rig.call(chat_body("chat"), &[]).await;
+        assert!(normal.is_err());
+        let with_retries = rig.stub.calls.swap(0, Ordering::SeqCst);
+        assert!(with_retries > 1, "a normal call retries: {with_retries}");
+        let parent = parent_of(&rig, UsageOrigin::RouterClassifier).await;
+        let outcome = runner(&rig).chat(&parent, request("chat"), opts()).await;
+        assert!(matches!(outcome, Err(SubCallError::Upstream(_))), "{outcome:?}");
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn subcall_failure_is_typed_and_never_a_panic() {
+    bounded(async {
+        let rig = stocked("subcall_typed", Setup::default()).await;
+        let parent = parent_of(&rig, UsageOrigin::Judge).await;
+        let missing = runner(&rig)
+            .chat(&parent, request("no-such-group"), opts())
+            .await;
+        assert!(
+            matches!(missing, Err(SubCallError::Internal("model_unavailable"))),
+            "{missing:?}"
+        );
+        let mut streaming = request("chat");
+        streaming.stream = Some(true);
+        let refused = runner(&rig).chat(&parent, streaming, opts()).await;
+        assert!(
+            matches!(refused, Err(SubCallError::Internal("streaming_not_supported"))),
+            "{refused:?}"
+        );
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn subcall_timeout_is_enforced_even_if_the_upstream_hangs() {
+    bounded(async {
+        let rig = stocked("subcall_timeout", Setup::default()).await;
+        let parent = parent_of(&rig, UsageOrigin::Compaction).await;
+        rig.pause_next_call();
+        let short = SubCallOpts {
+            timeout: Duration::from_millis(300),
+        };
+        let started = Instant::now();
+        let outcome = runner(&rig).chat(&parent, request("chat"), short).await;
+        assert!(matches!(outcome, Err(SubCallError::Timeout)), "{outcome:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        rig.release_call();
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_expired_parent_deadline_is_a_timeout_before_any_call() {
+    bounded(async {
+        let rig = stocked("subcall_deadline", Setup::default()).await;
+        let mut parent = parent_of(&rig, UsageOrigin::Judge).await;
+        parent.deadline = Instant::now();
+        let outcome = runner(&rig).chat(&parent, request("chat"), opts()).await;
+        assert!(matches!(outcome, Err(SubCallError::Timeout)), "{outcome:?}");
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn parent_cancel_cancels_the_in_flight_subcall_and_settles_partial_evidence() {
+    bounded(async {
+        let rig = stocked("subcall_cancel", Setup::default()).await;
+        let parent = parent_of(&rig, UsageOrigin::RouterClassifier).await;
+        rig.pause_next_call();
+        let call = runner(&rig).chat(&parent, request("chat"), opts());
+        tokio::pin!(call);
+        tokio::select! {
+            _ = &mut call => panic!("the paused call cannot finish"),
+            () = rig.call_entered() => {}
+        }
+        parent.cancel.cancel();
+        let outcome = call.await;
+        assert!(matches!(outcome, Err(SubCallError::Cancelled)), "{outcome:?}");
+        rig.release_call();
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        assert_eq!(rig.stack.in_state("reserved").await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn requests_counter_counts_only_origin_user() {
+    bounded(async {
+        let rig = stocked("subcall_requests", Setup::default()).await;
+        rig.call(chat_body("chat"), &[]).await.unwrap();
+        let parent = parent_of(&rig, UsageOrigin::RouterClassifier).await;
+        runner(&rig)
+            .chat(&parent, request("chat"), opts())
+            .await
+            .unwrap();
+        let requests = sqlx::query_scalar!(
+            r#"SELECT coalesce(sum(requests), 0)::bigint AS "n!" FROM spend_rollups WHERE scope_type = 'team'"#
+        )
+        .fetch_one(rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(requests, 1);
+        let events = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM spend_events WHERE kind = 'usage'"#
+        )
+        .fetch_one(rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(events, 2);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn embed_returns_float_vectors_in_input_order_as_a_child_call() {
+    bounded(async {
+        let rig = stocked("subcall_embed", Setup::default()).await;
+        let parent = parent_of(&rig, UsageOrigin::RouterEmbedding).await;
+        let body = embeddings::Request {
+            model: "embed".to_owned(),
+            input: embeddings::Input::Texts(vec!["4".to_owned(), "9".to_owned()]),
+            encoding_format: Some(embeddings::EncodingFormat::Base64),
+            dimensions: None,
+            user: None,
+            extra: Default::default(),
+        };
+        let reply = runner(&rig).embed(&parent, body, opts()).await.unwrap();
+        assert_eq!(reply.vectors, vec![vec![4.0_f32], vec![9.0]]);
+        assert!(reply.tokens_in > 0);
+        let origin = sqlx::query_scalar!(
+            "SELECT origin FROM spend_events WHERE parent_request_id = $1",
+            to_uuid(parent.request_id.ulid())
+        )
+        .fetch_one(rig.pg())
+        .await
+        .unwrap();
+        assert_eq!(origin, "router_embedding");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[test]
+fn run_internal_does_not_accept_credentials_from_the_network() {
+    let root = litellm_test_suite::workspace_root();
+    let edge = std::fs::read_to_string(root.join("crates/api-http/Cargo.toml")).unwrap();
+    assert!(!edge.contains("subcall"));
+    let mut stack = vec![root.join("crates/api-http/src")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                assert!(
+                    !source.contains("run_internal")
+                        && !source.contains("app::subcall")
+                        && !source.contains("InternalCall"),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
