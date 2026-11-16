@@ -761,6 +761,25 @@ impl Stack {
         self.running.caught_up(&self.fx).await;
     }
 
+    /// Lists `ids` as the organization's blocked end users, bumps its revision and waits until
+    /// the snapshot carries the change.
+    pub(in crate::app) async fn block_end_users(&mut self, ids: &[&str]) {
+        let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+        let mut tx = self.fx.h.pool.begin().await.unwrap();
+        sqlx::query!(
+            "UPDATE organizations SET blocked_end_users = $2, version = version + 1
+              WHERE id = $1",
+            to_uuid(self.org().ulid()),
+            &ids
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        bump(&mut tx, &ConfigScope::Org(self.org())).await.unwrap();
+        tx.commit().await.unwrap();
+        self.running.caught_up(&self.fx).await;
+    }
+
     pub(in crate::app) async fn close(self) {
         self.shutdown.cancel();
         self.running.stop().await;
@@ -1511,6 +1530,45 @@ async fn inference_scope_is_authorized_again() {
 
 /// E-T20-1 through the pipeline: the cap, auto-creation disabled and a deleted organization
 /// reach their own failures; none of them counts anything in Redis.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_end_user_on_the_organization_blocked_list_is_refused_at_admission() {
+    bounded(async {
+        let mut s = Stack::open(
+            "adm_end_user_blocked_list",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        s.block_end_users(&["u-1"]).await;
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("u-1")))
+            .await
+            .unwrap_err();
+        let AdmissionFailure::Blocked(scope) = failure else {
+            panic!("{failure:?}");
+        };
+        assert_eq!(scope.kind, ScopeKind::EndUser);
+        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        assert_eq!(s.operations().await, 0);
+        s.service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("u-2")))
+            .await
+            .unwrap();
+        s.block_end_users(&[]).await;
+        s.service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("u-1")))
+            .await
+            .unwrap();
+        s.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn end_user_failures_map_explicitly_through_admission() {

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, limit_policy, version, allowed_models, end_user_auto_create, end_user_cap, end_user_default_policy, logging_policy, is_system FROM organizations WHERE deleted_at IS NULL AND id = ANY($1) ORDER BY id",
+  "query": "SELECT id, name, limit_policy, version, allowed_models, end_user_auto_create, end_user_cap, end_user_default_policy, blocked_end_users, logging_policy, is_system FROM organizations WHERE deleted_at IS NULL AND id = ANY($1) ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -45,11 +45,16 @@
       },
       {
         "ordinal": 8,
+        "name": "blocked_end_users",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 9,
         "name": "logging_policy",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "is_system",
         "type_info": "Bool"
       }
@@ -68,9 +73,10 @@
       false,
       false,
       true,
+      false,
       true,
       false
     ]
   },
-  "hash": "36ec7b96ee72c61aa72fcb1456133b5fe61ffcc8c6a7283abd4c0e97d2d3462f"
+  "hash": "e6b4d6d207015875c0f8f367e7fa931b692354691fa5f82188c5f2e23f46926a"
 }
