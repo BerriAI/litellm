@@ -332,6 +332,7 @@ impl<R: McpPermissionRepo> McpAuthorizer<R> {
         let identified = match principal.via {
             AuthMethod::Jwt { .. } | AuthMethod::GatewayOAuth { .. } => request.jwt_client_id,
             AuthMethod::VirtualKey
+            | AuthMethod::System
             | AuthMethod::Introspection { .. }
             | AuthMethod::Webhook { .. }
             | AuthMethod::TrustedHeader { .. } => request

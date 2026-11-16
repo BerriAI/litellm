@@ -545,6 +545,10 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         snap: &Snapshot,
         now: Timestamp,
     ) -> Result<Resolved, AuthError> {
+        if selection.method == AuthMethod::System {
+            tracing::warn!(event = "auth_rejected", reason = "system_method_from_outside");
+            return Err(AuthError::Unauthenticated);
+        }
         match &selection.entity {
             Selected::Key(id) => {
                 let record = self
@@ -1107,6 +1111,61 @@ fn assemble_keyless(
         network: KeyNetwork::default(),
         facts,
         subject,
+        snapshot_generation: snap.generation,
+    })
+}
+
+/// The principal of the gateway acting for itself (§8.23): the system team of `org`, or, with no
+/// organization, of the platform system organization. It holds the `inference` scope only, no roles
+/// and no key; its budgets, rate limits and audit are those of that team. Only gateway code
+/// builds it: `AuthMethod::System` is refused wherever a method is chosen from outside.
+pub fn system_principal(snap: &Snapshot, org: Option<OrgId>) -> Result<Principal, AuthError> {
+    let config = match org {
+        Some(id) => snap.orgs.get(&id),
+        None => snap.orgs.values().find(|config| config.org.is_system),
+    }
+    .ok_or(AuthError::NotReady)?;
+    let team = config
+        .teams
+        .iter()
+        .find(|team| team.is_system)
+        .ok_or(AuthError::NotReady)?;
+    if team.blocked {
+        return Err(AuthError::Forbidden);
+    }
+    let models = ModelNames::new(snap, config, team.id, None);
+    let facts = principal_facts(
+        None,
+        &PrincipalScope {
+            org: config,
+            team,
+            project: None,
+            membership: None,
+        },
+        &models,
+    );
+    let scopes = BTreeSet::from([KeyScope::Inference]);
+    Ok(Principal {
+        key: None,
+        via: AuthMethod::System,
+        org: config.org.id,
+        team: team.id,
+        project: None,
+        user: None,
+        service_account: None,
+        membership: None,
+        scopes: scopes.clone(),
+        key_admission: KeyAdmission::default(),
+        network: KeyNetwork::default(),
+        facts,
+        subject: Subject {
+            caller: Caller::External {
+                user: None,
+                method: AuthMethod::System,
+                scopes,
+            },
+            grants: Vec::new(),
+        },
         snapshot_generation: snap.generation,
     })
 }
