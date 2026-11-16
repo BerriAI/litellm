@@ -1556,7 +1556,7 @@ async fn xinference_forwards_what_its_pages_show_and_refuses_the_rest() {
     }
 }
 
-const D1: [&str; 12] = [
+const D1: [&str; 13] = [
     "amazon_nova",
     "compactifai",
     "friendliai",
@@ -1569,6 +1569,7 @@ const D1: [&str; 12] = [
     "moonshot",
     "zai",
     "bigmodel",
+    "ovhcloud",
 ];
 
 #[tokio::test]
@@ -2164,4 +2165,72 @@ async fn bigmodel_classifies_its_business_codes_and_zai_does_not() {
             "{code}"
         );
     }
+}
+
+async fn ovhcloud_stream(frames: &[&str]) -> Vec<chat::Chunk> {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::sse(frames));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new("ovhcloud", &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text("ovhcloud"));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let Outcome::Stream(stream) = adapter
+        .chat(call(request(json!({"stream": true})), &view, &creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("a stream was expected");
+    };
+    futures_util::StreamExt::collect::<Vec<_>>(stream)
+        .await
+        .into_iter()
+        .filter_map(|item| match item.unwrap() {
+            litellm_ports::provider::StreamItem::Event(chunk) => Some(chunk),
+            litellm_ports::provider::StreamItem::Usage(_) => None,
+        })
+        .collect()
+}
+
+fn delta_frame(delta: Value) -> String {
+    json!({
+        "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn ovhcloud_reads_a_streamed_reasoning_field_as_reasoning_content() {
+    let chunks = ovhcloud_stream(&[
+        &delta_frame(json!({"role": "assistant", "reasoning": "think"})),
+        &delta_frame(json!({"reasoning": "new", "reasoning_content": "kept"})),
+        &delta_frame(json!({"content": "answer"})),
+        "[DONE]",
+    ])
+    .await;
+    let reasoning: Vec<Option<&str>> = chunks
+        .iter()
+        .map(|chunk| chunk.choices[0].delta.reasoning_content.as_deref())
+        .collect();
+    assert_eq!(reasoning, [Some("think"), Some("kept"), None]);
+}
+
+#[tokio::test]
+async fn ovhcloud_reads_the_reasoning_field_of_a_complete_response_too() {
+    let upstream = json!({
+        "id": "c1", "object": "chat.completion", "created": 1, "model": "m",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok", "reasoning": "why"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    });
+    let (response, _) = chat_reply_of("ovhcloud", upstream.clone(), json!({})).await;
+    assert_eq!(
+        response.choices[0].message.reasoning_content.as_deref(),
+        Some("why")
+    );
+    let (response, _) = chat_reply_of("compactifai", upstream, json!({})).await;
+    assert!(response.choices[0].message.reasoning_content.is_none());
 }

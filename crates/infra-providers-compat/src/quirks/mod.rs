@@ -17,6 +17,7 @@ mod friendliai;
 mod groq;
 mod mistral;
 mod moonshot;
+mod ovhcloud;
 mod together_ai;
 mod xai;
 mod zai;
@@ -37,6 +38,7 @@ pub static BUILTIN_QUIRKS: QuirkRegistry = phf::phf_map! {
     "sambanova" => &flat_text::SAMBANOVA,
     "deepinfra" => &deepinfra::DEEPINFRA,
     "moonshot" => &moonshot::MOONSHOT,
+    "ovhcloud" => &ovhcloud::OVHCLOUD,
     "zai" => &zai::ZAI,
     "bigmodel" => &zai::BIGMODEL,
 };
