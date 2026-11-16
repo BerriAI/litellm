@@ -31,6 +31,7 @@ pub mod router;
 pub mod secrets;
 pub mod session_summary;
 pub mod session;
+pub mod subcall;
 pub mod uploads;
 
 use litellm_ports::clock::{Clock, IdGen, RandomDraw, SecretRng};

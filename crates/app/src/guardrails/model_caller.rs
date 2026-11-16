@@ -3,28 +3,26 @@
 //! limited, routed and billed under the caller's scopes and hard budgets, and is never
 //! guardrailed again.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
-use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use litellm_domain::billing::Slot;
+use litellm_domain::billing::{Slot, UsageOrigin};
 use litellm_domain::ids::RequestId;
 use litellm_ports::billing::OperationKey;
 use litellm_ports::guardrail::{ModelCallError, ModelCallReply, ModelCallRequest, ModelCaller};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-use ulid::Ulid;
 
 use super::binder::RequestModelsFactory;
 use super::runner::RequestModels;
-use crate::auth::{Principal, RequestContext};
+use crate::auth::Principal;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
-    CallPipeline, CallResponse, ChatEndpoint, Inbound, PipelineServices, ResponseBody,
+    CallPipeline, CallResponse, ChatEndpoint, InternalCall, PipelineServices, ResponseBody,
 };
+use crate::subcall::internal_inbound;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -69,28 +67,6 @@ struct RequestCaller<A: ApiAuthentication> {
     services: Weak<PipelineServices<A>>,
     principal: Arc<Principal>,
     parent: OperationKey,
-}
-
-fn internal_inbound(parent: &OperationKey) -> Inbound {
-    tracing::debug!(parent = %parent.request_id, "a guardrail makes a model call");
-    Inbound {
-        creds: None,
-        ctx: RequestContext {
-            peer: [127, 0, 0, 1].into(),
-            client_ip: [127, 0, 0, 1].into(),
-            method: "POST".to_owned(),
-            route: "/internal/guardrail-model-call".to_owned(),
-            trusted_peer: false,
-            identity_headers: BTreeMap::new(),
-            webhook_headers: BTreeMap::new(),
-        },
-        headers: Vec::new(),
-        api_version: None,
-        body: Bytes::from_static(b"{}"),
-        request_id: RequestId::from_ulid(Ulid::new()),
-        trace: None,
-        cancel: CancellationToken::new(),
-    }
 }
 
 fn chat_request(group: &str, req: &ModelCallRequest) -> Value {
@@ -156,9 +132,13 @@ impl<A: ApiAuthentication + 'static> ModelCaller for RequestCaller<A> {
             let pipeline = CallPipeline::<ChatEndpoint, A>::new(services);
             let run = pipeline.run_internal(
                 Arc::clone(&self.principal),
-                internal_inbound(&self.parent),
+                internal_inbound("/internal/guardrail-model-call", CancellationToken::new()),
                 request,
-                self.parent,
+                InternalCall {
+                    parent: self.parent,
+                    origin: UsageOrigin::System,
+                    single_attempt: false,
+                },
             );
             let CallResponse { body, .. } = tokio::time::timeout(CALL_TIMEOUT, run)
                 .await

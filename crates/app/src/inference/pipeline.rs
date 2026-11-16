@@ -112,8 +112,9 @@ pub(super) struct Frozen<E: CallEndpoint> {
     /// The guardrails bound to the request; the ones whose `pre_call` check is an attached
     /// operation run from here once the request is admitted.
     pub(super) guardrails: Arc<BoundGuardrails>,
-    /// The operation of the calling request, for a call the gateway makes for it.
-    pub(super) parent: Option<OperationKey>,
+    /// Set for a call the gateway makes for another request: whose operation it belongs to, the
+    /// origin its usage is booked under and whether it is limited to one attempt.
+    pub(super) internal: Option<InternalCall>,
     /// The `Capability` controls the request used, for the usage event (§8.4.1.4).
     pub(super) controls_used: Vec<String>,
     pub(super) cancel: CancellationToken,
@@ -133,6 +134,13 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) spent: Arc<Mutex<Spent>>,
     /// The stored-resource state of an endpoint that keeps one (§8.15).
     pub(super) meta: Option<PreparedMeta>,
+}
+
+impl<E: CallEndpoint> Frozen<E> {
+    /// Whether the call may be tried once only (a call the gateway makes for another request).
+    pub(super) fn single_attempt(&self) -> bool {
+        self.internal.is_some_and(|call| call.single_attempt)
+    }
 }
 
 /// The group a request was routed to: its row, settings, resolution, fallbacks and the controls
@@ -245,9 +253,20 @@ pub(super) type FreezeOrigin<'a> = (
     &'a CancellationToken,
     ClientHeaders,
     Option<TraceRef>,
-    Option<OperationKey>,
+    Option<InternalCall>,
     &'a [(String, String)],
 );
+
+/// A call the gateway makes for another request (a guardrail, a classifier, an embedding, a
+/// judge). It skips authentication only: the gate, admission, hard budgets and rate limits apply
+/// as to any call, and its usage is booked under `origin` as a child of `parent`. With
+/// `single_attempt` the call is tried once, on the group asked for: no retry and no fallback.
+#[derive(Debug, Clone, Copy)]
+pub struct InternalCall {
+    pub parent: OperationKey,
+    pub origin: UsageOrigin,
+    pub single_attempt: bool,
+}
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     pub fn new(svc: Arc<PipelineServices<A>>) -> CallPipeline<E, A> {
@@ -373,7 +392,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         principal: Arc<Principal>,
         inbound: Inbound,
         request: E::Req,
-        parent: OperationKey,
+        call: InternalCall,
     ) -> Result<CallResponse<E>, AppError> {
         let started = Instant::now();
         let span = tracing::info_span!("request", request_id = %inbound.request_id);
@@ -385,7 +404,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 Some(request),
                 started,
                 &mut seen,
-                Some(parent),
+                Some(call),
             )
             .instrument(span)
             .await;
@@ -400,7 +419,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         staged: Option<E::Req>,
         started: Instant,
         seen: &mut Observed,
-        parent: Option<OperationKey>,
+        internal: Option<InternalCall>,
     ) -> Result<CallResponse<E>, AppError> {
         let svc = &*self.svc;
         let (mut body, controls) = self.parse_body(&inbound)?;
@@ -419,7 +438,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     &inbound.cancel,
                     inbound.client_headers(),
                     inbound.trace,
-                    parent,
+                    internal,
                     inbound.headers.as_slice(),
                 ),
                 started,
@@ -597,7 +616,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let frozen = Frozen {
             attached,
             guardrails: Arc::new(guardrails),
-            parent: origin.4,
+            internal: origin.4,
             spent: Arc::default(),
             meta,
             client_headers: origin.2,
@@ -1146,12 +1165,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             ops: vec![PlannedOp {
                 key,
                 role: OperationRole::Primary,
-                parent: f.parent,
-                origin: if f.parent.is_some() {
-                    UsageOrigin::System
-                } else {
-                    UsageOrigin::User
-                },
+                parent: f.internal.map(|call| call.parent),
+                origin: f.internal.map_or(UsageOrigin::User, |call| call.origin),
                 resource: ResourceRef::ModelGroup(group),
                 contract: SettlementContract::Metered,
                 charge: ChargePolicy::Billable,
