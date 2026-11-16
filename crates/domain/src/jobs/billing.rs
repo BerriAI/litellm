@@ -17,7 +17,8 @@ pub struct UnsettlableEnd {
 }
 
 /// The ledger event of a job that reached `terminal` with usage known on `basis`. A completed job
-/// reports its usage in full, so partial evidence only belongs to a job that was cut short.
+/// reports its usage in full, so partial evidence only belongs to a job that was cut short or
+/// stopped for its client.
 pub fn terminal_to_event(
     terminal: JobTerminal,
     basis: SettlementBasis,

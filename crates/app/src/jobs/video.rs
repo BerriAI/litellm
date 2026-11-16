@@ -215,7 +215,7 @@ impl JobEndpoint for VideoEndpoint {
                         ),
                     }
                 }
-                JobTerminal::Cancelled | JobTerminal::Expired => {
+                JobTerminal::Cancelled | JobTerminal::Expired | JobTerminal::Stopped => {
                     return Err(unprovable("ended without a provable outcome"));
                 }
             };
