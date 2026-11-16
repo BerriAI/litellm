@@ -161,7 +161,9 @@ impl VideoProvider for StubVideo {
                     let label = match terminal {
                         JobTerminal::Completed => "completed",
                         JobTerminal::Failed => "failed",
-                        JobTerminal::Cancelled | JobTerminal::Expired => "cancelled",
+                        JobTerminal::Cancelled | JobTerminal::Expired | JobTerminal::Stopped => {
+                            "cancelled"
+                        }
                     };
                     JobPoll::Terminal(clip(label), terminal)
                 }
