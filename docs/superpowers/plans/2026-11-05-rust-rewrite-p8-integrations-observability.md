@@ -1443,9 +1443,9 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 
 **Interfaces:**
 - Consumes：Task 12、13。
-- Produces：`trait InternalConsumer: Send + Sync { fn name(&self) -> &'static str; fn consumes(&self) -> &'static [EventKind]; fn handle<'a>(&'a self, batch: &'a [IntegrationEvent]) -> BoxFuture<'a, Result<(), DeliveryError>>; }`，`DeliveryWorker` 以同一套游标、租约、续约与重试机制运行它（`integrations` 表里以 `kind = 'internal'`、`config = {"consumer": name}` 的一行表示，由 Task 70 在启动时按名称幂等 upsert，游标 id 取名称的确定性 UUIDv5）。**`alert_router` 与 `guardrail_logging` 是仅有的两个内置消费者**（P9 的 `shadow_eval` 之后加入），不可被 `x-litellm-disable-integrations` 禁用（Task 16b），不受目的地级授权门控。
+- Produces：`trait InternalConsumer: Send + Sync { fn name(&self) -> &'static str; fn consumes(&self) -> &'static [EventKind]; fn handle<'a>(&'a self, batch: &'a [IntegrationEvent]) -> BoxFuture<'a, Result<(), DeliveryError>>; }`，`DeliveryWorker` 以同一套游标、租约、续约与重试机制运行它（`integrations` 表里以 `kind = 'internal'`、`config = {"consumer": name}` 的一行表示，由 Task 70 在启动时按名称幂等 upsert，游标 id 取名称的确定性 UUIDv5）。**`alert_router` 与 `guardrail_logging` 是仅有的两个内置消费者**（P9 的 `shadow_eval` 之后加入），不可被 `x-litellm-disable-integrations` 禁用（Task 16b），不受目的地级授权门控，也不受请求级 `no_log` 与禁用集约束（用户决定 2026-11-16，设计 §8.19.5 旁注）：请求控制的过滤只在外部目的地的 `assemble` 路径，`InternalConsumer` 的批次不经 `left_out_of`，正文掩码（`mask_input`、`mask_output`）对内置消费者是否生效未裁定，Task 62 实现前须向用户确认。
 
-- [ ] **Step 1: 写失败测试**（真实 PG）：`internal_consumer::runs_with_the_same_lease_and_cursor_rules_as_destinations`、`internal_consumer::failure_retries_with_backoff_and_does_not_advance`、`internal_consumer::cannot_be_disabled_by_request_header`、`internal_consumer::upsert_by_name_is_idempotent_across_two_instances`、`internal_consumer::consumes_filter_limits_the_event_kinds_it_sees`。
+- [ ] **Step 1: 写失败测试**（真实 PG）：`internal_consumer::runs_with_the_same_lease_and_cursor_rules_as_destinations`、`internal_consumer::failure_retries_with_backoff_and_does_not_advance`、`internal_consumer::cannot_be_disabled_by_request_header`、`internal_consumer::sees_events_whose_request_asked_no_log_or_named_it_in_the_disable_set`（与外部目的地对照：同一事件外部目的地被过滤、内部消费者收到）、`internal_consumer::upsert_by_name_is_idempotent_across_two_instances`、`internal_consumer::consumes_filter_limits_the_event_kinds_it_sees`。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite app::internal_consumer`，期望 PASS。
