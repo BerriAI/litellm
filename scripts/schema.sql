@@ -520,7 +520,7 @@ CREATE TABLE search_tools (
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
-CREATE INDEX search_tools_owner_name ON search_tools (owner_org, name) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX search_tools_owner_name_live ON search_tools (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 CREATE TABLE claude_code_plugins (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name ~ '^[a-z0-9]+(-[a-z0-9]+)*$'),
   plugin_version text, description text, manifest jsonb NOT NULL, enabled boolean NOT NULL DEFAULT true,
