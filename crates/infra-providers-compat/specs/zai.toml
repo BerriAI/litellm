@@ -1,0 +1,76 @@
+# Z.ai (plan P5 Task 30, batch D1). Evidence: https://docs.z.ai/api-reference/llm/chat-completion (checked 2026-11-16, doc, not recorded) for the server https://api.z.ai/api, POST /paas/v4/chat/completions, Bearer auth, the parameters (max_tokens 1 to 131072, temperature 0 to 1, top_p 0.01 to 1, stop up to 4, tools, tool_choice only auto, response_format text or json_object, reasoning_effort, thinking, do_sample, tool_stream, request_id, user_id), finish reasons sensitive and model_context_window_exceeded, and the usage fields (prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details.cached_tokens). The page documents no stream_options, no cache_control and no error statuses beyond 200 and a default failure with error.code and error.message.
+# The hook turns a json_schema response format into json_object plus a closing user message carrying the schema (the reference's prompt text), because the page lists no json_schema. The reference does that only for models the catalog marks as lacking schema support, which a hook cannot read, so here it is for every model. cache_control is forwarded as in the reference (GLM supports it there), stream_options is declared as in the reference although the page lists none, and temperature is not clamped, the upstream answers a value above 1. The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+schema_version = 1
+id = "zai"
+display_name = "Z.ai"
+family = "compat_quirks"
+quirks = "zai"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.z.ai/api/paas/v4"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "response_format", "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+content = "preserve_cache_control"
+
+[params.chat.allowed_values]
+tool_choice = ["auto"]
+reasoning_effort = ["max", "xhigh", "high", "medium", "low", "minimal", "none"]
+
+[params.chat.extra.thinking]
+type = "object"
+
+[params.chat.extra.do_sample]
+type = "boolean"
+
+[params.chat.extra.tool_stream]
+type = "boolean"
+
+[params.chat.extra.request_id]
+type = "string"
+
+[params.chat.extra.user_id]
+type = "string"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

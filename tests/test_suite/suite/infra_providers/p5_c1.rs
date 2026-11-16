@@ -1556,7 +1556,7 @@ async fn xinference_forwards_what_its_pages_show_and_refuses_the_rest() {
     }
 }
 
-const D1: [&str; 10] = [
+const D1: [&str; 12] = [
     "amazon_nova",
     "compactifai",
     "friendliai",
@@ -1567,6 +1567,8 @@ const D1: [&str; 10] = [
     "sambanova",
     "deepinfra",
     "moonshot",
+    "zai",
+    "bigmodel",
 ];
 
 #[tokio::test]
@@ -2019,4 +2021,147 @@ async fn moonshot_takes_the_three_documented_reasoning_efforts_and_refuses_other
     let (result, server) = send("moonshot", json!({"reasoning_effort": "medium"})).await;
     assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
     assert!(server.requests().is_empty());
+}
+
+fn schema_format() -> Value {
+    json!({
+        "type": "json_schema",
+        "json_schema": {"name": "r", "schema": {"type": "object", "properties": {"a": {"type": "integer"}}}}
+    })
+}
+
+#[tokio::test]
+async fn zai_sends_a_json_schema_as_json_object_with_the_schema_in_a_closing_user_message() {
+    let (result, server) = send("zai", json!({"response_format": schema_format()})).await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["response_format"], json!({"type": "json_object"}));
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["role"], "user");
+    let prompt = messages[1]["content"].as_str().unwrap();
+    assert!(prompt.starts_with("Use this JSON schema:"), "{prompt}");
+    let schema: Value = serde_json::from_str(
+        prompt
+            .split("```json")
+            .nth(1)
+            .unwrap()
+            .split("```")
+            .next()
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(
+        schema,
+        json!({"type": "object", "properties": {"a": {"type": "integer"}}})
+    );
+    let (result, server) = send("zai", json!({"response_format": {"type": "json_object"}})).await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["response_format"]["type"], "json_object");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn bigmodel_takes_json_object_and_refuses_a_json_schema_it_does_not_list() {
+    let (result, server) = send(
+        "bigmodel",
+        json!({"response_format": {"type": "json_object"}}),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["response_format"]["type"],
+        "json_object"
+    );
+    let (result, server) = send("bigmodel", json!({"response_format": schema_format()})).await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn zai_and_bigmodel_keep_cache_control_take_auto_only_and_forward_thinking() {
+    let marked = || {
+        user_content(
+            json!([{"type": "text", "text": "ab", "cache_control": {"type": "ephemeral"}}]),
+        )
+    };
+    for id in ["zai", "bigmodel"] {
+        let (result, server) = send(id, marked()).await;
+        result.unwrap();
+        assert_eq!(
+            server.requests()[0].json()["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral",
+            "{id}"
+        );
+        let (result, server) = send(
+            id,
+            json!({"tool_choice": "auto", "thinking": {"type": "disabled"}, "reasoning_effort": "low"}),
+        )
+        .await;
+        result.unwrap();
+        let body = server.requests()[0].json();
+        assert_eq!(body["thinking"]["type"], "disabled", "{id}");
+        assert_eq!(body["tool_choice"], "auto", "{id}");
+        for refused in [
+            json!({"tool_choice": "required"}),
+            json!({"reasoning_effort": "extreme"}),
+            json!({"thinking": "off"}),
+        ] {
+            let (result, server) = send(id, refused.clone()).await;
+            assert_eq!(
+                result.unwrap_err().class,
+                UpstreamErrorClass::BadRequest,
+                "{id} {refused}"
+            );
+            assert!(server.requests().is_empty(), "{id} {refused}");
+        }
+    }
+    let (result, server) = send("nebius", marked()).await;
+    result.unwrap();
+    let sent = server.requests()[0].json()["messages"][0]["content"].to_string();
+    assert!(!sent.contains("cache_control"), "{sent}");
+}
+
+async fn failing_with(id: &str, body: Value) -> UpstreamErrorClass {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(400, &body));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new(id, &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text(id));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let Err(error) = adapter
+        .chat(call(request(json!({})), &view, &creds, &span))
+        .await
+    else {
+        panic!("a failure was expected");
+    };
+    error.class
+}
+
+#[tokio::test]
+async fn bigmodel_classifies_its_business_codes_and_zai_does_not() {
+    for (code, expected) in [
+        (json!("1261"), UpstreamErrorClass::ContextWindow),
+        (json!(1261), UpstreamErrorClass::ContextWindow),
+        (json!("1301"), UpstreamErrorClass::ContentPolicy),
+        (json!("1002"), UpstreamErrorClass::BadRequest),
+    ] {
+        let body = json!({"error": {"code": code, "message": "x"}});
+        assert_eq!(
+            failing_with("bigmodel", body.clone()).await,
+            expected,
+            "{code}"
+        );
+        assert_eq!(
+            failing_with("zai", body).await,
+            UpstreamErrorClass::BadRequest,
+            "{code}"
+        );
+    }
 }

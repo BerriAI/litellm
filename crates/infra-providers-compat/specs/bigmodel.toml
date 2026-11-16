@@ -1,0 +1,77 @@
+# BigModel (Zhipu, plan P5 Task 30, batch D1). Evidence: https://docs.bigmodel.cn/api-reference (the chat completions page, checked 2026-11-16, doc, not recorded) for the server https://open.bigmodel.cn/api, POST /paas/v4/chat/completions, Bearer auth, the parameters (as for Z.ai, plus stream_options.chunk_include_usage), response_format text or json_object on text models only, tool_choice only auto, usage fields incl. completion_tokens_details.reasoning_tokens. The page lists neither the business codes nor any status other than 200. Codes 1261 (context window) and 1301 (content policy) are the reference's (litellm/llms/bigmodel) and are read from error.code by the shared hook.
+# The reference also serves /api/anthropic/v1/messages and /api/v1/responses and a /api/coding/paas/v4 chat endpoint, no vendor page for them was read, so only chat is declared (a deployment can point its base at the coding endpoint). NOT implemented, awaiting a user ruling because it needs the catalog's thinking_always_on flag inside a hook (an engine change): the reference rewrites thinking {type: disabled} to reasoning_effort low plus thinking enabled for models that cannot turn thinking off. json_schema is refused here (the page lists none, the reference forwarded it). stream_options.include_usage is not injected because the page names chunk_include_usage instead.
+schema_version = 1
+id = "bigmodel"
+display_name = "BigModel"
+family = "compat_quirks"
+quirks = "bigmodel"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://open.bigmodel.cn/api/paas/v4"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "response_format", "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+content = "preserve_cache_control"
+
+[params.chat.allowed_values]
+tool_choice = ["auto"]
+"response_format.type" = ["text", "json_object"]
+reasoning_effort = ["max", "xhigh", "high", "medium", "low", "minimal", "none"]
+
+[params.chat.extra.thinking]
+type = "object"
+
+[params.chat.extra.do_sample]
+type = "boolean"
+
+[params.chat.extra.tool_stream]
+type = "boolean"
+
+[params.chat.extra.request_id]
+type = "string"
+
+[params.chat.extra.user_id]
+type = "string"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
