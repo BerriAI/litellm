@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use litellm_domain::billing::{Slot, UsageOrigin};
-use litellm_domain::ids::RequestId;
+use litellm_domain::ids::{OrgId, RequestId};
 use litellm_ports::billing::OperationKey;
 use litellm_ports::provider::UpstreamError;
 use litellm_protocol::{chat, embeddings};
@@ -19,7 +19,8 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
 use crate::admission::AdmissionFailure;
-use crate::auth::{Principal, RequestContext};
+use crate::auth::{Principal, RequestContext, system_principal};
+use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::inference::{
@@ -32,10 +33,35 @@ use crate::inference::{
 #[derive(Debug, Clone)]
 pub struct SubCallParent {
     pub principal: Arc<Principal>,
-    pub request_id: RequestId,
+    /// The request this call is a child of; `None` for the gateway's own work, which has none.
+    pub request_id: Option<RequestId>,
     pub origin: UsageOrigin,
     pub cancel: CancellationToken,
     pub deadline: Instant,
+}
+
+impl SubCallParent {
+    /// The parent of work the gateway starts itself (a maintenance embedding, §8.23): it runs as
+    /// the system team of `org`, or of the platform when `org` is `None`, so it is admitted,
+    /// budgeted and audited like any call, and its usage is booked under `origin`. No system
+    /// team is a refusal, never a fallback to another identity.
+    pub fn system(
+        snapshot: &Snapshot,
+        org: Option<OrgId>,
+        origin: UsageOrigin,
+        cancel: CancellationToken,
+        deadline: Instant,
+    ) -> Result<SubCallParent, SubCallError> {
+        let principal = system_principal(snapshot, org)
+            .map_err(|_| SubCallError::Internal("no_system_team"))?;
+        Ok(SubCallParent {
+            principal: Arc::new(principal),
+            request_id: None,
+            origin,
+            cancel,
+            deadline,
+        })
+    }
 }
 
 /// What a caller may choose about a subcall. Everything else is fixed: one attempt, no
@@ -125,12 +151,12 @@ impl<A: ApiAuthentication + 'static> SubCallRunner<A> {
 
     fn call_of(parent: &SubCallParent) -> InternalCall {
         InternalCall {
-            parent: OperationKey {
-                request_id: parent.request_id,
+            parent: parent.request_id.map(|request_id| OperationKey {
+                request_id,
                 attempt_index: 0,
                 part_index: 0,
                 slot: Slot::PRIMARY,
-            },
+            }),
             origin: parent.origin,
             single_attempt: true,
         }

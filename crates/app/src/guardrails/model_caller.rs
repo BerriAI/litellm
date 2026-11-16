@@ -135,7 +135,7 @@ impl<A: ApiAuthentication + 'static> ModelCaller for RequestCaller<A> {
                 internal_inbound("/internal/guardrail-model-call", CancellationToken::new()),
                 request,
                 InternalCall {
-                    parent: self.parent,
+                    parent: Some(self.parent),
                     origin: UsageOrigin::System,
                     single_attempt: false,
                 },
