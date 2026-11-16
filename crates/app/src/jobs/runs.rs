@@ -347,14 +347,8 @@ impl JobEndpoint for EvalRunsEndpoint {
                     (usage, SettlementBasis::Authoritative)
                 }
                 (JobTerminal::Failed, false) => (Usage::default(), SettlementBasis::ProvenZero),
-                (
-                    JobTerminal::Completed
-                    | JobTerminal::Cancelled
-                    | JobTerminal::Expired
-                    | JobTerminal::Stopped,
-                    false,
-                )
-                | (JobTerminal::Expired | JobTerminal::Stopped, true) => {
+                (JobTerminal::Completed | JobTerminal::Cancelled | JobTerminal::Expired, false)
+                | (JobTerminal::Expired, true) => {
                     return Err(unprovable("run ended without reported usage", deployment));
                 }
             };
@@ -656,8 +650,9 @@ impl Tokens {
 fn run_poll(run: assistants::Run) -> JobPoll<assistants::Run> {
     match run.stage() {
         RunStage::Active => JobPoll::Running(run),
-        RunStage::RequiresAction => JobPoll::Terminal(run, JobTerminal::Stopped),
-        RunStage::Completed => JobPoll::Terminal(run, JobTerminal::Completed),
+        RunStage::RequiresAction | RunStage::Completed => {
+            JobPoll::Terminal(run, JobTerminal::Completed)
+        }
         RunStage::Failed => JobPoll::Terminal(run, JobTerminal::Failed),
         RunStage::Cancelled => JobPoll::Terminal(run, JobTerminal::Cancelled),
         RunStage::Expired => JobPoll::Terminal(run, JobTerminal::Expired),
