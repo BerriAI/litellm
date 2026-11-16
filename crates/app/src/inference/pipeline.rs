@@ -263,7 +263,7 @@ pub(super) type FreezeOrigin<'a> = (
 /// `single_attempt` the call is tried once, on the group asked for: no retry and no fallback.
 #[derive(Debug, Clone, Copy)]
 pub struct InternalCall {
-    pub parent: OperationKey,
+    pub parent: Option<OperationKey>,
     pub origin: UsageOrigin,
     pub single_attempt: bool,
 }
@@ -1165,7 +1165,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             ops: vec![PlannedOp {
                 key,
                 role: OperationRole::Primary,
-                parent: f.internal.map(|call| call.parent),
+                parent: f.internal.and_then(|call| call.parent),
                 origin: f.internal.map_or(UsageOrigin::User, |call| call.origin),
                 resource: ResourceRef::ModelGroup(group),
                 contract: SettlementContract::Metered,
