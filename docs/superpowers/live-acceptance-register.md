@@ -822,3 +822,12 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | moonshot chat | `LITELLM_TEST_MOONSHOT_API_KEY` | 鉴权头（Bearer 来自参考实现），`kimi-k3.1-pro` 以外的模型对 `tool_choice = required` 的真实应答（实现改成末尾用户消息），`temperature` 超过 1 与 `n > 1` 且低温的真实应答，文本列表是否被接受，推理模型缺 `reasoning_content` 的 400 是否真实出现（实现不补，等引擎增量裁定），推理模型对非 1 温度的拒绝，`reasoning_effort` 对非 K3.1 Pro 的应答，错误状态与用量字段 |
+
+## 59. P5 Task 30 批 3b 登记（D1 的 zai 与 bigmodel，E-P5T30-11、E-P5T30-12）
+
+下列事实取自 2026-11-16 读到的厂商页（doc，未录制）与改写前网关的配置。缺凭证时 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| zai chat | `LITELLM_TEST_ZAI_API_KEY` | `json_schema` 改成 `json_object` 加提示消息后上游是否按 schema 输出，`cache_control` 是否被接受（页面没写），`stream_options` 是否被接受（页面没写，实现声明了它），`temperature` 超过 1 的应答，`reasoning_effort` 对视觉模型只有 `max`、`high`、`low`，错误状态与业务码 |
+| bigmodel chat | `LITELLM_TEST_BIGMODEL_API_KEY` | `1261` 与 `1301` 业务码是否确实出现在 `error.code`（页面没有列出），`stream_options.chunk_include_usage` 的真实行为，GLM-5.3 的 `reasoning_effort` 只接受 `low`、`high`、`max`，`thinking` 为 `disabled` 时对只能开启思考的模型的应答（实现不改写，等引擎增量裁定），`/api/coding/paas/v4` 基址 |
