@@ -814,3 +814,11 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | oobabooga chat | 自建 text-generation-webui 服务 | 以 `--api-key` 启动时 Bearer 与参考实现的 `Token` 哪个被接受，响应是否带 `usage`（页面没写，缺失按估算），`top_k` 之外还有哪些参数被接受，流式用量。私网部署在 `LOCAL_SPECS` 裁定之前不可用 |
 | sambanova chat | `LITELLM_TEST_SAMBANOVA_API_KEY` | 基址与鉴权头页面没写，`n` 大于 1 与工具同用的 400，没有工具能力的模型收到 `tools` 的应答，多模态模型的图片列表是否被接受，`top_k` 范围，`stream_options`，`logit_bias` 对不支持模型的应答 |
 | deepinfra chat | `LITELLM_TEST_DEEPINFRA_API_KEY` | tool 消息内容为字符串是否确实必须，`tool_choice` 其它取值是否被接受，`mistralai/Mistral-7B-Instruct-v0.1` 的 `temperature = 0` 是否仍被拒绝，`engine_overloaded` 与 flex 的 429 是否确实不计费，`stream_options`，`reasoning_effort` 对非推理模型的应答 |
+
+## 58. P5 Task 30 批 3a 登记（D1 的 moonshot，E-P5T30-9、E-P5T30-10）
+
+下列事实取自 2026-11-16 读到的厂商页（doc，未录制）与改写前网关的配置。缺凭证时 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| moonshot chat | `LITELLM_TEST_MOONSHOT_API_KEY` | 鉴权头（Bearer 来自参考实现），`kimi-k3.1-pro` 以外的模型对 `tool_choice = required` 的真实应答（实现改成末尾用户消息），`temperature` 超过 1 与 `n > 1` 且低温的真实应答，文本列表是否被接受，推理模型缺 `reasoning_content` 的 400 是否真实出现（实现不补，等引擎增量裁定），推理模型对非 1 温度的拒绝，`reasoning_effort` 对非 K3.1 Pro 的应答，错误状态与用量字段 |
