@@ -29,7 +29,7 @@ use litellm_infra_providers_compat::adapter::CompatDeps;
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_openai::adapter::{service_tier, tokenizer_for};
 use litellm_infra_providers_openai::azure::{
-    ApiVersion, ad_host_allowed, bearer, resolve_api_version,
+    ApiVersionRefused, ad_host_allowed, bearer, resolve_api_version,
 };
 use litellm_infra_providers_openai::{AzureOpenAiAdapter, OpenAiAdapter};
 use litellm_ports::clock::Clock;
@@ -688,25 +688,21 @@ async fn azure_ad_token_is_never_sent_to_another_host_and_names_are_checked() {
 #[test]
 fn azure_client_api_version_whitelist() {
     let allowed: BTreeSet<String> = ["2024-10-21".to_owned()].into();
-    let version = |used: &str, ignored: Option<&str>| ApiVersion {
-        used: used.to_owned(),
-        ignored: ignored.map(str::to_owned),
-    };
     assert_eq!(
-        resolve_api_version("2025-02-01-preview", None, &allowed),
-        version("2025-02-01-preview", None)
+        resolve_api_version("2025-02-01-preview", None, &allowed).as_deref(),
+        Ok("2025-02-01-preview")
     );
     assert_eq!(
-        resolve_api_version("2025-02-01-preview", Some("2024-10-21"), &allowed),
-        version("2024-10-21", None)
+        resolve_api_version("2025-02-01-preview", Some("2024-10-21"), &allowed).as_deref(),
+        Ok("2024-10-21")
     );
     assert_eq!(
         resolve_api_version("2025-02-01-preview", Some("2023-05-15"), &allowed),
-        version("2025-02-01-preview", Some("2023-05-15"))
+        Err(ApiVersionRefused("2023-05-15".to_owned()))
     );
     assert_eq!(
         resolve_api_version("2025-02-01-preview", Some("2024-10-21"), &BTreeSet::new()),
-        version("2025-02-01-preview", Some("2024-10-21"))
+        Err(ApiVersionRefused("2024-10-21".to_owned()))
     );
 }
 
@@ -1389,10 +1385,12 @@ async fn a_clients_api_version_is_used_only_when_the_deployment_lists_it() {
         "/openai/deployments/my-gpt4o/chat/completions?api-version=2024-10-21"
     );
 
-    let (_, sent) = azure_chat_asking_for(Some("2023-05-15"), &["2024-10-21"]).await;
+    let (result, sent) = azure_chat_asking_for(Some("2023-05-15"), &["2024-10-21"]).await;
+    assert!(sent.is_empty(), "nothing may reach the upstream");
+    let error = result.unwrap_err();
     assert_eq!(
-        sent[0].path(),
-        "/openai/deployments/my-gpt4o/chat/completions?api-version=2025-02-01-preview"
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, false)
     );
 
     let (_, sent) = azure_chat_asking_for(None, &["2024-10-21"]).await;
