@@ -55,7 +55,4 @@ pub enum JobTerminal {
     Failed,
     Cancelled,
     Expired,
-    /// The job paused for its client (an assistants run waiting for tool outputs): the provider
-    /// reports no usage for what ran so far, so the phase may settle on partial evidence.
-    Stopped,
 }
