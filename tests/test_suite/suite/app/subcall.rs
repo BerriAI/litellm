@@ -271,7 +271,8 @@ async fn parent_cancel_cancels_the_in_flight_subcall_and_settles_partial_evidenc
         let rig = stocked("subcall_cancel", Setup::default()).await;
         let parent = parent_of(&rig, UsageOrigin::RouterClassifier).await;
         rig.pause_next_call();
-        let call = runner(&rig).chat(&parent, request("chat"), opts());
+        let subcalls = runner(&rig);
+        let call = subcalls.chat(&parent, request("chat"), opts());
         tokio::pin!(call);
         tokio::select! {
             _ = &mut call => panic!("the paused call cannot finish"),
