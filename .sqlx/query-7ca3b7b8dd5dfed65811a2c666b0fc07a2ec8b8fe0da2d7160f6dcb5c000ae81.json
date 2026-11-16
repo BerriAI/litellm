@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT coalesce(sum(requests), 0)::bigint AS \"n!\" FROM spend_rollups WHERE scope_type = 'team'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7ca3b7b8dd5dfed65811a2c666b0fc07a2ec8b8fe0da2d7160f6dcb5c000ae81"
+}
