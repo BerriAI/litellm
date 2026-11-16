@@ -1031,10 +1031,10 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         ),
         Arc::clone(&clock),
     ));
-    let event_controls = Arc::new(PolicyEventControls::new(
+    let event_controls = Arc::new(PolicyEventControls::from_logging(
         Arc::new(SnapshotPolicies::new(snapshot.clone())),
         gate,
-        cfg.logging.global_disable_no_log_param,
+        &cfg.logging,
     ));
     let tasks = TaskTracker::new();
     let sessions = Arc::new(SessionSummaries::new(

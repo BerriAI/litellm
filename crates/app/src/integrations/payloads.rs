@@ -564,16 +564,24 @@ pub struct PolicyEventControls {
     ignore_no_log: bool,
 }
 
+/// `[logging]` (design §8.19.5): `global_disable_no_log_param` makes the gateway ignore the client
+/// `no-log` shorthand of `x-litellm-disable-integrations`.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LoggingSettings {
+    pub global_disable_no_log_param: bool,
+}
+
 impl PolicyEventControls {
-    pub fn new(
+    pub fn from_logging(
         policies: Arc<dyn LoggingPolicySource>,
         gate: Arc<dyn RuntimeGate>,
-        ignore_no_log: bool,
+        logging: &LoggingSettings,
     ) -> PolicyEventControls {
         PolicyEventControls {
             policies,
             gate,
-            ignore_no_log,
+            ignore_no_log: logging.global_disable_no_log_param,
         }
     }
 }

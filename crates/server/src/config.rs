@@ -28,6 +28,7 @@ use litellm_app::config::ReloadConfig;
 use litellm_app::config::seed::{parse_seed, validate};
 use litellm_app::identity::sso::same_origin_path;
 use litellm_app::inference::{InferenceConfig, LEASE_TTL_BOUND_MULTIPLE, pre_dispatch_bound};
+use litellm_app::integrations::LoggingSettings;
 use litellm_app::jobs::async_jobs::JobsConfig;
 use litellm_app::jobs::{
     DEFAULT_MONTH_MARGIN, DEFAULT_PTU_LOOKBACK_DAYS, DEFAULT_RETENTION_MONTHS, PtuConfigError,
@@ -237,7 +238,7 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) guardrails: GuardrailsSection,
     #[serde(default)]
-    pub(crate) logging: LoggingSection,
+    pub(crate) logging: LoggingSettings,
     #[serde(default)]
     pub(crate) telemetry: TelemetrySection,
     #[serde(default)]
@@ -2038,14 +2039,6 @@ fn de_results_retention_days<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::
 }
 
 const MAX_OUTPUT_CHARS_PER_TOKEN: u64 = 4096;
-
-/// `[logging]` (design §8.19.5): `global_disable_no_log_param` makes the gateway ignore the client
-/// `no-log` shorthand of `x-litellm-disable-integrations`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub(crate) struct LoggingSection {
-    pub(crate) global_disable_no_log_param: bool,
-}
 
 /// `[cache]` (plan Task 26): the in-process L1 and the bound on a lookup.
 #[derive(Debug, Deserialize)]

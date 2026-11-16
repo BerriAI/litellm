@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use litellm_app::auth::Principal;
-use litellm_app::integrations::{LoggingPolicySource, PolicyEventControls};
+use litellm_app::integrations::{LoggingPolicySource, LoggingSettings, PolicyEventControls};
 use litellm_app::license::{RuntimeDecision, RuntimeGate};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::ids::IntegrationId;
@@ -85,10 +85,12 @@ async fn rig(name: &str) -> Rig {
 fn install(rig: &Rig, allow: bool, decision: RuntimeDecision, ignore_no_log: bool) -> Arc<Licence> {
     let licence = Licence::new(decision);
     rig.event_controls
-        .install(Arc::new(PolicyEventControls::new(
+        .install(Arc::new(PolicyEventControls::from_logging(
             Arc::new(Allowing(allow)),
             licence.clone(),
-            ignore_no_log,
+            &LoggingSettings {
+                global_disable_no_log_param: ignore_no_log,
+            },
         )));
     licence
 }
