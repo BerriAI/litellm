@@ -1877,3 +1877,21 @@ Task 72 阶段收尾时列出被跳过的用例名全集并追加到欠账总表
 ### 补充：会话摘要端点（控制方裁定归 P8）
 
 P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所有计划都没有任务交付该端点。按设计 §8.26.3 新增 **Task 17b**（数据面，key 认证，只读自己 owner 的会话，越权与不存在同一个 404，响应不含正文与身份，Redis 24 小时 TTL，回源 `request_logs` 的端口留给 P10）。入口：只依赖 P3，已列入入口矩阵。任务数更新为 80 个（含 8 个字母后缀任务），开放决策仍为 14 行。
+
+## 推迟项与研究更正（用户裁定 2026-11-16「按照推荐处理」，依据 research/p8 的 2026-11-15 调研）
+
+**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`。对应的清单条目、驱动名与测试名保留在上文，这三个驱动在 P8 不实现，也不进入 manifest。
+
+| 驱动 | 推迟原因 | 来源 | 调研日期 |
+|---|---|---|---|
+| `crowdstrike_aidr` | 厂商文档页宣布 AIDR 于 2026-11-30 终止支持；参考实现读 `result.blocked`，文档是 `result.guard_output.blocked`，两者不一致 | https://aidr-docs.crowdstrike.com/docs/api/aidr | 2026-11-15 |
+| `pangea` | 与 CrowdStrike AIDR 同一服务（同在 2026-11-30 终止支持）；参考实现的 `/v1beta/guard` 不在文档页，文档是 `POST /v1/guard` 与 `/v1/text/guard` | https://pangea.cloud/docs/api/ai-guard | 2026-11-15 |
+| `alice` | 找不到厂商 API 文档，线格式只有参考实现一份（`POST {api_base}/v2/evaluate/litellm`，鉴权头名未读），合入状态未知 | 无（厂商文档未获取，UNVERIFIED） | 2026-11-15 |
+
+**实现这些驱动时必须遵守的研究更正**（出处同 `scratchpad/research/p8/*.SOURCE.toml`，2026-11-15）：
+- `enkryptai`：参考实现用的 `POST /guardrails/policy/detect` 已被厂商归档并标 deprecated，以 Detect with Guardrail 端点（`X-Enkrypt-Mode: input|output`）为准，实现前读取该端点文档再写夹具。
+- `cisco_ai_defense`：厂商的请求与响应没有 `action` 字段，参考实现读 `action` 并做 sanitise 改写，二者都不在厂商 schema 内；判定只用 `is_safe`、`classifications`、`severity`、`rules`。
+- `akto`：「没有判定就放行」的参考规则与文档矛盾；响应缺 `guardrailsResult` 或 `behaviour` 未知时不得放行（违规无 behaviour 视为 Block，失败按 `unreachable_fallback`）。
+- `presidio`：analyzer 的 `text` 接受字符串或字符串数组（批量时返回数组的数组），`language` 必填；分块常量（500000 字节、4096 字符重叠、并发 8）只属于参考实现。
+- `conduct`：SDK 对空信封文本判 allow，计划刻意加固：缺 `result.content`、空 content 数组、非 JSON 都不是 allow，按 `on_unreachable` 处理（默认 503）；夹具按计划写，不照搬 SDK，并在 SOURCE.toml 写明偏离。
+- 参考实现默认 fail open 的驱动（pillar `fallback_on_error` 默认 allow、javelin、aporia 一类、`file_sanitization_fail_open` 默认 true、vendor middleware 的 401/403 与不可达默认放行）必须在 manifest 配置里显式写 `on_error`，默认 fail_closed，不继承参考默认。
