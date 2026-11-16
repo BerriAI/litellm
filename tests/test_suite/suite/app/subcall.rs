@@ -102,6 +102,19 @@ async fn parent_of(rig: &Rig, origin: UsageOrigin) -> SubCallParent {
     }
 }
 
+/// Waits until no operation is left reserved or dispatched: a subcall whose caller stopped
+/// waiting still runs to its settlement.
+async fn drained(rig: &Rig) {
+    for _ in 0..100 {
+        let open = rig.stack.in_state("dispatched").await + rig.stack.in_state("reserved").await;
+        if open == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("an operation was left open");
+}
+
 fn runner(rig: &Rig) -> SubCallRunner<Api> {
     SubCallRunner::new(rig.services())
 }
@@ -259,6 +272,7 @@ async fn subcall_timeout_is_enforced_even_if_the_upstream_hangs() {
         assert!(matches!(outcome, Err(SubCallError::Timeout)), "{outcome:?}");
         assert!(started.elapsed() < Duration::from_secs(10));
         rig.release_call();
+        drained(&rig).await;
         rig.close().await;
     })
     .await;
@@ -300,8 +314,7 @@ async fn parent_cancel_cancels_the_in_flight_subcall_and_settles_partial_evidenc
             "{outcome:?}"
         );
         rig.release_call();
-        assert_eq!(rig.stack.in_state("dispatched").await, 0);
-        assert_eq!(rig.stack.in_state("reserved").await, 0);
+        drained(&rig).await;
         rig.close().await;
     })
     .await;
@@ -318,7 +331,7 @@ async fn requests_counter_counts_only_origin_user() {
             .await
             .unwrap();
         let requests = sqlx::query_scalar!(
-            r#"SELECT coalesce(sum(requests), 0)::bigint AS "n!" FROM spend_rollups WHERE scope_type = 'team'"#
+            r#"SELECT coalesce(sum(requests), 0)::bigint AS "n!" FROM spend_rollups WHERE scope_type = 'team' AND period_type = 'month'"#
         )
         .fetch_one(rig.pg())
         .await
