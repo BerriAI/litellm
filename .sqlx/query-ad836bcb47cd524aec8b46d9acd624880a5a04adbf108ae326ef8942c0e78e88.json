@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM catalog_versions WHERE doc_kind = $1 AND content_sha256 = $2 AND specs_sha256 = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ad836bcb47cd524aec8b46d9acd624880a5a04adbf108ae326ef8942c0e78e88"
+}

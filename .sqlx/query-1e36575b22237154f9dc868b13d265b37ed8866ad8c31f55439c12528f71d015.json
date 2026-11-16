@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM information_schema.columns\n           WHERE table_name = 'mcp_servers'\n             AND column_name IN ('variables', 'allow_caller_credential_override', 'retry_read_only',\n                                 'core_tools', 'token_validation', 'identity_binding',\n                                 'discovery_mode', 'dcr_mode')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1e36575b22237154f9dc868b13d265b37ed8866ad8c31f55439c12528f71d015"
+}

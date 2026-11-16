@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_outbox (event_id, kind, metadata)\n             SELECT gen_random_uuid(), 'ops', '{}'::jsonb FROM generate_series(1, 5000)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "b9ff39c2428df3a4d5ae63478fca2d5f8bdd9e6184f477390583776ebf243c22"
+}

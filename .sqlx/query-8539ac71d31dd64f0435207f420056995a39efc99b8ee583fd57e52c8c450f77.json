@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM event_outbox\n                WHERE kind = 'key_lifecycle' AND metadata->>'event' = 'claim'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8539ac71d31dd64f0435207f420056995a39efc99b8ee583fd57e52c8c450f77"
+}

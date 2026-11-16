@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, client_id, user_id, team_id, kind, scopes, resource,\n                      refresh_token_sha256 AS refresh_hash, replaced_by,\n                      (extract(epoch from expires_at) * 1000000)::bigint AS \"expires_us!\",\n                      revoked_at IS NOT NULL AS \"revoked!\",\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\"\n                 FROM oauth_grants WHERE family_id = $1 ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "client_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "scopes",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 6,
+        "name": "resource",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "refresh_hash",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 8,
+        "name": "replaced_by",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 9,
+        "name": "expires_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 10,
+        "name": "revoked!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 11,
+        "name": "created_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "f41ebaf05a34b406c3ccce8101e7805dc47bf6efb6d34295393a5703dfcf4b0b"
+}

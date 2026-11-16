@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "CREATE TABLE event_log_p202601 PARTITION OF event_log\n               FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "9e2f910c08a67130e047b7136522ac914e0d97c20ed62ef84ee3e6ca2452cc00"
+}

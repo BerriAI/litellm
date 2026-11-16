@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM kek_state",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "cdcb5b63f402a9b569175c8408cd1c6ddc5f02d6efe1626e905aba7a209429cf"
+}

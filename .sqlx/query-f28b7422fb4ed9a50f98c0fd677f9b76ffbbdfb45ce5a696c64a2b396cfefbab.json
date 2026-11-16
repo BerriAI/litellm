@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE integration_cursors SET lease_epoch = lease_epoch + 1 WHERE integration_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f28b7422fb4ed9a50f98c0fd677f9b76ffbbdfb45ce5a696c64a2b396cfefbab"
+}

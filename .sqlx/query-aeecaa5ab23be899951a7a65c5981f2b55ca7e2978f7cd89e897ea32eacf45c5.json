@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch from (timestamptz 'epoch' + $1::bigint * interval '1 microsecond')) * 1000000)::bigint AS \"v!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "v!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "aeecaa5ab23be899951a7a65c5981f2b55ca7e2978f7cd89e897ea32eacf45c5"
+}

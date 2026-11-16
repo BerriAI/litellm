@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE model_groups SET deleted_at = now(), updated_at = now()\n          WHERE owner_org = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "83041ffdf20ffd10eb01735e080c6f70671b23667371a096d0b243152bce1543"
+}

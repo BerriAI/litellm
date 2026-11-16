@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch from next_rotation_at) * 1000000)::bigint AS \"us!\"\n                 FROM api_keys WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7e2f6a2bd8963bbc3306452e0dd519366f913161128c1aeba0d088f66e1fd1f4"
+}

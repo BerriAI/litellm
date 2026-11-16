@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, state, block_reasons,\n                  (extract(epoch from claim_expires_at) * 1000000)::bigint AS \"claim_expires_us\"\n             FROM api_keys WHERE id = ANY($1) AND deleted_at IS NULL\n            ORDER BY id FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "block_reasons",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 3,
+        "name": "claim_expires_us",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "235a67b079033038e009953e7060f379828ccf27acc8aac98760415767222edf"
+}

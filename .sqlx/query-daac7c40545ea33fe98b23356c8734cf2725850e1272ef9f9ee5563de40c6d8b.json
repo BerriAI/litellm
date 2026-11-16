@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT state, effective_license_id,\n                      (extract(epoch from t_eval) * 1000000)::bigint AS t_eval\n               FROM license_state",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "effective_license_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "t_eval",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "daac7c40545ea33fe98b23356c8734cf2725850e1272ef9f9ee5563de40c6d8b"
+}

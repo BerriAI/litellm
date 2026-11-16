@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT leader_epoch FROM job_runs WHERE job_name = ANY($1) ORDER BY job_name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "leader_epoch",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5d405641921d40076470a7fdba87f7d694406bbb8e088ab54075d957a1c8bbf1"
+}

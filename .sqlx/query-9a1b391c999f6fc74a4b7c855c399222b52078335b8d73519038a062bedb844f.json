@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO provider_budgets (id, owner_org, provider, budget_limit, time_period)\n                 VALUES ($1, $2, 'provider', 100, $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9a1b391c999f6fc74a4b7c855c399222b52078335b8d73519038a062bedb844f"
+}

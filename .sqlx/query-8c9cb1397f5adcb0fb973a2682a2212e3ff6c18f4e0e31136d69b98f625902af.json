@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (EXISTS (SELECT 1 FROM memberships\n                                WHERE user_id = ANY($1) AND org_id <> $2)\n                    OR EXISTS (SELECT 1 FROM api_keys\n                                WHERE owner_user_id = ANY($1) AND org_id <> $2)) AS \"outside!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "outside!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8c9cb1397f5adcb0fb973a2682a2212e3ff6c18f4e0e31136d69b98f625902af"
+}

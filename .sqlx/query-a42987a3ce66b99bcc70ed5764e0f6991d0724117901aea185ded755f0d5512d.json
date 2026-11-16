@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE integration_cursors\n                SET cursor_seq = $3, consecutive_failures = $4, breaker_state = $5,\n                    breaker_window_start = timestamptz 'epoch' + $6::bigint * interval '1 microsecond',\n                    breaker_window_total = $7, breaker_window_failed = $8,\n                    next_attempt_at = timestamptz 'epoch' + $9::bigint * interval '1 microsecond',\n                    last_error = NULL,\n                    state = CASE WHEN state = 'deferred_unlicensed' THEN 'active' ELSE state END\n              WHERE integration_id = $1 AND lease_epoch = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Int4",
+        "Text",
+        "Int8",
+        "Int4",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a42987a3ce66b99bcc70ed5764e0f6991d0724117901aea185ded755f0d5512d"
+}

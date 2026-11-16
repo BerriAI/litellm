@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT i.kind AS \"kind!\",\n                      (max(extract(epoch FROM (now() - e.sequenced_at))))::float8 AS \"seconds!\"\n                 FROM integration_cursors c\n                 JOIN integrations i ON i.id = c.integration_id\n                CROSS JOIN LATERAL (SELECT l.sequenced_at\n                                      FROM event_log l\n                                     WHERE l.seq > c.cursor_seq\n                                     ORDER BY l.seq\n                                     LIMIT 1) e\n                WHERE c.state = 'active' AND i.status = 'active'\n                GROUP BY i.kind",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "seconds!",
+        "type_info": "Float8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "0d5a331b3e72d041d91a2d2890fe233b056a309cab3c9213eeb6d2f921930a82"
+}

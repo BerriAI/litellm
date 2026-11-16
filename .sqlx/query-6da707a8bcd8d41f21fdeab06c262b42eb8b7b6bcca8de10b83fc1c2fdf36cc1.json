@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM audit_log\n                               WHERE action = 'scim.user.reactivate_denied' AND target_id = $1\n                                 AND at > now() - $2::bigint * interval '1 second') AS \"recent!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "recent!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6da707a8bcd8d41f21fdeab06c262b42eb8b7b6bcca8de10b83fc1c2fdf36cc1"
+}

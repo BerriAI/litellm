@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO team_deks (team_id, wrapped_dek, kek_id) VALUES ($1, $2, $3) ON CONFLICT (team_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "719151c6b3656b94ab9ea6fcbb6d86874803b80730e40b7794598f6f90d7e5f4"
+}

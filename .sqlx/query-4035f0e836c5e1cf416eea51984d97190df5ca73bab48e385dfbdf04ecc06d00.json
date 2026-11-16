@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE scim_change_guard\n            SET buckets = $2, tripped_at = CASE WHEN $3 THEN now() ELSE tripped_at END\n          WHERE provider_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4035f0e836c5e1cf416eea51984d97190df5ca73bab48e385dfbdf04ecc06d00"
+}

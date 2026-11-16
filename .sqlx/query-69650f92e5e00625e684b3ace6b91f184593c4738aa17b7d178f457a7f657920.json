@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM audit_log a\n             JOIN event_outbox e ON e.event_id = a.id AND e.kind = 'admin_audit'\n            WHERE a.actor_kind = 'master_key'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "69650f92e5e00625e684b3ace6b91f184593c4738aa17b7d178f457a7f657920"
+}

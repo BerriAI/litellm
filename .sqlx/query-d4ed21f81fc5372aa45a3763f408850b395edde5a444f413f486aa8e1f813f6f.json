@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE integration_cursors SET state = $2, cursor_seq = $3 WHERE integration_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d4ed21f81fc5372aa45a3763f408850b395edde5a444f413f486aa8e1f813f6f"
+}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE credentials SET allowed_provider = $1, allowed_origins = $2 WHERE name = 'mistral-main'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "de92a2d4ef74c1e456ace6ccf7076c068185ec1ea481d1d97dfb11a98f12de6a"
+}

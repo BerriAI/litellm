@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT completed_at IS NOT NULL AS \"done!\" FROM deferred_effects\n                WHERE kind = 'dek_crypto_shred' AND team_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "done!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fa653168f34a29288c7207b8fbd905a423b5e5c9a63192fb730e765f397fad6b"
+}

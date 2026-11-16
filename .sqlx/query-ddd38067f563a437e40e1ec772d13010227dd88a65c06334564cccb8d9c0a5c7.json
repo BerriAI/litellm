@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT request_sha256 = encode($3, 'hex') AS \"same!\", resource_id, response\n                 FROM idempotency_keys\n                WHERE principal_id = $1 AND key = $2 AND expires_at > clock_timestamp()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "same!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 1,
+        "name": "resource_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "response",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      true
+    ]
+  },
+  "hash": "ddd38067f563a437e40e1ec772d13010227dd88a65c06334564cccb8d9c0a5c7"
+}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE billing_operations\n            SET evidence = COALESCE(evidence, '{}'::jsonb)\n                           || jsonb_build_object('provider_job_ref_sealed', $2::text)\n          WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0f645a9512f43428bd960fd358df6308e160a60647aef3da0a87ee077d0328d9"
+}

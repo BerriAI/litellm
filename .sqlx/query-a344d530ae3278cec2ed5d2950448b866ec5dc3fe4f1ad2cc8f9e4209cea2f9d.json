@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE guardrail_configs SET on_unreachable = 'maybe' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a344d530ae3278cec2ed5d2950448b866ec5dc3fe4f1ad2cc8f9e4209cea2f9d"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE users SET password_hash = 'x' WHERE email = 'root@example.test'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "5da35506e690ef3defdee2ce89da50adf1871546a93a84259cfa7035bc166bc2"
+}

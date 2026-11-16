@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO user_identities (id, user_id, provider_id, subject, channel, linked_by)\n             VALUES ($1, $2, $3, $4, 'scim', 'scim')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "58d91c554fa0ee6d9e37c5319943d89708d4556234253c710f2a66004b7ec336"
+}

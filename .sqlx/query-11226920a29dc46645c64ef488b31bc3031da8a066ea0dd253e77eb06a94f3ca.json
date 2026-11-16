@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.action, a.target_id, a.org_id, count(o.event_id) AS \"events!\"\n                 FROM audit_log a LEFT JOIN event_outbox o\n                   ON o.event_id = a.id AND o.kind = 'admin_audit'\n                WHERE a.target_kind = 'end_user'\n                GROUP BY a.id, a.action, a.target_id, a.org_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "action",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "target_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "events!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "11226920a29dc46645c64ef488b31bc3031da8a066ea0dd253e77eb06a94f3ca"
+}

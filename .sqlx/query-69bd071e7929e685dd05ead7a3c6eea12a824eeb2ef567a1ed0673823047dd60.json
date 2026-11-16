@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT coalesce(string_agg(last_error, ' '), '') AS \"t!\" FROM managed_resource_bindings",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "t!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "69bd071e7929e685dd05ead7a3c6eea12a824eeb2ef567a1ed0673823047dd60"
+}

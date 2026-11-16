@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_log (seq, event_day, event_id, kind, org_id, team_id, key_id,\n                                  metadata, payload_ref, sequenced_at)\n           SELECT u.seq, (t.at AT TIME ZONE 'UTC')::date, o.event_id, o.kind, o.org_id, o.team_id,\n                  NULLIF(u.key_id, '00000000-0000-0000-0000-000000000000'::uuid),\n                  o.metadata, o.payload_ref, t.at\n             FROM unnest($1::bigint[], $2::bigint[], $3::uuid[]) AS u(created_seq, seq, key_id)\n             JOIN event_outbox o ON o.created_seq = u.created_seq\n            CROSS JOIN (SELECT timestamptz 'epoch' + $4::bigint * interval '1 microsecond' AS at) t",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Int8Array",
+        "UuidArray",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a5db6b584038305dd2614ebd376771adf1b06225da9487bf534f008bc8a31570"
+}

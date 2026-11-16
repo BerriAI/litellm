@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, token_prefix, allowed_cidrs::text[] AS \"allowed_cidrs?\", created_by,\n                      (extract(epoch from expires_at) * 1000000)::bigint AS \"expires_us!\",\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from revoked_at) * 1000000)::bigint AS \"revoked_us?\",\n                      (extract(epoch from last_used_at) * 1000000)::bigint AS \"used_us?\"\n                 FROM scim_tokens WHERE provider_id = $1 ORDER BY created_at, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "token_prefix",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "allowed_cidrs?",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 3,
+        "name": "created_by",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "expires_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "revoked_us?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "used_us?",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "ebece0e13171d00666af38d8e5ba72d1b98944fe490d8a42eae33c359882c24c"
+}

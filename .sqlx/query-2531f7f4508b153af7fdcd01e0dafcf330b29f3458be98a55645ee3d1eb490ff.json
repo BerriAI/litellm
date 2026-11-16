@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO discovered_models (deployment_id, model_id) SELECT DISTINCT $1::uuid, m FROM unnest($2::text[]) AS m ON CONFLICT (deployment_id, model_id) DO NOTHING RETURNING model_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "model_id",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2531f7f4508b153af7fdcd01e0dafcf330b29f3458be98a55645ee3d1eb490ff"
+}

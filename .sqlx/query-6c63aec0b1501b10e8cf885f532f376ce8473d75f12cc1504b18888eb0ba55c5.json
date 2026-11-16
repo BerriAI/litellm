@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id,\n                      coalesce(cardinality(allowed_cidrs) > 0, false) AS \"cidrs!\",\n                      coalesce(cardinality(allowed_routes) > 0, false) AS \"routes!\"\n                 FROM api_keys\n                WHERE deleted_at IS NULL AND state NOT IN ('revoked', 'expired')\n                  AND ($1::uuid IS NULL OR org_id = $1)\n                  AND (cardinality(allowed_cidrs) > 0 OR cardinality(allowed_routes) > 0)\n                ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "cidrs!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 3,
+        "name": "routes!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "6c63aec0b1501b10e8cf885f532f376ce8473d75f12cc1504b18888eb0ba55c5"
+}

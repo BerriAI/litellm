@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(SUM(r.tokens) FILTER (WHERE r.operation_id <> $3), 0)::bigint AS \"others!\",\n                      COALESCE(bool_or(r.operation_id = $3), false) AS \"mine!\"\n                 FROM enqueued_token_reservations r\n                WHERE r.scope_kind = $1 AND r.scope_id = $2 AND r.released_at IS NULL\n                  AND EXISTS (SELECT 1 FROM billing_operations o\n                               WHERE o.id = r.operation_id\n                                 AND o.state IN ('reserved', 'dispatched', 'async_pending', 'uncertain'))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "others!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "mine!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "6807514eb0f988dcbbbb7c9fd799f7ceaebafda116f1b402b6711b59acd52671"
+}

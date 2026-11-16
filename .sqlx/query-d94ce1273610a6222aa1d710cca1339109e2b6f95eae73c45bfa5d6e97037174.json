@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE platform_settings SET auth = $2, version = version + 1, updated_at = now()\n              WHERE id = 1 AND version = $1 RETURNING version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d94ce1273610a6222aa1d710cca1339109e2b6f95eae73c45bfa5d6e97037174"
+}

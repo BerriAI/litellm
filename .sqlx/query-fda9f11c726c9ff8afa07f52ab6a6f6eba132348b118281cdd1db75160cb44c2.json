@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE event_log_watermark SET leader_epoch = 5",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "fda9f11c726c9ff8afa07f52ab6a6f6eba132348b118281cdd1db75160cb44c2"
+}

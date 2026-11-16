@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO org_email_domains (id, domain, org_id, status, challenge_token)\n             VALUES ($1, $2, $3, 'pending', $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0174096f8b9c3ec98d6a9bcc0931785a45ad1494a3834ecdb159e77eea776b47"
+}

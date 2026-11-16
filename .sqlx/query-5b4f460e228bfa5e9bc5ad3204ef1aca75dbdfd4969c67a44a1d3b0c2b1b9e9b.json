@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT revision AS \"revision!\" FROM config_revision WHERE org_id IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revision!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5b4f460e228bfa5e9bc5ad3204ef1aca75dbdfd4969c67a44a1d3b0c2b1b9e9b"
+}

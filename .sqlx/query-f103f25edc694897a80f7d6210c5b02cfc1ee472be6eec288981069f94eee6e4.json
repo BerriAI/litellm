@@ -1,0 +1,118 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id, name, limit_policy, version, allowed_models, model_aliases, blocked, allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, store_policy, body_retention_days, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "limit_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 4,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "allowed_models",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 6,
+        "name": "model_aliases",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 7,
+        "name": "blocked",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 8,
+        "name": "allowed_tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 9,
+        "name": "default_tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 10,
+        "name": "end_user_sources",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 11,
+        "name": "priority_class",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 12,
+        "name": "ptu_share",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 13,
+        "name": "logging_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 14,
+        "name": "store_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 15,
+        "name": "body_retention_days",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 16,
+        "name": "is_system",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "f103f25edc694897a80f7d6210c5b02cfc1ee472be6eec288981069f94eee6e4"
+}

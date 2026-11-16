@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT cursor_seq, state, lease_epoch, consecutive_failures, breaker_state, last_error,\n                      lease_until IS NOT NULL AS \"leased!\",\n                      (extract(epoch FROM next_attempt_at) * 1000000)::bigint AS \"next_micros!\"\n                 FROM integration_cursors WHERE integration_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cursor_seq",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "lease_epoch",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "consecutive_failures",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "breaker_state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "last_error",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "leased!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 7,
+        "name": "next_micros!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "6502651d9abd76ac044a77a7e4a52bb19c3b8bf93fcb6aaea2adc47d19fb038a"
+}

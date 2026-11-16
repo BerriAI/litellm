@@ -1,0 +1,66 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH c AS (\n           SELECT id FROM billing_operations\n            WHERE state = ANY($1) AND lease_until < clock_timestamp()\n              AND (recovery_retry_at IS NULL OR recovery_retry_at <= clock_timestamp())\n            ORDER BY COALESCE(recovery_retry_at, lease_until), id\n            LIMIT $2\n              FOR UPDATE SKIP LOCKED)\n         UPDATE billing_operations o\n            SET recovery_retry_at = clock_timestamp() + $3::bigint * interval '1 microsecond'\n           FROM c\n          WHERE o.id = c.id\n         RETURNING o.id, o.state, o.settlement_contract, o.lease_generation, o.lease_owner,\n                   o.org_id, o.deployment_id, o.response_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "settlement_contract",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "lease_generation",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "lease_owner",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "deployment_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 7,
+        "name": "response_id",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "670ebe8ad68a89250ea2807edd3c99036060a18d8fe0c9113723246920306f38"
+}

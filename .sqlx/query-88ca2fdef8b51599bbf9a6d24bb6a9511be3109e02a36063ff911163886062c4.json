@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO job_runs (job_name, leader_epoch, last_started_at) VALUES ($1, 7, timestamptz 'epoch' + $2::bigint * interval '1 microsecond')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "88ca2fdef8b51599bbf9a6d24bb6a9511be3109e02a36063ff911163886062c4"
+}

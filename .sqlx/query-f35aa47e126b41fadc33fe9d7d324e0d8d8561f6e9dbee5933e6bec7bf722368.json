@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO provider_conversations (conversation_id, team_id, owner_user_id, credential_id) VALUES ('conv_pinned', $1, $2, $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f35aa47e126b41fadc33fe9d7d324e0d8d8561f6e9dbee5933e6bec7bf722368"
+}

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT dedup_key FROM event_outbox\n             WHERE kind = 'license' AND metadata->>'alert_type' = $1 ORDER BY created_seq",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "dedup_key",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "d8adf69ac339bacd66f9a2505d8ab9c8d7633defeb5d1e9edcaf60ccb931d2da"
+}

@@ -1,0 +1,142 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.team_id, t.org_id, r.owner_user_id, r.owner_service_account_id,\n                      r.key_id, r.model_group_id, r.origin_deployment_id, r.previous_response_id,\n                      r.depth, r.protocol, r.background, r.status,\n                      (extract(epoch from r.cancel_requested_at) * 1000000)::bigint AS \"cancel_us\",\n                      r.input_snapshot, r.output_items, r.response_envelope, r.usage,\n                      (extract(epoch from r.created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from r.expires_at) * 1000000)::bigint AS \"expires_us!\",\n                      (extract(epoch from r.deleted_at) * 1000000)::bigint AS \"deleted_us\",\n                      r.version\n                 FROM responses r JOIN teams t ON t.id = r.team_id\n                WHERE r.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "owner_user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "owner_service_account_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "model_group_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "origin_deployment_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 7,
+        "name": "previous_response_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "depth",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 9,
+        "name": "protocol",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "background",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 11,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 12,
+        "name": "cancel_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 13,
+        "name": "input_snapshot",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 14,
+        "name": "output_items",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 15,
+        "name": "response_envelope",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 16,
+        "name": "usage",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 17,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 18,
+        "name": "expires_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 19,
+        "name": "deleted_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 20,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      null,
+      false,
+      false,
+      true,
+      true,
+      null,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "b3ef54da0cd3f72f26055666b11e19983c0ff4f1f8b351c52c3d859804dedde5"
+}

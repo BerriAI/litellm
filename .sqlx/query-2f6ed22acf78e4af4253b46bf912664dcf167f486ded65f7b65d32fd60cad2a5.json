@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_servers (id, name, transport, url, auth, approval_status)\n             VALUES ($1, 'e2e_disabled', 'http', 'https://mcp.example.test/off',\n                     '{\"kind\":\"none\"}'::jsonb, 'disabled')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2f6ed22acf78e4af4253b46bf912664dcf167f486ded65f7b65d32fd60cad2a5"
+}

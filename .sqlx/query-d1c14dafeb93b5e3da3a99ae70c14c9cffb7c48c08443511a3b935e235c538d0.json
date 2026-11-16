@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO scim_change_guard (provider_id) VALUES ($1)\n             ON CONFLICT (provider_id) DO UPDATE\n               SET buckets = '{}', tripped_at = NULL, approved_until = NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d1c14dafeb93b5e3da3a99ae70c14c9cffb7c48c08443511a3b935e235c538d0"
+}

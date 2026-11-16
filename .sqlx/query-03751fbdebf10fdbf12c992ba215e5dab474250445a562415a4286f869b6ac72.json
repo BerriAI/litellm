@@ -1,0 +1,73 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH p AS (\n                 SELECT timestamptz 'epoch' + $1::bigint * interval '1 microsecond' AS now,\n                        timestamptz 'epoch' + $2::bigint * interval '1 microsecond' AS at,\n                        $3::uuid AS id),\n               due AS (\n                 (SELECT k.id FROM api_keys k, p\n                   WHERE k.state IN ('active', 'blocked') AND k.deleted_at IS NULL\n                     AND k.expires_at <= p.now\n                     AND (p.at IS NULL OR (k.expires_at, k.id) > (p.at, p.id))\n                   ORDER BY k.expires_at, k.id LIMIT $4)\n                 UNION\n                 (SELECT k.id FROM api_keys k, p\n                   WHERE k.state = 'rotating' AND k.deleted_at IS NULL\n                     AND k.grace_until <= p.now\n                     AND (p.at IS NULL OR (k.grace_until, k.id) > (p.at, p.id))\n                   ORDER BY k.grace_until, k.id LIMIT $4)\n                 UNION\n                 (SELECT k.id FROM api_keys k, p\n                   WHERE k.state = 'pending_claim' AND k.deleted_at IS NULL\n                     AND k.claim_expires_at <= p.now\n                     AND (p.at IS NULL OR (k.claim_expires_at, k.id) > (p.at, p.id))\n                   ORDER BY k.claim_expires_at, k.id LIMIT $4)\n                 UNION\n                 (SELECT k.id FROM api_keys k, p\n                   WHERE k.state = 'active' AND k.deleted_at IS NULL\n                     AND k.next_rotation_at <= p.now\n                     AND (p.at IS NULL OR (k.next_rotation_at, k.id) > (p.at, p.id))\n                     AND NOT EXISTS (SELECT 1 FROM api_keys s\n                                      WHERE s.predecessor_key_id = k.id\n                                        AND s.state = 'pending_claim')\n                   ORDER BY k.next_rotation_at, k.id LIMIT $4)),\n               keyed AS (\n                 SELECT k.id, k.state, k.block_reasons, k.expires_at, k.grace_until,\n                        k.claim_expires_at, k.next_rotation_at,\n                        EXISTS (SELECT 1 FROM api_keys s\n                                 WHERE s.predecessor_key_id = k.id AND s.state = 'pending_claim')\n                          AS has_pending\n                   FROM api_keys k JOIN due ON due.id = k.id),\n               dated AS (\n                 SELECT keyed.*,\n                        least(CASE WHEN state IN ('active', 'blocked') AND expires_at <= p.now\n                                   THEN expires_at END,\n                              CASE WHEN state = 'rotating' AND grace_until <= p.now\n                                   THEN grace_until END,\n                              CASE WHEN state = 'pending_claim' AND claim_expires_at <= p.now\n                                   THEN claim_expires_at END,\n                              CASE WHEN state = 'active' AND next_rotation_at <= p.now\n                                        AND NOT has_pending THEN next_rotation_at END) AS due_at\n                   FROM keyed, p)\n               SELECT d.id, d.state, d.block_reasons, d.has_pending AS \"has_pending!\",\n                      (extract(epoch from d.due_at) * 1000000)::bigint AS \"due_us!\",\n                      (extract(epoch from d.expires_at) * 1000000)::bigint AS \"expires_us\",\n                      (extract(epoch from d.grace_until) * 1000000)::bigint AS \"grace_us\",\n                      (extract(epoch from d.claim_expires_at) * 1000000)::bigint AS \"claim_us\",\n                      (extract(epoch from d.next_rotation_at) * 1000000)::bigint AS \"rotation_us\"\n                 FROM dated d, p\n                WHERE d.due_at IS NOT NULL\n                  AND (p.at IS NULL OR (d.due_at, d.id) > (p.at, p.id))\n                ORDER BY d.due_at, d.id LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "block_reasons",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 3,
+        "name": "has_pending!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 4,
+        "name": "due_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "expires_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "grace_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "claim_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "rotation_us",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "03751fbdebf10fdbf12c992ba215e5dab474250445a562415a4286f869b6ac72"
+}
