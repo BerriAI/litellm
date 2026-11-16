@@ -1357,9 +1357,8 @@ async fn the_checks_of_tools_do_not_stop_at_a_text_length_cap() {
         skipping.cfg.config = config;
         skipping.scan.on_oversize = OnOversize::Skip;
         let outcome = run_one(&rig, skipping, &with_tool(tool)).await;
-        let blocked = outcome.verdict.as_ref().err().map(|r| r.error.cause);
         assert!(
-            outcome.verdict.is_err() && blocked != Some(DriverFailure::ForcedClosed),
+            matches!(outcome.verdict, Ok(Verdict::Block(_))),
             "{driver}: a long text must not skip the check of the tools"
         );
     }
