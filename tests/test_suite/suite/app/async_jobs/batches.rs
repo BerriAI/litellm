@@ -154,7 +154,6 @@ impl BatchesProvider for StubBatches {
                         JobTerminal::Failed => "failed",
                         JobTerminal::Cancelled => "cancelled",
                         JobTerminal::Expired => "expired",
-                        JobTerminal::Stopped => "stopped",
                     };
                     JobPoll::Terminal(batch(status, output), terminal)
                 }
