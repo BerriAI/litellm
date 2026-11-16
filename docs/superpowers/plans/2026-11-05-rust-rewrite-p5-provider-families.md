@@ -841,7 +841,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 30: D1 消息转换与响应覆盖批（13 个）
 
-**状态（批 1 已实现 amazon_nova、compactifai、friendliai、heroku、modelscope，E-P5T30-1 至 E-P5T30-4，已回写设计 §7.4.2，live 登记 §56）**：amazon_nova 与 compactifai 的参考钩子没有需要保留的行为，实现为纯配置 spec（台账 mode 改为 spec），heroku 与 modelscope 共用 `quirks/flat_text.rs`，friendliai 有自己的钩子，测试并入 `infra_providers/p5_c1.rs`。批 2 已实现 nadir、oobabooga（纯配置，E-P5T30-5 至 E-P5T30-8，live 登记 §57）、sambanova（共用 `flat_text`）、deepinfra（`quirks/deepinfra.rs`）。oobabooga 加入校验器本地内置名单等用户裁定。批 3a 已实现 moonshot（`quirks/moonshot.rs`，E-P5T30-9、E-P5T30-10，live 登记 §58），推理模型的温度丢弃与 `reasoning_content` 补写需要钩子读目录能力，等用户裁定。批 3b 已实现 zai 与 bigmodel（`quirks/zai.rs`，E-P5T30-11、E-P5T30-12，live 登记 §59），bigmodel 的 thinking 改写与 messages、responses 端点未做。其余 1 个 ovhcloud 未做。
+**状态（批 1 已实现 amazon_nova、compactifai、friendliai、heroku、modelscope，E-P5T30-1 至 E-P5T30-4，已回写设计 §7.4.2，live 登记 §56）**：amazon_nova 与 compactifai 的参考钩子没有需要保留的行为，实现为纯配置 spec（台账 mode 改为 spec），heroku 与 modelscope 共用 `quirks/flat_text.rs`，friendliai 有自己的钩子，测试并入 `infra_providers/p5_c1.rs`。批 2 已实现 nadir、oobabooga（纯配置，E-P5T30-5 至 E-P5T30-8，live 登记 §57）、sambanova（共用 `flat_text`）、deepinfra（`quirks/deepinfra.rs`）。oobabooga 加入校验器本地内置名单等用户裁定。批 3a 已实现 moonshot（`quirks/moonshot.rs`，E-P5T30-9、E-P5T30-10，live 登记 §58），推理模型的温度丢弃与 `reasoning_content` 补写需要钩子读目录能力，等用户裁定。批 3b 已实现 zai 与 bigmodel（`quirks/zai.rs`，E-P5T30-11、E-P5T30-12，live 登记 §59），bigmodel 的 thinking 改写与 messages、responses 端点未做。批 3c 已实现 ovhcloud（`quirks/ovhcloud.rs`，E-P5T30-13，live 登记 §60），Task 30 的 13 个中 moonshot、bigmodel 的目录标志部分仍等引擎增量（E-P5E-7 草案）。
 
 批内：amazon_nova、compactifai、friendliai、heroku、modelscope、nadir、oobabooga、sambanova、deepinfra、ovhcloud、moonshot、zai、bigmodel（zai 子类）。
 
