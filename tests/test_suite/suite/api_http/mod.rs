@@ -43,6 +43,7 @@ mod guardrail_errors;
 mod inference;
 mod integrations;
 mod ops;
+mod platform_errors;
 mod session_summary;
 mod files_routes;
 mod gemini_routes;
