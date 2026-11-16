@@ -320,7 +320,12 @@ impl GuardrailRunner {
         (mode, meter): (Mode, &UnitMeter),
         input: &GuardrailInput,
     ) -> Step {
-        let (scanned, floor) = match self.bounded(driver.name(), instance, input) {
+        let (scanned, floor) = match self.bounded(
+            driver.name(),
+            driver.default_max_input_chars(),
+            instance,
+            input,
+        ) {
             Ok(bounded) => bounded,
             Err(step) => return *step,
         };
@@ -361,13 +366,21 @@ impl GuardrailRunner {
     fn bounded<'a>(
         &self,
         driver: &'static str,
+        default_cap: Option<usize>,
         instance: &GuardrailInstance,
         input: &'a GuardrailInput,
     ) -> Result<(Cow<'a, GuardrailInput>, Option<GuardrailStatus>), Box<Step>> {
-        if instance.scan.max_input_chars.is_none() {
+        let scan = ScanScope {
+            max_input_chars: instance.scan.max_input_chars.or(default_cap),
+            ..instance.scan.clone()
+        };
+        if scan
+            .max_input_chars
+            .is_none_or(|max| input.text_chars() <= max)
+        {
             return Ok((Cow::Borrowed(input), None));
         }
-        let outcome = apply_oversize(input.clone(), &instance.scan);
+        let outcome = apply_oversize(input.clone(), &scan);
         let floor = outcome.status_floor();
         match outcome {
             OversizeOutcome::Within(_) => Ok((Cow::Borrowed(input), None)),

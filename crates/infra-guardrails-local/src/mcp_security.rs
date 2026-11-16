@@ -25,7 +25,7 @@ use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
 use url::Url;
 
-use litellm_infra_guardrails_core::config::{invalid, parse};
+use litellm_infra_guardrails_core::config::{LOCAL_MAX_INPUT_CHARS, invalid, parse};
 
 const CATEGORY: &str = "mcp_security";
 const MAX_SERVERS: usize = 1024;
@@ -176,6 +176,10 @@ impl GuardrailDriver for McpSecurityDriver {
             flag: true,
             ..Capabilities::default()
         }
+    }
+
+    fn default_max_input_chars(&self) -> Option<usize> {
+        Some(LOCAL_MAX_INPUT_CHARS)
     }
 
     fn check<'a>(

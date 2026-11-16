@@ -251,6 +251,7 @@ fn logged(log: &Log) -> Vec<String> {
 struct ScriptedDriver {
     name: &'static str,
     delay: Duration,
+    default_cap: Option<usize>,
     result: Result<Verdict, DriverFailure>,
     log: Log,
 }
@@ -264,9 +265,15 @@ impl ScriptedDriver {
         ScriptedDriver {
             name,
             delay: Duration::ZERO,
+            default_cap: None,
             result,
             log: Arc::clone(log),
         }
+    }
+
+    fn capped(mut self, chars: usize) -> ScriptedDriver {
+        self.default_cap = Some(chars);
+        self
     }
 
     fn slow(mut self, delay: Duration) -> ScriptedDriver {
@@ -278,6 +285,10 @@ impl ScriptedDriver {
 impl GuardrailDriver for ScriptedDriver {
     fn name(&self) -> &'static str {
         self.name
+    }
+
+    fn default_max_input_chars(&self) -> Option<usize> {
+        self.default_cap
     }
 
     fn supported_modes(&self) -> ModeSet {
@@ -1222,4 +1233,84 @@ async fn an_unknown_part_type_is_blocked_by_default_and_passes_when_skipping() {
     .await;
     assert_eq!(outcome.verdict, Ok(Verdict::Allow));
     assert_eq!(vendor.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_driver_default_cap_bounds_an_instance_that_sets_none() {
+    let log: Log = Arc::default();
+    let rig = rig(vec![Arc::new(
+        ScriptedDriver::new("local", Ok(Verdict::Allow), &log).capped(10),
+    )]);
+    let long = "x".repeat(50);
+    let text = input(&[&long]);
+
+    let unset = local_instance(gid(1), "local", closed());
+    let outcome = run_one(&rig, unset, &text).await;
+    assert_eq!(refusal(&outcome).error.cause, DriverFailure::ForcedClosed);
+    assert!(
+        logged(&log).is_empty(),
+        "the driver never saw the oversize text"
+    );
+
+    let mut skipping = local_instance(gid(2), "local", closed());
+    skipping.scan.on_oversize = OnOversize::Skip;
+    let outcome = run_one(&rig, skipping, &text).await;
+    assert_eq!(statuses(&outcome), vec![GuardrailStatus::NotRun]);
+
+    let mut raised = local_instance(gid(3), "local", closed());
+    raised.scan.max_input_chars = Some(100);
+    let outcome = run_one(&rig, raised, &text).await;
+    assert_eq!(statuses(&outcome), vec![GuardrailStatus::Success]);
+
+    let short = input(&["x".repeat(10).as_str()]);
+    let outcome = run_one(&rig, local_instance(gid(4), "local", closed()), &short).await;
+    assert_eq!(statuses(&outcome), vec![GuardrailStatus::Success]);
+}
+
+#[tokio::test]
+async fn local_drivers_refuse_an_input_beyond_their_default_cap_unless_the_instance_raises_it() {
+    use litellm_infra_guardrails_local::hide_secrets::HideSecretsDriver;
+    use litellm_infra_guardrails_local::prompt_injection::PromptInjectionHeuristicDriver;
+    let rig = rig(vec![
+        Arc::new(HideSecretsDriver::new()),
+        Arc::new(PromptInjectionHeuristicDriver::new()),
+    ]);
+    let refused = |outcome: &RunOutcome| {
+        outcome
+            .verdict
+            .as_ref()
+            .err()
+            .is_some_and(|r| r.error.cause == DriverFailure::ForcedClosed)
+    };
+
+    let big = input(&["x".repeat(4_000_001).as_str()]);
+    let outcome = run_one(&rig, local_instance(gid(1), "hide-secrets", closed()), &big).await;
+    assert!(
+        refused(&outcome),
+        "hide-secrets stops at four million characters"
+    );
+    let fits = input(&["x".repeat(4_000_000).as_str()]);
+    let outcome = run_one(
+        &rig,
+        local_instance(gid(2), "hide-secrets", closed()),
+        &fits,
+    )
+    .await;
+    assert_eq!(statuses(&outcome), vec![GuardrailStatus::Success]);
+
+    let heuristic = |n: usize| input(&["x".repeat(n).as_str()]);
+    let outcome = run_one(
+        &rig,
+        local_instance(gid(3), "prompt_injection_heuristic", closed()),
+        &heuristic(20_001),
+    )
+    .await;
+    assert!(
+        refused(&outcome),
+        "the heuristic stops at twenty thousand characters"
+    );
+    let mut raised = local_instance(gid(4), "prompt_injection_heuristic", closed());
+    raised.scan.max_input_chars = Some(30_000);
+    let outcome = run_one(&rig, raised, &heuristic(20_001)).await;
+    assert_eq!(statuses(&outcome), vec![GuardrailStatus::Success]);
 }
