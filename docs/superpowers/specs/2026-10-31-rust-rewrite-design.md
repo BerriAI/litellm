@@ -3866,7 +3866,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 
 **托管资源与作业（§8.18.6、§8.18.7）**
 - 所有权按数据库行判断。provider id 的响应字段中，不属于请求的 id 被置为 null 并告警（不原样返回，E-T12-2）。`visible` 对 `deleting` 资源只给所有者（引用得 409），读取与列表立即隐藏。资源缓存键 `(team, id)`，只缓存 `active`，跨实例失效没有通知通道，由 `cache_ttl_seconds` 界定。
-- 作业：`async_jobs.operation_id` 无外键，作业终态由唯一出口结算；gateway 执行的 batch 分片准入；微调 epoch 预算按 method 取值并对 `auto` 取上限；视频派生作业重新授权。`failed_job_billing` 可配置。eval run 与 assistants run：assistants run 的 `stream=true` 在创建前拒绝（E-T20-a，不新增流式端点）。
+- 作业：`async_jobs.operation_id` 无外键，作业终态由唯一出口结算；gateway 执行的 batch 分片准入；微调 epoch 预算按 method 取值并对 `auto` 取上限；视频派生作业重新授权。`failed_job_billing` 可配置。eval run 与 assistants run：assistants run 的 `stream=true` 按 Call 形态流式处理（用户裁定，UD-44 取代 E-T20-a）：完成事件的 usage 按 A 结算，客户端中断按 P 结算，结算事务内写入已完成的作业行。
 - 存储计量：1 GB 取 2^30 字节，价格来源为 `[resources] vector_store_gb_day_price`，provider 报告的大小暂不读取（E-T27-4）。
 
 **Passthrough（§8.18.9）**
