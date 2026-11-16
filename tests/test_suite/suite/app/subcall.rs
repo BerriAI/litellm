@@ -82,7 +82,9 @@ async fn stocked(name: &str, setup: Setup) -> Rig {
         .await;
     rig.deployment(chat_group, STUB, closed_base(), MODEL).await;
     rig.deployment(chat_group, STUB, closed_base(), MODEL).await;
-    let embed_group = rig.group("embed", ModelGroupKind::Exact, quick(Vec::new())).await;
+    let embed_group = rig
+        .group("embed", ModelGroupKind::Exact, quick(Vec::new()))
+        .await;
     rig.deployment(embed_group, STUB_EMBED, closed_base(), EMBED_MODEL)
         .await;
     rig.publish().await;
@@ -452,7 +454,7 @@ async fn mark_system(rig: &Rig, org: litellm_domain::ids::OrgId) -> uuid::Uuid {
 }
 
 async fn open_with_chat(case: &str) -> (Rig, litellm_domain::ids::ModelGroupId) {
-    let mut rig = Rig::open(case, Setup::default()).await;
+    let rig = Rig::open(case, Setup::default()).await;
     let group = rig
         .group("chat", ModelGroupKind::Exact, quick(Vec::new()))
         .await;
@@ -516,13 +518,17 @@ async fn system_subcall_bills_org_system_for_private_resources() {
 async fn system_subcall_bills_platform_system_for_global_resources() {
     bounded(async {
         let (mut rig, group) = open_with_chat("subcall_platform_system").await;
-        let platform = rig.other_org().await;
-        let platform_team = mark_system(&rig, platform).await;
-        sqlx::query!(
-            "UPDATE organizations SET is_system = true WHERE id = $1",
+        let platform = litellm_domain::ids::OrgId::new(litellm_infra_postgres::ids::from_uuid(
+            sqlx::query_scalar!("SELECT id FROM organizations WHERE is_system")
+                .fetch_one(rig.pg())
+                .await
+                .unwrap(),
+        ));
+        let platform_team = sqlx::query_scalar!(
+            "SELECT id FROM teams WHERE org_id = $1 AND is_system",
             to_uuid(platform.ulid())
         )
-        .execute(rig.pg())
+        .fetch_one(rig.pg())
         .await
         .unwrap();
         sqlx::query!(
@@ -563,12 +569,31 @@ async fn system_parent_without_a_usable_system_team_is_refused() {
         let (mut rig, _) = open_with_chat("subcall_no_system").await;
         rig.publish().await;
         let org = rig.org();
-        for outcome in [system_parent(&rig, Some(org)), system_parent(&rig, None)] {
-            assert!(
-                matches!(outcome, Err(SubCallError::Internal("no_system_team"))),
-                "{outcome:?}"
-            );
+        let outcome = system_parent(&rig, Some(org));
+        assert!(
+            matches!(outcome, Err(SubCallError::Internal("no_system_team"))),
+            "{outcome:?}"
+        );
+        sqlx::query!("UPDATE organizations SET is_system = false")
+            .execute(rig.pg())
+            .await
+            .unwrap();
+        for id in sqlx::query_scalar!("SELECT id FROM organizations")
+            .fetch_all(rig.pg())
+            .await
+            .unwrap()
+        {
+            rig.bump_org(litellm_domain::ids::OrgId::new(
+                litellm_infra_postgres::ids::from_uuid(id),
+            ))
+            .await;
         }
+        rig.publish().await;
+        let outcome = system_parent(&rig, None);
+        assert!(
+            matches!(outcome, Err(SubCallError::Internal("no_system_team"))),
+            "{outcome:?}"
+        );
         let team = mark_system(&rig, org).await;
         sqlx::query!("UPDATE teams SET blocked = true WHERE id = $1", team)
             .execute(rig.pg())

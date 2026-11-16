@@ -3493,9 +3493,9 @@ async fn a_system_method_selected_from_outside_is_unauthenticated_on_every_surfa
             .await
             .unwrap();
         assert_eq!(control.via, AuthMethod::VirtualKey);
-        let api = ApiAuthenticator::new(run.authenticator()).with_bearer(SystemBearer {
-            key: issued.key,
-        });
+        let api = ApiAuthenticator::new(run.authenticator())
+            .with_bearer(SystemBearer { key: issued.key });
+        let creds = bearer("an-opaque-token");
         assert_eq!(
             api.authenticate_inference(Some(&creds), &ctx([203, 0, 113, 9]))
                 .await
@@ -3530,7 +3530,11 @@ fn auth_method_system_appears_only_where_the_gateway_builds_or_matches_it() {
                 stack.push(path);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 let source = std::fs::read_to_string(&path).unwrap();
-                let relative = path.strip_prefix(&root).unwrap().to_string_lossy().into_owned();
+                let relative = path
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
                 assert!(
                     !source.contains("AuthMethod::System") || allowed.contains(&relative.as_str()),
                     "{relative}"
