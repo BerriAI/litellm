@@ -354,7 +354,7 @@ impl Runs {
         .fetch_one(&self.w.rig.stack.fx.h.pool)
         .await
         .unwrap();
-        let usage = detail.pointer("/usage").unwrap_or(&detail);
+        let usage = usage_of(&detail).unwrap_or(&detail);
         let read = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
         (read("input_uncached"), read("output_text"))
     }
@@ -1323,6 +1323,13 @@ fn a_repeated_key_is_refused_by_every_run_body() {
     ));
 }
 
+fn usage_of(detail: &Value) -> Option<&Value> {
+    match detail {
+        Value::Object(map) => map.get("usage").or_else(|| map.values().find_map(usage_of)),
+        _ => None,
+    }
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn a_continued_run_settles_only_what_earlier_phases_did_not() {
@@ -1332,7 +1339,12 @@ async fn a_continued_run_settles_only_what_earlier_phases_did_not() {
         let (thread, assistant) = r.thread_and_assistant(&owner).await;
         let made = r
             .assistants
-            .create(&owner, rid(), thread.as_str(), run_body(&assistant, Some(100)))
+            .create(
+                &owner,
+                rid(),
+                thread.as_str(),
+                run_body(&assistant, Some(100)),
+            )
             .await
             .unwrap();
         let first = r.row(&made.id).await;
@@ -1376,7 +1388,12 @@ async fn a_total_below_what_earlier_phases_settled_settles_the_rest_as_partial_e
         let (thread, assistant) = r.thread_and_assistant(&owner).await;
         let made = r
             .assistants
-            .create(&owner, rid(), thread.as_str(), run_body(&assistant, Some(100)))
+            .create(
+                &owner,
+                rid(),
+                thread.as_str(),
+                run_body(&assistant, Some(100)),
+            )
             .await
             .unwrap();
         locked(&r.stub.run_polls).push_back(run("requires_action", Some((1000, 500))));
@@ -1409,7 +1426,12 @@ async fn requires_action_without_usage_is_partial_evidence_and_the_next_phase_pa
         let (thread, assistant) = r.thread_and_assistant(&owner).await;
         let made = r
             .assistants
-            .create(&owner, rid(), thread.as_str(), run_body(&assistant, Some(100)))
+            .create(
+                &owner,
+                rid(),
+                thread.as_str(),
+                run_body(&assistant, Some(100)),
+            )
             .await
             .unwrap();
         let first = r.row(&made.id).await;
