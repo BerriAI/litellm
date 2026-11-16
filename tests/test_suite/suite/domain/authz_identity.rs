@@ -1324,6 +1324,7 @@ fn gateway_oauth_method_is_exhaustively_handled() {
             AuthMethod::Webhook { .. } => "webhook",
             AuthMethod::TrustedHeader { .. } => "trusted_header",
             AuthMethod::GatewayOAuth { .. } => "gateway_oauth",
+            AuthMethod::System => "system",
         }
     }
     let a = AuthMethod::GatewayOAuth {
