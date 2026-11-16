@@ -891,7 +891,13 @@ fn classify(id: &str, status: u16, body: &Value) -> Option<UpstreamErrorClass> {
     )
 }
 
-const PART_D_QUIRKS: [&str; 3] = ["friendliai", "heroku", "modelscope"];
+const PART_D_QUIRKS: [&str; 5] = [
+    "deepinfra",
+    "friendliai",
+    "heroku",
+    "modelscope",
+    "sambanova",
+];
 
 const SIX: [&str; 6] = [
     "mistral",
@@ -972,6 +978,7 @@ fn builtin_specs_pin_every_provider_spec() {
     let ids: BTreeSet<&str> = BUILTIN_SPECS.iter().map(|(id, _)| *id).collect();
     let quirked = [
         "azure",
+        "deepinfra",
         "deepseek",
         "fireworks_ai",
         "friendliai",
@@ -980,6 +987,7 @@ fn builtin_specs_pin_every_provider_spec() {
         "mistral",
         "modelscope",
         "openai",
+        "sambanova",
         "together_ai",
         "xai",
     ];

@@ -1556,18 +1556,22 @@ async fn xinference_forwards_what_its_pages_show_and_refuses_the_rest() {
     }
 }
 
-const D1: [&str; 5] = [
+const D1: [&str; 9] = [
     "amazon_nova",
     "compactifai",
     "friendliai",
     "heroku",
     "modelscope",
+    "nadir",
+    "oobabooga",
+    "sambanova",
+    "deepinfra",
 ];
 
 #[tokio::test]
 async fn heroku_and_modelscope_flatten_a_list_of_text_parts_and_keep_a_list_with_an_image() {
     let image = json!({"type": "image_url", "image_url": {"url": "https://example.test/a.png"}});
-    for id in ["heroku", "modelscope"] {
+    for id in ["heroku", "modelscope", "sambanova"] {
         let (result, server) = send(
             id,
             user_content(json!([{"type": "text", "text": "ab"}, {"type": "text", "text": "cd"}])),
@@ -1595,7 +1599,13 @@ async fn heroku_and_modelscope_flatten_a_list_of_text_parts_and_keep_a_list_with
             "{id}"
         );
     }
-    for id in ["amazon_nova", "compactifai", "friendliai"] {
+    for id in [
+        "amazon_nova",
+        "compactifai",
+        "friendliai",
+        "deepinfra",
+        "nadir",
+    ] {
         let list = json!([{"type": "text", "text": "ab"}]);
         let (result, server) = send(id, user_content(list.clone())).await;
         result.unwrap();
@@ -1761,4 +1771,176 @@ async fn compactifai_sends_a_response_format_as_it_is_and_keeps_a_lone_tool_call
         server.requests()[0].json()["response_format"]["type"],
         "json_object"
     );
+}
+
+async fn send_to_model(
+    id: &str,
+    model: &str,
+    extra: Value,
+) -> (Result<(), UpstreamError>, RecordingServer) {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(completion());
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new(id, &base, model);
+    let view = target.view();
+    let adapter = adapter(spec_text(id));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let result = adapter
+        .chat(call(request(extra), &view, &creds, &span))
+        .await
+        .map(|_| ());
+    (result, server)
+}
+
+fn tool_turn(content: Value) -> Value {
+    json!({
+        "messages": [
+            {"role": "user", "content": "add"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "add", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": content}
+        ]
+    })
+}
+
+#[tokio::test]
+async fn deepinfra_sends_the_content_of_a_tool_message_as_a_string() {
+    let (result, server) = send(
+        "deepinfra",
+        tool_turn(json!([{"type": "text", "text": "20"}])),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(server.requests()[0].json()["messages"][2]["content"], "20");
+    let two = json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]);
+    let (result, server) = send("deepinfra", tool_turn(two.clone())).await;
+    result.unwrap();
+    let sent = server.requests()[0].json()["messages"][2]["content"].clone();
+    let text = sent.as_str().expect("a string");
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), two);
+    let (result, server) = send("deepinfra", tool_turn(json!("done"))).await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["messages"][2]["content"],
+        "done"
+    );
+    let (result, server) = send("heroku", tool_turn(json!([{"type": "text", "text": "20"}]))).await;
+    result.unwrap();
+    assert_eq!(server.requests()[0].json()["messages"][2]["content"], "20");
+}
+
+#[tokio::test]
+async fn deepinfra_sends_a_zero_temperature_to_mistral_7b_v01_as_a_small_positive_one() {
+    let model = "mistralai/Mistral-7B-Instruct-v0.1";
+    let (result, server) = send_to_model("deepinfra", model, json!({"temperature": 0})).await;
+    result.unwrap();
+    let sent = server.requests()[0].json()["temperature"].as_f64().unwrap();
+    assert!(sent > 0.0 && sent < 0.01, "{sent}");
+    let (result, server) = send_to_model("deepinfra", model, json!({"temperature": 0.5})).await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["temperature"].as_f64(),
+        Some(0.5)
+    );
+    let (result, server) =
+        send_to_model("deepinfra", "meta-llama/other", json!({"temperature": 0})).await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["temperature"].as_f64(),
+        Some(0.0)
+    );
+}
+
+#[tokio::test]
+async fn deepinfra_accepts_tool_choice_auto_or_none_and_refuses_the_rest() {
+    for accepted in [json!("auto"), json!("none")] {
+        let (result, server) = send("deepinfra", json!({"tool_choice": accepted})).await;
+        result.unwrap();
+        assert_eq!(server.requests()[0].json()["tool_choice"], accepted);
+    }
+    let (result, server) = send("deepinfra", json!({"tool_choice": "required"})).await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
+    let (result, server) = send("deepinfra", json!({"functions": [], "n": 2})).await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn sambanova_forwards_what_its_page_documents_and_refuses_the_ignored_penalties() {
+    let (result, server) = send(
+        "sambanova",
+        json!({"top_k": 5, "n": 2, "seed": 3, "logit_bias": {"1": 5}}),
+    )
+    .await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(
+        (&body["top_k"], &body["n"], &body["seed"]),
+        (&json!(5), &json!(2), &json!(3))
+    );
+    for refused in [
+        json!({"presence_penalty": 0.5}),
+        json!({"frequency_penalty": 0.5}),
+    ] {
+        let (result, server) = send("sambanova", refused.clone()).await;
+        assert_eq!(
+            result.unwrap_err().class,
+            UpstreamErrorClass::BadRequest,
+            "{refused}"
+        );
+        assert!(server.requests().is_empty(), "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn oobabooga_sends_a_bearer_key_when_it_has_one_and_runs_without() {
+    let (result, server) = send("oobabooga", json!({"top_k": 20})).await;
+    result.unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    assert_eq!(sent.json()["top_k"], 20);
+    let (result, server) = send_with("oobabooga", ResolvedCredentials::None).await;
+    result.unwrap();
+    assert!(server.requests()[0].header("authorization").is_none());
+    let (result, server) = send("oobabooga", json!({"top_k": -1})).await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn oobabooga_pins_no_address_and_a_deployment_without_one_is_refused() {
+    let spec = validated("oobabooga");
+    assert!(spec.deployment_base_url(None).is_err());
+    let own = Url::parse("https://llm.example.test/v1").unwrap();
+    assert_eq!(spec.deployment_base_url(Some(&own)).unwrap(), own);
+}
+
+#[tokio::test]
+async fn nadir_settles_from_the_token_counts_whatever_cost_its_metadata_quotes() {
+    let upstream = json!({
+        "id": "c1", "object": "chat.completion", "created": 1, "model": "nadir/auto",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+        "nadir_metadata": {"cost": {"total_cost_usd": 12.5}}
+    });
+    let (_, usage) = chat_reply_of("nadir", upstream, json!({})).await;
+    assert_eq!(
+        (usage.input_uncached, usage.output_text, usage.usage_source),
+        (3, 2, UsageSource::Upstream)
+    );
+    let (result, server) = send(
+        "nadir",
+        json!({"tools": [{"type": "function", "function": {"name": "f"}}]}),
+    )
+    .await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
 }

@@ -9,6 +9,7 @@ use serde_json::value::RawValue;
 
 pub use litellm_infra_providers_core::quirks::*;
 
+mod deepinfra;
 mod deepseek;
 mod fireworks_ai;
 mod flat_text;
@@ -31,6 +32,8 @@ pub static BUILTIN_QUIRKS: QuirkRegistry = phf::phf_map! {
     "friendliai" => &friendliai::FRIENDLIAI,
     "heroku" => &flat_text::HEROKU,
     "modelscope" => &flat_text::MODELSCOPE,
+    "sambanova" => &flat_text::SAMBANOVA,
+    "deepinfra" => &deepinfra::DEEPINFRA,
 };
 
 pub fn builtin_registry() -> &'static QuirkRegistry {
