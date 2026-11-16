@@ -501,6 +501,11 @@ async fn system_subcall_bills_org_system_for_private_resources() {
             litellm_domain::authz::AuthMethod::System
         );
         assert!(parent.principal.key.is_none() && parent.request_id.is_none());
+        assert_eq!(
+            parent.principal.scopes,
+            std::collections::BTreeSet::from([litellm_domain::authz::KeyScope::Inference])
+        );
+        assert!(parent.principal.subject.grants.is_empty());
         runner(&rig)
             .chat(&parent, request("chat"), opts())
             .await
