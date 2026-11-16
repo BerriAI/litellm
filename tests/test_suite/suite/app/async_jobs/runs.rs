@@ -336,6 +336,29 @@ impl Runs {
             .unwrap()
     }
 
+    async fn basis_of(&self, op: OperationId) -> Option<String> {
+        sqlx::query_scalar!(
+            "SELECT settlement_basis FROM billing_operations WHERE id = $1",
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&self.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn billed_tokens(&self, op: OperationId) -> (u64, u64) {
+        let detail = sqlx::query_scalar!(
+            "SELECT detail FROM spend_events WHERE operation_id = $1",
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&self.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        let usage = detail.pointer("/usage").unwrap_or(&detail);
+        let read = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        (read("input_uncached"), read("output_text"))
+    }
+
     async fn part_of(&self, op: OperationId) -> i64 {
         sqlx::query_scalar!(
             r#"SELECT part_index::bigint AS "part!" FROM billing_operations WHERE id = $1"#,
@@ -718,6 +741,8 @@ async fn requires_action_settles_phase_then_submit_tool_outputs_opens_next_opera
         );
         no_provider_id(&shown);
 
+        locked(&r.stub.run_polls).push_back(run("requires_action", Some((1000, 500))));
+
         let next = r
             .assistants
             .submit_tool_outputs(&owner, rid(), thread.as_str(), &made.id, outputs())
@@ -744,7 +769,7 @@ async fn requires_action_settles_phase_then_submit_tool_outputs_opens_next_opera
         assert_eq!(sent.tool_outputs.len(), 1);
         assert!(r.reserved(&next.id).await > Decimal::ZERO);
 
-        locked(&r.stub.run_polls).push_back(run("completed", Some((200, 100))));
+        locked(&r.stub.run_polls).push_back(run("completed", Some((1200, 600))));
         r.drive(&next.id).await;
         assert!(r.settled(&next.id).await.unwrap() > Decimal::ZERO);
         let done = r
@@ -1296,4 +1321,124 @@ fn a_repeated_key_is_refused_by_every_run_body() {
     assert!(!refused::<interactions::CreateRequest>(
         r#"{"model":"a","input":"x"}"#
     ));
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_continued_run_settles_only_what_earlier_phases_did_not() {
+    bounded(async {
+        let r = runs_world("run_cumulative_difference", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, assistant) = r.thread_and_assistant(&owner).await;
+        let made = r
+            .assistants
+            .create(&owner, rid(), thread.as_str(), run_body(&assistant, Some(100)))
+            .await
+            .unwrap();
+        let first = r.row(&made.id).await;
+        locked(&r.stub.run_polls).push_back(run("requires_action", Some((1000, 500))));
+        r.drive(&made.id).await;
+        assert_eq!(r.billed_tokens(first.operation).await, (1000, 500));
+        assert_eq!(
+            r.basis_of(first.operation).await.as_deref(),
+            Some("authoritative")
+        );
+
+        locked(&r.stub.run_polls).push_back(run("requires_action", Some((1000, 500))));
+        let next = r
+            .assistants
+            .submit_tool_outputs(&owner, rid(), thread.as_str(), &made.id, outputs())
+            .await
+            .unwrap();
+        let second = r.row(&next.id).await;
+        locked(&r.stub.run_polls).push_back(run("completed", Some((1200, 600))));
+        r.drive(&next.id).await;
+        assert_eq!(
+            r.billed_tokens(second.operation).await,
+            (200, 100),
+            "the second phase pays the difference, not the run's whole usage again"
+        );
+        assert_eq!(
+            r.basis_of(second.operation).await.as_deref(),
+            Some("authoritative")
+        );
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_total_below_what_earlier_phases_settled_settles_the_rest_as_partial_evidence() {
+    bounded(async {
+        let r = runs_world("run_negative_difference", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, assistant) = r.thread_and_assistant(&owner).await;
+        let made = r
+            .assistants
+            .create(&owner, rid(), thread.as_str(), run_body(&assistant, Some(100)))
+            .await
+            .unwrap();
+        locked(&r.stub.run_polls).push_back(run("requires_action", Some((1000, 500))));
+        r.drive(&made.id).await;
+        locked(&r.stub.run_polls).push_back(run("requires_action", Some((1000, 500))));
+        let next = r
+            .assistants
+            .submit_tool_outputs(&owner, rid(), thread.as_str(), &made.id, outputs())
+            .await
+            .unwrap();
+        let second = r.row(&next.id).await;
+        locked(&r.stub.run_polls).push_back(run("completed", Some((900, 700))));
+        r.drive(&next.id).await;
+        assert_eq!(r.billed_tokens(second.operation).await, (0, 200));
+        assert_eq!(
+            r.basis_of(second.operation).await.as_deref(),
+            Some("partial_evidence")
+        );
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn requires_action_without_usage_is_partial_evidence_and_the_next_phase_pays_the_total() {
+    bounded(async {
+        let r = runs_world("run_no_usage_at_stop", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, assistant) = r.thread_and_assistant(&owner).await;
+        let made = r
+            .assistants
+            .create(&owner, rid(), thread.as_str(), run_body(&assistant, Some(100)))
+            .await
+            .unwrap();
+        let first = r.row(&made.id).await;
+        locked(&r.stub.run_polls).push_back(run("requires_action", None));
+        r.drive(&made.id).await;
+        let stopped = r.row(&made.id).await;
+        assert_eq!(stopped.state, AsyncJobState::Finished);
+        assert_eq!(stopped.provider_status.as_deref(), Some("requires_action"));
+        assert_eq!(
+            r.basis_of(first.operation).await.as_deref(),
+            Some("partial_evidence")
+        );
+        assert_eq!(r.billed_tokens(first.operation).await, (0, 0));
+
+        locked(&r.stub.run_polls).push_back(run("requires_action", None));
+        let next = r
+            .assistants
+            .submit_tool_outputs(&owner, rid(), thread.as_str(), &made.id, outputs())
+            .await
+            .unwrap();
+        let second = r.row(&next.id).await;
+        locked(&r.stub.run_polls).push_back(run("completed", Some((300, 100))));
+        r.drive(&next.id).await;
+        assert_eq!(r.billed_tokens(second.operation).await, (300, 100));
+        assert_eq!(
+            r.basis_of(second.operation).await.as_deref(),
+            Some("authoritative")
+        );
+        r.w.close().await;
+    })
+    .await;
 }
