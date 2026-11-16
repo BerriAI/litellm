@@ -5405,7 +5405,7 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - 表 `search_tools`（§9）：`id`、`owner_org`、`name`、`provider`、`credential_id`、`params` JSONB（非敏感部分）、`info`。
 - `grants` 增加可空外键列 `search_tool_id`。key、team、user 的 `allowed_search_tools` 对等三层规则，`deny_by_default` 为组织级开关。
 - provider：22 个 search provider 作为 §7.2 provider port 的 `search` 协议适配器（附录 A.1 增加 search 列）。
-- 同名多工具在 §8.3 中按 `weighted_random` 选择（等价于 random.choice），重试与 fallback 共用 router 机制。
+- 工具名在 `(owner_org, name)` 内唯一（存活行的部分唯一索引，`NULLS NOT DISTINCT`，**[用户裁定，E-P9T1-1]**），不再有旧系统同名多工具的 random.choice：`/v1/search/{name}` 按调用者的解析规则取名称，本组织私有工具先于同名且已授权的全局工具；重试与 fallback 共用 router 机制。
 - 计费：`search` 计费单元按 provider 价格（`litellm/search/cost_calculator.py` 的表进入价格目录 §8.8）。
 - **免费额度 [设计方决定]**：免费额度影响计费结果，因此计数不放在 Redis，改放在 PG 表 `free_quota_counters(credential_id, shared_group, period_start, used)`（与 §6.4 目录字段 `search_free_requests` 同一张表）。
   - 在结算事务中更新，锁顺序排在 `budget_accounts` 之后（§8.2 的锁顺序 ④ `free_quota_counters`，按主键排序）；
