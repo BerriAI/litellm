@@ -831,3 +831,11 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 |---|---|---|
 | zai chat | `LITELLM_TEST_ZAI_API_KEY` | `json_schema` 改成 `json_object` 加提示消息后上游是否按 schema 输出，`cache_control` 是否被接受（页面没写），`stream_options` 是否被接受（页面没写，实现声明了它），`temperature` 超过 1 的应答，`reasoning_effort` 对视觉模型只有 `max`、`high`、`low`，错误状态与业务码 |
 | bigmodel chat | `LITELLM_TEST_BIGMODEL_API_KEY` | `1261` 与 `1301` 业务码是否确实出现在 `error.code`（页面没有列出），`stream_options.chunk_include_usage` 的真实行为，GLM-5.3 的 `reasoning_effort` 只接受 `low`、`high`、`max`，`thinking` 为 `disabled` 时对只能开启思考的模型的应答（实现不改写，等引擎增量裁定），`/api/coding/paas/v4` 基址 |
+
+## 60. P5 Task 30 批 3c 登记（D1 的 ovhcloud，E-P5T30-13）
+
+下列事实取自参考实现与 2026-11-16 读到的入门指南前半（doc，未录制）。缺凭证时 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| ovhcloud chat | `LITELLM_TEST_OVHCLOUD_API_KEY` | 基址、鉴权头与参数表页面没写（来自参考实现），非流式响应的推理字段是 `reasoning` 还是 `reasoning_content`（实现两种都读作 `reasoning_content`），流式 `usage`，`stream_options` 是否被接受，流内 `error` 对象的形状，403 与 429 以外的错误状态 |
