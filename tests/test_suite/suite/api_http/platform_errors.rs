@@ -144,7 +144,10 @@ fn every_platform_error_has_a_stable_status_and_code_in_the_openai_and_anthropic
     ];
     for (error, status, code, openai, anthropic) in expected {
         let app = AppError::from(error.clone());
-        assert_eq!(status_and_code(&app), (StatusCode::from_u16(status).unwrap(), code));
+        assert_eq!(
+            status_and_code(&app),
+            (StatusCode::from_u16(status).unwrap(), code)
+        );
         assert_eq!((error.status(), error.code()), (status, code));
         let (got, _, body) = render(&app, ErrorProtocol::OpenAi);
         let body = json(&body);
@@ -198,7 +201,11 @@ fn platform_error_codes_are_unique_and_disjoint_from_existing_app_error_codes() 
             "shutting_down",
         ])
         .collect();
-    assert!(codes.is_disjoint(&taken), "{:?}", codes.intersection(&taken));
+    assert!(
+        codes.is_disjoint(&taken),
+        "{:?}",
+        codes.intersection(&taken)
+    );
 }
 
 #[test]

@@ -16,7 +16,9 @@ pub enum RenderReason {
 impl RenderReason {
     fn text(self) -> &'static str {
         match self {
-            RenderReason::MissingVariable => "the prompt template needs a variable that was not given",
+            RenderReason::MissingVariable => {
+                "the prompt template needs a variable that was not given"
+            }
             RenderReason::LimitExceeded => "the prompt template exceeds a rendering limit",
             RenderReason::RoleMarkerInjection => {
                 "a prompt variable contains a role marker the template does not allow"
