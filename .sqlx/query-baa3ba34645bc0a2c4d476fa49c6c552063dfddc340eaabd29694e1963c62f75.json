@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH acc AS (\n             UPDATE budget_accounts a\n                SET reserved = a.reserved + d.delta,\n                    hard_limit = CASE WHEN d.newer THEN d.hard_limit ELSE a.hard_limit END,\n                    soft_limit = CASE WHEN d.newer THEN d.soft_limit ELSE a.soft_limit END,\n                    policy_version = GREATEST(a.policy_version, d.policy_version),\n                    updated_at = clock_timestamp()\n               FROM unnest($1::uuid[], $2::numeric[], $3::bool[], $4::numeric[], $5::numeric[],\n                           $6::int8[]) AS d(id, delta, newer, hard_limit, soft_limit, policy_version)\n              WHERE a.id = d.id\n             RETURNING a.id),\n           res AS (\n             INSERT INTO budget_reservations (operation_id, account_id, amount)\n             SELECT r.operation_id, r.account_id, r.amount\n               FROM unnest($7::uuid[], $8::uuid[], $9::numeric[])\n                    AS r(operation_id, account_id, amount)\n              ORDER BY r.operation_id, r.account_id\n             RETURNING operation_id)\n           SELECT (SELECT count(*) FROM acc) AS \"accounts!\",\n                  (SELECT count(*) FROM res) AS \"reservations!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "accounts!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "reservations!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "NumericArray",
+        "BoolArray",
+        "NumericArray",
+        "NumericArray",
+        "Int8Array",
+        "UuidArray",
+        "UuidArray",
+        "NumericArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "baa3ba34645bc0a2c4d476fa49c6c552063dfddc340eaabd29694e1963c62f75"
+}

@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT metadata->'revoked_key_ids' AS \"ids!\" FROM event_outbox\n                WHERE kind = 'key_lifecycle' AND metadata->>'event' = 'rotate'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ids!",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "887cf54eb53ae0cbbe356cbd750e2b5bd59986ed491035b84ed1463ce318895d"
+}

@@ -1,0 +1,70 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT instance_id, role, binary_version, schema_sha256, kek_ids, applied_revisions, ready, (extract(epoch from started_at) * 1000000)::bigint AS \"started_us!\", (extract(epoch from last_seen_at) * 1000000)::bigint AS \"last_seen_us!\" FROM instance_heartbeats WHERE last_seen_at > now() - $1::bigint * interval '1 microsecond' ORDER BY instance_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "instance_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "binary_version",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "schema_sha256",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "kek_ids",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 5,
+        "name": "applied_revisions",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 6,
+        "name": "ready",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 7,
+        "name": "started_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "last_seen_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "83446d27a147fe14d3d1dab9fac77107db06c5ad14188ede5284003c02579825"
+}

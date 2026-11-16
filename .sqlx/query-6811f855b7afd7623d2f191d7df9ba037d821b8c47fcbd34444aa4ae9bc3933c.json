@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(SUM(bytes), 0)::bigint AS \"held!\"\n                     FROM managed_resources\n                    WHERE team_id = $1 AND owner_user_id IS NOT DISTINCT FROM $2\n                      AND owner_service_account_id IS NOT DISTINCT FROM $3\n                      AND kind = $4 AND state IN ('creating', 'active')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "held!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6811f855b7afd7623d2f191d7df9ba037d821b8c47fcbd34444aa4ae9bc3933c"
+}

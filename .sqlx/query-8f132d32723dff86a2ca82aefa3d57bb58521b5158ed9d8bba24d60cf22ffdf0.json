@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch from high_water_at) * 1000000)::bigint AS \"high!\",\n                      (extract(epoch from rollback_detected_at) * 1000000)::bigint AS detected\n               FROM license_clock",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "high!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "detected",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "8f132d32723dff86a2ca82aefa3d57bb58521b5158ed9d8bba24d60cf22ffdf0"
+}

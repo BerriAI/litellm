@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE managed_resources SET created_at = now() - interval '2 hours' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ddb4ad23e0d5057af56de110c8781e97488dd5816d2aa36d02e15fb7b6852822"
+}

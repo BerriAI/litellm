@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE plugin_consents SET data_categories = '{tools,content}' WHERE org_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e3cfc9204decd489cfd7522f839dbd96905f726901dec5f9e07bb552cebe6792"
+}

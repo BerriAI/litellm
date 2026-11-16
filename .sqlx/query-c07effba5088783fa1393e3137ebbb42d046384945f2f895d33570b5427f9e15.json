@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE teams SET default_tags = '{}', allowed_tags = ARRAY['a|b'] WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c07effba5088783fa1393e3137ebbb42d046384945f2f895d33570b5427f9e15"
+}

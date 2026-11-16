@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH ob AS (\n             INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata, dedup_key, payload_ref)\n             SELECT e.event_id, e.kind, e.org_id, e.team_id, e.metadata, e.dedup_key, e.payload_ref\n               FROM unnest($1::uuid[], $2::text[], $3::uuid[], $4::uuid[], $5::jsonb[], $6::text[], $10::uuid[])\n                    WITH ORDINALITY AS e(event_id, kind, org_id, team_id, metadata, dedup_key, payload_ref, ord)\n              ORDER BY e.ord\n             ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING\n             RETURNING kind),\n           pz AS (\n             INSERT INTO deployment_contract_pauses (deployment_id, operation_id, meters)\n             SELECT p.deployment_id, p.operation_id, p.meters\n               FROM unnest($7::uuid[], $8::uuid[], $9::jsonb[])\n                    AS p(deployment_id, operation_id, meters)\n              ORDER BY p.deployment_id\n             ON CONFLICT (deployment_id) DO NOTHING\n             RETURNING 1 AS one)\n           SELECT count(*) FILTER (WHERE kind IN ('usage', 'usage_failed')) AS \"usage!\" FROM ob",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "usage!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TextArray",
+        "UuidArray",
+        "UuidArray",
+        "JsonbArray",
+        "TextArray",
+        "UuidArray",
+        "UuidArray",
+        "JsonbArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f57d7902edbc2623b54fcd1068e3ab2b8ae38eae45d9c01ea72968b311572807"
+}

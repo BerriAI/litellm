@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM billing_operations\n                WHERE team_id = $1 AND state IN ('reserved','dispatched','async_pending','uncertain')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "765445c284a9b62a87b4829a536da9a7db0992b161087acf6f492f18ef643ecf"
+}

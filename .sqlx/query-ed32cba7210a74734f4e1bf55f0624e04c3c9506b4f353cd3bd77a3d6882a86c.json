@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch FROM min(event_at)) * 1000000)::bigint AS \"floor_us\"\n                 FROM billing_operations\n                WHERE state NOT IN ('settled', 'cancelled')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "floor_us",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ed32cba7210a74734f4e1bf55f0624e04c3c9506b4f353cd3bd77a3d6882a86c"
+}

@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM pg_stat_activity\n                    WHERE datname = current_database() AND wait_event_type = 'Lock'\n                      AND application_name = 'litellm-test-end-users'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "08f708ed406014b5e3be4187575cff0f2d88843a626ca8c9bd942946ece0f5f4"
+}

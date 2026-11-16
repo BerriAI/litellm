@@ -1,0 +1,72 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT i.id, i.user_id, i.provider_id, p.owner_org, i.subject, i.channel, i.linked_by,\n                      (extract(epoch from i.linked_at) * 1000000)::bigint AS \"linked_us!\",\n                      (extract(epoch from i.last_login_at) * 1000000)::bigint AS last_us\n                 FROM user_identities i JOIN identity_providers p ON p.id = i.provider_id\n                WHERE ($1::uuid IS NULL OR i.id = $1) AND ($2::uuid IS NULL OR i.user_id = $2)\n                  AND ($3::uuid IS NULL OR p.owner_org = $3)\n                ORDER BY i.linked_at, i.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "subject",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "channel",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "linked_by",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "linked_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "last_us",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "d112696e9eb243226d7052459f403d30c33767f7721d490cf2ddfce3660a1892"
+}

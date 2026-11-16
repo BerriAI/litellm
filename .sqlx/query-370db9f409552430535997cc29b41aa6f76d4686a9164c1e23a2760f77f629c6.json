@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_log (seq, event_day, event_id, kind, org_id, team_id, key_id, metadata)\n             SELECT s, current_date, gen_random_uuid(), 'ops', $3::uuid, $4::uuid, $5::uuid,\n                    jsonb_build_object('n', s)\n               FROM generate_series($1::bigint, $2::bigint) s",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "370db9f409552430535997cc29b41aa6f76d4686a9164c1e23a2760f77f629c6"
+}

@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT request_month::text AS \"month!\", final_state, settled_amount\n                 FROM billing_operation_tombstones WHERE operation_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "month!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "final_state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "settled_amount",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      true
+    ]
+  },
+  "hash": "450dba625116aff529bf5a91a35d3231f11fa6e6108685e66626eddc9240a0aa"
+}

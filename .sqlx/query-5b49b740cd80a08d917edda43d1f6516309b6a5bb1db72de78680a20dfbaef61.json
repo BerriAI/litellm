@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO price_override_versions (revision, content)\n               VALUES (1, '{\"gpt-4o\": {\"input_cost_per_token\": 0, \"output_cost_per_token\": 0}}')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "5b49b740cd80a08d917edda43d1f6516309b6a5bb1db72de78680a20dfbaef61"
+}

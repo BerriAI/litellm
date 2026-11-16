@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT false AS \"system!\" FROM organizations WHERE id = $1 AND deleted_at IS NULL\n                    FOR KEY SHARE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "system!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "34d05e798913f2df2451eeb90c951f0f10808e3c265c4b4a80ca8c3cc852bf55"
+}

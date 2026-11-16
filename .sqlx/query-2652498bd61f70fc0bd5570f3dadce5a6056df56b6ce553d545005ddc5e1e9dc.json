@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO users (id, email, status, home_org_id, managed_by_provider_id)\n                 VALUES ($1, $2, 'scim_deactivated', $3, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2652498bd61f70fc0bd5570f3dadce5a6056df56b6ce553d545005ddc5e1e9dc"
+}

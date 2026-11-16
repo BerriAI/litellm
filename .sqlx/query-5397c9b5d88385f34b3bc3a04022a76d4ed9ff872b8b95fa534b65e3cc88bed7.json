@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DO $$ BEGIN\n               EXECUTE format('ALTER DATABASE %I CONNECTION LIMIT -1', current_database());\n             END $$",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "5397c9b5d88385f34b3bc3a04022a76d4ed9ff872b8b95fa534b65e3cc88bed7"
+}

@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT state, settlement_basis, evidence FROM billing_operations ORDER BY created_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "settlement_basis",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "evidence",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "73fbe658f2c17b2383c3d6286480059385db0982a000b7c906185cd8a2d80eb6"
+}

@@ -1,0 +1,93 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH want AS (\n             SELECT u.ord, u.id, u.event_id, u.attempt_index, u.part_index, u.slot, u.role,\n                    u.attached_role, u.p_request, u.p_attempt, u.p_part, u.p_slot, u.charge_policy,\n                    u.origin, u.settlement_contract, u.resource_kind, u.resource_id, u.deployment_id,\n                    u.provider, u.catalog_version_id, u.overrides_revision, u.upper_bound,\n                    u.bound_units, u.captured_model\n               FROM unnest($2::uuid[], $3::uuid[], $4::int4[], $5::int8[], $6::int4[], $7::text[],\n                           $8::text[], $9::uuid[], $10::int4[], $11::int8[], $12::int4[],\n                           $13::text[], $14::text[], $15::text[], $16::text[], $17::uuid[],\n                           $18::uuid[], $19::text[], $20::uuid[], $21::int8[], $22::numeric[],\n                           $23::jsonb[], $36::text[])\n                    WITH ORDINALITY AS u(id, event_id, attempt_index, part_index, slot, role,\n                                         attached_role, p_request, p_attempt, p_part, p_slot,\n                                         charge_policy, origin, settlement_contract, resource_kind,\n                                         resource_id, deployment_id, provider, catalog_version_id,\n                                         overrides_revision, upper_bound, bound_units, captured_model,\n                                         ord)),\n           root AS (\n             SELECT period_anchor FROM billing_operations\n              WHERE request_id = $1 ORDER BY created_at, id LIMIT 1),\n           anchor AS (\n             SELECT CASE WHEN $24::bool THEN (SELECT period_anchor FROM root)\n                         ELSE transaction_timestamp() END AS at),\n           team_live AS (\n             SELECT t.id FROM teams t\n              WHERE t.id = $27 AND t.org_id = $26 AND t.deleted_at IS NULL\n                FOR KEY SHARE),\n           fenced AS (\n             SELECT 1 AS hit\n               FROM billing_operations_archive x\n               JOIN want w ON (x.attempt_index, x.part_index, x.slot)\n                            = (w.attempt_index, w.part_index, w.slot)\n              WHERE x.request_month = date_trunc('month',\n                        (timestamptz 'epoch' + $25::bigint * interval '1 millisecond')\n                        AT TIME ZONE 'UTC')::date\n                AND x.request_id = $1),\n           parents AS (\n             SELECT w.ord, COALESCE(pe.id, pw.id) AS parent_id,\n                    (w.p_request IS NOT NULL AND COALESCE(pe.id, pw.id) IS NULL) AS orphan\n               FROM want w\n               LEFT JOIN want pw\n                      ON w.p_request = $1\n                     AND (pw.attempt_index, pw.part_index, pw.slot)\n                         = (w.p_attempt, w.p_part, w.p_slot)\n               LEFT JOIN billing_operations pe\n                      ON (pe.request_id, pe.attempt_index, pe.part_index, pe.slot)\n                         = (w.p_request, w.p_attempt, w.p_part, w.p_slot)),\n           ins AS (\n             INSERT INTO billing_operations\n               (id, request_id, attempt_index, part_index, slot, role, attached_role,\n                parent_operation_id, charge_policy, origin, settlement_contract, state,\n                org_id, team_id, project_id, key_id, user_id, end_user_id, membership_id, tags,\n                tag_ids, resource_kind, resource_id, deployment_id, provider, catalog_version_id,\n                overrides_revision, upper_bound, bound_units, period_anchor, event_id, event_at,\n                lease_until, captured_model)\n             SELECT w.id, $1, w.attempt_index, w.part_index, w.slot, w.role, w.attached_role,\n                    p.parent_id, w.charge_policy, w.origin, w.settlement_contract, 'reserved',\n                    $26, $27, $28, $29, $30, $31, $32, $33, $34, w.resource_kind, w.resource_id,\n                    w.deployment_id, w.provider, w.catalog_version_id, w.overrides_revision,\n                    w.upper_bound, w.bound_units, anchor.at, w.event_id, transaction_timestamp(),\n                    clock_timestamp() + $35::bigint * interval '1 microsecond',\n                    w.captured_model\n               FROM want w JOIN parents p ON p.ord = w.ord CROSS JOIN anchor\n              WHERE anchor.at IS NOT NULL\n                AND EXISTS (SELECT 1 FROM team_live)\n                AND NOT EXISTS (SELECT 1 FROM fenced)\n                AND NOT EXISTS (SELECT 1 FROM parents WHERE orphan)\n              ORDER BY w.attempt_index, w.part_index, w.slot\n             ON CONFLICT (request_id, attempt_index, part_index, slot) DO NOTHING\n             RETURNING id, attempt_index, part_index, slot, event_at)\n           SELECT COALESCE(i.id, e.id) AS id, (i.id IS NOT NULL) AS \"inserted!\",\n                  (extract(epoch FROM COALESCE(i.event_at, e.event_at)) * 1000000)::bigint\n                    AS event_at_us,\n                  (SELECT count(*) FROM fenced) AS \"fenced!\",\n                  (SELECT count(*) FROM parents WHERE orphan) AS \"orphans!\",\n                  (SELECT count(*) FROM team_live) AS \"team_live!\",\n                  (extract(epoch FROM (SELECT at FROM anchor)) * 1000000)::bigint AS anchor_us\n             FROM want w\n             LEFT JOIN ins i ON (i.attempt_index, i.part_index, i.slot)\n                              = (w.attempt_index, w.part_index, w.slot)\n             LEFT JOIN billing_operations e\n                    ON e.request_id = $1\n                   AND (e.attempt_index, e.part_index, e.slot)\n                       = (w.attempt_index, w.part_index, w.slot)\n            ORDER BY w.ord",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "inserted!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "event_at_us",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "fenced!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "orphans!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "team_live!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "anchor_us",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "UuidArray",
+        "Int4Array",
+        "Int8Array",
+        "Int4Array",
+        "TextArray",
+        "TextArray",
+        "UuidArray",
+        "Int4Array",
+        "Int8Array",
+        "Int4Array",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "UuidArray",
+        "UuidArray",
+        "TextArray",
+        "UuidArray",
+        "Int8Array",
+        "NumericArray",
+        "JsonbArray",
+        "Bool",
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "TextArray",
+        "UuidArray",
+        "Int8",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "71bc254c425af54b45c1cbffb23d906e4b121163256ac7e8e89073dfe5a59f1a"
+}

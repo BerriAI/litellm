@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT coalesce(sum(settled), 0) AS \"settled!\", coalesce(sum(reserved), 0) AS \"reserved!\"\n           FROM budget_accounts WHERE scope_kind = 'key' AND resource_kind IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "settled!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 1,
+        "name": "reserved!",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "21104776fc0a9a7f098d250aef0e48b94a3b8b53cb03b02d921f52b88cd34c89"
+}

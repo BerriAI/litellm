@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT state AS \"state!\", count(*) AS \"count!\",\n                      (max(extract(epoch FROM (now() - event_at))))::float8 AS \"oldest_age_seconds\"\n                 FROM billing_operations\n                WHERE state NOT IN ('settled', 'cancelled')\n                GROUP BY state",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "count!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "oldest_age_seconds",
+        "type_info": "Float8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "7e25e5f5f9b2d8c0ec193fd44cb3d0cb88da2fc0ee142cb6fa70f08e68c8e3cd"
+}

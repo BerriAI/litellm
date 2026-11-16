@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT metadata->>'label' AS \"label!\",\n                      (extract(epoch FROM sequenced_at) * 1000000)::bigint AS \"at!\"\n                 FROM event_log",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "label!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "at!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "6af55243f11e408e0075e791667e67411516c50d7e4a6c8c3cbb9464b2692ae1"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM event_outbox WHERE kind = 'budget_alert' AND metadata->>'threshold' = 'pct85'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "e8ec05686164ad6d5e827876516ae709cc3256d89633ed428620edfef571c458"
+}

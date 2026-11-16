@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE license_clock SET high_water_at = transaction_timestamp() + interval '1 day'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "0cfac508dd02f54a906ec57908eedf830fe4c1e0b496aa6e705d9347a4d473db"
+}

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.logging_policy FROM api_keys k\n                   JOIN api_keys r ON r.id = k.lineage_root_id\n                  WHERE k.id = $1 AND k.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "logging_policy",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "b2aab6433a9c430293b7893fff904a4d74c43b29b6c359e148311df8cf7228ac"
+}

@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g.id, g.display_name, g.team_id,\n                  (extract(epoch from g.created_at) * 1000000)::bigint AS \"created_us!\",\n                  (extract(epoch from g.updated_at) * 1000000)::bigint AS \"updated_us!\",\n                  (SELECT min(e.external_id) FROM scim_external_ids e\n                    WHERE e.provider_id = $1 AND e.resource_type = 'Group'\n                      AND e.resource_id = g.id) AS \"external_id?\"\n             FROM scim_groups g\n            WHERE g.id = $2 AND g.provider_id = $1 AND g.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "display_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "external_id?",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "70c20159b8fc5cf8a8aa0a37abe012211da0a3594b3ac894df112df63b7a95c6"
+}

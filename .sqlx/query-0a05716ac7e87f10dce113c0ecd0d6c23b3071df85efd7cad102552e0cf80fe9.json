@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT metadata->>'threshold' AS \"threshold!\", count(*) AS \"n!\"\n             FROM event_outbox WHERE kind = 'budget_alert'\n            GROUP BY 1 ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "threshold!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "0a05716ac7e87f10dce113c0ecd0d6c23b3071df85efd7cad102552e0cf80fe9"
+}

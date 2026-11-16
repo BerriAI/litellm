@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys\n            SET state = $2, block_reasons = $3,\n                grace_until = COALESCE(timestamptz 'epoch' + $4::bigint * interval '1 microsecond',\n                                       grace_until),\n                version = version + 1, updated_at = now()\n          WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "76cde1538721069ed58adf77b75c57b79c87dcd2af3cfd42dc66cc00bd24a449"
+}

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch from first_seen_at) * 1000000)::bigint AS \"first!\",\n                      (extract(epoch from last_seen_at) * 1000000)::bigint AS \"last!\"\n               FROM discovered_models WHERE deployment_id = $1 AND model_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "first!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "last!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "54c5b2e7bac4dc9ee531fe62ee117b01e4cb71e70a247219d467b967fb76f540"
+}

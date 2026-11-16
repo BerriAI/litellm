@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT period_type, period_start::text AS \"period_start!\", reserved\n             FROM budget_accounts\n            WHERE scope_kind = $1 AND scope_id = $2\n              AND resource_kind IS NOT DISTINCT FROM $3 AND resource_id IS NOT DISTINCT FROM $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "period_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "period_start!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "reserved",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "3a5da4f799359af5aceed98aa51bc24fcd0aac19d600ae473d485bcceee4aa35"
+}

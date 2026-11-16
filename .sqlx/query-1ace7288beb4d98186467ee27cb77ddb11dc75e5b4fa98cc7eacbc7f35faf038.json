@@ -1,0 +1,143 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, name, driver, group_name, modes, params, credential_id, default_on, enforced, priority, weight, run_in_parallel, scan_raw_request, stream_policy, on_unreachable, on_error, timeout_ms, num_retries, owner_org, status, version FROM guardrail_configs WHERE (owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2) ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "driver",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "group_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "modes",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 5,
+        "name": "params",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 6,
+        "name": "credential_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 7,
+        "name": "default_on",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 8,
+        "name": "enforced",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 9,
+        "name": "priority",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 10,
+        "name": "weight",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 11,
+        "name": "run_in_parallel",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 12,
+        "name": "scan_raw_request",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 13,
+        "name": "stream_policy",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 14,
+        "name": "on_unreachable",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 15,
+        "name": "on_error",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 16,
+        "name": "timeout_ms",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 17,
+        "name": "num_retries",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 18,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 19,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 20,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "1ace7288beb4d98186467ee27cb77ddb11dc75e5b4fa98cc7eacbc7f35faf038"
+}

@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT kek_id FROM org_deks",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kek_id",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "767bb3561eaf9fcb75ae632c3279ffa9dfbe9d41139a580049c7e8f3705a5b4a"
+}

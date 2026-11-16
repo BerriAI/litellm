@@ -1,0 +1,58 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, hard_limit, soft_limit, policy_version, settled, reserved, adjustments\n           FROM budget_accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "hard_limit",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 2,
+        "name": "soft_limit",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 3,
+        "name": "policy_version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "settled",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 5,
+        "name": "reserved",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 6,
+        "name": "adjustments",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "96825e7f5c35b2797a268e791fe32906dcc8ee5c1edaf6c1fe5fb65e050e4b8e"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_servers (id, name, transport, url, auth, rpm, max_concurrent_requests)\n             VALUES ($1, 'e2e_tools', 'http', 'https://mcp.example.test/rpc',\n                     '{\"kind\":\"none\"}'::jsonb, $2, $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "940771654be0f8abb76c6d0514950293f1c322674d917b644ff325196e5d7be6"
+}

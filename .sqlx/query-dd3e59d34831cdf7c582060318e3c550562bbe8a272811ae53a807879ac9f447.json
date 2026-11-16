@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE scim_tokens SET revoked_at = now()\n              WHERE id = $1 AND provider_id = $2 AND revoked_at IS NULL\n          RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dd3e59d34831cdf7c582060318e3c550562bbe8a272811ae53a807879ac9f447"
+}

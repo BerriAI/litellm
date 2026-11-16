@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO memberships (id, user_id, org_id, team_id, role, granted_by_provider_id)\n             SELECT $1, $2, o.id, NULL::uuid, $4, $5 FROM organizations o\n              WHERE o.id = $3 AND o.deleted_at IS NULL\n             ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c5d3cb2e19d7ccfe03611911c805fd4ad18ec267d7a25a830aa387887cb6b379"
+}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE responses SET cancel_requested_at = now() - $2::bigint * interval '1 second' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3d693ef2ceb992f11c0c33955bdb9b5319bf63e59db41a91bbe8108b17422e36"
+}

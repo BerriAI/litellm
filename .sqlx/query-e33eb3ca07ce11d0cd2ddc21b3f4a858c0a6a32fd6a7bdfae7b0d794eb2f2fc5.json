@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE provider_spec_attestations SET breach_flagged_at = clock_timestamp()\n              WHERE spec_id = $1 AND spec_hash = $2 AND breach_flagged_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e33eb3ca07ce11d0cd2ddc21b3f4a858c0a6a32fd6a7bdfae7b0d794eb2f2fc5"
+}

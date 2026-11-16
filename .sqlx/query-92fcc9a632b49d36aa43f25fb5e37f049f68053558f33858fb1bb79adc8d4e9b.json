@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO user_identities (id, user_id, provider_id, subject, channel, linked_by, last_login_at)\n             VALUES ($1, $2, $3, $4, 'jwt', 'test', now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "92fcc9a632b49d36aa43f25fb5e37f049f68053558f33858fb1bb79adc8d4e9b"
+}

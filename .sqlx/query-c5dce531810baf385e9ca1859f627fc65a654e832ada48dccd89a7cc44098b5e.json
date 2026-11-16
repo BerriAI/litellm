@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO provider_spec_attestations (spec_id, spec_hash, attested_by, contract_evidence)\n             VALUES ($1, $2, $3, $4)\n             ON CONFLICT (spec_id, spec_hash) DO UPDATE\n               SET attested_by = EXCLUDED.attested_by,\n                   contract_evidence = EXCLUDED.contract_evidence,\n                   attested_at = now(),\n                   breach_flagged_at = NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bytea",
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c5dce531810baf385e9ca1859f627fc65a654e832ada48dccd89a7cc44098b5e"
+}

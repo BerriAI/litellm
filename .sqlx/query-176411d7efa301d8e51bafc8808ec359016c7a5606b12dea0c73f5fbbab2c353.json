@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT last_success_at IS NOT NULL AS \"done!\" FROM job_runs WHERE job_name = 'panicking_job'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "done!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "176411d7efa301d8e51bafc8808ec359016c7a5606b12dea0c73f5fbbab2c353"
+}

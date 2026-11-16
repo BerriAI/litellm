@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO response_events (response_id, seq, event_type, payload_enc) VALUES ($1, $2, 'response.output_text.delta', $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "24ef911a467299b38ddbc3c258602801acaee753b9858b28042f18d5290f5250"
+}

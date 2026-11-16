@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT deleted_at IS NULL AS \"live!\", scim_detached_at IS NOT NULL AS \"detached!\"\n                     FROM teams WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "live!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 1,
+        "name": "detached!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "f44429a94f28d2060ccc1fba1d50383da821aa206ef36492c5633eda0ff62c7e"
+}

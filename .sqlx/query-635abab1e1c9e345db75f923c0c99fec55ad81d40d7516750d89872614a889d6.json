@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO responses (id, team_id, owner_user_id, key_id, model_group_id, protocol, background, status, expires_at) VALUES ($1, $2, $3, $4, $5, 'responses', true, $6, now() + $7::int * interval '1 hour')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "635abab1e1c9e345db75f923c0c99fec55ad81d40d7516750d89872614a889d6"
+}

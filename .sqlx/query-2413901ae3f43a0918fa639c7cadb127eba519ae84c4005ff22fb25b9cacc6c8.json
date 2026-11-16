@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT i.id, i.org_id, i.team_id, i.email, i.role,\n                  (extract(epoch from i.expires_at) * 1000000)::bigint AS \"expires_us!\",\n                  (extract(epoch from i.accepted_at) * 1000000)::bigint AS \"accepted_us?\",\n                  (extract(epoch from i.revoked_at) * 1000000)::bigint AS \"revoked_us?\",\n                  i.created_by,\n                  (extract(epoch from i.created_at) * 1000000)::bigint AS \"created_us!\"\n             FROM invitations i\n            WHERE ($1::uuid IS NULL OR i.id = $1) AND ($2::uuid IS NULL OR i.org_id = $2)\n              AND ($3::bytea IS NULL OR i.token_sha256 = $3)\n            ORDER BY i.created_at DESC, i.id DESC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "email",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "expires_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "accepted_us?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "revoked_us?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "created_by",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "created_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      null,
+      null,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "2413901ae3f43a0918fa639c7cadb127eba519ae84c4005ff22fb25b9cacc6c8"
+}

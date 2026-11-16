@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH o AS (INSERT INTO organizations (id, name, is_system)\n                    VALUES ($1, 'platform-system', true))\n         INSERT INTO teams (id, org_id, name, is_system)\n         VALUES ($2, $1, 'platform-system', true)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "466f04aa6ba845dde6d33c55b87635e380ff2ba3773f332bdf3825fe82ec721e"
+}

@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(extract(epoch FROM (now() - min(lease_until))), 0)::float8\n                      AS \"lag!\"\n                 FROM billing_operations\n                WHERE state IN ('reserved', 'dispatched') AND lease_until < now()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "lag!",
+        "type_info": "Float8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ce75a9b5fee90923f0cef8c687b126a15d5bfd872e6dab93d0a1065b49199e86"
+}

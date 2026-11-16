@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE integration_cursors\n                SET cursor_seq = $2, state = $3, consecutive_failures = $4, breaker_state = $5,\n                    last_error = CASE WHEN $4 > 0 THEN 'destination_unavailable' END\n              WHERE integration_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fe710a073959a9ea7b689e94c89a3ea0be815a752cbdf8a5ca3e20508be09f6c"
+}

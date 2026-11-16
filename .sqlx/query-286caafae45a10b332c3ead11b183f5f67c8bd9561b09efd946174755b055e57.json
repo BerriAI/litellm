@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "CREATE TRIGGER p8_fail_delete BEFORE DELETE ON event_outbox\n               FOR EACH STATEMENT EXECUTE FUNCTION p8_fail_delete()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "286caafae45a10b332c3ead11b183f5f67c8bd9561b09efd946174755b055e57"
+}

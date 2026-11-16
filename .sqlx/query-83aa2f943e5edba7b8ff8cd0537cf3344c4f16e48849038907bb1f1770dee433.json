@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE scim_tokens SET last_used_at = now()\n                  WHERE id = $1 AND expires_at > now()\n                    AND (last_used_at IS NULL\n                         OR last_used_at < now() - $2::bigint * interval '1 second')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "83aa2f943e5edba7b8ff8cd0537cf3344c4f16e48849038907bb1f1770dee433"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE org_email_domains SET status = 'verified' WHERE domain = 'acme.test'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "da16fcecebec58a437b6cbebf41e8823faca047a1141a826790fb830186e58be"
+}
