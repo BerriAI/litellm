@@ -599,6 +599,54 @@ impl AssistantsRunsEndpoint {
     }
 }
 
+/// The tokens of a run that earlier phases already settled. A run that went through
+/// `requires_action` reports one usage for the whole run, so each phase settles only what
+/// the earlier ones did not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Tokens {
+    prompt: u64,
+    completion: u64,
+}
+
+const PRIOR_PROMPT: &str = "prior_prompt_tokens";
+const PRIOR_COMPLETION: &str = "prior_completion_tokens";
+
+impl Tokens {
+    fn carried(metadata: &Value) -> Tokens {
+        let read = |key: &str| metadata.get(key).and_then(Value::as_u64).unwrap_or(0);
+        Tokens {
+            prompt: read(PRIOR_PROMPT),
+            completion: read(PRIOR_COMPLETION),
+        }
+    }
+
+    /// What `total` adds to `self`, and whether it adds a non-negative amount of every kind. A
+    /// total below what was settled cannot be explained: it settles what is left of it, as
+    /// partial evidence.
+    fn rest_of(self, total: &assistants::RunUsage) -> (Tokens, bool) {
+        let prompt = total.prompt_tokens.checked_sub(self.prompt);
+        let completion = total.completion_tokens.checked_sub(self.completion);
+        (
+            Tokens {
+                prompt: prompt.unwrap_or(0),
+                completion: completion.unwrap_or(0),
+            },
+            prompt.is_some() && completion.is_some(),
+        )
+    }
+
+    /// The tokens settled once a phase that stopped with `live` is settled on top of `self`.
+    fn after(self, live: &assistants::Run) -> Tokens {
+        match live.usage.value() {
+            Some(total) if self.rest_of(total).1 => Tokens {
+                prompt: total.prompt_tokens,
+                completion: total.completion_tokens,
+            },
+            _ => self,
+        }
+    }
+}
+
 fn run_poll(run: assistants::Run) -> JobPoll<assistants::Run> {
     match run.stage() {
         RunStage::Active => JobPoll::Running(run),
@@ -686,19 +734,30 @@ impl JobEndpoint for AssistantsRunsEndpoint {
     ) -> BoxFuture<'a, Result<Finalized, UpstreamError>> {
         Box::pin(async move {
             let deployment = target.deployment.id;
-            let reported = status.usage.value().is_some();
-            let (usage, basis) = match (terminal, reported) {
-                (_, true) => {
+            let (usage, basis) = match (status.usage.value(), terminal) {
+                (Some(total), _) => {
                     let port = self.up.port(target.deployment, |f| f.assistants.as_ref())?;
                     let base = base_url(target.deployment)?;
                     let view = view_of(target.deployment, &base);
-                    let usage = port
+                    let mut usage = port
                         .finalize_run(&view, target.credentials, job, status)
                         .await?;
-                    (usage, SettlementBasis::Authoritative)
+                    let prior = Tokens::carried(target.metadata);
+                    let (settled, exact) = prior.rest_of(total);
+                    usage.input_uncached = settled.prompt;
+                    usage.output_text = settled.completion;
+                    let basis = if exact {
+                        SettlementBasis::Authoritative
+                    } else {
+                        SettlementBasis::PartialEvidence
+                    };
+                    (usage, basis)
                 }
-                (JobTerminal::Failed, false) => (Usage::default(), SettlementBasis::ProvenZero),
-                (_, false) => {
+                (None, JobTerminal::Failed) => (Usage::default(), SettlementBasis::ProvenZero),
+                (None, _) if status.stage() == RunStage::RequiresAction => {
+                    (Usage::default(), SettlementBasis::PartialEvidence)
+                }
+                (None, _) => {
                     return Err(unprovable("run ended without reported usage", deployment));
                 }
             };
@@ -1022,6 +1081,16 @@ impl AssistantsRunsService {
             .map_err(|_| AppError::NotFound)?
             .clone();
         let version = current_price_version(&snapshot)?;
+        let stopped = read_back(
+            &self.jobs,
+            &*self.endpoint,
+            JobKind::AssistantsRun,
+            run_raw,
+            principal,
+        )
+        .await
+        .ok_or(AppError::ResourceNotReady)?;
+        let settled = Tokens::carried(&open.metadata).after(&stopped);
         let max_completion = open
             .metadata
             .get("max_completion_tokens")
@@ -1041,6 +1110,8 @@ impl AssistantsRunsService {
             "part": part,
             "max_completion_tokens": max_completion,
             "continues": run_raw,
+            PRIOR_PROMPT: settled.prompt,
+            PRIOR_COMPLETION: settled.completion,
         });
         let admission = JobAdmission {
             part_index: u32::from(part),
