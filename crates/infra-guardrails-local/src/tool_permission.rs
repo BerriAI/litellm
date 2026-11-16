@@ -23,7 +23,7 @@ use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::Value;
 
-use litellm_infra_guardrails_core::config::{invalid, parse};
+use litellm_infra_guardrails_core::config::{LOCAL_MAX_INPUT_CHARS, invalid, parse};
 
 const CATEGORY: &str = "tool_permission";
 const MAX_RULES: usize = 256;
@@ -205,6 +205,10 @@ impl GuardrailDriver for ToolPermissionDriver {
             modify: true,
             ..Capabilities::default()
         }
+    }
+
+    fn default_max_input_chars(&self) -> Option<usize> {
+        Some(LOCAL_MAX_INPUT_CHARS)
     }
 
     fn check<'a>(

@@ -184,6 +184,13 @@ pub trait GuardrailDriver: Send + Sync {
 
     fn capabilities(&self) -> Capabilities;
 
+    /// The most characters of input the driver judges in bounded time when the instance sets no
+    /// `max_input_chars`; a larger input follows the instance's `on_oversize` (fail closed by
+    /// default). `None` leaves the input unbounded.
+    fn default_max_input_chars(&self) -> Option<usize> {
+        None
+    }
+
     /// `None` for a driver that costs nothing.
     fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
         None

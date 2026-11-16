@@ -15,7 +15,7 @@ use litellm_ports::guardrail::{
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
 
-use litellm_infra_guardrails_core::config::{invalid, parse};
+use litellm_infra_guardrails_core::config::{LOCAL_MAX_INPUT_CHARS, invalid, parse};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +81,10 @@ impl GuardrailDriver for SensitiveDataRoutingDriver {
             route: true,
             ..Capabilities::default()
         }
+    }
+
+    fn default_max_input_chars(&self) -> Option<usize> {
+        Some(LOCAL_MAX_INPUT_CHARS)
     }
 
     fn check<'a>(
