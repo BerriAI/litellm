@@ -209,7 +209,7 @@ fn idp_of(method: &AuthMethod) -> Option<litellm_domain::ids::IdentityProviderId
         | AuthMethod::Introspection { provider }
         | AuthMethod::Webhook { provider }
         | AuthMethod::TrustedHeader { provider } => Some(*provider),
-        AuthMethod::VirtualKey | AuthMethod::GatewayOAuth { .. } => None,
+        AuthMethod::VirtualKey | AuthMethod::GatewayOAuth { .. } | AuthMethod::System => None,
     }
 }
 

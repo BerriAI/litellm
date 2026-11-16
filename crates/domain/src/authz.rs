@@ -104,6 +104,10 @@ pub enum AuthMethod {
     GatewayOAuth {
         grant: OAuthGrantId,
     },
+    /// The gateway acting for itself (§8.23: a classifier, an embedding, a maintenance call). It
+    /// is built only by gateway code and is never read from a credential, a header, a token or the
+    /// configuration; the external authentication paths refuse a selection that names it.
+    System,
 }
 
 /// `grants` are the owner user's current roles, or the roles bound to a ServiceAccount at creation.
