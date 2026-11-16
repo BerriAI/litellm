@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT coalesce(sum(requests), 0)::bigint AS \"n!\" FROM spend_rollups WHERE scope_type = 'team'",
+  "query": "SELECT coalesce(sum(requests), 0)::bigint AS \"n!\" FROM spend_rollups WHERE scope_type = 'team' AND period_type = 'month'",
   "describe": {
     "columns": [
       {
@@ -16,5 +16,5 @@
       null
     ]
   },
-  "hash": "7ca3b7b8dd5dfed65811a2c666b0fc07a2ec8b8fe0da2d7160f6dcb5c000ae81"
+  "hash": "aaf784bc7c0d360909b8c83406aec94efe37be333711b32f52ed9becb5d3effd"
 }
