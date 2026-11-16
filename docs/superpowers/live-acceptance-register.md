@@ -803,3 +803,14 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | friendliai chat | `LITELLM_TEST_FRIENDLIAI_API_KEY` | 路径 `/serverless/v1/chat/completions`，回传 `reasoning_content` 是否被接受，`tools` 与 `response_format` 同时出现时的 422，页面只列 200 与 422，其它状态码，`reasoning_effort` 取值，是否需要 `X-Friendli-Team` |
 | heroku chat | 一个带 Managed Inference 的 Heroku 应用（`INFERENCE_URL`、`INFERENCE_KEY`） | `content` 为列表（含 `image_url`）时是否被接受，页面写默认 `tool_choice` 为 `required`，`temperature` 超过 1.0 的状态，流式用量与错误码，`reasoning` 对象（响应）的形状，`allow_ignored_params` 未声明 |
 | modelscope chat | `LITELLM_TEST_MODELSCOPE_API_KEY` | 页面无正文，参数表来自参考实现，视觉模型的 `image_url` 列表，打平文本列表是否需要分隔符（实现无分隔符拼接，与参考实现一致），流式用量，限流状态 |
+
+## 57. P5 Task 30 批 2 登记（D1 的 nadir、oobabooga、sambanova、deepinfra，E-P5T30-5 至 E-P5T30-8）
+
+下列事实取自 2026-11-16 读到的厂商页（doc，未录制）与改写前网关的配置。缺凭证时 skip，验收行保持"实现中"。用户裁定：未实测的线格式事实登记待验，不编造计费数字，未知形状失败关闭。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| nadir chat | `LITELLM_TEST_NADIR_API_KEY` | 没有可读的厂商页，基址与参数表来自参考实现，`nadir_metadata.cost` 字段的真实形状（实现不读它），流式用量，错误状态 |
+| oobabooga chat | 自建 text-generation-webui 服务 | 以 `--api-key` 启动时 Bearer 与参考实现的 `Token` 哪个被接受，响应是否带 `usage`（页面没写，缺失按估算），`top_k` 之外还有哪些参数被接受，流式用量。私网部署在 `LOCAL_SPECS` 裁定之前不可用 |
+| sambanova chat | `LITELLM_TEST_SAMBANOVA_API_KEY` | 基址与鉴权头页面没写，`n` 大于 1 与工具同用的 400，没有工具能力的模型收到 `tools` 的应答，多模态模型的图片列表是否被接受，`top_k` 范围，`stream_options`，`logit_bias` 对不支持模型的应答 |
+| deepinfra chat | `LITELLM_TEST_DEEPINFRA_API_KEY` | tool 消息内容为字符串是否确实必须，`tool_choice` 其它取值是否被接受，`mistralai/Mistral-7B-Instruct-v0.1` 的 `temperature = 0` 是否仍被拒绝，`engine_overloaded` 与 flex 的 429 是否确实不计费，`stream_options`，`reasoning_effort` 对非推理模型的应答 |
