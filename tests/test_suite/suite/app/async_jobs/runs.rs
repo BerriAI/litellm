@@ -1381,7 +1381,7 @@ async fn a_continued_run_settles_only_what_earlier_phases_did_not() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn a_total_below_what_earlier_phases_settled_settles_the_rest_as_partial_evidence() {
+async fn a_total_below_what_earlier_phases_settled_stays_unsettled() {
     bounded(async {
         let r = runs_world("run_negative_difference", hard("100"), None).await;
         let owner = r.w.owner().await;
@@ -1407,10 +1407,13 @@ async fn a_total_below_what_earlier_phases_settled_settles_the_rest_as_partial_e
         let second = r.row(&next.id).await;
         locked(&r.stub.run_polls).push_back(run("completed", Some((900, 700))));
         r.drive(&next.id).await;
-        assert_eq!(r.billed_tokens(second.operation).await, (0, 200));
-        assert_eq!(
-            r.basis_of(second.operation).await.as_deref(),
-            Some("partial_evidence")
+        let after = r.row(&next.id).await;
+        assert_ne!(after.state, AsyncJobState::Finished);
+        assert_eq!(r.spend_events(second.operation).await, 0);
+        assert_eq!(r.w.settled_amount(second.operation).await, None);
+        assert!(
+            r.reserved(&next.id).await > Decimal::ZERO,
+            "the reservation is kept"
         );
         r.w.close().await;
     })
@@ -1419,7 +1422,7 @@ async fn a_total_below_what_earlier_phases_settled_settles_the_rest_as_partial_e
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn requires_action_without_usage_is_partial_evidence_and_the_next_phase_pays_the_total() {
+async fn requires_action_without_usage_stays_unsettled_and_cannot_be_continued() {
     bounded(async {
         let r = runs_world("run_no_usage_at_stop", hard("100"), None).await;
         let owner = r.w.owner().await;
@@ -1438,28 +1441,19 @@ async fn requires_action_without_usage_is_partial_evidence_and_the_next_phase_pa
         locked(&r.stub.run_polls).push_back(run("requires_action", None));
         r.drive(&made.id).await;
         let stopped = r.row(&made.id).await;
-        assert_eq!(stopped.state, AsyncJobState::Finished);
-        assert_eq!(stopped.provider_status.as_deref(), Some("requires_action"));
-        assert_eq!(
-            r.basis_of(first.operation).await.as_deref(),
-            Some("partial_evidence")
+        assert_ne!(stopped.state, AsyncJobState::Finished);
+        assert_eq!(r.spend_events(first.operation).await, 0);
+        assert_eq!(r.w.settled_amount(first.operation).await, None);
+        assert!(
+            r.reserved(&made.id).await > Decimal::ZERO,
+            "the reservation is kept"
         );
-        assert_eq!(r.billed_tokens(first.operation).await, (0, 0));
-
-        locked(&r.stub.run_polls).push_back(run("requires_action", None));
-        let next = r
+        let early = r
             .assistants
             .submit_tool_outputs(&owner, rid(), thread.as_str(), &made.id, outputs())
             .await
-            .unwrap();
-        let second = r.row(&next.id).await;
-        locked(&r.stub.run_polls).push_back(run("completed", Some((300, 100))));
-        r.drive(&next.id).await;
-        assert_eq!(r.billed_tokens(second.operation).await, (300, 100));
-        assert_eq!(
-            r.basis_of(second.operation).await.as_deref(),
-            Some("authoritative")
-        );
+            .unwrap_err();
+        assert!(matches!(early, AppError::ResourceNotReady), "{early:?}");
         r.w.close().await;
     })
     .await;

@@ -620,25 +620,19 @@ impl Tokens {
         }
     }
 
-    /// What `total` adds to `self`, and whether it adds a non-negative amount of every kind. A
-    /// total below what was settled cannot be explained: it settles what is left of it, as
-    /// partial evidence.
-    fn rest_of(self, total: &assistants::RunUsage) -> (Tokens, bool) {
-        let prompt = total.prompt_tokens.checked_sub(self.prompt);
-        let completion = total.completion_tokens.checked_sub(self.completion);
-        (
-            Tokens {
-                prompt: prompt.unwrap_or(0),
-                completion: completion.unwrap_or(0),
-            },
-            prompt.is_some() && completion.is_some(),
-        )
+    /// What `total` adds to `self`; `None` for a total below what was settled, which nothing
+    /// explains and which therefore settles nothing.
+    fn rest_of(self, total: &assistants::RunUsage) -> Option<Tokens> {
+        Some(Tokens {
+            prompt: total.prompt_tokens.checked_sub(self.prompt)?,
+            completion: total.completion_tokens.checked_sub(self.completion)?,
+        })
     }
 
     /// The tokens settled once a phase that stopped with `live` is settled on top of `self`.
     fn after(self, live: &assistants::Run) -> Tokens {
         match live.usage.value() {
-            Some(total) if self.rest_of(total).1 => Tokens {
+            Some(total) if self.rest_of(total).is_some() => Tokens {
                 prompt: total.prompt_tokens,
                 completion: total.completion_tokens,
             },
@@ -736,27 +730,23 @@ impl JobEndpoint for AssistantsRunsEndpoint {
             let deployment = target.deployment.id;
             let (usage, basis) = match (status.usage.value(), terminal) {
                 (Some(total), _) => {
+                    let Some(settled) = Tokens::carried(target.metadata).rest_of(total) else {
+                        return Err(unprovable(
+                            "run usage is below what earlier phases settled",
+                            deployment,
+                        ));
+                    };
                     let port = self.up.port(target.deployment, |f| f.assistants.as_ref())?;
                     let base = base_url(target.deployment)?;
                     let view = view_of(target.deployment, &base);
                     let mut usage = port
                         .finalize_run(&view, target.credentials, job, status)
                         .await?;
-                    let prior = Tokens::carried(target.metadata);
-                    let (settled, exact) = prior.rest_of(total);
                     usage.input_uncached = settled.prompt;
                     usage.output_text = settled.completion;
-                    let basis = if exact {
-                        SettlementBasis::Authoritative
-                    } else {
-                        SettlementBasis::PartialEvidence
-                    };
-                    (usage, basis)
+                    (usage, SettlementBasis::Authoritative)
                 }
                 (None, JobTerminal::Failed) => (Usage::default(), SettlementBasis::ProvenZero),
-                (None, _) if status.stage() == RunStage::RequiresAction => {
-                    (Usage::default(), SettlementBasis::PartialEvidence)
-                }
                 (None, _) => {
                     return Err(unprovable("run ended without reported usage", deployment));
                 }
