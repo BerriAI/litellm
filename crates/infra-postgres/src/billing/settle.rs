@@ -121,6 +121,7 @@ struct OpRow {
     event_at_us: i64,
     session_id: Option<String>,
     captured_model: Option<String>,
+    event_controls: Option<Value>,
     /// `lease_until < clock_timestamp()` under the lock (false without a lease).
     lease_expired: bool,
 }
@@ -949,6 +950,7 @@ async fn lock_operations(
                   o.event_id, (extract(epoch FROM o.event_at) * 1000000)::bigint AS "event_at_us!",
                   o.session_id,
                   o.captured_model,
+                  o.event_controls,
                   COALESCE(o.lease_until < clock_timestamp(), false) AS "lease_expired!"
              FROM billing_operations o
              LEFT JOIN billing_operations p ON p.id = o.parent_operation_id
@@ -1440,7 +1442,7 @@ fn usage_event(a: &Applied, s: &Settlement) -> Result<UsageEvent, DbError> {
         timeline: s.meta.timeline,
         error: s.meta.error,
         adjusts_event_id: None,
-        controls: (s.meta.controls != EventControls::default()).then(|| s.meta.controls.clone()),
+        controls: EventControls::from_stored(r.event_controls.clone()),
     })
 }
 
@@ -1633,7 +1635,7 @@ async fn write_transitions(
                        o.org_id, o.team_id, o.project_id, o.key_id, o.user_id, o.end_user_id,
                        o.tags, o.resource_kind, o.resource_id, o.deployment_id, o.provider,
                        o.charge_policy, o.settlement_basis, o.catalog_version_id,
-                       o.overrides_revision, o.settled_amount, o.evidence),
+                       o.overrides_revision, o.settled_amount, o.evidence, o.event_controls),
            ev AS (
              INSERT INTO spend_events
                (event_at, event_id, operation_id, request_id, attempt_index, part_index, slot,
@@ -1642,7 +1644,8 @@ async fn write_transitions(
                 resource_id, deployment_id, provider, charge_policy, settlement_basis, status,
                 catalog_version_id, overrides_revision, cost, price_missing, detail,
                 cost_breakdown, evidence, requested_group_id, served_group_id, cache_hit,
-                mock, controls_used, credential_source, routing_decision, free_units)
+                mock, controls_used, credential_source, routing_decision, free_units,
+                event_controls)
              SELECT u.event_at, u.event_id, u.id, u.request_id, u.attempt_index, u.part_index,
                     u.slot, u.role, u.attached_role, u.origin, u.parent_operation_id,
                     e.parent_request_id, u.org_id, u.team_id, u.project_id, u.key_id, u.user_id,
@@ -1651,7 +1654,7 @@ async fn write_transitions(
                     u.catalog_version_id, u.overrides_revision, u.settled_amount,
                     e.price_missing, e.detail, e.cost_breakdown, u.evidence, e.requested_group,
                     e.served_group, e.cache_hit, e.mock, e.controls_used,
-                    e.credential_source, e.routing_decision, e.free_units
+                    e.credential_source, e.routing_decision, e.free_units, u.event_controls
                FROM upd u
                JOIN unnest($14::uuid[], $15::uuid[], $16::bool[], $17::jsonb[], $18::jsonb[],
                            $19::text[], $48::uuid[], $49::uuid[], $50::bool[], $51::bool[], $52::jsonb[],
@@ -2225,6 +2228,7 @@ async fn create_accrual(
             event_at_us,
             session_id: None,
             captured_model: None,
+            event_controls: None,
             lease_expired: false,
         })));
     }

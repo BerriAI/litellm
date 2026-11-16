@@ -18,18 +18,18 @@ use litellm_domain::billing::{BillingEvent, SettlementBasis, SettlementContract}
 use litellm_domain::cost::apply::{CostBreakdown, PricingContext, apply};
 use litellm_domain::cost::price::{Adjustments, Prices};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::{DeploymentId, EventId, InstanceId, OperationId};
+use litellm_domain::ids::{DeploymentId, EventId, InstanceId, IntegrationId, OperationId};
 use litellm_domain::limits::ScopeKind;
 use litellm_domain::money::Money;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_domain::usage::event::{ErrorClass, Timeline, TraceRef, UsageEvent};
+use litellm_domain::usage::event::{ErrorClass, EventControls, Timeline, TraceRef, UsageEvent};
 use litellm_infra_postgres::ids::{from_uuid, to_uuid, ts_from_micros};
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_ports::billing::{
-    ADJUSTMENT_OUTBOX_BATCH, AdjustmentItem, BillingRepo, EventMeta, ExpireOutcome, Lease,
-    PricingError, PricingRepo, SettleItem, SettleOutcome, SettlementBatch,
+    ADJUSTMENT_OUTBOX_BATCH, AdjustmentItem, AdmitEffect, BillingRepo, EventMeta, ExpireOutcome,
+    Lease, PricingError, PricingRepo, SettleItem, SettleOutcome, SettlementBatch,
 };
 use litellm_ports::jobs::{JobName, LeaderEpoch, LeaderLease};
 use rust_decimal::Decimal;
@@ -907,4 +907,137 @@ fn unrelated_item() -> AdjustmentItem {
             },
         },
     }
+}
+
+fn asked() -> EventControls {
+    EventControls {
+        no_log: true,
+        disabled: BTreeSet::from([IntegrationId::new(Ulid::from_parts(5, 5))]),
+        mask_input: true,
+        mask_output: false,
+    }
+}
+
+/// One operation admitted with the controls the request asked for (none when `controls` is
+/// `None`), dispatched, and its lease.
+async fn dispatched_with(l: &Ledger, controls: Option<EventControls>) -> (OperationId, Lease) {
+    let deployment = l.deployment().await;
+    let mut batch = l.batch(vec![l.budget(ScopeKind::Team, monthly("100"))], "0.25");
+    batch.ops[0].deployment = Some(deployment);
+    batch.ops[0].contract = SettlementContract::PriceContract;
+    if let Some(controls) = controls {
+        batch
+            .effects
+            .push(AdmitEffect::StoreEventControls { controls });
+    }
+    let op = l.repo.admit(batch).await.unwrap().ops[0].id;
+    let lease = l
+        .repo
+        .dispatch(&[op], InstanceId::new(Ulid::new()))
+        .await
+        .unwrap()
+        .lease;
+    (op, lease)
+}
+
+async fn controls_of(l: &Ledger, op: OperationId) -> Option<EventControls> {
+    let (_, metadata) = event_of(l, op).await;
+    let event: UsageEvent = serde_json::from_value(metadata).unwrap();
+    event.controls
+}
+
+#[tokio::test]
+async fn a_recovered_operation_keeps_what_the_request_asked_of_the_destinations() {
+    bounded(async {
+        let l = Ledger::open("p8_events_controls_recovered", 2).await;
+        let (op, lease) = dispatched_with(&l, Some(asked())).await;
+        recover(&l, op, lease).await;
+        assert_eq!(controls_of(&l, op).await, Some(asked()));
+        let spend = sqlx::query_scalar!(
+            r#"SELECT event_controls AS "controls?" FROM spend_events WHERE operation_id = $1"#,
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(spend, Some(serde_json::to_value(asked()).unwrap()));
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_request_that_asked_nothing_leaves_no_controls_behind() {
+    bounded(async {
+        let l = Ledger::open("p8_events_controls_none", 2).await;
+        let (op, lease) = dispatched_with(&l, None).await;
+        recover(&l, op, lease).await;
+        assert_eq!(controls_of(&l, op).await, None);
+        let stored = sqlx::query_scalar!(
+            r#"SELECT event_controls AS "controls?" FROM billing_operations WHERE id = $1"#,
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, None);
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stored_controls_that_cannot_be_read_mean_do_not_log() {
+    bounded(async {
+        let l = Ledger::open("p8_events_controls_unreadable", 2).await;
+        let (op, lease) = dispatched_with(&l, Some(asked())).await;
+        sqlx::query!(
+            "UPDATE billing_operations SET event_controls = '{\"no_log\": \"yes\"}'::jsonb
+              WHERE id = $1",
+            to_uuid(op.ulid())
+        )
+        .execute(&l.pool)
+        .await
+        .unwrap();
+        recover(&l, op, lease).await;
+        assert_eq!(
+            controls_of(&l, op).await,
+            Some(EventControls {
+                no_log: true,
+                ..EventControls::default()
+            }),
+            "an unreadable record can only tighten"
+        );
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_adjustment_event_carries_the_controls_of_the_event_it_adjusts() {
+    bounded(async {
+        let l = Ledger::open("p8_events_controls_adjustment", 2).await;
+        let (op, lease) = dispatched_with(&l, Some(asked())).await;
+        recover(&l, op, lease).await;
+        let leader = publish_and_elect(&l, 1).await;
+        let repo = PgPricingRepo::new(&l.pools);
+        let adjustment = item(&l, op, "0.0024", 1).await;
+        repo.apply_adjustments(&leader, 1, vec![adjustment.clone()])
+            .await
+            .unwrap();
+        let rows = outbox(&l).await;
+        let event: UsageEvent = serde_json::from_value(rows[1].2.clone()).unwrap();
+        assert_eq!(event.adjusts_event_id, Some(adjustment.adjusts));
+        assert_eq!(event.controls, Some(asked()));
+        let stored = sqlx::query_scalar!(
+            r#"SELECT event_controls AS "controls?" FROM spend_events
+                WHERE kind = 'spend_adjustment'"#
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, Some(serde_json::to_value(asked()).unwrap()));
+        l.close().await;
+    })
+    .await;
 }

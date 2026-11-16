@@ -10,7 +10,8 @@ use crate::billing::{
 };
 use crate::cost::version::PriceVersion;
 use crate::ids::{
-    ApiKeyId, EndUserId, EventId, IntegrationId, OperationId, OrgId, ProjectId, RequestId, TeamId, UserId,
+    ApiKeyId, EndUserId, EventId, IntegrationId, OperationId, OrgId, ProjectId, RequestId, TeamId,
+    UserId,
 };
 use crate::money::Money;
 use crate::resource::ResourceRef;
@@ -88,6 +89,17 @@ pub struct EventControls {
 }
 
 impl EventControls {
+    /// What an operation row stores (`None` when the request asked nothing). A stored value that
+    /// cannot be read is treated as a request not to log: it can only ever tighten.
+    pub fn from_stored(stored: Option<serde_json::Value>) -> Option<EventControls> {
+        stored.map(|value| {
+            serde_json::from_value(value).unwrap_or_else(|_| EventControls {
+                no_log: true,
+                ..EventControls::default()
+            })
+        })
+    }
+
     /// Whether the request leaves the destination `id` out.
     pub fn disables(&self, id: IntegrationId) -> bool {
         self.no_log || self.disabled.contains(&id)

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE billing_operations SET event_controls = '{\"no_log\": \"yes\"}'::jsonb\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1c07c12fafa891000f45d7a5b0a53e6f9c20a2233ee45bed4fb32d8102551a9b"
+}

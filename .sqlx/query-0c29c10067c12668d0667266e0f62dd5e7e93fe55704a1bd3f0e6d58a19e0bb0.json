@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT o.id, o.state, o.settlement_contract, o.lease_generation, o.settled_amount,\n                  o.request_id, o.attempt_index, o.part_index, o.slot, o.role, o.attached_role,\n                  o.origin, o.charge_policy, o.parent_operation_id,\n                  p.request_id AS \"parent_request_id?\", o.org_id, o.team_id, o.project_id,\n                  o.key_id, o.user_id, o.end_user_id, o.membership_id, o.tags, o.tag_ids,\n                  o.resource_kind, o.resource_id, o.deployment_id, o.provider,\n                  o.catalog_version_id, o.overrides_revision, o.upper_bound, o.bound_units,\n                  o.event_id, (extract(epoch FROM o.event_at) * 1000000)::bigint AS \"event_at_us!\",\n                  o.session_id,\n                  o.captured_model,\n                  COALESCE(o.lease_until < clock_timestamp(), false) AS \"lease_expired!\"\n             FROM billing_operations o\n             LEFT JOIN billing_operations p ON p.id = o.parent_operation_id\n            WHERE o.id = ANY($1)\n            ORDER BY o.id\n              FOR UPDATE OF o",
+  "query": "SELECT o.id, o.state, o.settlement_contract, o.lease_generation, o.settled_amount,\n                  o.request_id, o.attempt_index, o.part_index, o.slot, o.role, o.attached_role,\n                  o.origin, o.charge_policy, o.parent_operation_id,\n                  p.request_id AS \"parent_request_id?\", o.org_id, o.team_id, o.project_id,\n                  o.key_id, o.user_id, o.end_user_id, o.membership_id, o.tags, o.tag_ids,\n                  o.resource_kind, o.resource_id, o.deployment_id, o.provider,\n                  o.catalog_version_id, o.overrides_revision, o.upper_bound, o.bound_units,\n                  o.event_id, (extract(epoch FROM o.event_at) * 1000000)::bigint AS \"event_at_us!\",\n                  o.session_id,\n                  o.captured_model,\n                  o.event_controls,\n                  COALESCE(o.lease_until < clock_timestamp(), false) AS \"lease_expired!\"\n             FROM billing_operations o\n             LEFT JOIN billing_operations p ON p.id = o.parent_operation_id\n            WHERE o.id = ANY($1)\n            ORDER BY o.id\n              FOR UPDATE OF o",
   "describe": {
     "columns": [
       {
@@ -185,6 +185,11 @@
       },
       {
         "ordinal": 36,
+        "name": "event_controls",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 37,
         "name": "lease_expired!",
         "type_info": "Bool"
       }
@@ -231,8 +236,9 @@
       null,
       true,
       true,
+      true,
       null
     ]
   },
-  "hash": "3d4cf682cf12b7077dfaeb9586a0a6c723b61d76be91cdf3a097c18ee4301bb4"
+  "hash": "0c29c10067c12668d0667266e0f62dd5e7e93fe55704a1bd3f0e6d58a19e0bb0"
 }

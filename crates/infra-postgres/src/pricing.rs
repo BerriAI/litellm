@@ -16,7 +16,7 @@ use litellm_domain::ids::{
 use litellm_domain::money::Money;
 use litellm_domain::resource::{ResourceKind, ResourceRef};
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
+use litellm_domain::usage::event::{EventControls, UsageEvent, UsageEventStatus};
 use litellm_ports::billing::{
     ADJUSTMENT_OUTBOX_BATCH, AdjustmentItem, AppliedAdjustments, BackfillCandidate, EventCursor,
     LatestOverrides, PricingError, PricingRepo,
@@ -265,6 +265,7 @@ struct SourceRow {
     end_user_id: Option<Uuid>,
     tag_ids: Vec<Uuid>,
     session_id: Option<String>,
+    event_controls: Option<Value>,
 }
 
 fn unreadable(column: &'static str, value: &str) -> PricingError {
@@ -363,7 +364,7 @@ fn source_of(r: SourceRow) -> Result<(Uuid, Source), PricingError> {
         timeline: None,
         error: None,
         adjusts_event_id: None,
-        controls: None,
+        controls: EventControls::from_stored(r.event_controls.clone()),
     };
     Ok((
         r.event_id,
@@ -451,7 +452,7 @@ async fn sources(
                   s.cost, s.price_missing, s.detail,
                   (extract(epoch FROM s.event_at) * 1000000)::bigint AS "event_at_us!",
                   o.team_id, o.org_id, o.key_id, o.project_id, o.membership_id, o.end_user_id,
-                  o.tag_ids, o.session_id
+                  o.tag_ids, o.session_id, s.event_controls
              FROM unnest($1::bigint[], $2::uuid[]) AS k(event_at_us, event_id)
              JOIN spend_events s
                ON s.event_at = timestamptz 'epoch' + k.event_at_us * interval '1 microsecond'
@@ -589,7 +590,7 @@ async fn write(
                 catalog_version_id, overrides_revision, cost, price_missing, detail,
                 cost_breakdown, evidence, credential_source, controls_used, kind,
                 adjusts_event_id, requested_group_id, served_group_id, cache_hit, mock,
-                routing_decision)
+                routing_decision, event_controls)
              SELECT s.event_at, d.event_id, s.operation_id, s.request_id, s.attempt_index,
                     s.part_index, s.slot, s.role, s.attached_role, s.origin,
                     s.parent_operation_id, s.parent_request_id, s.org_id, s.team_id,
@@ -598,7 +599,7 @@ async fn write(
                     s.settlement_basis, s.status, s.catalog_version_id, $3::bigint, d.amount,
                     d.price_missing, s.detail, d.breakdown, NULL::jsonb, s.credential_source,
                     s.controls_used, 'spend_adjustment', s.event_id, s.requested_group_id,
-                    s.served_group_id, false, false, s.routing_decision
+                    s.served_group_id, false, false, s.routing_decision, s.event_controls
                FROM unnest($4::bigint[], $5::uuid[], $6::uuid[], $7::numeric[], $8::jsonb[],
                            $9::bool[])
                     AS d(event_at_us, adjusts, event_id, amount, breakdown, price_missing)
@@ -693,7 +694,6 @@ async fn write_outbox(
                 overrides,
             },
             adjusts_event_id: Some(item.adjusts),
-            controls: None,
             ..source.event.clone()
         };
         event_ids.push(to_uuid(item.event_id.ulid()));
