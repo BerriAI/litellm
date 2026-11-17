@@ -103,6 +103,7 @@ fn batch_ids() -> impl Iterator<Item = &'static str> {
         .chain(C6)
         .chain(D1)
         .chain(D2.into_iter().filter(|id| *id != "ragflow"))
+        .chain(D3)
 }
 
 fn chat_path(id: &str) -> String {
@@ -1388,6 +1389,7 @@ fn only_the_builtin_local_specs_may_reach_a_private_network() {
         .into_iter()
         .chain(D1)
         .chain(D2)
+        .chain(D3)
         .filter(|id| !LOCAL.contains(id))
     {
         let spec = ProviderSpec::from_toml(spec_text(id)).unwrap();
@@ -1621,6 +1623,8 @@ async fn xinference_forwards_what_its_pages_show_and_refuses_the_rest() {
         assert!(server.requests().is_empty(), "{refused}");
     }
 }
+
+const D3: [&str; 3] = ["openrouter", "vercel_ai_gateway", "cloudflare"];
 
 const D2: [&str; 4] = ["baseten", "huggingface", "ragflow", "litellm_proxy"];
 
@@ -2831,4 +2835,104 @@ async fn ragflow_does_not_take_an_http_200_business_error_for_a_chat_reply() {
         .chat(call(request(json!({})), &view, &creds, &span))
         .await;
     assert!(result.is_err());
+}
+
+#[test]
+fn cloudflare_has_no_base_until_the_deployment_gives_its_account_url() {
+    let spec = validated("cloudflare");
+    assert!(spec.deployment_base_url(None).is_err());
+    let own = Url::parse("https://api.cloudflare.com/client/v4/accounts/abc/ai/v1").unwrap();
+    assert_eq!(spec.deployment_base_url(Some(&own)).unwrap(), own);
+    for id in ["openrouter", "vercel_ai_gateway"] {
+        let shared = Url::parse(&declared_base(id)).unwrap();
+        assert_eq!(validated(id).deployment_base_url(None).unwrap(), shared, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn openrouter_forwards_a_provider_routing_object_and_refuses_a_fallback_model_list() {
+    let routing = json!({"order": ["anthropic"], "allow_fallbacks": false});
+    let (result, server) = send("openrouter", json!({"provider": routing.clone()})).await;
+    result.unwrap();
+    assert_eq!(server.requests()[0].json()["provider"], routing);
+    for (field, value) in [
+        ("provider", json!("anthropic")),
+        ("models", json!(["a/b", "c/d"])),
+        ("route", json!("fallback")),
+    ] {
+        let (result, server) = send("openrouter", json!({ field: value })).await;
+        assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest, "{field}");
+        assert!(server.requests().is_empty(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn openrouter_settles_on_the_token_counts_never_on_the_quoted_cost() {
+    let quoted = json!({
+        "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5,
+        "cost": 123.5, "is_byok": false,
+        "cost_details": {"upstream_inference_prompt_cost": 99.0, "upstream_inference_completions_cost": 99.0}
+    });
+    let usage = chat_usage_of(spec_text("openrouter"), quoted).await.unwrap();
+    assert_eq!(
+        (usage.input_uncached, usage.output_text, usage.usage_source),
+        (3, 2, UsageSource::Upstream)
+    );
+}
+
+#[tokio::test]
+async fn openrouter_stream_usage_comes_from_a_final_chunk_that_still_has_a_choice() {
+    let server = RecordingServer::start().await.unwrap();
+    let last = json!({
+        "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+        "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10, "cost": 77.0}
+    })
+    .to_string();
+    server.queue(Reply::sse(&[
+        &delta_frame(json!({"role": "assistant", "content": "hi"})),
+        &last,
+        "[DONE]",
+    ]));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new("openrouter", &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text("openrouter"));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let Outcome::Stream(stream) = adapter
+        .chat(call(request(json!({"stream": true})), &view, &creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("a stream was expected");
+    };
+    let usages: Vec<_> = futures_util::StreamExt::collect::<Vec<_>>(stream)
+        .await
+        .into_iter()
+        .filter_map(|item| match item.unwrap() {
+            litellm_ports::provider::StreamItem::Usage(usage) => Some(usage),
+            litellm_ports::provider::StreamItem::Event(_) => None,
+        })
+        .collect();
+    assert_eq!(usages.len(), 1);
+    assert_eq!((usages[0].input_uncached, usages[0].output_text), (4, 6));
+    assert_eq!(
+        server.requests()[0].json()["stream_options"]["include_usage"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn vercel_ai_gateway_posts_embeddings_and_lists_models_under_its_base() {
+    let (result, server) = send("vercel_ai_gateway", json!({"max_completion_tokens": 3})).await;
+    result.unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/chat/completions");
+    assert_eq!(sent.json()["max_tokens"], 3);
+    let spec = ProviderSpec::from_toml(spec_text("vercel_ai_gateway")).unwrap();
+    assert_eq!(spec.endpoint.paths.models.as_deref(), Some("/models"));
+    assert_eq!(spec.endpoint.paths.embeddings.as_deref(), Some("/embeddings"));
 }
