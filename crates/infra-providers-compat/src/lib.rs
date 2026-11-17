@@ -112,6 +112,16 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ),
     ("lemonade", include_str!("../specs/lemonade.toml")),
     ("hosted_vllm", include_str!("../specs/hosted_vllm.toml")),
+    ("baseten", include_str!("../specs/baseten.toml")),
+    (
+        "huggingface",
+        include_str!("../specs/huggingface.toml"),
+    ),
+    ("ragflow", include_str!("../specs/ragflow.toml")),
+    (
+        "litellm_proxy",
+        include_str!("../specs/litellm_proxy.toml"),
+    ),
     ("ovhcloud", include_str!("../specs/ovhcloud.toml")),
     ("zai", include_str!("../specs/zai.toml")),
     ("bigmodel", include_str!("../specs/bigmodel.toml")),
