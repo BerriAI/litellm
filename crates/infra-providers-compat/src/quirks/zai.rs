@@ -39,15 +39,22 @@ impl CompatQuirks for Zai {
         ProtocolSet::EMPTY.with(Protocol::Chat)
     }
 
+    fn reads_flags(&self) -> bool {
+        self.schema_as_prompt
+    }
+
     fn rewrite_request(
         &self,
-        _cx: &QuirkCx<'_>,
+        cx: &QuirkCx<'_>,
         req: &mut UpstreamRequest,
     ) -> Result<QuirkReport, QuirkError> {
         let Some(body) = chat_mut(req) else {
             return Ok(QuirkReport::NONE);
         };
         if !self.schema_as_prompt {
+            return Ok(QuirkReport::NONE);
+        }
+        if cx.flags.response_schema {
             return Ok(QuirkReport::NONE);
         }
         let schema = body

@@ -1,5 +1,5 @@
 # oobabooga text-generation-webui (plan P5 Task 30, batch D1). Evidence: https://github.com/oobabooga/text-generation-webui/wiki/12-%E2%80%90-OpenAI-API (checked 2026-11-16, doc, not recorded) for POST /v1/chat/completions, the example Authorization: Bearer header when the server runs with --api-key, and the parameters its examples show (messages, temperature, top_p, top_k, max_tokens, stream, tools). The server is the user's own, so base_url_override = "required" pins no address (the page's 127.0.0.1:5000 is only its default).
-# The reference sends the key as Authorization: Token <key>, the vendor page shows Bearer, the page wins and the key is optional (the server only checks one when started with --api-key). The reference hook keeps only choices[0].message.content and rewrites created and model, the typed response needs none of that. The page documents no usage fields, a response without usage settles as estimated, and no streamed usage. The page gives no full parameter list (it points at the server's own /docs page), only the shown ones are declared. allow_private_network is not set: oobabooga is not in the validator's built-in local list, a deployment can only be a public https address until that list is ruled on (the user ruled it in 2026-11-17, the edit is blocked by the permission classifier).
+# The reference sends the key as Authorization: Token <key>, the vendor page shows Bearer, the page wins and the key is optional (the server only checks one when started with --api-key). The reference hook keeps only choices[0].message.content and rewrites created and model, the typed response needs none of that. The page documents no usage fields, a response without usage settles as estimated, and no streamed usage. The page gives no full parameter list (it points at the server's own /docs page), only the shown ones are declared. allow_private_network is for this built-in local spec only (the user ruled oobabooga into the validator's local list 2026-11-17) and still needs a platform_admin allowance per deployment (design 8.14).
 schema_version = 1
 id = "oobabooga"
 display_name = "oobabooga text-generation-webui"
@@ -8,6 +8,7 @@ trust = "builtin"
 
 [endpoint]
 base_url_override = "required"
+allow_private_network = true
 
 [endpoint.paths]
 chat = "/chat/completions"

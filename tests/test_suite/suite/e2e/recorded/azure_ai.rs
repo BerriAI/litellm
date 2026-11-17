@@ -202,6 +202,7 @@ async fn produce(
         captured_model: None,
         base_url: base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let key = SecretValue::new(KEY);
     let azure_ai = AzureAiAdapter::new(&deps()).unwrap();
@@ -393,6 +394,7 @@ async fn live_claude_messages_and_count_tokens() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let span = tracing::Span::none();
     let prompt = json!([{"role": "user", "content": "Say ok."}]);

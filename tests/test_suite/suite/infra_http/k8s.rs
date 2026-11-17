@@ -458,6 +458,7 @@ async fn connects_to_pinned_pod_with_service_host() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     // The global policy refuses every internal address: the K8s branch, not it, admits the pod.
     let transport = Transport::new(http, UrlPolicy::public_only(), &view, NO_SESSION).unwrap();
@@ -493,6 +494,7 @@ async fn k8s_endpoint_is_global_only() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let err = Transport::new(http, UrlPolicy::public_only(), &view, NO_SESSION).unwrap_err();
     assert_eq!(err.class, UpstreamErrorClass::Server);
@@ -512,6 +514,7 @@ async fn no_pods_is_not_sent() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let transport = Transport::new(http, UrlPolicy::public_only(), &view, NO_SESSION).unwrap();
     let req = http::Request::get(base.as_str())
@@ -537,6 +540,7 @@ async fn unusable_k8s_dns_config_fails_only_k8s_calls() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let transport = Transport::new(http, UrlPolicy::public_only(), &view, NO_SESSION).unwrap();
     // Not cached: every call retries building the resolver and fails the same way.

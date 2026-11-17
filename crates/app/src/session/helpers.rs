@@ -279,6 +279,7 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
             captured_model: requested.captured.as_deref(),
             base_url: &base,
             provider_params: &deployment.params.provider,
+            flags: None,
         };
         let upstream_model = upstream_model_of(deployment, requested.captured.as_deref());
         let request = HelperRequest {

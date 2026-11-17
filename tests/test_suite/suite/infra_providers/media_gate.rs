@@ -117,6 +117,7 @@ macro_rules! with_call {
             captured_model: None,
             base_url: &base,
             provider_params: &row.params.provider,
+            flags: None,
         };
         let span = tracing::Span::none();
         let creds: ResolvedCredentials = $creds;

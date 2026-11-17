@@ -252,6 +252,7 @@ fn reachable(
         captured_model: captured,
         base_url,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let target = providers
         .get(&ProviderId(row.provider.clone()))

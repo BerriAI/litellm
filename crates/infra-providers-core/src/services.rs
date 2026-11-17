@@ -512,9 +512,10 @@ impl CompatAdapter {
         let out = self.service_outbound(env.d, env.credentials, env.route, service, body, true)?;
         let first_by = attempt_deadline(Instant::now(), env.timeouts.ttft, env.budget);
         let model = out.model.clone();
+        let flags = out.flags;
         let opened = async {
             let sent = out.transport.send(out.request, &env.timeouts).await?;
-            self.success(sent.response, service.protocol(), &model)
+            self.success(sent.response, service.protocol(), &model, flags)
                 .await
         };
         let response = complete_by(opened, first_by).await?;
@@ -1019,9 +1020,10 @@ impl CompatAdapter {
         )?;
         let first_by = attempt_deadline(Instant::now(), env.timeouts.ttft, env.budget);
         let model = out.model.clone();
+        let flags = out.flags;
         let opened = async {
             let sent = out.transport.send(out.request, &env.timeouts).await?;
-            self.success(sent.response, None, &model).await
+            self.success(sent.response, None, &model, flags).await
         };
         let response = complete_by(opened, first_by).await?;
         let chunks = response

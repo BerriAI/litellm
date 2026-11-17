@@ -127,6 +127,7 @@ impl<A: ApiAuthentication + 'static> Utils<A> {
                     captured_model: captured,
                     base_url: &base,
                     provider_params: &row.params.provider,
+                    flags: None,
                 })
             })
     }

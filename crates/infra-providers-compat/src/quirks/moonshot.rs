@@ -6,6 +6,7 @@
 
 use litellm_ports::provider::{Protocol, ProtocolSet};
 use litellm_protocol::chat::{Content, Message, ToolChoice};
+use serde_json::Value;
 
 use super::flat_text::flatten_text_lists;
 use super::{CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamRequest, chat_mut};
@@ -29,6 +30,10 @@ impl CompatQuirks for Moonshot {
         ProtocolSet::EMPTY.with(Protocol::Chat)
     }
 
+    fn reads_flags(&self) -> bool {
+        true
+    }
+
     fn rewrite_request(
         &self,
         cx: &QuirkCx<'_>,
@@ -38,6 +43,15 @@ impl CompatQuirks for Moonshot {
             return Ok(QuirkReport::NONE);
         };
         let mut report = QuirkReport::default();
+        if cx.flags.reasoning {
+            if body.temperature.take().is_some() {
+                report.rewritten.push("temperature");
+                report.lossy.push("temperature");
+            }
+            if fill_reasoning_content(&mut body.messages) {
+                report.rewritten.push("messages.reasoning_content");
+            }
+        }
         if let Some(temperature) = body.temperature {
             let several = body.n.is_some_and(|n| n > 1);
             let capped = temperature.min(MAX_TEMPERATURE);
@@ -69,5 +83,43 @@ impl CompatQuirks for Moonshot {
             report.rewritten.push("messages.content");
         }
         Ok(report)
+    }
+}
+
+/// The smallest value the API accepts as the reasoning of a turn.
+const REASONING_PLACEHOLDER: &str = " ";
+
+/// A reasoning model wants `reasoning_content` on every assistant turn that has tool calls: the
+/// one stored in `provider_specific_fields` from an earlier reply, else a placeholder.
+fn fill_reasoning_content(messages: &mut [Message]) -> bool {
+    messages
+        .iter_mut()
+        .filter(|message| {
+            message.role == "assistant"
+                && message
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+                && message
+                    .reasoning_content
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+        })
+        .map(|message| {
+            let stored = stored_reasoning(message);
+            message.reasoning_content =
+                Some(stored.unwrap_or_else(|| REASONING_PLACEHOLDER.to_owned()));
+        })
+        .count()
+        > 0
+}
+
+fn stored_reasoning(message: &mut Message) -> Option<String> {
+    let Some(Value::Object(fields)) = message.extra.get_mut("provider_specific_fields") else {
+        return None;
+    };
+    match fields.remove("reasoning_content") {
+        Some(Value::String(text)) if !text.is_empty() => Some(text),
+        _ => None,
     }
 }

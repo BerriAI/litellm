@@ -355,6 +355,7 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> SessionPipeline<S, A> {
             captured_model: live.requested.captured.as_deref(),
             base_url: &base,
             provider_params: &live.deployment.params.provider,
+            flags: None,
         };
         let open = SessionOpen {
             query: inbound.query.clone(),

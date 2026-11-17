@@ -439,9 +439,14 @@ add = ["temperature"]
     );
     let d = DeploymentParams::default();
     let supports = |model: &str| {
-        spec.param_matrix(SpecProtocol::Chat, model, &d)
-            .supported
-            .contains("temperature")
+        spec.param_matrix(
+            SpecProtocol::Chat,
+            model,
+            &d,
+            litellm_ports::provider::ModelFlags::default(),
+        )
+        .supported
+        .contains("temperature")
     };
     assert!(!supports("acme-small"));
     assert!(supports("acme-reasoner-1"));
@@ -459,11 +464,24 @@ fn apply_chat(
     matrix: &ParamMatrix,
     policy: UnsupportedPolicy,
 ) -> Result<ParamReport, UnsupportedParam> {
-    apply(spec, "acme-small", req, d, matrix, policy)
+    apply(
+        spec,
+        "acme-small",
+        req,
+        d,
+        matrix,
+        policy,
+        litellm_ports::provider::ModelFlags::default(),
+    )
 }
 
 fn full_matrix(spec: &ValidatedSpec, d: &DeploymentParams) -> ParamMatrix {
-    spec.param_matrix(SpecProtocol::Chat, "acme-small", d)
+    spec.param_matrix(
+        SpecProtocol::Chat,
+        "acme-small",
+        d,
+        litellm_ports::provider::ModelFlags::default(),
+    )
 }
 
 #[test]
@@ -747,6 +765,7 @@ fn bound_with(spec: ValidatedSpec, f: Frozen) -> Result<UpperBound, Unboundable>
         captured_model: None,
         base_url: &base,
         provider_params: &provider,
+        flags: None,
     };
     bound.bound(&view, &frozen(f), &price_version())
 }
