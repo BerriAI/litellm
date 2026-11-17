@@ -10,6 +10,7 @@ use super::InvalidTransition;
 pub enum AsyncJobState {
     Submitting,
     Running,
+    AwaitingInput,
     Cancelling,
     Finalizing,
     Finished,
@@ -23,6 +24,7 @@ impl AsyncJobState {
         match self {
             Self::Submitting => "submitting",
             Self::Running => "running",
+            Self::AwaitingInput => "awaiting_input",
             Self::Cancelling => "cancelling",
             Self::Finalizing => "finalizing",
             Self::Finished => "finished",
@@ -38,6 +40,10 @@ pub enum AsyncJobEvent {
     ProviderAccepted,
     SubmitFailed,
     PollRunning,
+    /// The provider reports the job stopped for input only the client can give.
+    InputRequired,
+    /// The client gave the input and the job goes on.
+    InputProvided,
     /// `provider_terminal`: the provider already reports a terminal status, so
     /// there is nothing to cancel and the job goes straight to finalizing.
     CancelRequested {
@@ -57,6 +63,8 @@ impl AsyncJobEvent {
             Self::ProviderAccepted => "provider_accepted",
             Self::SubmitFailed => "submit_failed",
             Self::PollRunning => "poll_running",
+            Self::InputRequired => "input_required",
+            Self::InputProvided => "input_provided",
             Self::CancelRequested { .. } => "cancel_requested",
             Self::PollTerminal => "poll_terminal",
             Self::FinalizeOk => "finalize_ok",
@@ -78,6 +86,22 @@ pub fn transition(
         (S::Submitting, E::ProviderAccepted) => Ok(S::Running),
         (S::Submitting, E::SubmitFailed) => Ok(S::FailedToSubmit),
         (S::Running, E::PollRunning) => Ok(S::Running),
+        (S::Running, E::InputRequired) => Ok(S::AwaitingInput),
+        (S::AwaitingInput, E::InputProvided) => Ok(S::Running),
+        (
+            S::AwaitingInput,
+            E::CancelRequested {
+                provider_terminal: false,
+            },
+        ) => Ok(S::Cancelling),
+        (
+            S::AwaitingInput,
+            E::CancelRequested {
+                provider_terminal: true,
+            },
+        ) => Ok(S::Finalizing),
+        (S::AwaitingInput, E::PollTerminal) => Ok(S::Finalizing),
+        (S::AwaitingInput, E::DeadlinePassed) => Ok(S::TimedOut),
         (
             S::Running,
             E::CancelRequested {
