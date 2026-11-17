@@ -1272,7 +1272,7 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.23.25 | 其余条目归属表 | adaptive state 42、44b，`/auto_router/*` 44b、45、46，`/utils/*` P4 Task 22，`/callbacks/*` P8，`/cache/*` P10，其余按本表各行 |
 | §8.23.26 | 管理 API 资源表 | 7、13、13b、17、18、19、20、28、32、44b、46、47、49、50、51、52 |
 | §8.24.1 | 位置与通用契约 | 3、38（实现回写见设计 §8.24.1 末"实现回写"一条）、44 |
-| §8.24.2 | semantic auto_router | 39 |
+| §8.24.2 | semantic auto_router（实现回写见设计 §8.24.2 末"实现回写"一条） | 39 |
 | §8.24.3 | complexity_router（`classifier_type = custom` 不实现，写入时拒绝，用户裁定） | 40、41、41b |
 | §8.24.4 | adaptive_router | 42 |
 | §8.24.5 | quality_router | 43 |

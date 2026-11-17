@@ -5961,6 +5961,11 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - **[设计方决定]** 旧系统在首个请求时惰性构建，会导致冷启动尖刺。
   - embedding 计算费用计入 profile 所有者的 system team（全局 profile 计入 `platform-system`，私有 profile 计入 `org-system`），与 §8.3 探活的规则相同。
 - 查询 embedding 是子调用，计入调用者（对等）。
+- **实现回写（P9 Task 39）**
+  - 请求路径：`last_user_text` 为空时直接走默认目标（`cause = semantic_no_match`），不发 embedding；profile 有向量时每个请求恰好 1 次 query embedding，作为 `origin = router_embedding` 的子调用挂在调用者请求下（`SubCallRunner::embed`），预算准入被拒绝、超时、上游错误或零向量都走默认目标并记 `semantic_error`（超时的 `classifier_failure_reason` 为 `timeout`，其余为 `classifier_error`），不让父请求失败。
+  - utterance 向量：`router_profile_embeddings.utterance_idx` 是 profile 内跨路由的全局序号（主键为 `(profile_id, version, utterance_idx)`），`route_name` 记所属路由。向量行数必须等于 profile 当前 utterance 总数才视为就绪，否则按"未就绪"处理，走默认目标，`cause = embeddings_pending`。进程内按 `(profile, version)` 缓存向量，未就绪的结果在 `pending_recheck` 内不重复查库。
+  - "触发任务"的实现：embeddings 任务（`router_embeddings`，仅 leader，admin_only）每 15 s 扫描快照中的 semantic profile，对没有当前 `version` 向量的 profile 计算并写入（同一事务删除该 profile 的其他版本），所以 profile 保存或修改后最迟 15 s 内就绪，请求路径不单独触发任务。任务以 profile 所有者的 system team 调用 embedding（全局为 `platform-system`，私有为 `org-system`），每个 profile 每 128 个 utterance 一批。
+  - 向量读取放在新的 `ports::router_embeddings::RouterEmbeddingStore`（计划文件清单没有列出这个文件，infra 只能依赖 ports，所以新增）。写入以 leader 栅栏保护，已被取代的 leader 不能写入。
 
 #### 8.24.3 complexity_router
 
