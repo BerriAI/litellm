@@ -839,3 +839,13 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | ovhcloud chat | `LITELLM_TEST_OVHCLOUD_API_KEY` | 基址、鉴权头与参数表页面没写（来自参考实现），非流式响应的推理字段是 `reasoning` 还是 `reasoning_content`（实现两种都读作 `reasoning_content`），流式 `usage`，`stream_options` 是否被接受，流内 `error` 对象的形状，403 与 429 以外的错误状态 |
+
+## 61. P5 引擎增量 E-P5E-7 登记（目录标志与按能力开放的参数）
+
+下列取值取自 2026-11-17 读到的厂商页与目录，用户裁定未知模型按厂商当前行为开放。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| 未知模型的档是否符合厂商现状 | 各厂商的密钥 | moonshot 档（推理、函数调用）下对非推理模型发占位 `reasoning_content` 是否被接受，zai 档（无 `response_schema`）下是否有模型其实接受 `json_schema`，sambanova 档（函数调用）下没有工具能力的模型的 400 形状，wandb 档（全 false）是否让真实的推理模型收不到 `reasoning_effort` |
+| 目录命中的标志与上游真实能力是否一致 | 同上 | `supports_reasoning`、`supports_function_calling`、`supports_response_schema`、`thinking_always_on` 与厂商文档一致 |
+| xinference 与 oobabooga 的私网部署 | 自建服务 | platform_admin 对具体 deployment 放行后，实际连到私网地址，未放行时被拒绝 |
