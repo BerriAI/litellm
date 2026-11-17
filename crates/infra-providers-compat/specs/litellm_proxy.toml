@@ -1,0 +1,62 @@
+# LiteLLM Proxy as an upstream (plan P5 Task 31, batch D2b). Evidence: https://docs.litellm.ai/docs/providers/litellm_proxy (checked 2026-11-15, doc, not recorded): an OpenAI-compatible server with POST /chat/completions, /completions and /embeddings, the key sent as Authorization: Bearer. The reference lets a request carry its own api_base and api_key, this gateway does not: the base URL is the deployment's, required, set by an administrator, and a client field naming a base or a key is not a declared parameter, so it is refused before anything is sent and gateway credentials never go to a client-chosen address. A private network is not allowed for this spec until a ruling covers it.
+# The proxy's cost headers are never used to settle (OD-15), usage is read as sent. Which parameters a given proxy passes on depends on the model behind it, so only the common set is declared, stream_options is not sent, nothing settles at zero and the cap is not treated as enforced. The audio, image and rerank routes are not declared.
+schema_version = 1
+id = "litellm_proxy"
+display_name = "LiteLLM Proxy"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+
+[endpoint.paths]
+chat = "/chat/completions"
+text_completion = "/completions"
+embeddings = "/embeddings"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[protocols.text_completion]
+stream = true
+stream_usage = "none"
+
+[protocols.embeddings]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = ["max_tokens", "temperature", "top_p", "stop", "stream"]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.text_completion]
+output_cap = "max_tokens"
+supported = ["max_tokens", "temperature", "top_p", "stop", "stream"]
+
+[params.embeddings]
+supported = ["encoding_format", "dimensions"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"

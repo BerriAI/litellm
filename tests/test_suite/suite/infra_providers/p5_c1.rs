@@ -102,6 +102,7 @@ fn batch_ids() -> impl Iterator<Item = &'static str> {
         .chain(C5)
         .chain(C6)
         .chain(D1)
+        .chain(D2.into_iter().filter(|id| *id != "ragflow"))
 }
 
 fn chat_path(id: &str) -> String {
@@ -1383,7 +1384,12 @@ fn only_the_builtin_local_specs_may_reach_a_private_network() {
             );
         }
     }
-    for id in C6.into_iter().chain(D1).filter(|id| !LOCAL.contains(id)) {
+    for id in C6
+        .into_iter()
+        .chain(D1)
+        .chain(D2)
+        .filter(|id| !LOCAL.contains(id))
+    {
         let spec = ProviderSpec::from_toml(spec_text(id)).unwrap();
         assert!(!spec.endpoint.allow_private_network, "{id}");
         let granted =
@@ -1615,6 +1621,8 @@ async fn xinference_forwards_what_its_pages_show_and_refuses_the_rest() {
         assert!(server.requests().is_empty(), "{refused}");
     }
 }
+
+const D2: [&str; 4] = ["baseten", "huggingface", "ragflow", "litellm_proxy"];
 
 const D1: [&str; 15] = [
     "amazon_nova",
@@ -2738,4 +2746,89 @@ fn vllm_is_an_alias_of_hosted_vllm_not_a_second_spec() {
             .aliases
             .contains("vllm")
     );
+}
+
+#[test]
+fn baseten_and_huggingface_default_to_their_shared_base_and_take_an_administrator_base() {
+    for id in ["baseten", "huggingface"] {
+        let spec = validated(id);
+        let shared = Url::parse(&declared_base(id)).unwrap();
+        assert_eq!(spec.deployment_base_url(None).unwrap(), shared, "{id}");
+        let own = Url::parse("https://model-abc.api.example.test/sync/v1").unwrap();
+        assert_eq!(spec.deployment_base_url(Some(&own)).unwrap(), own, "{id}");
+    }
+}
+
+#[test]
+fn litellm_proxy_and_ragflow_have_no_base_until_the_deployment_gives_one() {
+    for id in ["litellm_proxy", "ragflow"] {
+        let spec = validated(id);
+        assert!(spec.deployment_base_url(None).is_err(), "{id}");
+        let own = Url::parse("https://proxy.example.test/v1").unwrap();
+        assert_eq!(spec.deployment_base_url(Some(&own)).unwrap(), own, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn a_client_naming_its_own_base_or_key_is_refused_before_anything_is_sent() {
+    for field in ["api_base", "base_url", "api_key", "extra_headers"] {
+        let (result, server) = send("litellm_proxy", json!({ field: "https://client.example.test" })).await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{field}"
+        );
+        assert!(server.requests().is_empty(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn litellm_proxy_posts_chat_and_completions_under_the_deployment_base() {
+    let (result, server) = send("litellm_proxy", json!({"max_completion_tokens": 4})).await;
+    result.unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/chat/completions");
+    assert_eq!(sent.json()["max_tokens"], 4);
+    let (result, server) = send_completion("litellm_proxy", json!({})).await;
+    result.unwrap();
+    assert_eq!(server.requests()[0].path, "/v1/completions");
+}
+
+#[tokio::test]
+async fn ragflow_posts_under_the_chat_id_base_with_a_bearer_key_and_takes_only_stream() {
+    let (result, server) = send("ragflow", json!({"stream": false})).await;
+    result.unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/chat/completions");
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    for refused in ["max_tokens", "temperature", "top_p"] {
+        let (result, server) = send("ragflow", json!({ refused: 1 })).await;
+        assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest, "{refused}");
+        assert!(server.requests().is_empty(), "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn ragflow_does_not_take_an_http_200_business_error_for_a_chat_reply() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({"code": 102, "message": "The last content of this conversation is not from user."}),
+    ));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new("ragflow", &base, "model");
+    let view = target.view();
+    let adapter = adapter(spec_text("ragflow"));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let result = adapter
+        .chat(call(request(json!({})), &view, &creds, &span))
+        .await;
+    assert!(result.is_err());
 }
