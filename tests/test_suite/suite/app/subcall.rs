@@ -71,7 +71,7 @@ fn opts() -> SubCallOpts {
     }
 }
 
-async fn stocked(name: &str, setup: Setup) -> Rig {
+pub(crate) async fn stocked(name: &str, setup: Setup) -> Rig {
     let mut rig = Rig::open(name, setup).await;
     let backup = rig
         .group("backup", ModelGroupKind::Exact, quick(Vec::new()))
@@ -93,7 +93,7 @@ async fn stocked(name: &str, setup: Setup) -> Rig {
 
 /// The parent is a request the gateway has really admitted: the ledger refuses a child of an
 /// operation it never saw.
-async fn parent_of(rig: &Rig, origin: UsageOrigin) -> SubCallParent {
+pub(crate) async fn parent_of(rig: &Rig, origin: UsageOrigin) -> SubCallParent {
     let (request_id, outcome) = call(rig, chat_body("chat")).await;
     outcome.unwrap();
     rig.stub.calls.store(0, Ordering::SeqCst);
@@ -126,7 +126,7 @@ async fn drained(rig: &Rig) {
     panic!("an operation was left open");
 }
 
-fn runner(rig: &Rig) -> SubCallRunner<Api> {
+pub(crate) fn runner(rig: &Rig) -> SubCallRunner<Api> {
     SubCallRunner::new(rig.services())
 }
 
@@ -438,7 +438,7 @@ fn team_row_id(rig: &Rig) -> uuid::Uuid {
     to_uuid(rig.stack.fx.team.ulid())
 }
 
-async fn mark_system(rig: &Rig, org: litellm_domain::ids::OrgId) -> uuid::Uuid {
+pub(crate) async fn mark_system(rig: &Rig, org: litellm_domain::ids::OrgId) -> uuid::Uuid {
     let team = sqlx::query_scalar!(
         "SELECT id FROM teams WHERE org_id = $1 ORDER BY id LIMIT 1",
         to_uuid(org.ulid())
@@ -462,7 +462,7 @@ async fn open_with_chat(case: &str) -> (Rig, litellm_domain::ids::ModelGroupId) 
     (rig, group)
 }
 
-fn system_parent(
+pub(crate) fn system_parent(
     rig: &Rig,
     org: Option<litellm_domain::ids::OrgId>,
 ) -> Result<SubCallParent, SubCallError> {
@@ -475,7 +475,7 @@ fn system_parent(
     )
 }
 
-async fn org_system_team(rig: &Rig, org: litellm_domain::ids::OrgId) -> uuid::Uuid {
+pub(crate) async fn org_system_team(rig: &Rig, org: litellm_domain::ids::OrgId) -> uuid::Uuid {
     sqlx::query_scalar!(
         "SELECT id FROM teams WHERE org_id = $1 AND is_system",
         to_uuid(org.ulid())

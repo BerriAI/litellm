@@ -36,6 +36,7 @@ pub mod plugin;
 pub mod provider;
 pub mod resources;
 pub mod responses;
+pub mod router_embeddings;
 pub mod sandbox;
 pub mod search;
 pub mod secrets;

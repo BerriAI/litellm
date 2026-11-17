@@ -30,6 +30,7 @@ pub mod logins;
 pub mod mcp;
 pub mod mcp_credentials;
 pub mod models;
+pub mod router_embeddings;
 pub mod oauth;
 pub mod org_dek;
 pub mod partitions;

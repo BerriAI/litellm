@@ -3,6 +3,7 @@
 
 pub mod decision;
 pub mod profile;
+pub mod semantic;
 pub mod text;
 pub mod tiers;
 

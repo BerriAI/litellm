@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO router_profile_embeddings (profile_id, version, utterance_idx, route_name, vector) VALUES ($1, $2, $3, $4, $5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int4",
+        "Text",
+        "Float4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c66989627c64f5e60dc68a8b6f946df6aa32608bf424d7dc5e4862d2f8abb852"
+}
