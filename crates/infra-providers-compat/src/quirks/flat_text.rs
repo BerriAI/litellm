@@ -17,13 +17,33 @@ pub struct FlatText {
 pub static HEROKU: FlatText = FlatText { id: "heroku" };
 pub static MODELSCOPE: FlatText = FlatText { id: "modelscope" };
 pub static SAMBANOVA: FlatText = FlatText { id: "sambanova" };
-pub static DOCKER_MODEL_RUNNER: FlatText = FlatText {
-    id: "docker_model_runner",
-};
+pub static DOCKER_MODEL_RUNNER: DockerModelRunner = DockerModelRunner;
 
 impl CompatQuirks for FlatText {
     fn id(&self) -> &'static str {
         self.id
+    }
+
+    fn protocols(&self) -> ProtocolSet {
+        ProtocolSet::EMPTY.with(Protocol::Chat)
+    }
+
+    fn rewrite_request(
+        &self,
+        _cx: &QuirkCx<'_>,
+        req: &mut UpstreamRequest,
+    ) -> Result<QuirkReport, QuirkError> {
+        flatten_chat_request(self.id, req)
+    }
+}
+
+/// Docker Model Runner serves chat, text completion and embeddings and flattens chat text lists
+/// like the flat-text upstreams above.
+pub struct DockerModelRunner;
+
+impl CompatQuirks for DockerModelRunner {
+    fn id(&self) -> &'static str {
+        "docker_model_runner"
     }
 
     fn protocols(&self) -> ProtocolSet {
@@ -38,15 +58,22 @@ impl CompatQuirks for FlatText {
         _cx: &QuirkCx<'_>,
         req: &mut UpstreamRequest,
     ) -> Result<QuirkReport, QuirkError> {
-        let Some(body) = chat_mut(req) else {
-            return Ok(QuirkReport::NONE);
-        };
-        let mut report = QuirkReport::default();
-        if flatten_text_lists(self.id, &mut body.messages)? {
-            report.rewritten.push("messages.content");
-        }
-        Ok(report)
+        flatten_chat_request(self.id(), req)
     }
+}
+
+fn flatten_chat_request(
+    quirk: &'static str,
+    req: &mut UpstreamRequest,
+) -> Result<QuirkReport, QuirkError> {
+    let Some(body) = chat_mut(req) else {
+        return Ok(QuirkReport::NONE);
+    };
+    let mut report = QuirkReport::default();
+    if flatten_text_lists(quirk, &mut body.messages)? {
+        report.rewritten.push("messages.content");
+    }
+    Ok(report)
 }
 
 /// Turns every content list of text parts into one string; a list with any other part stays.
