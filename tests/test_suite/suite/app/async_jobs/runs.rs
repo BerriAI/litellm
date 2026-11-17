@@ -156,6 +156,8 @@ async fn runs_world(case: &str, budget: Budget, agent_max_cost: Option<Decimal>)
             clock: Arc::clone(&rig.svc.clock),
             ids: Arc::new(UlidGen),
             metrics: Arc::clone(&metrics) as Arc<dyn JobMetrics>,
+            audit: super::audit_of(&rig),
+            ops: super::ops_of(&rig),
         },
         JobsConfig::default(),
     );
@@ -359,10 +361,46 @@ impl Runs {
         (read("input_uncached"), read("output_text"))
     }
 
-    async fn part_of(&self, op: OperationId) -> i64 {
+    async fn upper_bound(&self, op: OperationId) -> Decimal {
         sqlx::query_scalar!(
-            r#"SELECT part_index::bigint AS "part!" FROM billing_operations WHERE id = $1"#,
+            "SELECT upper_bound FROM billing_operations WHERE id = $1",
             to_uuid(op.ulid())
+        )
+        .fetch_one(&self.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn expire(&self, id: &str) {
+        sqlx::query!(
+            "UPDATE async_jobs SET deadline_at = now() - interval '1 minute',
+                    next_poll_at = now() - interval '1 second', poll_lease_until = NULL
+              WHERE job_id = $1",
+            id
+        )
+        .execute(&self.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn audit_count(&self, action: &str, job: &str) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = $1 AND target_id = $2"#,
+            action,
+            job
+        )
+        .fetch_one(&self.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn alert_count(&self, event: &str, job: &str) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM event_outbox
+                WHERE kind = 'ops' AND metadata->'detail'->>'event' = $1
+                  AND metadata->'detail'->>'job' = $2"#,
+            event,
+            job
         )
         .fetch_one(&self.w.rig.stack.fx.h.pool)
         .await
@@ -687,11 +725,49 @@ async fn assistants_run_stream_true_is_refused_before_anything_is_reserved() {
     .await;
 }
 
+async fn parked_run(
+    r: &Runs,
+    owner: &Principal,
+    observed: Option<(u64, u64)>,
+) -> (ManagedId, ManagedId) {
+    let (thread, assistant) = r.thread_and_assistant(owner).await;
+    let made = r
+        .assistants
+        .create(
+            owner,
+            rid(),
+            thread.as_str(),
+            run_body(&assistant, Some(100)),
+        )
+        .await
+        .unwrap();
+    let id = ManagedId::parse(&made.id).unwrap();
+    locked(&r.stub.run_polls).push_back(run("requires_action", observed));
+    r.drive(&made.id).await;
+    assert_eq!(r.row(&made.id).await.state, AsyncJobState::AwaitingInput);
+    (thread, id)
+}
+
+fn expiring(at: i64) -> assistants::Run {
+    let mut stopped = run("requires_action", None);
+    stopped.extra.insert("expires_at".to_owned(), json!(at));
+    stopped
+}
+
+fn stub_usage(r: &Runs, input: u64, output: u64) {
+    *locked(&r.stub.usage) = Usage {
+        input_uncached: input,
+        output_text: output,
+        requests: 1,
+        ..Usage::default()
+    };
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn requires_action_settles_phase_then_submit_tool_outputs_opens_next_operation() {
+async fn requires_action_parks_the_run_and_keeps_its_operation_open() {
     bounded(async {
-        let r = runs_world("run_requires_action", hard("100"), None).await;
+        let r = runs_world("run_parks", hard("100"), None).await;
         let owner = r.w.owner().await;
         let (thread, assistant) = r.thread_and_assistant(&owner).await;
         let made = r
@@ -705,30 +781,43 @@ async fn requires_action_settles_phase_then_submit_tool_outputs_opens_next_opera
             .await
             .unwrap();
         let first = r.row(&made.id).await;
+        let held = r.reserved(&made.id).await;
 
         let early = r
             .assistants
-            .submit_tool_outputs(&owner, rid(), thread.as_str(), &made.id, outputs())
+            .submit_tool_outputs(&owner, thread.as_str(), &made.id, outputs())
             .await
             .unwrap_err();
         assert!(matches!(early, AppError::ResourceNotReady), "{early:?}");
 
-        locked(&r.stub.run_polls).push_back(run("requires_action", Some((1000, 500))));
+        locked(&r.stub.run_polls).push_back(run("requires_action", None));
         r.drive(&made.id).await;
-        let stopped = r.row(&made.id).await;
-        assert_eq!(stopped.state, AsyncJobState::Finished);
-        assert_eq!(stopped.provider_status.as_deref(), Some("requires_action"));
-        let phase =
-            r.w.settled_amount(first.operation)
-                .await
-                .expect("the phase settled");
+        let parked = r.row(&made.id).await;
+        assert_eq!(parked.state, AsyncJobState::AwaitingInput);
+        assert_eq!(parked.provider_status.as_deref(), Some("requires_action"));
+        assert_eq!(r.w.op_state(first.operation).await, "async_pending");
+        assert_eq!(r.reserved(&made.id).await, held, "the reservation is kept");
+        assert_eq!(r.spend_events(first.operation).await, 0);
+        assert_eq!(r.w.settled_amount(first.operation).await, None);
+        let window = parked.deadline_at.as_second() - r.w.now().as_second();
         assert!(
-            phase > Decimal::ZERO,
-            "the phase is billed on the usage it had"
+            (3500..=3600).contains(&window),
+            "the default wait is an hour: {window}"
         );
-        assert_eq!(r.part_of(first.operation).await, 0);
+        let stop_bound = dec(parked.metadata["stop_bound"].as_str().unwrap());
+        assert_eq!(stop_bound, r.upper_bound(first.operation).await);
 
-        locked(&r.stub.run_polls).push_back(run("requires_action", Some((1000, 500))));
+        locked(&r.stub.run_polls).push_back(run("completed", Some((1, 1))));
+        r.w.pass().await;
+        assert_eq!(
+            locked(&r.stub.run_polls).len(),
+            1,
+            "a run that waits for input is not polled"
+        );
+        assert_eq!(r.row(&made.id).await.state, AsyncJobState::AwaitingInput);
+        locked(&r.stub.run_polls).clear();
+
+        locked(&r.stub.run_polls).push_back(run("requires_action", None));
         let shown = r
             .assistants
             .get(&owner, thread.as_str(), &made.id)
@@ -740,26 +829,37 @@ async fn requires_action_settles_phase_then_submit_tool_outputs_opens_next_opera
             "the calls to answer are shown"
         );
         no_provider_id(&shown);
+        r.w.close().await;
+    })
+    .await;
+}
 
-        locked(&r.stub.run_polls).push_back(run("requires_action", Some((1000, 500))));
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn tool_outputs_go_on_under_one_operation_that_settles_the_cumulative_usage_once() {
+    bounded(async {
+        let r = runs_world("run_continues", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, id) = parked_run(&r, &owner, None).await;
+        let id = id.to_string();
+        let parked = r.row(&id).await;
+        let held = r.reserved(&id).await;
 
         let next = r
             .assistants
-            .submit_tool_outputs(&owner, rid(), thread.as_str(), &made.id, outputs())
+            .submit_tool_outputs(&owner, thread.as_str(), &id, outputs())
             .await
             .unwrap();
-        assert_ne!(next.id, made.id, "the continued run is a job of its own");
-        let second = r.row(&next.id).await;
-        assert_ne!(second.operation, first.operation);
+        assert_eq!(next.id, id, "the run keeps its id");
+        let resumed = r.row(&id).await;
+        assert_eq!(resumed.operation, parked.operation);
+        assert_eq!(resumed.state, AsyncJobState::Running);
+        assert!(resumed.poll_generation > parked.poll_generation);
+        assert_eq!(r.w.op_state(resumed.operation).await, "async_pending");
         assert_eq!(
-            r.part_of(second.operation).await,
-            1,
-            "the next operation is part 1"
-        );
-        assert_eq!(
-            r.w.settled_amount(first.operation).await,
-            Some(phase),
-            "the first phase is not touched"
+            r.reserved(&id).await,
+            held * Decimal::from(2),
+            "the bound of the next phase is added"
         );
         let (sent_thread, sent_run, sent) = locked(&r.stub.output_submits)[0].clone();
         assert_eq!(
@@ -767,17 +867,283 @@ async fn requires_action_settles_phase_then_submit_tool_outputs_opens_next_opera
             ("prov-thread", super::stub_runs::RUN_REF)
         );
         assert_eq!(sent.tool_outputs.len(), 1);
-        assert!(r.reserved(&next.id).await > Decimal::ZERO);
 
+        stub_usage(&r, 1200, 600);
         locked(&r.stub.run_polls).push_back(run("completed", Some((1200, 600))));
-        r.drive(&next.id).await;
-        assert!(r.settled(&next.id).await.unwrap() > Decimal::ZERO);
+        r.drive(&id).await;
+        assert_eq!(r.row(&id).await.state, AsyncJobState::Finished);
+        assert_eq!(r.spend_events(resumed.operation).await, 1);
+        assert_eq!(r.billed_tokens(resumed.operation).await, (1200, 600));
+        assert_eq!(
+            r.basis_of(resumed.operation).await.as_deref(),
+            Some("authoritative")
+        );
         let done = r
             .assistants
-            .submit_tool_outputs(&owner, rid(), thread.as_str(), &next.id, outputs())
+            .submit_tool_outputs(&owner, thread.as_str(), &id, outputs())
             .await
             .unwrap_err();
         assert!(matches!(done, AppError::InvalidRequest { .. }), "{done:?}");
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn tool_outputs_a_hard_budget_cannot_hold_send_nothing_and_leave_the_run_waiting() {
+    bounded(async {
+        let r = runs_world("run_continue_budget", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, id) = parked_run(&r, &owner, None).await;
+        let id = id.to_string();
+        let parked = r.row(&id).await;
+        let held = r.reserved(&id).await;
+        sqlx::query!(
+            "UPDATE budget_accounts SET hard_limit = $1 WHERE hard_limit IS NOT NULL",
+            held * Decimal::new(15, 1)
+        )
+        .execute(&r.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+
+        let refused = r
+            .assistants
+            .submit_tool_outputs(&owner, thread.as_str(), &id, outputs())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                AppError::Admission(
+                    litellm_app::admission::AdmissionFailure::BudgetExceeded { .. }
+                )
+            ),
+            "{refused:?}"
+        );
+        assert!(locked(&r.stub.output_submits).is_empty());
+        let after = r.row(&id).await;
+        assert_eq!(after.state, AsyncJobState::AwaitingInput);
+        assert_eq!(after.poll_generation, parked.poll_generation);
+        assert_eq!(r.reserved(&id).await, held);
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_run_nobody_goes_on_with_is_cancelled_and_charged_its_stop_bound_once() {
+    bounded(async {
+        let r = runs_world("run_abandoned", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (_, id) = parked_run(&r, &owner, None).await;
+        let id = id.to_string();
+        let parked = r.row(&id).await;
+        let bound = r.upper_bound(parked.operation).await;
+        assert!(bound > Decimal::ZERO);
+
+        r.expire(&id).await;
+        r.w.pass().await;
+        assert_eq!(
+            r.stub.cancels.load(Ordering::SeqCst),
+            1,
+            "the run is stopped upstream"
+        );
+        assert_eq!(r.row(&id).await.state, AsyncJobState::Finished);
+        assert_eq!(r.w.op_state(parked.operation).await, "settled");
+        assert_eq!(
+            r.basis_of(parked.operation).await.as_deref(),
+            Some("partial_evidence")
+        );
+        assert_eq!(r.w.settled_amount(parked.operation).await, Some(bound));
+        assert_eq!(r.spend_events(parked.operation).await, 1);
+        assert_eq!(r.audit_count("async_job_abandoned_charged", &id).await, 1);
+        assert_eq!(r.alert_count("async_job_abandoned_charged", &id).await, 1);
+
+        r.drive(&id).await;
+        assert_eq!(r.spend_events(parked.operation).await, 1);
+        assert_eq!(r.audit_count("async_job_abandoned_charged", &id).await, 1);
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_wait_ends_at_the_smaller_of_the_ttl_and_the_providers_expiry() {
+    bounded(async {
+        let r = runs_world("run_wait_min", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let now = r.w.now().as_second();
+        for (case, shown, expect) in [
+            (
+                "expiry sooner than the ttl",
+                Some(expiring(now + 600)),
+                540..=600,
+            ),
+            (
+                "expiry later than the ttl",
+                Some(expiring(now + 7200)),
+                3500..=3600,
+            ),
+            ("no expiry shown", None, 3500..=3600),
+        ] {
+            let (thread, assistant) = r.thread_and_assistant(&owner).await;
+            let made = r
+                .assistants
+                .create(
+                    &owner,
+                    rid(),
+                    thread.as_str(),
+                    run_body(&assistant, Some(100)),
+                )
+                .await
+                .unwrap();
+            locked(&r.stub.run_polls)
+                .push_back(shown.unwrap_or_else(|| run("requires_action", None)));
+            r.drive(&made.id).await;
+            let parked = r.row(&made.id).await;
+            let window = parked.deadline_at.as_second() - r.w.now().as_second();
+            assert!(expect.contains(&window), "{case}: {window}");
+        }
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_run_the_provider_ended_before_the_wait_does_is_settled_on_its_usage_not_charged() {
+    bounded(async {
+        let r = runs_world("run_ended_while_waiting", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (_, id) = parked_run(&r, &owner, None).await;
+        let id = id.to_string();
+        let parked = r.row(&id).await;
+        stub_usage(&r, 700, 300);
+        locked(&r.stub.run_polls).push_back(run("expired", Some((700, 300))));
+        r.expire(&id).await;
+        r.w.pass().await;
+        assert_eq!(r.row(&id).await.state, AsyncJobState::Finished);
+        assert_eq!(r.billed_tokens(parked.operation).await, (700, 300));
+        assert_eq!(
+            r.basis_of(parked.operation).await.as_deref(),
+            Some("authoritative")
+        );
+        assert_eq!(r.stub.cancels.load(Ordering::SeqCst), 0);
+        assert_eq!(r.audit_count("async_job_abandoned_charged", &id).await, 0);
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_refused_continuation_leaves_the_run_waiting_and_an_abandoned_one_is_charged_the_stop_bound()
+ {
+    bounded(async {
+        let r = runs_world("run_continue_refused", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, id) = parked_run(&r, &owner, None).await;
+        let id = id.to_string();
+        let parked = r.row(&id).await;
+        let stop_bound = dec(parked.metadata["stop_bound"].as_str().unwrap());
+        *locked(&r.stub.output_refuse) = Some(super::leaky(Some(500), true));
+
+        let refused = r
+            .assistants
+            .submit_tool_outputs(&owner, thread.as_str(), &id, outputs())
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, AppError::Upstream(_)), "{refused:?}");
+        let back = r.row(&id).await;
+        assert_eq!(back.state, AsyncJobState::AwaitingInput);
+        assert_eq!(
+            back.deadline_at, parked.deadline_at,
+            "the wait keeps its end"
+        );
+        assert!(r.upper_bound(parked.operation).await > stop_bound);
+
+        r.expire(&id).await;
+        r.w.pass().await;
+        assert_eq!(
+            r.w.settled_amount(parked.operation).await,
+            Some(stop_bound),
+            "an increase that never ran is not charged"
+        );
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_run_that_waits_for_input_can_be_cancelled_and_settles_on_its_usage() {
+    bounded(async {
+        let r = runs_world("run_cancel_waiting", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, id) = parked_run(&r, &owner, None).await;
+        let id = id.to_string();
+        let parked = r.row(&id).await;
+        r.assistants
+            .cancel(&owner, thread.as_str(), &id)
+            .await
+            .unwrap();
+        r.w.pass().await;
+        assert_eq!(r.stub.cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(r.row(&id).await.state, AsyncJobState::Cancelling);
+
+        stub_usage(&r, 300, 100);
+        locked(&r.stub.run_polls).push_back(run("cancelled", Some((300, 100))));
+        r.drive(&id).await;
+        assert_eq!(r.row(&id).await.state, AsyncJobState::Finished);
+        assert_eq!(r.billed_tokens(parked.operation).await, (300, 100));
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_end_that_contradicts_the_usage_shown_at_the_stop_still_settles_and_is_reported() {
+    bounded(async {
+        let r = runs_world("run_usage_anomaly", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, id) = parked_run(&r, &owner, Some((1000, 500))).await;
+        let id = id.to_string();
+        let parked = r.row(&id).await;
+        assert_eq!(parked.metadata["observed_usage"]["prompt_tokens"], 1000);
+        r.assistants
+            .submit_tool_outputs(&owner, thread.as_str(), &id, outputs())
+            .await
+            .unwrap();
+        stub_usage(&r, 900, 700);
+        locked(&r.stub.run_polls).clear();
+        locked(&r.stub.run_polls).push_back(run("completed", Some((900, 700))));
+        r.drive(&id).await;
+        assert_eq!(r.row(&id).await.state, AsyncJobState::Finished);
+        assert_eq!(r.billed_tokens(parked.operation).await, (900, 700));
+        assert_eq!(
+            r.basis_of(parked.operation).await.as_deref(),
+            Some("authoritative")
+        );
+        assert_eq!(r.audit_count("async_job_usage_anomaly", &id).await, 1);
+        assert_eq!(r.alert_count("async_job_usage_anomaly", &id).await, 1);
+
+        let (thread, calm) = parked_run(&r, &owner, Some((1000, 500))).await;
+        let calm = calm.to_string();
+        r.assistants
+            .submit_tool_outputs(&owner, thread.as_str(), &calm, outputs())
+            .await
+            .unwrap();
+        stub_usage(&r, 1200, 600);
+        locked(&r.stub.run_polls).clear();
+        locked(&r.stub.run_polls).push_back(run("completed", Some((1200, 600))));
+        r.drive(&calm).await;
+        assert_eq!(r.row(&calm).await.state, AsyncJobState::Finished);
+        assert_eq!(r.audit_count("async_job_usage_anomaly", &calm).await, 0);
+        assert_eq!(r.alert_count("async_job_usage_anomaly", &calm).await, 0);
         r.w.close().await;
     })
     .await;
@@ -813,7 +1179,7 @@ async fn tool_outputs_take_exactly_call_ids_and_text() {
             let body: assistants::SubmitToolOutputsRequest = serde_json::from_value(body).unwrap();
             let error = r
                 .assistants
-                .submit_tool_outputs(&owner, rid(), thread.as_str(), &made.id, body)
+                .submit_tool_outputs(&owner, thread.as_str(), &made.id, body)
                 .await
                 .unwrap_err();
             assert!(
@@ -865,7 +1231,7 @@ async fn assistants_run_entry_points_enforce_ownership_with_one_answer() {
                     .await
                     .unwrap_err(),
                 r.assistants
-                    .submit_tool_outputs(who, rid(), thread.as_str(), &made.id, outputs())
+                    .submit_tool_outputs(who, thread.as_str(), &made.id, outputs())
                     .await
                     .unwrap_err(),
                 r.assistants
@@ -887,7 +1253,7 @@ async fn assistants_run_entry_points_enforce_ownership_with_one_answer() {
                 .await
                 .unwrap_err(),
             r.assistants
-                .submit_tool_outputs(&owner, rid(), other_thread.as_str(), &made.id, outputs())
+                .submit_tool_outputs(&owner, other_thread.as_str(), &made.id, outputs())
                 .await
                 .unwrap_err(),
         ];
@@ -1264,7 +1630,7 @@ async fn derived_jobs_are_judged_against_the_deployment_as_it_is_now() {
         r.w.rig.publish().await;
         let continued = r
             .assistants
-            .submit_tool_outputs(&owner, rid(), thread.as_str(), &made.id, outputs())
+            .submit_tool_outputs(&owner, thread.as_str(), &made.id, outputs())
             .await
             .unwrap_err();
         let chained = r
@@ -1328,133 +1694,4 @@ fn usage_of(detail: &Value) -> Option<&Value> {
         Value::Object(map) => map.get("usage").or_else(|| map.values().find_map(usage_of)),
         _ => None,
     }
-}
-
-#[tokio::test]
-#[serial_test::serial(pg_heavy)]
-async fn a_continued_run_settles_only_what_earlier_phases_did_not() {
-    bounded(async {
-        let r = runs_world("run_cumulative_difference", hard("100"), None).await;
-        let owner = r.w.owner().await;
-        let (thread, assistant) = r.thread_and_assistant(&owner).await;
-        let made = r
-            .assistants
-            .create(
-                &owner,
-                rid(),
-                thread.as_str(),
-                run_body(&assistant, Some(100)),
-            )
-            .await
-            .unwrap();
-        let first = r.row(&made.id).await;
-        locked(&r.stub.run_polls).push_back(run("requires_action", Some((1000, 500))));
-        r.drive(&made.id).await;
-        assert_eq!(r.billed_tokens(first.operation).await, (1000, 500));
-        assert_eq!(
-            r.basis_of(first.operation).await.as_deref(),
-            Some("authoritative")
-        );
-
-        locked(&r.stub.run_polls).push_back(run("requires_action", Some((1000, 500))));
-        let next = r
-            .assistants
-            .submit_tool_outputs(&owner, rid(), thread.as_str(), &made.id, outputs())
-            .await
-            .unwrap();
-        let second = r.row(&next.id).await;
-        locked(&r.stub.run_polls).push_back(run("completed", Some((1200, 600))));
-        r.drive(&next.id).await;
-        assert_eq!(
-            r.billed_tokens(second.operation).await,
-            (200, 100),
-            "the second phase pays the difference, not the run's whole usage again"
-        );
-        assert_eq!(
-            r.basis_of(second.operation).await.as_deref(),
-            Some("authoritative")
-        );
-        r.w.close().await;
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial_test::serial(pg_heavy)]
-async fn a_total_below_what_earlier_phases_settled_stays_unsettled() {
-    bounded(async {
-        let r = runs_world("run_negative_difference", hard("100"), None).await;
-        let owner = r.w.owner().await;
-        let (thread, assistant) = r.thread_and_assistant(&owner).await;
-        let made = r
-            .assistants
-            .create(
-                &owner,
-                rid(),
-                thread.as_str(),
-                run_body(&assistant, Some(100)),
-            )
-            .await
-            .unwrap();
-        locked(&r.stub.run_polls).push_back(run("requires_action", Some((1000, 500))));
-        r.drive(&made.id).await;
-        locked(&r.stub.run_polls).push_back(run("requires_action", Some((1000, 500))));
-        let next = r
-            .assistants
-            .submit_tool_outputs(&owner, rid(), thread.as_str(), &made.id, outputs())
-            .await
-            .unwrap();
-        let second = r.row(&next.id).await;
-        locked(&r.stub.run_polls).push_back(run("completed", Some((900, 700))));
-        r.drive(&next.id).await;
-        let after = r.row(&next.id).await;
-        assert_ne!(after.state, AsyncJobState::Finished);
-        assert_eq!(r.spend_events(second.operation).await, 0);
-        assert_eq!(r.w.settled_amount(second.operation).await, None);
-        assert!(
-            r.reserved(&next.id).await > Decimal::ZERO,
-            "the reservation is kept"
-        );
-        r.w.close().await;
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial_test::serial(pg_heavy)]
-async fn requires_action_without_usage_stays_unsettled_and_cannot_be_continued() {
-    bounded(async {
-        let r = runs_world("run_no_usage_at_stop", hard("100"), None).await;
-        let owner = r.w.owner().await;
-        let (thread, assistant) = r.thread_and_assistant(&owner).await;
-        let made = r
-            .assistants
-            .create(
-                &owner,
-                rid(),
-                thread.as_str(),
-                run_body(&assistant, Some(100)),
-            )
-            .await
-            .unwrap();
-        let first = r.row(&made.id).await;
-        locked(&r.stub.run_polls).push_back(run("requires_action", None));
-        r.drive(&made.id).await;
-        let stopped = r.row(&made.id).await;
-        assert_ne!(stopped.state, AsyncJobState::Finished);
-        assert_eq!(r.spend_events(first.operation).await, 0);
-        assert_eq!(r.w.settled_amount(first.operation).await, None);
-        assert!(
-            r.reserved(&made.id).await > Decimal::ZERO,
-            "the reservation is kept"
-        );
-        let early = r
-            .assistants
-            .submit_tool_outputs(&owner, rid(), thread.as_str(), &made.id, outputs())
-            .await
-            .unwrap_err();
-        assert!(matches!(early, AppError::ResourceNotReady), "{early:?}");
-        r.w.close().await;
-    })
-    .await;
 }

@@ -51,6 +51,7 @@ pub(crate) struct StubRuns {
     pub(crate) eval_submits: Mutex<Vec<(String, evals::CreateRunRequest)>>,
     pub(crate) run_submits: Mutex<Vec<(String, assistants::CreateRunRequest)>>,
     pub(crate) output_submits: Mutex<Vec<(String, String, assistants::SubmitToolOutputsRequest)>>,
+    pub(crate) output_refuse: Mutex<Option<UpstreamError>>,
     pub(crate) submits: Mutex<Vec<interactions::CreateRequest>>,
     pub(crate) creates: Mutex<Vec<interactions::CreateRequest>>,
     pub(crate) deletes: Mutex<Vec<String>>,
@@ -73,6 +74,7 @@ impl Default for StubRuns {
             eval_submits: Mutex::default(),
             run_submits: Mutex::default(),
             output_submits: Mutex::default(),
+            output_refuse: Mutex::default(),
             submits: Mutex::default(),
             creates: Mutex::default(),
             deletes: Mutex::default(),
@@ -398,7 +400,11 @@ impl AssistantsProvider for StubRuns {
             run.expose().to_owned(),
             call.request,
         ));
-        Box::pin(ready(Ok(ProviderJobRef::new(RUN_REF))))
+        let refused = locked(&self.output_refuse).clone();
+        Box::pin(ready(match refused {
+            Some(error) => Err(error),
+            None => Ok(ProviderJobRef::new(RUN_REF)),
+        }))
     }
 
     fn stream_run<'a>(

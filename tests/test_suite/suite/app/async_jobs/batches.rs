@@ -230,6 +230,8 @@ async fn batches_world(case: &str, budget: Budget, rate: Option<RateLimits>) -> 
             clock: Arc::clone(&w.rig.svc.clock),
             ids: Arc::new(UlidGen),
             metrics: Arc::new(Recorder::default()) as Arc<dyn JobMetrics>,
+            audit: super::audit_of(&w.rig),
+            ops: super::ops_of(&w.rig),
         },
         JobsConfig::default(),
     );

@@ -284,6 +284,8 @@ pub(super) async fn world_limited(
             clock: Arc::clone(&rig.svc.clock),
             ids: Arc::new(UlidGen),
             metrics: Arc::clone(&metrics) as Arc<dyn JobMetrics>,
+            audit: audit_of(&rig),
+            ops: ops_of(&rig),
         },
         JobsConfig::default(),
     );
@@ -352,7 +354,6 @@ impl World {
             completion_window: Duration::from_secs(24 * 3600),
             metadata: json!({}),
             effects: Vec::new(),
-            part_index: 0,
             child_of: None,
         }
     }
@@ -511,4 +512,15 @@ impl World {
     pub(super) async fn close(self) {
         self.rig.close().await;
     }
+}
+
+pub(super) fn audit_of(rig: &Rig) -> Arc<dyn litellm_ports::audit::AuditSink> {
+    Arc::new(litellm_infra_postgres::audit::PgAuditSink::new(rig.pools()))
+}
+
+pub(super) fn ops_of(rig: &Rig) -> Arc<dyn litellm_ports::alerting::OpsAlertWriter> {
+    Arc::new(litellm_infra_postgres::integrations::PgOpsAlertWriter::new(
+        rig.pools(),
+        Arc::clone(&rig.svc.clock),
+    ))
 }

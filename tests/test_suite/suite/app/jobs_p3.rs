@@ -1189,6 +1189,19 @@ impl BillingRepo for LedgerDown {
         self.inner.rebound(op, new_bound, lease).await
     }
 
+    async fn continue_async_job(
+        &self,
+        op: OperationId,
+        job: litellm_domain::managed::ManagedId,
+        phase: UpperBound,
+        deadline_at: jiff::Timestamp,
+        first_poll_in: std::time::Duration,
+    ) -> Result<u64, ledger::AdmitError> {
+        self.inner
+            .continue_async_job(op, job, phase, deadline_at, first_poll_in)
+            .await
+    }
+
     async fn accept_async(
         &self,
         op: OperationId,
