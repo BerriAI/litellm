@@ -13,6 +13,7 @@ use litellm_domain::ids::{
 };
 use litellm_domain::jobs::JobKind;
 use litellm_domain::managed::ManagedId;
+use litellm_domain::money::Money;
 use litellm_domain::responses::Owner;
 use litellm_domain::state::async_job::{
     AsyncJobEvent, AsyncJobState, transition as job_transition,
@@ -20,19 +21,21 @@ use litellm_domain::state::async_job::{
 use litellm_domain::state::managed_resource::ResourceState;
 use litellm_ports::async_jobs::{
     Advance, AsyncJobRepo, AsyncJobRow, CancelRequest, ClaimedJob, JobStoreError, LastError,
-    NewDerivedResource, OperationFacts, Write,
+    NewDerivedResource, OperationFacts, Park, Write,
 };
 use litellm_ports::responses::SealedBytes;
+use rust_decimal::Decimal;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::billing::{Statements, register_derived};
-use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
+use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::pools::PgPools;
 
-const STATES: [AsyncJobState; 8] = [
+const STATES: [AsyncJobState; 9] = [
     AsyncJobState::Submitting,
     AsyncJobState::Running,
+    AsyncJobState::AwaitingInput,
     AsyncJobState::Cancelling,
     AsyncJobState::Finalizing,
     AsyncJobState::Finished,
@@ -161,6 +164,7 @@ struct RawClaim {
     catalog_version_id: Uuid,
     overrides_revision: i64,
     provider: Option<String>,
+    reserved: Decimal,
 }
 
 impl RawClaim {
@@ -178,6 +182,7 @@ impl RawClaim {
                     ),
                 },
                 provider: self.provider,
+                reserved: Money::new(self.reserved),
             },
             row,
         })
@@ -286,6 +291,74 @@ impl PgAsyncJobRepo {
         Ok(Write::Applied(to))
     }
 
+    async fn park_in(&self, claim: &ClaimedJob, park: Park) -> Result<Write, JobStoreError> {
+        let mut tx = self.jobs.begin().await.map_err(db)?;
+        let Some(locked) = lock(&mut tx, &claim.row.job).await? else {
+            return Err(JobStoreError::Corrupt("the job row vanished".to_owned()));
+        };
+        if locked.generation != generation_i64(claim)? {
+            tx.rollback().await.map_err(db)?;
+            return stale(locked.generation);
+        }
+        let to = job_transition(locked.state, AsyncJobEvent::InputRequired).map_err(invalid)?;
+        sqlx::query!(
+            "UPDATE async_jobs
+                SET state = $2, provider_status = $3,
+                    deadline_at = timestamptz 'epoch' + $4::bigint * interval '1 microsecond',
+                    next_poll_at = timestamptz 'epoch' + $4::bigint * interval '1 microsecond',
+                    poll_owner = NULL, poll_lease_until = NULL, last_error = NULL
+              WHERE job_id = $1",
+            claim.row.job.as_str(),
+            to.name(),
+            park.provider_status,
+            ts_to_micros(park.abandon_at)
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        sqlx::query!(
+            "UPDATE managed_resources
+                SET metadata = metadata
+                    || jsonb_build_object('stop_bound', $2::text, 'observed_usage', $3::jsonb)
+              WHERE id = $1",
+            claim.row.job.as_str(),
+            park.stop_bound.amount().to_string(),
+            park.observed_usage
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(Write::Applied(to))
+    }
+
+    async fn revert_continue_in(
+        &self,
+        id: &ManagedId,
+        generation: u64,
+        abandon_at: Timestamp,
+    ) -> Result<bool, JobStoreError> {
+        let back = job_transition(AsyncJobState::Running, AsyncJobEvent::InputRequired)
+            .map_err(invalid)?;
+        sqlx::query!(
+            "UPDATE async_jobs
+                SET state = $2,
+                    deadline_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
+                    next_poll_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
+                    poll_owner = NULL, poll_lease_until = NULL
+              WHERE job_id = $1 AND state = $4 AND poll_generation = $5",
+            id.as_str(),
+            back.name(),
+            ts_to_micros(abandon_at),
+            AsyncJobState::Running.name(),
+            i64::try_from(generation).map_err(|_| corrupt("poll_generation"))?
+        )
+        .execute(&self.pool)
+        .await
+        .map(|done| done.rows_affected() > 0)
+        .map_err(db)
+    }
+
     async fn finish_late_in(
         &self,
         claim: &ClaimedJob,
@@ -369,7 +442,7 @@ impl AsyncJobRepo for PgAsyncJobRepo {
             let raw = sqlx::query!(
                 r#"WITH due AS (
                      SELECT j.job_id FROM async_jobs j
-                      WHERE j.state IN ('running', 'cancelling', 'finalizing', 'timed_out')
+                      WHERE j.state IN ('running', 'awaiting_input', 'cancelling', 'finalizing', 'timed_out')
                         AND j.next_poll_at <= clock_timestamp()
                         AND (j.poll_lease_until IS NULL OR j.poll_lease_until < clock_timestamp())
                         AND EXISTS (SELECT 1 FROM billing_operations o WHERE o.id = j.operation_id)
@@ -402,7 +475,8 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                           (extract(epoch from up.finalized_at) * 1000000)::bigint AS "finalized_us",
                           (extract(epoch from o.event_at) * 1000000)::bigint AS "event_us!",
                           o.catalog_version_id AS "catalog_version_id!",
-                          o.overrides_revision AS "overrides_revision!", o.provider
+                          o.overrides_revision AS "overrides_revision!", o.provider,
+                          o.upper_bound AS "reserved!"
                      FROM up
                      JOIN teams t ON t.id = up.team_id
                      JOIN managed_resources r ON r.id = up.job_id
@@ -446,6 +520,7 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                         catalog_version_id: r.catalog_version_id,
                         overrides_revision: r.overrides_revision,
                         provider: r.provider,
+                        reserved: r.reserved,
                     }
                     .into_claim()
                 })
@@ -460,7 +535,7 @@ impl AsyncJobRepo for PgAsyncJobRepo {
         Box::pin(async move {
             let updated = sqlx::query_scalar!(
                 r#"WITH prev AS (SELECT cancel_requested_at FROM async_jobs
-                                  WHERE job_id = $1 AND state IN ('running', 'cancelling')
+                                  WHERE job_id = $1 AND state IN ('running', 'awaiting_input', 'cancelling')
                                     FOR UPDATE)
                    UPDATE async_jobs j
                       SET cancel_requested_at = COALESCE(j.cancel_requested_at, clock_timestamp()),
@@ -546,6 +621,23 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                 }
             }
         })
+    }
+
+    fn park<'a>(
+        &'a self,
+        claim: &'a ClaimedJob,
+        park: Park,
+    ) -> BoxFuture<'a, Result<Write, JobStoreError>> {
+        Box::pin(self.park_in(claim, park))
+    }
+
+    fn revert_continue<'a>(
+        &'a self,
+        id: &'a ManagedId,
+        generation: u64,
+        abandon_at: Timestamp,
+    ) -> BoxFuture<'a, Result<bool, JobStoreError>> {
+        Box::pin(self.revert_continue_in(id, generation, abandon_at))
     }
 
     fn finish_late<'a>(

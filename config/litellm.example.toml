@@ -424,6 +424,10 @@ no_deleter_timeout_minutes = 60
 # How long a poller holds the job it claimed before another instance may claim it, in minutes
 # (1 to 60).
 poll_lease_minutes = 2
+# How long an assistants run that stopped for tool outputs waits for them, in seconds (1 to 86400).
+# A run nobody continues is cancelled upstream and charged what it had reserved at the stop. The
+# provider's own expiry of the run ends the wait earlier.
+assistants_run_input_ttl = 3600
 
 [passthrough]
 # A built-in route beats a configured endpoint inside the same wildcard prefix.

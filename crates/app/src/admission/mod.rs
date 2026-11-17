@@ -1482,6 +1482,25 @@ where
             .map_err(|error| AdmissionFailure::from_admit(error, &p.facts.team.scope))
     }
 
+    /// The continuation of an asynchronous job that waits for input (§8.18.6.8): the bound of the
+    /// next phase is added to the job's operation and the job goes back to `running` in one
+    /// ledger transaction. A budget that cannot hold the increase refuses with nothing changed.
+    /// Returns the poll generation the job has now.
+    pub async fn continue_async_job(
+        &self,
+        p: &Principal,
+        op: OperationId,
+        job: &ManagedId,
+        phase: UpperBound,
+        deadline_at: jiff::Timestamp,
+        first_poll_in: std::time::Duration,
+    ) -> Result<u64, AdmissionFailure> {
+        self.repo
+            .continue_async_job(op, job.clone(), phase, deadline_at, first_poll_in)
+            .await
+            .map_err(|error| AdmissionFailure::from_admit(error, &p.facts.team.scope))
+    }
+
     /// The hand-off of an asynchronous job (§8.18.6.2), step 8 of the AsyncJob shape: the
     /// dispatched operation of `key` becomes `async_pending` together with the job, in one ledger
     /// transaction, and only then are the token reservation settled to `actual_tokens` and the

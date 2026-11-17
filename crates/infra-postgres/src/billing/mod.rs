@@ -46,8 +46,8 @@ use litellm_ports::billing::{
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::jobs::LeaderLease;
-use litellm_ports::telemetry::{NoopPlatformMetrics, PlatformMetrics};
 use litellm_ports::responses::SealedBytes;
+use litellm_ports::telemetry::{NoopPlatformMetrics, PlatformMetrics};
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use sqlx::PgPool;
 use tracing::Instrument;
@@ -261,7 +261,8 @@ impl BillingRepo for PgBillingRepo {
                         && unpriced.contains(&item.op)
                 })
                 .count();
-            self.metrics.price_missing(u64::try_from(applied).unwrap_or(u64::MAX));
+            self.metrics
+                .price_missing(u64::try_from(applied).unwrap_or(u64::MAX));
         }
         result
     }
@@ -353,6 +354,28 @@ impl BillingRepo for PgBillingRepo {
             .instrument(span.clone())
             .await
             .map(drop);
+        n.record(&span);
+        result
+    }
+
+    async fn continue_async_job(
+        &self,
+        op: OperationId,
+        job: ManagedId,
+        phase: UpperBound,
+        deadline_at: jiff::Timestamp,
+        first_poll_in: Duration,
+    ) -> Result<u64, AdmitError> {
+        let span = txn_span!("billing.continue_job_txn");
+        let mut n = Statements::default();
+        let request = admit::ContinueJob {
+            phase,
+            deadline_at,
+            first_poll_in,
+        };
+        let result = admit::continue_job(&self.pool, op, &job, request, &mut n)
+            .instrument(span.clone())
+            .await;
         n.record(&span);
         result
     }

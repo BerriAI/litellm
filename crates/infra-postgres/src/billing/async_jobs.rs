@@ -20,9 +20,10 @@ use super::{Statements, generation_of, parse_state, persistence};
 use crate::ids::{duration_to_micros, to_uuid, ts_to_micros};
 use crate::resources::{insert_in, put_binding_in};
 
-const JOB_STATES: [AsyncJobState; 8] = [
+const JOB_STATES: [AsyncJobState; 9] = [
     AsyncJobState::Submitting,
     AsyncJobState::Running,
+    AsyncJobState::AwaitingInput,
     AsyncJobState::Cancelling,
     AsyncJobState::Finalizing,
     AsyncJobState::Finished,

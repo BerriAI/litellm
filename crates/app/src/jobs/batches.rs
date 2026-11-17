@@ -454,7 +454,6 @@ impl BatchesService {
             completion_window: Duration::from_secs(24 * 3600),
             metadata,
             effects,
-            part_index: 0,
             child_of: None,
         };
         let job = self

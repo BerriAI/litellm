@@ -42,8 +42,9 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::async_jobs::{
-    AsyncJobService, ChildOf, Finalized, JobAdmission, JobCreate, JobEndpoint, JobTarget,
-    authorize_deployment, current_price_version, resolve_group, sanitize_status,
+    AsyncJobService, Awaiting, ChildOf, Continuation, Finalized, JobAdmission, JobCreate,
+    JobEndpoint, JobTarget, authorize_deployment, current_price_version, resolve_group,
+    sanitize_status,
 };
 use crate::auth::Principal;
 use crate::catalog::lookup;
@@ -55,7 +56,6 @@ use crate::resources::files::{base_url, gateway_fault, view_of};
 use crate::resources::misc::{ASSISTANT, EVAL, EVAL_RUN, THREAD, references, rewritten};
 use crate::router::group_deployments;
 
-const REQUIRES_ACTION: &str = "requires_action";
 const FILE: &str = "file";
 const BYTES_PER_TOKEN_FLOOR: u64 = 1;
 
@@ -599,54 +599,10 @@ impl AssistantsRunsEndpoint {
     }
 }
 
-/// The tokens of a run that earlier phases already settled. A run that went through
-/// `requires_action` reports one usage for the whole run, so each phase settles only what
-/// the earlier ones did not.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Tokens {
-    prompt: u64,
-    completion: u64,
-}
-
-const PRIOR_PROMPT: &str = "prior_prompt_tokens";
-const PRIOR_COMPLETION: &str = "prior_completion_tokens";
-
-impl Tokens {
-    fn carried(metadata: &Value) -> Tokens {
-        let read = |key: &str| metadata.get(key).and_then(Value::as_u64).unwrap_or(0);
-        Tokens {
-            prompt: read(PRIOR_PROMPT),
-            completion: read(PRIOR_COMPLETION),
-        }
-    }
-
-    /// What `total` adds to `self`; `None` for a total below what was settled, which nothing
-    /// explains and which therefore settles nothing.
-    fn rest_of(self, total: &assistants::RunUsage) -> Option<Tokens> {
-        Some(Tokens {
-            prompt: total.prompt_tokens.checked_sub(self.prompt)?,
-            completion: total.completion_tokens.checked_sub(self.completion)?,
-        })
-    }
-
-    /// The tokens settled once a phase that stopped with `live` is settled on top of `self`.
-    fn after(self, live: &assistants::Run) -> Tokens {
-        match live.usage.value() {
-            Some(total) if self.rest_of(total).is_some() => Tokens {
-                prompt: total.prompt_tokens,
-                completion: total.completion_tokens,
-            },
-            _ => self,
-        }
-    }
-}
-
 fn run_poll(run: assistants::Run) -> JobPoll<assistants::Run> {
     match run.stage() {
-        RunStage::Active => JobPoll::Running(run),
-        RunStage::RequiresAction | RunStage::Completed => {
-            JobPoll::Terminal(run, JobTerminal::Completed)
-        }
+        RunStage::Active | RunStage::RequiresAction => JobPoll::Running(run),
+        RunStage::Completed => JobPoll::Terminal(run, JobTerminal::Completed),
         RunStage::Failed => JobPoll::Terminal(run, JobTerminal::Failed),
         RunStage::Cancelled => JobPoll::Terminal(run, JobTerminal::Cancelled),
         RunStage::Expired => JobPoll::Terminal(run, JobTerminal::Expired),
@@ -729,21 +685,13 @@ impl JobEndpoint for AssistantsRunsEndpoint {
         Box::pin(async move {
             let deployment = target.deployment.id;
             let (usage, basis) = match (status.usage.value(), terminal) {
-                (Some(total), _) => {
-                    let Some(settled) = Tokens::carried(target.metadata).rest_of(total) else {
-                        return Err(unprovable(
-                            "run usage is below what earlier phases settled",
-                            deployment,
-                        ));
-                    };
+                (Some(_), _) => {
                     let port = self.up.port(target.deployment, |f| f.assistants.as_ref())?;
                     let base = base_url(target.deployment)?;
                     let view = view_of(target.deployment, &base);
-                    let mut usage = port
+                    let usage = port
                         .finalize_run(&view, target.credentials, job, status)
                         .await?;
-                    usage.input_uncached = settled.prompt;
-                    usage.output_text = settled.completion;
                     (usage, SettlementBasis::Authoritative)
                 }
                 (None, JobTerminal::Failed) => (Usage::default(), SettlementBasis::ProvenZero),
@@ -762,6 +710,41 @@ impl JobEndpoint for AssistantsRunsEndpoint {
 
     fn label(status: &assistants::Run) -> String {
         status.status.clone()
+    }
+
+    fn awaiting_input(status: &assistants::Run) -> Option<Awaiting> {
+        matches!(status.stage(), RunStage::RequiresAction).then(|| Awaiting {
+            expires_at: status
+                .extra
+                .get("expires_at")
+                .and_then(Value::as_i64)
+                .and_then(|seconds| Timestamp::from_second(seconds).ok()),
+            observed_usage: status.usage.value().map(|usage| {
+                json!({
+                    "prompt_tokens": usage.prompt_tokens,
+                    "completion_tokens": usage.completion_tokens,
+                })
+            }),
+        })
+    }
+
+    fn anomaly(status: &assistants::Run, metadata: &Value) -> Option<Value> {
+        let terminal = status.usage.value()?;
+        let observed = |key: &str| {
+            metadata
+                .pointer(&format!("/observed_usage/{key}"))
+                .and_then(Value::as_u64)
+        };
+        let (prompt, completion) = (observed("prompt_tokens")?, observed("completion_tokens")?);
+        (terminal.prompt_tokens < prompt || terminal.completion_tokens < completion).then(|| {
+            json!({
+                "terminal": {
+                    "prompt_tokens": terminal.prompt_tokens,
+                    "completion_tokens": terminal.completion_tokens,
+                },
+                "observed": { "prompt_tokens": prompt, "completion_tokens": completion },
+            })
+        })
     }
 }
 
@@ -954,7 +937,6 @@ impl AssistantsRunsService {
         let metadata = json!({
             "thread": thread_raw,
             "assistant": assistant_raw,
-            "part": 0,
             "max_completion_tokens": body.max_completion_tokens,
         });
         let admission = token_admission(bound, version, metadata, input, output);
@@ -1033,12 +1015,11 @@ impl AssistantsRunsService {
     }
 
     /// Answers the tool calls a run stopped for (`POST /v1/threads/{id}/runs/{run}/submit_tool_outputs`).
-    /// The run's operation was settled when it stopped; the answer opens the next one, admitted
-    /// like a new run, and the run goes on under the id this returns.
+    /// The run is one operation from its start to its end: the answer adds the bound of the next
+    /// phase to what the operation reserves, and the run goes on under the id it already has.
     pub async fn submit_tool_outputs(
         &self,
         principal: &Principal,
-        request_id: RequestId,
         thread_raw: &str,
         run_raw: &str,
         body: assistants::SubmitToolOutputsRequest,
@@ -1049,13 +1030,10 @@ impl AssistantsRunsService {
             .opened(JobKind::AssistantsRun, run_raw, principal)
             .await?;
         Self::on_thread(&row, thread_raw)?;
-        if running_states(row.state) {
-            return Err(AppError::ResourceNotReady);
-        }
-        if row.state != AsyncJobState::Finished
-            || row.provider_status.as_deref() != Some(REQUIRES_ACTION)
-        {
-            return Err(invalid("the run is not waiting for tool outputs"));
+        match row.state {
+            AsyncJobState::AwaitingInput => {}
+            state if running_states(state) => return Err(AppError::ResourceNotReady),
+            _ => return Err(invalid("the run is not waiting for tool outputs")),
         }
         let run = self.resources.get(run_raw, principal).await?;
         let group = run.placement.first().copied().ok_or(AppError::NotFound)?;
@@ -1071,62 +1049,30 @@ impl AssistantsRunsService {
             .map_err(|_| AppError::NotFound)?
             .clone();
         let version = current_price_version(&snapshot)?;
-        let stopped = read_back(
-            &self.jobs,
-            &*self.endpoint,
-            JobKind::AssistantsRun,
-            run_raw,
-            principal,
-        )
-        .await
-        .ok_or(AppError::ResourceNotReady)?;
-        let settled = Tokens::carried(&open.metadata).after(&stopped);
         let max_completion = open
             .metadata
             .get("max_completion_tokens")
             .and_then(Value::as_u64);
-        let (bound, input, output) =
-            self.bound(&snapshot, &open.deployment, max_completion, version);
-        let part = open
-            .metadata
-            .get("part")
-            .and_then(Value::as_u64)
-            .and_then(|part| part.checked_add(1))
-            .and_then(|part| u16::try_from(part).ok())
-            .ok_or_else(|| invalid("the run has been continued too many times"))?;
-        let metadata = json!({
-            "thread": thread_raw,
-            "assistant": meta_text(&row, "assistant"),
-            "part": part,
-            "max_completion_tokens": max_completion,
-            "continues": run_raw,
-            PRIOR_PROMPT: settled.prompt,
-            PRIOR_COMPLETION: settled.completion,
-        });
-        let admission = JobAdmission {
-            part_index: u32::from(part),
-            ..token_admission(bound, version, metadata, input, output)
-        };
+        let (phase, _, _) = self.bound(&snapshot, &open.deployment, max_completion, version);
         let created = RunCreate::Continue {
             thread: provider_thread,
             run: open.reference.clone(),
             body,
         };
-        let next = self
-            .jobs
-            .create(
+        self.jobs
+            .continue_job(
                 &*self.endpoint,
-                JobCreate {
+                Continuation {
                     principal,
-                    request_id,
-                    group,
-                    deployment: &open.deployment,
+                    row: &row,
+                    open: &open,
                     req: &created,
-                    admission,
+                    phase,
                 },
             )
             .await?;
-        Ok(run_view(&next, None))
+        let resumed = self.jobs.get(&*self.endpoint, run_raw, principal).await?;
+        Ok(run_view(&resumed.row, resumed.live.as_ref()))
     }
 }
 
