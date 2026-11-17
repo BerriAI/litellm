@@ -5929,7 +5929,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - 响应头对等：`x-litellm-adaptive-router-model`、`x-litellm-quality-router-*`、`x-litellm-request-prioritization-used` 等。
 - 会话亲和（`session_affinity_ttl_seconds`）：Redis `lgw:saff:{router_group}:{session}` → `{target_group_id, tier}`，复用时刷新 TTL。会话 id 的来源与 §8.3 亲和一致（`x-litellm-session-id`、`litellm_session_id`、`metadata.session_id`）。
 - 授权特性：旧系统的 `GATED_AUTO_ROUTER_CAPABILITIES`（heuristic_v2、capability classifier、llm_v2、customization）与"未授权时只允许修改一个路由器的调参"额度，统一纳入 §8.17 的 `feature_id` 与 `limits`，`auto_router_capability_limit` 作为 limits 中的一项。
-- **实现回写（P9 Task 38，`domain::smart_routing` 的 profile 规则）**
+- **实现回写（P9 Task 38，`domain::smart_routing` 的 profile 规则，用户已裁定按此执行）**
   - `router_profiles.config` 只存各 kind 自己的字段，未知字段一律拒绝（旧 `config.py` 的 `extra="allow"` 不保留，错放位置的键要报错而不是被静默转发）。tier 目标的 `litellm_params` 只接受 `reasoning_effort`、`max_tokens`、`temperature`、`thinking` 四个键，`api_base`、`api_key`、`base_url`、凭证与其他连接字段按未知字段拒绝。池（列表）不嵌套，池内 `model_name` 不重复。
   - 默认目标只有一个来源，即 `router_profiles.default_target` 列，各 kind 配置里不再有 `default_model` 字段：semantic 必须有，quality 可选，complexity 缺省时由 tiers 推导（`fallback_tier`，再 MEDIUM，再 SIMPLE），adaptive 不接受。
   - 写入时校验可传入"组名到组类型"的解析视图，profile 引用的所有组（tier、default、分类器、embedding、compactor）必须存在且不是 `smart_router` 组（不嵌套，防环），错误码 `unknown_group`、`nested_router`。读取快照时没有该视图，只校验结构与字段规则，配置无法加载的 profile 保留行并把 `config` 置空，不回退到任何默认值。
@@ -5966,10 +5966,10 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 #### 8.24.3 complexity_router
 
 **旧算法（已核实）**（`litellm/router_strategy/complexity_router/`，`README.md`、`config.py`、`complexity_router.py`、`tier_predictor.py`、`jev_classifier.py`、`fuse_presets.py`）
-- tier：NON_REASONING（只能在 llm、oss、custom 模式下选择启用）、SIMPLE、MEDIUM、COMPLEX、REASONING（:52-60, :91-106）。
+- tier：NON_REASONING（只能在 llm、oss 模式下选择启用，`custom` 不实现）、SIMPLE、MEDIUM、COMPLEX、REASONING（:52-60, :91-106）。
   - `tiers` 的值可以是模型字符串、对象 `{model_name, litellm_params}` 或列表（池）；
   - `tier_definitions` 可自定义，最多 8 个，名字 ≤ 64 字符。
-- `classifier_type` 取值：heuristic（默认）、heuristic_v2、llm、capability、llm_v2、custom、heuristic_first、hybrid、oss_classifier（别名 jev）。
+- `classifier_type` 取值：heuristic（默认）、heuristic_v2、llm、capability、llm_v2、heuristic_first、hybrid、oss_classifier（别名 jev）。旧系统的 `custom`（动态加载的 classifier plugin）不实现，写入时以 `unsupported` 拒绝（用户已裁定，见 §8.24.1 实现回写）。
 - **heuristic v1**（`complexity_router.py:1709-1957`）只对用户当前的问题打分，不含 system prompt：
   - token 估算：`len(text)//4`；
   - `tokenCount`：少于 15 记 −1，多于 400 记 +1，其余记 0；
