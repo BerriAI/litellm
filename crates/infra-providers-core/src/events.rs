@@ -88,3 +88,70 @@ pub fn sse_items<C: Send + 'static>(
     })
     .boxed()
 }
+
+type ParseNamed<C> = fn(Option<&str>, &str) -> Result<Parsed<C>, UpstreamError>;
+
+struct NamedState<C> {
+    frames: BoxStream<'static, Result<Frame, UpstreamError>>,
+    terminal: Option<Usage>,
+    parse: ParseNamed<C>,
+    finished: bool,
+}
+
+/// [`sse_items`] for a stream whose events carry a name (`event: thread.run.completed`) that the
+/// parser needs next to the data.
+pub fn sse_named_items<C: Send + 'static>(
+    response: OutboundResponse,
+    parse: ParseNamed<C>,
+) -> BoxStream<'static, Result<StreamItem<C>, UpstreamError>> {
+    let state = NamedState {
+        frames: sse_frames(response.into_stream()).boxed(),
+        terminal: None,
+        parse,
+        finished: false,
+    };
+    stream::unfold(state, |mut state| async move {
+        if state.finished {
+            return None;
+        }
+        loop {
+            match state.frames.next().await {
+                None => {
+                    state.finished = true;
+                    let end = state
+                        .terminal
+                        .take()
+                        .map_or_else(|| Err(truncated()), |usage| Ok(StreamItem::Usage(usage)));
+                    return Some((end, state));
+                }
+                Some(Err(err)) => {
+                    state.finished = true;
+                    return Some((Err(err), state));
+                }
+                Some(Ok(Frame::Sse(event))) => {
+                    if event.data == DONE_MARKER {
+                        continue;
+                    }
+                    match (state.parse)(event.event.as_deref(), &event.data) {
+                        Ok(Parsed::Skip) => continue,
+                        Ok(Parsed::Event { chunk, terminal }) => {
+                            if terminal.is_some() {
+                                state.terminal = terminal;
+                            }
+                            return Some((Ok(StreamItem::Event(chunk)), state));
+                        }
+                        Err(err) => {
+                            state.finished = true;
+                            return Some((Err(err), state));
+                        }
+                    }
+                }
+                Some(Ok(_)) => {
+                    state.finished = true;
+                    return Some((Err(malformed()), state));
+                }
+            }
+        }
+    })
+    .boxed()
+}
