@@ -336,11 +336,12 @@ impl PgAsyncJobRepo {
         &self,
         id: &ManagedId,
         generation: u64,
-        abandon_at: Timestamp,
+        park: Park,
     ) -> Result<bool, JobStoreError> {
         let back = job_transition(AsyncJobState::Running, AsyncJobEvent::InputRequired)
             .map_err(invalid)?;
-        sqlx::query!(
+        let mut tx = self.jobs.begin().await.map_err(db)?;
+        let reverted = sqlx::query!(
             "UPDATE async_jobs
                 SET state = $2,
                     deadline_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
@@ -349,14 +350,30 @@ impl PgAsyncJobRepo {
               WHERE job_id = $1 AND state = $4 AND poll_generation = $5",
             id.as_str(),
             back.name(),
-            ts_to_micros(abandon_at),
+            ts_to_micros(park.abandon_at),
             AsyncJobState::Running.name(),
             i64::try_from(generation).map_err(|_| corrupt("poll_generation"))?
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map(|done| done.rows_affected() > 0)
-        .map_err(db)
+        .map_err(db)?;
+        if reverted {
+            sqlx::query!(
+                "UPDATE managed_resources
+                    SET metadata = metadata
+                        || jsonb_build_object('stop_bound', $2::text, 'observed_usage', $3::jsonb)
+                  WHERE id = $1",
+                id.as_str(),
+                park.stop_bound.amount().to_string(),
+                park.observed_usage
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(reverted)
     }
 
     async fn finish_late_in(
@@ -635,9 +652,9 @@ impl AsyncJobRepo for PgAsyncJobRepo {
         &'a self,
         id: &'a ManagedId,
         generation: u64,
-        abandon_at: Timestamp,
+        park: Park,
     ) -> BoxFuture<'a, Result<bool, JobStoreError>> {
-        Box::pin(self.revert_continue_in(id, generation, abandon_at))
+        Box::pin(self.revert_continue_in(id, generation, park))
     }
 
     fn finish_late<'a>(

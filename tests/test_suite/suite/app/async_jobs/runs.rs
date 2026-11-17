@@ -1816,3 +1816,41 @@ async fn charging_an_abandoned_run_again_after_a_crash_charges_and_reports_nothi
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_continued_run_that_ends_without_usage_is_not_charged_the_stale_stop_bound() {
+    bounded(async {
+        let r = runs_world("run_stale_stop_bound", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, id) = parked_run(&r, &owner, Some((1000, 500))).await;
+        let id = id.to_string();
+        let parked = r.row(&id).await;
+        assert!(parked.metadata.get("stop_bound").is_some());
+        r.assistants
+            .submit_tool_outputs(&owner, thread.as_str(), &id, outputs())
+            .await
+            .unwrap();
+        let resumed = r.row(&id).await;
+        assert_eq!(resumed.state, AsyncJobState::Running);
+        assert!(resumed.metadata.get("stop_bound").is_none());
+        assert_eq!(
+            resumed.metadata["observed_usage"]["prompt_tokens"], 1000,
+            "the usage shown at the stop stays, the end is judged by it"
+        );
+
+        r.assistants
+            .cancel(&owner, thread.as_str(), &id)
+            .await
+            .unwrap();
+        locked(&r.stub.run_polls).clear();
+        r.w.pass().await;
+        locked(&r.stub.run_polls).push_back(run("cancelled", None));
+        r.drive(&id).await;
+        assert_ne!(r.row(&id).await.state, AsyncJobState::Finished);
+        assert_eq!(r.w.settled_amount(parked.operation).await, None);
+        assert_eq!(r.audit_count("async_job_abandoned_charged", &id).await, 0);
+        r.w.close().await;
+    })
+    .await;
+}

@@ -201,14 +201,15 @@ pub trait AsyncJobRepo: Send + Sync {
         park: Park,
     ) -> BoxFuture<'a, Result<Write, JobStoreError>>;
 
-    /// Puts a job whose continuation the provider refused back to `awaiting_input`, due again at
-    /// `abandon_at`, when it still is at `generation`, the one the continuation gave it; false when
-    /// a poller has claimed it since.
+    /// Puts a job whose continuation the provider refused back to `awaiting_input` as `park` had
+    /// left it (its end of the wait and its stop bound, which the continuation
+    /// cleared), when it still is at `generation`, the one the continuation gave it; false when a
+    /// poller has claimed it since.
     fn revert_continue<'a>(
         &'a self,
         id: &'a ManagedId,
         generation: u64,
-        abandon_at: Timestamp,
+        park: Park,
     ) -> BoxFuture<'a, Result<bool, JobStoreError>>;
 
     /// Sets the next poll and the last error without changing the state, fenced by the claim.
