@@ -1220,6 +1220,19 @@ impl BillingRepo for LedgerDown {
         self.inner.record_provider_job(op, lease, sealed).await
     }
 
+    async fn accept_stopped_run(
+        &self,
+        op: OperationId,
+        run: litellm_ports::async_jobs::StreamedRun,
+        abandon_at: jiff::Timestamp,
+        observed_usage: Option<serde_json::Value>,
+        lease: ledger::Lease,
+    ) -> Result<litellm_domain::managed::ManagedId, ledger::BillingError> {
+        self.inner
+            .accept_stopped_run(op, run, abandon_at, observed_usage, lease)
+            .await
+    }
+
     async fn suspend_async_job(
         &self,
         op: OperationId,

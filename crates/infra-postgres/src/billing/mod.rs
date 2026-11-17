@@ -38,7 +38,7 @@ use litellm_domain::limits::account::{AccountKey, account_id};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::money::Money;
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_ports::async_jobs::NewAsyncJob;
+use litellm_ports::async_jobs::{NewAsyncJob, StreamedRun};
 use litellm_ports::billing::{
     Accrual, AdmissionAlert, AdmissionBatch, AdmitError, Admitted, ArmedTurn, BacklogSnapshot,
     BillingError, BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope,
@@ -300,9 +300,39 @@ impl BillingRepo for PgBillingRepo {
     ) -> Result<ManagedId, BillingError> {
         let span = txn_span!("billing.accept_async_txn");
         let mut n = Statements::default();
-        let result = async_jobs::accept_async(&self.pool, op, job, lease, &mut n)
-            .instrument(span.clone())
-            .await;
+        let result = async_jobs::accept_async(
+            &self.pool,
+            op,
+            job,
+            async_jobs::Entry::Running,
+            lease,
+            &mut n,
+        )
+        .instrument(span.clone())
+        .await;
+        n.record(&span);
+        result
+    }
+
+    async fn accept_stopped_run(
+        &self,
+        op: OperationId,
+        run: StreamedRun,
+        abandon_at: jiff::Timestamp,
+        observed_usage: Option<serde_json::Value>,
+        lease: Lease,
+    ) -> Result<ManagedId, BillingError> {
+        let span = txn_span!("billing.accept_stopped_run_txn");
+        let mut n = Statements::default();
+        let entry = async_jobs::Entry::Waiting {
+            provider_status: &run.provider_status,
+            abandon_at,
+            observed_usage: observed_usage.as_ref(),
+        };
+        let result =
+            async_jobs::accept_async(&self.pool, op, run.job.clone(), entry, lease, &mut n)
+                .instrument(span.clone())
+                .await;
         n.record(&span);
         result
     }

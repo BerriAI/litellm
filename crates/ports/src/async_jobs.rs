@@ -57,6 +57,14 @@ pub struct NewAsyncJob {
     pub first_poll_in: Duration,
 }
 
+/// The run a streamed call produced, as the job row its client reads it by: the job as a client
+/// sees it, and the provider status the stream ended with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedRun {
+    pub job: NewAsyncJob,
+    pub provider_status: String,
+}
+
 /// A resource a finished job produced (an output file, a result model): written `active` with its
 /// one binding in the transaction that finishes the job, with the job as parent.
 #[derive(Debug, Clone, PartialEq, Eq)]

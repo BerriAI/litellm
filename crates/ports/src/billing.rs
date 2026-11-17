@@ -29,7 +29,7 @@ use litellm_domain::responses::Viewer;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{ErrorClass, Timeline, TraceRef};
 
-use crate::async_jobs::{NewAsyncJob, NewDerivedResource};
+use crate::async_jobs::{NewAsyncJob, NewDerivedResource, StreamedRun};
 use crate::jobs::{JobError, LeaderLease};
 use crate::responses::{ConversationRecord, NewResponseRow, ResponseRecord, SealedBytes};
 
@@ -210,6 +210,14 @@ pub enum SettleEffect {
         job: ManagedId,
         poll_generation: u64,
         cause: Suspension,
+    },
+    /// Records the run a streamed call ended as a `finished` job row, with its managed resource,
+    /// in the settlement transaction of `op`. It writes nothing when the operation is missing or
+    /// cancelled, or already has a job row, so a repeated settlement writes one row. The row is
+    /// never due for a poll.
+    RecordStreamedRun {
+        op: OperationId,
+        run: Box<StreamedRun>,
     },
     /// Releases the tokens `op` reserved against the queued-token quotas. Idempotent: an operation
     /// without a reservation, or one already released, changes nothing.
@@ -603,6 +611,20 @@ pub trait BillingRepo: Send + Sync {
         poll_generation: u64,
         cause: Suspension,
     ) -> impl Future<Output = Result<(), BillingError>> + Send;
+
+    /// One transaction: the dispatched operation `op`, whose streamed call ended at a stop for
+    /// input, becomes `async_pending` and the run is inserted as a job in `awaiting_input`, due
+    /// at `abandon_at`, with the operation's bound as its `stop_bound` and `observed_usage` in
+    /// its metadata. Fenced by the dispatch lease; a repeat for an operation that already
+    /// handed off returns the existing job.
+    fn accept_stopped_run(
+        &self,
+        op: OperationId,
+        run: StreamedRun,
+        abandon_at: jiff::Timestamp,
+        observed_usage: Option<serde_json::Value>,
+        lease: Lease,
+    ) -> impl Future<Output = Result<ManagedId, BillingError>> + Send;
 
     /// One transaction: the job that waits in `awaiting_input` goes on. The `async_pending`
     /// operation's bound grows by `phase` (`Rebound`, checked against the budget accounts that
