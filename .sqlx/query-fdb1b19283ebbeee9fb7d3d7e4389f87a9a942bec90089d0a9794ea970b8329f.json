@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT state, settlement_contract, lease_generation\n           FROM billing_operations WHERE id = $1 FOR UPDATE",
+  "query": "SELECT state, settlement_contract, lease_generation, upper_bound\n           FROM billing_operations WHERE id = $1 FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -17,6 +17,11 @@
         "ordinal": 2,
         "name": "lease_generation",
         "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "upper_bound",
+        "type_info": "Numeric"
       }
     ],
     "parameters": {
@@ -27,8 +32,9 @@
     "nullable": [
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "d6b0ef08167537a641158e051b329d46d9a23e42b39f7df32174ebb8da6435d1"
+  "hash": "fdb1b19283ebbeee9fb7d3d7e4389f87a9a942bec90089d0a9794ea970b8329f"
 }
