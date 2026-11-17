@@ -5439,8 +5439,7 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 **新设计**
 - 端点族并入 §8.18 的"组合调用"，路径对等。
 - ingest：
-  - 上传校验（magic bytes、类型白名单、512 MiB、EICAR）对等实现；文件内容以流式处理，不整体落盘；
-  - PDF 文本提取用 Rust 库（`pdf-extract` / `lopdf`），提取结果与旧系统 pypdf 的差异由 golden 测试集评估；
+  - 上传校验（magic bytes、类型白名单、512 MiB、EICAR）对等实现；文本内容以流式处理，不整体落盘；**[设计方决定，用户已裁定 OD-18]** PDF 的文本提取库需要随机访问，所以 PDF 在 `[rag] pdf_buffer_limit`（默认 64 MiB）内缓冲后提取，超过该上限返回 413 `pdf_too_large_for_inline_extraction`，512 MiB 的 PDF 不会整体进内存也不落盘；  - PDF 文本提取用 Rust 库（`pdf-extract` / `lopdf`），提取结果与旧系统 pypdf 的差异由 golden 测试集评估；
   - 切块器移植 `RecursiveCharacterTextSplitter` 的分隔符序列与重叠语义。
 - 子调用（OCR、embedding、vector store 写入、search、rerank、completion）都是独立 operation，共享 `request_id`。UsageEvent 分开记录（§8.7 fan-out），**不再把子费用合并进 completion 的 cost**。**[设计方决定]** 总费用的展示由 `request_id` 聚合得到，与旧系统的总额一致。
 - vector store 归属：写入 `managed_resources`（kind=`vector_store`），`ingested_files` 存入 `managed_resources.metadata`。
