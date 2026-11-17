@@ -112,6 +112,9 @@ pub(super) async fn settle_effects(
             } => {
                 async_jobs::suspend_job(tx, *op, job, *poll_generation, *cause, n).await?;
             }
+            SettleEffect::RecordStreamedRun { op, run } => {
+                async_jobs::record_streamed_run(tx, *op, run, n).await?;
+            }
             SettleEffect::ReleaseEnqueued { op } => enqueued::release(tx, *op, n).await?,
         }
     }

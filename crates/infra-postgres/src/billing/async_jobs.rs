@@ -3,6 +3,7 @@
 //! transaction. The job row is locked after the operation row and before any budget account, so
 //! the lock order stays operations, then the resource side, then accounts.
 
+use jiff::Timestamp;
 use litellm_domain::billing::{BillingEvent, BillingOpState, SettlementContract, transition};
 use litellm_domain::ids::OperationId;
 use litellm_domain::managed::ManagedId;
@@ -10,10 +11,12 @@ use litellm_domain::state::async_job::{
     AsyncJobEvent, AsyncJobState, transition as job_transition,
 };
 use litellm_domain::state::managed_resource::{BindingState, MinBindings, ResourceState};
-use litellm_ports::async_jobs::{NewAsyncJob, NewDerivedResource};
+use litellm_ports::async_jobs::{NewAsyncJob, NewDerivedResource, StreamedRun};
 use litellm_ports::billing::{BillingError, Lease, Suspension};
 use litellm_ports::resources::{NewBinding, NewResource, ResourceStoreError};
 use litellm_ports::responses::SealedBytes;
+use rust_decimal::Decimal;
+use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 
 use super::{Statements, generation_of, parse_state, persistence};
@@ -50,16 +53,27 @@ fn job_state(raw: &str) -> Result<AsyncJobState, BillingError> {
 /// `async_pending`. The domain machine decides whether the operation may hand off (dispatched,
 /// metered), and the lease generation fences a holder whose lease was taken over. An operation
 /// that already handed off returns its job, so a repeated call after a lost answer is harmless.
+/// How the job row enters: polled from its first poll, or waiting for input the client gives.
+pub(super) enum Entry<'a> {
+    Running,
+    Waiting {
+        provider_status: &'a str,
+        abandon_at: Timestamp,
+        observed_usage: Option<&'a Value>,
+    },
+}
+
 pub(super) async fn accept_async(
     pool: &PgPool,
     op: OperationId,
     job: NewAsyncJob,
+    entry: Entry<'_>,
     lease: Lease,
     n: &mut Statements,
 ) -> Result<ManagedId, BillingError> {
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
-    match accept_in(&mut tx, op, &job, lease, n).await {
+    match accept_in(&mut tx, op, &job, &entry, lease, n).await {
         Ok(id) => {
             tx.commit().await.map_err(persistence)?;
             Ok(id)
@@ -75,13 +89,14 @@ async fn accept_in(
     tx: &mut Transaction<'static, Postgres>,
     op: OperationId,
     job: &NewAsyncJob,
+    entry: &Entry<'_>,
     lease: Lease,
     n: &mut Statements,
 ) -> Result<ManagedId, BillingError> {
     let id = to_uuid(op.ulid());
     n.sent();
     let row = sqlx::query!(
-        "SELECT state, settlement_contract, lease_generation
+        "SELECT state, settlement_contract, lease_generation, upper_bound
            FROM billing_operations WHERE id = $1 FOR UPDATE",
         id
     )
@@ -120,7 +135,11 @@ async fn accept_in(
         });
     }
     n.sent();
-    insert_in(&mut **tx, &resource_of(job), ResourceState::Active)
+    let mut resource = resource_of(job);
+    if let Entry::Waiting { observed_usage, .. } = entry {
+        resource.metadata = stopped_metadata(&job.metadata, row.upper_bound, *observed_usage);
+    }
+    insert_in(&mut **tx, &resource, ResourceState::Active)
         .await
         .map_err(store)?;
     if let Some(sealed) = &job.binding {
@@ -139,7 +158,14 @@ async fn accept_in(
         .map_err(store)?;
     }
     n.sent();
-    insert_job(tx, op, job).await?;
+    match entry {
+        Entry::Running => insert_job(tx, op, job).await?,
+        Entry::Waiting {
+            provider_status,
+            abandon_at,
+            ..
+        } => insert_waiting_job(tx, op, job, provider_status, *abandon_at).await?,
+    }
     n.sent();
     sqlx::query!(
         "UPDATE billing_operations SET state = 'async_pending', async_job_id = $2 WHERE id = $1",
@@ -193,6 +219,134 @@ async fn insert_job(
         to_uuid(job.deployment.ulid()),
         job.provider_job_ref.as_slice(),
         first_poll_us,
+        ts_to_micros(job.deadline_at),
+    )
+    .execute(&mut **tx)
+    .await
+    .map(drop)
+    .map_err(persistence)
+}
+
+/// The metadata of a job that waits for input: what its creation recorded, the bound the operation
+/// held when the run stopped, and the usage the provider showed then.
+fn stopped_metadata(base: &Value, stop_bound: Decimal, observed: Option<&Value>) -> Value {
+    let mut metadata = base.clone();
+    if let Some(map) = metadata.as_object_mut() {
+        map.insert(
+            "stop_bound".to_owned(),
+            Value::String(stop_bound.to_string()),
+        );
+        map.insert(
+            "observed_usage".to_owned(),
+            observed.cloned().unwrap_or(Value::Null),
+        );
+    }
+    metadata
+}
+
+async fn insert_waiting_job(
+    tx: &mut Transaction<'static, Postgres>,
+    op: OperationId,
+    job: &NewAsyncJob,
+    provider_status: &str,
+    abandon_at: Timestamp,
+) -> Result<(), BillingError> {
+    sqlx::query!(
+        "INSERT INTO async_jobs (job_id, internal_id, kind, operation_id, team_id, owner_user_id,
+                owner_service_account_id, deployment_id, provider_job_ref, state, provider_status,
+                next_poll_at, deadline_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'awaiting_input', $10,
+                timestamptz 'epoch' + $11::bigint * interval '1 microsecond',
+                timestamptz 'epoch' + $11::bigint * interval '1 microsecond')",
+        job.job.as_str(),
+        to_uuid(job.internal_id),
+        job.kind.name(),
+        to_uuid(op.ulid()),
+        to_uuid(job.owner.team.ulid()),
+        job.owner.user.map(|u| to_uuid(u.ulid())),
+        job.owner.service_account.map(|u| to_uuid(u.ulid())),
+        to_uuid(job.deployment.ulid()),
+        job.provider_job_ref.as_slice(),
+        provider_status,
+        ts_to_micros(abandon_at),
+    )
+    .execute(&mut **tx)
+    .await
+    .map(drop)
+    .map_err(persistence)
+}
+
+/// The effect of `RecordStreamedRun`: the run a streamed call ended becomes a `finished` job with
+/// its managed resource, unless the operation is gone or cancelled or already has a job.
+pub(super) async fn record_streamed_run(
+    tx: &mut Transaction<'static, Postgres>,
+    op: OperationId,
+    run: &StreamedRun,
+    n: &mut Statements,
+) -> Result<(), BillingError> {
+    let id = to_uuid(op.ulid());
+    n.sent();
+    let Some(state) = sqlx::query_scalar!(
+        "SELECT state FROM billing_operations WHERE id = $1 FOR UPDATE",
+        id
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(persistence)?
+    else {
+        return Ok(());
+    };
+    if state == BillingOpState::Cancelled.name() {
+        return Ok(());
+    }
+    n.sent();
+    let recorded = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM async_jobs WHERE operation_id = $1"#,
+        id
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(persistence)?;
+    if recorded > 0 {
+        return Ok(());
+    }
+    let job = &run.job;
+    n.sent();
+    insert_in(&mut **tx, &resource_of(job), ResourceState::Active)
+        .await
+        .map_err(store)?;
+    if let Some(sealed) = &job.binding {
+        n.sent();
+        put_binding_in(
+            &mut **tx,
+            &NewBinding {
+                resource: job.job.clone(),
+                deployment: job.deployment,
+                provider_ref: sealed.clone(),
+                state: BindingState::Active,
+                last_error: None,
+            },
+        )
+        .await
+        .map_err(store)?;
+    }
+    n.sent();
+    sqlx::query!(
+        "INSERT INTO async_jobs (job_id, internal_id, kind, operation_id, team_id, owner_user_id,
+                owner_service_account_id, deployment_id, provider_job_ref, state, provider_status,
+                deadline_at, finalized_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'finished', $10,
+                timestamptz 'epoch' + $11::bigint * interval '1 microsecond', now())",
+        job.job.as_str(),
+        to_uuid(job.internal_id),
+        job.kind.name(),
+        id,
+        to_uuid(job.owner.team.ulid()),
+        job.owner.user.map(|u| to_uuid(u.ulid())),
+        job.owner.service_account.map(|u| to_uuid(u.ulid())),
+        to_uuid(job.deployment.ulid()),
+        job.provider_job_ref.as_slice(),
+        run.provider_status,
         ts_to_micros(job.deadline_at),
     )
     .execute(&mut **tx)
