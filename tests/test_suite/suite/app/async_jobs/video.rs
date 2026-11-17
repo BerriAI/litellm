@@ -270,6 +270,8 @@ async fn clips_world(case: &str, declared: Option<FailedJobBilling>) -> Clips {
             clock: Arc::clone(&rig.svc.clock),
             ids: Arc::new(UlidGen),
             metrics: Arc::clone(&metrics) as Arc<dyn JobMetrics>,
+            audit: super::audit_of(&rig),
+            ops: super::ops_of(&rig),
         },
         JobsConfig::default(),
     );

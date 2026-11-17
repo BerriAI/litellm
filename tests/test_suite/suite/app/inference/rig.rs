@@ -406,6 +406,19 @@ impl CallAdmission for Admission {
         self.inner.accept_async(t, key, job, actual_tokens)
     }
 
+    fn continue_async_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        op: litellm_domain::ids::OperationId,
+        job: &'a litellm_domain::managed::ManagedId,
+        phase: litellm_domain::cost::bound::UpperBound,
+        deadline_at: jiff::Timestamp,
+        first_poll_in: Duration,
+    ) -> BoxFuture<'a, Result<u64, AdmissionFailure>> {
+        self.inner
+            .continue_async_job(p, op, job, phase, deadline_at, first_poll_in)
+    }
+
     fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()> {
         self.inner.abandon(t)
     }

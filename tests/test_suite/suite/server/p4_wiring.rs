@@ -103,12 +103,14 @@ async fn unknown_new_config_key_is_a_startup_error() {
 #[serial(pg_heavy)]
 async fn new_config_values_out_of_range_are_refused() {
     let fx = Fixture::new("server_p4_range");
-    let cases: [(&str, toml::Value); 6] = [
+    let cases: [(&str, toml::Value); 8] = [
         ("responses.ws_session_limit_seconds", 59.into()),
         ("responses.ws_session_limit_seconds", 7201.into()),
         ("responses.max_background_executions", 0.into()),
         ("realtime.idle_minutes", 0.into()),
         ("jobs.poll_lease_minutes", 61.into()),
+        ("jobs.assistants_run_input_ttl", 0.into()),
+        ("jobs.assistants_run_input_ttl", 86_401.into()),
         ("resources.vector_store_gb_day_price", text("-1")),
     ];
     for (index, (key, value)) in cases.into_iter().enumerate() {
