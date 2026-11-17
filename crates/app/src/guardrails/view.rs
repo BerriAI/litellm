@@ -94,7 +94,8 @@ impl Surface {
             | Protocol::Speech
             | Protocol::Moderations
             | Protocol::Rerank
-            | Protocol::Ocr => None,
+            | Protocol::Ocr
+            | Protocol::AssistantsRuns => None,
         }
     }
 }

@@ -55,10 +55,11 @@ pub enum Protocol {
     Moderations,
     Rerank,
     Ocr,
+    AssistantsRuns,
 }
 
 impl Protocol {
-    pub const ALL: [Protocol; 17] = [
+    pub const ALL: [Protocol; 18] = [
         Protocol::Chat,
         Protocol::Messages,
         Protocol::Responses,
@@ -76,6 +77,7 @@ impl Protocol {
         Protocol::Moderations,
         Protocol::Rerank,
         Protocol::Ocr,
+        Protocol::AssistantsRuns,
     ];
 
     fn bit(self) -> u32 {
@@ -1015,6 +1017,22 @@ pub trait AssistantsProvider: Provider {
         thread: &'a ProviderResourceRef,
         call: Call<'a, assistants::CreateRunRequest>,
     ) -> ProviderFuture<'a, ProviderJobRef>;
+
+    /// Starts a streamed run on `thread`: a Call whose events are the upstream's, named as it
+    /// names them, and which ends with the usage of its terminal run event.
+    fn stream_run<'a>(
+        &'a self,
+        thread: &'a ProviderResourceRef,
+        call: Call<'a, assistants::CreateRunRequest>,
+    ) -> CallResult<'a, assistants::Run, assistants::RunEvent>;
+
+    /// Answers the tool calls of a run that stopped and streams its continuation.
+    fn stream_tool_outputs<'a>(
+        &'a self,
+        thread: &'a ProviderResourceRef,
+        run: &'a ProviderJobRef,
+        call: Call<'a, assistants::SubmitToolOutputsRequest>,
+    ) -> CallResult<'a, assistants::Run, assistants::RunEvent>;
 
     /// Answers the tool calls a run stopped for (`requires_action`) and lets it continue; the
     /// reference returned polls the continued run.

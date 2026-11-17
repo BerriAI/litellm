@@ -17,7 +17,7 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::UsageSource;
 use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
 use litellm_infra_providers_core::deadline::stream_by;
-use litellm_infra_providers_core::events::{Parsed, sse_items};
+use litellm_infra_providers_core::events::{Parsed, sse_items, sse_named_items};
 use litellm_infra_providers_core::exchange::{
     after_send, body_of, build_request, open_stream, parse_json, refused,
 };
@@ -507,6 +507,21 @@ impl OpenAiFamilies {
     ) -> Result<BoxStream<'static, Result<StreamItem<C>, UpstreamError>>, UpstreamError> {
         let (response, first_by) = self.open(ctx, spec.events()).await?;
         let events = sse_items(response, parse);
+        Ok(stream_by(events, first_by, ctx.timeouts.idle, |item| {
+            matches!(item, StreamItem::Event(_))
+        })
+        .boxed())
+    }
+
+    /// [`OpenAiFamilies::sse`] for a stream whose events carry a name the parser reads.
+    pub(crate) async fn sse_named<C: Send + 'static>(
+        &self,
+        ctx: &Ctx<'_>,
+        spec: Spec,
+        parse: fn(Option<&str>, &str) -> Result<Parsed<C>, UpstreamError>,
+    ) -> Result<BoxStream<'static, Result<StreamItem<C>, UpstreamError>>, UpstreamError> {
+        let (response, first_by) = self.open(ctx, spec.events()).await?;
+        let events = sse_named_items(response, parse);
         Ok(stream_by(events, first_by, ctx.timeouts.idle, |item| {
             matches!(item, StreamItem::Event(_))
         })

@@ -66,9 +66,11 @@ pub(super) fn attempt_span(attempt: u16) -> tracing::Span {
 /// The `gen_ai.operation.name` of a call on `protocol`.
 fn gen_ai_operation(protocol: Protocol) -> &'static str {
     match protocol {
-        Protocol::Chat | Protocol::Messages | Protocol::Responses | Protocol::Interactions => {
-            "chat"
-        }
+        Protocol::Chat
+        | Protocol::Messages
+        | Protocol::Responses
+        | Protocol::Interactions
+        | Protocol::AssistantsRuns => "chat",
         Protocol::TextCompletion => "text_completion",
         Protocol::GenerateContent => "generate_content",
         Protocol::A2a => "invoke_agent",

@@ -36,6 +36,7 @@ fn protocol_tag(protocol: Protocol) -> &'static str {
         Protocol::Moderations => "moderations",
         Protocol::Rerank => "rerank",
         Protocol::Ocr => "ocr",
+        Protocol::AssistantsRuns => "assistants_runs",
     }
 }
 

@@ -188,6 +188,29 @@ impl Run {
     }
 }
 
+/// One server-sent event of a streamed run, named as the upstream names it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunEvent {
+    pub event: String,
+    pub data: Value,
+}
+
+impl RunEvent {
+    /// The run a `thread.run` or `thread.run.<status>` event carries. Step and message events
+    /// are not runs.
+    pub fn run(&self) -> Option<Run> {
+        let rest = self.event.strip_prefix("thread.run")?;
+        let status = match rest {
+            "" => rest,
+            tail => tail.strip_prefix('.')?,
+        };
+        if status.contains('.') {
+            return None;
+        }
+        serde_json::from_value(self.data.clone()).ok()
+    }
+}
+
 /// `POST /v1/threads/{id}/runs/{run}/submit_tool_outputs`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubmitToolOutputsRequest {

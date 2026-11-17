@@ -241,7 +241,8 @@ pub fn post_commit_error_frames(protocol: Protocol, e: &AppError) -> Vec<Bytes> 
         | Protocol::Speech
         | Protocol::Moderations
         | Protocol::Rerank
-        | Protocol::Ocr => (
+        | Protocol::Ocr
+        | Protocol::AssistantsRuns => (
             None,
             json!({
                 "error": fields.object(json!({
