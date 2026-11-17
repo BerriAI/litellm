@@ -3,29 +3,43 @@
 //! including the settlement, carries it: a poller whose job was claimed by another meanwhile finds
 //! its writes refused, so a stale poll result never overwrites newer state.
 
+use std::collections::BTreeSet;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use jiff::{SignedDuration, Timestamp};
+use litellm_domain::alerting::AlertType;
 use litellm_domain::billing::SettlementBasis;
-use litellm_domain::ids::InstanceId;
+use litellm_domain::cost::apply::CostBreakdown;
+use litellm_domain::ids::{EventId, InstanceId};
 use litellm_domain::jobs::{JobTerminal, backoff};
 use litellm_domain::managed::ManagedId;
+use litellm_domain::money::Money;
 use litellm_domain::state::async_job::{AsyncJobEvent, AsyncJobState};
 use litellm_domain::state::managed_resource::MinBindings;
+use litellm_domain::usage::Usage;
+use litellm_ports::alerting::{OpsAlert, OpsAlertWriter};
 use litellm_ports::async_jobs::{
-    Advance, AsyncJobRepo, ClaimedJob, JobMetrics, LastError, NewDerivedResource, PollOutcome,
-    Write,
+    Advance, AsyncJobRepo, ClaimedJob, JobMetrics, LastError, NewDerivedResource, OperationFacts,
+    Park, PollOutcome, Write,
 };
-use litellm_ports::billing::{BillingError, SettleEffect, SettlementBatch, Suspension};
+use litellm_ports::audit::{AuditEntry, AuditSink};
+use litellm_ports::billing::{
+    BillingError, SettleEffect, SettleOutcome, SettlementBatch, Suspension,
+};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::provider::{CancelAck, UpstreamError};
 use litellm_ports::resources::NewResource;
+use litellm_ports::tenancy::AuditActorKind;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::async_jobs::{
-    DerivedSpec, DriverPoll, Finalized, JobAccess, JobDriver, JobDrivers, JobLedger, JobsConfig,
-    OpenJob, job_store_error, sanitize_status, service_detail,
+    Awaiting, DerivedSpec, DriverPoll, Finalized, JobAccess, JobDriver, JobDrivers, JobLedger,
+    JobsConfig, OpenJob, job_store_error, sanitize_status, service_detail,
 };
 use crate::billing::settle_item_for_job;
 use crate::catalog::lookup;
@@ -33,6 +47,8 @@ use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::inference::{CredentialResolver, OwnedPricing};
 use crate::resources::BindingSealer;
+
+const REQUIRES_ACTION: &str = "requires_action";
 
 /// What one pass of the poller found.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,6 +68,8 @@ pub struct PollerParts {
     pub clock: Arc<dyn Clock>,
     pub ids: Arc<dyn IdGen>,
     pub metrics: Arc<dyn JobMetrics>,
+    pub audit: Arc<dyn AuditSink>,
+    pub ops: Arc<dyn OpsAlertWriter>,
 }
 
 pub struct AsyncJobPoller {
@@ -64,6 +82,8 @@ pub struct AsyncJobPoller {
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGen>,
     metrics: Arc<dyn JobMetrics>,
+    audit: Arc<dyn AuditSink>,
+    ops: Arc<dyn OpsAlertWriter>,
     cfg: JobsConfig,
 }
 
@@ -74,6 +94,7 @@ enum Next {
         terminal: JobTerminal,
         status: super::async_jobs::Observed,
         label: String,
+        anomaly: Option<Value>,
     },
 }
 
@@ -89,6 +110,8 @@ impl AsyncJobPoller {
             clock: parts.clock,
             ids: parts.ids,
             metrics: parts.metrics,
+            audit: parts.audit,
+            ops: parts.ops,
             cfg,
         }
     }
@@ -215,6 +238,15 @@ impl AsyncJobPoller {
     }
 
     async fn suspend(&self, claim: &ClaimedJob, cause: Suspension) -> Result<(), AppError> {
+        self.suspend_applied(claim, cause).await.map(drop)
+    }
+
+    /// [`suspend`](Self::suspend), telling whether the job was suspended by this call.
+    async fn suspend_applied(
+        &self,
+        claim: &ClaimedJob,
+        cause: Suspension,
+    ) -> Result<bool, AppError> {
         let row = &claim.row;
         match self
             .ledger
@@ -224,17 +256,202 @@ impl AsyncJobPoller {
             Ok(()) => {
                 tracing::warn!(event = "async_job_suspended", job = %row.job,
                     kind = row.kind.name(), operation = %row.operation, ?cause);
-                Ok(())
+                Ok(true)
             }
             Err(BillingError::StaleGeneration { current, .. }) => {
                 tracing::info!(event = "job_poll_superseded", job = %row.job, current);
-                Ok(())
+                Ok(false)
             }
             Err(error) => {
                 tracing::error!(event = "job_suspend_failed", job = %row.job, %error);
                 self.record(claim, Self::wait(claim), "the job could not be suspended")
                     .await
+                    .map(|()| false)
             }
+        }
+    }
+
+    /// The provider reports a stop for input. A running job is parked until the client answers or
+    /// the wait ends, whichever the ttl or the provider's expiry makes first. A job that was
+    /// parked and whose wait has ended is abandoned.
+    #[allow(clippy::too_many_arguments)]
+    async fn on_input_required(
+        &self,
+        claim: &ClaimedJob,
+        driver: &Arc<dyn JobDriver>,
+        open: &OpenJob,
+        state: AsyncJobState,
+        label: &str,
+        awaiting: Awaiting,
+        wait: Duration,
+    ) -> Result<(), AppError> {
+        let row = &claim.row;
+        match state {
+            AsyncJobState::Running => {
+                let ttl = SignedDuration::try_from(self.cfg.assistants_run_input_ttl)
+                    .unwrap_or(SignedDuration::MAX);
+                let by_ttl = self.clock.now().checked_add(ttl).unwrap_or(Timestamp::MAX);
+                let abandon_at = awaiting
+                    .expires_at
+                    .map_or(by_ttl, |expiry| expiry.min(by_ttl));
+                let park = Park {
+                    provider_status: sanitize_status(label),
+                    abandon_at,
+                    stop_bound: claim.facts.reserved,
+                    observed_usage: awaiting.observed_usage,
+                };
+                match self.repo.park(claim, park).await.map_err(job_store_error)? {
+                    Write::Applied(_) => {
+                        tracing::info!(event = "async_job_awaiting_input", job = %row.job,
+                            kind = row.kind.name(), %abandon_at);
+                    }
+                    Write::Stale { current } => {
+                        tracing::info!(event = "job_poll_superseded", job = %row.job, current);
+                    }
+                }
+                Ok(())
+            }
+            AsyncJobState::AwaitingInput if self.expired(claim) => {
+                self.abandon(claim, driver, open, true).await
+            }
+            _ => self.reschedule(claim, wait).await,
+        }
+    }
+
+    /// A run nobody went on with is stopped upstream, then charged what it reserved when it
+    /// stopped (design §8.18.6.8 item 4): the job times out, the operation turns uncertain, and
+    /// the evidence settles it.
+    async fn abandon(
+        &self,
+        claim: &ClaimedJob,
+        driver: &Arc<dyn JobDriver>,
+        open: &OpenJob,
+        upstream_has_run: bool,
+    ) -> Result<(), AppError> {
+        let row = &claim.row;
+        if upstream_has_run && let Err(error) = driver.cancel(&open.target(), &open.reference).await
+        {
+            tracing::warn!(event = "job_cancel_failed", job = %row.job,
+                class = ?error.class, status = ?error.status);
+        }
+        if !self
+            .suspend_applied(claim, Suspension::DeadlinePassed)
+            .await?
+        {
+            return Ok(());
+        }
+        self.charge_abandoned(claim, open).await
+    }
+
+    /// What an abandoned run is charged: the bound the operation held when the run stopped.
+    fn stop_bound(row: &litellm_ports::async_jobs::AsyncJobRow, facts: &OperationFacts) -> Money {
+        row.metadata
+            .get("stop_bound")
+            .and_then(Value::as_str)
+            .and_then(|text| Decimal::from_str(text).ok())
+            .map_or(facts.reserved, Money::new)
+    }
+
+    /// Settles the operation of a run that was abandoned while it waited for input, on partial
+    /// evidence at its stop bound, and finishes the job. A second pass finds the operation settled
+    /// and charges nothing again.
+    async fn charge_abandoned(&self, claim: &ClaimedJob, open: &OpenJob) -> Result<(), AppError> {
+        let row = &claim.row;
+        let wait = Self::wait(claim);
+        let charge = Self::stop_bound(row, &claim.facts);
+        let cost = CostBreakdown {
+            total: charge,
+            lines: Vec::new(),
+            price_missing: BTreeSet::new(),
+            price_tier_fallback: BTreeSet::new(),
+            price_version: claim.facts.price_version,
+        };
+        let evidence = json!({
+            "source": "abandoned_at_requires_action",
+            "reserved": charge.amount().to_string(),
+            "ttl_s": self.cfg.assistants_run_input_ttl.as_secs(),
+            "deadline_at": row.deadline_at.to_string(),
+        });
+        let settled = self
+            .ledger
+            .submit_evidence(
+                row.operation,
+                SettlementBasis::PartialEvidence,
+                service_detail(row.kind, &open.deployment, Usage::default()),
+                cost,
+                evidence,
+            )
+            .await;
+        let outcome = match settled {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::error!(event = "job_abandoned_charge_failed", job = %row.job, %error);
+                return self
+                    .record(claim, wait, "the job could not be settled yet")
+                    .await;
+            }
+        };
+        match self
+            .repo
+            .finish_late(claim, sanitize_status(REQUIRES_ACTION), Vec::new())
+            .await
+            .map_err(job_store_error)?
+        {
+            Write::Applied(_) => {
+                tracing::info!(event = "async_job_abandoned_charged", job = %row.job,
+                    kind = row.kind.name(), operation = %row.operation);
+            }
+            Write::Stale { current } => {
+                tracing::info!(event = "job_poll_superseded", job = %row.job, current);
+            }
+        }
+        if matches!(outcome, SettleOutcome::Applied { .. }) {
+            let details = json!({
+                "operation": row.operation.to_string(),
+                "amount": charge.amount().to_string(),
+                "ttl_s": self.cfg.assistants_run_input_ttl.as_secs(),
+            });
+            self.announce(row, "async_job_abandoned_charged", details)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// The audit record and the alert of a charge the gateway made on its own account. Neither
+    /// carries content, and a failure to write one is logged, never a reason to undo the charge.
+    async fn announce(
+        &self,
+        row: &litellm_ports::async_jobs::AsyncJobRow,
+        action: &'static str,
+        details: Value,
+    ) {
+        let entry = AuditEntry {
+            id: EventId::new(self.ids.ulid()),
+            actor_kind: AuditActorKind::System,
+            actor_id: "async_job_poller".to_owned(),
+            action,
+            target_kind: "async_job",
+            target_id: row.job.to_string(),
+            org: Some(row.owner.org),
+            details: details.clone(),
+        };
+        if let Err(error) = self.audit.record(entry).await {
+            tracing::error!(event = "job_audit_failed", job = %row.job, action, %error);
+        }
+        let alert = OpsAlert {
+            alert_type: AlertType::JobFailed,
+            level: AlertType::JobFailed.default_level(),
+            org: Some(row.owner.org),
+            summary: action.to_owned(),
+            detail: json!({
+                "event": action,
+                "job": row.job.to_string(),
+                "team": row.owner.team.to_string(),
+                "details": details,
+            }),
+        };
+        if let Err(error) = self.ops.emit(&alert).await {
+            tracing::error!(event = "job_alert_failed", job = %row.job, action, %error);
         }
     }
 
@@ -247,7 +464,9 @@ impl AsyncJobPoller {
         let row = &claim.row;
         let target = open.target();
         let mut state = row.state;
-        if row.cancel_requested_at.is_some() && state == AsyncJobState::Running {
+        if row.cancel_requested_at.is_some()
+            && matches!(state, AsyncJobState::Running | AsyncJobState::AwaitingInput)
+        {
             match driver.cancel(&target, &open.reference).await {
                 Ok(ack) => {
                     let event = AsyncJobEvent::CancelRequested {
@@ -274,7 +493,9 @@ impl AsyncJobPoller {
             }
             Ok(DriverPoll::NotFound) => {
                 self.metrics.poll(row.kind, PollOutcome::NotFound);
-                if matches!(state, AsyncJobState::Running | AsyncJobState::Cancelling) {
+                if state == AsyncJobState::AwaitingInput && self.expired(claim) {
+                    self.abandon(claim, driver, open, false).await?;
+                } else if matches!(state, AsyncJobState::Running | AsyncJobState::Cancelling) {
                     self.suspend(claim, Suspension::ProviderLost).await?;
                 } else {
                     self.record(claim, wait, Suspension::ProviderLost.reason())
@@ -282,9 +503,20 @@ impl AsyncJobPoller {
                 }
                 Next::Done
             }
+            Ok(DriverPoll::AwaitingInput { label, awaiting }) => {
+                self.metrics.poll(row.kind, PollOutcome::Running);
+                self.on_input_required(claim, driver, open, state, &label, awaiting, wait)
+                    .await?;
+                Next::Done
+            }
             Ok(DriverPoll::Running { label }) => {
                 self.metrics.poll(row.kind, PollOutcome::Running);
-                if state == AsyncJobState::Finalizing {
+                if state == AsyncJobState::AwaitingInput && self.expired(claim) {
+                    self.abandon(claim, driver, open, true).await?;
+                } else if matches!(
+                    state,
+                    AsyncJobState::Finalizing | AsyncJobState::AwaitingInput
+                ) {
                     self.reschedule(claim, wait).await?;
                 } else {
                     self.advance(
@@ -303,6 +535,7 @@ impl AsyncJobPoller {
                 status,
             }) => {
                 self.metrics.poll(row.kind, PollOutcome::Terminal);
+                let anomaly = driver.anomaly(&status, &row.metadata);
                 if state != AsyncJobState::Finalizing
                     && self
                         .advance(
@@ -320,6 +553,7 @@ impl AsyncJobPoller {
                     terminal,
                     status,
                     label,
+                    anomaly,
                 }
             }
         };
@@ -329,11 +563,12 @@ impl AsyncJobPoller {
                 terminal,
                 status,
                 label,
+                anomaly,
             } => {
                 let finalized = driver
                     .finalize(&target, &open.reference, &status, terminal)
                     .await;
-                self.settle_end(claim, open, terminal, &label, finalized, wait)
+                self.settle_end(claim, open, terminal, &label, finalized, anomaly, wait)
                     .await
             }
         }
@@ -391,6 +626,7 @@ impl AsyncJobPoller {
         terminal: JobTerminal,
         label: &str,
         finalized: Result<Finalized, UpstreamError>,
+        anomaly: Option<Value>,
         wait: Duration,
     ) -> Result<(), AppError> {
         let row = &claim.row;
@@ -424,9 +660,16 @@ impl AsyncJobPoller {
             ],
         };
         match self.ledger.settle(batch).await {
-            Ok(_) => {
+            Ok(settled) => {
                 tracing::info!(event = "async_job_finished", job = %row.job,
                     kind = row.kind.name(), operation = %row.operation);
+                let applied = settled
+                    .items
+                    .iter()
+                    .any(|item| matches!(item.outcome, SettleOutcome::Applied { .. }));
+                if let Some(details) = anomaly.filter(|_| applied) {
+                    self.announce(row, "async_job_usage_anomaly", details).await;
+                }
                 Ok(())
             }
             Err(BillingError::StaleGeneration { current, .. }) => {
@@ -565,6 +808,10 @@ impl AsyncJobPoller {
             Ok(DriverPoll::Running { .. }) => {
                 self.metrics.poll(row.kind, PollOutcome::Running);
                 self.reschedule(claim, wait).await
+            }
+            Ok(DriverPoll::AwaitingInput { .. }) => {
+                self.metrics.poll(row.kind, PollOutcome::Running);
+                self.charge_abandoned(claim, open).await
             }
             Ok(DriverPoll::Terminal {
                 label,

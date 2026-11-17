@@ -77,6 +77,7 @@ use litellm_infra_http::{
 use litellm_infra_postgres::async_jobs::PgAsyncJobRepo;
 use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_infra_postgres::integrations::PgOpsAlertWriter;
 use litellm_infra_postgres::passthrough::PgPassthroughRepo;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::resources::PgResourceRepo;
@@ -537,6 +538,8 @@ where
             clock: Arc::clone(&clock),
             ids: Arc::clone(&ids),
             metrics: metrics as Arc<dyn JobMetrics>,
+            audit: Arc::new(PgAuditSink::new(pools)),
+            ops: Arc::new(PgOpsAlertWriter::new(pools, Arc::clone(&clock))),
         },
         jobs_cfg,
     ));

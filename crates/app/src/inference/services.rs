@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use litellm_domain::controls::rules::Capability;
 use litellm_domain::cost::bound::UpperBound;
-use litellm_domain::ids::ModelGroupId;
+use litellm_domain::ids::{ModelGroupId, OperationId};
 use litellm_domain::managed::ManagedId;
 use litellm_ports::async_jobs::NewAsyncJob;
 use litellm_ports::billing::{BillingRepo, OperationKey, SettleItem, SettleOutcome, Settled};
@@ -125,6 +125,16 @@ pub trait CallAdmission: Send + Sync {
         actual_tokens: u64,
     ) -> BoxFuture<'a, Result<ManagedId, AdmissionFailure>>;
 
+    fn continue_async_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        op: OperationId,
+        job: &'a ManagedId,
+        phase: UpperBound,
+        deadline_at: jiff::Timestamp,
+        first_poll_in: std::time::Duration,
+    ) -> BoxFuture<'a, Result<u64, AdmissionFailure>>;
+
     fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()>;
 
     fn arm<'a>(
@@ -228,6 +238,26 @@ where
             key,
             job,
             actual_tokens,
+        ))
+    }
+
+    fn continue_async_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        op: OperationId,
+        job: &'a ManagedId,
+        phase: UpperBound,
+        deadline_at: jiff::Timestamp,
+        first_poll_in: std::time::Duration,
+    ) -> BoxFuture<'a, Result<u64, AdmissionFailure>> {
+        Box::pin(AdmissionService::continue_async_job(
+            self,
+            p,
+            op,
+            job,
+            phase,
+            deadline_at,
+            first_poll_in,
         ))
     }
 

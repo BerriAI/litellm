@@ -10,6 +10,7 @@ use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{ApiKeyId, DeploymentId, InstanceId, ModelGroupId, OperationId};
 use litellm_domain::jobs::JobKind;
 use litellm_domain::managed::ManagedId;
+use litellm_domain::money::Money;
 use litellm_domain::responses::Owner;
 use litellm_domain::state::async_job::{AsyncJobEvent, AsyncJobState};
 use litellm_domain::state::managed_resource::ResourceState;
@@ -72,6 +73,8 @@ pub struct OperationFacts {
     pub event_at: Timestamp,
     pub price_version: PriceVersion,
     pub provider: Option<String>,
+    /// What the operation reserves now: the sum of the bounds of its phases.
+    pub reserved: Money,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +137,18 @@ pub enum LastError {
     Set(String),
 }
 
+/// A run the provider stopped for input only the client can give, as the poller records it: the
+/// job waits in `awaiting_input` and is next due at `abandon_at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Park {
+    pub provider_status: String,
+    pub abandon_at: Timestamp,
+    /// What the operation reserves at the stop: the charge of a run that is never continued.
+    pub stop_bound: Money,
+    /// The usage the provider reported at the stop, kept to judge the usage of the end by.
+    pub observed_usage: Option<Value>,
+}
+
 /// One state change of a claimed job that has no ledger consequence: the events the ledger does
 /// not need to hear of.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +192,24 @@ pub trait AsyncJobRepo: Send + Sync {
         claim: &'a ClaimedJob,
         advance: Advance,
     ) -> BoxFuture<'a, Result<Write, JobStoreError>>;
+
+    /// Moves a running job to `awaiting_input` (`InputRequired`), due at `park.abandon_at`, and
+    /// records the stop bound and the observed usage in the job metadata; fenced by the claim.
+    fn park<'a>(
+        &'a self,
+        claim: &'a ClaimedJob,
+        park: Park,
+    ) -> BoxFuture<'a, Result<Write, JobStoreError>>;
+
+    /// Puts a job whose continuation the provider refused back to `awaiting_input`, due again at
+    /// `abandon_at`, when it still is at `generation`, the one the continuation gave it; false when
+    /// a poller has claimed it since.
+    fn revert_continue<'a>(
+        &'a self,
+        id: &'a ManagedId,
+        generation: u64,
+        abandon_at: Timestamp,
+    ) -> BoxFuture<'a, Result<bool, JobStoreError>>;
 
     /// Sets the next poll and the last error without changing the state, fenced by the claim.
     fn reschedule<'a>(

@@ -2,8 +2,7 @@
 //! reads, cancels and deletes jobs, and the access to a job's provider side that the service and
 //! the poller share.
 //!
-//! A job is a managed resource whose id the client holds. Who may see it is judged on the         authorize_deployment(&self.snapshot.load(), principal, group, deployment.id)?;
-
+//! A job is a managed resource whose id the client holds. Who may see it is judged on the row
 //! read from the database, never on the request, and every refusal is one `NotFound`. A provider
 //! error that reaches a client-visible field goes through `AppError::client_message` first.
 
@@ -49,7 +48,7 @@ use litellm_ports::provider::{
 use litellm_ports::responses::SealedBytes;
 use serde_json::Value;
 
-use crate::admission::{AdmissionShape, CallPlan, PlannedOp};
+use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
 use crate::catalog::lookup;
@@ -77,6 +76,9 @@ pub struct JobsConfig {
     pub concurrency: usize,
     /// How many times a ledger write that PostgreSQL did not confirm is retried at creation.
     pub settle_retries: u32,
+    /// How long an assistants run that stopped for tool outputs waits for them, unless the
+    /// provider expires the run first.
+    pub assistants_run_input_ttl: Duration,
 }
 
 impl Default for JobsConfig {
@@ -88,6 +90,7 @@ impl Default for JobsConfig {
             first_poll_in: Duration::from_secs(30),
             concurrency: 8,
             settle_retries: 3,
+            assistants_run_input_ttl: Duration::from_secs(3600),
         }
     }
 }
@@ -128,6 +131,14 @@ pub struct Finalized {
     pub basis: SettlementBasis,
     pub evidence: Option<Value>,
     pub derived: Vec<DerivedSpec>,
+}
+
+/// What a job that stopped for input reports: when the provider expires it, and the usage it
+/// already showed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Awaiting {
+    pub expires_at: Option<Timestamp>,
+    pub observed_usage: Option<Value>,
 }
 
 /// The provider calls of one kind of job. An implementation holds the adapters it needs.
@@ -173,6 +184,17 @@ pub trait JobEndpoint: Send + Sync + 'static {
     /// The provider's name for the state of `status`.
     fn label(status: &Self::Status) -> String;
 
+    /// Whether `status` is a stop for input only the client can give, which no poll moves on.
+    fn awaiting_input(_status: &Self::Status) -> Option<Awaiting> {
+        None
+    }
+
+    /// What contradicts the usage of the end `status` against what the job showed before, if
+    /// anything: the end still settles on the usage it reports.
+    fn anomaly(_status: &Self::Status, _metadata: &Value) -> Option<Value> {
+        None
+    }
+
     /// The HTTP statuses of a refused submission that the provider's contract says are not billed.
     fn no_charge(&self, _deployment: &DeploymentRow) -> BTreeSet<u16> {
         BTreeSet::new()
@@ -193,6 +215,10 @@ impl fmt::Debug for Observed {
 pub enum DriverPoll {
     Running {
         label: String,
+    },
+    AwaitingInput {
+        label: String,
+        awaiting: Awaiting,
     },
     Terminal {
         label: String,
@@ -225,6 +251,8 @@ pub trait JobDriver: Send + Sync {
         status: &'a Observed,
         terminal: JobTerminal,
     ) -> BoxFuture<'a, Result<Finalized, UpstreamError>>;
+
+    fn anomaly(&self, status: &Observed, metadata: &Value) -> Option<Value>;
 }
 
 fn mismatch() -> UpstreamError {
@@ -249,8 +277,14 @@ impl<E: JobEndpoint> JobDriver for E {
     ) -> BoxFuture<'a, Result<DriverPoll, UpstreamError>> {
         Box::pin(async move {
             Ok(match JobEndpoint::poll(self, target, job).await? {
-                JobPoll::Running(status) => DriverPoll::Running {
-                    label: E::label(&status),
+                JobPoll::Running(status) => match E::awaiting_input(&status) {
+                    Some(awaiting) => DriverPoll::AwaitingInput {
+                        label: E::label(&status),
+                        awaiting,
+                    },
+                    None => DriverPoll::Running {
+                        label: E::label(&status),
+                    },
                 },
                 JobPoll::Terminal(status, terminal) => DriverPoll::Terminal {
                     label: E::label(&status),
@@ -281,6 +315,13 @@ impl<E: JobEndpoint> JobDriver for E {
             let status = status.0.downcast_ref::<E::Status>().ok_or_else(mismatch)?;
             JobEndpoint::finalize(self, target, job, status, terminal).await
         })
+    }
+
+    fn anomaly(&self, status: &Observed, metadata: &Value) -> Option<Value> {
+        status
+            .0
+            .downcast_ref::<E::Status>()
+            .and_then(|status| E::anomaly(status, metadata))
     }
 }
 
@@ -537,7 +578,6 @@ impl JobAdmission {
             completion_window: Duration::ZERO,
             metadata,
             effects: Vec::new(),
-            part_index: 0,
             child_of: None,
         }
     }
@@ -673,8 +713,6 @@ pub struct JobAdmission {
     /// Writes the admission transaction makes with the job's operation (a batch's checks of its
     /// input and its queued-token reservation).
     pub effects: Vec<AdmitEffect>,
-    /// The part of its request the job's operation is: 0, or the phase of a run that continues one.
-    pub part_index: u32,
     /// The resource the job is a child of, when it is one.
     pub child_of: Option<ChildOf>,
 }
@@ -684,6 +722,16 @@ pub struct JobAdmission {
 pub struct ChildOf {
     pub parent: ManagedId,
     pub parent_provider: ProviderResourceRef,
+}
+
+/// A job that waits for input and the input that lets it go on.
+pub(crate) struct Continuation<'a, E: JobEndpoint> {
+    pub(crate) principal: &'a Principal,
+    pub(crate) row: &'a AsyncJobRow,
+    pub(crate) open: &'a OpenJob,
+    pub(crate) req: &'a E::Create,
+    /// The bound of the phase the input starts, to be added to what the operation reserves.
+    pub(crate) phase: Result<UpperBound, Unboundable>,
 }
 
 /// A request to create a job of kind `E`.
@@ -792,7 +840,7 @@ impl AsyncJobService {
         let op_key = OperationKey {
             request_id,
             attempt_index: 0,
-            part_index: admission.part_index,
+            part_index: 0,
             slot: Slot(0),
         };
         let price = admission.bound.price_version;
@@ -805,7 +853,7 @@ impl AsyncJobService {
             .await
             .map_err(AppError::Admission)?;
         let plan = CallPlan {
-        captured_model: None,
+            captured_model: None,
             served_group: group,
             deployment: Some(deployment.id),
             provider: Some(deployment.provider.clone()),
@@ -928,6 +976,63 @@ impl AsyncJobService {
             child_of: None,
         })
         .await
+    }
+
+    /// Goes on with a job that waits in `awaiting_input` (§8.18.6.8 item 3): the bound of the next
+    /// phase is added to the operation's and the job returns to `running` in one ledger
+    /// transaction, and only then does the provider get the client's input. A refusal of the
+    /// budget leaves the job waiting and sends nothing. A provider that refuses the input gets
+    /// the job back in `awaiting_input` with the deadline it had.
+    pub(crate) async fn continue_job<E: JobEndpoint>(
+        &self,
+        endpoint: &E,
+        c: Continuation<'_, E>,
+    ) -> Result<(), AppError> {
+        let Continuation {
+            principal,
+            row,
+            open,
+            req,
+            phase,
+        } = c;
+        let phase =
+            phase.map_err(|reason| AppError::Admission(AdmissionFailure::Unboundable(reason)))?;
+        self.admission
+            .gate(principal, AdmissionShape::CALL)
+            .await
+            .map_err(AppError::Admission)?;
+        self.admission
+            .count_request(principal, AdmissionShape::COUNT_TOKENS)
+            .await
+            .map_err(AppError::Admission)?;
+        let generation = self
+            .admission
+            .continue_async_job(
+                principal,
+                row.operation,
+                &row.job,
+                phase,
+                deadline::at(E::KIND, self.clock.now(), Duration::ZERO),
+                self.cfg.first_poll_in,
+            )
+            .await
+            .map_err(AppError::Admission)?;
+        let Err(error) = endpoint.submit(&open.target(), req).await else {
+            return Ok(());
+        };
+        tracing::warn!(event = "job_continue_refused", job = %row.job, class = ?error.class,
+            status = ?error.status);
+        match self
+            .repo
+            .revert_continue(&row.job, generation, row.deadline_at)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => tracing::info!(event = "job_continue_superseded", job = %row.job),
+            Err(store) => tracing::error!(event = "job_continue_not_reverted", job = %row.job,
+                error = %store),
+        }
+        Err(AppError::Upstream(error))
     }
 
     async fn hand_off<E: JobEndpoint>(&self, h: HandOff<'_>) -> Result<ManagedId, AppError> {
@@ -1057,7 +1162,10 @@ impl AsyncJobService {
     async fn observe<E: JobEndpoint>(&self, endpoint: &E, row: &AsyncJobRow) -> Option<E::Status> {
         if !matches!(
             row.state,
-            AsyncJobState::Running | AsyncJobState::Cancelling | AsyncJobState::Finalizing
+            AsyncJobState::Running
+                | AsyncJobState::AwaitingInput
+                | AsyncJobState::Cancelling
+                | AsyncJobState::Finalizing
         ) {
             return None;
         }
@@ -1136,7 +1244,10 @@ impl AsyncJobService {
         let row = self.visible(raw, kind, principal).await?;
         if matches!(
             row.state,
-            AsyncJobState::Running | AsyncJobState::Cancelling | AsyncJobState::Finalizing
+            AsyncJobState::Running
+                | AsyncJobState::AwaitingInput
+                | AsyncJobState::Cancelling
+                | AsyncJobState::Finalizing
         ) {
             return Err(AppError::ResourceNotReady);
         }

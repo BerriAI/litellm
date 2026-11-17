@@ -2355,6 +2355,7 @@ const MAX_SESSION_MINUTES: u64 = 24 * 60;
 const MAX_RESOURCE_CACHE_SECONDS: u64 = 3600;
 const MAX_RECONCILE_MINUTES: u64 = 24 * 60;
 const MAX_POLL_LEASE_MINUTES: u64 = 60;
+const MAX_RUN_INPUT_TTL_SECONDS: u64 = 24 * 3600;
 const ACL_CACHE_TTL: Duration = Duration::from_secs(30);
 
 fn bounded<'de, D, T>(d: D, max: T, name: &'static str) -> Result<T, D::Error>
@@ -2581,12 +2582,17 @@ impl ResourcesSection {
 pub(crate) struct JobsSection {
     #[serde(deserialize_with = "de_poll_lease_minutes")]
     poll_lease_minutes: u64,
+    /// How long an assistants run that stopped for tool outputs waits for them, in seconds (1 to
+    /// 86400), unless the provider expires the run first.
+    #[serde(deserialize_with = "de_run_input_ttl")]
+    assistants_run_input_ttl: u64,
 }
 
 impl Default for JobsSection {
     fn default() -> Self {
         JobsSection {
             poll_lease_minutes: 2,
+            assistants_run_input_ttl: JobsConfig::default().assistants_run_input_ttl.as_secs(),
         }
     }
 }
@@ -2595,10 +2601,15 @@ fn de_poll_lease_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Erro
     bounded(d, MAX_POLL_LEASE_MINUTES, "poll_lease_minutes")
 }
 
+fn de_run_input_ttl<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    bounded(d, MAX_RUN_INPUT_TTL_SECONDS, "assistants_run_input_ttl")
+}
+
 impl JobsSection {
     pub(crate) fn jobs_config(&self) -> JobsConfig {
         JobsConfig {
             poll_lease: Duration::from_secs(self.poll_lease_minutes.saturating_mul(60)),
+            assistants_run_input_ttl: Duration::from_secs(self.assistants_run_input_ttl),
             ..JobsConfig::default()
         }
     }

@@ -604,6 +604,20 @@ pub trait BillingRepo: Send + Sync {
         cause: Suspension,
     ) -> impl Future<Output = Result<(), BillingError>> + Send;
 
+    /// One transaction: the job that waits in `awaiting_input` goes on. The `async_pending`
+    /// operation's bound grows by `phase` (`Rebound`, checked against the budget accounts that
+    /// hold it, so an account that cannot hold the increase changes nothing), and the job returns
+    /// to `running` with `poll_generation + 1`, due in `first_poll_in` and abandoned at
+    /// `deadline_at`. Returns the new poll generation.
+    fn continue_async_job(
+        &self,
+        op: OperationId,
+        job: ManagedId,
+        phase: UpperBound,
+        deadline_at: jiff::Timestamp,
+        first_poll_in: std::time::Duration,
+    ) -> impl Future<Output = Result<u64, AdmitError>> + Send;
+
     /// Cancels reserved operations that were never dispatched and releases their reservations.
     fn abort_before_dispatch(
         &self,

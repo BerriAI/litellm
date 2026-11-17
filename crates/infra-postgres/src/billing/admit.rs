@@ -2,7 +2,9 @@
 //! bound, and the limit-copy refresh of configuration writes (D5).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
+use jiff::Timestamp;
 use litellm_domain::billing::{
     BillingEvent, BillingOpState, BillingOutcome, ChargePolicy, Fencing, ReservationEffect,
     SettlementContract, fenced_generation, fencing, transition,
@@ -14,8 +16,12 @@ use litellm_domain::limits::account::{AccountKey, account_id};
 use litellm_domain::limits::{
     AccountBalance, Budget, BudgetDecision, LimitScope, check_reservation, period_start,
 };
+use litellm_domain::managed::ManagedId;
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
+use litellm_domain::state::async_job::{
+    AsyncJobEvent, AsyncJobState, transition as job_transition,
+};
 use litellm_ports::billing::{
     AdmissionBatch, AdmitError, Admitted, AdmittedOp, BillingError, BudgetScope, Lease,
     OperationKey, OperationSpec, PeriodAnchor,
@@ -27,7 +33,7 @@ use uuid::Uuid;
 
 use super::{BillingConfig, Statements, effects};
 use crate::error::DbError;
-use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
+use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 
 /// Column arrays of the batch's operations for S1, in batch order.
 #[derive(Default)]
@@ -763,6 +769,100 @@ pub(super) async fn rebound(
     }
 }
 
+/// `continue_async_job`: `BEGIN` + the operation `FOR UPDATE` + the job `FOR UPDATE` (the order
+/// settlement takes them in) + the bound of the next phase added to the operation's through
+/// [`rebound_in`], which reserves only the increase on the accounts that hold it + the job back
+/// to `running` one poll generation later. The job must be in `awaiting_input`.
+pub(super) async fn continue_job(
+    pool: &PgPool,
+    op: OperationId,
+    job: &ManagedId,
+    request: ContinueJob,
+    n: &mut Statements,
+) -> Result<u64, AdmitError> {
+    n.sent();
+    let mut tx = pool.begin().await.map_err(persistence)?;
+    match continue_in(&mut tx, op, job, request, n).await {
+        Ok(generation) => {
+            tx.commit().await.map_err(persistence)?;
+            Ok(generation)
+        }
+        Err(e) => rollback(tx, e).await,
+    }
+}
+
+/// What a continuation changes about its job.
+pub(super) struct ContinueJob {
+    pub(super) phase: UpperBound,
+    pub(super) deadline_at: Timestamp,
+    pub(super) first_poll_in: Duration,
+}
+
+async fn continue_in(
+    tx: &mut Transaction<'static, Postgres>,
+    op: OperationId,
+    job: &ManagedId,
+    request: ContinueJob,
+    n: &mut Statements,
+) -> Result<u64, AdmitError> {
+    let id = to_uuid(op.ulid());
+    n.sent();
+    let held = sqlx::query!(
+        r#"SELECT bound_units AS "bound_units!" FROM billing_operations WHERE id = $1 FOR UPDATE"#,
+        id
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(persistence)?
+    .ok_or(AdmitError::Billing(BillingError::NotFound(op)))?;
+    n.sent();
+    let locked = sqlx::query!(
+        "SELECT state, operation_id FROM async_jobs WHERE job_id = $1 FOR UPDATE",
+        job.as_str()
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(persistence)?
+    .ok_or(AdmitError::InvalidBatch("the job does not exist"))?;
+    if locked.operation_id != id {
+        return Err(AdmitError::InvalidBatch(
+            "the job belongs to another operation",
+        ));
+    }
+    if locked.state != AsyncJobState::AwaitingInput.name() {
+        return Err(AdmitError::Billing(BillingError::InvalidTransition {
+            from: "not_awaiting_input",
+            event: AsyncJobEvent::InputProvided.name(),
+        }));
+    }
+    let to = job_transition(AsyncJobState::AwaitingInput, AsyncJobEvent::InputProvided)
+        .map_err(persistence)?;
+    let current: UpperBound = serde_json::from_value(held.bound_units).map_err(persistence)?;
+    let total = current.checked_plus(&request.phase).map_err(|_| {
+        AdmitError::InvalidBatch("the bound of the next phase does not add to the operation's")
+    })?;
+    rebound_in(tx, op, total, None, n).await?;
+    n.sent();
+    sqlx::query_scalar!(
+        "UPDATE async_jobs
+            SET state = $2, poll_generation = poll_generation + 1,
+                deadline_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
+                next_poll_at = clock_timestamp() + $4::bigint * interval '1 microsecond',
+                poll_owner = NULL, poll_lease_until = NULL, last_error = NULL
+          WHERE job_id = $1
+      RETURNING poll_generation",
+        job.as_str(),
+        to.name(),
+        ts_to_micros(request.deadline_at),
+        duration_to_micros(request.first_poll_in).map_err(persistence)?
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(persistence)
+    .and_then(|generation| {
+        u64::try_from(generation).map_err(|_| persistence("async_jobs.poll_generation is negative"))
+    })
+}
 async fn rebound_in(
     tx: &mut Transaction<'static, Postgres>,
     op: OperationId,
