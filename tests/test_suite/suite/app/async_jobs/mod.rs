@@ -134,6 +134,7 @@ pub(super) fn completed_usage(input: u64, output: u64) -> Finalized {
         basis: SettlementBasis::Authoritative,
         evidence: None,
         derived: Vec::new(),
+        charge: None,
     }
 }
 
