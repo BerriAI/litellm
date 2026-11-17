@@ -131,6 +131,9 @@ pub struct Finalized {
     pub basis: SettlementBasis,
     pub evidence: Option<Value>,
     pub derived: Vec<DerivedSpec>,
+    /// An amount that replaces the priced usage: what a run that ended without reporting any was
+    /// charged at the stop. Its basis is partial evidence.
+    pub charge: Option<Money>,
 }
 
 /// What a job that stopped for input reports: when the provider expires it, and the usage it

@@ -643,6 +643,7 @@ impl AsyncJobPoller {
                     .await;
             }
         };
+        let charged = finalized.charge;
         let derived = self.derived(claim, open, &finalized.derived).await?;
         let batch = SettlementBatch {
             lease: None,
@@ -669,6 +670,15 @@ impl AsyncJobPoller {
                     .any(|item| matches!(item.outcome, SettleOutcome::Applied { .. }));
                 if let Some(details) = anomaly.filter(|_| applied) {
                     self.announce(row, "async_job_usage_anomaly", details).await;
+                }
+                if let Some(amount) = charged.filter(|_| applied) {
+                    let details = json!({
+                        "operation": row.operation.to_string(),
+                        "amount": amount.amount().to_string(),
+                        "source": "ended_at_requires_action",
+                    });
+                    self.announce(row, "async_job_abandoned_charged", details)
+                        .await;
                 }
                 Ok(())
             }
@@ -737,14 +747,24 @@ impl AsyncJobPoller {
             )
         });
         let owned = OwnedPricing::new(entry, claim.facts.event_at, claim.facts.price_version);
-        settle_item_for_job(
+        let mut item = settle_item_for_job(
             claim.row.operation,
             terminal,
             finalized.basis,
             service_detail(claim.row.kind, &open.deployment, finalized.usage.clone()),
             finalized.evidence.clone(),
             &owned.view(),
-        )
+        )?;
+        if let Some(total) = finalized.charge {
+            item.cost = CostBreakdown {
+                total,
+                lines: Vec::new(),
+                price_missing: BTreeSet::new(),
+                price_tier_fallback: BTreeSet::new(),
+                price_version: claim.facts.price_version,
+            };
+        }
+        Ok(item)
     }
 
     async fn derived(

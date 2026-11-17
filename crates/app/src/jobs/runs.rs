@@ -357,6 +357,7 @@ impl JobEndpoint for EvalRunsEndpoint {
                 basis,
                 evidence: None,
                 derived: Vec::new(),
+                charge: None,
             })
         })
     }
@@ -599,6 +600,14 @@ impl AssistantsRunsEndpoint {
     }
 }
 
+fn stop_bound(metadata: &Value) -> Option<Money> {
+    metadata
+        .get("stop_bound")
+        .and_then(Value::as_str)
+        .and_then(|text| text.parse::<rust_decimal::Decimal>().ok())
+        .map(Money::new)
+}
+
 fn run_poll(run: assistants::Run) -> JobPoll<assistants::Run> {
     match run.stage() {
         RunStage::Active | RunStage::RequiresAction => JobPoll::Running(run),
@@ -695,6 +704,20 @@ impl JobEndpoint for AssistantsRunsEndpoint {
                     (usage, SettlementBasis::Authoritative)
                 }
                 (None, JobTerminal::Failed) => (Usage::default(), SettlementBasis::ProvenZero),
+                (None, JobTerminal::Cancelled | JobTerminal::Expired)
+                    if stop_bound(target.metadata).is_some() =>
+                {
+                    return Ok(Finalized {
+                        usage: Usage::default(),
+                        basis: SettlementBasis::PartialEvidence,
+                        evidence: Some(json!({
+                            "source": "ended_at_requires_action",
+                            "stop_bound": stop_bound(target.metadata).map(|bound| bound.amount().to_string()),
+                        })),
+                        derived: Vec::new(),
+                        charge: stop_bound(target.metadata),
+                    });
+                }
                 (None, _) => {
                     return Err(unprovable("run ended without reported usage", deployment));
                 }
@@ -704,6 +727,7 @@ impl JobEndpoint for AssistantsRunsEndpoint {
                 basis,
                 evidence: None,
                 derived: Vec::new(),
+                charge: None,
             })
         })
     }
@@ -1216,6 +1240,7 @@ impl JobEndpoint for InteractionsBackground {
                 basis,
                 evidence: None,
                 derived: Vec::new(),
+                charge: None,
             })
         })
     }
