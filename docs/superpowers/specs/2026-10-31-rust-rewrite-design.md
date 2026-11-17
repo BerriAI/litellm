@@ -3630,7 +3630,7 @@ Provider 端口按端点族拆分（§7.2 同形）：`ImagesProvider`、`AudioP
 | fine-tuning | `POST /v1/fine_tuning/jobs`、`.../cancel` | `TrainingTokens`（`trained_tokens`）；需要价格覆盖 `training_cost_per_token`（目录无此字段） | `训练文件 token 上界 × n_epochs`（`n_epochs=auto` 时取 provider 声明的最大 epoch 数） | succeeded A；cancelled 以 provider 报告的 `trained_tokens` A，缺失则 P（按已完成 epoch 比例 × 上界）；failed 未开始训练 Z | 7 天 |
 | video 创建/remix/edits/extensions | `POST /v1/videos`、`/v1/videos/{id}/remix`、`/v1/videos/edits`、`/v1/videos/extensions`、`POST /v1/videos/characters` | `VideoSeconds{resolution}`、`VideoInputSeconds` | 请求的 `seconds` × 分辨率单价；未给 seconds 取模型最大时长 | completed 按实际 `seconds` A；failed 按 deployment 声明的 `failed_job_billing = charged | free` 结算（**[设计方决定]**）：`charged` → A（对等旧系统"创建时一次性计价、不看状态"，`litellm/cost_calculator.py:1885-1933`），`free` → Z；视频类 deployment 必须显式声明，**默认 `charged`**（保守，不低估支出）。provider 计费条款不由代码可证，由运维按公开文档配置为 `free`，网关不内置 provider 契约表 | 6 小时 |
 | eval runs | `POST /v1/evals/{id}/runs`、`.../runs/{run_id}`（取消） | run 的 `per_model_usage` tokens | 数据源行数 × 被测模型的 `max_completion_tokens` + 输入上界；无法界定时硬预算拒绝 | completed/canceled A（`per_model_usage`；终态字面量为 provider 原样，`canceled`/`cancelled` 均识别，网关不改写）；failed 有 usage 则 A，否则 Z | 24 小时 |
-| assistants runs（非流式） | `POST /v1/threads/{id}/runs`、`POST /v1/threads/runs` | run `usage` tokens | thread 上下文容量上界 + `max_completion_tokens`（必须下发；未设置时硬预算拒绝） | `completed/failed/cancelled/expired/incomplete` 读 `run.usage` A；`requires_action` 视为阶段性终态，该阶段 provider 不报 usage（OpenAI SDK 类型文档：run 与未完成 step 的 usage 在非终态为 null，2026-11-16），按 PartialEvidence 结算本 operation，`submit_tool_outputs` 开启新 operation（`part_index`+1）。**[用户裁定，UD-44 usage]** 终态 `run.usage` 在实测前按保守假设视为整个 run 的累计值：每个阶段只结算它与此前各阶段已结算 usage 的差值，差值为负则 fail closed 并标 PartialEvidence；流式与非流式一致；是否累计待只读 live 实测（`e2e::p4_openai_live::assistants_run_usage_is_cumulative_across_requires_action`，需 OpenAI 凭据，未获授权前跳过，登记 live 欠账） | 1 小时 |
+| assistants runs（非流式） | `POST /v1/threads/{id}/runs`、`POST /v1/threads/runs` | run `usage` tokens | thread 上下文容量上界 + `max_completion_tokens`（必须下发；未设置时硬预算拒绝） | `completed/failed/cancelled/expired/incomplete` 读 `run.usage` A；`requires_action` 阶段 provider 不报 usage（OpenAI SDK 类型文档：run 与未完成 step 的 usage 在非终态为 null，2026-11-16），**该阶段不结算**：operation 保持 `async_pending` 与预留额，`submit_tool_outputs` 在同一 operation 上增加下一阶段的预留额，放弃的 run 在 ttl 后按预留额收费，细则见 §8.18.6.8（**[用户裁定，UD-44 usage (c)]**，待确认后编码；编码前的临时行为是该阶段保持未结算，超时进入 uncertain 人工处理）。**[用户裁定，UD-44 usage]** 终态 `run.usage` 在实测前按保守假设视为整个 run 的累计值，整个 run 在终态按累计值一次结算（临时实现：每个阶段只结算与此前已结算 usage 的差值，差值为负保持未结算）；流式与非流式一致；是否累计待只读 live 实测（`e2e::p4_openai_live::assistants_run_usage_is_cumulative_across_requires_action`，需 OpenAI 凭据，未获授权前跳过，登记 live 欠账） | 1 小时 |
 | assistants runs（`stream=true`） | 同上 | 同上 | 同上 | 按 Call 形态流式处理：`thread.run.completed` 的 usage A，中断 P | — |
 | interactions `background=true` | `POST /v1beta/interactions`、`POST /v1beta/interactions/{id}/cancel` | tokens | 同 chat；agent 型 interaction（如 deep research）用 deployment 声明的最大费用上界 | 终态（含 `requires_action`，沿用旧规则）读 usage A | 24 小时 |
 
@@ -3770,6 +3770,47 @@ running|cancelling --poll(NotFound)--> lost                (operation: async_job
 | org 删除 | 同 team，逐 team 执行 | 同 team |
 | deployment 删除 | 409，若存在 async_pending 作业或 active 绑定；管理员可先禁用（禁用不影响轮询与资源访问） | 同左 |
 | credential 删除/替换 | 替换允许（轮询使用新版本凭证）；删除在被 async_pending 作业或 active 绑定引用时 409 | 同左 |
+
+##### 8.18.6.8 assistants run 的 requires_action 阶段：operation 跨阶段保持打开 **[用户裁定，UD-44 usage (c)；设计写回，待确认后编码]**
+
+问题：run 停在 `requires_action` 时 provider 不报 usage（run 与未完成 step 的 `usage` 在非终态为 null，OpenAI SDK 类型文档，2026-11-16），而 run 已消耗 tokens。把该阶段按零结算会让"进入 requires_action 后不再继续"的客户端免费使用（计费 fail-open），因此该阶段不结算。**终态 `run.usage` 在实测前按累计值处理（用户裁定）**，所以整个 run 只需要在终态结算一次。
+
+**1. 一个 run 一个 operation。** 创建 run 时的 operation 在 `requires_action` 停止时**不结算**，保持 `async_pending`，预留额保持（`Keep`）。`submit_tool_outputs` 不再开新 operation，也不再使用 `part_index`+1 的阶段 operation：它在同一 operation 上增加下一阶段的预留额（见 §3），作业回到 `running`。终态时 `async_job_finished(Authoritative)` 按终态 `run.usage` 的累计值一次结算，即所有阶段的总用量。本阶段此前实现的"每阶段只结算与已结算 usage 的差值"（`prior_*_tokens`）随之成为多余，实现时删除，不并存两套。
+
+**2. 作业层新增 `awaiting_input` 状态。** run 停在 `requires_action` 时，轮询者在**同一事务**内把作业置为 `awaiting_input`，`provider_status = requires_action`，`next_poll_at = NULL`（轮询者不领取，provider 不会自己前进），`deadline_at = 停止时刻 + assistants_run_input_ttl`；operation 不迁移。迁移（加入 §8.18.6.2 状态图）：
+
+```
+running --poll(requires_action)----> awaiting_input         (operation 保持 async_pending)
+awaiting_input --continue----------> running               (operation: async_job_continued，预留额增加)
+awaiting_input --deadline_passed---> timed_out             (operation: async_job_timeout -> uncertain，见 §4)
+awaiting_input --cancel_requested--> cancelling            (调用 provider cancel；终态后按 run.usage 累计值结算)
+```
+
+`GET`、`cancel` 沿用现有路由：`awaiting_input` 的作业对客户端显示 `requires_action`，所需的 `required_action` 仍由读取时向 provider 回读，不在网关保存。
+
+**3. 预留额如何带入下一阶段。** 新增 operation 事件 `async_job_continued`：`async_pending --> async_pending`，预留额效果 `Increase`（已有，用于 `accrue`），增量为下一阶段的金额上界（同今天 `AssistantsRunsService::bound` 的算法：该阶段的输入上界加 `max_completion_tokens`）。因此 run 的总预留额是各阶段上界之和，终态结算金额不会超过它。`submit_tool_outputs` 在**调用 provider 之前**完成增量预占，使用与准入相同的硬预算检查（同一锁顺序，§8.2）：增量被硬预算拒绝则返回 402，不发出 provider 请求，作业保持 `awaiting_input`，客户端可稍后重试，超时规则照常计时。增量预占与作业回到 `running`、`poll_generation + 1` 在同一事务。
+
+**4. 超时规则与收费（默认沿用 run 过期，约 1 小时）。** 配置 `assistants_run_input_ttl`（默认 3600 秒，`[jobs]`，可配；provider 侧 run 的过期时间是另一个时限，网关在 provider 先过期时也会在回读到 `expired` 时按下述规则处理）。到期仍无 `submit_tool_outputs` 时：
+- 轮询者先调用 provider cancel（停止上游继续消耗），然后作业 `awaiting_input -> timed_out`，operation 走现有 `async_job_timeout`（`async_pending -> uncertain`，预留额保持）；
+- 随后**自动**以 `submit_evidence(PartialEvidence)` 结算（`uncertain -> settled`，现有迁移，无需新增状态）：**金额等于该 operation 当前预留额**（阶段上界之和），不是零，也不是估算；作业 `timed_out -> finished`（现有 `evidence_submitted`）；
+- 依据与审计：`spend_events.settlement_basis = partial_evidence`，`evidence = {"source": "abandoned_at_requires_action", "reserved": <金额>, "ttl_s": <配置值>, "stopped_at": <时刻>}`，同时写 `audit_log`（actor `system`，action `async_job.abandoned_charge`）并发告警 `async_job_abandoned_charged`（含 team、job、金额，不含正文）。依据是：provider 已为该 run 的已完成阶段消耗了 tokens 而网关无法得到数字，上界是唯一不低估的值；客户端在 ttl 内继续则按实际累计用量结算，所以只有放弃的 run 才按预留额收费。
+- 若 provider 在到期前报告该 run 已 `cancelled/expired` 且带 `usage`（终态），按 `run.usage` 累计值 `Authoritative` 结算，不收预留额。
+
+**5. 与 P2 账本契约的关系（变更面，务必谨慎）。**
+- `domain::billing::operation`：新增事件 `AsyncJobContinued`，一条迁移 `(AsyncPending, AsyncJobContinued) -> (AsyncPending, Increase)`，需要 `PollGeneration` 围栏；状态集合、其余迁移与金额公式不变；`async_job_timeout`、`submit_evidence(PartialEvidence)` 复用。
+- `domain::state::async_job`：新增状态 `AwaitingInput` 与上图三条迁移；`async_jobs.state` 的 CHECK 加入 `awaiting_input`（`scripts/schema.sql` 单独先提交，`chore(db)`）；`async_jobs` 轮询领取的 WHERE 不含该状态，另加一个按 `deadline_at` 的扫描（现有 deadline 扫描已覆盖 `running`、`cancelling`、`finalizing`，加入 `awaiting_input`）。
+- `ports::billing`：`BillingRepo` 新增 `continue_async_job`（锁 `async_jobs` 行与 operation，再按主键序锁预算账户，增加预留额，硬预算不足返回 `BudgetExceeded`）；`SettleEffect::FinishAsyncJob` 不变；终态结算、超时、证据提交走现有入口。
+- 锁顺序（§8.2）不变：`async_jobs` → `billing_operations` → `budget_accounts`。
+- 对 P2 的"operation 唯一对应一次准入"的假设：operation 现在可以在 `async_pending` 期间增加预留额（`Increase` 已用于 `accrue`），ledger 的 `upper_bound` 与 `bound_units` 随之累加并持久化，使 `covers()` 与合约上界检查按累计上界判断；这一点需要在实现前核对 `billing_operations.upper_bound` 的写入点。
+
+**6. 对 UD-44 流式（assistants run `stream=true`，Call 形态）的影响。** 流式 run 在网关持有的 Call 里结算一次（终态 `thread.run.completed` 的 usage，A）。流在 `requires_action` 结束时不再结算，也不写 `finished` 作业行：在**结算事务的位置**改为 `dispatched -> async_pending` 的交接（等同 `accept_async`，只是 provider 作业已由流创建）并插入处于 `awaiting_input` 的作业行，之后与非流式完全相同（同一 `submit_tool_outputs`、同一超时规则）。UD-44 Task 2 的 ledger effect 因此改为 `RecordStreamedRun`（交接加 `awaiting_input` 行），终态与客户端中断时的 PartialEvidence 一次结算（D1）不变；流式 `submit_tool_outputs` 同样是对同一 operation 的增量预占。
+
+**7. 测试与 mutant 清单。**
+- 行为测试：停在 requires_action 后 operation 仍为 `async_pending` 且预留额保持；`submit_tool_outputs` 增加预留额且硬预算不足时 402 并且不调用 provider；继续到终态后按累计 `run.usage` 一次结算且只有一个 spend event；放弃的 run 在 ttl 后被 cancel 并按预留额收费（金额、基础、证据、审计、告警）；ttl 内 provider 报终态 usage 时不收预留额；`awaiting_input` 作业不被轮询领取；重复到期处理幂等（一次收费）；流式 requires_action 同样不结算并写 `awaiting_input` 行。
+- mutant 清单一（账本与收费，安全门，单独杀）：放弃收费改为零；放弃收费改为任意估算而不是预留额；`async_job_continued` 不增加预留额；增量预占跳过硬预算检查；ttl 到期不调用 cancel；到期重复处理收费两次。
+- mutant 清单二（作业层与结算）：`awaiting_input` 被轮询领取；deadline 扫描漏掉 `awaiting_input`；终态结算用差值而不是累计值（会少收）；`requires_action` 阶段被结算；继续后 `poll_generation` 不递增；流式 requires_action 写 `finished` 行。
+
+**8. 改动规模（估计，供确认）。** DDL 1 行 CHECK；domain 两个小枚举加迁移；ports 一个新方法和一个事件；infra-postgres 一个新事务（`continue_async_job`）和 deadline 扫描一处；app 的 `jobs/runs.rs` 与 poller 各一处（删除差值逻辑，加 `awaiting_input` 与到期处理）；配置一个键；测试约 12 条加两组 mutant。预计 8 到 12 个任务提交，一次完整编译周期加一次 `sqlx-prepare`。
 
 #### 8.18.7 托管资源
 
