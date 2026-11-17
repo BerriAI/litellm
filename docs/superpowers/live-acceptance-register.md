@@ -871,3 +871,18 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | ragflow chat | 自建 RAGFlow、API key、一个 chat_id | 基址含 `/api/v1/openai/{chat_id}`（一个助手一个 deployment），站点大纲仍列旧路径 `chats_openai`，HTTP 200 带业务码 `102` 的体是否被拒，`stream` 之外的 OpenAI 参数是否被忽略（未核实），agent 路径未声明，流式用量，输出上限（未核实） |
 | litellm_proxy chat、completions、embeddings | 自建 LiteLLM Proxy | deployment 基址必填，客户端的 `api_base`、`api_key` 字段被拒绝而不发出，成本头不用于结算（OD-15），私网访问未放行（无用户裁定），各模型实际透传的参数 |
 | clarifai | Clarifai PAT | 厂商页 `docs.clarifai.com` 三次抓取都解析失败，只有搜索摘要，URL、鉴权头、参数与用量全部未核实，未实现 |
+
+## 64. P5 Task 32 登记（D3 的 openrouter、vercel_ai_gateway、cloudflare，E-P5T32-1 至 E-P5T32-3）
+
+下列事实取自 2026-11-15 读到的厂商页（doc，未录制）。标"未核实"的项没有写进 spec，缺凭据则 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| openrouter chat | OpenRouter 密钥 | 末块带 `usage` 且 `choices` 非空（与 OpenAI 不同），`stream_options.include_usage` 是否被接受，`cost`、`cost_details` 只作上游报价不用于结算（OD-15），`provider` 路由对象各字段是否被接受，`max_tokens` 是否被强制（未核实），Responses 路径未声明，回退模型列表（`models`、`route`）未声明 |
+| vercel_ai_gateway chat、embeddings、models | Vercel AI Gateway 密钥 | 支持的参数集、用量与流式用量、`stream_options`（未核实，矩阵只放最小集），provider options、BYOK、回退、提示缓存的子页没读 |
+| cloudflare chat、embeddings | Cloudflare 账号与 API token | 账号 id 在基址里，一个账号一个 deployment，支持的参数集、用量、输出上限（未核实），Responses 路径（两个 gpt-oss 模型，不支持流式）与 `options.rejectIfBusy` 未声明 |
+| 未实现：cometapi、edenai、sail | 各自密钥 | 官方文档站抓取失败或文档互相矛盾（cometapi 与 sail 只有搜索摘要，edenai 的基址有两种写法），基址、路径、用量全部未核实 |
+| 未实现：nvidia_nim | NVIDIA 密钥 | 主机与 `/v1/chat/completions` 已读到，鉴权头与逐模型参数限制没有读到（未核实） |
+| 未实现：opencode_go | OpenCode Go 密钥 | 逐模型选择协议路径（Responses、Messages、Chat、Google）需要引擎里按模型选端点，且直连鉴权头没有写（未核实），待用户裁定 |
+| 未实现：perplexity | Perplexity 密钥 | Sonar chat 支持已于 2026-09-27 结束，请求被改写成 Agent API，用量字段与搜索计费字段在读到的页面上都没有，待用户裁定是否仍做 |
+| 未实现：codestral、text-completion-codestral | Mistral 密钥 | FIM 路径 `https://api.mistral.ai/v1/fim/completions` 已读到，但响应形状（chat 形还是 completions 形）没读到，转换钩子无证据，专用主机 `codestral.mistral.ai` 未核实 |

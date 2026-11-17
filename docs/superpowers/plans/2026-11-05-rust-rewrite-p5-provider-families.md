@@ -870,6 +870,9 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 批内：cometapi、edenai、openrouter、opencode_go、sail、perplexity、vercel_ai_gateway、nvidia_nim、codestral、text-completion-codestral（变体 codestral，FIM）、cloudflare。perplexity 的 `search` 经 Task 17 的端口（实现放本任务，端口调用归 P9），`dec`、`extr` 归 P9。
 
+**状态（Task 32 已实现 openrouter、vercel_ai_gateway、cloudflare，E-P5T32-1 至 E-P5T32-3，已回写设计 §7.4.2，live 登记 §64）**：三个都是纯配置 spec，没有钩子。cometapi、edenai、sail（文档站抓取失败或互相矛盾）、nvidia_nim（鉴权头未核实）、codestral 与 text-completion-codestral（FIM 响应形状未核实）未实现。opencode_go（逐模型选端点，引擎里没有）与 perplexity（Sonar 已停服，用量字段无证据）待用户裁定。台账这些行保持 not_started。
+
+
 - [ ] **Step 1: 核对并写失败测试**：BT-D 通用用例（`d3`），钩子用例 `cometapi_quirk_cache_control_stripped_and_custom_stream_parse`、`edenai_quirk_upstream_quote_header_is_recorded_not_settled`、`openrouter_quirk_cache_control_moved_into_content`、`openrouter_quirk_provider_routing_params_are_passed_only_when_in_the_support_table`、`opencode_go_quirk_endpoint_selected_per_model`、`sail_quirk_extra_body_rewrite`、`perplexity_quirk_citations_to_annotations`、`perplexity_search_billing_fields_map_to_server_tool_calls`、`vercel_ai_gateway_quirk_model_listing`、`nvidia_nim_quirk_per_model_param_table`、`codestral_quirk_fim_completion`、`cloudflare_quirk_account_level_base_url_goes_through_url_policy`，计费用例 `upstream_quoted_costs_never_change_the_settled_amount`（edenai 头、openrouter usage 费用字段、opencode_go 上游报价，OD-15，改坏版本：采信上游报价必须失败）。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 写 spec 与钩子，注册，台账更新。**
