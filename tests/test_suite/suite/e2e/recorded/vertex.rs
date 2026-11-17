@@ -319,6 +319,7 @@ async fn produce(
         captured_model: None,
         base_url: base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let span = tracing::Span::none();
     match which {
@@ -612,6 +613,7 @@ impl Live {
             captured_model: None,
             base_url: &self.base,
             provider_params: &self.row.params.provider,
+            flags: None,
         }
     }
 

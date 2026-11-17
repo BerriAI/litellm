@@ -186,6 +186,7 @@ fn deployment_view<'a>(row: &'a DeploymentRow, base: &'a Url) -> DeploymentView<
         captured_model: None,
         base_url: base,
         provider_params: &row.params.provider,
+        flags: None,
     }
 }
 

@@ -22,9 +22,11 @@ use crate::spec::{
 };
 
 /// The built-in local-class specs that may reach a private network (§7.4.2, §8.14).
-const LOCAL_SPECS: [&str; 6] = [
+const LOCAL_SPECS: [&str; 8] = [
     "ollama",
     "lm_studio",
+    "xinference",
+    "oobabooga",
     "llamafile",
     "docker_model_runner",
     "lemonade",
@@ -69,6 +71,7 @@ pub fn validate(
     settlement(&spec, &mut errors);
     let tokenizer = cost_bound(&spec, tokenizers, &mut errors);
     hooks(&spec, quirks, &mut errors);
+    unknown_model_profile(&spec, quirks, &mut errors);
     let rules = model_rules(&spec, &mut errors);
     services(&spec, &mut errors);
     model_listing(&spec, &mut errors);
@@ -511,7 +514,13 @@ fn output_cap(
         .supported
         .iter()
         .chain(table.renames.keys())
-        .chain(table.model_rules.iter().flat_map(|rule| rule.add.iter()));
+        .chain(table.model_rules.iter().flat_map(|rule| rule.add.iter()))
+        .chain(
+            table
+                .capability_rules
+                .iter()
+                .flat_map(|rule| rule.add.iter()),
+        );
     for name in offered {
         if shape.cap.contains(&name.as_str()) && !aliases.contains(name.as_str()) {
             found.insert(SpecError::UnrenamedCapAlias {
@@ -520,7 +529,17 @@ fn output_cap(
             });
         }
     }
-    for name in table.model_rules.iter().flat_map(|rule| rule.remove.iter()) {
+    for name in table
+        .model_rules
+        .iter()
+        .flat_map(|rule| rule.remove.iter())
+        .chain(
+            table
+                .capability_rules
+                .iter()
+                .flat_map(|rule| rule.remove.iter()),
+        )
+    {
         if aliases.contains(name.as_str()) {
             found.insert(SpecError::CapRemoved {
                 protocol,
@@ -560,6 +579,12 @@ fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<Spec
         .chain(
             table
                 .model_rules
+                .iter()
+                .flat_map(|rule| rule.remove.iter().chain(&rule.add)),
+        )
+        .chain(
+            table
+                .capability_rules
                 .iter()
                 .flat_map(|rule| rule.remove.iter().chain(&rule.add)),
         )
@@ -640,6 +665,7 @@ fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<Spec
                 name: name.clone(),
             }),
     );
+    capability_rules(protocol, table, errors);
     extra_params(protocol, &shape, table, errors);
     allowed_values(protocol, &shape, table, errors);
 }
@@ -691,6 +717,33 @@ fn allowed_values(
                 name: key.clone(),
             });
         }
+    }
+}
+
+/// A capability rule changes something: it adds a name the table does not already support, and
+/// removes one it does (`extra` names count as supported).
+fn capability_rules(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<SpecError>) {
+    let supported =
+        |name: &String| table.supported.contains(name) || table.extra.contains_key(name);
+    for rule in &table.capability_rules {
+        if rule.add.is_empty() && rule.remove.is_empty() {
+            errors.push(SpecError::CapabilityRuleEmpty { protocol });
+        }
+        errors.extend(rule.add.iter().filter(|name| supported(name)).map(|name| {
+            SpecError::CapabilityRuleAddsSupported {
+                protocol,
+                name: name.clone(),
+            }
+        }));
+        errors.extend(
+            rule.remove
+                .iter()
+                .filter(|name| !supported(name))
+                .map(|name| SpecError::CapabilityRuleRemovesUnsupported {
+                    protocol,
+                    name: name.clone(),
+                }),
+        );
     }
 }
 
@@ -858,6 +911,23 @@ fn cost_bound(
             found
         }
         InputSource::CountTokens | InputSource::ContextWindow => None,
+    }
+}
+
+/// A spec whose capability rules or hook read the catalog flags says what a model the catalog
+/// does not list can do.
+fn unknown_model_profile(spec: &ProviderSpec, quirks: &QuirkRegistry, errors: &mut Vec<SpecError>) {
+    let rules = SpecProtocol::ALL
+        .into_iter()
+        .filter_map(|protocol| spec.params.table(protocol))
+        .any(|table| !table.capability_rules.is_empty());
+    let hook = spec
+        .quirks
+        .as_deref()
+        .and_then(|id| quirks.get(id))
+        .is_some_and(|hook| hook.reads_flags());
+    if (rules || hook) && spec.capabilities.unknown_model.is_none() {
+        errors.push(SpecError::UnknownModelProfileMissing);
     }
 }
 

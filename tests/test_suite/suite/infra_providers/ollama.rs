@@ -176,6 +176,7 @@ impl Target {
             captured_model: None,
             base_url: &self.base,
             provider_params: &self.row.params.provider,
+            flags: None,
         }
     }
 

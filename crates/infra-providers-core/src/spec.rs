@@ -10,7 +10,7 @@ use litellm_domain::router::policy::DeploymentParams;
 use litellm_domain::usage::UsageSource;
 use litellm_domain::usage::detail::EndpointFamily;
 use litellm_ports::provider::{
-    Capabilities, DeploymentView, JobTerminal, ParamMatrix, Protocol, ProtocolSet,
+    Capabilities, DeploymentView, JobTerminal, ModelFlags, ParamMatrix, Protocol, ProtocolSet,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -761,6 +761,42 @@ pub struct ParamTable {
     pub allowed_values: BTreeMap<String, Vec<toml::Value>>,
     #[serde(default)]
     pub model_rules: Vec<ParamRule>,
+    /// Narrows or widens the table by what the price catalog says the model can do, after the
+    /// model rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_rules: Vec<CapabilityRule>,
+}
+
+/// A catalog capability a rule can require.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityFlag {
+    Reasoning,
+    ThinkingAlwaysOn,
+    FunctionCalling,
+    ResponseSchema,
+}
+
+impl CapabilityFlag {
+    pub fn of(self, flags: ModelFlags) -> bool {
+        match self {
+            CapabilityFlag::Reasoning => flags.reasoning,
+            CapabilityFlag::ThinkingAlwaysOn => flags.thinking_always_on,
+            CapabilityFlag::FunctionCalling => flags.function_calling,
+            CapabilityFlag::ResponseSchema => flags.response_schema,
+        }
+    }
+}
+
+/// Applies when the model's flags have `requires` set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityRule {
+    pub requires: CapabilityFlag,
+    #[serde(default)]
+    pub remove: BTreeSet<String>,
+    #[serde(default)]
+    pub add: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1054,6 +1090,36 @@ pub struct CapabilitiesSpec {
     /// a trailing assistant turn on messages).
     #[serde(default)]
     pub assistant_prefill: bool,
+    /// What a model the price catalog does not list is taken to be able to do: the vendor's
+    /// latest behavior, written by the spec's author. Required when a rule or a hook reads the
+    /// catalog flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_model: Option<UnknownModelProfile>,
+}
+
+/// The flags of a model the catalog has no entry for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnknownModelProfile {
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    pub thinking_always_on: bool,
+    #[serde(default)]
+    pub function_calling: bool,
+    #[serde(default)]
+    pub response_schema: bool,
+}
+
+impl UnknownModelProfile {
+    pub fn flags(self) -> ModelFlags {
+        ModelFlags {
+            reasoning: self.reasoning,
+            thinking_always_on: self.thinking_always_on,
+            function_calling: self.function_calling,
+            response_schema: self.response_schema,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1192,6 +1258,7 @@ impl ValidatedSpec {
         protocol: SpecProtocol,
         model: &str,
         d: &DeploymentParams,
+        flags: ModelFlags,
     ) -> ParamMatrix {
         let Some(table) = self.spec.params.table(protocol) else {
             return ParamMatrix::default();
@@ -1219,9 +1286,32 @@ impl ValidatedSpec {
                     .cloned()
                     .collect()
             });
+        let capable = table
+            .capability_rules
+            .iter()
+            .filter(|rule| rule.requires.of(flags))
+            .fold(ruled, |set, rule| {
+                set.difference(&rule.remove)
+                    .chain(rule.add.iter())
+                    .cloned()
+                    .collect()
+            });
         ParamMatrix {
-            supported: ruled.difference(&d.params_remove).cloned().collect(),
+            supported: capable.difference(&d.params_remove).cloned().collect(),
         }
+    }
+
+    /// The flags a call is made with: the catalog's when it lists the model, else the spec's
+    /// unknown-model profile (all false when the spec has none, which the validator only allows
+    /// for a spec that reads no flags).
+    pub fn flags_of(&self, catalog: Option<ModelFlags>) -> ModelFlags {
+        catalog.unwrap_or_else(|| {
+            self.spec
+                .capabilities
+                .unknown_model
+                .map(UnknownModelProfile::flags)
+                .unwrap_or_default()
+        })
     }
 
     /// The request field that carries the output cap of `protocol` (D7 writes the frozen cap
@@ -1305,8 +1395,9 @@ impl ValidatedSpec {
         let primary = named
             .filter(|p| native.contains(p.protocol()))
             .or_else(|| native.iter().find_map(SpecProtocol::of));
+        let flags = self.flags_of(d.flags);
         let params = primary.map_or_else(ParamMatrix::default, |p| {
-            self.param_matrix(p, &model, &d.row.params)
+            self.param_matrix(p, &model, &d.row.params, flags)
         });
         let source = match self.spec.usage.source {
             UsageSourceSpec::Upstream => UsageSource::Upstream,
@@ -1422,6 +1513,20 @@ pub enum SpecError {
         protocol: SpecProtocol,
         name: String,
     },
+    #[error("{protocol} capability rule changes nothing")]
+    CapabilityRuleEmpty { protocol: SpecProtocol },
+    #[error("{protocol} capability rule adds `{name}`, which the table already supports")]
+    CapabilityRuleAddsSupported {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} capability rule removes `{name}`, which the table does not support")]
+    CapabilityRuleRemovesUnsupported {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("the spec reads the catalog flags but declares no capabilities.unknown_model")]
+    UnknownModelProfileMissing,
     #[error("{protocol} allowed_values `{name}` lists no value")]
     AllowedValuesEmpty {
         protocol: SpecProtocol,

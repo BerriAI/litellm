@@ -1,5 +1,5 @@
 # Moonshot AI (plan P5 Task 30, batch D1). Evidence: https://platform.kimi.ai/docs/guide/migrating-from-openai-to-kimi (checked 2026-11-16, doc, not recorded) for the base https://api.moonshot.ai/v1, POST /v1/chat/completions, temperature 0 to 1, the n above 1 temperature rule, kimi-k3.1-pro taking tool_choice required, reasoning_effort low, high and max on K3.1 Pro, usage prompt_tokens, completion_tokens and total_tokens (also per choice) and stream_options.include_usage. The page does not describe the auth header (Bearer is the reference's), the content list rule, the reasoning_content rule for tool-call turns or error statuses. Parameter list is the reference's (the OpenAI list without the legacy functions).
-# The hook caps the temperature at 1, raises it to 0.3 for n above 1, sends tool_choice required as a closing user message for every model but kimi-k3.1-pro and flattens text-only content lists. NOT implemented, awaiting a user ruling because it needs the catalog's reasoning flag inside a hook (an engine change): the reference drops temperature and fills reasoning_content (" " when none is stored) on assistant tool-call turns for catalog reasoning models only. Without it a reasoning model that needs reasoning_content answers 400 upstream and the call does not run on, and temperature is only dropped by the client. reasoning_effort is limited to the page's three values. The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+# The hook caps the temperature at 1, raises it to 0.3 for n above 1, sends tool_choice required as a closing user message for every model but kimi-k3.1-pro and flattens text-only content lists. For a model the catalog marks as reasoning the hook also drops temperature and fills reasoning_content (the one kept in provider_specific_fields, else " ") on assistant tool-call turns, as the reference does (E-P5E-7). reasoning_effort is limited to the page's three values. The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
 schema_version = 1
 id = "moonshot"
 display_name = "Moonshot AI"
@@ -58,3 +58,8 @@ file_input = "unbounded"
 
 [capabilities]
 tools = true
+
+# A model the catalog does not list is taken as Moonshot's current thinking model (platform.kimi.ai migration page, checked 2026-11-17: the K3 series fixes temperature and thinks), so a reasoning model's temperature is dropped and reasoning_content is filled. A wrong guess sends a non-reasoning model a placeholder reasoning_content.
+[capabilities.unknown_model]
+reasoning = true
+function_calling = true

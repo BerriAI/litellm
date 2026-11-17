@@ -118,6 +118,7 @@ fn capabilities_tokenizer_is_some_for_a_spec_that_names_one() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     assert_eq!(adapter.capabilities(&view).tokenizer, Some("gpt2"));
 }

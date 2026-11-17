@@ -268,6 +268,7 @@ async fn produce(family: Family, row: &DeploymentRow, base: &Url, request: &Valu
         captured_model: None,
         base_url: base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let creds = credentials();
     let span = tracing::Span::none();

@@ -309,6 +309,7 @@ async fn produce(
         captured_model: None,
         base_url: base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let key = SecretValue::new(KEY);
     let creds: ResolvedCredentials = match provider {

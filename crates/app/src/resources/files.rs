@@ -204,6 +204,7 @@ pub(crate) fn view_of<'a>(row: &'a DeploymentRow, base: &'a url::Url) -> Deploym
         captured_model: None,
         base_url: base,
         provider_params: &row.params.provider,
+        flags: None,
     }
 }
 

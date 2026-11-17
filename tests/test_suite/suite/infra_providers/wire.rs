@@ -104,6 +104,8 @@ pub(crate) fn bearer() -> ResolvedCredentials {
 pub(crate) struct Target {
     pub(crate) row: DeploymentRow,
     base: Url,
+    /// The catalog's flags of the model; `None` is a model the catalog does not list.
+    pub(crate) flags: Option<litellm_ports::provider::ModelFlags>,
 }
 
 impl Target {
@@ -141,7 +143,11 @@ impl Target {
             ptu_count: None,
             cost_per_ptu_per_hour: None,
         };
-        Target { row, base }
+        Target {
+            row,
+            base,
+            flags: None,
+        }
     }
 
     pub(crate) fn view(&self) -> DeploymentView<'_> {
@@ -150,6 +156,7 @@ impl Target {
             captured_model: None,
             base_url: &self.base,
             provider_params: &self.row.params.provider,
+            flags: self.flags,
         }
     }
 }

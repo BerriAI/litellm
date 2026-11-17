@@ -5,6 +5,7 @@
 use bytes::Bytes;
 use futures_util::StreamExt;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::catalog::parse_document;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_infra_http::UrlPolicy;
@@ -17,8 +18,8 @@ use litellm_infra_providers_compat::spec::{
 use litellm_infra_providers_compat::validate::validate;
 use litellm_ports::provider::{
     AudioProvider, ChatProvider, CompletionProvider, CostBoundProvider, EmbeddingsProvider,
-    FrozenBody, ImagesProvider, MessagesProvider, Outcome, Protocol, ProtocolSet, RerankProvider,
-    ResolvedCredentials, ResponsesProvider, Upload, UploadPart, UpstreamError,
+    FrozenBody, ImagesProvider, MessagesProvider, ModelFlags, Outcome, Protocol, ProtocolSet,
+    RerankProvider, ResolvedCredentials, ResponsesProvider, Upload, UploadPart, UpstreamError,
 };
 use litellm_protocol::{audio, chat, completions, embeddings, images, messages, rerank, responses};
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
@@ -172,6 +173,45 @@ async fn send(
         .map(|outcome| assert!(matches!(outcome, Outcome::Complete(..))));
     (result, server)
 }
+
+async fn send_flagged(
+    id: &str,
+    flags: Option<ModelFlags>,
+    extra: Value,
+) -> (Result<(), UpstreamError>, RecordingServer) {
+    send_spec(spec_text(id), id, flags, extra).await
+}
+
+async fn send_spec(
+    text: &str,
+    id: &str,
+    flags: Option<ModelFlags>,
+    extra: Value,
+) -> (Result<(), UpstreamError>, RecordingServer) {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(completion());
+    let base = format!("{}/v1", server.base_url());
+    let mut target = Target::new(id, &base, "upstream-model");
+    target.flags = flags;
+    let view = target.view();
+    let adapter = adapter(text);
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let result = adapter
+        .chat(call(request(extra), &view, &creds, &span))
+        .await
+        .map(|_| ());
+    (result, server)
+}
+
+const PLAIN: ModelFlags = ModelFlags {
+    reasoning: false,
+    thinking_always_on: false,
+    function_calling: false,
+    response_schema: false,
+};
 
 #[tokio::test]
 async fn every_c1_provider_posts_chat_under_the_deployment_base_with_a_bearer_key() {
@@ -1312,8 +1352,8 @@ fn a_self_hosted_c6_spec_pins_no_address_and_a_deployment_without_one_is_refused
 }
 
 #[test]
-fn only_the_builtin_lm_studio_spec_may_reach_a_private_network() {
-    let text = spec_text("lm_studio");
+fn only_the_builtin_local_specs_may_reach_a_private_network() {
+    const LOCAL: [&str; 3] = ["lm_studio", "xinference", "oobabooga"];
     let check = |text: &str| {
         validate(
             ProviderSpec::from_toml(text).unwrap(),
@@ -1322,17 +1362,30 @@ fn only_the_builtin_lm_studio_spec_may_reach_a_private_network() {
             builtin_registry(),
         )
     };
-    assert!(check(text).is_ok());
-    for changed in [
-        text.replace("trust = \"builtin\"", "trust = \"unverified\""),
-        text.replace("id = \"lm_studio\"", "id = \"acme_local\""),
-    ] {
-        let errors = check(&changed).err().unwrap();
-        assert!(errors.contains(&SpecError::PrivateNetworkNotAllowed));
+    for id in LOCAL {
+        let text = spec_text(id);
+        assert!(check(text).is_ok(), "{id}");
+        for changed in [
+            text.replace("trust = \"builtin\"", "trust = \"unverified\""),
+            text.replace(&format!("id = \"{id}\""), "id = \"acme_local\""),
+        ] {
+            let errors = check(&changed).err().unwrap();
+            assert!(
+                errors.contains(&SpecError::PrivateNetworkNotAllowed),
+                "{id}"
+            );
+        }
     }
-    for id in C6.into_iter().filter(|id| *id != "lm_studio") {
+    for id in C6.into_iter().chain(D1).filter(|id| !LOCAL.contains(id)) {
         let spec = ProviderSpec::from_toml(spec_text(id)).unwrap();
         assert!(!spec.endpoint.allow_private_network, "{id}");
+        let granted =
+            spec_text(id).replace("[endpoint]\n", "[endpoint]\nallow_private_network = true\n");
+        let errors = check(&granted).err().unwrap();
+        assert!(
+            errors.contains(&SpecError::PrivateNetworkNotAllowed),
+            "{id}"
+        );
     }
 }
 
@@ -1960,7 +2013,7 @@ async fn moonshot_caps_the_temperature_at_one_and_raises_a_low_one_for_several_c
         (json!({"temperature": 0.6, "n": 2}), 0.6),
         (json!({"temperature": 1.8, "n": 2}), 1.0),
     ] {
-        let (result, server) = send("moonshot", extra.clone()).await;
+        let (result, server) = send_flagged("moonshot", Some(PLAIN), extra.clone()).await;
         result.unwrap();
         assert_eq!(
             server.requests()[0].json()["temperature"].as_f64(),
@@ -2096,8 +2149,9 @@ async fn zai_and_bigmodel_keep_cache_control_take_auto_only_and_forward_thinking
             "ephemeral",
             "{id}"
         );
-        let (result, server) = send(
+        let (result, server) = send_flagged(
             id,
+            Some(PLAIN),
             json!({"tool_choice": "auto", "thinking": {"type": "disabled"}, "reasoning_effort": "low"}),
         )
         .await;
@@ -2274,4 +2328,247 @@ async fn a_negative_count_below_the_top_level_still_fails_the_response() {
         .await
         .unwrap_err();
     assert_eq!(error.class, UpstreamErrorClass::Server);
+}
+
+fn only(flag: &str) -> ModelFlags {
+    ModelFlags {
+        reasoning: flag == "reasoning",
+        thinking_always_on: flag == "thinking_always_on",
+        function_calling: flag == "function_calling",
+        response_schema: flag == "response_schema",
+    }
+}
+
+fn tools_request() -> Value {
+    json!({"tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "auto"})
+}
+
+#[tokio::test]
+async fn sambanova_offers_tools_by_what_the_catalog_says_and_by_its_profile_for_an_unlisted_model()
+{
+    let (result, server) =
+        send_flagged("sambanova", Some(only("function_calling")), tools_request()).await;
+    result.unwrap();
+    assert_eq!(server.requests()[0].json()["tool_choice"], "auto");
+    let (result, server) = send_flagged("sambanova", Some(PLAIN), tools_request()).await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
+    let (result, server) = send_flagged("sambanova", None, tools_request()).await;
+    result.unwrap();
+    assert!(server.requests()[0].json().get("tools").is_some());
+    let no_tools_profile = spec_text("sambanova").replace(
+        "[capabilities.unknown_model]\nfunction_calling = true\n",
+        "[capabilities.unknown_model]\n",
+    );
+    let (result, server) = send_spec(&no_tools_profile, "sambanova", None, tools_request()).await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn wandb_offers_reasoning_effort_to_a_reasoning_model_only() {
+    let effort = json!({"reasoning_effort": "low"});
+    let (result, server) = send_flagged("wandb", Some(only("reasoning")), effort.clone()).await;
+    result.unwrap();
+    assert_eq!(server.requests()[0].json()["reasoning_effort"], "low");
+    for flags in [Some(PLAIN), None] {
+        let (result, server) = send_flagged("wandb", flags, effort.clone()).await;
+        assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+        assert!(server.requests().is_empty());
+    }
+    let reasoning_profile = spec_text("wandb").replace(
+        "[capabilities.unknown_model]\n",
+        "[capabilities.unknown_model]\nreasoning = true\n",
+    );
+    let (result, _) = send_spec(&reasoning_profile, "wandb", None, effort).await;
+    result.unwrap();
+}
+
+fn tool_turn_with_psf(psf: Value) -> Value {
+    json!({
+        "temperature": 0.5,
+        "messages": [
+            {"role": "user", "content": "add"},
+            {"role": "assistant", "content": null, "provider_specific_fields": psf, "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "add", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "3"}
+        ]
+    })
+}
+
+#[tokio::test]
+async fn moonshot_drops_temperature_and_fills_reasoning_content_for_a_reasoning_model_only() {
+    for flags in [Some(only("reasoning")), None] {
+        let (result, server) =
+            send_flagged("moonshot", flags, tool_turn_with_psf(json!({"other": 1}))).await;
+        result.unwrap();
+        let body = server.requests()[0].json();
+        assert!(body.get("temperature").is_none(), "{flags:?}");
+        assert_eq!(body["messages"][1]["reasoning_content"], " ", "{flags:?}");
+    }
+    let (result, server) = send_flagged(
+        "moonshot",
+        Some(only("reasoning")),
+        tool_turn_with_psf(json!({"reasoning_content": "kept", "other": 1})),
+    )
+    .await;
+    result.unwrap();
+    let assistant = &server.requests()[0].json()["messages"][1];
+    assert_eq!(assistant["reasoning_content"], "kept");
+    assert_eq!(assistant["provider_specific_fields"], json!({"other": 1}));
+    let (result, server) = send_flagged(
+        "moonshot",
+        Some(PLAIN),
+        tool_turn_with_psf(json!({"other": 1})),
+    )
+    .await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["temperature"].as_f64(), Some(0.5));
+    assert!(body["messages"][1].get("reasoning_content").is_none());
+}
+
+#[tokio::test]
+async fn bigmodel_sends_thinking_as_the_client_wrote_it_whatever_the_catalog_says() {
+    let disabled = json!({"thinking": {"type": "disabled"}});
+    for flags in [Some(only("thinking_always_on")), Some(PLAIN), None] {
+        let (result, server) = send_flagged("bigmodel", flags, disabled.clone()).await;
+        result.unwrap();
+        let body = server.requests()[0].json();
+        assert_eq!(body["thinking"]["type"], "disabled", "{flags:?}");
+        assert!(body.get("reasoning_effort").is_none(), "{flags:?}");
+    }
+}
+
+#[tokio::test]
+async fn zai_rewrites_a_json_schema_only_for_a_model_without_schema_support() {
+    let (result, server) = send_flagged(
+        "zai",
+        Some(only("response_schema")),
+        json!({"response_format": schema_format()}),
+    )
+    .await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["response_format"]["type"], "json_schema");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    for flags in [Some(PLAIN), None] {
+        let (result, server) =
+            send_flagged("zai", flags, json!({"response_format": schema_format()})).await;
+        result.unwrap();
+        let body = server.requests()[0].json();
+        assert_eq!(body["response_format"]["type"], "json_object", "{flags:?}");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2, "{flags:?}");
+    }
+}
+
+#[test]
+fn a_spec_that_reads_the_catalog_flags_must_declare_what_an_unlisted_model_is() {
+    let check = |text: &str| {
+        validate(
+            ProviderSpec::from_toml(text).unwrap(),
+            &KnownIds::default(),
+            &["o200k_base"],
+            builtin_registry(),
+        )
+    };
+    let without_profile = |id: &str, profile: &str| spec_text(id).replace(profile, "");
+    for (id, profile) in [
+        (
+            "sambanova",
+            "[capabilities.unknown_model]\nfunction_calling = true\n",
+        ),
+        (
+            "moonshot",
+            "[capabilities.unknown_model]\nreasoning = true\nfunction_calling = true\n",
+        ),
+        (
+            "zai",
+            "[capabilities.unknown_model]\nreasoning = true\nfunction_calling = true\n",
+        ),
+        ("wandb", "[capabilities.unknown_model]\n"),
+    ] {
+        let errors = check(&without_profile(id, profile)).err().unwrap();
+        assert!(
+            errors.contains(&SpecError::UnknownModelProfileMissing),
+            "{id}"
+        );
+        assert!(check(spec_text(id)).is_ok(), "{id}");
+    }
+    assert!(check(spec_text("nebius")).is_ok());
+}
+
+#[test]
+fn a_capability_rule_must_change_something_the_table_can_carry() {
+    let check = |text: &str| {
+        validate(
+            ProviderSpec::from_toml(text).unwrap(),
+            &KnownIds::default(),
+            &["o200k_base"],
+            builtin_registry(),
+        )
+        .err()
+        .unwrap()
+    };
+    let rule = "requires = \"function_calling\"\nadd = [\"tools\", \"tool_choice\", \"parallel_tool_calls\"]\n";
+    let base = spec_text("sambanova");
+    assert!(base.contains(rule));
+    let adds_supported =
+        check(&base.replace(rule, "requires = \"function_calling\"\nadd = [\"n\"]\n"));
+    assert!(
+        adds_supported.contains(&SpecError::CapabilityRuleAddsSupported {
+            protocol: SpecProtocol::Chat,
+            name: "n".to_owned()
+        })
+    );
+    let empty = check(&base.replace(rule, "requires = \"function_calling\"\n"));
+    assert!(empty.contains(&SpecError::CapabilityRuleEmpty {
+        protocol: SpecProtocol::Chat
+    }));
+    let removes_unsupported = check(&base.replace(
+        rule,
+        "requires = \"function_calling\"\nremove = [\"tools\"]\n",
+    ));
+    assert!(
+        removes_unsupported.contains(&SpecError::CapabilityRuleRemovesUnsupported {
+            protocol: SpecProtocol::Chat,
+            name: "tools".to_owned()
+        })
+    );
+    assert!(
+        ProviderSpec::from_toml(
+            &base.replace("requires = \"function_calling\"", "requires = \"vision\"")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn the_catalog_reads_the_unprefixed_thinking_always_on_key_and_a_missing_flag_is_false() {
+    let document = json!({
+        "m-on": {
+            "litellm_provider": "x", "mode": "chat",
+            "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6,
+            "supports_reasoning": true, "thinking_always_on": true, "supports_function_calling": false
+        },
+        "m-bare": {
+            "litellm_provider": "x", "mode": "chat",
+            "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6
+        }
+    });
+    let document = parse_document(document.to_string().as_bytes()).unwrap();
+    let flags = |model: &str| {
+        ModelFlags::from_supports(&document.entry(model).unwrap().capabilities.supports)
+    };
+    assert_eq!(
+        flags("m-on"),
+        ModelFlags {
+            reasoning: true,
+            thinking_always_on: true,
+            function_calling: false,
+            response_schema: false
+        }
+    );
+    assert_eq!(flags("m-bare"), PLAIN);
 }

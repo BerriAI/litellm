@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use litellm_domain::router::policy::{DeploymentParams, UnsupportedPolicy};
-use litellm_ports::provider::{ParamMatrix, UnsupportedParam};
+use litellm_ports::provider::{ModelFlags, ParamMatrix, UnsupportedParam};
 use litellm_protocol::{Nullable, chat, completions, embeddings, messages, responses};
 use serde::ser::{self, Error as _, Serialize, SerializeMap, Serializer};
 use serde_json::{Number, Value};
@@ -281,8 +281,9 @@ pub fn apply<R: ParamTarget>(
     d: &DeploymentParams,
     matrix: &ParamMatrix,
     policy: UnsupportedPolicy,
+    flags: ModelFlags,
 ) -> Result<ParamReport, UnsupportedParam> {
-    let own = spec.param_matrix(R::PROTOCOL, model, d);
+    let own = spec.param_matrix(R::PROTOCOL, model, d, flags);
     let effective = ParamMatrix {
         supported: own
             .supported

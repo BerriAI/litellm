@@ -138,6 +138,32 @@ pub struct DeploymentView<'a> {
     /// `Endpoint::Url`'s base URL, or the Service URL chosen for a K8s endpoint.
     pub base_url: &'a Url,
     pub provider_params: &'a BTreeMap<String, String>,
+    /// The catalog's flags of the model; `None` when the catalog has no entry for it (the spec's
+    /// own unknown-model profile then applies).
+    pub flags: Option<ModelFlags>,
+}
+
+/// What the price catalog says a model can do, read-only for adapters and hooks. A flag the
+/// catalog entry does not carry is `false`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModelFlags {
+    pub reasoning: bool,
+    pub thinking_always_on: bool,
+    pub function_calling: bool,
+    pub response_schema: bool,
+}
+
+impl ModelFlags {
+    /// The flags among a catalog entry's `supports` names.
+    pub fn from_supports(supports: &std::collections::BTreeSet<String>) -> ModelFlags {
+        let has = |name: &str| supports.contains(name);
+        ModelFlags {
+            reasoning: has("reasoning"),
+            thinking_always_on: has("thinking_always_on"),
+            function_calling: has("function_calling"),
+            response_schema: has("response_schema"),
+        }
+    }
 }
 
 /// The model a deployment calls: the template of a wildcard group with the captured model put

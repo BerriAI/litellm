@@ -222,6 +222,7 @@ async fn send(
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let protocol = match &body {
         Body::Chat(_) => SpecProtocol::Chat,
@@ -452,6 +453,7 @@ fn deepseek_messages_cap_is_unboundable_while_chat_is_bounded() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let chat: chat::Request =
         serde_json::from_str(r#"{"model":"m","messages":[],"max_tokens":40}"#).unwrap();
@@ -611,7 +613,8 @@ async fn outbound_body_via_fault_proxy() {
     let mut expected: chat::Request = serde_json::from_str(&text).unwrap();
     expected.model = "grok-3".to_owned();
     let d = DeploymentParams::default();
-    let matrix = spec.param_matrix(SpecProtocol::Chat, "grok-3", &d);
+    let flags = litellm_ports::provider::ModelFlags::default();
+    let matrix = spec.param_matrix(SpecProtocol::Chat, "grok-3", &d, flags);
     let report = apply(
         &spec,
         "grok-3",
@@ -619,6 +622,7 @@ async fn outbound_body_via_fault_proxy() {
         &d,
         &matrix,
         UnsupportedPolicy::Reject,
+        flags,
     )
     .unwrap();
     let expected: Value =
@@ -702,6 +706,7 @@ async fn upstream_status_is_classified() {
         captured_model: None,
         base_url: &view_base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let adapter = adapter("mistral");
     let creds = adapter
@@ -774,6 +779,7 @@ async fn a_body_that_is_not_the_protocol_shape_is_a_sent_server_error() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let err = ports
         .models
@@ -1902,6 +1908,7 @@ fn proven_zero_statuses_are_exactly_the_specs_declared_sets() {
             captured_model: None,
             base_url: &base,
             provider_params: &row.params.provider,
+            flags: None,
         };
         assert_eq!(adapter.proven_zero_statuses(&view), declared, "{id}");
     }
@@ -1918,6 +1925,7 @@ fn proven_zero_statuses_are_exactly_the_specs_declared_sets() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     assert!(
         fireworks.proven_zero_statuses(&view).contains(&422),
@@ -1979,6 +1987,7 @@ async fn chat_stream(wire: Vec<u8>) -> Items<chat::Chunk> {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let creds = adapter
         .credentials_for(Some(SpecProtocol::Chat), &SecretValue::new(KEY))
@@ -2015,6 +2024,7 @@ async fn messages_stream(wire: Vec<u8>) -> Items<messages::StreamEvent> {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let creds = adapter
         .credentials_for(Some(SpecProtocol::Messages), &SecretValue::new(KEY))
@@ -2127,6 +2137,7 @@ async fn completions_stream(wire: Vec<u8>) -> Items<completions::Chunk> {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let creds = adapter
         .credentials_for(Some(SpecProtocol::TextCompletion), &SecretValue::new(KEY))
@@ -2161,6 +2172,7 @@ async fn responses_stream(wire: Vec<u8>) -> Items<responses::StreamEvent> {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let creds = adapter
         .credentials_for(Some(SpecProtocol::Responses), &SecretValue::new(KEY))
@@ -2238,6 +2250,7 @@ fn bound_prices_the_highest_tier_the_request_may_resolve_to() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let bound = |tier: Option<&str>| {
         let mut body = json!({"model": model, "messages": [], "max_tokens": 40});

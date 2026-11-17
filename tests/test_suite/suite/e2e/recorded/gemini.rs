@@ -58,6 +58,7 @@ fn ct_non_stream() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     assert!(!adapter.capabilities(&view).count_tokens_native);
 }

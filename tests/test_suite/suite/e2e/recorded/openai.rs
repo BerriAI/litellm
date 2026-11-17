@@ -155,6 +155,7 @@ async fn service_tier_flex_priced() {
         captured_model: None,
         base_url: &base,
         provider_params: &row.params.provider,
+        flags: None,
     };
     let span = tracing::Span::none();
     let request: chat::Request = serde_json::from_value(json!({

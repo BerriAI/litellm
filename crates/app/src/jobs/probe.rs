@@ -365,6 +365,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
             captured_model: None,
             base_url: &base,
             provider_params: &row.params.provider,
+            flags: None,
         };
         let bound = ports
             .bound
@@ -484,6 +485,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
             captured_model: None,
             base_url: &p.base,
             provider_params: &row.params.provider,
+            flags: None,
         };
         let timeouts = probe_timeouts(target.settings.routing.timeouts.timeouts);
         let sent = p.ping.send(&view, &p.credentials, timeouts).await;

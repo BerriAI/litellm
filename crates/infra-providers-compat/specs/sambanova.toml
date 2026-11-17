@@ -1,5 +1,5 @@
 # SambaNova Cloud (plan P5 Task 30, batch D1). Evidence: https://docs.sambanova.ai/docs/en/features/openai-compatibility (checked 2026-11-16, doc, not recorded) for n (1 to 8), seed, logit_bias and top_k (SambaNova specific), presence_penalty and frequency_penalty not supported (ignored), no system_fingerprint in responses, n above 1 with tools answering 400. The page gives no base URL (https://api.sambanova.ai/v1 is the reference's, litellm/llms/sambanova), no auth header beyond the SDK api_key, no usage fields and no content format rule.
-# The reference hook turns every content list into a string and drops non-text parts. The page mentions multimodal models, so the shared flat_text hook flattens a list of text parts only and sends a list with an image as it is. The reference opens tools, tool_choice and parallel_tool_calls only for models the catalog marks as function calling, the declaration here is per spec, so a model without tool support answers 400 upstream (opening by catalog capability needs an engine form not ruled, as for wandb). The output cap is not documented as enforced.
+# The reference hook turns every content list into a string and drops non-text parts. The page mentions multimodal models, so the shared flat_text hook flattens a list of text parts only and sends a list with an image as it is. The reference opens tools, tool_choice and parallel_tool_calls only for models the catalog marks as function calling, a capability rule offers them the same way (E-P5E-7), and a model the catalog does not list is taken as able to call functions. The output cap is not documented as enforced.
 schema_version = 1
 id = "sambanova"
 display_name = "SambaNova Cloud"
@@ -26,10 +26,14 @@ stream_usage = "none"
 [params.chat]
 output_cap = "max_tokens"
 supported = [
-  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
-  "parallel_tool_calls", "response_format", "seed", "logit_bias",
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "response_format",
+  "seed", "logit_bias",
 ]
 renames = { max_completion_tokens = "max_tokens" }
+
+[[params.chat.capability_rules]]
+requires = "function_calling"
+add = ["tools", "tool_choice", "parallel_tool_calls"]
 
 [params.chat.extra.top_k]
 type = "integer"
@@ -57,3 +61,7 @@ file_input = "unbounded"
 
 [capabilities]
 tools = true
+
+# A model the catalog does not list is taken as able to call functions (docs.sambanova.ai openai-compatibility page, checked 2026-11-17: tools are documented without a model limit), so tools, tool_choice and parallel_tool_calls are offered. A wrong guess sends a model without tool support those parameters and the upstream answers 400.
+[capabilities.unknown_model]
+function_calling = true

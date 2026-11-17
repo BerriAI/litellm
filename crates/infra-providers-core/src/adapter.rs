@@ -34,8 +34,8 @@ use litellm_ports::provider::{
     AudioProvider, BatchesProvider, Call, CallResult, Capabilities, ChatProvider,
     CompletionProvider, CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider,
     FamilyPorts, FilesProvider, FrozenBody, FrozenRequest, ImagesProvider, ListedModel,
-    MessagesProvider, ModelListingProvider, ModerationsProvider, OcrProvider, Outcome, ParamMatrix,
-    PriceLookup, Protocol, Provider, ProviderId, ProviderPorts, RerankProvider,
+    MessagesProvider, ModelFlags, ModelListingProvider, ModerationsProvider, OcrProvider, Outcome,
+    ParamMatrix, PriceLookup, Protocol, Provider, ProviderId, ProviderPorts, RerankProvider,
     ResolvedCredentials, ResponsesProvider, StreamItem, UpstreamError, VideoProvider,
 };
 use litellm_ports::search::SearchProvider;
@@ -258,10 +258,19 @@ impl CompatAdapter {
             refused(UpstreamErrorClass::Server)
         })?;
         model.clone_into(req.model_mut());
-        let matrix = spec.param_matrix(W::PROTOCOL, &model, &d.row.params);
+        let flags = spec.flags_of(d.flags);
+        let matrix = spec.param_matrix(W::PROTOCOL, &model, &d.row.params, flags);
         let policy = d.row.params.unsupported_params;
-        let report = params::apply(spec, &model, &mut req, &d.row.params, &matrix, policy)
-            .map_err(|_| refused(UpstreamErrorClass::BadRequest))?;
+        let report = params::apply(
+            spec,
+            &model,
+            &mut req,
+            &d.row.params,
+            &matrix,
+            policy,
+            flags,
+        )
+        .map_err(|_| refused(UpstreamErrorClass::BadRequest))?;
         req.gateway_fields(&spec.spec().protocols);
         let mode = spec
             .spec()
@@ -274,6 +283,7 @@ impl CompatAdapter {
             spec,
             protocol: W::PROTOCOL.protocol(),
             model: &model,
+            flags,
         };
         let (req, hook_headers) = self.upstream.rewrite(&cx, req, &matrix)?;
         let mut url = self.upstream.url(
@@ -296,6 +306,7 @@ impl CompatAdapter {
             transport,
             request: request.into(),
             model,
+            flags,
             streaming,
         })
     }
@@ -391,6 +402,7 @@ impl CompatAdapter {
             transport,
             request,
             model: model_of(d).into_owned(),
+            flags: self.upstream.spec.flags_of(d.flags),
             streaming,
         })
     }
@@ -462,7 +474,9 @@ impl CompatAdapter {
         let deadline = attempt_deadline(Instant::now(), timeouts.total_non_stream, budget);
         let attempt = async {
             let sent = out.transport.send(out.request, timeouts).await?;
-            let response = self.success(sent.response, protocol, &out.model).await?;
+            let response = self
+                .success(sent.response, protocol, &out.model, out.flags)
+                .await?;
             response
                 .bytes_limited(MAX_RESPONSE_BYTES)
                 .await
@@ -477,6 +491,7 @@ impl CompatAdapter {
         response: OutboundResponse,
         protocol: Option<Protocol>,
         model: &str,
+        flags: ModelFlags,
     ) -> Result<OutboundResponse, UpstreamError> {
         if response.status.is_success() {
             return Ok(response);
@@ -497,6 +512,7 @@ impl CompatAdapter {
                     spec,
                     protocol,
                     model,
+                    flags,
                 };
                 hook.classify_error(&cx, status, &headers, &body)
             });
@@ -524,6 +540,7 @@ impl CompatAdapter {
         let route = PodRoute::of(&call);
         let out = self.outbound(call.request, call.deployment, call.credentials, route)?;
         let model = out.model.clone();
+        let flags = out.flags;
         let bytes = self
             .exchange(
                 out,
@@ -532,7 +549,7 @@ impl CompatAdapter {
                 call.request_budget,
             )
             .await?;
-        self.upstream.parse::<W>(&bytes, &model)
+        self.upstream.parse::<W>(&bytes, &model, flags)
     }
 
     /// A generative call: streamed when the client asked for a stream (a hook may make the
@@ -545,6 +562,7 @@ impl CompatAdapter {
         let route = PodRoute::of(&call);
         let out = self.outbound(call.request, call.deployment, call.credentials, route)?;
         let model = out.model.clone();
+        let flags = out.flags;
         match (wanted, out.streaming) {
             (false, true) => {
                 tracing::error!(spec = %self.upstream.spec.spec().id, "compat_quirk_turned_streaming_on");
@@ -559,7 +577,7 @@ impl CompatAdapter {
                         call.request_budget,
                     )
                     .await?;
-                let (resp, usage) = self.upstream.parse::<W>(&bytes, &model)?;
+                let (resp, usage) = self.upstream.parse::<W>(&bytes, &model, flags)?;
                 Ok(Outcome::Complete(resp, usage))
             }
             (true, false) => {
@@ -571,7 +589,7 @@ impl CompatAdapter {
                         call.request_budget,
                     )
                     .await?;
-                let (resp, usage) = self.upstream.parse::<W>(&bytes, &model)?;
+                let (resp, usage) = self.upstream.parse::<W>(&bytes, &model, flags)?;
                 let chunks = W::as_chunks(resp).ok_or_else(|| {
                     tracing::error!(spec = %self.upstream.spec.spec().id, "compat_unstreamed_response_cannot_stream");
                     sent_failure(UpstreamErrorClass::Server)
@@ -588,11 +606,11 @@ impl CompatAdapter {
                 let timeouts = call.timeouts;
                 let opened = async {
                     let sent = out.transport.send(out.request, &timeouts).await?;
-                    self.success(sent.response, Some(W::PROTOCOL.protocol()), &model)
+                    self.success(sent.response, Some(W::PROTOCOL.protocol()), &model, flags)
                         .await
                 };
                 let response = complete_by(opened, first_by).await?;
-                let events = self.upstream.clone().events::<W>(response, model);
+                let events = self.upstream.clone().events::<W>(response, model, flags);
                 Ok(Outcome::Stream(
                     stream_by(events, first_by, timeouts.idle, |item| {
                         matches!(item, StreamItem::Event(chunk) if W::carries_content(chunk))
@@ -624,10 +642,12 @@ impl CompatAdapter {
         let base = spec
             .base_url(d.base_url)
             .map_err(|_| refused(UpstreamErrorClass::Server))?;
+        let flags = spec.flags_of(d.flags);
         let cx = QuirkCx {
             spec,
             protocol: protocol.protocol(),
             model: &model,
+            flags,
         };
         let mut url = self.upstream.url(&cx, path, base, &d.row.endpoint);
         let route = PodRoute::of(&call);
@@ -653,6 +673,7 @@ impl CompatAdapter {
             transport,
             request: request.into(),
             model,
+            flags,
             streaming: false,
         };
         let bytes = self
@@ -671,10 +692,12 @@ impl CompatAdapter {
             .base_url(d.base_url)
             .map_err(|_| refused(UpstreamErrorClass::Server))?;
         let model = model_of(d).into_owned();
+        let flags = spec.flags_of(d.flags);
         let cx = QuirkCx {
             spec,
             protocol: litellm_ports::provider::Protocol::Chat,
             model: &model,
+            flags,
         };
         let path = spec
             .spec()
@@ -702,6 +725,7 @@ impl CompatAdapter {
             transport,
             request: request.into(),
             model,
+            flags,
             streaming: false,
         };
         let bytes = self
@@ -724,6 +748,7 @@ pub(crate) struct Outbound {
     pub(crate) transport: Transport,
     pub(crate) request: Outgoing,
     pub(crate) model: String,
+    pub(crate) flags: ModelFlags,
     pub(crate) streaming: bool,
 }
 
@@ -816,11 +841,17 @@ impl Upstream {
         serde_json::from_value(value).map_err(|_| malformed())
     }
 
-    fn parse<W: Wire>(&self, bytes: &[u8], model: &str) -> Result<(W::Resp, Usage), UpstreamError> {
+    fn parse<W: Wire>(
+        &self,
+        bytes: &[u8],
+        model: &str,
+        flags: ModelFlags,
+    ) -> Result<(W::Resp, Usage), UpstreamError> {
         let cx = QuirkCx {
             spec: &self.spec,
             protocol: W::PROTOCOL.protocol(),
             model,
+            flags,
         };
         let resp: W::Resp = self.typed(&cx, bytes)?;
         let peek: Peek<'_> = serde_json::from_slice(bytes).map_err(|_| malformed())?;
@@ -974,6 +1005,7 @@ impl Upstream {
         self,
         response: OutboundResponse,
         model: String,
+        flags: ModelFlags,
     ) -> impl Stream<Item = Result<StreamItem<W::Chunk>, UpstreamError>> + Send + 'static {
         let format = self.spec.spec().streaming.format;
         let frames: BoxStream<'static, Result<Frame, UpstreamError>> = match format {
@@ -991,6 +1023,7 @@ impl Upstream {
             frames,
             upstream: self,
             model,
+            flags,
             done,
             usage: Map::new(),
             tier: None,
@@ -1048,6 +1081,7 @@ struct StreamState {
     frames: BoxStream<'static, Result<Frame, UpstreamError>>,
     upstream: Upstream,
     model: String,
+    flags: ModelFlags,
     done: String,
     /// Usage fields seen so far; later non-null values replace earlier ones.
     usage: Map<String, Value>,
@@ -1090,6 +1124,7 @@ impl StreamState {
             spec: &self.upstream.spec,
             protocol: W::PROTOCOL.protocol(),
             model: &self.model,
+            flags: self.flags,
         };
         let chunk: W::Chunk = self.upstream.typed(&cx, data.as_bytes())?;
         self.terminated |= W::is_terminal(&chunk);
