@@ -6,6 +6,7 @@ mod bridge;
 mod cache;
 mod cascade;
 mod catalog_refresh;
+mod config;
 mod config_reload;
 mod credentials;
 mod dek_shred;

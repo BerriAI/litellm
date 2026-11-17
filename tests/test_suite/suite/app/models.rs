@@ -381,3 +381,27 @@ async fn listed_wildcard_models_are_requestable() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_smart_router_group_is_listed_by_its_own_name() {
+    bounded(async {
+        let mut rig = Rig::open(
+            "models_smart_router",
+            Setup {
+                key_models: vec!["auto".to_owned()],
+                ..Setup::default()
+            },
+        )
+        .await;
+        rig.smart_router_group("auto").await;
+        rig.publish().await;
+        let p = principal(&rig).await;
+
+        let list = models(&rig).list(&p, false).await.unwrap();
+
+        assert_eq!(ids(&list.data), names(&["auto"]));
+        rig.close().await;
+    })
+    .await;
+}

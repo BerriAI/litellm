@@ -103,7 +103,11 @@ pub fn principal_scopes(p: &PrincipalFacts) -> Result<Vec<EffectiveScope>, Scope
     ensure_entities_usable(p)?;
     Ok(p.entities()
         .filter_map(|entity| {
-            own_scope(&entity.scope, entity.policy.as_ref()?, entity.policy_version)
+            own_scope(
+                &entity.scope,
+                entity.policy.as_ref()?,
+                entity.policy_version,
+            )
         })
         .collect())
 }

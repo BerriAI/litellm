@@ -936,3 +936,22 @@ async fn unboundable_calls_are_refused_by_a_tag_hard_budget() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_smart_router_group_has_no_deployments_to_bound_so_the_call_is_refused() {
+    bounded(async {
+        let mut rig = Rig::open("inf_smart_router_refused", Setup::default()).await;
+        let router = rig.smart_router_group("auto").await;
+        rig.publish().await;
+
+        let outcome = rig.call(chat("auto"), &[]).await;
+
+        assert!(
+            matches!(outcome, Err(AppError::ModelUnavailable { group }) if group == router),
+            "{outcome:?}"
+        );
+        rig.close().await;
+    })
+    .await;
+}

@@ -1029,6 +1029,37 @@ impl Rig {
         id
     }
 
+    /// A gateway-wide smart router group granted to the caller's organization.
+    pub(in crate::app) async fn smart_router_group(&self, name: &str) -> ModelGroupId {
+        let pool = &self.stack.fx.h.pool;
+        let profile = ModelFixture::router_profile(
+            pool,
+            None,
+            name,
+            "quality",
+            serde_json::json!({"available_models": ["unused"]}),
+        )
+        .await
+        .unwrap();
+        let id = ModelFixture::smart_router_group(pool, None, name, profile)
+            .await
+            .unwrap();
+        sqlx::query!(
+            "INSERT INTO grants (id, model_group_id, org_id, team_id, project_id, created_by_user_id) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            to_uuid(Ulid::new()),
+            to_uuid(id.ulid()),
+            Some(to_uuid(self.stack.fx.org.ulid())),
+            None::<uuid::Uuid>,
+            None::<uuid::Uuid>,
+            to_uuid(self.stack.fx.owner.ulid())
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
     pub(in crate::app) async fn wildcard(
         &self,
         pattern: &str,

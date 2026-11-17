@@ -5929,6 +5929,14 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - 响应头对等：`x-litellm-adaptive-router-model`、`x-litellm-quality-router-*`、`x-litellm-request-prioritization-used` 等。
 - 会话亲和（`session_affinity_ttl_seconds`）：Redis `lgw:saff:{router_group}:{session}` → `{target_group_id, tier}`，复用时刷新 TTL。会话 id 的来源与 §8.3 亲和一致（`x-litellm-session-id`、`litellm_session_id`、`metadata.session_id`）。
 - 授权特性：旧系统的 `GATED_AUTO_ROUTER_CAPABILITIES`（heuristic_v2、capability classifier、llm_v2、customization）与"未授权时只允许修改一个路由器的调参"额度，统一纳入 §8.17 的 `feature_id` 与 `limits`，`auto_router_capability_limit` 作为 limits 中的一项。
+- **实现回写（P9 Task 38，`domain::smart_routing` 的 profile 规则）**
+  - `router_profiles.config` 只存各 kind 自己的字段，未知字段一律拒绝（旧 `config.py` 的 `extra="allow"` 不保留，错放位置的键要报错而不是被静默转发）。tier 目标的 `litellm_params` 只接受 `reasoning_effort`、`max_tokens`、`temperature`、`thinking` 四个键，`api_base`、`api_key`、`base_url`、凭证与其他连接字段按未知字段拒绝。池（列表）不嵌套，池内 `model_name` 不重复。
+  - 默认目标只有一个来源，即 `router_profiles.default_target` 列，各 kind 配置里不再有 `default_model` 字段：semantic 必须有，quality 可选，complexity 缺省时由 tiers 推导（`fallback_tier`，再 MEDIUM，再 SIMPLE），adaptive 不接受。
+  - 写入时校验可传入"组名到组类型"的解析视图，profile 引用的所有组（tier、default、分类器、embedding、compactor）必须存在且不是 `smart_router` 组（不嵌套，防环），错误码 `unknown_group`、`nested_router`。读取快照时没有该视图，只校验结构与字段规则，配置无法加载的 profile 保留行并把 `config` 置空，不回退到任何默认值。
+  - 旧系统依赖 Python 动态加载的扩展点没有对应实现：`classifier_type = custom`（写入时报 `unsupported`）、routing `plugins`、`classifier_plugin`、`classifier_plugin_timeout_ms` 不是字段。`heuristic_v2_artifact` 只接受内置的 `ultrafeedback`，不接受内联训练产物。oss 分类器的 `api_key`、`api_base` 不是字段（连接属于 deployment 与组，`deployment_name` 引用组名），`classifier_type = jev` 与 `jev_classifier_config`、`provider = typesafe` 作为别名读入。
+  - 相对旧 `config.py` 更严的几处：`tier_boundaries` 须非递减，`dimension_weights` 的键限于七个内置维度，关键词与 pattern 列表里的空白项报错而不是静默丢弃，semantic 的 `score_threshold` 取 [0,1]、路由数 ≤ 64、每路由 utterance ≤ 256。自定义维度的正则在写入时先做 `regex` 编译检查，旧语法预算（重复 64、单 pattern 2048、总 8192、深度 16）由 Task 40 的 `custom_dims::validate` 补齐并并入同一入口。
+  - `last_user_text` 无 user 消息或该消息没有文本时返回 `None`（旧实现返回空串），调用方按默认目标处理，不用空串去做 embedding。
+  - 路由器组没有 deployment：`validate_upstream_model` 对 `smart_router` 恒拒绝，`/v1/models` 把它与 exact 组一样按名字列出。在 Task 44 的 ⓪ 接入前，管道 `freeze` 对 `kind = smart_router` 的组返回 `ModelUnavailable`，不套用单 row 的空集合上界（Task 44 落地时删除该拒绝）。
 
 #### 8.24.2 semantic auto_router
 

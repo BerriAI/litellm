@@ -664,6 +664,7 @@ fn fallback_target(
             })
         }
         (ModelGroupKind::Wildcard, _) => Err(Skipped::CaptureMismatch),
+        (ModelGroupKind::SmartRouter, _) => Err(Skipped::Unavailable),
     }
 }
 
