@@ -228,6 +228,7 @@ impl JobEndpoint for BatchesEndpoint {
                     basis: SettlementBasis::ProvenZero,
                     evidence: None,
                     derived,
+                    charge: None,
                 });
             }
             let Some(port) = self.port(target.deployment) else {
@@ -246,6 +247,7 @@ impl JobEndpoint for BatchesEndpoint {
                 basis: SettlementBasis::Authoritative,
                 evidence: None,
                 derived,
+                charge: None,
             })
         })
     }

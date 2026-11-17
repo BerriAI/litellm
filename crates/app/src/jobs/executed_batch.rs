@@ -385,6 +385,7 @@ impl JobEndpoint for ExecutedBatchEndpoint {
             basis: SettlementBasis::ProvenZero,
             evidence: Some(json!({ "executor": "gateway" })),
             derived,
+            charge: None,
         })))
     }
 
