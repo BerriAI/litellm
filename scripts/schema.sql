@@ -1300,7 +1300,7 @@ CREATE TABLE async_jobs (
   owner_user_id uuid REFERENCES users (id), owner_service_account_id uuid REFERENCES service_accounts (id),
   deployment_id uuid NOT NULL REFERENCES deployments (id),
   provider_job_ref bytea,                                   -- team DEK 加密；提交被拒的作业没有
-  state text NOT NULL CHECK (state IN ('submitting','running','cancelling','finalizing','finished','failed_to_submit','timed_out','lost')),
+  state text NOT NULL CHECK (state IN ('submitting','running','awaiting_input','cancelling','finalizing','finished','failed_to_submit','timed_out','lost')),
   provider_status text,
   next_poll_at timestamptz, poll_owner uuid, poll_generation bigint NOT NULL DEFAULT 0 CHECK (poll_generation >= 0), poll_lease_until timestamptz,
   deadline_at timestamptz NOT NULL, cancel_requested_at timestamptz, last_error text,
@@ -1309,7 +1309,7 @@ CREATE TABLE async_jobs (
   CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
   CHECK (provider_job_ref IS NOT NULL OR state IN ('submitting','failed_to_submit'))
 );
-CREATE INDEX async_jobs_next_poll ON async_jobs (next_poll_at) WHERE state IN ('running','cancelling','finalizing','timed_out');
+CREATE INDEX async_jobs_next_poll ON async_jobs (next_poll_at) WHERE state IN ('running','awaiting_input','cancelling','finalizing','timed_out');
 CREATE TABLE enqueued_token_reservations (
   operation_id uuid NOT NULL, scope_kind text NOT NULL CHECK (scope_kind IN ('key','team')), scope_id text NOT NULL,
   tokens bigint NOT NULL CHECK (tokens >= 0), created_at timestamptz NOT NULL DEFAULT now(), released_at timestamptz,
