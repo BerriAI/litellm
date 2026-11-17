@@ -859,3 +859,15 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | docker_model_runner chat、completions、embeddings | 本地 Docker Model Runner | `/engines/v1` 路径是否随版本变化（参考实现用 `/engines/llama.cpp`），模型名需要命名空间（`ai/smollm2`），用量与流式用量，`max_tokens` 是否被强制，函数调用与 `response_format` 对具体模型的支持 |
 | lemonade chat、completions、embeddings | 本地 Lemonade 服务 | `LEMONADE_API_KEY` 开启后 Bearer 是否被接受，`max_tokens` 在 llama.cpp 与 vLLM 后端是否都生效，`tool_choice` 对象形在 llama.cpp 后端按 auto 处理，`top_k`、`repeat_penalty`、`enable_thinking` 的范围，流式末块 `usage` |
 | hosted_vllm chat、completions、embeddings | 自建 vLLM 服务 | `--api-key` 的头格式（页面没写），`stream_options` 与 `max_tokens`、`max_completion_tokens` 的处理，自定义工具转函数工具后的行为，`video_url` 接受 data 地址，助手 `tool_use` 折叠后的会话是否被接受，`vllm` 别名 |
+
+## 63. P5 Task 31 批 31b 登记（D2 的 baseten、huggingface、ragflow、litellm_proxy，E-P5T31-4 至 E-P5T31-6）
+
+下列事实取自 2026-11-15 读到的厂商页（doc，未录制）。标"未核实"的项没有写进 spec，缺凭据或服务则 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| baseten Model APIs chat | Baseten 密钥 | 共享基址 `https://inference.baseten.co/v1` 是否可用，支持的参数集（未核实，矩阵只放最小集），用量与流式 `stream_options`（未核实），输出上限是否被强制（未核实）；专用部署 `https://model-{id}.api.baseten.co/environments/production/sync/v1` 由管理员写进 deployment 基址，`Api-Key` 旧头未用 |
+| huggingface router chat | HF token | `router.huggingface.co/v1` 的 chat，模型后缀 `:fastest`、`:cheapest`、`:preferred`、`:provider` 下的计价与用量（路由选厂商，未核实），支持的参数集、流式用量、输出上限（未核实）；专用 Inference Endpoint 与 hf-inference 任务地址的形状未核实，未声明 |
+| ragflow chat | 自建 RAGFlow、API key、一个 chat_id | 基址含 `/api/v1/openai/{chat_id}`（一个助手一个 deployment），站点大纲仍列旧路径 `chats_openai`，HTTP 200 带业务码 `102` 的体是否被拒，`stream` 之外的 OpenAI 参数是否被忽略（未核实），agent 路径未声明，流式用量，输出上限（未核实） |
+| litellm_proxy chat、completions、embeddings | 自建 LiteLLM Proxy | deployment 基址必填，客户端的 `api_base`、`api_key` 字段被拒绝而不发出，成本头不用于结算（OD-15），私网访问未放行（无用户裁定），各模型实际透传的参数 |
+| clarifai | Clarifai PAT | 厂商页 `docs.clarifai.com` 三次抓取都解析失败，只有搜索摘要，URL、鉴权头、参数与用量全部未核实，未实现 |

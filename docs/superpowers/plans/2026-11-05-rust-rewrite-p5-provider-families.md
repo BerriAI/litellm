@@ -855,6 +855,9 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 **状态（批 31a 已实现 docker_model_runner、lemonade、hosted_vllm 与别名 vllm，E-P5T31-1 至 E-P5T31-3，已回写设计 §7.4.2，live 登记 §62）**：lemonade 是纯配置 spec（参考钩子只有模型列表与探测），hosted_vllm 钩子在 `quirks/hosted_vllm.rs`，测试并入 `infra_providers/p5_c1.rs`。其余 5 个（baseten、clarifai、huggingface、ragflow、litellm_proxy，按模型拼 URL 与 SSRF 用例）未做。
 
+**状态补充（批 31b 已实现 baseten、huggingface、ragflow、litellm_proxy，E-P5T31-4 至 E-P5T31-6，已回写设计 §7.4.2，live 登记 §63）**：四个都是纯配置 spec（`mode = spec`），没有按模型拼 URL 的 `resolve_url` 钩子：专用地址一律是管理员写的 deployment 基址，客户端与模型名不参与。clarifai 厂商页抓取失败，未实现，台账行保持 not_started。litellm_proxy 不放行私网，等用户裁定。
+
+
 批内：docker_model_runner、lemonade、hosted_vllm、vllm（仅 HTTP 部分按 hosted_vllm，进程内推理不适用，§7.3.6）、baseten、clarifai、huggingface、ragflow、litellm_proxy。本批每个 provider 的 URL 都受租户可控输入影响，是 Review Focus 第 1 条的主要承载批。
 
 - [ ] **Step 1: 核对并写失败测试**：BT-D 通用用例（`d2`），钩子用例 `docker_model_runner_quirk_engine_path_and_message_conversion`、`lemonade_quirk_model_listing_and_context_window_probe`、`hosted_vllm_quirk_file_to_video_url_and_custom_tool_conversion`、`baseten_quirk_dedicated_url_per_model_via_resolve_url`、`clarifai_quirk_model_url_converted_to_the_openai_endpoint`、`huggingface_quirk_router_url_per_model_and_tgi`、`ragflow_quirk_model_resolves_chat_or_agent_id`、`litellm_proxy_quirk_upstream_is_another_gateway`，安全用例 `huggingface_model_as_url_is_refused`（`model` 为 URL 时拒绝，改坏版本：拼进 URL 必须失败，§8.4.1）、`baseten_dedicated_url_goes_through_url_policy`（`resolve_url` 的结果仍经 `UrlPolicy` 与凭证 origin 绑定）、`clarifai_model_url_is_not_followed_across_origins`、`local_specs_allow_private_network_only_with_admin_allowance`（docker_model_runner、lemonade、hosted_vllm 为内置本地类，改坏版本：放行全部私网必须失败）、`vllm_in_process_inference_is_marked_not_applicable_in_the_ledger`、`litellm_proxy_forwards_no_client_credentials_to_the_upstream_gateway`、`lemonade_context_window_probe_result_is_bounded`。
