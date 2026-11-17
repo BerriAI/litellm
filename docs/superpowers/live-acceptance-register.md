@@ -849,3 +849,13 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 未知模型的档是否符合厂商现状 | 各厂商的密钥 | moonshot 档（推理、函数调用）下对非推理模型发占位 `reasoning_content` 是否被接受，zai 档（无 `response_schema`）下是否有模型其实接受 `json_schema`，sambanova 档（函数调用）下没有工具能力的模型的 400 形状，wandb 档（全 false）是否让真实的推理模型收不到 `reasoning_effort` |
 | 目录命中的标志与上游真实能力是否一致 | 同上 | `supports_reasoning`、`supports_function_calling`、`supports_response_schema`、`thinking_always_on` 与厂商文档一致 |
 | xinference 与 oobabooga 的私网部署 | 自建服务 | platform_admin 对具体 deployment 放行后，实际连到私网地址，未放行时被拒绝 |
+
+## 62. P5 Task 31 批 31a 登记（D2 的 docker_model_runner、lemonade、hosted_vllm，E-P5T31-1 至 E-P5T31-3）
+
+下列事实取自 2026-11-15 读到的厂商页（doc，未录制）。需要本地服务，缺则 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| docker_model_runner chat、completions、embeddings | 本地 Docker Model Runner | `/engines/v1` 路径是否随版本变化（参考实现用 `/engines/llama.cpp`），模型名需要命名空间（`ai/smollm2`），用量与流式用量，`max_tokens` 是否被强制，函数调用与 `response_format` 对具体模型的支持 |
+| lemonade chat、completions、embeddings | 本地 Lemonade 服务 | `LEMONADE_API_KEY` 开启后 Bearer 是否被接受，`max_tokens` 在 llama.cpp 与 vLLM 后端是否都生效，`tool_choice` 对象形在 llama.cpp 后端按 auto 处理，`top_k`、`repeat_penalty`、`enable_thinking` 的范围，流式末块 `usage` |
+| hosted_vllm chat、completions、embeddings | 自建 vLLM 服务 | `--api-key` 的头格式（页面没写），`stream_options` 与 `max_tokens`、`max_completion_tokens` 的处理，自定义工具转函数工具后的行为，`video_url` 接受 data 地址，助手 `tool_use` 折叠后的会话是否被接受，`vllm` 别名 |
