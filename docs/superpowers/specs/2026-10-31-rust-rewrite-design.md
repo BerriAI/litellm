@@ -3826,7 +3826,7 @@ awaiting_input --cancel_requested--> cancelling            (调用 provider canc
 - **异常判据。** 终态累计 `run.usage` 的任一字段小于停止时 `observed_usage` 的对应字段，按终态值结算（`Authoritative`），结算提交后写审计 `async_job_usage_anomaly` 与告警，作业不停在 `finalizing`。
 - **告警与审计。** 不新增 `AlertType`，沿用 `job_failed`，`detail.event` 为 `async_job_abandoned_charged` 或 `async_job_usage_anomaly`，summary 含 job id，使去重按作业而不是按事件名；审计写 `audit_log`（actor `system`，target `async_job`）。只在结算本次生效时写，重复到期处理不重复收费也不重复告警。
 - **继续阶段的限流。** 计 rpm（`count_request`），不计 tpm，不占并发许可；预算按累计上界检查。
-- **未覆盖。** 从 `requires_action` 取消后终态不带 usage 的 run，仍走 uncertain 人工处理（`finalize` 在非 `Failed` 终态无 usage 时拒绝结算），不按 `stop_bound` 收费；是否改为同放弃的规则，待用户裁定。
+- **取消或过期而无 usage [用户裁定，2026-11-17]。** 从 `awaiting_input` 停止点被取消或被 provider 过期、终态不带 `usage` 的 run，与放弃同样处理：`finalize` 返回 `PartialEvidence`，金额取元数据 `stop_bound`（`Finalized.charge` 替换按用量计价），证据 `{source: ended_at_requires_action, stop_bound}`，结算提交后写审计与告警 `async_job_abandoned_charged`（`detail.source = ended_at_requires_action`），不再进入 uncertain 人工处理。从未停在 `requires_action` 的 run（元数据无 `stop_bound`）仍按原规则：无 usage 的 `Cancelled`/`Expired` 拒绝结算，等待权威数字或超时。终态 `Failed` 无 usage 仍是 `ProvenZero`。\n- **重复收费幂等。** 结算已提交而作业未完结时（崩溃），作业停在 `timed_out`，下一次轮询发现 run 仍在 `requires_action`，再走放弃收费：账本对已结算的 operation 返回既有结果，`finish_late` 完结作业，只在本次结算生效时写审计与告警，所以不重复收费、不重复告警。
 
 #### 8.18.7 托管资源
 
