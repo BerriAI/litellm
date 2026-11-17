@@ -529,11 +529,23 @@ pub struct FunctionCallDelta {
 /// Compatible hosts report counts with differing completeness; an absent count stays `None` and is never invented.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usage {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "count_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub prompt_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "count_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub completion_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "count_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub total_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
@@ -541,6 +553,23 @@ pub struct Usage {
     pub completion_tokens_details: Option<CompletionTokensDetails>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// A top-level usage count; a negative integer (some hosts report `-1` for "unknown") is no count.
+fn count_or_none<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(number) = Option::<Number>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    match (number.as_u64(), number.as_i64()) {
+        (Some(count), _) => Ok(Some(count)),
+        (None, Some(negative)) if negative < 0 => Ok(None),
+        _ => Err(serde::de::Error::custom(
+            "a usage count is a non-negative integer",
+        )),
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

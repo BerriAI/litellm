@@ -2234,3 +2234,44 @@ async fn ovhcloud_reads_the_reasoning_field_of_a_complete_response_too() {
     let (response, _) = chat_reply_of("compactifai", upstream, json!({})).await;
     assert!(response.choices[0].message.reasoning_content.is_none());
 }
+
+#[tokio::test]
+async fn a_negative_top_level_usage_count_is_no_count_and_settles_as_the_spec_says() {
+    let unknown = json!({"prompt_tokens": -1, "completion_tokens": -1, "total_tokens": -1});
+    let settled = chat_usage_of(spec_text("xinference"), unknown.clone())
+        .await
+        .unwrap();
+    assert_eq!(settled.usage_source, UsageSource::Estimated);
+    let refusing = spec_text("xinference").replace("unreadable = \"estimated\"\n", "");
+    assert_eq!(
+        chat_usage_of(&refusing, unknown).await.unwrap_err().class,
+        UpstreamErrorClass::Server
+    );
+    let one_unknown = json!({"prompt_tokens": 3, "completion_tokens": -1, "total_tokens": 5});
+    let settled = chat_usage_of(spec_text("xinference"), one_unknown)
+        .await
+        .unwrap();
+    assert_eq!(settled.usage_source, UsageSource::Estimated);
+    let readable = json!({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5});
+    let settled = chat_usage_of(spec_text("xinference"), readable)
+        .await
+        .unwrap();
+    assert_eq!(settled.usage_source, UsageSource::Upstream);
+}
+
+#[tokio::test]
+async fn a_negative_count_below_the_top_level_still_fails_the_response() {
+    let nested = json!({
+        "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5,
+        "prompt_tokens_details": {"cached_tokens": -1}
+    });
+    let error = chat_usage_of(spec_text("xinference"), nested)
+        .await
+        .unwrap_err();
+    assert_eq!(error.class, UpstreamErrorClass::Server);
+    let fractional = json!({"prompt_tokens": 1.5, "completion_tokens": 2, "total_tokens": 5});
+    let error = chat_usage_of(spec_text("xinference"), fractional)
+        .await
+        .unwrap_err();
+    assert_eq!(error.class, UpstreamErrorClass::Server);
+}
