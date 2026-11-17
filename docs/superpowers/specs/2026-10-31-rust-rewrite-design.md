@@ -3810,7 +3810,14 @@ awaiting_input --cancel_requested--> cancelling            (调用 provider canc
 - mutant 清单一（账本与收费，安全门，单独杀）：放弃收费改为零；放弃收费改为任意估算而不是预留额；`async_job_continued` 不增加预留额；增量预占跳过硬预算检查；ttl 到期不调用 cancel；到期重复处理收费两次。
 - mutant 清单二（作业层与结算）：`awaiting_input` 被轮询领取；deadline 扫描漏掉 `awaiting_input`；终态结算用差值而不是累计值（会少收）；`requires_action` 阶段被结算；继续后 `poll_generation` 不递增；流式 requires_action 写 `finished` 行。
 
-**8. 改动规模（估计，供确认）。** DDL 1 行 CHECK；domain 两个小枚举加迁移；ports 一个新方法和一个事件；infra-postgres 一个新事务（`continue_async_job`）和 deadline 扫描一处；app 的 `jobs/runs.rs` 与 poller 各一处（删除差值逻辑，加 `awaiting_input` 与到期处理）；配置一个键；测试约 12 条加两组 mutant。预计 8 到 12 个任务提交，一次完整编译周期加一次 `sqlx-prepare`。
+**8. 实现期核实与裁定（用户已确认 (c)，2026-11-17）。**
+- **TTL 取较小值 [用户裁定]。** `awaiting_input` 的截止时刻为 `min(停止时刻 + assistants_run_input_ttl, provider 报告的 run 过期时刻)`。provider 的过期时刻取自 run 的 `expires_at`（读回时），缺失时只用 ttl；两者都在停止时由轮询者算出并写入 `deadline_at`，之后不再回读。
+- **账本核实（读代码结论）。** 预留额的增加不需要新事件：`BillingEvent::Rebound` 已经是 `Increase` 并在同一事务内按账户上限检查增量（`infra-postgres/src/billing/admit.rs` 的 `rebound_in`），同时用新的总上界覆盖 `billing_operations.upper_bound` 与 `bound_units`。`covers()` 只在准入时判定哪些账户计入该 operation，之后各账户的 `budget_reservations` 已固定，所以不受累计上界影响；`upper_bound` 与 `bound_units` 在结算时用于金额上界与契约超界检查，必须是累计值，`Rebound` 恰好写入累计值（新总上界，不是增量）。因此本设计把 §5 的 `AsyncJobContinued` 改为复用 `Rebound`：域层只需允许 `(AsyncPending, Rebound) -> Increase`（`fencing` 对该组合用作业行锁而不是租约代数），继续动作由一个新事务完成：锁 `async_jobs` 行（须为 `awaiting_input`）、`rebound_in`（锁 operation 与账户，检查预算）、作业回到 `running` 并 `poll_generation + 1`、重置 `deadline_at`。锁顺序仍是 `async_jobs`、`billing_operations`、`budget_accounts`。
+- **放弃收费的金额。** 轮询者在停止时把当时的总上界写入作业元数据 `stop_bound`，放弃收费取 `stop_bound`，不取之后被拒绝或失败的继续尝试增加的预留额，避免对没有成功继续的增量收费。`OperationFacts` 新增 `reserved`（operation 当前 `upper_bound`），作为 `stop_bound` 的来源。
+- **终态以 `run.usage` 累计值为权威 [用户裁定]。** 终态时按 `run.usage` 的累计值一次结算（`Authoritative`）。若该值与网关能观察到的先前证据矛盾（例如低于已知的各 step `usage` 之和），仍按终态值结算，同时写告警 `async_job_usage_anomaly` 与审计（`details` 含终态值与证据值，不含正文），不得因此让作业停在 `finalizing`。不需要改领域层对 `PartialEvidence` 与 `Authoritative` 的既有规则。
+- **mutant（本节新增）。** 终态异常仍结算（改为不结算被杀）；异常写告警与审计（改为不写被杀）；TTL 取较小值（改为只用 ttl，或只用 provider 过期时刻，各被杀）。
+
+**9. 改动规模（估计，供确认）。** DDL 1 行 CHECK；domain 两个小枚举加迁移；ports 一个新方法和一个事件；infra-postgres 一个新事务（`continue_async_job`）和 deadline 扫描一处；app 的 `jobs/runs.rs` 与 poller 各一处（删除差值逻辑，加 `awaiting_input` 与到期处理）；配置一个键；测试约 12 条加两组 mutant。预计 8 到 12 个任务提交，一次完整编译周期加一次 `sqlx-prepare`。
 
 #### 8.18.7 托管资源
 
