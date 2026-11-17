@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM event_outbox\n                WHERE kind = 'ops' AND metadata->'detail'->>'event' = $1\n                  AND metadata->'detail'->>'job' = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "20b965f88f8b7c58a63cd6ee7c6923ae25705e0e9776fd38ebb8df022072c197"
+}

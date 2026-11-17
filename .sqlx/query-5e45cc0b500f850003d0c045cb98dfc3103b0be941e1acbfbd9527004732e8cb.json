@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE async_jobs\n                SET state = $2, provider_status = $3,\n                    deadline_at = timestamptz 'epoch' + $4::bigint * interval '1 microsecond',\n                    next_poll_at = timestamptz 'epoch' + $4::bigint * interval '1 microsecond',\n                    poll_owner = NULL, poll_lease_until = NULL, last_error = NULL\n              WHERE job_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5e45cc0b500f850003d0c045cb98dfc3103b0be941e1acbfbd9527004732e8cb"
+}
