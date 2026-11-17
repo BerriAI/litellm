@@ -119,6 +119,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "meter_webrtc_calls",
     "missing_session_id",
     "model_list_healthy_only",
+    "mtls_client_auth",
     "otel",
     "pass_through_endpoints",
     "pass_through_request_timeout",
