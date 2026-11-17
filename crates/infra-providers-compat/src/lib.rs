@@ -118,6 +118,12 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
         include_str!("../specs/huggingface.toml"),
     ),
     ("ragflow", include_str!("../specs/ragflow.toml")),
+    ("openrouter", include_str!("../specs/openrouter.toml")),
+    (
+        "vercel_ai_gateway",
+        include_str!("../specs/vercel_ai_gateway.toml"),
+    ),
+    ("cloudflare", include_str!("../specs/cloudflare.toml")),
     (
         "litellm_proxy",
         include_str!("../specs/litellm_proxy.toml"),
