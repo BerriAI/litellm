@@ -17,6 +17,9 @@ pub struct FlatText {
 pub static HEROKU: FlatText = FlatText { id: "heroku" };
 pub static MODELSCOPE: FlatText = FlatText { id: "modelscope" };
 pub static SAMBANOVA: FlatText = FlatText { id: "sambanova" };
+pub static DOCKER_MODEL_RUNNER: FlatText = FlatText {
+    id: "docker_model_runner",
+};
 
 impl CompatQuirks for FlatText {
     fn id(&self) -> &'static str {
@@ -24,7 +27,10 @@ impl CompatQuirks for FlatText {
     }
 
     fn protocols(&self) -> ProtocolSet {
-        ProtocolSet::EMPTY.with(Protocol::Chat)
+        ProtocolSet::EMPTY
+            .with(Protocol::Chat)
+            .with(Protocol::TextCompletion)
+            .with(Protocol::Embeddings)
     }
 
     fn rewrite_request(

@@ -106,6 +106,12 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("sambanova", include_str!("../specs/sambanova.toml")),
     ("deepinfra", include_str!("../specs/deepinfra.toml")),
     ("moonshot", include_str!("../specs/moonshot.toml")),
+    (
+        "docker_model_runner",
+        include_str!("../specs/docker_model_runner.toml"),
+    ),
+    ("lemonade", include_str!("../specs/lemonade.toml")),
+    ("hosted_vllm", include_str!("../specs/hosted_vllm.toml")),
     ("ovhcloud", include_str!("../specs/ovhcloud.toml")),
     ("zai", include_str!("../specs/zai.toml")),
     ("bigmodel", include_str!("../specs/bigmodel.toml")),

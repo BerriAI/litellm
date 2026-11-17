@@ -895,11 +895,13 @@ fn classify(id: &str, status: u16, body: &Value) -> Option<UpstreamErrorClass> {
     )
 }
 
-const PART_D_QUIRKS: [&str; 9] = [
+const PART_D_QUIRKS: [&str; 11] = [
     "bigmodel",
     "deepinfra",
+    "docker_model_runner",
     "friendliai",
     "heroku",
+    "hosted_vllm",
     "modelscope",
     "moonshot",
     "ovhcloud",
@@ -988,11 +990,13 @@ fn builtin_specs_pin_every_provider_spec() {
         "azure",
         "bigmodel",
         "deepinfra",
+        "docker_model_runner",
         "deepseek",
         "fireworks_ai",
         "friendliai",
         "groq",
         "heroku",
+        "hosted_vllm",
         "mistral",
         "modelscope",
         "moonshot",

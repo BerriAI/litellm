@@ -1,0 +1,81 @@
+# Hosted vLLM (plan P5 Task 31, batch D2, local, also served under the alias vllm for its HTTP part). Evidence: https://docs.vllm.ai/en/latest/serving/online_serving/ and the OpenAI-compatible server page (checked 2026-11-15, doc, not recorded) for /v1/chat/completions, /v1/completions, /v1/embeddings and /v1/models, Completions not supporting suffix, Chat ignoring user, parallel_tool_calls = false limiting a turn to at most one tool call, and --api-key authenticating only the /v1 style prefixes (the page shows no header scheme, Bearer is the OpenAI client convention). The base URL is the deployment's own server, nothing is pinned. vllm in-process inference is not an HTTP API and is out of scope (design 7.3.6).
+# A local server: allow_private_network is for this built-in local spec only and still needs a platform_admin allowance per deployment (design 8.14), the key is optional. The hook converts custom tools into function tools, drops strict from tools, removes thinking_blocks from assistant turns, folds an assistant content list into text and tool_calls (tool_use blocks), and sends a video file given as data as video_url (the reference does the same, a file given as an id or an http URL is refused earlier by the media gate, so the server is never made to fetch a client URL). thinking is not declared, reasoning_effort is, the reference maps thinking to an effort by the catalog. Nothing settles at zero on a status, the cap is not documented as enforced.
+schema_version = 1
+id = "hosted_vllm"
+display_name = "Hosted vLLM"
+aliases = ["vllm"]
+family = "compat_quirks"
+quirks = "hosted_vllm"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+allow_private_network = true
+
+[endpoint.paths]
+chat = "/v1/chat/completions"
+text_completion = "/v1/completions"
+embeddings = "/v1/embeddings"
+models = "/v1/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+optional = true
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[protocols.text_completion]
+stream = true
+stream_usage = "none"
+
+[protocols.embeddings]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "parallel_tool_calls", "response_format", "seed", "logprobs", "top_logprobs", "logit_bias",
+  "presence_penalty", "frequency_penalty", "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.text_completion]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "seed", "logprobs",
+  "echo", "logit_bias", "presence_penalty", "frequency_penalty", "user",
+]
+
+[params.embeddings]
+supported = ["encoding_format", "dimensions", "user"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"
