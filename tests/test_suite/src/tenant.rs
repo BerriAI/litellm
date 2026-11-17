@@ -5,7 +5,7 @@
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::cache::CachePolicy;
-use litellm_domain::ids::{DeploymentId, GuardrailId, ModelGroupId, OrgId};
+use litellm_domain::ids::{DeploymentId, GuardrailId, ModelGroupId, OrgId, RouterProfileId};
 use litellm_domain::keys::parse_key;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
 use litellm_infra_postgres::ids::to_uuid;
@@ -236,6 +236,50 @@ impl ModelFixture {
                 .as_ref()
                 .map(serde_json::to_value)
                 .transpose()?
+        )
+        .execute(pool)
+        .await?;
+        Ok(ModelGroupId::new(id))
+    }
+
+    /// A live router profile of `org` (`None` = gateway-wide) with the stored `config`.
+    pub async fn router_profile(
+        pool: &PgPool,
+        org: Option<OrgId>,
+        name: &str,
+        kind: &str,
+        config: serde_json::Value,
+    ) -> Result<RouterProfileId, SupportError> {
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO router_profiles (id, owner_org, name, kind, config) \
+             VALUES ($1, $2, $3, $4, $5)",
+            to_uuid(id),
+            org.map(|o| to_uuid(o.ulid())),
+            name,
+            kind,
+            config
+        )
+        .execute(pool)
+        .await?;
+        Ok(RouterProfileId::new(id))
+    }
+
+    /// A smart router group of `org` (`None` = gateway-wide) over `profile`.
+    pub async fn smart_router_group(
+        pool: &PgPool,
+        org: Option<OrgId>,
+        name: &str,
+        profile: RouterProfileId,
+    ) -> Result<ModelGroupId, SupportError> {
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO model_groups (id, owner_org, name, kind, router_profile_id) \
+             VALUES ($1, $2, $3, 'smart_router', $4)",
+            to_uuid(id),
+            org.map(|o| to_uuid(o.ulid())),
+            name,
+            to_uuid(profile.ulid())
         )
         .execute(pool)
         .await?;

@@ -293,6 +293,7 @@ impl<R: SeedRepo, E: Envelope> SeedImporter<R, E> {
                 version: 1,
                 aliases: Vec::new(),
                 kind: ModelGroupKind::Exact,
+                router_profile_id: None,
                 settings: Some(GroupSettings {
                     admission: GroupAdmission::default(),
                     routing: RoutingPolicy::default(),

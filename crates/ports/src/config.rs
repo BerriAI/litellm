@@ -14,7 +14,7 @@ use litellm_domain::guardrails::failure::OnFail;
 use litellm_domain::guardrails::mounts::InstanceStatus;
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, DeploymentId, GrantId, GuardrailId, InstanceId, McpServerId,
-    McpToolsetId, ModelGroupId, OrgId, ProjectId, TagId, TeamId, UserId,
+    McpToolsetId, ModelGroupId, OrgId, ProjectId, RouterProfileId, TagId, TeamId, UserId,
 };
 use litellm_domain::integrations::consent::DataCategory;
 use litellm_domain::integrations::policy::LoggingPolicy;
@@ -26,6 +26,7 @@ use litellm_domain::mcp::server::McpServerDef;
 use litellm_domain::mcp::variable::McpVariable;
 use litellm_domain::responses::StorePolicy;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
+use litellm_domain::smart_routing::profile::{RouterKind, RouterProfileConfig};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -192,6 +193,8 @@ pub struct ModelGroupRow {
     /// Further names the group answers to (§6.3 resolution steps 2 and 3).
     pub aliases: Vec<String>,
     pub kind: ModelGroupKind,
+    /// Set exactly for a smart router group (§8.24.1).
+    pub router_profile_id: Option<RouterProfileId>,
     /// `None`: the stored settings do not decode, and the group is an unavailable placeholder
     /// that still owns its name, so resolution answers 503 instead of falling through (E-T9-1).
     pub settings: Option<GroupSettings>,
@@ -205,6 +208,20 @@ pub struct GroupSettings {
     pub cache: CachePolicy,
     /// `Some` exactly for a wildcard group.
     pub wildcard: Option<WildcardPolicy>,
+}
+
+/// A stored, non-deleted router profile (§8.24.1). `config` is `None` when the stored document does
+/// not load, so a group that points at it is unavailable instead of falling back to a default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouterProfileRow {
+    pub id: RouterProfileId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub kind: RouterKind,
+    pub config: Option<RouterProfileConfig>,
+    pub default_target: Option<String>,
+    pub tags: Vec<String>,
+    pub version: u64,
 }
 
 /// A stored, non-deleted deployment of a model group.
@@ -437,6 +454,7 @@ pub struct GlobalConfig {
     pub price_overrides: Option<serde_json::Value>,
     pub mcp: McpConfig,
     pub guardrails: GuardrailConfigs,
+    pub router_profiles: Vec<RouterProfileRow>,
 }
 
 /// Configuration of one organization.
@@ -454,6 +472,7 @@ pub struct OrgConfig {
     pub grants: Vec<GrantRow>,
     pub mcp: McpConfig,
     pub guardrails: GuardrailConfigs,
+    pub router_profiles: Vec<RouterProfileRow>,
 }
 
 /// Every scope, read in one consistent snapshot together with its revision vector.

@@ -144,7 +144,7 @@ impl<D: DiscoveryRepo> Models<D> {
         let (exact, wildcard): (Vec<_>, Vec<_>) = groups
             .iter()
             .filter_map(|group| Some((*group, group.settings.as_ref()?)))
-            .partition(|(group, _)| group.kind == ModelGroupKind::Exact);
+            .partition(|(group, _)| group.kind != ModelGroupKind::Wildcard);
         let exact_models = exact.iter().map(|(group, _)| {
             let deployments = group_deployments(&snapshot, p, group.id);
             view.model(&group.name, deployments.first(), None)

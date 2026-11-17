@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_org, name, version, aliases, admission, kind, routing_policy, cache_policy, wildcard FROM model_groups WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) ORDER BY id",
+  "query": "SELECT id, owner_org, name, version, aliases, admission, kind, router_profile_id, routing_policy, cache_policy, wildcard FROM model_groups WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -40,16 +40,21 @@
       },
       {
         "ordinal": 7,
+        "name": "router_profile_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 8,
         "name": "routing_policy",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "cache_policy",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "wildcard",
         "type_info": "Jsonb"
       }
@@ -68,10 +73,11 @@
       false,
       false,
       false,
+      true,
       false,
       false,
       true
     ]
   },
-  "hash": "054b0f91bac0511d40929d28da77a91e30a1207327ea16a6010c59de10c5e597"
+  "hash": "f90008226acad2b6405f4fced71214d228519be309e178ff2b9292963ee3df3f"
 }

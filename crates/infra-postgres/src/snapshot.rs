@@ -16,18 +16,22 @@ use litellm_domain::admission::tags::validate_tag_name;
 use litellm_domain::cache::CachePolicy;
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
-    CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, TagId, TeamId, UserId,
+    CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, RouterProfileId, TagId,
+    TeamId, UserId,
 };
 use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::limits::LimitPolicy;
 use litellm_domain::router::policy::{
     DeploymentParams, Endpoint, RoutingPolicy, validate_deployment_tags, validate_upstream_model,
 };
+use litellm_domain::smart_routing::profile::{
+    RouterKind, RouterProfileConfig, ValidateCtx, validate as validate_profile,
+};
 use litellm_ports::catalog::DocKind;
 use litellm_ports::config::{
     ConfigScope, ConfigSnapshotData, CredentialRow, DeploymentRow, GlobalConfig, GrantRow, Grantee,
     GroupSettings, ModelGroupRow, OrgConfig, OrgRow, PartialSnapshotData, ProjectRow,
-    RevisionVector, SnapshotError, SnapshotSource, TagRow, TeamRow,
+    RevisionVector, RouterProfileRow, SnapshotError, SnapshotSource, TagRow, TeamRow,
 };
 use litellm_ports::secrets::{KekId, KekState, SealedRecord};
 use litellm_ports::telemetry::{NoopPlatformMetrics, PlatformMetrics};
@@ -281,6 +285,10 @@ async fn load_entities(
     let mut grants = fetch_grants(conn, &uuids).await?;
     let mut mcp = crate::mcp::fetch_mcp(conn, want_global, org_ids).await?;
     let mut guardrails = fetch_guardrails(conn, want_global, &uuids).await?;
+    let (g_profiles, mut o_profiles) = partition(
+        fetch_router_profiles(conn, want_global, &uuids).await?,
+        |r| r.owner_org,
+    );
     let (g_groups, mut o_groups) = partition(fetch_groups(conn, want_global, &uuids).await?, |r| {
         r.owner_org
     });
@@ -304,6 +312,7 @@ async fn load_entities(
             price_overrides,
             mcp: mcp.global,
             guardrails: guardrails.global,
+            router_profiles: g_profiles,
         })
     } else {
         None
@@ -321,6 +330,7 @@ async fn load_entities(
             grants: grants.remove(id).unwrap_or_default(),
             mcp: mcp.orgs.remove(id).unwrap_or_default(),
             guardrails: guardrails.orgs.remove(id).unwrap_or_default(),
+            router_profiles: o_profiles.remove(id).unwrap_or_default(),
         });
         out.insert(*id, config);
     }
@@ -575,8 +585,8 @@ async fn fetch_groups(
 ) -> Result<Vec<ModelGroupRow>, SnapshotError> {
     let rows = sqlx::query_as!(
         GroupRecord,
-        "SELECT id, owner_org, name, version, aliases, admission, kind, routing_policy, \
-         cache_policy, wildcard FROM model_groups \
+        "SELECT id, owner_org, name, version, aliases, admission, kind, router_profile_id, \
+         routing_policy, cache_policy, wildcard FROM model_groups \
          WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) \
          ORDER BY id",
         want_global,
@@ -596,6 +606,7 @@ struct GroupRecord {
     aliases: Vec<String>,
     admission: serde_json::Value,
     kind: String,
+    router_profile_id: Option<Uuid>,
     routing_policy: serde_json::Value,
     cache_policy: serde_json::Value,
     wildcard: Option<serde_json::Value>,
@@ -621,6 +632,9 @@ fn group_row(r: GroupRecord) -> Result<ModelGroupRow, SnapshotError> {
         name: r.name,
         aliases: r.aliases,
         kind,
+        router_profile_id: r
+            .router_profile_id
+            .map(|id| RouterProfileId::new(from_uuid(id))),
         settings,
     })
 }
@@ -653,6 +667,79 @@ fn group_settings(r: &GroupRecord) -> Result<GroupSettings, SnapshotError> {
 fn group_kind(table: &'static str, id: Uuid, kind: &str) -> Result<ModelGroupKind, SnapshotError> {
     kind.parse::<ModelGroupKind>()
         .map_err(|e| decode(table, from_uuid(id), format!("kind: {e}")))
+}
+
+async fn fetch_router_profiles(
+    conn: &mut PgConnection,
+    want_global: bool,
+    org_ids: &[Uuid],
+) -> Result<Vec<RouterProfileRow>, SnapshotError> {
+    let rows = sqlx::query!(
+        "SELECT id, owner_org, name, kind, config, default_target, tags, version \
+         FROM router_profiles \
+         WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) \
+         ORDER BY id",
+        want_global,
+        org_ids
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(db)?;
+    rows.into_iter()
+        .map(|r| {
+            let kind = r
+                .kind
+                .parse::<RouterKind>()
+                .map_err(|e| decode(PROFILES, from_uuid(r.id), format!("kind: {e}")))?;
+            let config = isolate_failed(
+                "router_profile",
+                profile_config(r.id, kind, r.config, r.default_target.as_deref()),
+            );
+            Ok(RouterProfileRow {
+                id: RouterProfileId::new(from_uuid(r.id)),
+                owner_org: r.owner_org.map(org_id),
+                name: r.name,
+                kind,
+                config,
+                default_target: r.default_target,
+                tags: r.tags,
+                version: version(PROFILES, r.id, r.version)?,
+            })
+        })
+        .collect()
+}
+
+const PROFILES: &str = "router_profiles";
+
+fn profile_config(
+    id: Uuid,
+    kind: RouterKind,
+    config: serde_json::Value,
+    default_target: Option<&str>,
+) -> Result<RouterProfileConfig, SnapshotError> {
+    let config = RouterProfileConfig::from_stored(kind, config).map_err(|issue| {
+        decode(
+            PROFILES,
+            from_uuid(id),
+            format!("config.{}: {}", issue.path, issue.code.name()),
+        )
+    })?;
+    let ctx = ValidateCtx {
+        default_target,
+        groups: None,
+    };
+    validate_profile(&config, &ctx).map_err(|issues| {
+        let listed: Vec<String> = issues
+            .iter()
+            .map(|issue| format!("{}: {}", issue.path, issue.code.name()))
+            .collect();
+        decode(
+            PROFILES,
+            from_uuid(id),
+            format!("config: {}", listed.join(", ")),
+        )
+    })?;
+    Ok(config)
 }
 
 /// Entry failure isolation (E-T9-1): ERROR `config_entry_isolated` with the entry `kind`. A

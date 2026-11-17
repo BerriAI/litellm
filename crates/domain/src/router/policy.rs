@@ -254,6 +254,7 @@ pub fn validate_upstream_model(
         && match kind {
             ModelGroupKind::Wildcard => placeholders == 1,
             ModelGroupKind::Exact => placeholders == 0,
+            ModelGroupKind::SmartRouter => false,
         };
     if valid {
         Ok(())

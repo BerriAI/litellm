@@ -99,6 +99,7 @@ impl Shared {
                 price_overrides: None,
                 mcp: McpConfig::default(),
                 guardrails: Default::default(),
+                router_profiles: Vec::new(),
             }),
             orgs: im::HashMap::new(),
             catalog: None,

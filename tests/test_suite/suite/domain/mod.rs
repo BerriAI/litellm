@@ -48,6 +48,7 @@ mod responses;
 mod sandbox;
 pub(crate) mod router;
 mod session;
+mod smart_routing_profile;
 mod state_key;
 mod state_lifecycle;
 mod usage;

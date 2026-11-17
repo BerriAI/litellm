@@ -24,8 +24,8 @@ use litellm_domain::cost::bound::Unboundable;
 use litellm_domain::cost::catalog::{CatalogDocument, parse_document};
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
-    CatalogVersionId, CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, TeamId,
-    UserId,
+    CatalogVersionId, CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId,
+    RouterProfileId, TeamId, UserId,
 };
 use litellm_domain::limits::{LimitScope, ScopeKind};
 use litellm_domain::router::UpstreamErrorClass;
@@ -406,6 +406,7 @@ impl World {
             version: 1,
             aliases: Vec::new(),
             kind,
+            router_profile_id: None,
             settings,
         }
     }
@@ -429,6 +430,22 @@ impl World {
         let mut group_settings = settings(RoutingPolicy::default());
         group_settings.wildcard = Some(wildcard);
         let row = World::row(None, name, ModelGroupKind::Wildcard, Some(group_settings));
+        let id = row.id;
+        self.groups.push(row);
+        self.grant(id, Grantee::Org(self.org));
+        id
+    }
+
+    /// A global smart router group granted to the caller's organization.
+    pub(crate) fn smart_router_group(&mut self, name: &str, aliases: &[&str]) -> ModelGroupId {
+        let mut row = World::row(
+            None,
+            name,
+            ModelGroupKind::SmartRouter,
+            Some(settings(RoutingPolicy::default())),
+        );
+        row.router_profile_id = Some(RouterProfileId::new(Ulid::new()));
+        row.aliases = aliases.iter().map(|alias| (*alias).to_owned()).collect();
         let id = row.id;
         self.groups.push(row);
         self.grant(id, Grantee::Org(self.org));
@@ -604,6 +621,7 @@ impl World {
             grants: self.grants.clone(),
             mcp: self.mcp_org.clone(),
             guardrails: Default::default(),
+            router_profiles: Vec::new(),
         };
         let data = ConfigSnapshotData {
             revisions: RevisionVector::default(),
@@ -617,6 +635,7 @@ impl World {
                 price_overrides: None,
                 mcp: self.mcp_global.clone(),
                 guardrails: Default::default(),
+                router_profiles: Vec::new(),
             },
             orgs: BTreeMap::from([(self.org, org)]),
         };

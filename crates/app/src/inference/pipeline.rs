@@ -523,6 +523,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .settings
             .clone()
             .ok_or(AppError::ModelUnavailable { group: row.id })?;
+        if row.kind == ModelGroupKind::SmartRouter {
+            return Err(AppError::ModelUnavailable { group: row.id });
+        }
         check_wildcard(&snapshot, &principal, &row, &settings, &requested)?;
         let (fallbacks, controls_used) =
             self.judge_controls(&snapshot, &principal, &row, &controls)?;
