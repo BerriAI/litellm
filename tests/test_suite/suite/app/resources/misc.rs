@@ -410,7 +410,7 @@ impl AssistantsProvider for Misc {
     fn stream_run<'a>(
         &'a self,
         _: &'a ProviderResourceRef,
-        _: Call<'a, assistants::CreateRunRequest>,
+        _: litellm_ports::provider::Call<'a, assistants::CreateRunRequest>,
     ) -> litellm_ports::provider::CallResult<'a, assistants::Run, assistants::RunEvent> {
         refuse()
     }
@@ -419,7 +419,7 @@ impl AssistantsProvider for Misc {
         &'a self,
         _: &'a ProviderResourceRef,
         _: &'a ProviderJobRef,
-        _: Call<'a, assistants::SubmitToolOutputsRequest>,
+        _: litellm_ports::provider::Call<'a, assistants::SubmitToolOutputsRequest>,
     ) -> litellm_ports::provider::CallResult<'a, assistants::Run, assistants::RunEvent> {
         refuse()
     }
