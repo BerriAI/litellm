@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE managed_resources SET metadata = metadata - 'stop_bound'\n          WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "12aa074fa49beafcd6d0a0a03119f954957d826fb737a2dc0ffbc9f760059b1b"
+}
