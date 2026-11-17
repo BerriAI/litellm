@@ -1,0 +1,75 @@
+# Docker Model Runner (plan P5 Task 31, batch D2, local). Evidence: https://docs.docker.com/ai/model-runner/api-reference/ (checked 2026-11-15, doc, not recorded) for the OpenAI-compatible paths /engines/v1/chat/completions, /completions, /embeddings and /models, no authentication (Authorization is ignored), the documented parameters (model, messages or prompt, max_tokens, temperature, top_p, stream, stop, presence_penalty, frequency_penalty), function calling with llama.cpp, json_object mode, logprobs and multimodal input. The page does not state usage fields, streamed usage or whether max_tokens is enforced. The reference's default address http://localhost:22088/engines/llama.cpp differs from the page (http://localhost:12434, http://model-runner.docker.internal from a container), so no address is pinned: base_url_override = "required", the deployment gives the host and the paths carry /engines/v1.
+# A local server: allow_private_network is for this built-in local spec only and still needs a platform_admin allowance per deployment (design 8.14). The hook flattens a list of text parts and keeps a list with an image, as the reference does for text and the page does for multimodal models. The engine-specific path (/engines/llama.cpp/v1), the Anthropic and Ollama compatible paths and the diffusers images path are not declared. Nothing settles at zero on a status, a hard budget refuses until the cap is recorded.
+schema_version = 1
+id = "docker_model_runner"
+display_name = "Docker Model Runner"
+family = "compat_quirks"
+quirks = "docker_model_runner"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+allow_private_network = true
+
+[endpoint.paths]
+chat = "/engines/v1/chat/completions"
+text_completion = "/engines/v1/completions"
+embeddings = "/engines/v1/embeddings"
+models = "/engines/v1/models"
+
+[auth]
+kind = "none"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[protocols.text_completion]
+stream = true
+stream_usage = "none"
+
+[protocols.embeddings]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "stop", "stream", "tools", "response_format", "logprobs",
+  "presence_penalty", "frequency_penalty",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.text_completion]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "stop", "stream", "presence_penalty", "frequency_penalty",
+]
+
+[params.embeddings]
+supported = []
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

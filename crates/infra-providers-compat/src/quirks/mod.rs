@@ -15,6 +15,7 @@ mod fireworks_ai;
 mod flat_text;
 mod friendliai;
 mod groq;
+mod hosted_vllm;
 mod mistral;
 mod moonshot;
 mod ovhcloud;
@@ -38,6 +39,8 @@ pub static BUILTIN_QUIRKS: QuirkRegistry = phf::phf_map! {
     "sambanova" => &flat_text::SAMBANOVA,
     "deepinfra" => &deepinfra::DEEPINFRA,
     "moonshot" => &moonshot::MOONSHOT,
+    "docker_model_runner" => &flat_text::DOCKER_MODEL_RUNNER,
+    "hosted_vllm" => &hosted_vllm::HOSTED_VLLM,
     "ovhcloud" => &ovhcloud::OVHCLOUD,
     "zai" => &zai::ZAI,
     "bigmodel" => &zai::BIGMODEL,

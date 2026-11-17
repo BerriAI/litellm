@@ -1353,7 +1353,14 @@ fn a_self_hosted_c6_spec_pins_no_address_and_a_deployment_without_one_is_refused
 
 #[test]
 fn only_the_builtin_local_specs_may_reach_a_private_network() {
-    const LOCAL: [&str; 3] = ["lm_studio", "xinference", "oobabooga"];
+    const LOCAL: [&str; 6] = [
+        "lm_studio",
+        "xinference",
+        "oobabooga",
+        "docker_model_runner",
+        "lemonade",
+        "hosted_vllm",
+    ];
     let check = |text: &str| {
         validate(
             ProviderSpec::from_toml(text).unwrap(),
@@ -1609,7 +1616,7 @@ async fn xinference_forwards_what_its_pages_show_and_refuses_the_rest() {
     }
 }
 
-const D1: [&str; 13] = [
+const D1: [&str; 15] = [
     "amazon_nova",
     "compactifai",
     "friendliai",
@@ -1623,6 +1630,8 @@ const D1: [&str; 13] = [
     "zai",
     "bigmodel",
     "ovhcloud",
+    "lemonade",
+    "hosted_vllm",
 ];
 
 #[tokio::test]
@@ -2571,4 +2580,162 @@ fn the_catalog_reads_the_unprefixed_thinking_always_on_key_and_a_missing_flag_is
         }
     );
     assert_eq!(flags("m-bare"), PLAIN);
+}
+
+#[tokio::test]
+async fn docker_model_runner_sends_no_credential_flattens_text_and_keeps_an_image() {
+    let (result, server) = send_with("docker_model_runner", ResolvedCredentials::None).await;
+    result.unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/engines/v1/chat/completions");
+    assert!(sent.header("authorization").is_none());
+    let (result, server) = send(
+        "docker_model_runner",
+        user_content(json!([{"type": "text", "text": "ab"}, {"type": "text", "text": "cd"}])),
+    )
+    .await;
+    result.unwrap();
+    let sent = &server.requests()[0];
+    assert!(sent.header("authorization").is_none());
+    assert_eq!(sent.json()["messages"][0]["content"], "abcd");
+    let mixed = json!([
+        {"type": "text", "text": "a"},
+        {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+    ]);
+    let (result, server) = send("docker_model_runner", user_content(mixed.clone())).await;
+    result.unwrap();
+    assert_eq!(server.requests()[0].json()["messages"][0]["content"], mixed);
+    let (result, server) = send("docker_model_runner", json!({"max_completion_tokens": 7})).await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["max_tokens"], 7);
+    assert!(body.get("max_completion_tokens").is_none());
+}
+
+#[tokio::test]
+async fn lemonade_forwards_its_own_parameters_and_sends_one_cap_name() {
+    let (result, server) = send(
+        "lemonade",
+        json!({"top_k": 20, "repeat_penalty": 1.1, "enable_thinking": false, "max_completion_tokens": 9}),
+    )
+    .await;
+    result.unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/v1/chat/completions");
+    let body = sent.json();
+    assert_eq!(
+        (
+            &body["top_k"],
+            &body["enable_thinking"],
+            &body["max_tokens"]
+        ),
+        (&json!(20), &json!(false), &json!(9))
+    );
+    assert!(body.get("max_completion_tokens").is_none());
+    let (result, server) = send("lemonade", json!({"echo": true})).await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
+}
+
+fn tool_use_turn() -> Value {
+    json!({
+        "messages": [
+            {"role": "user", "content": "add"},
+            {
+                "role": "assistant",
+                "thinking_blocks": [{"type": "thinking", "thinking": "t", "signature": "s"}],
+                "content": [
+                    {"type": "text", "text": "first"},
+                    {"type": "text", "text": "second"},
+                    {"type": "tool_use", "id": "call_1", "name": "add", "input": {"a": 1}},
+                    {"type": "tool_use", "id": "call_2", "name": "add", "input": "{\"a\":2}"}
+                ],
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "add", "arguments": "{}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "3"}
+        ]
+    })
+}
+
+#[tokio::test]
+async fn hosted_vllm_folds_an_assistant_content_list_and_drops_thinking_blocks() {
+    let (result, server) = send("hosted_vllm", tool_use_turn()).await;
+    result.unwrap();
+    let assistant = &server.requests()[0].json()["messages"][1];
+    assert!(assistant.get("thinking_blocks").is_none());
+    assert_eq!(assistant["content"], "first\nsecond");
+    let calls = assistant["tool_calls"].as_array().unwrap();
+    let ids: Vec<&str> = calls
+        .iter()
+        .map(|call| call["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["call_1", "call_2"]);
+    assert_eq!(calls[1]["function"]["arguments"], "{\"a\":2}");
+    assert_eq!(calls[0]["function"]["arguments"], "{}");
+}
+
+#[tokio::test]
+async fn hosted_vllm_turns_a_custom_tool_into_a_function_tool_and_drops_strict() {
+    let tools = json!([
+        {"type": "custom", "custom": {"name": "grep", "description": "search"}},
+        {"type": "custom", "name": "shell", "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
+        {"type": "function", "strict": true, "function": {"name": "f", "strict": true, "parameters": {"type": "object"}}}
+    ]);
+    let (result, server) = send("hosted_vllm", json!({"tools": tools})).await;
+    result.unwrap();
+    let sent = server.requests()[0].json()["tools"].clone();
+    assert_eq!(sent[0]["type"], "function");
+    assert_eq!(sent[0]["function"]["name"], "grep");
+    assert_eq!(sent[0]["function"]["description"], "search");
+    assert_eq!(
+        sent[0]["function"]["parameters"]["properties"]["input"]["type"],
+        "string"
+    );
+    assert_eq!(sent[1]["function"]["name"], "shell");
+    assert!(
+        sent[1]["function"]["parameters"]["properties"]
+            .get("cmd")
+            .is_some()
+    );
+    assert_eq!(sent[2]["function"]["name"], "f");
+    assert!(sent[2].get("strict").is_none());
+    assert!(sent[2]["function"].get("strict").is_none());
+}
+
+#[tokio::test]
+async fn hosted_vllm_sends_a_video_file_given_as_data_as_video_url_and_refuses_a_file_id() {
+    let video = json!([
+        {"type": "text", "text": "what is this"},
+        {"type": "file", "file": {"file_data": "data:video/mp4;base64,AAAA"}}
+    ]);
+    let (result, server) = send("hosted_vllm", user_content(video)).await;
+    result.unwrap();
+    let content = &server.requests()[0].json()["messages"][0]["content"];
+    assert_eq!(content[1]["type"], "video_url");
+    assert_eq!(content[1]["video_url"], "data:video/mp4;base64,AAAA");
+    let document =
+        json!([{"type": "file", "file": {"file_data": "data:application/pdf;base64,AAAA"}}]);
+    let (result, server) = send("hosted_vllm", user_content(document.clone())).await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["messages"][0]["content"][0]["type"],
+        "file"
+    );
+    let by_id = json!([{"type": "file", "file": {"file_id": "https://example.test/clip.mp4"}}]);
+    let (result, server) = send("hosted_vllm", user_content(by_id)).await;
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest);
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn vllm_is_an_alias_of_hosted_vllm_not_a_second_spec() {
+    assert!(BUILTIN_SPECS.iter().all(|(id, _)| *id != "vllm"));
+    assert!(
+        ProviderSpec::from_toml(spec_text("hosted_vllm"))
+            .unwrap()
+            .aliases
+            .contains("vllm")
+    );
 }
