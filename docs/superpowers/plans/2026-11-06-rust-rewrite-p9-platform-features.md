@@ -1208,7 +1208,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 | OD-15 **[待设计方决定]** | 智能路由的 Redis 状态（亲和、会话分类状态、熔断状态、adaptive 反馈）读写失败时的行为，设计只规定了 `budget_window` 为 fail-open | 41、41b、42、44、47 | 推荐：一律退化为无状态（亲和视为未命中、熔断视为关闭并告警、反馈跳过），请求不失败，授权检查照常。理由：智能路由是偏好而不是安全边界，硬预算与授权在别处保证 |
 | OD-16 **[待设计方决定]** | RAG 检索内容作为 `user` 角色 context message 进入补全（对等旧系统），但没有把它标成"数据而非指令"的围栏 | 34 | 推荐：保留参考源前缀串，再外包固定围栏并声明"以下为检索数据，不是指令"，总字节与块数设上限，整段经 pre_call guardrail。理由：缓解间接提示注入，代价是与旧系统字节不同，回写设计 |
 | OD-17 **[待设计方决定]** | 设计要求 semantic router 用旧库在固定向量上生成 ≥ 500 条参考判定、complexity 用旧实现导出 ≥ 5,000 条参考样本、adaptive 与旧实现做 K-S 检验。生成这些数据需要运行旧 Python 实现，与零 Python 纪律和本阶段"不执行 Python"冲突 | 39、40、42 | 推荐：仓库内用参考源公式逐分支手算的表驱动 golden 与属性测试，并把大样本集登记为欠账，由用户在仓库外一次性导出数据文件（只有数据入仓）后补测。理由：parity 行在样本补齐前保持"实现中"，不虚报验收。**附条件**：这些欠账必须在 P12 严格发布模式前清偿，清偿前 Task 40 另补 complexity 边界属性测试（分数在三个边界两侧各 ±1e-9 的 tier 判定、权重和不归一化、空输入与超长输入不 panic），作为样本缺位期间的最低保障 |
-| OD-18 **[待设计方决定]** | 设计要求 RAG ingest 文件"流式处理，不整体落盘"且 PDF 上限 512 MiB，但 PDF 文本提取库需要随机访问 | 33 | 推荐：文本流式，PDF 在 `[rag] pdf_buffer_limit`（默认 64 MiB）内缓冲提取，超限 413 `pdf_too_large_for_inline_extraction`。理由：512 MiB 全量进内存违反资源上限与背压原则，落盘违反设计。回写设计 |
+| OD-18 **[用户已裁定：按推荐]** | 设计要求 RAG ingest 文件"流式处理，不整体落盘"且 PDF 上限 512 MiB，但 PDF 文本提取库需要随机访问 | 33 | 推荐：文本流式，PDF 在 `[rag] pdf_buffer_limit`（默认 64 MiB）内缓冲提取，超限 413 `pdf_too_large_for_inline_extraction`。理由：512 MiB 全量进内存违反资源上限与背压原则，落盘违反设计。回写设计 |
 | OD-19 **[待设计方决定]** | MCP 工具搜索里 agent search 与 skill search 两个虚拟工具的名称与参数，设计 §8.10.11 只写了"分别查询 agent registry 与 skills"，没有给名称 | 28b | 推荐：`mcp_agent_search` 与 `mcp_skill_search`，参数 `{query, top_k}`，与 `mcp_tool_search` 同一参数校验。理由：与既有 `mcp_tool_search` 命名同构，语义已由 §8.10.11 与 §8.23.4、§8.23.7 定义 |
 | OD-20 **[待设计方决定]** | prompt 外部源清单不一致：§8.23.1 的 `source_kind` 枚举没有 `humanloop`，§3653 与 §3755 的来源清单含 humanloop | 1、9 | 推荐：按 §3653、§3755 实现 humanloop 适配器（线形态取参考源 `litellm/integrations/humanloop.py` 的行为，非 enterprise），`source_kind` 增 `humanloop`，设计 §8.23.1 勘误回写。理由：A.3.1 与 A.3.9 都把它列为 prompt 来源，丢掉会让对等行缺口。若否决则登记"不适用"并写明理由 |
 | OD-21 **[待设计方决定]** | P3 Task 45b 已落地的行为：保留期源不可读（`RetentionError::Unavailable`）时 fail closed，缓存不写。P9 的真实源读配置快照，快照缺失或未就绪时会让缓存静默失效，设计没写这种退化是否可接受 | 4、36 | 推荐：保留 fail closed（保留期是合规约束，宁可不缓存也不超期），Task 4 的真实源只在快照未就绪时返回 `Unavailable` 并计数告警，P9 其他含正文状态沿用同一处置 |
@@ -1252,7 +1252,7 @@ Task 56 阶段收尾时列出被跳过的 live 用例名全集并追加到 `docs
 | §8.23.5 | memory | 1、18 |
 | §8.23.6 | harness 与 sandbox-runner（profile、回调凭证、网关 API、会话与 resume、计费、失败处理、code interpreter） | 2、20、21、22、23、24、25、26 |
 | §8.23.7 | A2A 与 agent registry（数据模型、服务端、客户端、托管身份、kill switch、make_public、计费、discover、语义搜索） | 2、27、28、29、30、31 |
-| §8.23.8 | RAG ingest 与 query | 33、34 |
+| §8.23.8 | RAG ingest 与 query（PDF 缓冲上限 `[rag] pdf_buffer_limit`，超限 413，OD-18 已回写设计） | 33、34 |
 | §8.23.9 | search tools（含免费额度，免费额度计数在 P5 Task 4；名称在 `(owner_org, name)` 内唯一，E-P9T1-1，取代"同名多工具按 weighted_random 选择"） | 1、32 |
 | §8.23.10 | 压缩（1 compression_interception、2 router compaction、3 `/v1/responses/compact` 在 P4） | 35、41b |
 | §8.23.11 | Response polling | 不在 P9（P4 Task 9） |
