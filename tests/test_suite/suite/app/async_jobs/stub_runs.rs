@@ -401,6 +401,23 @@ impl AssistantsProvider for StubRuns {
         Box::pin(ready(Ok(ProviderJobRef::new(RUN_REF))))
     }
 
+    fn stream_run<'a>(
+        &'a self,
+        _: &'a ProviderResourceRef,
+        _: Call<'a, assistants::CreateRunRequest>,
+    ) -> litellm_ports::provider::CallResult<'a, assistants::Run, assistants::RunEvent> {
+        refuse!()
+    }
+
+    fn stream_tool_outputs<'a>(
+        &'a self,
+        _: &'a ProviderResourceRef,
+        _: &'a ProviderJobRef,
+        _: Call<'a, assistants::SubmitToolOutputsRequest>,
+    ) -> litellm_ports::provider::CallResult<'a, assistants::Run, assistants::RunEvent> {
+        refuse!()
+    }
+
     fn submit_run<'a>(
         &'a self,
         thread: &'a ProviderResourceRef,
