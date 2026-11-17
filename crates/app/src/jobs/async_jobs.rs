@@ -34,7 +34,7 @@ use litellm_domain::state::async_job::AsyncJobState;
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_domain::usage::{ServiceUnit, Usage};
 use litellm_ports::async_jobs::{
-    AsyncJobRepo, AsyncJobRow, CancelRequest, JobStoreError, NewAsyncJob,
+    AsyncJobRepo, AsyncJobRow, CancelRequest, JobStoreError, NewAsyncJob, Park,
 };
 use litellm_ports::billing::{
     AdmitEffect, BillingError, BillingRepo, OperationKey, SettleEffect, SettleOutcome, Settled,
@@ -727,6 +727,25 @@ pub struct ChildOf {
     pub parent_provider: ProviderResourceRef,
 }
 
+/// A job that waits for input as the poller parked it, read back from its row.
+fn parked(row: &AsyncJobRow) -> Option<Park> {
+    let stop_bound = row
+        .metadata
+        .get("stop_bound")
+        .and_then(Value::as_str)
+        .and_then(|text| text.parse::<rust_decimal::Decimal>().ok())?;
+    Some(Park {
+        provider_status: row.provider_status.clone().unwrap_or_default(),
+        abandon_at: row.deadline_at,
+        stop_bound: Money::new(stop_bound),
+        observed_usage: row
+            .metadata
+            .get("observed_usage")
+            .filter(|usage| !usage.is_null())
+            .cloned(),
+    })
+}
+
 /// A job that waits for input and the input that lets it go on.
 pub(crate) struct Continuation<'a, E: JobEndpoint> {
     pub(crate) principal: &'a Principal,
@@ -1000,6 +1019,9 @@ impl AsyncJobService {
         } = c;
         let phase =
             phase.map_err(|reason| AppError::Admission(AdmissionFailure::Unboundable(reason)))?;
+        let waiting = parked(row).ok_or(AppError::Internal(
+            "a job that waits for input has no stop bound",
+        ))?;
         self.admission
             .gate(principal, AdmissionShape::CALL)
             .await
@@ -1027,7 +1049,7 @@ impl AsyncJobService {
             status = ?error.status);
         match self
             .repo
-            .revert_continue(&row.job, generation, row.deadline_at)
+            .revert_continue(&row.job, generation, waiting)
             .await
         {
             Ok(true) => {}

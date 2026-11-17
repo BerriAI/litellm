@@ -843,6 +843,15 @@ async fn continue_in(
     })?;
     rebound_in(tx, op, total, None, n).await?;
     n.sent();
+    sqlx::query!(
+        "UPDATE managed_resources SET metadata = metadata - 'stop_bound'
+          WHERE id = $1",
+        job.as_str()
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(persistence)?;
+    n.sent();
     sqlx::query_scalar!(
         "UPDATE async_jobs
             SET state = $2, poll_generation = poll_generation + 1,
