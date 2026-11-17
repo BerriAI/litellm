@@ -1695,3 +1695,124 @@ fn usage_of(detail: &Value) -> Option<&Value> {
         _ => None,
     }
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_run_cancelled_while_waiting_that_reports_no_usage_is_charged_its_stop_bound() {
+    bounded(async {
+        let r = runs_world("run_cancel_no_usage", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, id) = parked_run(&r, &owner, None).await;
+        let id = id.to_string();
+        let parked = r.row(&id).await;
+        let bound = r.upper_bound(parked.operation).await;
+        r.assistants
+            .cancel(&owner, thread.as_str(), &id)
+            .await
+            .unwrap();
+        r.w.pass().await;
+        locked(&r.stub.run_polls).push_back(run("cancelled", None));
+        r.drive(&id).await;
+        assert_eq!(r.row(&id).await.state, AsyncJobState::Finished);
+        assert_eq!(r.w.op_state(parked.operation).await, "settled");
+        assert_eq!(r.w.settled_amount(parked.operation).await, Some(bound));
+        assert_eq!(
+            r.basis_of(parked.operation).await.as_deref(),
+            Some("partial_evidence")
+        );
+        assert_eq!(r.spend_events(parked.operation).await, 1);
+        assert_eq!(r.audit_count("async_job_abandoned_charged", &id).await, 1);
+        assert_eq!(r.alert_count("async_job_abandoned_charged", &id).await, 1);
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_run_the_provider_expired_while_waiting_without_usage_is_charged_its_stop_bound() {
+    bounded(async {
+        let r = runs_world("run_expired_no_usage", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (_, id) = parked_run(&r, &owner, None).await;
+        let id = id.to_string();
+        let parked = r.row(&id).await;
+        let bound = r.upper_bound(parked.operation).await;
+        locked(&r.stub.run_polls).push_back(run("expired", None));
+        r.expire(&id).await;
+        r.w.pass().await;
+        assert_eq!(r.row(&id).await.state, AsyncJobState::Finished);
+        assert_eq!(r.w.settled_amount(parked.operation).await, Some(bound));
+        assert_eq!(r.audit_count("async_job_abandoned_charged", &id).await, 1);
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_run_cancelled_before_it_waited_and_ended_without_usage_stays_unsettled() {
+    bounded(async {
+        let r = runs_world("run_cancel_unparked", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (thread, assistant) = r.thread_and_assistant(&owner).await;
+        let made = r
+            .assistants
+            .create(
+                &owner,
+                rid(),
+                thread.as_str(),
+                run_body(&assistant, Some(100)),
+            )
+            .await
+            .unwrap();
+        let first = r.row(&made.id).await;
+        r.assistants
+            .cancel(&owner, thread.as_str(), &made.id)
+            .await
+            .unwrap();
+        r.w.pass().await;
+        locked(&r.stub.run_polls).push_back(run("cancelled", None));
+        r.drive(&made.id).await;
+        assert_ne!(r.row(&made.id).await.state, AsyncJobState::Finished);
+        assert_eq!(r.w.settled_amount(first.operation).await, None);
+        assert_eq!(
+            r.audit_count("async_job_abandoned_charged", &made.id).await,
+            0
+        );
+        r.w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn charging_an_abandoned_run_again_after_a_crash_charges_and_reports_nothing_twice() {
+    bounded(async {
+        let r = runs_world("run_abandon_replay", hard("100"), None).await;
+        let owner = r.w.owner().await;
+        let (_, id) = parked_run(&r, &owner, None).await;
+        let id = id.to_string();
+        let parked = r.row(&id).await;
+        r.expire(&id).await;
+        r.w.pass().await;
+        assert_eq!(r.row(&id).await.state, AsyncJobState::Finished);
+        sqlx::query!(
+            "UPDATE async_jobs SET state = 'timed_out', finalized_at = NULL,
+                    next_poll_at = now() - interval '1 second', poll_lease_until = NULL
+              WHERE job_id = $1",
+            id
+        )
+        .execute(&r.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        locked(&r.stub.run_polls).push_back(run("requires_action", None));
+        r.w.pass().await;
+        assert_eq!(r.row(&id).await.state, AsyncJobState::Finished);
+        assert_eq!(r.spend_events(parked.operation).await, 1);
+        assert_eq!(r.audit_count("async_job_abandoned_charged", &id).await, 1);
+        assert_eq!(r.alert_count("async_job_abandoned_charged", &id).await, 1);
+        r.w.close().await;
+    })
+    .await;
+}
