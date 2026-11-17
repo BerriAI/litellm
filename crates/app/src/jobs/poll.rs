@@ -568,7 +568,7 @@ impl AsyncJobPoller {
                 let finalized = driver
                     .finalize(&target, &open.reference, &status, terminal)
                     .await;
-                self.settle_end(claim, open, terminal, &label, finalized, anomaly, wait)
+                self.settle_end(claim, open, (terminal, &label), finalized, anomaly, wait)
                     .await
             }
         }
@@ -623,8 +623,7 @@ impl AsyncJobPoller {
         &self,
         claim: &ClaimedJob,
         open: &OpenJob,
-        terminal: JobTerminal,
-        label: &str,
+        (terminal, label): (JobTerminal, &str),
         finalized: Result<Finalized, UpstreamError>,
         anomaly: Option<Value>,
         wait: Duration,
