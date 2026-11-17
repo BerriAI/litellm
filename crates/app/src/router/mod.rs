@@ -7,6 +7,7 @@ pub mod deployment_metrics;
 pub mod health;
 mod load;
 pub mod provenance;
+pub mod smart;
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;

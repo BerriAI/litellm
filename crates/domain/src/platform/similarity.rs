@@ -36,15 +36,19 @@ pub fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
 
 /// The `k` items most similar to `query`, best first; equal scores order by key. Items that have
 /// no similarity to the query are left out.
-pub fn top_k<K: Ord + Clone>(query: &[f32], items: &[(K, Vec<f32>)], k: usize) -> Vec<(K, f32)> {
+pub fn top_k<K: Ord + Clone, V: AsRef<[f32]>>(
+    query: &[f32],
+    items: &[(K, V)],
+    k: usize,
+) -> Vec<(K, f32)> {
     let Some(query) = normalize(query) else {
         return Vec::new();
     };
     let mut scored: Vec<(K, f32)> = items
         .iter()
-        .filter(|(_, vector)| vector.len() == query.len())
+        .filter(|(_, vector)| vector.as_ref().len() == query.len())
         .filter_map(|(key, vector)| {
-            let vector = normalize(vector)?;
+            let vector = normalize(vector.as_ref())?;
             Some((key.clone(), dot(&query, &vector).clamp(-1.0, 1.0) as f32))
         })
         .collect();

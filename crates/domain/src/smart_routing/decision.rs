@@ -56,3 +56,11 @@ pub struct RoutingDecision {
     pub savings_baseline_model: Option<String>,
     pub savings_baseline_deployment_id: Option<DeploymentId>,
 }
+
+/// Why a router's classifier did not decide (§8.24.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassifierFailureReason {
+    Timeout,
+    ClassifierError,
+}
