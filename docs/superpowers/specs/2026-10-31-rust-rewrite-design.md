@@ -3819,6 +3819,15 @@ awaiting_input --cancel_requested--> cancelling            (调用 provider canc
 
 **9. 改动规模（估计，供确认）。** DDL 1 行 CHECK；domain 两个小枚举加迁移；ports 一个新方法和一个事件；infra-postgres 一个新事务（`continue_async_job`）和 deadline 扫描一处；app 的 `jobs/runs.rs` 与 poller 各一处（删除差值逻辑，加 `awaiting_input` 与到期处理）；配置一个键；测试约 12 条加两组 mutant。预计 8 到 12 个任务提交，一次完整编译周期加一次 `sqlx-prepare`。
 
+**10. 编码期落地与对前文的修正（以代码为准，2026-11-17）。**
+- **领取即到期扫描。** `awaiting_input` 作业的 `next_poll_at` 等于 `deadline_at`（不是 NULL），领取查询的状态集加入 `awaiting_input`，所以轮询者只在到期或客户端取消时领到它，到期前不会向 provider 发轮询，也没有另加扫描。`wake` 不包含该状态。
+- **继续动作的事务。** `BillingRepo::continue_async_job`：先锁 operation，再锁 `async_jobs` 行（须为 `awaiting_input`，与结算的锁序一致），总上界等于现有 `bound_units` 加下一阶段上界（`UpperBound::checked_plus`，价格版本不同则拒绝），由 `rebound_in` 检查预算并写入累计值，随后作业回到 `running`，`poll_generation + 1`，截止时刻重置为该类作业的运行期限。先预占，后调用 provider。provider 拒绝时 `revert_continue`（按继续时返回的代数围栏）把作业放回 `awaiting_input` 并恢复原截止时刻，预留额不降（账本不降低上界）。
+- **放弃收费取 `stop_bound`。** park 事务把 `stop_bound`（停止时 operation 的 `upper_bound`，十进制字符串）和 `observed_usage`（provider 在停止时是否已报告 usage）写入作业元数据；放弃时以 `stop_bound` 经 `submit_evidence(PartialEvidence)` 结算（成本行为空、总额等于 `stop_bound`，同合约结算的做法），所以被拒绝的继续尝试增加的预留额不收费。证据为 `{source, reserved, ttl_s, deadline_at}`，不另存停止时刻。
+- **异常判据。** 终态累计 `run.usage` 的任一字段小于停止时 `observed_usage` 的对应字段，按终态值结算（`Authoritative`），结算提交后写审计 `async_job_usage_anomaly` 与告警，作业不停在 `finalizing`。
+- **告警与审计。** 不新增 `AlertType`，沿用 `job_failed`，`detail.event` 为 `async_job_abandoned_charged` 或 `async_job_usage_anomaly`，summary 含 job id，使去重按作业而不是按事件名；审计写 `audit_log`（actor `system`，target `async_job`）。只在结算本次生效时写，重复到期处理不重复收费也不重复告警。
+- **继续阶段的限流。** 计 rpm（`count_request`），不计 tpm，不占并发许可；预算按累计上界检查。
+- **未覆盖。** 从 `requires_action` 取消后终态不带 usage 的 run，仍走 uncertain 人工处理（`finalize` 在非 `Failed` 终态无 usage 时拒绝结算），不按 `stop_bound` 收费；是否改为同放弃的规则，待用户裁定。
+
 #### 8.18.7 托管资源
 
 ##### 8.18.7.1 数据 **[设计方决定]**
