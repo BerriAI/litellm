@@ -61,6 +61,7 @@ const modelEditShape = {
   tags: z.array(z.string()).optional(),
   health_check_model: z.string().nullish(),
   litellm_credential_name: z.string().nullish(),
+  upstream_proxy: z.string().nullish(),
   litellm_extra_params: textish,
   model_info: textish,
   team_id: textish,
