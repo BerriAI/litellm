@@ -1,0 +1,106 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_org, name, team_id, owner_principal, display_title, description,\n                      instructions, visibility, archive_blob_id, archive_sha256, archive_size,\n                      embedding,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      version\n                 FROM skills WHERE owner_org = $1 AND deleted_at IS NULL ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "owner_principal",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "display_title",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "description",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "instructions",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "visibility",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "archive_blob_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 10,
+        "name": "archive_sha256",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 11,
+        "name": "archive_size",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 12,
+        "name": "embedding",
+        "type_info": "Float4Array"
+      },
+      {
+        "ordinal": 13,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 14,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      null,
+      false
+    ]
+  },
+  "hash": "f9287a18600bd1d063374e29f07ea2055ab1af931cea84f203253fcb56a4a9a6"
+}

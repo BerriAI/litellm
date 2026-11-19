@@ -433,3 +433,12 @@ async fn an_entry_whose_declared_size_lies_is_rejected_by_its_real_size() {
     })
     .await;
 }
+
+/// A stored archive of `files`, for the cases of other crates.
+pub(crate) fn plain_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let entries: Vec<Entry> = files
+        .iter()
+        .map(|(name, data)| Entry::file(name, data))
+        .collect();
+    zip_bytes(&entries)
+}

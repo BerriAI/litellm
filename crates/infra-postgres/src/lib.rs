@@ -48,6 +48,7 @@ pub mod schema;
 pub mod scrape_stats;
 pub mod scim;
 pub mod seed;
+pub mod skills;
 pub mod snapshot;
 pub mod spec_attestations;
 pub mod team_deks;
