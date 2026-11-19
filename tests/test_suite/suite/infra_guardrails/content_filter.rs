@@ -1127,3 +1127,299 @@ mod competitor_intent {
         );
     }
 }
+
+mod driver {
+    use std::collections::BTreeMap;
+
+    use bytes::Bytes;
+    use futures_util::future::BoxFuture;
+    use litellm_domain::guardrails::Mode;
+    use litellm_domain::guardrails::input::{
+        Direction, GuardrailInput, RequestFacts, TextPath, TextRef,
+    };
+    use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Verdict};
+    use litellm_domain::ids::{GuardrailId, ModelGroupId};
+    use litellm_infra_guardrails_local::content_filter::ContentFilterDriver;
+    use litellm_ports::egress::{Egress, EgressError, EgressResponse};
+    use litellm_ports::guardrail::{
+        GuardrailCx, GuardrailDriver, ModelCallError, ModelCallReply, ModelCallRequest,
+        ModelCaller, ResolvedGuardrail, UnitMeter,
+    };
+    use litellm_ports::integration::ConfigError;
+    use serde_json::{Value, json};
+    use ulid::Ulid;
+
+    struct NoEgress;
+
+    impl Egress for NoEgress {
+        fn send<'a>(
+            &'a self,
+            _req: http::Request<Bytes>,
+        ) -> BoxFuture<'a, Result<EgressResponse, EgressError>> {
+            Box::pin(async { Err(EgressError::Policy) })
+        }
+    }
+
+    struct NoModels;
+
+    impl ModelCaller for NoModels {
+        fn call<'a>(
+            &'a self,
+            _group: &'a str,
+            _req: ModelCallRequest,
+        ) -> BoxFuture<'a, Result<ModelCallReply, ModelCallError>> {
+            Box::pin(async { Err(ModelCallError::Unavailable) })
+        }
+    }
+
+    fn cfg(config: Value) -> ResolvedGuardrail {
+        ResolvedGuardrail {
+            id: GuardrailId::new(Ulid::from_parts(1, 1)),
+            driver: "litellm_content_filter".to_owned(),
+            config,
+            secrets: BTreeMap::new(),
+        }
+    }
+
+    async fn run(
+        driver: &ContentFilterDriver,
+        config: Value,
+        mode: Mode,
+        texts: &[&str],
+    ) -> Verdict {
+        let cfg = cfg(config);
+        let input = GuardrailInput {
+            direction: Direction::Request,
+            texts: texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| TextRef {
+                    path: TextPath::new(format!("/messages/{i}/content")),
+                    text: (*text).to_owned(),
+                })
+                .collect(),
+            images: Vec::new(),
+            unscannable: Vec::new(),
+            tools: Vec::new(),
+            tool_calls: Vec::new(),
+            structured_messages: None,
+            mcp: None,
+            model: ModelGroupId::new(Ulid::from_parts(1, 1)),
+            stream_holdback_chars: None,
+        };
+        let cx = GuardrailCx {
+            cfg: &cfg,
+            mode,
+            input: &input,
+            egress: &NoEgress,
+            models: &NoModels,
+            request: &RequestFacts::default(),
+            now: jiff::Timestamp::UNIX_EPOCH,
+            units: &UnitMeter::default(),
+        };
+        driver.check(&cx).await.unwrap()
+    }
+
+    fn patterns() -> Value {
+        json!({"patterns": [
+            {"pattern_type": "prebuilt", "pattern_name": "email", "action": "MASK"},
+            {"pattern_type": "prebuilt", "pattern_name": "us_ssn", "action": "BLOCK"}]})
+    }
+
+    #[tokio::test]
+    async fn block_becomes_a_400_and_mask_becomes_edits_where_the_mode_may_edit() {
+        let driver = ContentFilterDriver::new();
+        let Verdict::Modify(edits) = run(
+            &driver,
+            patterns(),
+            Mode::PreCall,
+            &["clean", "mail bob@example.com"],
+        )
+        .await
+        else {
+            panic!("a mask rewrites the text");
+        };
+        assert_eq!(edits.texts.len(), 1);
+        assert_eq!(edits.texts[0].path.as_str(), "/messages/1/content");
+        assert_eq!(edits.texts[0].replacement, "mail [EMAIL_REDACTED]");
+
+        let Verdict::Block(blocked) = run(
+            &driver,
+            patterns(),
+            Mode::PreCall,
+            &["bob@example.com", "ssn 123-45-6789"],
+        )
+        .await
+        else {
+            panic!("a block hit after a mask still blocks");
+        };
+        assert_eq!(blocked.reason, "Content blocked: us_ssn pattern detected");
+        assert_eq!(
+            blocked.presentation,
+            BlockPresentation::Error {
+                status: BlockStatus::BadRequest
+            }
+        );
+        assert_eq!(
+            blocked
+                .categories
+                .iter()
+                .map(|c| c.as_str())
+                .collect::<Vec<_>>(),
+            ["us_ssn"]
+        );
+        assert!(matches!(
+            run(&driver, patterns(), Mode::PreCall, &["nothing"]).await,
+            Verdict::Allow
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_mask_is_flagged_where_the_text_cannot_be_rewritten() {
+        let driver = ContentFilterDriver::new();
+        assert!(matches!(
+            run(&driver, patterns(), Mode::PostCall, &["bob@example.com"]).await,
+            Verdict::Modify(_)
+        ));
+        for mode in [Mode::DuringCall, Mode::PreMcpCall, Mode::PostMcpCall] {
+            let Verdict::Flag(found) = run(&driver, patterns(), mode, &["bob@example.com"]).await
+            else {
+                panic!("{mode:?}");
+            };
+            assert_eq!(found.categories[0].as_str(), "email");
+            assert_eq!(found.entities[0].count, 1);
+        }
+        assert!(matches!(
+            run(&driver, patterns(), Mode::DuringCall, &["123-45-6789"]).await,
+            Verdict::Block(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn competitor_policy_refuses_reframes_or_only_flags() {
+        let driver = ContentFilterDriver::new();
+        let with = |policy: Value| {
+            json!({"competitor_intent": {
+                "competitors": ["emirates"], "brand_self": ["acme"],
+                "policy": policy,
+                "refuse_message_template": "No comparisons.",
+                "reframe_message_template": "Let us talk about Acme."}})
+        };
+        let text = "Is emirates airline better than acme?";
+        let Verdict::Block(refused) = run(
+            &driver,
+            with(json!({"competitor_comparison": "refuse"})),
+            Mode::PreCall,
+            &[text],
+        )
+        .await
+        else {
+            panic!("refuse blocks");
+        };
+        assert_eq!(refused.reason, "No comparisons.");
+        assert_eq!(
+            refused.presentation,
+            BlockPresentation::Error {
+                status: BlockStatus::BadRequest
+            }
+        );
+        let Verdict::Block(reframed) = run(
+            &driver,
+            with(json!({"competitor_comparison": "reframe"})),
+            Mode::PreCall,
+            &[text],
+        )
+        .await
+        else {
+            panic!("reframe answers instead");
+        };
+        assert_eq!(reframed.reason, "Let us talk about Acme.");
+        assert_eq!(reframed.presentation, BlockPresentation::ContentFilter);
+        assert!(matches!(
+            run(
+                &driver,
+                with(json!({"competitor_comparison": "log_only"})),
+                Mode::PreCall,
+                &[text]
+            )
+            .await,
+            Verdict::Flag(_)
+        ));
+        assert!(matches!(
+            run(
+                &driver,
+                with(json!({"competitor_comparison": "allow"})),
+                Mode::PreCall,
+                &[text]
+            )
+            .await,
+            Verdict::Allow
+        ));
+        assert!(matches!(
+            run(
+                &driver,
+                with(json!({"competitor_comparison": "refuse"})),
+                Mode::PreCall,
+                &["What time is it?"]
+            )
+            .await,
+            Verdict::Allow
+        ));
+        let Verdict::Block(default_message) = run(
+            &driver,
+            json!({"competitor_intent": {"competitors": ["emirates"],
+                "policy": {"competitor_comparison": "refuse"}}}),
+            Mode::PreCall,
+            &[text],
+        )
+        .await
+        else {
+            panic!("refuse blocks");
+        };
+        assert_eq!(
+            default_message.reason,
+            "Content blocked: competitor comparison or ranking intent detected."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_configuration_takes_effect_for_the_same_guardrail() {
+        let driver = ContentFilterDriver::new();
+        assert!(matches!(
+            run(&driver, patterns(), Mode::PreCall, &["123-45-6789"]).await,
+            Verdict::Block(_)
+        ));
+        assert!(matches!(
+            run(&driver, json!({}), Mode::PreCall, &["123-45-6789"]).await,
+            Verdict::Allow
+        ));
+    }
+
+    #[tokio::test]
+    async fn validate_refuses_what_check_could_not_run() {
+        let driver = ContentFilterDriver::new();
+        let check = |config: Value| {
+            let driver = &driver;
+            async move { driver.validate(&cfg(config)).await }
+        };
+        assert!(check(patterns()).await.is_ok());
+        assert!(
+            check(json!({"max_input_chars": 100, "on_oversize": "skip"}))
+                .await
+                .is_ok(),
+            "the framework's own parameters are not the driver's business"
+        );
+        assert!(matches!(
+            check(json!({"bogus": 1})).await,
+            Err(ConfigError::InvalidField { .. })
+        ));
+        assert!(matches!(
+            check(json!({"categories": [{"category": "nope", "action": "BLOCK"}]})).await,
+            Err(ConfigError::Rejected { .. })
+        ));
+        assert!(matches!(
+            check(json!({"competitor_intent": {"other_meaning_signals": ["("]}})).await,
+            Err(ConfigError::Rejected { .. })
+        ));
+    }
+}

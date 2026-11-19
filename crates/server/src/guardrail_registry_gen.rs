@@ -59,5 +59,9 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
             litellm_infra_guardrails_local::sensitive_routing::SensitiveDataRoutingDriver::new(),
         ),
     )?;
+    let registry = registry.register(
+        &["litellm_content_filter"],
+        Arc::new(litellm_infra_guardrails_local::content_filter::ContentFilterDriver::new()),
+    )?;
     Ok(registry)
 }

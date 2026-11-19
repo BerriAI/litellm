@@ -227,3 +227,19 @@ config_schema = "SensitiveDataRoutingConfig"
 secrets = []
 request_overridable = []
 data_categories = ["content"]
+
+[[driver]]
+id = "litellm_content_filter"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "content_filter::ContentFilterDriver"
+supported_modes = ["pre_call", "post_call", "during_call", "pre_mcp_call", "post_mcp_call", "realtime_input_transcription"]
+inspects = ["texts", "tool_calls"]
+capabilities = ["block", "mask", "modify", "flag"]
+cost_units = []
+config_schema = "ContentFilterConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
