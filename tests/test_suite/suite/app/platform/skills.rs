@@ -788,3 +788,32 @@ async fn public_index_is_capped_at_1000() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_admin_role_reaches_the_organization_it_is_granted_for_and_no_other() {
+    bounded(async {
+        let env = env("skill_roaming_admin").await;
+        let skill = create(&env, &env.owner, "mine").await;
+        let granted = variant(&foreign(&env), |p| {
+            p.subject.grants = vec![RoleGrant {
+                role: Role::OrgAdmin,
+                scope: RoleScope::Org(env.owner.org),
+            }];
+        });
+        assert_eq!(env.svc.get(&granted, skill.id).await.unwrap().id, skill.id);
+        let wrong = variant(&env.owner, |p| {
+            p.user = Some(UserId::new(Ulid::new()));
+            p.subject.grants = vec![RoleGrant {
+                role: Role::OrgAdmin,
+                scope: RoleScope::Org(OrgId::new(Ulid::new())),
+            }];
+        });
+        assert_eq!(
+            env.svc.get(&wrong, skill.id).await,
+            Err(SkillError::NotFound)
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
