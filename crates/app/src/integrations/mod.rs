@@ -28,6 +28,7 @@ pub use config::{
     ValidatedIntegration,
 };
 pub use delivery::{
+    InternalConsumer, ensure_internal_consumer, internal_consumer_id,
     DEFAULT_SLOTS, DeliveryConfig, DeliveryServices, DeliveryWorker, IDLE_RECLAIM,
     LEASE_RENEW_EVERY, POLL_INTERVAL, ROUND_BUDGET, ReplayError, ReplayOutcome,
 };

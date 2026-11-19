@@ -294,7 +294,7 @@ fn only_the_named_destinations_and_no_log_leave_a_usage_event_out() {
     );
 }
 
-async fn log_usage(
+pub(super) async fn log_usage(
     env: &super::delivery::Env,
     seq: i64,
     ids: &FixtureIds,
@@ -322,7 +322,7 @@ async fn log_usage(
     .unwrap();
 }
 
-async fn log_audit(env: &super::delivery::Env, seq: i64, ids: &FixtureIds) {
+pub(super) async fn log_audit(env: &super::delivery::Env, seq: i64, ids: &FixtureIds) {
     sqlx::query!(
         "INSERT INTO event_log (seq, event_day, event_id, kind, org_id, team_id, key_id, metadata)
          VALUES ($1, current_date, gen_random_uuid(), 'admin_audit', $2, $3, $4, $5)",

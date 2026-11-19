@@ -3878,6 +3878,8 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 - **积压与保留**：`event_log` 默认保留 7 天（可配）。分区只有在所有 active 游标都越过且超过保留期后才 DROP；游标落后超过保留期的目的地标记为 `stalled` 并告警，DROP 时在 `integration_gaps` 记录跳过的 seq 区间（不静默丢失）。
 - **幂等键**：所有驱动发送 `event_id`（CloudEvent `id`、Lago `transaction_id`、S3/GCS 对象名、HTTP 头 `Idempotency-Key`/`X-LiteLLM-Event-Id`），接收方可去重。
 - **并发度**：一个目的地一个持有者，保证顺序；单目的地吞吐由驱动批量能力决定（如 s3 的并发 PUT 在批内并行）。目的地很多时，`delivery_worker` 的并发槽位（默认每实例 64）按 `next_attempt_at` 公平轮转，单个慢目的地最多占 1 个槽。
+- **内置消费者的实现形态（P8 Task 62 回写）**：内置消费者在 `integrations` 表里是 `kind = 'internal'`、`scope = global`、`config = {"consumer": <名称>}` 的一行，行 id 与游标 id 是名称的确定性 UUIDv5（命名空间 URL，名称 `litellm://internal-consumer/<name>`），`event_kinds` 取消费者声明的 `consumes`。`internal` 是 core 类别：不经授权门控、不经同意检查，也不进入管理 API（`GET /integrations` 不列出、`kinds()` 不列出、创建、更新、暂停、删除、重放一律按不存在或 `kind` 无效处理）。投递走同一套游标、租约、续约、退避与熔断，不走 egress、secret 与 endpoint。批次不经 `left_out_of`（`x-litellm-disable-integrations`、`no_log` 都不能让内置消费者漏掉事件），经 `masked_or_withheld`：用量事件按其请求的 `mask_input`、`mask_output` 遮蔽；没有请求控制可以为其担保的事件（非用量事件）不带正文交付。启动时按名称幂等写入该行（多实例并发写同一行视为成功）。
+
 - **与 §8.7 的关系**：`event_outbox` 仍是结算事务写入的唯一通知记录；本节只替换投递端。告警（§8.22）是 `event_log` 的一个内置消费者（`alert_router`），与外部目的地共用同一机制。
 
 **实现期回写（P2，计划 D21）** **[设计方决定]**：

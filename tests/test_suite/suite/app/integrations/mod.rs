@@ -3,6 +3,7 @@ mod delivery;
 mod egress_entries;
 mod entitlement;
 mod export;
+mod internal_consumer;
 mod payloads;
 mod poison;
 mod request_controls;
