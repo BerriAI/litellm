@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE blobs SET chunk_no = chunk_no + 1000 WHERE blob_id = $1 AND chunk_no IN (0, 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f009da520a5339033091b6e025f9d0aa61de6420d38e365c83eb3af47253441c"
+}

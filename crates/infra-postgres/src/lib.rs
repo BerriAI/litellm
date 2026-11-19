@@ -7,6 +7,7 @@ pub mod audit;
 pub mod agents;
 pub mod auth;
 pub mod billing;
+pub mod blobs;
 pub mod catalog;
 pub mod credentials;
 pub mod durability;

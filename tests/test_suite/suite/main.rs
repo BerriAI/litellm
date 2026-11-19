@@ -35,6 +35,8 @@ mod infra_providers;
 
 mod infra_cloud_auth;
 
+mod infra_documents;
+
 mod infra_telemetry;
 
 mod infra_secrets;
