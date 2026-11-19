@@ -236,3 +236,27 @@ async fn parallel_uploads_all_finish_within_a_small_limit() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_parse_is_not_started_with_too_little_time_left() {
+    bounded(async {
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let extractor = PdfTextExtractor::with_permits(std::sync::Arc::clone(&permits));
+        let hurried = PdfLimits {
+            timeout: Duration::from_millis(100),
+            ..limits()
+        };
+        assert_eq!(
+            extractor.extract_text(body(pdf(&["Hello"])), hurried).await,
+            Err(DocError::Timeout)
+        );
+        assert_eq!(permits.available_permits(), 2, "no parse was started");
+        assert!(
+            extractor
+                .extract_text(body(pdf(&["Hello"])), limits())
+                .await
+                .is_ok()
+        );
+    })
+    .await;
+}
