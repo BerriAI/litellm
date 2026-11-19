@@ -285,3 +285,347 @@ fn words_are_lowercased_and_toxic_phrases_deduplicated_across_entries() {
     assert_eq!(object.exceptions, ["except"]);
     assert_eq!(object.default_action, Action::Block);
 }
+
+mod matching {
+    use litellm_infra_guardrails_local::content_filter::data::{
+        Action, CATEGORY_FILES, CategoryDef, Severity, category_by_name,
+    };
+    use litellm_infra_guardrails_local::content_filter::matcher::{
+        Filter, FilterError, FilterSpec, Finding, Outcome,
+    };
+    use serde_json::{Value, json};
+
+    fn filter(spec: Value) -> Filter {
+        Filter::build(&serde_json::from_value(spec).unwrap()).unwrap()
+    }
+
+    fn build_error(spec: Value) -> FilterError {
+        match Filter::build(&serde_json::from_value(spec).unwrap()) {
+            Ok(_) => panic!("the configuration must be refused"),
+            Err(error) => error,
+        }
+    }
+
+    fn passed(filter: &Filter, text: &str) -> String {
+        match filter.apply(text).unwrap() {
+            Outcome::Passed { text, .. } => text,
+            Outcome::Blocked { reason, .. } => panic!("blocked: {reason}"),
+        }
+    }
+
+    fn blocked(filter: &Filter, text: &str) -> (String, Vec<Finding>) {
+        match filter.apply(text).unwrap() {
+            Outcome::Blocked { reason, findings } => (reason, findings),
+            Outcome::Passed { text, .. } => panic!("passed as `{text}`"),
+        }
+    }
+
+    fn word_of(def: &CategoryDef, severity: Severity) -> String {
+        def.keywords
+            .iter()
+            .find(|k| k.severity == severity && k.keyword.chars().all(char::is_alphabetic))
+            .map(|k| k.keyword.clone())
+            .unwrap()
+    }
+
+    #[test]
+    fn block_and_mask_actions_per_pattern_and_category() {
+        let patterns = filter(json!({"patterns": [
+            {"pattern_type": "prebuilt", "pattern_name": "email", "action": "MASK"},
+            {"pattern_type": "prebuilt", "pattern_name": "us_ssn", "action": "BLOCK"},
+            {"pattern_type": "regex", "name": "order", "pattern": "ord-\\d+", "action": "MASK"},
+        ]}));
+        assert_eq!(
+            passed(&patterns, "mail bob@example.com about ORD-123 and ord-9"),
+            "mail [EMAIL_REDACTED] about [ORDER_REDACTED] and [ORDER_REDACTED]"
+        );
+        let (reason, findings) = blocked(&patterns, "bob@example.com has 123-45-6789");
+        assert_eq!(reason, "Content blocked: us_ssn pattern detected");
+        assert_eq!(
+            findings,
+            [
+                Finding::Pattern {
+                    name: "email".into(),
+                    action: Action::Mask
+                },
+                Finding::Pattern {
+                    name: "us_ssn".into(),
+                    action: Action::Block
+                }
+            ],
+            "a block after a mask still blocks and the findings keep both"
+        );
+        assert_eq!(passed(&patterns, "nothing to see"), "nothing to see");
+
+        let word = word_of(
+            &category_by_name("harm_toxic_abuse").unwrap(),
+            Severity::High,
+        );
+        let block = filter(json!({"categories": [
+            {"category": "harm_toxic_abuse", "action": "BLOCK"}]}));
+        let (reason, findings) = blocked(&block, &format!("you {word} person"));
+        assert_eq!(
+            reason,
+            format!(
+                "Content blocked: harm_toxic_abuse category keyword '{word}' detected (severity: high)"
+            )
+        );
+        assert!(matches!(
+            findings.as_slice(),
+            [Finding::CategoryKeyword {
+                action: Action::Block,
+                ..
+            }]
+        ));
+        let mask = filter(json!({"categories": [
+            {"category": "harm_toxic_abuse", "action": "MASK"}]}));
+        assert_eq!(
+            passed(&mask, &format!("you {} person", word.to_uppercase())),
+            "you [KEYWORD_REDACTED] person"
+        );
+        let own_default = filter(json!({"categories": [{"category": "harm_toxic_abuse"}]}));
+        assert!(matches!(
+            own_default.apply(&format!("you {word} person")).unwrap(),
+            Outcome::Blocked { .. }
+        ));
+    }
+
+    #[test]
+    fn pattern_matches_are_masked_in_the_order_the_patterns_are_listed() {
+        let chained = filter(json!({"patterns": [
+            {"pattern_type": "regex", "name": "a", "pattern": "secret", "action": "MASK"},
+            {"pattern_type": "regex", "name": "b", "pattern": "a_redacted", "action": "BLOCK"},
+        ]}));
+        let (reason, _) = blocked(&chained, "my secret");
+        assert_eq!(reason, "Content blocked: b pattern detected");
+    }
+
+    #[test]
+    fn severity_threshold_of_the_filter_and_of_each_category() {
+        let def = category_by_name("harm_toxic_abuse").unwrap();
+        let low = word_of(&def, Severity::Low);
+        let medium = word_of(&def, Severity::Medium);
+        let high = word_of(&def, Severity::High);
+        let at = |threshold: Option<&str>, per_category: Option<&str>| {
+            let mut spec =
+                json!({"categories": [{"category": "harm_toxic_abuse", "action": "BLOCK"}]});
+            if let Some(threshold) = threshold {
+                spec["severity_threshold"] = json!(threshold);
+            }
+            if let Some(threshold) = per_category {
+                spec["categories"][0]["severity_threshold"] = json!(threshold);
+            }
+            filter(spec)
+        };
+        let hits = |filter: &Filter| {
+            [&low, &medium, &high]
+                .map(|word| matches!(filter.apply(word).unwrap(), Outcome::Blocked { .. }))
+        };
+        assert_eq!(
+            hits(&at(None, None)),
+            [false, true, true],
+            "the default is medium"
+        );
+        assert_eq!(hits(&at(Some("high"), None)), [false, false, true]);
+        assert_eq!(hits(&at(Some("low"), None)), [true, true, true]);
+        assert_eq!(
+            hits(&at(Some("high"), Some("low"))),
+            [true, true, true],
+            "a category's own threshold beats the filter's"
+        );
+        assert_eq!(hits(&at(Some("low"), Some("high"))), [false, false, true]);
+    }
+
+    #[test]
+    fn single_words_match_whole_words_and_phrases_match_inside_text() {
+        let def = category_by_name("harm_toxic_abuse").unwrap();
+        let word = word_of(&def, Severity::High);
+        let guard = filter(json!({"categories": [
+            {"category": "harm_toxic_abuse", "action": "BLOCK", "severity_threshold": "low"}]}));
+        assert!(matches!(
+            guard.apply(&format!("a {word}, b")).unwrap(),
+            Outcome::Blocked { .. }
+        ));
+        for inside in [
+            format!("pre{word}post"),
+            format!("pre{word}"),
+            format!("{word}post"),
+        ] {
+            assert_eq!(
+                passed(&guard, &inside),
+                inside,
+                "a keyword inside a longer word is not a hit"
+            );
+        }
+        let phrase = def
+            .keywords
+            .iter()
+            .find(|k| {
+                k.keyword.contains(' ') && k.keyword.chars().all(|c| c.is_alphabetic() || c == ' ')
+            })
+            .map(|k| k.keyword.clone())
+            .unwrap();
+        assert!(matches!(
+            guard.apply(&format!("x{phrase}y")).unwrap(),
+            Outcome::Blocked { .. }
+        ));
+    }
+
+    #[test]
+    fn an_exception_phrase_of_any_loaded_category_suppresses_category_keywords() {
+        let (category, keyword, exception) = CATEGORY_FILES
+            .iter()
+            .filter_map(|(name, _)| category_by_name(name).ok().map(|def| (*name, def)))
+            .find_map(|(name, def)| {
+                let keyword = def
+                    .keywords
+                    .iter()
+                    .find(|k| k.keyword.chars().all(|c| c.is_alphabetic() || c == ' '))?
+                    .keyword
+                    .clone();
+                let exception = def
+                    .exceptions
+                    .iter()
+                    .find(|e| !keyword.contains(e.as_str()))?
+                    .clone();
+                Some((name, keyword, exception))
+            })
+            .unwrap();
+        let guard = filter(json!({"categories": [
+            {"category": category, "action": "BLOCK", "severity_threshold": "low"}]}));
+        assert!(matches!(
+            guard.apply(&keyword).unwrap(),
+            Outcome::Blocked { .. }
+        ));
+        assert_eq!(
+            passed(&guard, &format!("{keyword} {}", exception.to_uppercase())),
+            format!("{keyword} {}", exception.to_uppercase())
+        );
+    }
+
+    #[test]
+    fn blocked_words_match_substrings_case_insensitively_with_star_wildcards() {
+        let words = filter(json!({
+            "blocked_words": [
+                {"keyword": "Bad*Word", "action": "MASK"},
+                {"keyword": "Secret", "action": "BLOCK", "description": "internal codename"},
+            ],
+            "keyword_redaction_tag": "[X]"
+        }));
+        assert_eq!(
+            passed(&words, "a bad word, BADXWORD, badword and unbadwordly"),
+            "a [X], [X], [X] and un[X]ly"
+        );
+        let (reason, findings) = blocked(&words, "the SECRET plan");
+        assert_eq!(
+            reason,
+            "Content blocked: keyword 'secret' detected (internal codename)"
+        );
+        assert_eq!(
+            findings,
+            [Finding::BlockedWord {
+                keyword: "secret".into(),
+                action: Action::Block,
+                description: Some("internal codename".into())
+            }]
+        );
+        let repeated = filter(json!({"blocked_words": [
+            {"keyword": "a", "action": "BLOCK"},
+            {"keyword": "b", "action": "MASK"},
+            {"keyword": "A", "action": "MASK"},
+        ]}));
+        assert_eq!(
+            passed(&repeated, "a b"),
+            "[KEYWORD_REDACTED] [KEYWORD_REDACTED]",
+            "a repeated keyword takes its last action"
+        );
+    }
+
+    #[test]
+    fn contextual_patterns_need_their_keyword_within_one_word_and_spelled_digits_count() {
+        let bsn = filter(json!({"patterns": [
+            {"pattern_type": "prebuilt", "pattern_name": "nl_bsn_contextual", "action": "MASK"}]}));
+        let tag = "[NL_BSN_CONTEXTUAL_REDACTED]";
+        assert_eq!(
+            passed(&bsn, "123456789"),
+            "123456789",
+            "no keyword, no match"
+        );
+        assert_eq!(passed(&bsn, "BSN 123456789"), format!("BSN {tag}"));
+        assert_eq!(passed(&bsn, "BSN is 123456789"), format!("BSN is {tag}"));
+        assert_eq!(
+            passed(&bsn, "BSN number is 123456789"),
+            "BSN number is 123456789",
+            "two words between keyword and value is too far"
+        );
+        assert_eq!(
+            passed(&bsn, "BSN 4 123456789"),
+            "BSN 4 123456789",
+            "a digit in the gap breaks the link"
+        );
+        assert_eq!(
+            passed(
+                &bsn,
+                "BSN one two three four five six seven eight nine and 123456789"
+            ),
+            format!("BSN {tag} and 123456789"),
+            "the spelled number is masked, the far digits stay"
+        );
+        assert_eq!(
+            passed(&bsn, "BSN one-two-three-four-five-six-seven-eight-nine"),
+            format!("BSN {tag}")
+        );
+        assert_eq!(
+            passed(&bsn, "BSN one two three"),
+            "BSN one two three",
+            "spelled digits only count when they make a whole value"
+        );
+    }
+
+    #[test]
+    fn a_configuration_the_reference_would_skip_is_refused() {
+        assert_eq!(
+            build_error(json!({"patterns": [
+                {"pattern_type": "prebuilt", "pattern_name": "nope", "action": "BLOCK"}]})),
+            FilterError::UnknownPattern("nope".into())
+        );
+        assert!(matches!(
+            build_error(json!({"patterns": [
+                {"pattern_type": "regex", "pattern": "", "action": "BLOCK"}]})),
+            FilterError::Pattern { .. }
+        ));
+        assert!(matches!(
+            build_error(json!({"patterns": [
+                {"pattern_type": "regex", "pattern": "(", "action": "BLOCK"}]})),
+            FilterError::Data(_)
+        ));
+        assert_eq!(
+            build_error(json!({"categories": [{"category": "../x", "action": "BLOCK"}]})),
+            FilterError::CategoryName("../x".into())
+        );
+        assert!(matches!(
+            build_error(json!({"categories": [{"category": "nope", "action": "BLOCK"}]})),
+            FilterError::Data(_)
+        ));
+        assert!(matches!(
+            build_error(json!({"categories": [{
+                "category": "x", "category_file": "/etc/passwd", "action": "BLOCK"}]})),
+            FilterError::Data(_)
+        ));
+        assert_eq!(
+            build_error(json!({"blocked_words": [{"keyword": "**", "action": "BLOCK"}]})),
+            FilterError::EmptyKeyword("**".into())
+        );
+        for format in ["[REDACTED]", "{other}", "{pattern_name}}"] {
+            assert_eq!(
+                build_error(json!({"pattern_redaction_format": format})),
+                FilterError::RedactionFormat,
+                "`{format}`"
+            );
+        }
+        assert!(serde_json::from_value::<FilterSpec>(json!({"unknown": 1})).is_err());
+        let disabled = filter(json!({"categories": [
+            {"category": "nope", "enabled": false, "action": "BLOCK"}]}));
+        assert_eq!(passed(&disabled, "anything"), "anything");
+    }
+}
