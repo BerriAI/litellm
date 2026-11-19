@@ -1660,3 +1660,87 @@ async fn a_stored_stream_keeps_the_text_the_guardrail_masked() {
     })
     .await;
 }
+
+fn content_filter_guard(config: Value, policy: StreamPolicy) -> Built {
+    let driver: Arc<dyn GuardrailDriver> =
+        Arc::new(litellm_infra_guardrails_local::content_filter::ContentFilterDriver::new());
+    let registry = StaticGuardrailRegistry::new()
+        .register(&["stream_probe"], driver)
+        .unwrap();
+    let runner = GuardrailRunner::new(
+        Arc::new(registry),
+        Arc::new(LoopbackEgressProvider::new()),
+        Arc::new(NoAlerts),
+        Arc::new(NoopServiceMetrics),
+        Arc::new(FixedClock),
+    );
+    let mut instance = instance(gid(1), ScanScope::default());
+    instance.cfg.config = config;
+    let upstream = CancellationToken::new();
+    let guard = StreamGuard::new(StreamGuardConfig {
+        protocol: Protocol::Chat,
+        runner: Arc::new(runner),
+        instances: Arc::new(BTreeMap::from([(gid(1), instance)])),
+        stages: vec![checked(policy)],
+        model: model(),
+        limits: StreamLimits { max_buffer: 4096 },
+        upstream: upstream.clone(),
+    })
+    .unwrap();
+    Built { guard, upstream }
+}
+
+#[tokio::test]
+async fn content_filter_mask_is_applied_across_stream_chunk_boundaries_with_holdback() {
+    let config = json!({
+        "patterns": [{"pattern_type": "prebuilt", "pattern_name": "email", "action": "MASK"}],
+        "stream_holdback_chars": 40
+    });
+    let Built { mut guard, .. } =
+        content_filter_guard(config, StreamPolicy::Holdback { chars: 40 });
+    let chunks = [
+        chat_text("write to bob@exa"),
+        chat_text("mple.com today and the answer goes on for a good while"),
+        chat_text(" and on and on until the very end of it"),
+    ];
+    let mut frames = push_all(&mut guard, &chunks).await;
+    frames.extend(guard.push(chat_end()).await.unwrap());
+    frames.extend(guard.finish().await.unwrap());
+
+    let wire = joined(&frames);
+    assert!(
+        !wire.contains("bob@") && !wire.contains("mple.com"),
+        "{wire}"
+    );
+    assert_eq!(
+        delta_text(Protocol::Chat, &frames),
+        "write to [EMAIL_REDACTED] today and the answer goes on for a good while and on and on until the very end of it"
+    );
+}
+
+#[tokio::test]
+async fn content_filter_block_split_across_chunks_stops_the_stream_without_leaking() {
+    let config = json!({
+        "patterns": [{"pattern_type": "prebuilt", "pattern_name": "us_ssn", "action": "BLOCK"}],
+        "stream_holdback_chars": 40
+    });
+    let Built {
+        mut guard,
+        upstream,
+    } = content_filter_guard(config, StreamPolicy::Holdback { chars: 40 });
+    let mut wire = guard.push(chat_text("the number is 123-")).await.unwrap();
+    let refused = guard
+        .push(chat_text(
+            "45-6789 and then a long tail to flush the holdback window",
+        ))
+        .await;
+    assert!(refused.is_err());
+    wire.extend(guard.finish().await.unwrap());
+    let wire = joined(&wire);
+    assert!(
+        !wire.contains("45-6789") && !wire.contains("123-45"),
+        "{wire}"
+    );
+    assert!(upstream.is_cancelled());
+    assert_eq!(statuses(&guard), vec![GuardrailStatus::Intervened]);
+}

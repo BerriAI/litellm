@@ -4282,6 +4282,8 @@ pub struct GuardrailBlocked {
 
 旧式 guardrail 回调名（`callback_utils.py:185-362`）映射：`presidio` → presidio；`hide_secrets` → hide-secrets；`lakera_prompt_injection` → lakera；`aporia_prompt_injection` → aporia；`openai_moderations` → openai_moderation（企业 hook 版本行为见 §8.20.11）；`llamaguard_moderations`、`llmguard_moderations`、`google_text_moderation`、`banned_keywords`、`blocked_user_check` → §8.20.11；`detect_prompt_injection` → "proxy hooks 映射"中的 prompt_injection_detection；`azure_content_safety` → azure/text_moderations。
 
+**内容过滤的匹配语义与参考实现的偏差（用户裁定，P8 Task 48）**：（1）类别例外短语按类别生效：某类别自己的例外短语只抑制该类别的条件匹配、短语匹配、类别关键词与 always-block 关键词，不影响其他类别（参考实现把所有已加载类别的例外短语合并成一个全局列表，任何一个出现就关闭全部类别的这几类检查，包括 always-block）。（2）类别关键词动作为 MASK 时遮蔽文本中所有命中的类别关键词（参考实现只处理第一个命中的关键词，其余原样放行）。（3）条件匹配与短语匹配逐个评估，任一 BLOCK 即拦截，MASK 命中只记录（参考实现只取每类检查的第一个命中，若它是 MASK 则后面的 BLOCK 不被评估）。（4）不能编译的预置名、类别名、正则、标记，以及内置目录之外的类别文件，保存时拒绝（参考实现记日志后跳过）。均偏向更严格（fail closed）。
+
 #### 8.20.11 企业 hook 的行为规范（按行为重写，不复制代码）
 
 | 能力 | 输入 | 配置 | 行为 | 新实现 | 授权 |

@@ -1214,6 +1214,9 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::content_filter e2e::p8_stream_rows`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): content filter driver with banned keywords preset and blocked end users`。
 
+- **E-T48-1**：内容过滤与参考实现的四处偏差（均为用户裁定，已回写设计 §8.20.10 末尾）：类别例外短语按类别生效；类别关键词 MASK 遮蔽全部命中的关键词；条件与短语命中逐个评估、任一 BLOCK 即拦截；无法编译的配置在保存时拒绝而不是跳过。`FRAMEWORK_PARAMS` 增加 `stream_holdback_chars` 与 `sampling_rate`（框架自己读取这两个参数，驱动的配置解析必须放行）。
+
+
 ### Task 49: `prompt_injection_heuristic` 与 `sensitive_data_routing`（附录 A.3.3 proxy hooks 映射、§8.20.10 新增驱动）
 
 **Files:**
