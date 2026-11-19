@@ -1761,3 +1761,143 @@ async fn a_masked_kill_switch_body_value_keeps_the_stored_secret() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn stored_secrets_are_only_reused_for_the_address_they_were_stored_for() {
+    bounded(async {
+        let env = env("agent_origin_binding").await;
+        let backend_credential = credential(&env, Some(env.org), "backend").await;
+        let hook_credential = credential(&env, Some(env.org), "hook").await;
+        let mut stored = with_kill(
+            Some(env.org),
+            "bound",
+            KillSwitchConfig {
+                headers: BTreeMap::from([("x-hook".to_owned(), CANARY.to_owned())]),
+                query_params: BTreeMap::from([("token".to_owned(), CANARY.to_owned())]),
+                body: serde_json::from_value(json!({"token": CANARY})).unwrap(),
+                auth: Some(KillAuth::Bearer),
+                credential_id: Some(hook_credential),
+                ..webhook("https://hook.example.com/stop", KillMethod::Post)
+            },
+        );
+        stored.credential_id = Some(backend_credential);
+        stored
+            .static_headers
+            .insert("x-token".to_owned(), CANARY.to_owned());
+        let agent = env
+            .svc
+            .create(&env.org_admin, stored.clone())
+            .await
+            .unwrap();
+
+        let masked = |backend: &str, hook: &str| {
+            let mut sent = stored.clone();
+            sent.backend_url = Some(backend.to_owned());
+            sent.static_headers
+                .insert("x-token".to_owned(), MASK.to_owned());
+            if let Some(kill) = sent.kill_switch.as_mut() {
+                kill.url = hook.to_owned();
+                kill.headers.insert("x-hook".to_owned(), MASK.to_owned());
+                kill.query_params
+                    .insert("token".to_owned(), MASK.to_owned());
+                kill.body = serde_json::from_value(json!({"token": MASK})).unwrap();
+            }
+            sent
+        };
+        let update = |sent: AgentSpec, version: u64| {
+            env.svc
+                .update(&env.org_admin, agent.id, version, sent, keep())
+        };
+
+        update(
+            masked(
+                "https://agent.example.com/v2/other",
+                "https://hook.example.com/elsewhere?x=1",
+            ),
+            1,
+        )
+        .await
+        .unwrap();
+        let kept = env.svc.get(&env.org_admin, agent.id).await.unwrap();
+        assert_eq!(kept.spec.static_headers["x-token"], CANARY);
+        assert_eq!(kept.spec.credential_id, Some(backend_credential));
+        let kill = kept.spec.kill_switch.unwrap();
+        assert_eq!(kill.headers["x-hook"], CANARY);
+        assert_eq!(kill.query_params["token"], CANARY);
+        assert_eq!(kill.body.unwrap()["token"], CANARY);
+        assert_eq!(kill.credential_id, Some(hook_credential));
+
+        for backend in [
+            "https://attacker.example.net/",
+            "http://agent.example.com/",
+            "https://agent.example.com:8443/",
+        ] {
+            assert_eq!(
+                update(masked(backend, "https://hook.example.com/stop"), 2).await,
+                Err(AgentError::Invalid(SpecInvalid::HeaderValue)),
+                "{backend}"
+            );
+        }
+        let mut cleared = masked(
+            "https://attacker.example.net/",
+            "https://hook.example.com/stop",
+        );
+        cleared.static_headers.clear();
+        assert_eq!(
+            update(cleared, 2).await,
+            Err(AgentError::Invalid(SpecInvalid::BackendUrl)),
+            "the stored backend credential is not kept for another address"
+        );
+        for hook in [
+            "https://attacker.example.net/stop",
+            "https://hook.example.com:444/stop",
+        ] {
+            assert_eq!(
+                update(masked("https://agent.example.com/", hook), 2).await,
+                Err(AgentError::Invalid(SpecInvalid::HeaderValue)),
+                "{hook}"
+            );
+        }
+        let mut hook_only = masked(
+            "https://agent.example.com/",
+            "https://attacker.example.net/stop",
+        );
+        if let Some(kill) = hook_only.kill_switch.as_mut() {
+            kill.headers.clear();
+            kill.query_params.clear();
+            kill.body = None;
+        }
+        assert_eq!(
+            update(hook_only, 2).await,
+            Err(AgentError::Invalid(SpecInvalid::KillSwitch)),
+            "the stored webhook credential is not kept for another address"
+        );
+
+        let mut fresh = stored.clone();
+        fresh.backend_url = Some("https://moved.example.com/".to_owned());
+        fresh
+            .static_headers
+            .insert("x-token".to_owned(), "again".to_owned());
+        let replaced = env
+            .svc
+            .update(
+                &env.org_admin,
+                agent.id,
+                2,
+                fresh,
+                CredentialEdits {
+                    backend: CredentialEdit::Set(backend_credential),
+                    kill_switch: CredentialEdit::Keep,
+                },
+            )
+            .await;
+        assert_eq!(
+            replaced,
+            Ok(3),
+            "secrets sent in clear move with the address"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
