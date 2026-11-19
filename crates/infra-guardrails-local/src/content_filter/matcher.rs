@@ -295,7 +295,7 @@ impl<V> Ordered<V> {
 /// Words that only count together: an identifier and a block word in one sentence.
 struct Conditional {
     identifiers: Vec<String>,
-    block_words: Vec<String>,
+    block_words: Vec<Needle>,
     action: Action,
 }
 
@@ -668,7 +668,7 @@ impl Filter {
         let inherits = def.inherit_from.as_deref().filter(|name| !name.is_empty());
         if !identifiers.is_empty() && (inherits.is_some() || !def.additional_block_words.is_empty())
         {
-            let mut block_words: Vec<String> = match inherits {
+            let mut words: Vec<String> = match inherits {
                 Some(name) => {
                     let stem = name.replace(".json", "").replace(".yaml", "");
                     category_by_name(&stem)?
@@ -680,7 +680,11 @@ impl Filter {
                 }
                 None => Vec::new(),
             };
-            block_words.extend(non_empty(&def.additional_block_words));
+            words.extend(non_empty(&def.additional_block_words));
+            let block_words = words
+                .iter()
+                .map(|word| Needle::new(word))
+                .collect::<Result<Vec<_>, _>>()?;
             self.conditionals.insert(
                 category.category.clone(),
                 Conditional {
@@ -715,7 +719,7 @@ impl Filter {
         Ok(())
     }
 
-    fn conditional_hit(&self, text: &str) -> Option<(String, &str, Action)> {
+    fn conditional_hits(&self, text: &str) -> Vec<(String, &str, Action)> {
         let sentences: Vec<String> = text
             .split(['.', '!', '?'])
             .map(|sentence| sentence.to_lowercase().trim().to_owned())
@@ -723,29 +727,28 @@ impl Filter {
             .collect();
         self.conditionals
             .iter()
-            .find_map(|(category, conditional)| {
+            .filter_map(|(category, conditional)| {
                 sentences.iter().find_map(|sentence| {
                     let identifier = conditional
                         .identifiers
                         .iter()
                         .find(|identifier| sentence.contains(identifier.as_str()))?;
-                    let block_word = conditional.block_words.iter().find(|word| {
-                        if word.contains(' ') {
-                            sentence.contains(word.as_str())
-                        } else {
-                            contains_whole_word(sentence, word)
-                        }
-                    })?;
+                    let block_word = conditional
+                        .block_words
+                        .iter()
+                        .find(|word| word.found_in(sentence, !word.text.contains(' ')))?;
                     Some((
-                        format!("{identifier} + {block_word}"),
+                        format!("{identifier} + {}", block_word.text),
                         category.as_str(),
                         conditional.action,
                     ))
                 })
             })
+            .collect()
     }
 
-    fn phrase_hit(&self, text: &str) -> Result<Option<(String, &str, Action)>, FilterError> {
+    fn phrase_hits(&self, text: &str) -> Result<Vec<(String, &str, Action)>, FilterError> {
+        let mut hits = Vec::new();
         for (category, loaded) in self.loaded.iter() {
             let action = self
                 .conditionals
@@ -753,15 +756,12 @@ impl Filter {
                 .map_or(loaded.default_action, |conditional| conditional.action);
             for (phrase, regex) in &loaded.phrase_patterns {
                 if regex.is_match(text).map_err(|_| FilterError::MatchLimit)? {
-                    return Ok(Some((
-                        format!("phrase: {phrase}"),
-                        category.as_str(),
-                        action,
-                    )));
+                    hits.push((format!("phrase: {phrase}"), category.as_str(), action));
+                    break;
                 }
             }
         }
-        Ok(None)
+        Ok(hits)
     }
 
     fn category_hit(&self, lowered: &str) -> Option<(&str, &CategoryKeyword)> {
@@ -786,26 +786,19 @@ impl Filter {
             .iter()
             .any(|exception| lowered.contains(exception.as_str()));
 
-        let conditional = if excepted {
-            None
+        let hits = if excepted {
+            Vec::new()
         } else {
-            self.conditional_hit(&text)
+            let mut hits = self.conditional_hits(&text);
+            hits.extend(self.phrase_hits(&text)?);
+            hits
         };
-        let rejected = conditional.and_then(|(phrase, category, action)| {
-            record_conditional(&mut findings, category, phrase, action)
-        });
-        if let Some(reason) = rejected {
-            return Ok(Outcome::Blocked { reason, findings });
+        let mut rejection: Option<String> = None;
+        for (phrase, category, action) in hits {
+            let rejected = record_conditional(&mut findings, category, phrase, action);
+            rejection = rejection.or(rejected);
         }
-        let phrase = if excepted {
-            None
-        } else {
-            self.phrase_hit(&text)?
-        };
-        let rejected = phrase.and_then(|(phrase, category, action)| {
-            record_conditional(&mut findings, category, phrase, action)
-        });
-        if let Some(reason) = rejected {
+        if let Some(reason) = rejection {
             return Ok(Outcome::Blocked { reason, findings });
         }
 
