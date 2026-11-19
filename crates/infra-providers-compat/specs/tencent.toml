@@ -1,0 +1,62 @@
+# Tencent TokenHub (plan P5 Task 33a, batch D4). Evidence: https://cloud.tencent.com/document/product/1823/130079 and /131208 (checked 2026-11-15, doc, not recorded) for the hosts https://tokenhub.tencentmaas.com/v1 (Guangzhou) and https://tokenhub-intl.tencentmaas.com/v1 (Singapore), POST /chat/completions, Bearer auth, the thinking object {type: enabled | disabled | adaptive} and reasoning_effort, a separate parameter whose values differ per model.
+# The reference (litellm/llms/tencent) names tokenhub-intl.tencentcloudmaas.com, a host the page does not show: the page's host is declared and the difference is in the live register. A key works only on the site it was created on, so a deployment of the other site writes its base. The page does not name the output cap parameter, max_tokens is used and unverified. The hook turns reasoning_effort into thinking as the reference does (lossy: the level is dropped) and leaves an explicit thinking object as sent. The reference's coercion of enabled to adaptive for adaptive-only models needs a catalog flag outside the four ruled ones, so it is not done. Messages, images and image edit are not declared here.
+schema_version = 1
+id = "tencent"
+display_name = "Tencent TokenHub"
+family = "compat_quirks"
+quirks = "tencent"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://tokenhub-intl.tencentmaas.com/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "response_format", "seed", "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.chat.allowed_values]
+"thinking.type" = ["enabled", "disabled", "adaptive"]
+
+[params.chat.extra.thinking]
+type = "object"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

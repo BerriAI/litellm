@@ -1,0 +1,63 @@
+# Volcengine Ark (plan P5 Task 33a, batch D4). Evidence: https://docs.volcengine.com/docs/82379/1298454 (checked 2026-11-15, doc, not recorded, the first 200000 of 221405 characters were read) for POST https://ark.cn-beijing.volces.com/api/v3/chat/completions, Bearer auth with an API key, thinking.type enabled or disabled, reasoning_effort none to max (support depends on the model), max_tokens and max_completion_tokens that cannot be set together, and the usage fields incl. completion_tokens_details.reasoning_tokens.
+# The reference (litellm/llms/volcengine) also lets thinking.type be auto, which the read part of the page does not show. It is accepted here as the reference sends it, and the upstream refuses it when the model does not take it. The reference sends max_tokens, so max_completion_tokens is renamed to it. The page lists the usage chunk of stream_options.include_usage and says some models do not support it (usage then rides the finish_reason chunk). Responses, embeddings and video are not declared here. The cap is not documented as enforced, so a hard budget refuses.
+schema_version = 1
+id = "volcengine"
+display_name = "Volcengine Ark"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://ark.cn-beijing.volces.com/api/v3"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "frequency_penalty", "presence_penalty", "logit_bias", "logprobs", "top_logprobs", "seed", "response_format",
+  "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.chat.allowed_values]
+reasoning_effort = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+"thinking.type" = ["enabled", "disabled", "auto"]
+
+[params.chat.extra.thinking]
+type = "object"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

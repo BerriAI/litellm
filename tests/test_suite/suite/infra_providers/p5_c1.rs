@@ -104,6 +104,7 @@ fn batch_ids() -> impl Iterator<Item = &'static str> {
         .chain(D1)
         .chain(D2.into_iter().filter(|id| *id != "ragflow"))
         .chain(D3)
+        .chain(D4)
 }
 
 fn chat_path(id: &str) -> String {
@@ -1390,6 +1391,7 @@ fn only_the_builtin_local_specs_may_reach_a_private_network() {
         .chain(D1)
         .chain(D2)
         .chain(D3)
+        .chain(D4)
         .filter(|id| !LOCAL.contains(id))
     {
         let spec = ProviderSpec::from_toml(spec_text(id)).unwrap();
@@ -1625,6 +1627,15 @@ async fn xinference_forwards_what_its_pages_show_and_refuses_the_rest() {
 }
 
 const D3: [&str; 3] = ["openrouter", "vercel_ai_gateway", "cloudflare"];
+
+const D4: [&str; 6] = [
+    "dashscope",
+    "qwen_ai_platform",
+    "qwencloud",
+    "minimax",
+    "tencent",
+    "volcengine",
+];
 
 const D2: [&str; 4] = ["baseten", "huggingface", "ragflow", "litellm_proxy"];
 
@@ -2935,4 +2946,181 @@ async fn vercel_ai_gateway_posts_embeddings_and_lists_models_under_its_base() {
     let spec = ProviderSpec::from_toml(spec_text("vercel_ai_gateway")).unwrap();
     assert_eq!(spec.endpoint.paths.models.as_deref(), Some("/models"));
     assert_eq!(spec.endpoint.paths.embeddings.as_deref(), Some("/embeddings"));
+}
+
+fn marked_content() -> Value {
+    user_content(json!([{"type": "text", "text": "ab", "cache_control": {"type": "ephemeral"}}]))
+}
+
+async fn refused_before_sending(id: &str, extra: Value) {
+    let (result, server) = send(id, extra.clone()).await;
+    assert_eq!(
+        result.unwrap_err().class,
+        UpstreamErrorClass::BadRequest,
+        "{id} {extra}"
+    );
+    assert!(server.requests().is_empty(), "{id} {extra}");
+}
+
+#[test]
+fn the_dashscope_brands_share_one_chat_surface_and_differ_in_their_default_host() {
+    let surface = |id: &str| {
+        let spec = ProviderSpec::from_toml(spec_text(id)).unwrap();
+        (spec.params.chat, spec.endpoint.paths.chat, spec.usage)
+    };
+    for id in ["qwen_ai_platform", "qwencloud"] {
+        assert_eq!(surface(id), surface("dashscope"), "{id}");
+    }
+    assert_ne!(declared_base("qwencloud"), declared_base("qwen_ai_platform"));
+    assert_eq!(declared_base("dashscope"), declared_base("qwen_ai_platform"));
+}
+
+#[tokio::test]
+async fn the_dashscope_brands_forward_typed_thinking_switches_and_keep_cache_control() {
+    for id in ["dashscope", "qwen_ai_platform", "qwencloud"] {
+        let (result, server) = send(
+            id,
+            json!({"enable_thinking": true, "thinking_budget": 512, "preserve_thinking": false}),
+        )
+        .await;
+        result.unwrap();
+        let body = server.requests()[0].json();
+        assert_eq!(
+            (
+                body["enable_thinking"].as_bool(),
+                body["thinking_budget"].as_u64(),
+                body["preserve_thinking"].as_bool()
+            ),
+            (Some(true), Some(512), Some(false)),
+            "{id}"
+        );
+        for refused in [
+            json!({"enable_thinking": "yes"}),
+            json!({"thinking_budget": -1}),
+            json!({"thinking_budget": "big"}),
+            json!({"top_k": 5}),
+        ] {
+            refused_before_sending(id, refused).await;
+        }
+        let (result, server) = send(id, marked_content()).await;
+        result.unwrap();
+        assert_eq!(
+            server.requests()[0].json()["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral",
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn minimax_takes_only_the_values_its_page_lists_and_strips_cache_control() {
+    let (result, server) = send(
+        "minimax",
+        json!({
+            "max_tokens": 9, "thinking": {"type": "adaptive"}, "reasoning_split": true,
+            "service_tier": "priority", "reasoning_effort": "xhigh", "n": 1
+        }),
+    )
+    .await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["max_completion_tokens"], 9);
+    assert!(body.get("max_tokens").is_none());
+    assert_eq!(
+        (body["thinking"]["type"].as_str(), body["reasoning_split"].as_bool()),
+        (Some("adaptive"), Some(true))
+    );
+    for refused in [
+        json!({"n": 2}),
+        json!({"thinking": {"type": "enabled"}}),
+        json!({"thinking": {}}),
+        json!({"service_tier": "flex"}),
+        json!({"reasoning_effort": "none"}),
+        json!({"frequency_penalty": 0.5}),
+    ] {
+        refused_before_sending("minimax", refused).await;
+    }
+    let (result, server) = send("minimax", marked_content()).await;
+    result.unwrap();
+    let sent = server.requests()[0].json()["messages"][0]["content"].to_string();
+    assert!(!sent.contains("cache_control"), "{sent}");
+}
+
+#[tokio::test]
+async fn tencent_turns_reasoning_effort_into_the_thinking_switch_and_drops_the_level() {
+    for (effort, kind) in [("none", "disabled"), ("high", "enabled"), ("low", "enabled")] {
+        let (result, server) = send("tencent", json!({"reasoning_effort": effort})).await;
+        result.unwrap();
+        let body = server.requests()[0].json();
+        assert_eq!(body["thinking"]["type"], kind, "{effort}");
+        assert!(body.get("reasoning_effort").is_none(), "{effort}");
+    }
+    let (result, server) = send("tencent", json!({})).await;
+    result.unwrap();
+    assert!(server.requests()[0].json().get("thinking").is_none());
+}
+
+#[tokio::test]
+async fn tencent_sends_an_explicit_thinking_object_as_written_and_refuses_an_unknown_type() {
+    let (result, server) = send(
+        "tencent",
+        json!({"thinking": {"type": "adaptive", "budget_tokens": 64}, "reasoning_effort": "none"}),
+    )
+    .await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["thinking"], json!({"type": "adaptive", "budget_tokens": 64}));
+    assert!(body.get("reasoning_effort").is_none());
+    for refused in [
+        json!({"thinking": {"type": "always"}}),
+        json!({"thinking": {"budget_tokens": 8}}),
+        json!({"thinking": "enabled"}),
+    ] {
+        refused_before_sending("tencent", refused).await;
+    }
+}
+
+#[tokio::test]
+async fn volcengine_forwards_the_thinking_object_and_one_output_cap_name() {
+    for kind in ["enabled", "disabled", "auto"] {
+        let (result, server) = send(
+            "volcengine",
+            json!({"thinking": {"type": kind}, "max_completion_tokens": 11, "reasoning_effort": "max"}),
+        )
+        .await;
+        result.unwrap();
+        let body = server.requests()[0].json();
+        assert_eq!(body["thinking"]["type"], kind);
+        assert_eq!(body["max_tokens"], 11);
+        assert!(body.get("max_completion_tokens").is_none());
+        assert_eq!(body["reasoning_effort"], "max");
+    }
+    for refused in [
+        json!({"thinking": {"type": "off"}}),
+        json!({"thinking": {}}),
+        json!({"reasoning_effort": "ultra"}),
+    ] {
+        refused_before_sending("volcengine", refused).await;
+    }
+}
+
+#[tokio::test]
+async fn the_d4_chat_providers_report_usage_from_the_upstream_counts() {
+    for id in D4 {
+        let usage = chat_usage_of(
+            spec_text(id),
+            json!({
+                "prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 12,
+                "completion_tokens_details": {"reasoning_tokens": 2}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (usage.input_uncached, usage.usage_source),
+            (7, UsageSource::Upstream),
+            "{id}"
+        );
+        assert_eq!(usage.output_text + usage.output_reasoning, 5, "{id}");
+    }
 }

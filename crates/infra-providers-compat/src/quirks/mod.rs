@@ -19,6 +19,7 @@ mod hosted_vllm;
 mod mistral;
 mod moonshot;
 mod ovhcloud;
+mod tencent;
 mod together_ai;
 mod xai;
 mod zai;
@@ -44,6 +45,7 @@ pub static BUILTIN_QUIRKS: QuirkRegistry = phf::phf_map! {
     "ovhcloud" => &ovhcloud::OVHCLOUD,
     "zai" => &zai::ZAI,
     "bigmodel" => &zai::BIGMODEL,
+    "tencent" => &tencent::TENCENT,
 };
 
 pub fn builtin_registry() -> &'static QuirkRegistry {
