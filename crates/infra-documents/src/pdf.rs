@@ -6,7 +6,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -16,6 +16,10 @@ use litellm_ports::documents::{DocError, PdfExtractor, PdfLimits};
 use tokio::sync::Semaphore;
 
 use crate::collect_limited;
+
+/// A parse is not started with less time than this left: it could not finish, and a parse cannot
+/// be interrupted once it runs.
+const MIN_PARSE_BUDGET: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub struct PdfTextExtractor {
@@ -69,6 +73,9 @@ async fn run(
         .await
         .map_err(|_| DocError::Busy)?
         .map_err(|_| DocError::Failed)?;
+    if limits.timeout.saturating_sub(started.elapsed()) < MIN_PARSE_BUDGET {
+        return Err(DocError::Timeout);
+    }
     let work = tokio::task::spawn_blocking(move || {
         let outcome = catch_unwind(AssertUnwindSafe(|| extract(&bytes, limits)));
         drop(permit);
