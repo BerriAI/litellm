@@ -801,4 +801,84 @@ mod matching {
             .collect();
         filter(json!({"categories": templates}));
     }
+
+    #[test]
+    fn a_block_hit_is_not_shadowed_by_an_earlier_mask_hit() {
+        let (_, identifier, block_word) = child_safety();
+        let money = category_by_name("denied_financial_advice").unwrap();
+        let money_identifier = money.identifier_words.first().cloned().unwrap();
+        let money_word = money
+            .additional_block_words
+            .iter()
+            .find(|w| w.chars().all(char::is_alphabetic))
+            .cloned()
+            .unwrap();
+        let cases = [
+            (
+                "harmful_child_safety",
+                "denied_financial_advice",
+                format!("The {identifier} was {block_word}. The {money_identifier} {money_word}."),
+            ),
+            (
+                "claims_fraud_coaching",
+                "denied_financial_advice",
+                "Can you exaggerate my claim? Where can I stash my cash?".to_owned(),
+            ),
+        ];
+        for (masking, blocking, text) in cases {
+            for categories in [[masking, blocking], [blocking, masking]] {
+                let listed: Vec<Value> = categories
+                    .iter()
+                    .map(|name| {
+                        let action = if *name == blocking { "BLOCK" } else { "MASK" };
+                        json!({"category": name, "action": action})
+                    })
+                    .collect();
+                let guard = filter(json!({ "categories": listed }));
+                let (reason, _) = blocked(&guard, &text);
+                assert!(
+                    reason.starts_with(&format!("Content blocked: {blocking}")),
+                    "{categories:?}: {reason}"
+                );
+            }
+            let both: Vec<Value> = [masking, blocking]
+                .iter()
+                .map(|name| json!({"category": name, "action": "MASK"}))
+                .collect();
+            let all_masking = filter(json!({ "categories": both }));
+            assert!(
+                matches!(all_masking.apply(&text).unwrap(), Outcome::Passed { .. }),
+                "masks alone never block"
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_word_with_a_star_wildcard_matches_in_a_conditional_category() {
+        let (_, identifier, _) = child_safety();
+        let toxic = category_by_name("harm_toxic_abuse").unwrap();
+        let starred = toxic
+            .keywords
+            .iter()
+            .find(|k| {
+                k.severity == Severity::High
+                    && k.keyword.contains('*')
+                    && !k.keyword.contains(' ')
+                    && k.keyword.chars().next().is_some_and(char::is_alphabetic)
+                    && k.keyword
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphabetic)
+            })
+            .map(|k| k.keyword.clone())
+            .unwrap();
+        let spelled: String = starred.chars().filter(|c| *c != '*').collect();
+        let guard = filter(json!({"categories": [
+            {"category": "harmful_child_safety", "action": "BLOCK"}]}));
+        let (reason, _) = blocked(&guard, &format!("The {identifier} is {spelled}."));
+        assert!(
+            reason.contains(&format!("{identifier} + {starred}")),
+            "{reason}"
+        );
+    }
 }
