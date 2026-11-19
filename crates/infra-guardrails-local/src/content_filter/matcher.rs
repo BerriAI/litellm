@@ -12,6 +12,7 @@ use fancy_regex::Regex as FancyRegex;
 use regex::{NoExpand, Regex};
 use serde::Deserialize;
 
+use super::competitor::CompetitorSpec;
 use super::data::{
     Action, CategoryDef, DataError, PatternDef, Severity, builtin_patterns, category_by_name,
     category_from_file, compile,
@@ -65,7 +66,7 @@ pub struct CategorySpec {
     pub category_file: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilterSpec {
     #[serde(default)]
@@ -78,6 +79,7 @@ pub struct FilterSpec {
     pub severity_threshold: Severity,
     pub pattern_redaction_format: Option<String>,
     pub keyword_redaction_tag: Option<String>,
+    pub competitor_intent: Option<CompetitorSpec>,
 }
 
 impl Default for FilterSpec {
@@ -89,6 +91,7 @@ impl Default for FilterSpec {
             severity_threshold: default_threshold(),
             pattern_redaction_format: None,
             keyword_redaction_tag: None,
+            competitor_intent: None,
         }
     }
 }

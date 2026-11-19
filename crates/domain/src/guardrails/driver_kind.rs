@@ -20,10 +20,11 @@ pub enum DriverKind {
     CelRule,
     PromptInjectionHeuristic,
     SensitiveDataRouting,
+    LitellmContentFilter,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 14] = [
+    pub const ALL: [DriverKind; 15] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -38,6 +39,7 @@ impl DriverKind {
         DriverKind::CelRule,
         DriverKind::PromptInjectionHeuristic,
         DriverKind::SensitiveDataRouting,
+        DriverKind::LitellmContentFilter,
     ];
 
     pub fn name(self) -> &'static str {
@@ -56,6 +58,7 @@ impl DriverKind {
             DriverKind::CelRule => "cel_rule",
             DriverKind::PromptInjectionHeuristic => "prompt_injection_heuristic",
             DriverKind::SensitiveDataRouting => "sensitive_data_routing",
+            DriverKind::LitellmContentFilter => "litellm_content_filter",
         }
     }
 
@@ -76,6 +79,7 @@ impl DriverKind {
             "cel_rule" => Some(DriverKind::CelRule),
             "prompt_injection_heuristic" => Some(DriverKind::PromptInjectionHeuristic),
             "sensitive_data_routing" => Some(DriverKind::SensitiveDataRouting),
+            "litellm_content_filter" => Some(DriverKind::LitellmContentFilter),
             _ => None,
         }
     }
@@ -96,6 +100,7 @@ impl DriverKind {
             DriverKind::CelRule => &[DataCategory::Content, DataCategory::Tools],
             DriverKind::PromptInjectionHeuristic => &[DataCategory::Content],
             DriverKind::SensitiveDataRouting => &[DataCategory::Content],
+            DriverKind::LitellmContentFilter => &[DataCategory::Content],
         }
     }
 
@@ -115,6 +120,7 @@ impl DriverKind {
             DriverKind::CelRule => &[],
             DriverKind::PromptInjectionHeuristic => &[],
             DriverKind::SensitiveDataRouting => &[],
+            DriverKind::LitellmContentFilter => &[],
         }
     }
 
@@ -134,6 +140,7 @@ impl DriverKind {
             DriverKind::CelRule => None,
             DriverKind::PromptInjectionHeuristic => None,
             DriverKind::SensitiveDataRouting => None,
+            DriverKind::LitellmContentFilter => None,
         }
     }
 
@@ -153,6 +160,7 @@ impl DriverKind {
             DriverKind::CelRule => None,
             DriverKind::PromptInjectionHeuristic => None,
             DriverKind::SensitiveDataRouting => None,
+            DriverKind::LitellmContentFilter => None,
         }
     }
 }
