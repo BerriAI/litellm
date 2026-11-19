@@ -170,14 +170,11 @@ async fn files_get_delete_and_content_use_the_declared_path() {
     let file = ProviderResourceRef::new("file_1");
 
     rig.server.queue(file_reply("file_1"));
-    let got = rig
-        .adapter
-        .get_on(&view, &rig.creds, &file)
-        .await
-        .unwrap();
+    let got = rig.adapter.get_on(&view, &rig.creds, &file).await.unwrap();
     assert_eq!(got.id, "file_1");
 
-    rig.server.queue(Reply::json(200, &json!({"deleted": true})));
+    rig.server
+        .queue(Reply::json(200, &json!({"deleted": true})));
     assert_eq!(
         rig.adapter
             .delete_on(&view, &rig.creds, &file)
@@ -218,8 +215,10 @@ async fn delete_404_is_reported_as_already_deleted_and_other_failures_are_not() 
     let rig = Rig::new(FILES).await;
     let view = rig.target.view();
     let file = ProviderResourceRef::new("file_gone");
-    rig.server
-        .queue(Reply::json(404, &json!({"error": {"message": "no such file"}})));
+    rig.server.queue(Reply::json(
+        404,
+        &json!({"error": {"message": "no such file"}}),
+    ));
     assert_eq!(
         rig.adapter
             .delete_on(&view, &rig.creds, &file)
@@ -281,9 +280,13 @@ async fn video_submit_poll_and_content_build_the_declared_requests() {
     let polled = rig.adapter.poll(&view, &rig.creds, &job).await.unwrap();
     assert!(matches!(polled, JobPoll::Running(status) if status.progress == Some(40)));
 
-    rig.server.queue(video_reply("vid_1", "succeeded", json!({})));
+    rig.server
+        .queue(video_reply("vid_1", "succeeded", json!({})));
     let polled = rig.adapter.poll(&view, &rig.creds, &job).await.unwrap();
-    assert!(matches!(polled, JobPoll::Terminal(_, JobTerminal::Completed)));
+    assert!(matches!(
+        polled,
+        JobPoll::Terminal(_, JobTerminal::Completed)
+    ));
 
     rig.server.queue(Reply::bytes("video/mp4", b"mp4-bytes"));
     let mut content = VideoProvider::content_on(&rig.adapter, &view, &rig.creds, &job)

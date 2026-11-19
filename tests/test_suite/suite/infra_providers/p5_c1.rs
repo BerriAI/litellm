@@ -2787,7 +2787,11 @@ fn litellm_proxy_and_ragflow_have_no_base_until_the_deployment_gives_one() {
 #[tokio::test]
 async fn a_client_naming_its_own_base_or_key_is_refused_before_anything_is_sent() {
     for field in ["api_base", "base_url", "api_key", "extra_headers"] {
-        let (result, server) = send("litellm_proxy", json!({ field: "https://client.example.test" })).await;
+        let (result, server) = send(
+            "litellm_proxy",
+            json!({ field: "https://client.example.test" }),
+        )
+        .await;
         let error = result.unwrap_err();
         assert_eq!(
             (error.class, error.sent),
@@ -2822,7 +2826,11 @@ async fn ragflow_posts_under_the_chat_id_base_with_a_bearer_key_and_takes_only_s
     );
     for refused in ["max_tokens", "temperature", "top_p"] {
         let (result, server) = send("ragflow", json!({ refused: 1 })).await;
-        assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest, "{refused}");
+        assert_eq!(
+            result.unwrap_err().class,
+            UpstreamErrorClass::BadRequest,
+            "{refused}"
+        );
         assert!(server.requests().is_empty(), "{refused}");
     }
 }
@@ -2856,7 +2864,11 @@ fn cloudflare_has_no_base_until_the_deployment_gives_its_account_url() {
     assert_eq!(spec.deployment_base_url(Some(&own)).unwrap(), own);
     for id in ["openrouter", "vercel_ai_gateway"] {
         let shared = Url::parse(&declared_base(id)).unwrap();
-        assert_eq!(validated(id).deployment_base_url(None).unwrap(), shared, "{id}");
+        assert_eq!(
+            validated(id).deployment_base_url(None).unwrap(),
+            shared,
+            "{id}"
+        );
     }
 }
 
@@ -2872,7 +2884,11 @@ async fn openrouter_forwards_a_provider_routing_object_and_refuses_a_fallback_mo
         ("route", json!("fallback")),
     ] {
         let (result, server) = send("openrouter", json!({ field: value })).await;
-        assert_eq!(result.unwrap_err().class, UpstreamErrorClass::BadRequest, "{field}");
+        assert_eq!(
+            result.unwrap_err().class,
+            UpstreamErrorClass::BadRequest,
+            "{field}"
+        );
         assert!(server.requests().is_empty(), "{field}");
     }
 }
@@ -2884,7 +2900,9 @@ async fn openrouter_settles_on_the_token_counts_never_on_the_quoted_cost() {
         "cost": 123.5, "is_byok": false,
         "cost_details": {"upstream_inference_prompt_cost": 99.0, "upstream_inference_completions_cost": 99.0}
     });
-    let usage = chat_usage_of(spec_text("openrouter"), quoted).await.unwrap();
+    let usage = chat_usage_of(spec_text("openrouter"), quoted)
+        .await
+        .unwrap();
     assert_eq!(
         (usage.input_uncached, usage.output_text, usage.usage_source),
         (3, 2, UsageSource::Upstream)
@@ -2945,7 +2963,10 @@ async fn vercel_ai_gateway_posts_embeddings_and_lists_models_under_its_base() {
     assert_eq!(sent.json()["max_tokens"], 3);
     let spec = ProviderSpec::from_toml(spec_text("vercel_ai_gateway")).unwrap();
     assert_eq!(spec.endpoint.paths.models.as_deref(), Some("/models"));
-    assert_eq!(spec.endpoint.paths.embeddings.as_deref(), Some("/embeddings"));
+    assert_eq!(
+        spec.endpoint.paths.embeddings.as_deref(),
+        Some("/embeddings")
+    );
 }
 
 fn marked_content() -> Value {
@@ -2971,8 +2992,14 @@ fn the_dashscope_brands_share_one_chat_surface_and_differ_in_their_default_host(
     for id in ["qwen_ai_platform", "qwencloud"] {
         assert_eq!(surface(id), surface("dashscope"), "{id}");
     }
-    assert_ne!(declared_base("qwencloud"), declared_base("qwen_ai_platform"));
-    assert_eq!(declared_base("dashscope"), declared_base("qwen_ai_platform"));
+    assert_ne!(
+        declared_base("qwencloud"),
+        declared_base("qwen_ai_platform")
+    );
+    assert_eq!(
+        declared_base("dashscope"),
+        declared_base("qwen_ai_platform")
+    );
 }
 
 #[tokio::test]
@@ -3027,7 +3054,10 @@ async fn minimax_takes_only_the_values_its_page_lists_and_strips_cache_control()
     assert_eq!(body["max_completion_tokens"], 9);
     assert!(body.get("max_tokens").is_none());
     assert_eq!(
-        (body["thinking"]["type"].as_str(), body["reasoning_split"].as_bool()),
+        (
+            body["thinking"]["type"].as_str(),
+            body["reasoning_split"].as_bool()
+        ),
         (Some("adaptive"), Some(true))
     );
     for refused in [
@@ -3048,7 +3078,11 @@ async fn minimax_takes_only_the_values_its_page_lists_and_strips_cache_control()
 
 #[tokio::test]
 async fn tencent_turns_reasoning_effort_into_the_thinking_switch_and_drops_the_level() {
-    for (effort, kind) in [("none", "disabled"), ("high", "enabled"), ("low", "enabled")] {
+    for (effort, kind) in [
+        ("none", "disabled"),
+        ("high", "enabled"),
+        ("low", "enabled"),
+    ] {
         let (result, server) = send("tencent", json!({"reasoning_effort": effort})).await;
         result.unwrap();
         let body = server.requests()[0].json();
@@ -3069,7 +3103,10 @@ async fn tencent_sends_an_explicit_thinking_object_as_written_and_refuses_an_unk
     .await;
     result.unwrap();
     let body = server.requests()[0].json();
-    assert_eq!(body["thinking"], json!({"type": "adaptive", "budget_tokens": 64}));
+    assert_eq!(
+        body["thinking"],
+        json!({"type": "adaptive", "budget_tokens": 64})
+    );
     assert!(body.get("reasoning_effort").is_none());
     for refused in [
         json!({"thinking": {"type": "always"}}),
@@ -3123,4 +3160,105 @@ async fn the_d4_chat_providers_report_usage_from_the_upstream_counts() {
         );
         assert_eq!(usage.output_text + usage.output_reasoning, 5, "{id}");
     }
+}
+
+async fn transcribe_to(
+    id: &str,
+    base_path: &str,
+) -> (Decimal, litellm_test_suite::recording_server::Recorded) {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(200, &json!({"text": "hello", "duration": 3.5})));
+    let base = format!("{}{base_path}", server.base_url());
+    let target = Target::new(id, &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text(id));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let upload = Upload {
+        fields: serde_json::from_value::<audio::TranscriptionRequest>(
+            json!({"model": "client-name"}),
+        )
+        .unwrap(),
+        files: vec![UploadPart {
+            field: "file".to_owned(),
+            filename: Some("a.wav".to_owned()),
+            content_type: Some("audio/wav".to_owned()),
+            body: futures_util::stream::once(std::future::ready(Ok(Bytes::from_static(
+                b"RIFFdata",
+            ))))
+            .boxed(),
+        }],
+    };
+    let Outcome::Complete(_, usage) = adapter
+        .transcribe(call(upload, &view, &creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("a response, not a stream");
+    };
+    let seconds = usage
+        .service
+        .get(&ServiceUnit::AudioInSeconds)
+        .map(|quantity| quantity.value())
+        .unwrap();
+    (seconds, server.requests().remove(0))
+}
+
+#[tokio::test]
+async fn ovhcloud_and_hosted_vllm_transcribe_at_their_declared_path_metered_in_seconds() {
+    for (id, base_path) in [("ovhcloud", "/v1"), ("hosted_vllm", "")] {
+        let (seconds, sent) = transcribe_to(id, base_path).await;
+        assert_eq!(seconds, Decimal::new(35, 1), "{id}");
+        let declared = ProviderSpec::from_toml(spec_text(id))
+            .unwrap()
+            .endpoint
+            .paths
+            .audio_transcriptions
+            .unwrap();
+        assert_eq!(sent.path, format!("{base_path}{declared}"), "{id}");
+        assert!(sent.path.ends_with("/audio/transcriptions"), "{id}");
+        assert_eq!(
+            sent.header("authorization"),
+            Some(format!("Bearer {SECRET}").as_str()),
+            "{id}"
+        );
+        assert!(
+            sent.text()
+                .contains("name=\"model\"\r\n\r\nupstream-model\r\n"),
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hosted_vllm_rerank_posts_the_query_and_documents_under_its_version_prefix() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({"id": "r1", "model": "m", "results": [{"index": 1, "relevance_score": 0.9}]}),
+    ));
+    let target = Target::new("hosted_vllm", &server.base_url(), "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text("hosted_vllm"));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let request: rerank::Request = serde_json::from_value(
+        json!({"model": "client-name", "query": "q", "documents": ["a", "b"], "top_n": 1}),
+    )
+    .unwrap();
+    let (response, _) = adapter
+        .rerank(call(request, &view, &creds, &span))
+        .await
+        .unwrap();
+    assert_eq!(response.results.len(), 1);
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/rerank");
+    assert_eq!(
+        sent.json(),
+        json!({"model": "upstream-model", "query": "q", "documents": ["a", "b"], "top_n": 1})
+    );
 }

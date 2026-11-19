@@ -93,7 +93,11 @@ fn with_client_version<'a, R>(mut call: Call<'a, R>, version: &str) -> Call<'a, 
 
 #[tokio::test]
 async fn every_model_scoped_endpoint_goes_below_the_deployment_with_the_configured_version() {
-    let rig = Rig::azure("my-image-deployment", params(Some("2025-04-01-preview"), &[])).await;
+    let rig = Rig::azure(
+        "my-image-deployment",
+        params(Some("2025-04-01-preview"), &[]),
+    )
+    .await;
     rig.server.queue(one_image());
     rig.server.queue(one_image());
     rig.server.queue(Reply::json(200, &json!({"text": "hi"})));
