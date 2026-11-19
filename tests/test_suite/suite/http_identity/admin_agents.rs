@@ -67,16 +67,18 @@ fn agent() -> Agent {
         card: json!({"name": "agent"}),
         card_version: CardVersion::V1_0,
         backend_kind: "a2a".to_owned(),
-        backend_url: Some("https://agent.example.com/".to_owned()),
+        backend_url: Some(format!(
+            "https://ops:{CANARY}@agent.example.com/x?token={CANARY}#{CANARY}"
+        )),
         credential_id: Some(CredentialId::new(Ulid::new())),
         static_headers: BTreeMap::from([("x-token".to_owned(), CANARY.to_owned())]),
         passthrough_headers: Vec::new(),
         kill_switch: Some(KillSwitchConfig {
-            url: format!("https://hook.example.com/stop?token={CANARY}"),
+            url: format!("https://hook.example.com/stop?token={CANARY}#{CANARY}"),
             method: KillMethod::Post,
             headers: BTreeMap::from([("x-hook".to_owned(), CANARY.to_owned())]),
             query_params: BTreeMap::from([("token".to_owned(), CANARY.to_owned())]),
-            body: None,
+            body: serde_json::from_value(json!({"secret": CANARY})).unwrap(),
             auth: None,
             credential_id: Some(CredentialId::new(Ulid::new())),
             disable_on_fire: false,
@@ -248,6 +250,9 @@ async fn a_read_never_shows_a_header_value_a_credential_or_a_query_secret() {
         assert_eq!(text["kill_switch"]["query_params"]["token"], "********");
         assert_eq!(text["kill_switch"]["has_credential"], true);
         assert!(text.get("credential_id").is_none());
+        assert_eq!(text["backend_url"], "https://agent.example.com/x");
+        assert_eq!(text["kill_switch"]["url"], "https://hook.example.com/stop");
+        assert_eq!(text["kill_switch"]["body"]["secret"], "********");
         let listed = body_json(Req::get("/admin/v1/agents").send(&app).await).await;
         assert!(!listed.to_string().contains(CANARY));
     })

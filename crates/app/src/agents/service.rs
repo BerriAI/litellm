@@ -271,6 +271,27 @@ fn restore_masked(
         .collect()
 }
 
+fn restore_masked_body(
+    incoming: Option<&serde_json::Map<String, Value>>,
+    stored: Option<&serde_json::Map<String, Value>>,
+) -> Result<Option<serde_json::Map<String, Value>>, AgentError> {
+    incoming
+        .map(|body| {
+            body.iter()
+                .map(|(name, value)| {
+                    if value.as_str() != Some(MASK) {
+                        return Ok((name.clone(), value.clone()));
+                    }
+                    stored
+                        .and_then(|stored| stored.get(name))
+                        .map(|kept| (name.clone(), kept.clone()))
+                        .ok_or(AgentError::Invalid(SpecInvalid::KillSwitch))
+                })
+                .collect()
+        })
+        .transpose()
+}
+
 fn merged(
     existing: &AgentSpec,
     incoming: AgentSpec,
@@ -286,7 +307,12 @@ fn merged(
                 &config.query_params,
                 stored.map(|stored| &stored.query_params),
             )?;
+            let body = restore_masked_body(
+                config.body.as_ref(),
+                stored.and_then(|stored| stored.body.as_ref()),
+            )?;
             Some(KillSwitchConfig {
+                body,
                 headers,
                 query_params,
                 credential_id: edits

@@ -1705,3 +1705,59 @@ async fn a_reader_sees_only_the_grants_of_its_own_organizations() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_masked_kill_switch_body_value_keeps_the_stored_secret() {
+    bounded(async {
+        let env = env("agent_mask_body").await;
+        let kill = KillSwitchConfig {
+            body: serde_json::from_value(json!({"token": CANARY, "reason": "stop"})).unwrap(),
+            ..webhook("https://hook.example.com/stop", KillMethod::Post)
+        };
+        let agent = env
+            .svc
+            .create(&env.platform, with_kill(None, "bodied", kill.clone()))
+            .await
+            .unwrap();
+
+        let sent = KillSwitchConfig {
+            body: serde_json::from_value(json!({"token": MASK, "reason": "halt"})).unwrap(),
+            ..kill.clone()
+        };
+        env.svc
+            .update(
+                &env.platform,
+                agent.id,
+                1,
+                with_kill(None, "bodied", sent),
+                keep(),
+            )
+            .await
+            .unwrap();
+        let stored = env.svc.get(&env.platform, agent.id).await.unwrap();
+        let body = stored.spec.kill_switch.unwrap().body.unwrap();
+        assert_eq!(body["token"], CANARY);
+        assert_eq!(body["reason"], "halt");
+
+        let unknown = KillSwitchConfig {
+            body: serde_json::from_value(json!({"other": MASK})).unwrap(),
+            ..kill
+        };
+        assert_eq!(
+            env.svc
+                .update(
+                    &env.platform,
+                    agent.id,
+                    2,
+                    with_kill(None, "bodied", unknown),
+                    keep()
+                )
+                .await,
+            Err(AgentError::Invalid(SpecInvalid::KillSwitch)),
+            "a mask with nothing stored is refused, never stored as the mask"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
