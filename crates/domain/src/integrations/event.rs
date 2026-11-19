@@ -128,6 +128,16 @@ impl IntegrationEvent {
         }
     }
 
+    /// The event an internal consumer reads: masked like every destination's, and without its
+    /// content when no request controls vouch for it (only a usage event carries them).
+    pub fn masked_or_withheld(mut self) -> IntegrationEvent {
+        if !matches!(self.body, EventBody::Usage(_)) {
+            self.content = None;
+            return self;
+        }
+        self.masked()
+    }
+
     /// The event with the content its request masks replaced (§8.19.8: every destination).
     pub fn masked(mut self) -> IntegrationEvent {
         let EventBody::Usage(usage) = &self.body else {

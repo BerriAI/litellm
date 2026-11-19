@@ -15,9 +15,10 @@ use jiff::Timestamp;
 use litellm_domain::alerting::AlertType;
 use litellm_domain::ids::{InstanceId, IntegrationId, OrgId};
 use litellm_domain::integrations::binding::{endpoint_of, scope_owner};
+use litellm_domain::integrations::policy::ContentMode;
 use litellm_domain::integrations::{
-    BatchPolicy, DeliveryError, EventBody, IntegrationEvent, IntegrationScope, RETRY_AFTER_CAP,
-    backoff, delivers_to,
+    BatchPolicy, DeliveryError, EventBody, EventKind, IntegrationEvent, IntegrationKind,
+    IntegrationScope, RETRY_AFTER_CAP, backoff, delivers_to,
 };
 use litellm_domain::resilience::{
     Admit, BreakerSnapshot, BreakerState, INTEGRATION_BREAKER, admit, begin_probe, record,
@@ -33,9 +34,12 @@ use litellm_ports::integration::{
 use litellm_ports::telemetry::{DeliveryOutcome, ServiceMetrics};
 use rand::RngCore;
 use serde_json::json;
+use sha1::{Digest, Sha1};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use ulid::Ulid;
+use uuid::Uuid;
 
 use super::bisect::{BisectOutcome, Probe, bisect};
 use super::entitlement::{permits, recheck_at, scope_key};
@@ -85,6 +89,7 @@ impl DeliveryConfig {
 /// The collaborators that are not repositories.
 pub struct DeliveryServices {
     pub drivers: Arc<dyn DriverRegistry>,
+    pub internal: Vec<Arc<dyn InternalConsumer>>,
     pub egress: Arc<dyn EgressProvider>,
     pub secrets: Arc<dyn IntegrationSecrets>,
     pub entitlement: Arc<dyn DeliveryEntitlement>,
@@ -114,6 +119,96 @@ pub enum ReplayError {
     Delivery(DeliveryError),
     #[error("the dead letter store is unavailable")]
     Unavailable,
+}
+
+/// A consumer inside the gateway that reads the event log through the same cursor, lease and retry
+/// rules as a destination (design §8.22.1). It is never disabled by a request, never gated by a
+/// license or a consent, and sees content only after the request's masks were applied.
+pub trait InternalConsumer: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    fn consumes(&self) -> &'static [EventKind];
+
+    fn handle<'a>(
+        &'a self,
+        batch: &'a [IntegrationEvent],
+    ) -> BoxFuture<'a, Result<(), DeliveryError>>;
+}
+
+const INTERNAL_BATCH: BatchPolicy = BatchPolicy {
+    max_events: 256,
+    max_bytes: 4 * 1024 * 1024,
+    max_linger: Duration::ZERO,
+};
+
+const INTERNAL_CONSUMER_KEY: &str = "consumer";
+
+/// What a round delivers to.
+enum Target {
+    Destination(Arc<dyn IntegrationDriver>),
+    Internal(Arc<dyn InternalConsumer>),
+}
+
+impl Target {
+    fn batch_policy(&self) -> BatchPolicy {
+        match self {
+            Target::Destination(driver) => driver.batch_policy(),
+            Target::Internal(_) => INTERNAL_BATCH,
+        }
+    }
+
+    fn is_internal(&self) -> bool {
+        matches!(self, Target::Internal(_))
+    }
+}
+
+/// The row of an internal consumer: its id is the UUIDv5 of its name, so every instance names the
+/// same row and the same cursor.
+pub fn internal_consumer_id(name: &str) -> IntegrationId {
+    let mut hasher = Sha1::new();
+    hasher.update(Uuid::NAMESPACE_URL.as_bytes());
+    hasher.update(format!("litellm://internal-consumer/{name}").as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    for (slot, byte) in bytes.iter_mut().zip(digest.iter()) {
+        *slot = *byte;
+    }
+    let id = uuid::Builder::from_bytes(bytes)
+        .with_version(uuid::Version::Sha1)
+        .with_variant(uuid::Variant::RFC4122)
+        .into_uuid();
+    IntegrationId::new(Ulid::from(id))
+}
+
+/// Makes sure the row of `consumer` exists, starting its cursor at the current watermark when it
+/// is new. Safe to call from every instance at once: a row another instance just wrote is the
+/// same row.
+pub async fn ensure_internal_consumer<R: IntegrationRepo>(
+    repo: &R,
+    consumer: &dyn InternalConsumer,
+) -> Result<IntegrationId, RepoError> {
+    let id = internal_consumer_id(consumer.name());
+    if repo.by_id(id).await?.is_some() {
+        return Ok(id);
+    }
+    let rec = IntegrationRecord {
+        id,
+        kind: IntegrationKind::Internal,
+        scope: IntegrationScope::Global,
+        name: format!("internal:{}", consumer.name()),
+        enabled: true,
+        config: json!({ INTERNAL_CONSUMER_KEY: consumer.name() }),
+        credential_id: None,
+        event_kinds: consumer.consumes().to_vec(),
+        suppress_inherited: false,
+        content: ContentMode::None,
+        version: 1,
+        created_by: "system".to_owned(),
+    };
+    match repo.create(&rec).await {
+        Ok(()) | Err(RepoError::Conflict) => Ok(id),
+        Err(error) => Err(error),
+    }
 }
 
 pub struct DeliveryWorker<E, C, D, R> {
@@ -210,7 +305,7 @@ impl<C: CursorRepo> Lease<'_, C> {
 struct Round<'a, C> {
     lease: Lease<'a, C>,
     rec: IntegrationRecord,
-    driver: Arc<dyn IntegrationDriver>,
+    target: Target,
     consented: BTreeSet<OrgId>,
     cursor: u64,
     breaker: BreakerSnapshot,
@@ -278,11 +373,7 @@ where
         ) {
             return Err(ReplayError::Unlicensed);
         }
-        let driver = self
-            .svc
-            .drivers
-            .integration(rec.kind)
-            .ok_or(ReplayError::NoDriver)?;
+        let target = self.target_of(&rec).ok_or(ReplayError::NoDriver)?;
         let entry = self
             .dlq
             .replay(integration, seq)
@@ -290,7 +381,7 @@ where
             .map_err(store_failure)?;
         let sent = tokio::time::timeout(
             self.cfg.round_budget,
-            self.attempt(&rec, driver.as_ref(), std::slice::from_ref(&entry.event)),
+            self.attempt(&rec, &target, std::slice::from_ref(&entry.event)),
         )
         .await
         .unwrap_or(Err(DeliveryError::Retryable { retry_after: None }));
@@ -393,6 +484,22 @@ where
         worked
     }
 
+    fn target_of(&self, rec: &IntegrationRecord) -> Option<Target> {
+        if rec.kind != IntegrationKind::Internal {
+            return self
+                .svc
+                .drivers
+                .integration(rec.kind)
+                .map(Target::Destination);
+        }
+        let name = rec.config.get(INTERNAL_CONSUMER_KEY)?.as_str()?;
+        self.svc
+            .internal
+            .iter()
+            .find(|consumer| consumer.name() == name)
+            .map(|consumer| Target::Internal(Arc::clone(consumer)))
+    }
+
     async fn release(&self, claimed: &ClaimedCursor) {
         match self.cursors.release(claimed).await {
             Ok(()) | Err(CursorError::LeaseLost) => {}
@@ -422,7 +529,7 @@ where
         ) {
             return Err(self.defer(&claimed, &rec).await);
         }
-        let Some(driver) = self.svc.drivers.integration(rec.kind) else {
+        let Some(target) = self.target_of(&rec) else {
             return Err(self
                 .pause(&claimed, claimed.breaker, &rec, "no_driver")
                 .await);
@@ -439,7 +546,7 @@ where
                 shutdown,
             },
             rec,
-            driver,
+            target,
             consented,
             cursor: claimed.cursor_seq,
             breaker: claimed.breaker,
@@ -458,7 +565,7 @@ where
     }
 
     async fn consented(&self, rec: &IntegrationRecord) -> Result<BTreeSet<OrgId>, Stop> {
-        if rec.scope != IntegrationScope::Global {
+        if rec.scope != IntegrationScope::Global || rec.kind == IntegrationKind::Internal {
             return Ok(BTreeSet::new());
         }
         self.integrations
@@ -487,7 +594,7 @@ where
             self.rotate_if_idle(round).await?;
             return Ok(Flow::CaughtUp);
         }
-        let policy = round.driver.batch_policy();
+        let policy = round.target.batch_policy();
         let mut plan = self.plan(round, watermark, policy).await?;
         if plan.partial && !policy.max_linger.is_zero() {
             round
@@ -534,9 +641,12 @@ where
             read,
             limit,
             watermark,
-            &round.rec.scope,
-            round.rec.id,
-            &round.consented,
+            &Reach {
+                scope: &round.rec.scope,
+                id: round.rec.id,
+                consented: &round.consented,
+                internal: round.target.is_internal(),
+            },
             policy,
         ))
     }
@@ -599,7 +709,7 @@ where
         loop {
             let sent = match round
                 .lease
-                .guard(self.attempt(&round.rec, round.driver.as_ref(), &batch))
+                .guard(self.attempt(&round.rec, &round.target, &batch))
                 .await
             {
                 Ok(result) => result,
@@ -625,9 +735,13 @@ where
     async fn attempt(
         &self,
         rec: &IntegrationRecord,
-        driver: &dyn IntegrationDriver,
+        target: &Target,
         batch: &[IntegrationEvent],
     ) -> Result<(), DeliveryError> {
+        let driver = match target {
+            Target::Internal(consumer) => return consumer.handle(batch).await,
+            Target::Destination(driver) => driver.as_ref(),
+        };
         let endpoint = endpoint_of(&rec.config).ok_or(DeliveryError::PermanentBatch {
             reason: "endpoint_missing",
         })?;
@@ -834,10 +948,7 @@ where
             let round = &mut *self.round;
             let sent = round
                 .lease
-                .guard(
-                    self.worker
-                        .attempt(&round.rec, round.driver.as_ref(), events),
-                )
+                .guard(self.worker.attempt(&round.rec, &round.target, events))
                 .await;
             match sent {
                 Ok(result) => result,
@@ -931,6 +1042,31 @@ fn lag_of(event: &IntegrationEvent, now: Timestamp) -> Option<Duration> {
     }
 }
 
+/// Who the batch is for: a destination only gets what its scope, the consents and the request's
+/// controls allow, an internal consumer gets every event a request did not mask (§8.19.5).
+struct Reach<'a> {
+    scope: &'a IntegrationScope,
+    id: IntegrationId,
+    consented: &'a BTreeSet<OrgId>,
+    internal: bool,
+}
+
+impl Reach<'_> {
+    fn admits(&self, event: &IntegrationEvent) -> bool {
+        self.internal
+            || (delivers_to(self.scope, event, &|org| self.consented.contains(&org))
+                && !event.left_out_of(self.id))
+    }
+
+    fn masked(&self, event: IntegrationEvent) -> IntegrationEvent {
+        if self.internal {
+            event.masked_or_withheld()
+        } else {
+            event.masked()
+        }
+    }
+}
+
 /// Cuts the next batch out of what a range read returned. `to` is where the cursor stands once
 /// the batch is delivered: the last event taken while more deliverable events wait, otherwise
 /// the end of what was read (the watermark when the read found the end of the range).
@@ -938,19 +1074,15 @@ fn assemble(
     read: Vec<IntegrationEvent>,
     limit: u32,
     watermark: u64,
-    scope: &IntegrationScope,
-    id: IntegrationId,
-    consented: &BTreeSet<OrgId>,
+    reach: &Reach<'_>,
     policy: BatchPolicy,
 ) -> Plan {
     let exhausted = read.len() < usize::try_from(limit).unwrap_or(usize::MAX);
     let read_end = read.last().map_or(watermark, |event| event.seq);
     let mut deliverable: Vec<IntegrationEvent> = read
         .into_iter()
-        .filter(|event| {
-            delivers_to(scope, event, &|org| consented.contains(&org)) && !event.left_out_of(id)
-        })
-        .map(IntegrationEvent::masked)
+        .filter(|event| reach.admits(event))
+        .map(|event| reach.masked(event))
         .collect();
     let (taken, bytes) = fit(&deliverable, policy);
     let rest = deliverable.split_off(taken);

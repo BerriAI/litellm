@@ -1454,6 +1454,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite app::internal_consumer`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(integrations): internal consumers on the shared cursor mechanism`。
 
+- **E-T62-1**：实现形态回写设计 §8.19.3：`IntegrationKind::Internal`（manifest 无 crate 与 driver 的 core 类别）、`DeliveryServices.internal`、`ensure_internal_consumer` 与 `internal_consumer_id`、管理 API 不暴露、批次经 `Reach`（内置消费者不经 `delivers_to` 与 `left_out_of`，经 `masked_or_withheld`）。事件日志读取在本阶段不附带正文（正文由后续任务接入），所以掩码测试用包装的 `EventLogRepo` 把正文挂到读出的事件上。
+
 ### Task 62b: `AlertRouter` 与 `ChannelSender`（§8.22.1、§8.22.3 路由与去重静默摘要）
 
 **Files:**

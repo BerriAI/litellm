@@ -14,7 +14,7 @@ use jiff::{SignedDuration, Timestamp};
 use litellm_app::SystemClock;
 use litellm_app::integrations::{
     CredentialRows, DeliveryConfig, DeliveryServices, DeliveryWorker, IntegrationSecrets,
-    SecretOpenError, SecretOpener,
+    InternalConsumer, SecretOpenError, SecretOpener,
 };
 use litellm_app::secrets::{CredentialService, PlaintextCache};
 use litellm_domain::alerting::{AlertType, Level};
@@ -42,7 +42,7 @@ use litellm_ports::clock::Clock;
 use litellm_ports::config::{ConfigScope, CredentialRow, SnapshotSource};
 use litellm_ports::egress::{Egress, EgressError, EgressProvider};
 use litellm_ports::integration::{
-    CursorRepo, DeliveryEntitlement, DlqRepo, IntegrationRecord, IntegrationRepo,
+    CursorRepo, DeliveryEntitlement, DlqRepo, EventLogRepo, IntegrationRecord, IntegrationRepo,
 };
 use litellm_ports::secrets::{Envelope, KekId, KekStore, SecretError, SecretResolver};
 use litellm_ports::telemetry::{
@@ -255,6 +255,7 @@ impl IntegrationSecrets for FixedToken {
 pub(super) struct Rig {
     pub(super) driver: FakeDestinationDriver,
     clock: Arc<dyn Clock>,
+    internal: Vec<Arc<dyn InternalConsumer>>,
     metrics: Arc<dyn ServiceMetrics>,
     secrets: Arc<dyn IntegrationSecrets>,
     entitlement: Arc<dyn DeliveryEntitlement>,
@@ -273,6 +274,7 @@ impl Rig {
         Rig {
             driver,
             clock: Arc::new(SystemClock),
+            internal: Vec::new(),
             metrics: Arc::new(Recorder::default()),
             secrets: Arc::new(NoSecrets),
             entitlement: Arc::new(AllEntitled),
@@ -280,6 +282,11 @@ impl Rig {
             round_budget: defaults.round_budget,
             loopback_for_every_scope: false,
         }
+    }
+
+    pub(super) fn internal(mut self, consumers: Vec<Arc<dyn InternalConsumer>>) -> Rig {
+        self.internal = consumers;
+        self
     }
 
     pub(super) fn clock(mut self, clock: Arc<dyn Clock>) -> Rig {
@@ -437,6 +444,14 @@ impl Env {
     }
 
     pub(super) fn worker(&self, rig: Rig) -> Arc<Worker> {
+        self.worker_over(rig, |log| log)
+    }
+
+    pub(super) fn worker_over<E: EventLogRepo + 'static>(
+        &self,
+        rig: Rig,
+        wrap: impl FnOnce(PgEventLog) -> E,
+    ) -> Arc<DeliveryWorker<E, PgIntegrations, PgIntegrations, PgIntegrations>> {
         let mut cfg = DeliveryConfig::new(InstanceId::new(Ulid::new()));
         cfg.poll_interval = Duration::from_millis(20);
         cfg.idle_reclaim = Duration::from_millis(50);
@@ -444,6 +459,7 @@ impl Env {
         cfg.round_budget = rig.round_budget;
         let services = DeliveryServices {
             drivers: Arc::new(FakeRegistry::new(rig.driver)),
+            internal: rig.internal,
             egress: if rig.loopback_for_every_scope {
                 Arc::new(AllScopesAsGlobal(self.egress.clone()))
             } else {
@@ -456,7 +472,7 @@ impl Env {
             clock: rig.clock.clone(),
         };
         Arc::new(DeliveryWorker::new(
-            PgEventLog::new(&self.pools, rig.clock),
+            wrap(PgEventLog::new(&self.pools, rig.clock)),
             PgIntegrations::new(&self.pools),
             PgIntegrations::new(&self.pools),
             PgIntegrations::new(&self.pools),

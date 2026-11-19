@@ -557,6 +557,7 @@ impl<S: AdminStore> IntegrationAdmin<S> {
             .by_id(id)
             .await
             .map_err(store_failure)?
+            .filter(|rec| rec.kind != IntegrationKind::Internal)
             .ok_or(AdminError::NotFound)
     }
 
@@ -641,7 +642,10 @@ impl<S: AdminStore> IntegrationAdmin<S> {
             .flatten();
         let items = rows
             .into_iter()
-            .filter(|rec| readable(actor, &target_of(&rec.scope)).is_ok())
+            .filter(|rec| {
+                rec.kind != IntegrationKind::Internal
+                    && readable(actor, &target_of(&rec.scope)).is_ok()
+            })
             .collect();
         Ok(Page { items, next })
     }
@@ -664,6 +668,9 @@ impl<S: AdminStore> IntegrationAdmin<S> {
         let name = valid_name(&req.name)?;
         let kind = IntegrationKind::resolve(&req.kind)
             .ok_or_else(|| invalid("kind", InvalidReason::Kind))?;
+        if kind == IntegrationKind::Internal {
+            return Err(invalid("kind", InvalidReason::Kind));
+        }
         let event_kinds = event_kinds(&req.event_kinds)?;
         let scope = self.named_scope(actor, req.scope).await?;
         if req.suppress_inherited && !matches!(scope, IntegrationScope::Key { .. }) {
@@ -912,6 +919,7 @@ impl<S: AdminStore> IntegrationAdmin<S> {
     pub fn kinds(&self) -> Vec<KindInfo> {
         IntegrationKind::ALL
             .iter()
+            .filter(|kind| **kind != IntegrationKind::Internal)
             .map(|kind| KindInfo {
                 id: kind.id(),
                 aliases: kind.aliases(),
