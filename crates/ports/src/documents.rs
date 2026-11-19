@@ -20,6 +20,9 @@ pub struct ZipLimits {
     pub ratio_floor_bytes: u64,
 }
 
+/// What the central directory declares. The sizes in it are written by whoever made the archive,
+/// so this is a screening result and never a safety verdict for decompressing: anything that
+/// decompresses goes through [`ArchiveInspector::read_entry`], which counts the real bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZipReport {
     pub files: usize,
@@ -52,14 +55,29 @@ pub enum ZipError {
     Failed,
     #[error("the body could not be read")]
     Source,
+    #[error("the archive has no such file")]
+    EntryNotFound,
+    #[error("a file's real size differs from the size the archive declares")]
+    SizeMismatch,
 }
 
 pub trait ArchiveInspector: Send + Sync {
+    /// Screens the archive by its declared sizes and paths without decompressing anything.
     fn inspect_zip<'a>(
         &'a self,
         body: BoxStream<'a, Result<Bytes, BlobError>>,
         limits: ZipLimits,
     ) -> BoxFuture<'a, Result<ZipReport, ZipError>>;
+
+    /// Decompresses one file, counting the bytes really produced: at most the smaller of the
+    /// declared size and `limits.max_unpacked_bytes` are read, and a file whose real size is not
+    /// the declared one is `SizeMismatch`.
+    fn read_entry<'a>(
+        &'a self,
+        body: BoxStream<'a, Result<Bytes, BlobError>>,
+        path: &'a str,
+        limits: ZipLimits,
+    ) -> BoxFuture<'a, Result<Bytes, ZipError>>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +103,8 @@ pub enum DocError {
     Failed,
     #[error("the extraction did not finish in time")]
     Timeout,
+    #[error("too many extractions are running")]
+    Busy,
     #[error("the body could not be read")]
     Source,
 }

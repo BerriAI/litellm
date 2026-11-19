@@ -65,7 +65,7 @@ fn limits() -> PdfLimits {
 }
 
 async fn extract(bytes: Vec<u8>, limits: PdfLimits) -> Result<String, DocError> {
-    PdfTextExtractor.extract_text(body(bytes), limits).await
+    extractor().extract_text(body(bytes), limits).await
 }
 
 #[tokio::test]
@@ -167,9 +167,72 @@ async fn a_body_that_never_ends_is_abandoned_at_the_time_limit() {
         };
         let body = futures_util::StreamExt::boxed(futures_util::stream::pending());
         assert_eq!(
-            PdfTextExtractor.extract_text(body, stalled).await,
+            extractor().extract_text(body, stalled).await,
             Err(DocError::Timeout)
         );
+    })
+    .await;
+}
+
+fn extractor() -> PdfTextExtractor {
+    PdfTextExtractor::new(2)
+}
+
+#[tokio::test]
+async fn extractions_beyond_the_concurrency_limit_are_refused_not_queued_forever() {
+    bounded(async {
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let extractor = PdfTextExtractor::with_permits(std::sync::Arc::clone(&permits));
+        let held = std::sync::Arc::clone(&permits)
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        let short = PdfLimits {
+            timeout: Duration::from_millis(300),
+            ..limits()
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(
+            extractor.extract_text(body(pdf(&["Hello"])), short).await,
+            Err(DocError::Busy)
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(permits.available_permits(), 0, "nothing was started");
+
+        drop(held);
+        assert!(
+            extractor
+                .extract_text(body(pdf(&["Hello"])), limits())
+                .await
+                .is_ok()
+        );
+        assert_eq!(permits.available_permits(), 2, "the permit comes back");
+        assert_eq!(
+            extractor
+                .extract_text(body(b"garbage".to_vec()), limits())
+                .await,
+            Err(DocError::Malformed)
+        );
+        assert_eq!(permits.available_permits(), 2, "also after a failed parse");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn parallel_uploads_all_finish_within_a_small_limit() {
+    bounded(async {
+        let extractor = PdfTextExtractor::new(1);
+        let runs = (0..6).map(|n| {
+            let extractor = extractor.clone();
+            async move {
+                extractor
+                    .extract_text(body(pdf(&[&format!("page {n}")])), limits())
+                    .await
+            }
+        });
+        for result in futures_util::future::join_all(runs).await {
+            assert!(result.is_ok(), "{result:?}");
+        }
     })
     .await;
 }

@@ -350,3 +350,86 @@ async fn archive_size_cap_and_garbage_are_typed_errors() {
     })
     .await;
 }
+
+async fn read(entries: &[Entry], path: &str, limits: ZipLimits) -> Result<bytes::Bytes, ZipError> {
+    ZipInspector
+        .read_entry(body(zip_bytes(entries)), path, limits)
+        .await
+}
+
+#[tokio::test]
+async fn an_honest_entry_is_read_in_full() {
+    bounded(async {
+        let text = b"line one\nline two\n".repeat(100);
+        let entries = [
+            Entry::deflated("pkg/SKILL.md", &text),
+            Entry::file("pkg/raw.txt", b"raw"),
+        ];
+        assert_eq!(
+            read(&entries, "pkg/SKILL.md", limits())
+                .await
+                .unwrap()
+                .as_ref(),
+            text.as_slice()
+        );
+        assert_eq!(
+            read(&entries, "pkg/raw.txt", limits())
+                .await
+                .unwrap()
+                .as_ref(),
+            b"raw"
+        );
+        assert_eq!(
+            read(&entries, "pkg/none.txt", limits()).await,
+            Err(ZipError::EntryNotFound)
+        );
+        assert_eq!(
+            read(&entries, "../escape", limits()).await,
+            Err(ZipError::UnsafePath)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_entry_whose_declared_size_lies_is_rejected_by_its_real_size() {
+    bounded(async {
+        let zeros = vec![0u8; 4 * MIB as usize];
+        let smaller = Entry {
+            size: 100,
+            ..Entry::deflated("lies-small", &zeros)
+        };
+        assert_eq!(
+            read(&[smaller], "lies-small", limits()).await,
+            Err(ZipError::SizeMismatch),
+            "the real output is cut at the declared size and found to be more"
+        );
+        let larger = Entry {
+            size: 5000,
+            ..Entry::deflated("lies-large", b"short")
+        };
+        assert_eq!(
+            read(&[larger], "lies-large", limits()).await,
+            Err(ZipError::SizeMismatch)
+        );
+        let over_cap = Entry {
+            size: 2 * MIB,
+            ..Entry::deflated("over-cap", b"x")
+        };
+        let tight = ZipLimits {
+            max_unpacked_bytes: MIB,
+            ..limits()
+        };
+        assert_eq!(
+            read(&[over_cap], "over-cap", tight).await,
+            Err(ZipError::UnpackedTooLarge),
+            "a declared size above the cap is refused before anything is decompressed"
+        );
+        let link = Entry::file("link", b"t").mode(0o120_777);
+        assert_eq!(
+            read(&[link], "link", limits()).await,
+            Err(ZipError::SpecialEntry)
+        );
+    })
+    .await;
+}
