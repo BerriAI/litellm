@@ -8,9 +8,12 @@
 
 use serde::Deserialize;
 
-pub const PATTERNS_VERSION: u32 = 1;
+pub const PATTERNS_VERSION: u32 = 2;
 
 pub const PATTERNS_JSON: &str = include_str!("../../data/patterns.json");
+
+pub const MAJOR_AIRLINES_JSON: &str =
+    include_str!("../../data/competitor_intent/major_airlines.json");
 
 pub const CATEGORY_FILES: &[(&str, &str)] = &[
     (

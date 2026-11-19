@@ -176,7 +176,7 @@ fn keyword_regex_source(keyword: &str) -> String {
     regex::escape(keyword).replace(r"\*", ".?")
 }
 
-fn contains_whole_word(haystack: &str, needle: &str) -> bool {
+pub(super) fn contains_whole_word(haystack: &str, needle: &str) -> bool {
     let first = needle.chars().next();
     let last = needle.chars().next_back();
     let mut from = 0;

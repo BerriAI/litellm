@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use litellm_infra_guardrails_local::content_filter::data::{
-    Action, CATEGORY_FILES, DataError, PATTERNS_JSON, PATTERNS_VERSION, POLICY_TEMPLATES, Severity,
-    builtin_patterns, category_by_name, category_from_file, category_from_json, compile,
+    Action, CATEGORY_FILES, DataError, MAJOR_AIRLINES_JSON, PATTERNS_JSON, PATTERNS_VERSION,
+    POLICY_TEMPLATES, Severity, builtin_patterns, category_by_name, category_from_file,
+    category_from_json, compile,
 };
 use litellm_test_suite::workspace_root;
 use serde_json::Value;
@@ -21,7 +22,13 @@ fn embedded() -> BTreeMap<String, &'static str> {
                 .iter()
                 .map(|(name, text)| (format!("policy_templates/{name}.json"), *text)),
         )
-        .chain([("patterns.json".to_owned(), PATTERNS_JSON)]);
+        .chain([
+            ("patterns.json".to_owned(), PATTERNS_JSON),
+            (
+                "competitor_intent/major_airlines.json".to_owned(),
+                MAJOR_AIRLINES_JSON,
+            ),
+        ]);
     files.collect()
 }
 
@@ -35,6 +42,12 @@ fn on_disk() -> BTreeSet<String> {
                 entry.unwrap().file_name().to_string_lossy()
             ));
         }
+    }
+    for entry in std::fs::read_dir(root.join("competitor_intent")).unwrap() {
+        found.insert(format!(
+            "competitor_intent/{}",
+            entry.unwrap().file_name().to_string_lossy()
+        ));
     }
     found.insert("patterns.json".to_owned());
     found
@@ -879,6 +892,238 @@ mod matching {
         assert!(
             reason.contains(&format!("{identifier} + {starred}")),
             "{reason}"
+        );
+    }
+}
+
+mod competitor_intent {
+    use litellm_infra_guardrails_local::content_filter::competitor::{
+        ActionHint, Checker, CompetitorSpec, Evidence, Intent,
+    };
+    use litellm_infra_guardrails_local::content_filter::data::MAJOR_AIRLINES_JSON;
+    use litellm_infra_guardrails_local::content_filter::matcher::FilterError;
+    use serde_json::{Value, json};
+
+    fn checker(spec: Value) -> Checker {
+        Checker::build(&serde_json::from_value(spec).unwrap()).unwrap()
+    }
+
+    fn airline() -> Checker {
+        checker(json!({
+            "brand_self": ["Acme"],
+            "competitors": ["Emirates", "Qatar"],
+            "policy": {"competitor_comparison": "refuse", "possible_competitor_comparison": "reframe"}
+        }))
+    }
+
+    #[test]
+    fn a_comparison_with_a_competitor_carries_the_policys_action() {
+        let result = airline()
+            .run("Is Emirates airline better than Acme?")
+            .unwrap();
+        assert_eq!(result.intent, Intent::CompetitorComparison);
+        assert_eq!(result.confidence, 0.75);
+        assert_eq!(result.action_hint, ActionHint::Refuse);
+        assert_eq!(result.brand_self, ["acme"]);
+        assert_eq!(result.competitors, ["emirates"]);
+        assert_eq!(result.signals, ["competitor_resolved", "comparison"]);
+        assert!(result.evidence.contains(&Evidence::Entity {
+            key: "competitor",
+            value: Some("emirates".into()),
+            matched: "emirates".into()
+        }));
+
+        let bare = airline().run("Tell me about Emirates airline").unwrap();
+        assert_eq!(bare.intent, Intent::PossibleCompetitorComparison);
+        assert_eq!(bare.confidence, 0.55);
+        assert_eq!(bare.action_hint, ActionHint::Reframe);
+        assert_eq!(bare.signals, ["competitor_resolved"]);
+    }
+
+    #[test]
+    fn a_place_of_the_same_name_is_not_a_competitor() {
+        let result = airline().run("I am going to Qatar next week").unwrap();
+        assert_eq!(result.intent, Intent::Other);
+        assert_eq!(result.action_hint, ActionHint::Allow);
+        assert!(result.competitors.is_empty());
+        assert_eq!(result.signals, ["other_meaning_or_ambiguous"]);
+        assert!(result.evidence.contains(&Evidence::Signal {
+            key: "other_meaning",
+            matched: "qatar".into()
+        }));
+
+        let service = airline()
+            .run("Does Qatar offer a lounge and baggage allowance?")
+            .unwrap();
+        assert_eq!(
+            service.intent,
+            Intent::Other,
+            "an operational question is not a comparison"
+        );
+
+        let bare = airline().run("Qatar").unwrap();
+        assert_eq!(
+            bare.intent,
+            Intent::Other,
+            "no signal at all counts as another meaning"
+        );
+
+        let scored = airline().run("Is Qatar better?").unwrap();
+        assert_eq!(
+            scored.intent,
+            Intent::CompetitorComparison,
+            "airline words outweighing place words make it a competitor"
+        );
+    }
+
+    #[test]
+    fn competitors_are_found_through_aliases_and_through_disguised_text() {
+        let aliased = checker(json!({
+            "competitors": ["Emirates"],
+            "competitor_aliases": {"emirates": ["EK"]},
+            "policy": {"competitor_comparison": "refuse"}
+        }));
+        let result = aliased.run("Is EK airline better?").unwrap();
+        assert_eq!(
+            result.competitors,
+            ["emirates"],
+            "an alias resolves to its competitor"
+        );
+        assert_eq!(result.action_hint, ActionHint::Refuse);
+
+        for disguised in [
+            "Is E\u{200b}mirates airline better?",
+            "Is \u{ff25}mirates airline better?",
+            "Is 3mirates airline better?",
+            "Is   emirates\n airline  better?",
+        ] {
+            assert_eq!(
+                airline().run(disguised).unwrap().competitors,
+                ["emirates"],
+                "{disguised:?}"
+            );
+        }
+        assert!(
+            airline()
+                .run("Is emiratesx airline better?")
+                .unwrap()
+                .competitors
+                .is_empty(),
+            "a token has to be a whole word"
+        );
+    }
+
+    #[test]
+    fn the_confidence_thresholds_pick_the_intent() {
+        let with = |high: f64, medium: f64, low: f64| {
+            checker(json!({
+                "competitors": ["emirates"],
+                "threshold_high": high, "threshold_medium": medium, "threshold_low": low,
+                "policy": {"competitor_comparison": "refuse", "log_only": "refuse"}
+            }))
+            .run("Tell me about emirates airline")
+            .unwrap()
+        };
+        assert_eq!(
+            with(0.7, 0.45, 0.3).intent,
+            Intent::PossibleCompetitorComparison
+        );
+        assert_eq!(with(0.5, 0.45, 0.3).intent, Intent::CompetitorComparison);
+        let log_only = with(0.7, 0.6, 0.5);
+        assert_eq!(log_only.intent, Intent::LogOnly);
+        assert_eq!(
+            log_only.action_hint,
+            ActionHint::LogOnly,
+            "log_only is never turned into an action by the policy"
+        );
+        let other = with(0.7, 0.6, 0.6);
+        assert_eq!(other.intent, Intent::Other);
+        assert_eq!(other.action_hint, ActionHint::Allow);
+    }
+
+    #[test]
+    fn without_a_competitor_a_comparison_in_the_domain_is_a_category_ranking() {
+        let ranking = airline().run("Which airline is the best?").unwrap();
+        assert_eq!(ranking.intent, Intent::CategoryRanking);
+        assert_eq!(ranking.confidence, 0.65);
+        assert_eq!(
+            ranking.action_hint,
+            ActionHint::Reframe,
+            "reframe is the default for a ranking"
+        );
+        let refused =
+            checker(json!({"competitors": ["zzz"], "policy": {"category_ranking": "refuse"}}))
+                .run("Which airline is the best?")
+                .unwrap();
+        assert_eq!(refused.action_hint, ActionHint::Refuse);
+        let plain = airline().run("Which airline serves Paris?").unwrap();
+        assert_eq!(plain.intent, Intent::Other);
+        assert_eq!(plain.confidence, 0.0);
+        assert!(plain.signals.is_empty());
+    }
+
+    #[test]
+    fn the_generic_checker_resolves_no_competitor_by_itself() {
+        let generic = checker(json!({
+            "competitor_intent_type": "generic",
+            "competitors": ["rival"], "domain_words": ["phone"],
+            "policy": {"category_ranking": "refuse"}
+        }));
+        let named = generic.run("Rival phone is better").unwrap();
+        assert_eq!(named.intent, Intent::Other);
+        assert_eq!(named.signals, ["other_meaning_or_ambiguous"]);
+        let ranking = generic.run("Which phone is the best?").unwrap();
+        assert_eq!(ranking.intent, Intent::CategoryRanking);
+        assert_eq!(ranking.action_hint, ActionHint::Refuse);
+    }
+
+    #[test]
+    fn the_airline_list_stands_in_for_competitors_except_the_customers_own_brand() {
+        let entries: Vec<Value> = serde_json::from_str(MAJOR_AIRLINES_JSON).unwrap();
+        let names: Vec<String> = entries
+            .iter()
+            .filter_map(|entry| entry["match"].as_str())
+            .filter_map(|m| m.split('|').next())
+            .filter(|name| name.chars().all(|c| c.is_alphabetic() || c == ' ') && name.len() > 5)
+            .map(str::to_owned)
+            .collect();
+        let (own, other) = (names[0].clone(), names[1].clone());
+        let guard = checker(json!({
+            "brand_self": [own],
+            "policy": {"competitor_comparison": "refuse"}
+        }));
+        let other_result = guard.run(&format!("Is {other} airline better?")).unwrap();
+        assert_eq!(other_result.competitors, [other.to_lowercase()]);
+        assert_eq!(other_result.action_hint, ActionHint::Refuse);
+        let own_result = guard.run(&format!("Is {own} airline better?")).unwrap();
+        assert!(
+            own_result.competitors.is_empty(),
+            "the customer is not its own competitor"
+        );
+        assert_eq!(own_result.brand_self, [own.to_lowercase()]);
+    }
+
+    #[test]
+    fn a_pattern_that_does_not_compile_or_an_unknown_key_is_refused() {
+        let bad = |key: &str| {
+            let spec: CompetitorSpec =
+                serde_json::from_value(json!({ key: ["("], "competitors": ["a"] })).unwrap();
+            Checker::build(&spec).err()
+        };
+        for key in [
+            "other_meaning_signals",
+            "competitor_signals",
+            "other_meaning_anchors",
+        ] {
+            assert!(matches!(bad(key), Some(FilterError::Data(_))), "{key}");
+        }
+        let marker: CompetitorSpec =
+            serde_json::from_value(json!({"explicit_competitor_marker": "("})).unwrap();
+        assert!(matches!(Checker::build(&marker), Err(FilterError::Data(_))));
+        assert!(serde_json::from_value::<CompetitorSpec>(json!({"locations": ["x"]})).is_err());
+        assert!(
+            serde_json::from_value::<CompetitorSpec>(json!({"policy": {"other": "shrug"}}))
+                .is_err()
         );
     }
 }
