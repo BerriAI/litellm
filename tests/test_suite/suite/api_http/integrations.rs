@@ -22,8 +22,8 @@ use litellm_app::auth::{AuthError, Credentials, Principal, RequestContext};
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::integrations::{
     Actor, AdminServices, ConfigValidator, DeadLetterReplay, ExportRunError, ExportRunner,
-    IntegrationAdmin, IntegrationSecrets, ReplayError, ReplayOutcome, SecretOpenError,
-    TestSendServices,
+    IntegrationAdmin, IntegrationSecrets, InternalConsumer, ReplayError, ReplayOutcome,
+    SecretOpenError, TestSendServices, ensure_internal_consumer,
 };
 use litellm_app::secrets::{CredentialService, PlaintextCache};
 use litellm_app::{SystemClock, UlidGen};
@@ -805,6 +805,73 @@ async fn unknown_kind_and_bad_config_are_422_with_schema_paths() {
     .await;
 }
 
+struct Noop;
+
+impl InternalConsumer for Noop {
+    fn name(&self) -> &'static str {
+        "noop"
+    }
+
+    fn consumes(&self) -> &'static [EventKind] {
+        &[EventKind::AdminAudit]
+    }
+
+    fn handle<'a>(
+        &'a self,
+        _batch: &'a [IntegrationEvent],
+    ) -> BoxFuture<'a, Result<(), litellm_domain::integrations::DeliveryError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_internal_consumer_is_invisible_and_untouchable_through_the_admin_api() {
+    bounded(async {
+        let site = Site::open("itg_api_internal").await;
+        let internal = ensure_internal_consumer(&site.store, &Noop).await.unwrap();
+        let own = site.create_org(PLATFORM, &site.a, "own").await;
+
+        let (status, body) = site.get(PLATFORM, "/admin/v1/integrations").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ids: Vec<String> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(ids.contains(&own.to_string()));
+        assert!(!ids.contains(&internal.to_string()), "{ids:?}");
+
+        let (status, _) = site.get(PLATFORM, &path(internal, "")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        for (method, suffix) in [("DELETE", ""), ("POST", "/pause"), ("POST", "/resume")] {
+            let (status, _, _) = site
+                .call(
+                    Some(PLATFORM),
+                    method,
+                    &path(internal, suffix),
+                    Some(json!({})),
+                    &[],
+                )
+                .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {suffix}");
+        }
+        let (status, body) = site
+            .post(
+                PLATFORM,
+                "/admin/v1/integrations",
+                json!({"scope": {"type": "global"}, "kind": "internal", "name": "x",
+                       "config": {"consumer": "noop"}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["field"], "kind");
+        site.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn rewind_beyond_retention_is_409() {
@@ -1025,8 +1092,16 @@ async fn kinds_endpoint_matches_the_manifest() {
         let (status, body) = site.get(ORG_A, "/admin/v1/integration-kinds").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let rows = body["data"].as_array().unwrap();
-        assert_eq!(rows.len(), IntegrationKind::ALL.len());
-        for (row, kind) in rows.iter().zip(IntegrationKind::ALL) {
+        let offered: Vec<IntegrationKind> = IntegrationKind::ALL
+            .into_iter()
+            .filter(|kind| *kind != IntegrationKind::Internal)
+            .collect();
+        assert_eq!(
+            rows.len(),
+            offered.len(),
+            "internal consumers are not a kind a caller can create"
+        );
+        for (row, kind) in rows.iter().zip(offered) {
             assert_eq!(row["id"], kind.id());
             assert_eq!(row["aliases"], json!(kind.aliases()));
             assert_eq!(
