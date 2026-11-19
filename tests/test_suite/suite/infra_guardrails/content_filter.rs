@@ -1422,4 +1422,19 @@ mod driver {
             Err(ConfigError::Rejected { .. })
         ));
     }
+
+    #[test]
+    fn the_driver_is_bounded_and_declares_that_it_reads_content() {
+        use litellm_domain::guardrails::driver_kind::DriverKind;
+        use litellm_domain::integrations::consent::DataCategory;
+        use litellm_infra_guardrails_core::config::LOCAL_MAX_INPUT_CHARS;
+
+        assert_eq!(
+            ContentFilterDriver::new().default_max_input_chars(),
+            Some(LOCAL_MAX_INPUT_CHARS),
+            "an unbounded text is not scanned without a cap"
+        );
+        let kind = DriverKind::from_name("litellm_content_filter").unwrap();
+        assert_eq!(kind.data_categories(), &[DataCategory::Content]);
+    }
 }
