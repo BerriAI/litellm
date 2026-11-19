@@ -1,13 +1,18 @@
 //! Cost of one agent call (§8.23.7, `A2ACostCalculator`).
 
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 
 use crate::money::{Money, MoneyError, Quantity, UnitPrice};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentPrice {
+    #[serde(default)]
     pub cost_per_query: Option<UnitPrice>,
+    #[serde(default)]
     pub input_cost_per_token: Option<UnitPrice>,
+    #[serde(default)]
     pub output_cost_per_token: Option<UnitPrice>,
 }
 

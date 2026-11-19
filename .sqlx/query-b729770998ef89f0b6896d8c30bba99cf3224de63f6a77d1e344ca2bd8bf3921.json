@@ -1,0 +1,156 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.id, a.owner_org, a.name, a.card, a.card_version, a.backend_kind,\n                      a.backend_url, a.credential_id, a.static_headers, a.passthrough_headers,\n                      a.kill_switch, a.enabled, a.execution_mode, a.price, a.require_trace_id,\n                      a.guardrails, a.limit_policy, a.visibility, a.identity_managed,\n                      a.created_by_user_id,\n                      (extract(epoch from a.created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from a.updated_at) * 1000000)::bigint AS \"updated_us!\",\n                      a.version\n                 FROM agents a\n                WHERE a.deleted_at IS NULL\n                  AND (a.owner_org = $1\n                       OR (a.owner_org IS NULL\n                           AND (EXISTS (SELECT 1 FROM grants g\n                                         WHERE g.agent_id = a.id\n                                           AND (g.org_id = $1 OR g.team_id = $2 OR g.project_id = $3))\n                                OR EXISTS (SELECT 1 FROM grants g\n                                             JOIN access_group_members m\n                                               ON m.access_group_id = g.access_group_id\n                                            WHERE m.agent_id = a.id\n                                              AND (g.org_id = $1 OR g.team_id = $2\n                                                   OR g.project_id = $3)))))\n                ORDER BY a.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "card",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 4,
+        "name": "card_version",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "backend_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "backend_url",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "credential_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 8,
+        "name": "static_headers",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 9,
+        "name": "passthrough_headers",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 10,
+        "name": "kill_switch",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 11,
+        "name": "enabled",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 12,
+        "name": "execution_mode",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 13,
+        "name": "price",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 14,
+        "name": "require_trace_id",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 15,
+        "name": "guardrails",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 16,
+        "name": "limit_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 17,
+        "name": "visibility",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 18,
+        "name": "identity_managed",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 19,
+        "name": "created_by_user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 20,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 21,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 22,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "b729770998ef89f0b6896d8c30bba99cf3224de63f6a77d1e344ca2bd8bf3921"
+}

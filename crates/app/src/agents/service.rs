@@ -1,0 +1,860 @@
+//! The agent registry's use cases (design §8.23.7): create, read, update and delete with the
+//! authorization built from the stored rows, grants, the kill switch, `make-public`, discovery,
+//! and the data-plane listing with health check and semantic search.
+//!
+//! A row the caller cannot read is `NotFound`, exactly like one that does not exist, so an id
+//! never tells another tenant that it exists. A caller that can read a row but may not write it
+//! gets `Forbidden`.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use litellm_domain::authz::{
+    Action, AdminResource, Caller, Decision, RoleScope, Target, authorize,
+};
+use litellm_domain::billing::UsageOrigin;
+use litellm_domain::ids::{AgentId, CredentialId, EventId, GrantId, OrgId, UserId};
+use litellm_domain::platform::agent::kill_switch::KillSwitchConfig;
+use litellm_domain::platform::agent::record::{
+    Agent, AgentSpec, CARD_MAX_BYTES, Publicity, SpecInvalid, parse_http_url, search_text,
+};
+use litellm_domain::platform::similarity::top_k;
+use litellm_ports::clock::IdGen;
+use litellm_ports::config::Grantee;
+use litellm_ports::platform::{
+    AgentGrant, AgentOutbound, AgentRepo, AgentRepoError, AgentScope, NetworkScope, OutboundCall,
+    SearchModelSource,
+};
+use litellm_ports::tenancy::{Actor, AuditEntry};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use super::kill_switch::{AgentCredentials, Fired, KILL_SWITCH_TIMEOUT, fire};
+use crate::admin::tenancy::audit_entry;
+use crate::admission::AdmissionFailure;
+use crate::auth::Principal;
+use crate::config::SnapshotHandle;
+use crate::router::smart::Embedder;
+use crate::subcall::{SubCallError, SubCallParent};
+
+/// What a read of an agent shows in place of a header value that is a secret.
+pub const MASK: &str = "********";
+pub const SEARCH_TOP_K_DEFAULT: usize = 5;
+pub const SEARCH_TOP_K_MAX: usize = 100;
+const EMBED_BATCH: usize = 64;
+const VECTOR_CACHE_CAPACITY: u64 = 10_000;
+const CARD_PATHS: [&str; 3] = [
+    "/.well-known/agent-card.json",
+    "/.well-known/agent.json",
+    "/agent.json",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AgentError {
+    #[error("not found")]
+    NotFound,
+    #[error("not permitted")]
+    Forbidden,
+    #[error("{0}")]
+    Invalid(SpecInvalid),
+    #[error("an address in a private network needs the platform administrator")]
+    PrivateNetworkNeedsPlatformAdmin,
+    #[error("a credential is not available to this agent")]
+    CredentialUnavailable,
+    #[error("a referenced row does not exist")]
+    DanglingReference,
+    #[error("an agent of this owner already uses the name")]
+    Duplicate,
+    #[error("the agent changed since it was read")]
+    VersionConflict,
+    #[error("only a global agent can be made public")]
+    NotGlobal,
+    #[error("semantic search needs an embedding model for the organization")]
+    SearchNotConfigured,
+    #[error("semantic search is unavailable")]
+    SearchUnavailable,
+    #[error("the query could not be embedded within the caller's limits")]
+    Budget(AdmissionFailure),
+    #[error("no agent card could be fetched")]
+    DiscoverFailed,
+    #[error("the service is unavailable")]
+    Unavailable,
+}
+
+impl From<AgentRepoError> for AgentError {
+    fn from(error: AgentRepoError) -> AgentError {
+        match error {
+            AgentRepoError::NotFound => AgentError::NotFound,
+            AgentRepoError::DuplicateName => AgentError::Duplicate,
+            AgentRepoError::VersionConflict => AgentError::VersionConflict,
+            AgentRepoError::DanglingReference => AgentError::DanglingReference,
+            AgentRepoError::Db(detail) => {
+                tracing::error!(event = "agent_store_failed", %detail);
+                AgentError::Unavailable
+            }
+        }
+    }
+}
+
+/// How long each outbound or embedding step may take.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentTimeouts {
+    pub kill_switch: Duration,
+    pub health_check: Duration,
+    pub health_gather: Duration,
+    pub discover: Duration,
+    pub embed: Duration,
+}
+
+impl Default for AgentTimeouts {
+    fn default() -> AgentTimeouts {
+        AgentTimeouts {
+            kill_switch: KILL_SWITCH_TIMEOUT,
+            health_check: Duration::from_secs(5),
+            health_gather: Duration::from_secs(30),
+            discover: Duration::from_secs(10),
+            embed: Duration::from_secs(60),
+        }
+    }
+}
+
+/// What an update does with a credential reference that a read never shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialEdit {
+    Keep,
+    Clear,
+    Set(CredentialId),
+}
+
+impl CredentialEdit {
+    fn apply(self, stored: Option<CredentialId>) -> Option<CredentialId> {
+        match self {
+            CredentialEdit::Keep => stored,
+            CredentialEdit::Clear => None,
+            CredentialEdit::Set(id) => Some(id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CredentialEdits {
+    pub backend: CredentialEdit,
+    pub kill_switch: CredentialEdit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscoveryMode {
+    WellKnownFallback,
+    LanggraphPlatform { assistant_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoverRequest {
+    pub org: Option<OrgId>,
+    pub url: String,
+    pub mode: DiscoveryMode,
+    pub allow_private_network: bool,
+}
+
+/// The data-plane listing: the agents the caller can see, optionally only the healthy ones and
+/// optionally ranked by a natural-language query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListQuery {
+    pub health_check: bool,
+    pub search: Option<SearchQuery>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchQuery {
+    pub text: String,
+    pub top_k: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub agent: Agent,
+    pub score: Option<f32>,
+}
+
+struct Embedded {
+    version: u64,
+    model: String,
+    vector: Arc<[f32]>,
+}
+
+/// The collaborators of the service.
+pub struct AgentDeps<R, O, C, E, M, G> {
+    pub repo: R,
+    pub outbound: O,
+    pub credentials: C,
+    pub embedder: E,
+    pub models: M,
+    pub ids: G,
+}
+
+pub struct AgentService<R, O, C, E, M, G> {
+    repo: R,
+    outbound: O,
+    credentials: C,
+    embedder: E,
+    models: M,
+    ids: G,
+    snapshot: SnapshotHandle,
+    timeouts: AgentTimeouts,
+    vectors: moka::sync::Cache<AgentId, Arc<Embedded>>,
+}
+
+fn target_of(owner: Option<OrgId>) -> Target {
+    Target {
+        org: owner,
+        ..Target::default()
+    }
+}
+
+fn allowed(actor: &Actor, action: Action, owner: Option<OrgId>) -> bool {
+    matches!(
+        authorize(&actor.subject, &action, &target_of(owner)),
+        Decision::Allow
+    )
+}
+
+fn is_platform_admin(actor: &Actor) -> bool {
+    allowed(actor, Action::Write(AdminResource::Agents), None)
+}
+
+fn acting_user(actor: &Actor) -> Option<UserId> {
+    match actor.subject.caller {
+        Caller::Session { user }
+        | Caller::Key {
+            owner_user: Some(user),
+            ..
+        }
+        | Caller::External {
+            user: Some(user), ..
+        } => Some(user),
+        Caller::Key {
+            owner_user: None, ..
+        }
+        | Caller::External { user: None, .. }
+        | Caller::MasterKey => None,
+    }
+}
+
+fn actor_orgs(actor: &Actor) -> Vec<OrgId> {
+    actor
+        .subject
+        .grants
+        .iter()
+        .filter_map(|grant| match grant.scope {
+            RoleScope::Org(org) => Some(org),
+            RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
+        })
+        .collect()
+}
+
+fn restore_masked(
+    incoming: &BTreeMap<String, String>,
+    stored: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, String>, AgentError> {
+    incoming
+        .iter()
+        .map(|(name, value)| {
+            if value != MASK {
+                return Ok((name.clone(), value.clone()));
+            }
+            stored
+                .and_then(|headers| headers.get(name))
+                .map(|kept| (name.clone(), kept.clone()))
+                .ok_or(AgentError::Invalid(SpecInvalid::HeaderValue))
+        })
+        .collect()
+}
+
+fn merged(
+    existing: &AgentSpec,
+    incoming: AgentSpec,
+    edits: CredentialEdits,
+) -> Result<AgentSpec, AgentError> {
+    let static_headers = restore_masked(&incoming.static_headers, Some(&existing.static_headers))?;
+    let kill_switch = match incoming.kill_switch {
+        None => None,
+        Some(config) => {
+            let stored = existing.kill_switch.as_ref();
+            let headers = restore_masked(&config.headers, stored.map(|stored| &stored.headers))?;
+            Some(KillSwitchConfig {
+                headers,
+                credential_id: edits
+                    .kill_switch
+                    .apply(stored.and_then(|stored| stored.credential_id)),
+                ..config
+            })
+        }
+    };
+    Ok(AgentSpec {
+        owner_org: existing.owner_org,
+        credential_id: edits.backend.apply(existing.credential_id),
+        static_headers,
+        kill_switch,
+        ..incoming
+    })
+}
+
+fn network_of(owner: Option<OrgId>) -> NetworkScope {
+    match owner {
+        Some(_) => NetworkScope::PublicOnly,
+        None => NetworkScope::PrivateAllowed,
+    }
+}
+
+fn card_url(card: &Value) -> Option<String> {
+    let first_interface = card
+        .get("supportedInterfaces")
+        .and_then(Value::as_array)
+        .and_then(|interfaces| interfaces.first())
+        .and_then(|interface| interface.get("url"));
+    card.get("url")
+        .or(first_interface)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+impl<R, O, C, E, M, G> AgentService<R, O, C, E, M, G>
+where
+    R: AgentRepo,
+    O: AgentOutbound,
+    C: AgentCredentials,
+    E: Embedder,
+    M: SearchModelSource,
+    G: IdGen,
+{
+    pub fn new(
+        deps: AgentDeps<R, O, C, E, M, G>,
+        snapshot: SnapshotHandle,
+        timeouts: AgentTimeouts,
+    ) -> AgentService<R, O, C, E, M, G> {
+        AgentService {
+            repo: deps.repo,
+            outbound: deps.outbound,
+            credentials: deps.credentials,
+            embedder: deps.embedder,
+            models: deps.models,
+            ids: deps.ids,
+            snapshot,
+            timeouts,
+            vectors: moka::sync::Cache::new(VECTOR_CACHE_CAPACITY),
+        }
+    }
+
+    fn audit(&self, actor: &Actor) -> AuditEntry {
+        audit_entry(actor, EventId::new(self.ids.ulid()))
+    }
+
+    /// Whether `actor` can read `agent`: a platform reader any agent, an organization's reader its
+    /// own private agents and the global ones granted to the organization.
+    async fn can_read(&self, actor: &Actor, agent: &Agent) -> Result<bool, AgentError> {
+        let read = Action::Read(AdminResource::Agents);
+        if allowed(actor, read, agent.spec.owner_org) {
+            return Ok(true);
+        }
+        if agent.spec.owner_org.is_some() {
+            return Ok(false);
+        }
+        for org in actor_orgs(actor) {
+            if !allowed(actor, read, Some(org)) {
+                continue;
+            }
+            let scope = AgentScope {
+                org,
+                team: None,
+                project: None,
+            };
+            if self
+                .repo
+                .list_visible(scope)
+                .await?
+                .iter()
+                .any(|visible| visible.id == agent.id)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn load(&self, actor: &Actor, id: AgentId) -> Result<Agent, AgentError> {
+        let agent = self.repo.get(id).await?.ok_or(AgentError::NotFound)?;
+        if self.can_read(actor, &agent).await? {
+            Ok(agent)
+        } else {
+            Err(AgentError::NotFound)
+        }
+    }
+
+    async fn load_for_write(&self, actor: &Actor, id: AgentId) -> Result<Agent, AgentError> {
+        let agent = self.load(actor, id).await?;
+        if allowed(
+            actor,
+            Action::Write(AdminResource::Agents),
+            agent.spec.owner_org,
+        ) {
+            Ok(agent)
+        } else {
+            Err(AgentError::Forbidden)
+        }
+    }
+
+    async fn check_spec(&self, actor: &Actor, spec: &AgentSpec) -> Result<(), AgentError> {
+        spec.validate().map_err(AgentError::Invalid)?;
+        if spec.names_internal_host() && !is_platform_admin(actor) {
+            return Err(AgentError::PrivateNetworkNeedsPlatformAdmin);
+        }
+        let credentials = spec
+            .credential_id
+            .into_iter()
+            .chain(spec.kill_switch.iter().filter_map(|ks| ks.credential_id));
+        for id in credentials {
+            let owner = self
+                .credentials
+                .owner(id)
+                .await
+                .map_err(|_| AgentError::Unavailable)?;
+            let usable =
+                owner.is_some_and(|owner| owner.user.is_none() && owner.org == spec.owner_org);
+            if !usable {
+                return Err(AgentError::CredentialUnavailable);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn create(&self, actor: &Actor, spec: AgentSpec) -> Result<Agent, AgentError> {
+        if !allowed(actor, Action::Write(AdminResource::Agents), spec.owner_org) {
+            return Err(AgentError::Forbidden);
+        }
+        self.check_spec(actor, &spec).await?;
+        let id = AgentId::new(self.ids.ulid());
+        Ok(self
+            .repo
+            .create(&self.audit(actor), id, &spec, acting_user(actor))
+            .await?)
+    }
+
+    pub async fn get(&self, actor: &Actor, id: AgentId) -> Result<Agent, AgentError> {
+        self.load(actor, id).await
+    }
+
+    pub async fn list(&self, actor: &Actor) -> Result<Vec<Agent>, AgentError> {
+        if allowed(actor, Action::Read(AdminResource::Agents), None) {
+            return Ok(self.repo.list_all().await?);
+        }
+        let mut found: BTreeMap<AgentId, Agent> = BTreeMap::new();
+        for org in actor_orgs(actor) {
+            if !allowed(actor, Action::Read(AdminResource::Agents), Some(org)) {
+                continue;
+            }
+            let scope = AgentScope {
+                org,
+                team: None,
+                project: None,
+            };
+            for agent in self.repo.list_visible(scope).await? {
+                found.insert(agent.id, agent);
+            }
+        }
+        Ok(found.into_values().collect())
+    }
+
+    pub async fn update(
+        &self,
+        actor: &Actor,
+        id: AgentId,
+        expected_version: u64,
+        spec: AgentSpec,
+        edits: CredentialEdits,
+    ) -> Result<u64, AgentError> {
+        let existing = self.load_for_write(actor, id).await?;
+        let spec = merged(&existing.spec, spec, edits)?;
+        self.check_spec(actor, &spec).await?;
+        Ok(self
+            .repo
+            .update(&self.audit(actor), id, expected_version, &spec)
+            .await?)
+    }
+
+    pub async fn delete(&self, actor: &Actor, id: AgentId) -> Result<(), AgentError> {
+        self.load_for_write(actor, id).await?;
+        self.vectors.invalidate(&id);
+        Ok(self.repo.delete(&self.audit(actor), id).await?)
+    }
+
+    pub async fn make_public(
+        &self,
+        actor: &Actor,
+        id: AgentId,
+        expected_version: u64,
+    ) -> Result<u64, AgentError> {
+        let agent = self.load(actor, id).await?;
+        if agent.spec.owner_org.is_some() {
+            return Err(AgentError::NotGlobal);
+        }
+        if !allowed(actor, Action::MakePublic(AdminResource::Agents), None) {
+            return Err(AgentError::Forbidden);
+        }
+        Ok(self
+            .repo
+            .make_public(&self.audit(actor), id, expected_version)
+            .await?)
+    }
+
+    /// The global agents that were made public.
+    pub async fn public_listing(&self) -> Result<Vec<Agent>, AgentError> {
+        Ok(self
+            .repo
+            .list_all()
+            .await?
+            .into_iter()
+            .filter(|agent| agent.spec.owner_org.is_none() && agent.visibility == Publicity::Public)
+            .collect())
+    }
+
+    /// Calls the agent's kill switch webhook once and records the result. With
+    /// `disable_on_fire` the agent is disabled in the same transaction as the record, whatever
+    /// the webhook answered: the administrator asked for it to stop. An agent without a kill
+    /// switch is `None`: nothing was fired and nothing is recorded.
+    pub async fn fire_kill_switch(
+        &self,
+        actor: &Actor,
+        id: AgentId,
+    ) -> Result<Option<Fired>, AgentError> {
+        let agent = self.load_for_write(actor, id).await?;
+        let Some(config) = &agent.spec.kill_switch else {
+            return Ok(None);
+        };
+        let fired = fire(
+            &self.outbound,
+            &self.credentials,
+            config,
+            network_of(agent.spec.owner_org),
+            self.timeouts.kill_switch,
+        )
+        .await;
+        let details = json!({
+            "url": fired.url,
+            "method": fired.method,
+            "status": fired.status,
+            "response_body": fired.response_body,
+            "error": fired.error,
+            "outcome": fired.outcome.status(),
+            "disable_on_fire": config.disable_on_fire,
+        });
+        self.repo
+            .record_kill_switch(&self.audit(actor), id, &details, config.disable_on_fire)
+            .await?;
+        Ok(Some(fired))
+    }
+
+    pub async fn discover(
+        &self,
+        actor: &Actor,
+        request: DiscoverRequest,
+    ) -> Result<Value, AgentError> {
+        if !allowed(actor, Action::Write(AdminResource::Agents), request.org) {
+            return Err(AgentError::Forbidden);
+        }
+        let base =
+            parse_http_url(&request.url).ok_or(AgentError::Invalid(SpecInvalid::BackendUrl))?;
+        let platform = is_platform_admin(actor);
+        let internal = litellm_domain::net::is_internal_host_literal(&base);
+        if (internal || request.allow_private_network) && !platform {
+            return Err(AgentError::PrivateNetworkNeedsPlatformAdmin);
+        }
+        let network = if request.allow_private_network {
+            NetworkScope::PrivateAllowed
+        } else {
+            NetworkScope::PublicOnly
+        };
+        let query = match &request.mode {
+            DiscoveryMode::WellKnownFallback => None,
+            DiscoveryMode::LanggraphPlatform { assistant_id } if !assistant_id.is_empty() => {
+                Some(assistant_id.as_str())
+            }
+            DiscoveryMode::LanggraphPlatform { .. } => {
+                return Err(AgentError::Invalid(SpecInvalid::BackendUrl));
+            }
+        };
+        for path in CARD_PATHS {
+            if let Some(card) = self.fetch_card(&base, path, query, network).await {
+                return Ok(card);
+            }
+        }
+        Err(AgentError::DiscoverFailed)
+    }
+
+    async fn fetch_card(
+        &self,
+        base: &url::Url,
+        path: &str,
+        assistant_id: Option<&str>,
+        network: NetworkScope,
+    ) -> Option<Value> {
+        let mut url = base.clone();
+        let joined = format!("{}{path}", url.path().trim_end_matches('/'));
+        url.set_path(&joined);
+        url.set_query(None);
+        if let Some(assistant_id) = assistant_id {
+            url.query_pairs_mut()
+                .append_pair("assistant_id", assistant_id);
+        }
+        let call = OutboundCall {
+            method: http::Method::GET,
+            url,
+            headers: Vec::new(),
+            body: None,
+            timeout: self.timeouts.discover,
+            max_body_bytes: CARD_MAX_BYTES + 1,
+            network,
+        };
+        let reply = self.outbound.send(&call).await.ok()?;
+        if reply.status >= 400 || reply.body.len() > CARD_MAX_BYTES {
+            return None;
+        }
+        serde_json::from_slice::<Value>(&reply.body)
+            .ok()
+            .filter(Value::is_object)
+    }
+
+    pub async fn grant(
+        &self,
+        actor: &Actor,
+        agent: AgentId,
+        grantee: Grantee,
+    ) -> Result<GrantId, AgentError> {
+        self.load_for_write(actor, agent).await?;
+        let created_by = acting_user(actor).ok_or(AgentError::Forbidden)?;
+        let id = GrantId::new(self.ids.ulid());
+        self.repo
+            .grant(&self.audit(actor), id, agent, grantee, created_by)
+            .await?;
+        Ok(id)
+    }
+
+    pub async fn revoke_grant(
+        &self,
+        actor: &Actor,
+        agent: AgentId,
+        grant: GrantId,
+    ) -> Result<(), AgentError> {
+        self.load_for_write(actor, agent).await?;
+        Ok(self
+            .repo
+            .revoke_grant(&self.audit(actor), agent, grant)
+            .await?)
+    }
+
+    pub async fn grants(
+        &self,
+        actor: &Actor,
+        agent: AgentId,
+    ) -> Result<Vec<AgentGrant>, AgentError> {
+        self.load(actor, agent).await?;
+        Ok(self.repo.grants(agent).await?)
+    }
+
+    /// The enabled agents `caller` can see. A health check keeps those whose card address
+    /// answers below 500 and those that have none; a search ranks what is left.
+    pub async fn listing(
+        &self,
+        caller: &Arc<Principal>,
+        query: ListQuery,
+    ) -> Result<Vec<Listed>, AgentError> {
+        let scope = AgentScope {
+            org: caller.org,
+            team: Some(caller.team),
+            project: caller.project,
+        };
+        let visible: Vec<Agent> = self
+            .repo
+            .list_visible(scope)
+            .await?
+            .into_iter()
+            .filter(|agent| agent.spec.enabled)
+            .collect();
+        let healthy = if query.health_check {
+            self.healthy(visible).await
+        } else {
+            visible
+        };
+        match query.search {
+            None => Ok(healthy
+                .into_iter()
+                .map(|agent| Listed { agent, score: None })
+                .collect()),
+            Some(search) => self.rank(caller, healthy, &search).await,
+        }
+    }
+
+    async fn healthy(&self, agents: Vec<Agent>) -> Vec<Agent> {
+        let checks = agents.iter().map(|agent| async move {
+            let Some(url) = card_url(&agent.spec.card).and_then(|url| parse_http_url(&url)) else {
+                return true;
+            };
+            let call = OutboundCall {
+                method: http::Method::GET,
+                url,
+                headers: Vec::new(),
+                body: None,
+                timeout: self.timeouts.health_check,
+                max_body_bytes: 0,
+                network: network_of(agent.spec.owner_org),
+            };
+            self.outbound
+                .send(&call)
+                .await
+                .is_ok_and(|reply| reply.status < 500)
+        });
+        let results = tokio::time::timeout(
+            self.timeouts.health_gather,
+            futures_util::future::join_all(checks),
+        )
+        .await;
+        let Ok(results) = results else {
+            tracing::warn!(event = "agent_health_check_timed_out");
+            return agents
+                .into_iter()
+                .filter(|agent| card_url(&agent.spec.card).is_none())
+                .collect();
+        };
+        agents
+            .into_iter()
+            .zip(results)
+            .filter_map(|(agent, healthy)| healthy.then_some(agent))
+            .collect()
+    }
+
+    async fn rank(
+        &self,
+        caller: &Arc<Principal>,
+        agents: Vec<Agent>,
+        search: &SearchQuery,
+    ) -> Result<Vec<Listed>, AgentError> {
+        let model = self
+            .models
+            .embedding_model(caller.org)
+            .await
+            .map_err(|error| {
+                tracing::error!(event = "agent_search_model_unreadable", %error);
+                AgentError::Unavailable
+            })?
+            .ok_or(AgentError::SearchNotConfigured)?;
+        self.embed_missing(&agents, &model).await;
+        let parent = SubCallParent {
+            principal: Arc::clone(caller),
+            request_id: None,
+            origin: UsageOrigin::User,
+            cancel: CancellationToken::new(),
+            deadline: Instant::now() + self.timeouts.embed,
+        };
+        let reply = self
+            .embedder
+            .embed(
+                &parent,
+                &model,
+                vec![search.text.clone()],
+                self.timeouts.embed,
+            )
+            .await
+            .map_err(|error| match error {
+                SubCallError::BudgetDenied(failure) => AgentError::Budget(failure),
+                _ => AgentError::SearchUnavailable,
+            })?;
+        let query = reply
+            .vectors
+            .into_iter()
+            .next()
+            .ok_or(AgentError::SearchUnavailable)?;
+        let items: Vec<(AgentId, Arc<[f32]>)> = agents
+            .iter()
+            .filter_map(|agent| {
+                let entry = self.vectors.get(&agent.id)?;
+                (entry.version == agent.version && entry.model == model)
+                    .then(|| (agent.id, Arc::clone(&entry.vector)))
+            })
+            .collect();
+        let k = search.top_k.clamp(1, SEARCH_TOP_K_MAX);
+        let mut by_id: BTreeMap<AgentId, Agent> =
+            agents.into_iter().map(|agent| (agent.id, agent)).collect();
+        Ok(top_k(&query, &items, k)
+            .into_iter()
+            .filter_map(|(id, score)| {
+                by_id.remove(&id).map(|agent| Listed {
+                    agent,
+                    score: Some(score),
+                })
+            })
+            .collect())
+    }
+
+    /// Embeds the agents that have no current vector for `model`, as the system team of their
+    /// owner (the platform's for a global agent). One that cannot be embedded stays out of the
+    /// ranking and is tried again by the next search.
+    async fn embed_missing(&self, agents: &[Agent], model: &str) {
+        let missing: Vec<&Agent> = agents
+            .iter()
+            .filter(|agent| {
+                self.vectors
+                    .get(&agent.id)
+                    .is_none_or(|entry| entry.version != agent.version || entry.model != model)
+            })
+            .collect();
+        let owners: std::collections::BTreeSet<Option<OrgId>> =
+            missing.iter().map(|agent| agent.spec.owner_org).collect();
+        for owner in owners {
+            let of_owner: Vec<&Agent> = missing
+                .iter()
+                .copied()
+                .filter(|agent| agent.spec.owner_org == owner)
+                .collect();
+            let snapshot = self.snapshot.load();
+            let parent = match SubCallParent::system(
+                &snapshot,
+                owner,
+                UsageOrigin::System,
+                CancellationToken::new(),
+                Instant::now() + self.timeouts.embed * 4,
+            ) {
+                Ok(parent) => parent,
+                Err(error) => {
+                    tracing::warn!(event = "agent_embedding_unavailable", %error);
+                    continue;
+                }
+            };
+            for batch in of_owner.chunks(EMBED_BATCH) {
+                let texts = batch
+                    .iter()
+                    .map(|agent| search_text(&agent.spec.name, &agent.spec.card))
+                    .collect();
+                let reply = self
+                    .embedder
+                    .embed(&parent, model, texts, self.timeouts.embed)
+                    .await;
+                match reply {
+                    Ok(reply) if reply.vectors.len() == batch.len() => {
+                        for (agent, vector) in batch.iter().zip(reply.vectors) {
+                            self.vectors.insert(
+                                agent.id,
+                                Arc::new(Embedded {
+                                    version: agent.version,
+                                    model: model.to_owned(),
+                                    vector: vector.into(),
+                                }),
+                            );
+                        }
+                    }
+                    Ok(_) => tracing::warn!(event = "agent_embedding_mismatch"),
+                    Err(error) => tracing::warn!(event = "agent_embedding_failed", %error),
+                }
+            }
+        }
+    }
+}

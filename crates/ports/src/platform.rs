@@ -1,0 +1,187 @@
+//! Platform resource persistence and the outbound seam of the agent registry (design §8.23.7).
+
+use std::future::Future;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use litellm_domain::ids::{AgentId, GrantId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::platform::agent::record::{Agent, AgentSpec};
+use litellm_util::secret::SecretValue;
+use url::Url;
+
+use crate::config::Grantee;
+use crate::tenancy::AuditEntry;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AgentRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("an agent of this owner already uses the name")]
+    DuplicateName,
+    #[error("the agent changed since it was read")]
+    VersionConflict,
+    #[error("a referenced row does not exist")]
+    DanglingReference,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Who a caller is for the purpose of seeing agents: its organization and, when the caller has
+/// them, its team and project (grants to any of the three make a global agent visible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentScope {
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+    pub project: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentGrant {
+    pub id: GrantId,
+    pub grantee: Grantee,
+}
+
+/// Agent registry persistence. Each write is one transaction that writes the row, bumps the
+/// configuration revision of its scope and records the audit entry with its outbox event.
+pub trait AgentRepo: Send + Sync {
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: AgentId,
+        spec: &AgentSpec,
+        created_by: Option<UserId>,
+    ) -> impl Future<Output = Result<Agent, AgentRepoError>> + Send;
+
+    /// A live agent; a deleted one is `None`.
+    fn get(
+        &self,
+        id: AgentId,
+    ) -> impl Future<Output = Result<Option<Agent>, AgentRepoError>> + Send;
+
+    fn list_all(&self) -> impl Future<Output = Result<Vec<Agent>, AgentRepoError>> + Send;
+
+    /// The live agents owned by `scope.org`, and the global ones granted to its organization,
+    /// team or project, directly or through an access group.
+    fn list_visible(
+        &self,
+        scope: AgentScope,
+    ) -> impl Future<Output = Result<Vec<Agent>, AgentRepoError>> + Send;
+
+    /// Replaces the spec of `id` at `expected_version` and returns the new version. The owner of
+    /// an agent never changes.
+    fn update(
+        &self,
+        audit: &AuditEntry,
+        id: AgentId,
+        expected_version: u64,
+        spec: &AgentSpec,
+    ) -> impl Future<Output = Result<u64, AgentRepoError>> + Send;
+
+    /// Publishes a global agent: its visibility becomes `public`.
+    fn make_public(
+        &self,
+        audit: &AuditEntry,
+        id: AgentId,
+        expected_version: u64,
+    ) -> impl Future<Output = Result<u64, AgentRepoError>> + Send;
+
+    /// Soft-deletes `id`; its grants and access group memberships are removed with it.
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: AgentId,
+    ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
+
+    /// Records a fired kill switch in the audit log and, when `disable` is set, sets
+    /// `enabled = false` in the same transaction.
+    fn record_kill_switch(
+        &self,
+        audit: &AuditEntry,
+        id: AgentId,
+        details: &serde_json::Value,
+        disable: bool,
+    ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
+
+    fn grant(
+        &self,
+        audit: &AuditEntry,
+        id: GrantId,
+        agent: AgentId,
+        grantee: Grantee,
+        created_by: UserId,
+    ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
+
+    fn revoke_grant(
+        &self,
+        audit: &AuditEntry,
+        agent: AgentId,
+        id: GrantId,
+    ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
+
+    fn grants(
+        &self,
+        agent: AgentId,
+    ) -> impl Future<Output = Result<Vec<AgentGrant>, AgentRepoError>> + Send;
+}
+
+/// Which addresses an outbound call may reach: public ones only, or also the private networks
+/// the deployment lists for platform-administered targets. Link-local and cloud metadata
+/// addresses are never reachable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkScope {
+    PublicOnly,
+    PrivateAllowed,
+}
+
+/// One request to a tenant-supplied address. It has no `Debug`: the url may carry a query
+/// secret and the headers carry credentials.
+pub struct OutboundCall {
+    pub method: http::Method,
+    pub url: Url,
+    pub headers: Vec<(String, SecretValue)>,
+    pub body: Option<Bytes>,
+    pub timeout: Duration,
+    pub max_body_bytes: usize,
+    pub network: NetworkScope,
+}
+
+/// The status and the first `max_body_bytes` of the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundReply {
+    pub status: u16,
+    pub body: Bytes,
+}
+
+/// Why no reply came. No variant carries an address or a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OutboundFailure {
+    #[error("the destination is refused by the outbound policy")]
+    Refused,
+    #[error("the destination could not be reached")]
+    Unreachable,
+    #[error("the destination did not answer in time")]
+    Timeout,
+}
+
+/// The outbound seam of the agent registry (kill switch, health check, discovery): every
+/// connection passes the URL policy, redirects are answers and never followed.
+pub trait AgentOutbound: Send + Sync {
+    fn send<'a>(
+        &'a self,
+        call: &'a OutboundCall,
+    ) -> BoxFuture<'a, Result<OutboundReply, OutboundFailure>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("database error: {0}")]
+pub struct SearchModelError(pub String);
+
+/// The embedding model an organization's skill and agent semantic search uses
+/// (`organizations.skill_search_embedding_model`); `None` while it is not configured.
+pub trait SearchModelSource: Send + Sync {
+    fn embedding_model(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<Option<String>, SearchModelError>> + Send;
+}

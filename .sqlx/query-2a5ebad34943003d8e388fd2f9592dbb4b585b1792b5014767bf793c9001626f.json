@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT coalesce(string_agg(details::text || actor_id || action || target_id, ' '), '') AS \"t!\" FROM audit_log",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "t!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2a5ebad34943003d8e388fd2f9592dbb4b585b1792b5014767bf793c9001626f"
+}

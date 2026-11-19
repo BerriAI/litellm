@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO agent_identities (agent_id, provider, issuer, tenant_id, client_id)\n             VALUES ($1, 'entra', 'issuer', 'tenant', 'client')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "229dc2fa14da739fb7ce4205c0cdca2ff70fa6a4e974dfeb543301bc294f631f"
+}

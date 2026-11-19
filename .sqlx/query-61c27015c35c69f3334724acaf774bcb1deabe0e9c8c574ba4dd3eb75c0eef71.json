@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind, backend_url)\n             VALUES ($1, $2, 'private', '{}', '1.0', 'a2a', 'https://agent.example.com/')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "61c27015c35c69f3334724acaf774bcb1deabe0e9c8c574ba4dd3eb75c0eef71"
+}

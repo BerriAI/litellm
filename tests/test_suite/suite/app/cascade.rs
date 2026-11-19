@@ -1695,3 +1695,86 @@ async fn disabling_a_user_purges_their_mcp_state_in_every_organization_and_only_
     })
     .await;
 }
+
+/// An organization's private agents are retired with it: unreachable, ungranted and out of every
+/// access group, and their identities stop authenticating.
+#[tokio::test]
+async fn delete_org_retires_the_organizations_private_agents() {
+    bounded(async {
+        let h = harness("cascade_org_agents").await;
+        let org = h.org("acme").await;
+        let user = h.user("ops@example.test", None).await;
+        let agent = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind, backend_url)
+             VALUES ($1, $2, 'private', '{}', '1.0', 'a2a', 'https://agent.example.com/')",
+            to_uuid(agent),
+            to_uuid(org.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO agent_identities (agent_id, provider, issuer, tenant_id, client_id)
+             VALUES ($1, 'entra', 'issuer', 'tenant', 'client')",
+            to_uuid(agent)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let group = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO access_groups (id, owner_org, name) VALUES ($1, $2, 'group')",
+            to_uuid(group),
+            to_uuid(org.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO access_group_members (id, access_group_id, agent_id) VALUES ($1, $2, $3)",
+            to_uuid(Ulid::new()),
+            to_uuid(group),
+            to_uuid(agent)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO grants (id, agent_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+            to_uuid(Ulid::new()),
+            to_uuid(agent),
+            to_uuid(org.ulid()),
+            to_uuid(user.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+        h.tenancy.delete_org(&h.root, org).await.unwrap();
+
+        let row = sqlx::query!(
+            r#"SELECT deleted_at IS NOT NULL AS "deleted!", enabled FROM agents WHERE id = $1"#,
+            to_uuid(agent)
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert!(row.deleted && !row.enabled);
+        let counts = sqlx::query!(
+            r#"SELECT (SELECT count(*) FROM grants WHERE agent_id = $1) AS "grants!",
+                      (SELECT count(*) FROM access_group_members WHERE agent_id = $1) AS "members!",
+                      (SELECT count(*) FROM retired_agents WHERE original_agent_id = $1) AS "retired!",
+                      (SELECT count(*) FROM agent_identities WHERE agent_id = $1 AND active) AS "active!""#,
+            to_uuid(agent)
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (counts.grants, counts.members, counts.retired, counts.active),
+            (0, 0, 1, 0)
+        );
+    })
+    .await;
+}
