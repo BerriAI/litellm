@@ -18,13 +18,19 @@ fn refused(config: &Value) -> Option<String> {
 fn every_kind_has_a_schema_that_refuses_unknown_fields() {
     let schemas = schemas();
     for kind in IntegrationKind::ALL {
-        let documented = match kind {
-            IntegrationKind::Internal => json!({"consumer": "probe"}),
-            _ => json!({"endpoint": "https://hooks.example.com/x"}),
+        let (documented, surprising) = match kind {
+            IntegrationKind::Internal => (
+                json!({"consumer": "probe"}),
+                json!({"consumer": "probe", "surprise": true}),
+            ),
+            _ => (
+                json!({"endpoint": "https://hooks.example.com/x"}),
+                json!({"surprise": true}),
+            ),
         };
         assert_eq!(schemas.check(kind, &documented), Ok(()), "{kind:?}");
         assert_eq!(
-            schemas.check(kind, &json!({"surprise": true})),
+            schemas.check(kind, &surprising),
             Err("surprise".to_owned()),
             "{kind:?}"
         );
