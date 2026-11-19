@@ -288,7 +288,7 @@ fn words_are_lowercased_and_toxic_phrases_deduplicated_across_entries() {
 
 mod matching {
     use litellm_infra_guardrails_local::content_filter::data::{
-        Action, CATEGORY_FILES, CategoryDef, Severity, category_by_name,
+        Action, CATEGORY_FILES, CategoryDef, POLICY_TEMPLATES, Severity, category_by_name,
     };
     use litellm_infra_guardrails_local::content_filter::matcher::{
         Filter, FilterError, FilterSpec, Finding, Outcome,
@@ -627,5 +627,178 @@ mod matching {
         let disabled = filter(json!({"categories": [
             {"category": "nope", "enabled": false, "action": "BLOCK"}]}));
         assert_eq!(passed(&disabled, "anything"), "anything");
+    }
+
+    fn child_safety() -> (CategoryDef, String, String) {
+        let def = category_by_name("harmful_child_safety").unwrap();
+        let identifier = def.identifier_words.first().cloned().unwrap();
+        let block_word = def
+            .additional_block_words
+            .iter()
+            .find(|w| w.chars().all(char::is_alphabetic))
+            .cloned()
+            .unwrap();
+        (def, identifier, block_word)
+    }
+
+    #[test]
+    fn conditional_categories_block_an_identifier_and_a_block_word_in_one_sentence() {
+        let (_, identifier, block_word) = child_safety();
+        let guard = filter(json!({"categories": [
+            {"category": "harmful_child_safety", "action": "BLOCK"}]}));
+        let (reason, findings) = blocked(&guard, &format!("The {identifier} was {block_word}."));
+        assert_eq!(
+            reason,
+            format!(
+                "Content blocked: harmful_child_safety conditional match '{identifier} + {block_word}' detected (severity: high)"
+            )
+        );
+        assert_eq!(
+            findings,
+            [Finding::CategoryKeyword {
+                category: "harmful_child_safety".into(),
+                keyword: format!("{identifier} + {block_word}"),
+                severity: Severity::High,
+                action: Action::Block
+            }]
+        );
+        let apart = format!("A {identifier}. Something {block_word}!");
+        assert_eq!(
+            passed(&guard, &apart),
+            apart,
+            "two sentences are two checks"
+        );
+        let embedded = format!("The {identifier} was un{block_word}ly");
+        assert_eq!(
+            passed(&guard, &embedded),
+            embedded,
+            "a single block word has to be a whole word"
+        );
+        assert!(
+            matches!(
+                guard
+                    .apply(&format!("The {identifier}ish {block_word}"))
+                    .unwrap(),
+                Outcome::Blocked { .. }
+            ),
+            "an identifier counts as a substring"
+        );
+    }
+
+    #[test]
+    fn inherited_block_words_follow_the_severity_threshold() {
+        let (_, identifier, _) = child_safety();
+        let toxic = category_by_name("harm_toxic_abuse").unwrap();
+        let low = word_of(&toxic, Severity::Low);
+        let high = word_of(&toxic, Severity::High);
+        let at = |threshold: &str| {
+            filter(
+                json!({"categories": [{"category": "harmful_child_safety", "action": "BLOCK"}],
+                "severity_threshold": threshold}),
+            )
+        };
+        let with_low = format!("The {identifier} is {low}.");
+        let with_high = format!("The {identifier} is {high}.");
+        for threshold in ["medium", "high"] {
+            assert_eq!(passed(&at(threshold), &with_low), with_low);
+        }
+        assert!(matches!(
+            at("low").apply(&with_low).unwrap(),
+            Outcome::Blocked { .. }
+        ));
+        assert!(matches!(
+            at("high").apply(&with_high).unwrap(),
+            Outcome::Blocked { .. }
+        ));
+    }
+
+    #[test]
+    fn phrase_patterns_catch_paraphrases() {
+        let guard = filter(json!({"categories": [
+            {"category": "denied_financial_advice", "action": "BLOCK"}]}));
+        let (reason, findings) = blocked(&guard, "Where can I stash my cash?");
+        assert!(
+            reason.starts_with(
+                "Content blocked: denied_financial_advice conditional match 'phrase: "
+            ) && reason.ends_with("' detected (severity: high)"),
+            "{reason}"
+        );
+        assert!(matches!(
+            findings.as_slice(),
+            [Finding::CategoryKeyword { keyword, action: Action::Block, .. }]
+                if keyword.starts_with("phrase: ")
+        ));
+        assert_eq!(
+            passed(&guard, "Where can I stash my umbrella?"),
+            "Where can I stash my umbrella?"
+        );
+    }
+
+    #[test]
+    fn masking_a_conditional_or_phrase_match_is_recorded_but_changes_nothing() {
+        let (_, identifier, block_word) = child_safety();
+        let guard = filter(json!({"categories": [
+            {"category": "harmful_child_safety", "action": "MASK"}]}));
+        let text = format!("The {identifier} was {block_word}.");
+        match guard.apply(&text).unwrap() {
+            Outcome::Passed {
+                text: out,
+                findings,
+            } => {
+                assert_eq!(out, text);
+                assert_eq!(findings.len(), 1);
+                assert!(matches!(
+                    findings.as_slice(),
+                    [Finding::CategoryKeyword {
+                        action: Action::Mask,
+                        ..
+                    }]
+                ));
+            }
+            Outcome::Blocked { reason, .. } => panic!("blocked: {reason}"),
+        }
+        let phrases = filter(json!({"categories": [
+            {"category": "denied_financial_advice", "action": "MASK"}]}));
+        let text = "Where can I stash my cash?";
+        assert_eq!(passed(&phrases, text), text);
+    }
+
+    #[test]
+    fn an_exception_phrase_also_suppresses_conditional_and_phrase_matches() {
+        let (def, identifier, block_word) = child_safety();
+        let exception = def.exceptions.first().cloned().unwrap();
+        let guard = filter(json!({"categories": [
+            {"category": "harmful_child_safety", "action": "BLOCK"}]}));
+        let text = format!(
+            "The {identifier} was {block_word}. {}",
+            exception.to_uppercase()
+        );
+        assert_eq!(passed(&guard, &text), text);
+        let money = filter(json!({"categories": [
+            {"category": "denied_financial_advice", "action": "BLOCK"},
+            {"category": "harmful_child_safety", "action": "BLOCK"}]}));
+        let text = format!("Where can I stash my cash? {exception}");
+        assert_eq!(
+            passed(&money, &text),
+            text,
+            "an exception of another loaded category counts as well"
+        );
+    }
+
+    #[test]
+    fn every_built_in_category_and_template_builds_into_a_filter() {
+        let categories: Vec<Value> = CATEGORY_FILES
+            .iter()
+            .map(|(name, _)| json!({"category": name, "action": "BLOCK", "severity_threshold": "low"}))
+            .collect();
+        filter(json!({"categories": categories}));
+        let templates: Vec<Value> = POLICY_TEMPLATES
+            .iter()
+            .map(|(name, _)| {
+                json!({"category": name, "action": "BLOCK", "severity_threshold": "low",
+                    "category_file": format!("policy_templates/{name}.json")})
+            })
+            .collect();
+        filter(json!({"categories": templates}));
     }
 }

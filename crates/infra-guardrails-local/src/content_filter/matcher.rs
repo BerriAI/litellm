@@ -176,6 +176,28 @@ fn keyword_regex_source(keyword: &str) -> String {
     regex::escape(keyword).replace(r"\*", ".?")
 }
 
+fn contains_whole_word(haystack: &str, needle: &str) -> bool {
+    let first = needle.chars().next();
+    let last = needle.chars().next_back();
+    let mut from = 0;
+    while let Some(rest) = haystack.get(from..) {
+        let Some(offset) = rest.find(needle) else {
+            return false;
+        };
+        let start = from + offset;
+        let end = start + needle.len();
+        let before = haystack
+            .get(..start)
+            .and_then(|head| head.chars().next_back());
+        let after = haystack.get(end..).and_then(|tail| tail.chars().next());
+        if at_boundary(before, first) && at_boundary(last, after) {
+            return true;
+        }
+        from = start + first.map_or(1, char::len_utf8);
+    }
+    false
+}
+
 fn pattern_error(name: &str, reason: impl ToString) -> FilterError {
     FilterError::Pattern {
         name: name.to_owned(),
@@ -219,31 +241,9 @@ impl Needle {
         match &self.wildcards {
             Some(wildcards) if whole_word => wildcards.bounded.is_match(lowered),
             Some(wildcards) => wildcards.plain.is_match(lowered),
-            None if whole_word => self.found_as_word(lowered),
+            None if whole_word => contains_whole_word(lowered, &self.text),
             None => lowered.contains(&self.text),
         }
-    }
-
-    fn found_as_word(&self, lowered: &str) -> bool {
-        let first = self.text.chars().next();
-        let last = self.text.chars().next_back();
-        let mut from = 0;
-        while let Some(rest) = lowered.get(from..) {
-            let Some(offset) = rest.find(&self.text) else {
-                return false;
-            };
-            let start = from + offset;
-            let end = start + self.text.len();
-            let before = lowered
-                .get(..start)
-                .and_then(|head| head.chars().next_back());
-            let after = lowered.get(end..).and_then(|tail| tail.chars().next());
-            if at_boundary(before, first) && at_boundary(last, after) {
-                return true;
-            }
-            from = start + first.map_or(1, char::len_utf8);
-        }
-        false
     }
 
     fn mask(&self, text: &str, tag: &str) -> Result<String, FilterError> {
@@ -280,9 +280,30 @@ impl<V> Ordered<V> {
         self.entries.push((key, value));
     }
 
+    fn get(&self, key: &str) -> Option<&V> {
+        self.index
+            .get(key)
+            .and_then(|at| self.entries.get(*at))
+            .map(|(_, value)| value)
+    }
+
     fn iter(&self) -> impl Iterator<Item = &(String, V)> {
         self.entries.iter()
     }
+}
+
+/// Words that only count together: an identifier and a block word in one sentence.
+struct Conditional {
+    identifiers: Vec<String>,
+    block_words: Vec<String>,
+    action: Action,
+}
+
+/// What loading a category leaves behind for the checks that do not go through keywords.
+struct Loaded {
+    exceptions: Vec<String>,
+    default_action: Action,
+    phrase_patterns: Vec<(String, FancyRegex)>,
 }
 
 struct CategoryKeyword {
@@ -316,6 +337,8 @@ pub struct Filter {
     blocked_words: Ordered<BlockedWord>,
     category_keywords: Ordered<CategoryKeyword>,
     always_block_keywords: Ordered<CategoryKeyword>,
+    conditionals: Ordered<Conditional>,
+    loaded: Ordered<Loaded>,
     exceptions: Vec<String>,
     pattern_redaction_format: String,
     keyword_redaction_tag: String,
@@ -530,6 +553,34 @@ fn lowered_keyword(keyword: &str) -> String {
     keyword.to_lowercase()
 }
 
+/// A conditional or phrase match: only BLOCK acts on it, a MASK is recorded and leaves the text.
+fn record_conditional(
+    findings: &mut Vec<Finding>,
+    category: &str,
+    phrase: String,
+    action: Action,
+) -> Option<String> {
+    findings.push(Finding::CategoryKeyword {
+        category: category.to_owned(),
+        keyword: phrase.clone(),
+        severity: Severity::High,
+        action,
+    });
+    (action == Action::Block).then(|| {
+        format!(
+            "Content blocked: {category} conditional match '{phrase}' detected (severity: high)"
+        )
+    })
+}
+
+fn non_empty(words: &[String]) -> Vec<String> {
+    words
+        .iter()
+        .filter(|word| !word.is_empty())
+        .cloned()
+        .collect()
+}
+
 impl Filter {
     pub fn build(spec: &FilterSpec) -> Result<Filter, FilterError> {
         let format = spec
@@ -565,6 +616,8 @@ impl Filter {
             blocked_words,
             category_keywords: Ordered::new(),
             always_block_keywords: Ordered::new(),
+            conditionals: Ordered::new(),
+            loaded: Ordered::new(),
             exceptions: Vec::new(),
             pattern_redaction_format: format,
             keyword_redaction_tag: spec
@@ -573,14 +626,13 @@ impl Filter {
                 .unwrap_or_else(|| KEYWORD_REDACTION_TAG.to_owned()),
             word_numbers: WordNumbers::new()?,
         };
-        let mut loaded: Ordered<Vec<String>> = Ordered::new();
         for category in spec.categories.iter().filter(|c| c.enabled) {
-            filter.load_category(category, spec.severity_threshold, &mut loaded)?;
+            filter.load_category(category, spec.severity_threshold)?;
         }
-        filter.exceptions = loaded
-            .entries
-            .into_iter()
-            .flat_map(|(_, exceptions)| exceptions)
+        filter.exceptions = filter
+            .loaded
+            .iter()
+            .flat_map(|(_, loaded)| loaded.exceptions.iter().cloned())
             .collect();
         Ok(filter)
     }
@@ -589,7 +641,6 @@ impl Filter {
         &mut self,
         category: &CategorySpec,
         default_threshold: Severity,
-        loaded: &mut Ordered<Vec<String>>,
     ) -> Result<(), FilterError> {
         if !valid_category_name(&category.category) {
             return Err(FilterError::CategoryName(category.category.clone()));
@@ -600,14 +651,45 @@ impl Filter {
         };
         let action = category.action.unwrap_or(def.default_action);
         let threshold = category.severity_threshold.unwrap_or(default_threshold);
-        loaded.insert(
+        let phrase_patterns = def
+            .phrase_patterns
+            .iter()
+            .map(|phrase| compile(&category.category, phrase).map(|regex| (phrase.clone(), regex)))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.loaded.insert(
             category.category.clone(),
-            def.exceptions
-                .iter()
-                .filter(|exception| !exception.is_empty())
-                .cloned()
-                .collect(),
+            Loaded {
+                exceptions: non_empty(&def.exceptions),
+                default_action: def.default_action,
+                phrase_patterns,
+            },
         );
+        let identifiers = non_empty(&def.identifier_words);
+        let inherits = def.inherit_from.as_deref().filter(|name| !name.is_empty());
+        if !identifiers.is_empty() && (inherits.is_some() || !def.additional_block_words.is_empty())
+        {
+            let mut block_words: Vec<String> = match inherits {
+                Some(name) => {
+                    let stem = name.replace(".json", "").replace(".yaml", "");
+                    category_by_name(&stem)?
+                        .keywords
+                        .iter()
+                        .filter(|word| meets(word.severity, threshold))
+                        .map(|word| lowered_keyword(&word.keyword))
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            block_words.extend(non_empty(&def.additional_block_words));
+            self.conditionals.insert(
+                category.category.clone(),
+                Conditional {
+                    identifiers,
+                    block_words,
+                    action,
+                },
+            );
+        }
         let entry = |keyword: &str, severity: Severity| -> Result<CategoryKeyword, FilterError> {
             Ok(CategoryKeyword {
                 needle: Needle::new(keyword)?,
@@ -633,14 +715,56 @@ impl Filter {
         Ok(())
     }
 
-    fn category_hit(&self, lowered: &str) -> Option<(&str, &CategoryKeyword)> {
-        if self
-            .exceptions
+    fn conditional_hit(&self, text: &str) -> Option<(String, &str, Action)> {
+        let sentences: Vec<String> = text
+            .split(['.', '!', '?'])
+            .map(|sentence| sentence.to_lowercase().trim().to_owned())
+            .filter(|sentence| !sentence.is_empty())
+            .collect();
+        self.conditionals
             .iter()
-            .any(|exception| lowered.contains(exception.as_str()))
-        {
-            return None;
+            .find_map(|(category, conditional)| {
+                sentences.iter().find_map(|sentence| {
+                    let identifier = conditional
+                        .identifiers
+                        .iter()
+                        .find(|identifier| sentence.contains(identifier.as_str()))?;
+                    let block_word = conditional.block_words.iter().find(|word| {
+                        if word.contains(' ') {
+                            sentence.contains(word.as_str())
+                        } else {
+                            contains_whole_word(sentence, word)
+                        }
+                    })?;
+                    Some((
+                        format!("{identifier} + {block_word}"),
+                        category.as_str(),
+                        conditional.action,
+                    ))
+                })
+            })
+    }
+
+    fn phrase_hit(&self, text: &str) -> Result<Option<(String, &str, Action)>, FilterError> {
+        for (category, loaded) in self.loaded.iter() {
+            let action = self
+                .conditionals
+                .get(category)
+                .map_or(loaded.default_action, |conditional| conditional.action);
+            for (phrase, regex) in &loaded.phrase_patterns {
+                if regex.is_match(text).map_err(|_| FilterError::MatchLimit)? {
+                    return Ok(Some((
+                        format!("phrase: {phrase}"),
+                        category.as_str(),
+                        action,
+                    )));
+                }
+            }
         }
+        Ok(None)
+    }
+
+    fn category_hit(&self, lowered: &str) -> Option<(&str, &CategoryKeyword)> {
         self.always_block_keywords
             .iter()
             .chain(self.category_keywords.iter())
@@ -656,7 +780,41 @@ impl Filter {
         let mut findings: Vec<Finding> = Vec::new();
         let mut text = text.to_owned();
 
-        if let Some((keyword, hit)) = self.category_hit(&text.to_lowercase()) {
+        let lowered = text.to_lowercase();
+        let excepted = self
+            .exceptions
+            .iter()
+            .any(|exception| lowered.contains(exception.as_str()));
+
+        let conditional = if excepted {
+            None
+        } else {
+            self.conditional_hit(&text)
+        };
+        let rejected = conditional.and_then(|(phrase, category, action)| {
+            record_conditional(&mut findings, category, phrase, action)
+        });
+        if let Some(reason) = rejected {
+            return Ok(Outcome::Blocked { reason, findings });
+        }
+        let phrase = if excepted {
+            None
+        } else {
+            self.phrase_hit(&text)?
+        };
+        let rejected = phrase.and_then(|(phrase, category, action)| {
+            record_conditional(&mut findings, category, phrase, action)
+        });
+        if let Some(reason) = rejected {
+            return Ok(Outcome::Blocked { reason, findings });
+        }
+
+        let category_hit = if excepted {
+            None
+        } else {
+            self.category_hit(&lowered)
+        };
+        if let Some((keyword, hit)) = category_hit {
             findings.push(Finding::CategoryKeyword {
                 category: hit.category.clone(),
                 keyword: keyword.to_owned(),
