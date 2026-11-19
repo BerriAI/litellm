@@ -292,16 +292,64 @@ fn restore_masked_body(
         .transpose()
 }
 
+/// Whether two addresses have the same scheme, host and port. Two missing addresses do: there is
+/// nowhere to send a stored secret to. A stored secret is only reused for the address it was
+/// stored for.
+fn same_origin(stored: Option<&str>, incoming: Option<&str>) -> bool {
+    let origin = |text: &str| {
+        let url = url::Url::parse(text).ok()?;
+        Some((
+            url.scheme().to_owned(),
+            url.host_str()?.to_ascii_lowercase(),
+            url.port_or_known_default(),
+        ))
+    };
+    match (stored, incoming) {
+        (None, None) => true,
+        (Some(stored), Some(incoming)) => {
+            matches!((origin(stored), origin(incoming)), (Some(a), Some(b)) if a == b)
+        }
+        _ => false,
+    }
+}
+
+/// The credential after `edit`: a stored one is only kept for the address it was stored for.
+fn credential_after(
+    edit: CredentialEdit,
+    stored: Option<CredentialId>,
+    bound: bool,
+    refusal: SpecInvalid,
+) -> Result<Option<CredentialId>, AgentError> {
+    if edit == CredentialEdit::Keep && stored.is_some() && !bound {
+        return Err(AgentError::Invalid(refusal));
+    }
+    Ok(edit.apply(stored))
+}
+
 fn merged(
     existing: &AgentSpec,
     incoming: AgentSpec,
     edits: CredentialEdits,
 ) -> Result<AgentSpec, AgentError> {
-    let static_headers = restore_masked(&incoming.static_headers, Some(&existing.static_headers))?;
+    let backend_bound = same_origin(
+        existing.backend_url.as_deref(),
+        incoming.backend_url.as_deref(),
+    );
+    let stored_headers = backend_bound.then_some(&existing.static_headers);
+    let static_headers = restore_masked(&incoming.static_headers, stored_headers)?;
+    let credential_id = credential_after(
+        edits.backend,
+        existing.credential_id,
+        backend_bound,
+        SpecInvalid::BackendUrl,
+    )?;
     let kill_switch = match incoming.kill_switch {
         None => None,
         Some(config) => {
-            let stored = existing.kill_switch.as_ref();
+            let stored = existing
+                .kill_switch
+                .as_ref()
+                .filter(|stored| same_origin(Some(&stored.url), Some(&config.url)));
             let headers = restore_masked(&config.headers, stored.map(|stored| &stored.headers))?;
             let query_params = restore_masked(
                 &config.query_params,
@@ -311,20 +359,27 @@ fn merged(
                 config.body.as_ref(),
                 stored.and_then(|stored| stored.body.as_ref()),
             )?;
+            let credential_id = credential_after(
+                edits.kill_switch,
+                existing
+                    .kill_switch
+                    .as_ref()
+                    .and_then(|stored| stored.credential_id),
+                existing.kill_switch.is_none() || stored.is_some(),
+                SpecInvalid::KillSwitch,
+            )?;
             Some(KillSwitchConfig {
                 body,
                 headers,
                 query_params,
-                credential_id: edits
-                    .kill_switch
-                    .apply(stored.and_then(|stored| stored.credential_id)),
+                credential_id,
                 ..config
             })
         }
     };
     Ok(AgentSpec {
         owner_org: existing.owner_org,
-        credential_id: edits.backend.apply(existing.credential_id),
+        credential_id,
         static_headers,
         kill_switch,
         ..incoming
