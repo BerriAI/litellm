@@ -1373,6 +1373,7 @@ async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), 
     .execute(&mut *conn)
     .await
     .map_err(persistence)?;
+    retire_org_agents(&mut *conn, org).await?;
     sqlx::query!("DELETE FROM memberships WHERE org_id = $1", org)
         .execute(&mut *conn)
         .await
@@ -1384,6 +1385,53 @@ async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), 
         .map_err(persistence)?;
     sqlx::query!(
         "UPDATE organizations SET deleted_at = now(), updated_at = now() WHERE id = $1",
+        org
+    )
+    .execute(conn)
+    .await
+    .map_err(persistence)?;
+    Ok(())
+}
+
+/// The private agents of an organization: their grants and access group memberships are removed,
+/// their identities stop authenticating, and the agents are retired and soft-deleted.
+async fn retire_org_agents(conn: &mut PgConnection, org: Uuid) -> Result<(), TenancyError> {
+    sqlx::query!(
+        "DELETE FROM grants WHERE agent_id IN (SELECT id FROM agents WHERE owner_org = $1)",
+        org
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    sqlx::query!(
+        "DELETE FROM access_group_members
+          WHERE agent_id IN (SELECT id FROM agents WHERE owner_org = $1)",
+        org
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    sqlx::query!(
+        "UPDATE agent_identities SET active = false, revision = revision + 1
+          WHERE agent_id IN (SELECT id FROM agents WHERE owner_org = $1)",
+        org
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    sqlx::query!(
+        "INSERT INTO retired_agents (original_agent_id)
+         SELECT id FROM agents WHERE owner_org = $1 AND deleted_at IS NULL
+         ON CONFLICT DO NOTHING",
+        org
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    sqlx::query!(
+        "UPDATE agents SET deleted_at = now(), updated_at = now(), enabled = false,
+                version = version + 1
+          WHERE owner_org = $1 AND deleted_at IS NULL",
         org
     )
     .execute(conn)
@@ -1433,38 +1481,49 @@ async fn purge_user_mcp_state(conn: &mut PgConnection, user: Uuid) -> Result<(),
 /// whose lock a team cascade holds) and then on the model group waits for a cascade deleting
 /// either and then re-checks it. The order follows the global lock order of the cascades
 /// (organization → team → project → model group → keys), so a grant never deadlocks with them.
-async fn lock_live_grant_parents(
+pub(crate) async fn lock_live_grantee(
     conn: &mut PgConnection,
-    g: &NewGrant,
-) -> Result<(), TenancyError> {
-    let grantee =
-        match g.grantee {
-            Grantee::Org(o) => sqlx::query_scalar!(
+    grantee: Grantee,
+) -> Result<bool, TenancyError> {
+    match grantee {
+        Grantee::Org(o) => {
+            sqlx::query_scalar!(
                 "SELECT id FROM organizations WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
                 to_uuid(o.ulid())
             )
             .fetch_optional(&mut *conn)
-            .await,
-            Grantee::Team(t) => {
-                sqlx::query_scalar!(
-                    "SELECT id FROM teams WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
-                    to_uuid(t.ulid())
-                )
-                .fetch_optional(&mut *conn)
-                .await
-            }
-            Grantee::Project(p) => {
-                sqlx::query_scalar!(
-                    "SELECT p.id FROM projects p JOIN teams t ON t.id = p.team_id
+            .await
+        }
+        Grantee::Team(t) => {
+            sqlx::query_scalar!(
+                "SELECT id FROM teams WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
+                to_uuid(t.ulid())
+            )
+            .fetch_optional(&mut *conn)
+            .await
+        }
+        Grantee::Project(p) => {
+            sqlx::query_scalar!(
+                "SELECT p.id FROM projects p JOIN teams t ON t.id = p.team_id
               WHERE p.id = $1 AND p.deleted_at IS NULL AND t.deleted_at IS NULL
                 FOR KEY SHARE OF t",
-                    to_uuid(p.ulid())
-                )
-                .fetch_optional(&mut *conn)
-                .await
-            }
+                to_uuid(p.ulid())
+            )
+            .fetch_optional(&mut *conn)
+            .await
         }
-        .map_err(persistence)?;
+    }
+    .map(|row| row.is_some())
+    .map_err(persistence)
+}
+
+async fn lock_live_grant_parents(
+    conn: &mut PgConnection,
+    g: &NewGrant,
+) -> Result<(), TenancyError> {
+    let grantee = lock_live_grantee(&mut *conn, g.grantee)
+        .await?
+        .then_some(());
     let group = sqlx::query_scalar!(
         "SELECT id FROM model_groups WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
         to_uuid(g.model_group.ulid())
@@ -1482,7 +1541,7 @@ fn role(name: &str) -> Result<Role, TenancyError> {
     Role::from_str(name).map_err(persistence)
 }
 
-fn grantee_columns(g: Grantee) -> (Option<Uuid>, Option<Uuid>, Option<Uuid>) {
+pub(crate) fn grantee_columns(g: Grantee) -> (Option<Uuid>, Option<Uuid>, Option<Uuid>) {
     match g {
         Grantee::Org(o) => (Some(to_uuid(o.ulid())), None, None),
         Grantee::Team(t) => (None, Some(to_uuid(t.ulid())), None),

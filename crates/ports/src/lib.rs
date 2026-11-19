@@ -32,6 +32,7 @@ pub mod oauth;
 pub mod ops;
 pub mod partitions;
 pub mod passthrough;
+pub mod platform;
 pub mod plugin;
 pub mod provider;
 pub mod resources;

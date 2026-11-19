@@ -4,6 +4,7 @@
 
 pub mod async_jobs;
 pub mod audit;
+pub mod agents;
 pub mod auth;
 pub mod billing;
 pub mod catalog;

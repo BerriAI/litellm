@@ -1,0 +1,154 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_org, name, card, card_version, backend_kind, backend_url, credential_id,\n                  static_headers, passthrough_headers, kill_switch, enabled, execution_mode, price,\n                  require_trace_id, guardrails, limit_policy, visibility, identity_managed,\n                  created_by_user_id,\n                  (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                  (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\",\n                  version\n             FROM agents WHERE id = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "card",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 4,
+        "name": "card_version",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "backend_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "backend_url",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "credential_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 8,
+        "name": "static_headers",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 9,
+        "name": "passthrough_headers",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 10,
+        "name": "kill_switch",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 11,
+        "name": "enabled",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 12,
+        "name": "execution_mode",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 13,
+        "name": "price",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 14,
+        "name": "require_trace_id",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 15,
+        "name": "guardrails",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 16,
+        "name": "limit_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 17,
+        "name": "visibility",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 18,
+        "name": "identity_managed",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 19,
+        "name": "created_by_user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 20,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 21,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 22,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "32f336c105d34ec0a257f87f86337238f96c9da9849dd957f32c3341cdea9d87"
+}

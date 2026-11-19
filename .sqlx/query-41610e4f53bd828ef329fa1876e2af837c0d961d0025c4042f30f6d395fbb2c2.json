@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE organizations SET skill_search_embedding_model = 'embed' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "41610e4f53bd828ef329fa1876e2af837c0d961d0025c4042f30f6d395fbb2c2"
+}

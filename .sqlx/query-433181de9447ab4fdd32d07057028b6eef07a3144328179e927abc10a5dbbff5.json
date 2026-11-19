@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM grants WHERE agent_id = $1) AS \"grants!\",\n                      (SELECT count(*) FROM access_group_members WHERE agent_id = $1) AS \"members!\",\n                      (SELECT count(*) FROM retired_agents WHERE original_agent_id = $1) AS \"retired!\",\n                      (SELECT count(*) FROM agent_identities WHERE agent_id = $1 AND active) AS \"active!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "grants!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "members!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "retired!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "active!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "433181de9447ab4fdd32d07057028b6eef07a3144328179e927abc10a5dbbff5"
+}
