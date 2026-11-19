@@ -1,6 +1,7 @@
 use crate::support::bounded;
 
 pub(crate) mod billing;
+mod blobs;
 mod catalog;
 mod credentials;
 mod event_log;

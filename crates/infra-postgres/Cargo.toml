@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 hex.workspace = true
+bytes.workspace = true
 futures-util.workspace = true
 sqlx.workspace = true
 uuid.workspace = true
@@ -34,3 +35,4 @@ litellm-util.workspace = true
 [build-dependencies]
 sha2.workspace = true
 hex.workspace = true
+bytes.workspace = true

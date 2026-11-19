@@ -11,3 +11,7 @@ pub const MAX_PUBLIC_SKILLS_INDEX: usize = 1_000;
 
 /// Largest stored chunk of a blob (§8.23.4).
 pub const BLOB_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Largest PDF a RAG ingest buffers for inline text extraction unless `[rag] pdf_buffer_limit`
+/// says otherwise (§8.23.8, OD-18).
+pub const DEFAULT_PDF_BUFFER_BYTES: u64 = 64 * 1024 * 1024;

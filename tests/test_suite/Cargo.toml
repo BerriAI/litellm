@@ -99,6 +99,7 @@ litellm-infra-guardrails-local.workspace = true
 litellm-infra-guardrails-saas.workspace = true
 litellm-infra-identity.workspace = true
 litellm-infra-mcp.workspace = true
+litellm-infra-documents.workspace = true
 rmcp.workspace = true
 argon2.workspace = true
 litellm-license-signer.workspace = true

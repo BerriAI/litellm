@@ -162,6 +162,7 @@ define_ulid_id!(
     PromptId,
     PolicyId,
     SkillId,
+    BlobId,
     MemoryId,
     HarnessSessionId,
     RouterProfileId,
