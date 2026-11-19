@@ -1,0 +1,106 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.id, s.owner_org, s.name, s.team_id, s.owner_principal, s.display_title,\n                      s.description, s.instructions, s.visibility, s.archive_blob_id,\n                      s.archive_sha256, s.archive_size, s.embedding,\n                      (extract(epoch from s.created_at) * 1000000)::bigint AS \"created_us!\",\n                      s.version\n                 FROM skills s LEFT JOIN organizations o ON o.id = s.owner_org\n                WHERE s.id = $1 AND s.deleted_at IS NULL AND s.visibility = 'public'\n                  AND (s.owner_org IS NULL OR (o.public_skills_index AND o.deleted_at IS NULL))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "owner_principal",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "display_title",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "description",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "instructions",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "visibility",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "archive_blob_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 10,
+        "name": "archive_sha256",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 11,
+        "name": "archive_size",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 12,
+        "name": "embedding",
+        "type_info": "Float4Array"
+      },
+      {
+        "ordinal": 13,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 14,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      null,
+      false
+    ]
+  },
+  "hash": "3039bde86d08f5b8727d433404f686bf8aa9a86ad0ce92bac2a7824c701293fb"
+}

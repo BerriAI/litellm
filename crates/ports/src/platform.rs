@@ -187,3 +187,105 @@ pub trait SearchModelSource: Send + Sync {
         org: OrgId,
     ) -> impl Future<Output = Result<Option<String>, SearchModelError>> + Send;
 }
+
+/// Where a skill's archive is kept: the blob and what the upload measured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillArchive {
+    pub blob: litellm_domain::ids::BlobId,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// A stored skill (§8.23.4). `owner_org` is `None` for a global skill; `team` and
+/// `owner_principal` are the scope of a skill an organization's member made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skill {
+    pub id: litellm_domain::ids::SkillId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub team: Option<TeamId>,
+    pub owner_principal: Option<String>,
+    pub display_title: Option<String>,
+    pub description: Option<String>,
+    pub instructions: Option<String>,
+    pub public: bool,
+    pub archive: Option<SkillArchive>,
+    pub embedding: Option<Vec<f32>>,
+    pub created_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewSkill {
+    pub org: OrgId,
+    pub team: TeamId,
+    pub owner_principal: String,
+    pub name: String,
+    pub display_title: Option<String>,
+    pub description: Option<String>,
+    pub instructions: Option<String>,
+    pub archive: SkillArchive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SkillRepoError {
+    #[error("a skill of this organization already uses the name")]
+    DuplicateName,
+    #[error("the organization holds the most skills it may")]
+    OrgFull,
+    #[error("not found")]
+    NotFound,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+pub trait SkillRepo: Send + Sync {
+    /// Stores the skill unless the organization already holds `max_per_org` live skills; the
+    /// count and the insert are one statement.
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::SkillId,
+        new: &NewSkill,
+        max_per_org: usize,
+    ) -> impl Future<Output = Result<Skill, SkillRepoError>> + Send;
+
+    fn get(
+        &self,
+        id: litellm_domain::ids::SkillId,
+    ) -> impl Future<Output = Result<Option<Skill>, SkillRepoError>> + Send;
+
+    /// Every live skill of `org`.
+    fn list_in_org(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<Vec<Skill>, SkillRepoError>> + Send;
+
+    /// Soft-deletes the skill and returns what it held.
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::SkillId,
+    ) -> impl Future<Output = Result<Skill, SkillRepoError>> + Send;
+
+    fn set_embedding(
+        &self,
+        id: litellm_domain::ids::SkillId,
+        version: u64,
+        vector: &[f32],
+    ) -> impl Future<Output = Result<(), SkillRepoError>> + Send;
+
+    /// The skills the public index lists, at most `limit`: public ones that are global or belong to
+    /// the organization named `org` while it publishes an index. Without `org`, the global ones.
+    fn public_index(
+        &self,
+        org: Option<&str>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<Skill>, SkillRepoError>> + Send;
+
+    /// A skill, only when some public index lists it.
+    fn listed(
+        &self,
+        id: litellm_domain::ids::SkillId,
+    ) -> impl Future<Output = Result<Option<Skill>, SkillRepoError>> + Send;
+}

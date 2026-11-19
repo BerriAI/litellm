@@ -19,3 +19,11 @@ pub const DEFAULT_PDF_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
 /// PDF text extractions that may run at the same time unless `[rag] pdf_max_concurrent` says
 /// otherwise: a parse cannot be interrupted, so the number of running ones is the bound.
 pub const DEFAULT_PDF_EXTRACTIONS: usize = 2;
+
+/// Files a skill archive may hold (§8.23.4).
+pub const MAX_SKILL_FILES: usize = 1_000;
+
+/// Largest ratio of a skill file's declared size to its compressed size, and the size under which
+/// the ratio is not judged (§8.23.4).
+pub const MAX_SKILL_RATIO: u64 = 100;
+pub const SKILL_RATIO_FLOOR_BYTES: u64 = 1024 * 1024;
