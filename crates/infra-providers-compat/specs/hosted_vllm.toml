@@ -17,6 +17,8 @@ chat = "/v1/chat/completions"
 text_completion = "/v1/completions"
 embeddings = "/v1/embeddings"
 models = "/v1/models"
+audio_transcriptions = "/v1/audio/transcriptions"
+rerank = "/v1/rerank"
 
 [auth]
 kind = "header"
@@ -73,6 +75,13 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "unbounded"
 file_input = "unbounded"
+
+# T6 = https://docs.vllm.ai/en/latest/serving/online_serving/speech_to_text/ and .../models/pooling_models/scoring/ (checked 2026-11-15, doc, not recorded): /v1/audio/transcriptions reports usage for diarized_json only, /v1/rerank is Jina and Cohere compatible and its usage schema is not defined. Both settle at the admission bound until a recording shows the reported figures. A server that is not vLLM may serve neither, a deployment narrows that.
+[services.audio_transcription]
+units = "seconds"
+
+[services.rerank]
+units = "tokens"
 
 [capabilities]
 tools = true

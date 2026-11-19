@@ -13,6 +13,7 @@ base_url_override = "deployment"
 
 [endpoint.paths]
 chat = "/chat/completions"
+audio_transcriptions = "/audio/transcriptions"
 
 [auth]
 kind = "header"
@@ -52,6 +53,10 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "unbounded"
 file_input = "unbounded"
+
+# T5 = https://docs.ovhcloud.com/fr/guides/public-cloud/ai-machine-learning/ai-endpoints-audio-models (checked 2026-11-15, doc, not recorded): OpenAI shaped, the response reports usage {type: duration, seconds}, and the default response_format is verbose_json.
+[services.audio_transcription]
+units = "seconds"
 
 [capabilities]
 tools = true
