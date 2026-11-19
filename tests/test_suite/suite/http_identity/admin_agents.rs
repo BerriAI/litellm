@@ -1,0 +1,399 @@
+//! `/admin/v1/agents` (plan P9 Task 28): what the HTTP edge shows and passes on.
+//!
+//! D2 exception: the service behind the routes is a typed stand-in that returns what the test
+//! chooses and records what it was asked. The use cases themselves are covered by
+//! `app::agents::service`; these cases check this repository's masking, preconditions, request
+//! parsing and error mapping.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use http::{Method, StatusCode};
+use litellm_api_http::admin::agents;
+use litellm_api_http::admin::error::AdminError;
+use litellm_api_http::admin::extract::{AdminAuthority, AdminCaller};
+use litellm_app::agents::{
+    AgentError, AgentFlows, CredentialEdit, CredentialEdits, DiscoverRequest, Fired, Grantee,
+    ListQuery, Listed,
+};
+use litellm_app::auth::Principal;
+use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::ids::{AgentId, CredentialId, GrantId, UserId};
+use litellm_domain::platform::agent::kill_switch::{
+    KillMethod, KillOutcome, KillSwitchConfig, outcome,
+};
+use litellm_domain::platform::agent::record::{
+    Agent, AgentSpec, CardVersion, ExecutionMode, Publicity,
+};
+use litellm_ports::platform::AgentGrant;
+use litellm_ports::tenancy::Actor;
+use serde_json::{Value, json};
+use ulid::Ulid;
+
+use super::{Req, body_json, ctx, edge};
+use crate::support::bounded;
+
+const CANARY: &str = "canary-secret-1c9d";
+
+#[derive(Clone)]
+struct Fixed(Actor);
+
+impl AdminAuthority for Fixed {
+    async fn authenticate(&self, _: &http::request::Parts) -> Result<AdminCaller, AdminError> {
+        Ok(AdminCaller {
+            actor: self.0.clone(),
+            ctx: ctx(),
+        })
+    }
+}
+
+struct Asked {
+    version: u64,
+    spec: AgentSpec,
+    edits: CredentialEdits,
+}
+
+struct Stub {
+    agent: Agent,
+    fired: Mutex<Result<Option<Fired>, AgentError>>,
+    forced: Mutex<Option<AgentError>>,
+    updates: Mutex<Vec<Asked>>,
+}
+
+fn agent() -> Agent {
+    let spec = AgentSpec {
+        owner_org: None,
+        name: "agent".to_owned(),
+        card: json!({"name": "agent"}),
+        card_version: CardVersion::V1_0,
+        backend_kind: "a2a".to_owned(),
+        backend_url: Some("https://agent.example.com/".to_owned()),
+        credential_id: Some(CredentialId::new(Ulid::new())),
+        static_headers: BTreeMap::from([("x-token".to_owned(), CANARY.to_owned())]),
+        passthrough_headers: Vec::new(),
+        kill_switch: Some(KillSwitchConfig {
+            url: format!("https://hook.example.com/stop?token={CANARY}"),
+            method: KillMethod::Post,
+            headers: BTreeMap::from([("x-hook".to_owned(), CANARY.to_owned())]),
+            query_params: BTreeMap::from([("token".to_owned(), CANARY.to_owned())]),
+            body: None,
+            auth: None,
+            credential_id: Some(CredentialId::new(Ulid::new())),
+            disable_on_fire: false,
+        }),
+        enabled: true,
+        execution_mode: ExecutionMode::Autonomous,
+        price: None,
+        require_trace_id: false,
+        guardrails: Vec::new(),
+        limit_policy: None,
+    };
+    Agent {
+        id: AgentId::new(Ulid::new()),
+        spec,
+        visibility: Publicity::Private,
+        identity_managed: false,
+        created_by: None,
+        created_at: jiff::Timestamp::UNIX_EPOCH,
+        updated_at: jiff::Timestamp::UNIX_EPOCH,
+        version: 3,
+    }
+}
+
+impl Stub {
+    fn new() -> Arc<Stub> {
+        Arc::new(Stub {
+            agent: agent(),
+            fired: Mutex::new(Ok(None)),
+            forced: Mutex::new(None),
+            updates: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn forced(&self) -> Result<(), AgentError> {
+        match self
+            .forced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+struct Shared(Arc<Stub>);
+
+impl AgentFlows for Shared {
+    async fn create(&self, _: &Actor, _: AgentSpec) -> Result<Agent, AgentError> {
+        self.0.forced()?;
+        Ok(self.0.agent.clone())
+    }
+
+    async fn get(&self, _: &Actor, _: AgentId) -> Result<Agent, AgentError> {
+        self.0.forced()?;
+        Ok(self.0.agent.clone())
+    }
+
+    async fn list(&self, _: &Actor) -> Result<Vec<Agent>, AgentError> {
+        Ok(vec![self.0.agent.clone()])
+    }
+
+    async fn update(
+        &self,
+        _: &Actor,
+        _: AgentId,
+        expected_version: u64,
+        spec: AgentSpec,
+        edits: CredentialEdits,
+    ) -> Result<u64, AgentError> {
+        self.0.forced()?;
+        self.0
+            .updates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Asked {
+                version: expected_version,
+                spec,
+                edits,
+            });
+        Ok(expected_version + 1)
+    }
+
+    async fn delete(&self, _: &Actor, _: AgentId) -> Result<(), AgentError> {
+        self.0.forced()
+    }
+
+    async fn make_public(&self, _: &Actor, _: AgentId, v: u64) -> Result<u64, AgentError> {
+        self.0.forced()?;
+        Ok(v + 1)
+    }
+
+    async fn fire_kill_switch(&self, _: &Actor, _: AgentId) -> Result<Option<Fired>, AgentError> {
+        self.0
+            .fired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn discover(&self, _: &Actor, _: DiscoverRequest) -> Result<Value, AgentError> {
+        Ok(json!({"name": "remote"}))
+    }
+
+    async fn grant(&self, _: &Actor, _: AgentId, _: Grantee) -> Result<GrantId, AgentError> {
+        Ok(GrantId::new(Ulid::new()))
+    }
+
+    async fn revoke_grant(&self, _: &Actor, _: AgentId, _: GrantId) -> Result<(), AgentError> {
+        self.0.forced()
+    }
+
+    async fn grants(&self, _: &Actor, _: AgentId) -> Result<Vec<AgentGrant>, AgentError> {
+        Ok(Vec::new())
+    }
+
+    async fn listing(&self, _: &Arc<Principal>, _: ListQuery) -> Result<Vec<Listed>, AgentError> {
+        Ok(Vec::new())
+    }
+}
+
+fn app(stub: &Arc<Stub>) -> axum::Router {
+    let actor = Actor {
+        subject: Subject {
+            caller: Caller::Session {
+                user: UserId::new(Ulid::new()),
+            },
+            grants: vec![RoleGrant {
+                role: Role::PlatformAdmin,
+                scope: RoleScope::Platform,
+            }],
+        },
+        audit_id: "test".to_owned(),
+    };
+    agents::router(
+        Fixed(actor),
+        Arc::new(Shared(Arc::clone(stub))),
+        edge(&[], false, None),
+    )
+}
+
+fn base_body() -> Value {
+    json!({
+        "name": "agent",
+        "card": {"name": "agent"},
+        "backend_kind": "a2a",
+        "backend_url": "https://agent.example.com/",
+    })
+}
+
+fn path(stub: &Stub, suffix: &str) -> String {
+    format!("/admin/v1/agents/{}{suffix}", stub.agent.id)
+}
+
+#[tokio::test]
+async fn a_read_never_shows_a_header_value_a_credential_or_a_query_secret() {
+    bounded(async {
+        let stub = Stub::new();
+        let app = app(&stub);
+        let reply = Req::get(&path(&stub, "")).send(&app).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let text = body_json(reply).await;
+        let rendered = text.to_string();
+        assert!(!rendered.contains(CANARY), "{rendered}");
+        assert_eq!(text["static_headers"]["x-token"], "********");
+        assert_eq!(text["has_credential"], true);
+        assert_eq!(text["kill_switch"]["headers"]["x-hook"], "********");
+        assert_eq!(text["kill_switch"]["query_params"]["token"], "********");
+        assert_eq!(text["kill_switch"]["has_credential"], true);
+        assert!(text.get("credential_id").is_none());
+        let listed = body_json(Req::get("/admin/v1/agents").send(&app).await).await;
+        assert!(!listed.to_string().contains(CANARY));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_update_needs_if_match_and_maps_credential_fields_to_edits() {
+    bounded(async {
+        let stub = Stub::new();
+        let app = app(&stub);
+        let uri = path(&stub, "");
+        let put = |body: Value, version: Option<&str>| {
+            let mut req = Req::new(Method::PUT, &uri).json(&body);
+            if let Some(version) = version {
+                req = req.header("if-match", version);
+            }
+            req
+        };
+        let missing = put(base_body(), None).send(&app).await;
+        assert_eq!(missing.status(), StatusCode::PRECONDITION_REQUIRED);
+
+        let kept = put(base_body(), Some("\"3\"")).send(&app).await;
+        assert_eq!(kept.status(), StatusCode::OK);
+
+        let mut cleared = base_body();
+        cleared["credential_id"] = Value::Null;
+        cleared["kill_switch"] = json!({"url": "https://hook.example.com/", "credential_id": null});
+        put(cleared, Some("3")).send(&app).await;
+
+        let id = CredentialId::new(Ulid::new());
+        let mut set = base_body();
+        set["credential_id"] = json!(id);
+        set["kill_switch"] = json!({"url": "https://hook.example.com/", "credential_id": id});
+        put(set, Some("3")).send(&app).await;
+
+        let mut owned = base_body();
+        owned["owner_org_id"] = json!(litellm_domain::ids::OrgId::new(Ulid::new()));
+        let refused = put(owned, Some("3")).send(&app).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+
+        let asked = stub.updates.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[0].version, 3);
+        assert_eq!(asked[0].edits.backend, CredentialEdit::Keep);
+        assert_eq!(asked[0].edits.kill_switch, CredentialEdit::Keep);
+        assert_eq!(asked[1].edits.backend, CredentialEdit::Clear);
+        assert_eq!(asked[1].edits.kill_switch, CredentialEdit::Clear);
+        assert_eq!(asked[2].edits.backend, CredentialEdit::Set(id));
+        assert_eq!(asked[2].edits.kill_switch, CredentialEdit::Set(id));
+        assert_eq!(asked[2].spec.credential_id, Some(id));
+        assert_eq!(asked[2].spec.card_version, CardVersion::V1_0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_kill_switch_answers_with_the_webhook_outcome_status() {
+    bounded(async {
+        let stub = Stub::new();
+        let app = app(&stub);
+        let uri = path(&stub, "/kill-switch");
+        let fired = |status: Option<u16>| Fired {
+            outcome: outcome(true, status),
+            status,
+            response_body: status.map(|_| "body".to_owned()),
+            error: status.is_none().then_some("unreachable"),
+            url: "https://hook.example.com/stop".to_owned(),
+            method: "POST",
+        };
+        for (answer, expected) in [
+            (Some(204), StatusCode::OK),
+            (Some(500), StatusCode::BAD_GATEWAY),
+            (None, StatusCode::BAD_GATEWAY),
+        ] {
+            *stub.fired.lock().unwrap_or_else(PoisonError::into_inner) = Ok(Some(fired(answer)));
+            let reply = Req::post(&uri).send(&app).await;
+            assert_eq!(reply.status(), expected);
+            let body = body_json(reply).await;
+            assert_eq!(body["status_code"], json!(answer));
+        }
+        assert_eq!(KillOutcome::Unconfigured400.status(), 400);
+        *stub.fired.lock().unwrap_or_else(PoisonError::into_inner) = Ok(None);
+        let none = Req::post(&uri).send(&app).await;
+        assert_eq!(none.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(none).await["error"]["code"],
+            "kill_switch_not_configured"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn service_errors_map_to_stable_statuses_and_codes() {
+    bounded(async {
+        let stub = Stub::new();
+        let app = app(&stub);
+        let cases = [
+            (AgentError::NotFound, StatusCode::NOT_FOUND, "not_found"),
+            (AgentError::Forbidden, StatusCode::FORBIDDEN, "forbidden"),
+            (AgentError::Duplicate, StatusCode::CONFLICT, "duplicate"),
+            (
+                AgentError::VersionConflict,
+                StatusCode::CONFLICT,
+                "version_conflict",
+            ),
+            (AgentError::NotGlobal, StatusCode::CONFLICT, "not_global"),
+            (
+                AgentError::CredentialUnavailable,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "credential_unavailable",
+            ),
+            (
+                AgentError::PrivateNetworkNeedsPlatformAdmin,
+                StatusCode::FORBIDDEN,
+                "private_network_requires_platform_admin",
+            ),
+            (
+                AgentError::Unavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+            ),
+        ];
+        for (error, status, code) in cases {
+            *stub.forced.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+            let reply = Req::post("/admin/v1/agents")
+                .json(&base_body())
+                .send(&app)
+                .await;
+            assert_eq!(reply.status(), status, "{code}");
+            assert_eq!(body_json(reply).await["error"]["code"], code);
+        }
+        *stub.forced.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let created = Req::post("/admin/v1/agents")
+            .json(&base_body())
+            .send(&app)
+            .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let unknown = Req::post("/admin/v1/agents")
+            .json(&json!({"name": "x", "card": {}, "backend_kind": "a2a", "surprise": 1}))
+            .send(&app)
+            .await;
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+        let bad_id = Req::get("/admin/v1/agents/not-an-id").send(&app).await;
+        assert_eq!(bad_id.status(), StatusCode::NOT_FOUND);
+    })
+    .await;
+}

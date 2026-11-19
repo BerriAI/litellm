@@ -602,7 +602,12 @@ impl AgentRepo for PgAgentRepo {
 
     async fn grants(&self, agent: AgentId) -> Result<Vec<AgentGrant>, AgentRepoError> {
         let rows = sqlx::query!(
-            "SELECT id, org_id, team_id, project_id FROM grants WHERE agent_id = $1 ORDER BY id",
+            r#"SELECT g.id, g.org_id, g.team_id, g.project_id,
+                      COALESCE(g.org_id, t.org_id, p.org_id) AS "grantee_org!"
+                 FROM grants g
+                 LEFT JOIN teams t ON t.id = g.team_id
+                 LEFT JOIN projects p ON p.id = g.project_id
+                WHERE g.agent_id = $1 ORDER BY g.id"#,
             to_uuid(agent.ulid())
         )
         .fetch_all(&self.pool)
@@ -621,6 +626,7 @@ impl AgentRepo for PgAgentRepo {
                 Ok(AgentGrant {
                     id: GrantId::new(from_uuid(row.id)),
                     grantee,
+                    org: OrgId::new(from_uuid(row.grantee_org)),
                 })
             })
             .collect()

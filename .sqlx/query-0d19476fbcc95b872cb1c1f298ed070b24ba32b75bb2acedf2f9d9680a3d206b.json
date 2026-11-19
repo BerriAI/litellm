@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, team_id, project_id FROM grants WHERE agent_id = $1 ORDER BY id",
+  "query": "SELECT g.id, g.org_id, g.team_id, g.project_id,\n                      COALESCE(g.org_id, t.org_id, p.org_id) AS \"grantee_org!\"\n                 FROM grants g\n                 LEFT JOIN teams t ON t.id = g.team_id\n                 LEFT JOIN projects p ON p.id = g.project_id\n                WHERE g.agent_id = $1 ORDER BY g.id",
   "describe": {
     "columns": [
       {
@@ -22,6 +22,11 @@
         "ordinal": 3,
         "name": "project_id",
         "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "grantee_org!",
+        "type_info": "Uuid"
       }
     ],
     "parameters": {
@@ -33,8 +38,9 @@
       false,
       true,
       true,
-      true
+      true,
+      null
     ]
   },
-  "hash": "5493d0541dcc412c45104d0803ac6b15549d67ec1655978334d877a343c01eb7"
+  "hash": "0d19476fbcc95b872cb1c1f298ed070b24ba32b75bb2acedf2f9d9680a3d206b"
 }
