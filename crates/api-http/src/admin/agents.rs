@@ -119,17 +119,31 @@ fn masked(values: &BTreeMap<String, String>) -> Value {
     )
 }
 
+fn masked_body(body: &Map<String, Value>) -> Value {
+    Value::Object(
+        body.keys()
+            .map(|name| (name.clone(), Value::String(MASK.to_owned())))
+            .collect(),
+    )
+}
+
+/// The address without query, fragment or userinfo, where tokens tend to live.
+fn plain_url(text: &str) -> Option<String> {
+    let mut url = url::Url::parse(text).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    Some(url.to_string())
+}
+
 fn kill_switch_json(config: &KillSwitchConfig) -> Value {
-    let mut url = url::Url::parse(&config.url).ok();
-    if let Some(url) = url.as_mut() {
-        url.set_query(None);
-    }
     json!({
-        "url": url.map(|url| url.to_string()),
+        "url": plain_url(&config.url),
         "method": config.method.as_str(),
         "headers": masked(&config.headers),
         "query_params": masked(&config.query_params),
-        "body": config.body,
+        "body": config.body.as_ref().map(masked_body),
         "auth": config.auth,
         "has_credential": config.credential_id.is_some(),
         "disable_on_fire": config.disable_on_fire,
@@ -145,7 +159,7 @@ pub(crate) fn agent_json(agent: &Agent) -> Value {
         "card": spec.card,
         "card_version": spec.card_version.as_str(),
         "backend_kind": spec.backend_kind,
-        "backend_url": spec.backend_url,
+        "backend_url": spec.backend_url.as_deref().and_then(plain_url),
         "has_credential": spec.credential_id.is_some(),
         "static_headers": masked(&spec.static_headers),
         "passthrough_headers": spec.passthrough_headers,
