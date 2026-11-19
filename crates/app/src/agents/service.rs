@@ -282,8 +282,13 @@ fn merged(
         Some(config) => {
             let stored = existing.kill_switch.as_ref();
             let headers = restore_masked(&config.headers, stored.map(|stored| &stored.headers))?;
+            let query_params = restore_masked(
+                &config.query_params,
+                stored.map(|stored| &stored.query_params),
+            )?;
             Some(KillSwitchConfig {
                 headers,
+                query_params,
                 credential_id: edits
                     .kill_switch
                     .apply(stored.and_then(|stored| stored.credential_id)),
@@ -657,8 +662,25 @@ where
         actor: &Actor,
         agent: AgentId,
     ) -> Result<Vec<AgentGrant>, AgentError> {
-        self.load(actor, agent).await?;
-        Ok(self.repo.grants(agent).await?)
+        let found = self.load(actor, agent).await?;
+        let all = self.repo.grants(agent).await?;
+        let sees_all = allowed(actor, Action::Read(AdminResource::Agents), None)
+            || allowed(
+                actor,
+                Action::Write(AdminResource::Agents),
+                found.spec.owner_org,
+            );
+        if sees_all {
+            return Ok(all);
+        }
+        let own: Vec<OrgId> = actor_orgs(actor)
+            .into_iter()
+            .filter(|org| allowed(actor, Action::Read(AdminResource::Agents), Some(*org)))
+            .collect();
+        Ok(all
+            .into_iter()
+            .filter(|grant| own.contains(&grant.org))
+            .collect())
     }
 
     /// The enabled agents `caller` can see. A health check keeps those whose card address

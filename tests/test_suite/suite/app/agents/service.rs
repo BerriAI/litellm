@@ -1667,3 +1667,41 @@ async fn listing_shows_enabled_visible_agents_and_health_check_filters_unreachab
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_reader_sees_only_the_grants_of_its_own_organizations() {
+    bounded(async {
+        let env = env("agent_grants_scoped").await;
+        let global = env
+            .svc
+            .create(&env.platform, spec(None, "shared"))
+            .await
+            .unwrap();
+        let to_a = env
+            .svc
+            .grant(&env.platform, global.id, Grantee::Org(env.org))
+            .await
+            .unwrap();
+        let to_b = env
+            .svc
+            .grant(&env.platform, global.id, Grantee::Org(env.other))
+            .await
+            .unwrap();
+
+        let ids = |grants: Vec<litellm_ports::platform::AgentGrant>| -> Vec<GrantId> {
+            grants.into_iter().map(|grant| grant.id).collect()
+        };
+        let seen = ids(env.svc.grants(&env.org_admin, global.id).await.unwrap());
+        assert_eq!(seen, vec![to_a], "org A's reader never sees org B's grant");
+        let mut all = vec![to_a, to_b];
+        all.sort();
+        assert_eq!(
+            ids(env.svc.grants(&env.platform, global.id).await.unwrap()),
+            all,
+            "a platform-level writer sees every grant"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}

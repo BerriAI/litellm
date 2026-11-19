@@ -40,6 +40,8 @@ pub struct AgentScope {
 pub struct AgentGrant {
     pub id: GrantId,
     pub grantee: Grantee,
+    /// The organization the grantee belongs to.
+    pub org: OrgId,
 }
 
 /// Agent registry persistence. Each write is one transaction that writes the row, bumps the

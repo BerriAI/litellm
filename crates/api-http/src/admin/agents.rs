@@ -1,0 +1,521 @@
+//! `/admin/v1/agents` (design §8.23.7; plan Task 28): the agent registry, its kill switch,
+//! `make-public`, discovery and grants. Reads show no secret: header values are masked and a
+//! credential is only reported as set. An update sends the mask back to keep a stored value and
+//! `credential_id` (absent keeps, `null` clears, an id sets) to change a credential.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use axum::routing::{delete, get, post};
+use http::StatusCode;
+use litellm_app::agents::{
+    AgentError, AgentFlows, CredentialEdit, CredentialEdits, DiscoverRequest, DiscoveryMode, Fired,
+    Grantee, MASK,
+};
+use litellm_domain::ids::{AgentId, CredentialId, GrantId, OrgId, ProjectId, TeamId};
+use litellm_domain::platform::agent::kill_switch::KillSwitchConfig;
+use litellm_domain::platform::agent::price::AgentPrice;
+use litellm_domain::platform::agent::record::{Agent, AgentSpec, CardVersion, ExecutionMode};
+
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value, json};
+
+use super::error::AdminError;
+use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
+use super::{created, no_content, ok, path_id};
+use crate::session::{PublicEdge, json_reply};
+
+pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    S: AgentFlows,
+{
+    Router::new()
+        .route("/admin/v1/agents", get(list::<Au, S>).post(create::<Au, S>))
+        .route("/admin/v1/agents/discover", post(discover::<Au, S>))
+        .route(
+            "/admin/v1/agents/{id}",
+            get(read::<Au, S>)
+                .put(update::<Au, S>)
+                .delete(remove::<Au, S>),
+        )
+        .route(
+            "/admin/v1/agents/{id}/kill-switch",
+            post(kill_switch::<Au, S>),
+        )
+        .route(
+            "/admin/v1/agents/{id}/make-public",
+            post(make_public::<Au, S>),
+        )
+        .route(
+            "/admin/v1/agents/{id}/grants",
+            get(grants::<Au, S>).post(grant::<Au, S>),
+        )
+        .route(
+            "/admin/v1/agents/{id}/grants/{grant_id}",
+            delete(revoke::<Au, S>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+impl From<AgentError> for AdminError {
+    fn from(error: AgentError) -> AdminError {
+        match error {
+            AgentError::NotFound => AdminError::not_found(),
+            AgentError::Forbidden => AdminError::forbidden(),
+            AgentError::Invalid(reason) => AdminError::bad_request(&reason.to_string()),
+            AgentError::PrivateNetworkNeedsPlatformAdmin => AdminError::new(
+                StatusCode::FORBIDDEN,
+                "private_network_requires_platform_admin",
+                "an address in a private network needs the platform administrator",
+            ),
+            AgentError::CredentialUnavailable => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "credential_unavailable",
+                "a credential is not available to this agent",
+            ),
+            AgentError::DanglingReference => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_reference",
+                "a referenced row does not exist",
+            ),
+            AgentError::Duplicate => AdminError::new(
+                StatusCode::CONFLICT,
+                "duplicate",
+                "an agent of this owner already uses the name",
+            ),
+            AgentError::VersionConflict => AdminError::version_conflict(),
+            AgentError::NotGlobal => AdminError::new(
+                StatusCode::CONFLICT,
+                "not_global",
+                "only a global agent can be made public",
+            ),
+            AgentError::DiscoverFailed => AdminError::new(
+                StatusCode::BAD_GATEWAY,
+                "discover_failed",
+                "no agent card could be fetched",
+            ),
+            AgentError::SearchNotConfigured
+            | AgentError::SearchUnavailable
+            | AgentError::Budget(_)
+            | AgentError::Unavailable => AdminError::unavailable(),
+        }
+    }
+}
+
+fn masked(values: &BTreeMap<String, String>) -> Value {
+    Value::Object(
+        values
+            .keys()
+            .map(|name| (name.clone(), Value::String(MASK.to_owned())))
+            .collect(),
+    )
+}
+
+fn kill_switch_json(config: &KillSwitchConfig) -> Value {
+    let mut url = url::Url::parse(&config.url).ok();
+    if let Some(url) = url.as_mut() {
+        url.set_query(None);
+    }
+    json!({
+        "url": url.map(|url| url.to_string()),
+        "method": config.method.as_str(),
+        "headers": masked(&config.headers),
+        "query_params": masked(&config.query_params),
+        "body": config.body,
+        "auth": config.auth,
+        "has_credential": config.credential_id.is_some(),
+        "disable_on_fire": config.disable_on_fire,
+    })
+}
+
+pub(crate) fn agent_json(agent: &Agent) -> Value {
+    let spec = &agent.spec;
+    json!({
+        "id": agent.id,
+        "owner_org_id": spec.owner_org,
+        "name": spec.name,
+        "card": spec.card,
+        "card_version": spec.card_version.as_str(),
+        "backend_kind": spec.backend_kind,
+        "backend_url": spec.backend_url,
+        "has_credential": spec.credential_id.is_some(),
+        "static_headers": masked(&spec.static_headers),
+        "passthrough_headers": spec.passthrough_headers,
+        "kill_switch": spec.kill_switch.as_ref().map(kill_switch_json),
+        "enabled": spec.enabled,
+        "execution_mode": spec.execution_mode.as_str(),
+        "price": spec.price,
+        "require_trace_id": spec.require_trace_id,
+        "guardrails": spec.guardrails,
+        "limit_policy": spec.limit_policy,
+        "visibility": agent.visibility.as_str(),
+        "identity_managed": agent.identity_managed,
+        "created_at": agent.created_at.to_string(),
+        "updated_at": agent.updated_at.to_string(),
+        "version": agent.version,
+    })
+}
+
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentBody {
+    #[serde(default)]
+    owner_org_id: Option<OrgId>,
+    name: String,
+    card: Value,
+    #[serde(default)]
+    card_version: Option<String>,
+    backend_kind: String,
+    #[serde(default)]
+    backend_url: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    credential_id: Option<Option<CredentialId>>,
+    #[serde(default)]
+    static_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    passthrough_headers: Vec<String>,
+    #[serde(default)]
+    kill_switch: Option<Value>,
+    #[serde(default = "yes")]
+    enabled: bool,
+    #[serde(default)]
+    execution_mode: Option<String>,
+    #[serde(default)]
+    price: Option<AgentPrice>,
+    #[serde(default)]
+    require_trace_id: bool,
+    #[serde(default)]
+    guardrails: Vec<String>,
+    #[serde(default)]
+    limit_policy: Option<Value>,
+}
+
+fn edit_of(sent: Option<Option<CredentialId>>) -> CredentialEdit {
+    match sent {
+        None => CredentialEdit::Keep,
+        Some(None) => CredentialEdit::Clear,
+        Some(Some(id)) => CredentialEdit::Set(id),
+    }
+}
+
+fn kill_switch_of(
+    value: Option<Value>,
+) -> Result<(Option<KillSwitchConfig>, CredentialEdit), AdminError> {
+    let Some(Value::Object(mut object)) = value else {
+        return match value {
+            None | Some(Value::Null) => Ok((None, CredentialEdit::Keep)),
+            Some(_) => Err(AdminError::bad_request("`kill_switch` is not valid")),
+        };
+    };
+    let sent: Option<Option<CredentialId>> = object
+        .remove("credential_id")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| AdminError::bad_request("`kill_switch.credential_id` is not valid"))?;
+    let mut config: KillSwitchConfig = serde_json::from_value(Value::Object(object))
+        .map_err(|_| AdminError::bad_request("`kill_switch` is not valid"))?;
+    config.credential_id = sent.flatten();
+    Ok((Some(config), edit_of(sent)))
+}
+
+fn spec_of(body: AgentBody) -> Result<(AgentSpec, CredentialEdits), AdminError> {
+    let card_version = match body.card_version.as_deref() {
+        None => CardVersion::V1_0,
+        Some(text) => text
+            .parse()
+            .map_err(|_| AdminError::bad_request("`card_version` is not valid"))?,
+    };
+    let execution_mode = match body.execution_mode.as_deref() {
+        None => ExecutionMode::Autonomous,
+        Some(text) => text
+            .parse()
+            .map_err(|_| AdminError::bad_request("`execution_mode` is not valid"))?,
+    };
+    let (kill_switch, kill_edit) = kill_switch_of(body.kill_switch)?;
+    let spec = AgentSpec {
+        owner_org: body.owner_org_id,
+        name: body.name,
+        card: body.card,
+        card_version,
+        backend_kind: body.backend_kind,
+        backend_url: body.backend_url,
+        credential_id: body.credential_id.flatten(),
+        static_headers: body.static_headers,
+        passthrough_headers: body.passthrough_headers,
+        kill_switch,
+        enabled: body.enabled,
+        execution_mode,
+        price: body.price,
+        require_trace_id: body.require_trace_id,
+        guardrails: body.guardrails,
+        limit_policy: body.limit_policy,
+    };
+    let edits = CredentialEdits {
+        backend: edit_of(body.credential_id),
+        kill_switch: kill_edit,
+    };
+    Ok((spec, edits))
+}
+
+async fn list<Au: AdminAuthority, S: AgentFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    page: Page,
+) -> Result<Response, AdminError> {
+    let agents = st.service.list(&caller.actor).await?;
+    Ok(page.reply(agents, |agent| agent.id.to_string(), agent_json))
+}
+
+async fn create<Au: AdminAuthority, S: AgentFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: AgentBody = json_body(&parts.headers, body).await?;
+    let (spec, _) = spec_of(body)?;
+    let agent = st.service.create(&caller.actor, spec).await?;
+    Ok(created(&agent_json(&agent)))
+}
+
+async fn read<Au: AdminAuthority, S: AgentFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: AgentId = path_id(&id)?;
+    let agent = st.service.get(&caller.actor, id).await?;
+    Ok(ok(&agent_json(&agent)))
+}
+
+async fn update<Au: AdminAuthority, S: AgentFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    if_match: IfMatch,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let id: AgentId = path_id(&id)?;
+    let version = if_match.require()?;
+    let (parts, body) = req.into_parts();
+    let body: AgentBody = json_body(&parts.headers, body).await?;
+    if body.owner_org_id.is_some() {
+        return Err(AdminError::bad_request(
+            "the owner of an agent cannot change",
+        ));
+    }
+    let (spec, edits) = spec_of(body)?;
+    st.service
+        .update(&caller.actor, id, version, spec, edits)
+        .await?;
+    let agent = st.service.get(&caller.actor, id).await?;
+    Ok(ok(&agent_json(&agent)))
+}
+
+async fn remove<Au: AdminAuthority, S: AgentFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: AgentId = path_id(&id)?;
+    st.service.delete(&caller.actor, id).await?;
+    Ok(no_content())
+}
+
+async fn make_public<Au: AdminAuthority, S: AgentFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    if_match: IfMatch,
+) -> Result<Response, AdminError> {
+    let id: AgentId = path_id(&id)?;
+    let version = if_match.require()?;
+    st.service.make_public(&caller.actor, id, version).await?;
+    let agent = st.service.get(&caller.actor, id).await?;
+    Ok(ok(&agent_json(&agent)))
+}
+
+fn fired_json(agent: AgentId, fired: &Fired) -> Value {
+    json!({
+        "agent_id": agent,
+        "url": fired.url,
+        "method": fired.method,
+        "status_code": fired.status,
+        "response_body": fired.response_body,
+        "error": fired.error,
+    })
+}
+
+async fn kill_switch<Au: AdminAuthority, S: AgentFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: AgentId = path_id(&id)?;
+    let Some(fired) = st.service.fire_kill_switch(&caller.actor, id).await? else {
+        return Err(AdminError::new(
+            StatusCode::BAD_REQUEST,
+            "kill_switch_not_configured",
+            "the agent has no kill switch",
+        ));
+    };
+    let status = StatusCode::from_u16(fired.outcome.status()).unwrap_or(StatusCode::BAD_GATEWAY);
+    Ok(json_reply(status, &fired_json(id, &fired)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoverBody {
+    #[serde(default)]
+    org_id: Option<OrgId>,
+    url: String,
+    #[serde(default)]
+    discovery_mode: Option<String>,
+    #[serde(default)]
+    params: Option<Map<String, Value>>,
+    #[serde(default)]
+    allow_private_network: bool,
+}
+
+fn mode_of(body: &DiscoverBody) -> Result<DiscoveryMode, AdminError> {
+    match body.discovery_mode.as_deref() {
+        None | Some("well_known_fallback") => Ok(DiscoveryMode::WellKnownFallback),
+        Some("langgraph_platform") => {
+            let assistant_id = body
+                .params
+                .as_ref()
+                .and_then(|params| params.get("assistant_id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    AdminError::bad_request("`params.assistant_id` is required for this mode")
+                })?;
+            Ok(DiscoveryMode::LanggraphPlatform {
+                assistant_id: assistant_id.to_owned(),
+            })
+        }
+        Some(_) => Err(AdminError::bad_request("`discovery_mode` is not valid")),
+    }
+}
+
+async fn discover<Au: AdminAuthority, S: AgentFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: DiscoverBody = json_body(&parts.headers, body).await?;
+    let mode = mode_of(&body)?;
+    let url = body.url.clone();
+    let card = st
+        .service
+        .discover(
+            &caller.actor,
+            DiscoverRequest {
+                org: body.org_id,
+                url: body.url,
+                mode,
+                allow_private_network: body.allow_private_network,
+            },
+        )
+        .await?;
+    Ok(ok(&json!({"url": url, "agent_card": card})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantBody {
+    kind: String,
+    id: String,
+}
+
+fn grantee_of(body: &GrantBody) -> Result<Grantee, AdminError> {
+    let bad = || AdminError::bad_request("`id` is not valid");
+    match body.kind.as_str() {
+        "org" => body
+            .id
+            .parse::<OrgId>()
+            .map(Grantee::Org)
+            .map_err(|_| bad()),
+        "team" => body
+            .id
+            .parse::<TeamId>()
+            .map(Grantee::Team)
+            .map_err(|_| bad()),
+        "project" => body
+            .id
+            .parse::<ProjectId>()
+            .map(Grantee::Project)
+            .map_err(|_| bad()),
+        _ => Err(AdminError::bad_request("`kind` is not valid")),
+    }
+}
+
+fn grantee_json(grantee: Grantee) -> Value {
+    match grantee {
+        Grantee::Org(id) => json!({"kind": "org", "id": id}),
+        Grantee::Team(id) => json!({"kind": "team", "id": id}),
+        Grantee::Project(id) => json!({"kind": "project", "id": id}),
+    }
+}
+
+async fn grants<Au: AdminAuthority, S: AgentFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: AgentId = path_id(&id)?;
+    let grants = st.service.grants(&caller.actor, id).await?;
+    let items: Vec<Value> = grants
+        .iter()
+        .map(|grant| json!({"id": grant.id, "grantee": grantee_json(grant.grantee)}))
+        .collect();
+    Ok(ok(&json!({"items": items})))
+}
+
+async fn grant<Au: AdminAuthority, S: AgentFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let id: AgentId = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let body: GrantBody = json_body(&parts.headers, body).await?;
+    let grantee = grantee_of(&body)?;
+    let grant = st.service.grant(&caller.actor, id, grantee).await?;
+    Ok(created(
+        &json!({"id": grant, "grantee": grantee_json(grantee)}),
+    ))
+}
+
+async fn revoke<Au: AdminAuthority, S: AgentFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path((id, grant_id)): Path<(String, String)>,
+) -> Result<Response, AdminError> {
+    let id: AgentId = path_id(&id)?;
+    let grant_id: GrantId = path_id(&grant_id)?;
+    st.service.revoke_grant(&caller.actor, id, grant_id).await?;
+    Ok(no_content())
+}
