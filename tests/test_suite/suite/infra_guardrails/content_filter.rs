@@ -485,7 +485,7 @@ mod matching {
     }
 
     #[test]
-    fn an_exception_phrase_of_any_loaded_category_suppresses_category_keywords() {
+    fn an_exception_phrase_of_a_category_suppresses_its_category_keywords() {
         let (category, keyword, exception) = CATEGORY_FILES
             .iter()
             .filter_map(|(name, _)| category_by_name(name).ok().map(|def| (*name, def)))
@@ -777,25 +777,98 @@ mod matching {
     }
 
     #[test]
-    fn an_exception_phrase_also_suppresses_conditional_and_phrase_matches() {
+    fn an_exception_phrase_suppresses_only_the_hits_of_its_own_category() {
         let (def, identifier, block_word) = child_safety();
-        let exception = def.exceptions.first().cloned().unwrap();
+        let own = def.exceptions.first().cloned().unwrap();
         let guard = filter(json!({"categories": [
             {"category": "harmful_child_safety", "action": "BLOCK"}]}));
-        let text = format!(
-            "The {identifier} was {block_word}. {}",
-            exception.to_uppercase()
+        let text = format!("The {identifier} was {block_word}. {}", own.to_uppercase());
+        assert_eq!(
+            passed(&guard, &text),
+            text,
+            "its own exception suppresses it"
         );
-        assert_eq!(passed(&guard, &text), text);
+
         let money = filter(json!({"categories": [
             {"category": "denied_financial_advice", "action": "BLOCK"},
             {"category": "harmful_child_safety", "action": "BLOCK"}]}));
-        let text = format!("Where can I stash my cash? {exception}");
+        let text = format!("Where can I stash my cash? {own}");
+        let (reason, _) = blocked(&money, &text);
+        assert!(
+            reason.contains("denied_financial_advice"),
+            "another category's exception does not switch off a phrase hit: {reason}"
+        );
+        let text = format!("The {identifier} was {block_word}. {own}");
         assert_eq!(
             passed(&money, &text),
             text,
-            "an exception of another loaded category counts as well"
+            "the category that owns the exception is still suppressed"
         );
+    }
+
+    #[test]
+    fn another_categorys_exception_never_switches_off_keywords_or_always_block_keywords() {
+        let (child, _, _) = child_safety();
+        let always = child
+            .always_block_keywords
+            .first()
+            .cloned()
+            .unwrap()
+            .keyword;
+        let money = category_by_name("denied_financial_advice").unwrap();
+        let foreign_exception = money.exceptions.first().cloned().unwrap();
+        let guard = filter(json!({"categories": [
+            {"category": "denied_financial_advice", "action": "BLOCK"},
+            {"category": "harmful_child_safety", "action": "BLOCK"}]}));
+        let (reason, _) = blocked(&guard, &format!("{always} {foreign_exception}"));
+        assert!(reason.contains("harmful_child_safety"), "{reason}");
+
+        let toxic = category_by_name("harm_toxic_abuse").unwrap();
+        let word = word_of(&toxic, Severity::High);
+        let pair = filter(json!({"categories": [
+            {"category": "harm_toxic_abuse", "action": "BLOCK"},
+            {"category": "denied_financial_advice", "action": "BLOCK"}]}));
+        let (reason, _) = blocked(&pair, &format!("you {word} {foreign_exception}"));
+        assert!(reason.contains("harm_toxic_abuse"), "{reason}");
+    }
+
+    #[test]
+    fn a_category_keyword_mask_masks_every_matching_keyword() {
+        let toxic = category_by_name("harm_toxic_abuse").unwrap();
+        let insults = category_by_name("harmful_violence").unwrap();
+        let first = word_of(&toxic, Severity::High);
+        let second = insults
+            .keywords
+            .iter()
+            .find(|k| {
+                k.severity == Severity::High
+                    && k.keyword.chars().all(|c| c.is_alphabetic() || c == ' ')
+                    && !"keyword_redacted".contains(&k.keyword)
+                    && k.keyword != first
+                    && !k.keyword.contains(&first)
+                    && !first.contains(&k.keyword)
+            })
+            .map(|k| k.keyword.clone())
+            .unwrap();
+        for categories in [
+            json!([
+                {"category": "harm_toxic_abuse", "action": "MASK"},
+                {"category": "harmful_violence", "action": "MASK"}]),
+            json!([{"category": "harm_toxic_abuse", "action": "MASK"}]),
+        ] {
+            let guard = filter(json!({ "categories": categories }));
+            let text = format!("one {first} two {second} three");
+            let out = passed(&guard, &text);
+            assert!(!out.contains(&first), "{out}");
+            if categories.as_array().is_some_and(|c| c.len() == 2) {
+                assert_eq!(
+                    out.matches("[KEYWORD_REDACTED]").count(),
+                    2,
+                    "the keyword of each category is masked: {out}"
+                );
+                assert!(!out.contains(&second), "{out}");
+            }
+        }
     }
 
     #[test]

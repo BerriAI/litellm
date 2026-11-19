@@ -6,7 +6,7 @@
 //! implementation. A configuration the reference would skip with a log line (an unknown preset, a
 //! bad category name, a file outside the built-in directories) is refused here instead.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use fancy_regex::Regex as FancyRegex;
 use regex::{NoExpand, Regex};
@@ -342,7 +342,6 @@ pub struct Filter {
     always_block_keywords: Ordered<CategoryKeyword>,
     conditionals: Ordered<Conditional>,
     loaded: Ordered<Loaded>,
-    exceptions: Vec<String>,
     pattern_redaction_format: String,
     keyword_redaction_tag: String,
     word_numbers: WordNumbers,
@@ -621,7 +620,6 @@ impl Filter {
             always_block_keywords: Ordered::new(),
             conditionals: Ordered::new(),
             loaded: Ordered::new(),
-            exceptions: Vec::new(),
             pattern_redaction_format: format,
             keyword_redaction_tag: spec
                 .keyword_redaction_tag
@@ -632,11 +630,6 @@ impl Filter {
         for category in spec.categories.iter().filter(|c| c.enabled) {
             filter.load_category(category, spec.severity_threshold)?;
         }
-        filter.exceptions = filter
-            .loaded
-            .iter()
-            .flat_map(|(_, loaded)| loaded.exceptions.iter().cloned())
-            .collect();
         Ok(filter)
     }
 
@@ -722,7 +715,24 @@ impl Filter {
         Ok(())
     }
 
-    fn conditional_hits(&self, text: &str) -> Vec<(String, &str, Action)> {
+    fn excepted_categories(&self, lowered: &str) -> HashSet<&str> {
+        self.loaded
+            .iter()
+            .filter(|(_, loaded)| {
+                loaded
+                    .exceptions
+                    .iter()
+                    .any(|exception| lowered.contains(exception.as_str()))
+            })
+            .map(|(category, _)| category.as_str())
+            .collect()
+    }
+
+    fn conditional_hits(
+        &self,
+        text: &str,
+        excepted: &HashSet<&str>,
+    ) -> Vec<(String, &str, Action)> {
         let sentences: Vec<String> = text
             .split(['.', '!', '?'])
             .map(|sentence| sentence.to_lowercase().trim().to_owned())
@@ -730,6 +740,7 @@ impl Filter {
             .collect();
         self.conditionals
             .iter()
+            .filter(|(category, _)| !excepted.contains(category.as_str()))
             .filter_map(|(category, conditional)| {
                 sentences.iter().find_map(|sentence| {
                     let identifier = conditional
@@ -750,9 +761,16 @@ impl Filter {
             .collect()
     }
 
-    fn phrase_hits(&self, text: &str) -> Result<Vec<(String, &str, Action)>, FilterError> {
+    fn phrase_hits(
+        &self,
+        text: &str,
+        excepted: &HashSet<&str>,
+    ) -> Result<Vec<(String, &str, Action)>, FilterError> {
         let mut hits = Vec::new();
         for (category, loaded) in self.loaded.iter() {
+            if excepted.contains(category.as_str()) {
+                continue;
+            }
             let action = self
                 .conditionals
                 .get(category)
@@ -767,16 +785,22 @@ impl Filter {
         Ok(hits)
     }
 
-    fn category_hit(&self, lowered: &str) -> Option<(&str, &CategoryKeyword)> {
+    fn category_hits(
+        &self,
+        lowered: &str,
+        excepted: &HashSet<&str>,
+    ) -> Vec<(&str, &CategoryKeyword)> {
         self.always_block_keywords
             .iter()
             .chain(self.category_keywords.iter())
-            .find(|(_, entry)| {
+            .filter(|(_, entry)| !excepted.contains(entry.category.as_str()))
+            .filter(|(_, entry)| {
                 entry
                     .needle
                     .found_in(lowered, !entry.needle.text.contains(' '))
             })
             .map(|(keyword, entry)| (keyword.as_str(), entry))
+            .collect()
     }
 
     pub fn apply(&self, text: &str) -> Result<Outcome, FilterError> {
@@ -784,18 +808,10 @@ impl Filter {
         let mut text = text.to_owned();
 
         let lowered = text.to_lowercase();
-        let excepted = self
-            .exceptions
-            .iter()
-            .any(|exception| lowered.contains(exception.as_str()));
+        let excepted = self.excepted_categories(&lowered);
 
-        let hits = if excepted {
-            Vec::new()
-        } else {
-            let mut hits = self.conditional_hits(&text);
-            hits.extend(self.phrase_hits(&text)?);
-            hits
-        };
+        let mut hits = self.conditional_hits(&text, &excepted);
+        hits.extend(self.phrase_hits(&text, &excepted)?);
         let mut rejection: Option<String> = None;
         for (phrase, category, action) in hits {
             let rejected = record_conditional(&mut findings, category, phrase, action);
@@ -805,31 +821,30 @@ impl Filter {
             return Ok(Outcome::Blocked { reason, findings });
         }
 
-        let category_hit = if excepted {
-            None
-        } else {
-            self.category_hit(&lowered)
-        };
-        if let Some((keyword, hit)) = category_hit {
+        let category_hits = self.category_hits(&lowered, &excepted);
+        for (keyword, hit) in &category_hits {
             findings.push(Finding::CategoryKeyword {
                 category: hit.category.clone(),
-                keyword: keyword.to_owned(),
+                keyword: (*keyword).to_owned(),
                 severity: hit.severity,
                 action: hit.action,
             });
-            match hit.action {
-                Action::Block => {
-                    return Ok(Outcome::Blocked {
-                        reason: format!(
-                            "Content blocked: {} category keyword '{keyword}' detected (severity: {})",
-                            hit.category,
-                            severity_label(hit.severity)
-                        ),
-                        findings,
-                    });
-                }
-                Action::Mask => text = hit.needle.mask(&text, &self.keyword_redaction_tag)?,
-            }
+        }
+        if let Some((keyword, hit)) = category_hits
+            .iter()
+            .find(|(_, hit)| hit.action == Action::Block)
+        {
+            return Ok(Outcome::Blocked {
+                reason: format!(
+                    "Content blocked: {} category keyword '{keyword}' detected (severity: {})",
+                    hit.category,
+                    severity_label(hit.severity)
+                ),
+                findings,
+            });
+        }
+        for (_, hit) in &category_hits {
+            text = hit.needle.mask(&text, &self.keyword_redaction_tag)?;
         }
 
         for pattern in &self.patterns {
