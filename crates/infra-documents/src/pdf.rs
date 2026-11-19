@@ -1,17 +1,38 @@
-//! PDF text extraction with `pdf-extract`, bounded in size, pages, text and time.
+//! PDF text extraction with `pdf-extract`, bounded in size, pages, text, time and concurrency.
+//!
+//! A timeout cannot stop a thread that is already parsing, so the number of parses that may be
+//! running is capped: a permit is taken before the parse is spawned and is released only when the
+//! thread has really finished, however long the caller waited.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use litellm_ports::blob::BlobError;
 use litellm_ports::documents::{DocError, PdfExtractor, PdfLimits};
+use tokio::sync::Semaphore;
 
 use crate::collect_limited;
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PdfTextExtractor;
+#[derive(Debug, Clone)]
+pub struct PdfTextExtractor {
+    permits: Arc<Semaphore>,
+}
+
+impl PdfTextExtractor {
+    /// At most `max_concurrent` parses run at once, at least one.
+    pub fn new(max_concurrent: usize) -> PdfTextExtractor {
+        PdfTextExtractor::with_permits(Arc::new(Semaphore::new(max_concurrent.max(1))))
+    }
+
+    /// Shares `permits` with other users of the same limit.
+    pub fn with_permits(permits: Arc<Semaphore>) -> PdfTextExtractor {
+        PdfTextExtractor { permits }
+    }
+}
 
 fn extract(bytes: &[u8], limits: PdfLimits) -> Result<String, DocError> {
     let document = ::pdf_extract::Document::load_mem(bytes).map_err(|_| DocError::Malformed)?;
@@ -33,23 +54,35 @@ fn extract(bytes: &[u8], limits: PdfLimits) -> Result<String, DocError> {
 }
 
 async fn run(
+    permits: Arc<Semaphore>,
     body: BoxStream<'_, Result<Bytes, BlobError>>,
     limits: PdfLimits,
 ) -> Result<String, DocError> {
-    let bytes = collect_limited(body, limits.max_bytes)
+    let started = Instant::now();
+    let bytes = tokio::time::timeout(limits.timeout, collect_limited(body, limits.max_bytes))
         .await
+        .map_err(|_| DocError::Timeout)?
         .map_err(|_| DocError::Source)?
         .ok_or(DocError::TooLargeForInline)?;
+    let left = limits.timeout.saturating_sub(started.elapsed());
+    let permit = tokio::time::timeout(left, permits.acquire_owned())
+        .await
+        .map_err(|_| DocError::Busy)?
+        .map_err(|_| DocError::Failed)?;
     let work = tokio::task::spawn_blocking(move || {
-        catch_unwind(AssertUnwindSafe(|| extract(&bytes, limits)))
+        let outcome = catch_unwind(AssertUnwindSafe(|| extract(&bytes, limits)));
+        drop(permit);
+        outcome
     });
-    match work.await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => {
+    let left = limits.timeout.saturating_sub(started.elapsed());
+    match tokio::time::timeout(left, work).await {
+        Err(_) => Err(DocError::Timeout),
+        Ok(Ok(Ok(result))) => result,
+        Ok(Ok(Err(_))) => {
             tracing::error!(event = "pdf_extraction_panicked");
             Err(DocError::Failed)
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             tracing::error!(event = "pdf_extraction_failed", panic = error.is_panic());
             Err(DocError::Failed)
         }
@@ -62,10 +95,6 @@ impl PdfExtractor for PdfTextExtractor {
         body: BoxStream<'a, Result<Bytes, BlobError>>,
         limits: PdfLimits,
     ) -> BoxFuture<'a, Result<String, DocError>> {
-        Box::pin(async move {
-            tokio::time::timeout(limits.timeout, run(body, limits))
-                .await
-                .unwrap_or(Err(DocError::Timeout))
-        })
+        Box::pin(run(Arc::clone(&self.permits), body, limits))
     }
 }

@@ -1,7 +1,7 @@
 //! Zip inspection by the central directory: nothing is decompressed.
 
 use std::collections::HashSet;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -85,11 +85,8 @@ fn inspect(bytes: Bytes, limits: ZipLimits) -> Result<ZipReport, ZipError> {
             .map_err(|_| ZipError::Malformed)?;
         let name = entry.name().map_err(|_| ZipError::UnsafePath)?.into_owned();
         let parts = safe_path(&name).ok_or(ZipError::UnsafePath)?;
-        if let Some(mode) = entry.unix_mode() {
-            let kind = mode & TYPE_MASK;
-            if kind != 0 && kind != REGULAR && kind != DIRECTORY {
-                return Err(ZipError::SpecialEntry);
-            }
+        if is_special(entry.unix_mode()) {
+            return Err(ZipError::SpecialEntry);
         }
         if !seen.insert(parts.join("/")) {
             return Err(ZipError::DuplicatePath);
@@ -128,6 +125,51 @@ fn inspect(bytes: Bytes, limits: ZipLimits) -> Result<ZipReport, ZipError> {
     })
 }
 
+fn is_special(mode: Option<u32>) -> bool {
+    mode.is_some_and(|mode| {
+        let kind = mode & TYPE_MASK;
+        kind != 0 && kind != REGULAR && kind != DIRECTORY
+    })
+}
+
+fn read_entry(bytes: Bytes, path: &str, limits: ZipLimits) -> Result<Bytes, ZipError> {
+    safe_path(path).ok_or(ZipError::UnsafePath)?;
+    let mut archive =
+        ::zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| ZipError::Malformed)?;
+    let index = (0..archive.len())
+        .find(|index| {
+            archive
+                .by_index_raw(*index)
+                .ok()
+                .and_then(|entry| entry.name().ok().map(|name| name == path))
+                .unwrap_or(false)
+        })
+        .ok_or(ZipError::EntryNotFound)?;
+    let entry = archive.by_index(index).map_err(|_| ZipError::Malformed)?;
+    if is_special(entry.unix_mode()) || entry.is_dir() {
+        return Err(ZipError::SpecialEntry);
+    }
+    let declared = entry.size();
+    if declared > limits.max_unpacked_bytes {
+        return Err(ZipError::UnpackedTooLarge);
+    }
+    let mut out = Vec::new();
+    let read = entry.take(declared.saturating_add(1)).read_to_end(&mut out);
+    if let Err(error) = read {
+        let reached = u64::try_from(out.len()).is_ok_and(|read| read >= declared)
+            || error.to_string().contains("declared uncompressed size");
+        return Err(if reached {
+            ZipError::SizeMismatch
+        } else {
+            ZipError::Malformed
+        });
+    }
+    if u64::try_from(out.len()).ok() != Some(declared) {
+        return Err(ZipError::SizeMismatch);
+    }
+    Ok(Bytes::from(out))
+}
+
 impl ArchiveInspector for ZipInspector {
     fn inspect_zip<'a>(
         &'a self,
@@ -143,6 +185,27 @@ impl ArchiveInspector for ZipInspector {
                 .await
                 .map_err(|error| {
                     tracing::error!(event = "zip_inspection_panicked", panic = error.is_panic());
+                    ZipError::Failed
+                })?
+        })
+    }
+
+    fn read_entry<'a>(
+        &'a self,
+        body: BoxStream<'a, Result<Bytes, BlobError>>,
+        path: &'a str,
+        limits: ZipLimits,
+    ) -> BoxFuture<'a, Result<Bytes, ZipError>> {
+        Box::pin(async move {
+            let bytes = collect_limited(body, limits.max_archive_bytes)
+                .await
+                .map_err(|_| ZipError::Source)?
+                .ok_or(ZipError::ArchiveTooLarge)?;
+            let path = path.to_owned();
+            tokio::task::spawn_blocking(move || read_entry(bytes, &path, limits))
+                .await
+                .map_err(|error| {
+                    tracing::error!(event = "zip_read_panicked", panic = error.is_panic());
                     ZipError::Failed
                 })?
         })
