@@ -3,8 +3,8 @@
 [source]
 reference_commit = "a713ed6bab40bac7a12d6ab5f52550aa82663cac"
 reference_commit_date = "2026-10-31"
-converted_on = "2026-11-17"
-patterns_version = 1
+converted_on = "2026-11-19"
+patterns_version = 2
 
 [[file]]
 path = "patterns.json"
@@ -371,3 +371,9 @@ path = "policy_templates/uae_cultural_sensitivity.json"
 source = "litellm/proxy/guardrails/content_filter_data/policy_templates/uae_cultural_sensitivity.yaml"
 source_sha256 = "eb86cf70bebc4ec70bd840bc67b4a2ec162263f7163f5d3b1ee5b20784e172fc"
 sha256 = "2871286c05a3e299699a0c4a6f877bfa1783cbade66701c418f7eaffc66c6c10"
+
+[[file]]
+path = "competitor_intent/major_airlines.json"
+source = "litellm/proxy/guardrails/guardrail_hooks/litellm_content_filter/competitor_intent/major_airlines.json"
+source_sha256 = "622d5ea49a82c6fb9a21df874f19c82932d8a15d36ff3f1dff2347833c1f3d5d"
+sha256 = "622d5ea49a82c6fb9a21df874f19c82932d8a15d36ff3f1dff2347833c1f3d5d"
