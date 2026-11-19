@@ -1,4 +1,5 @@
 mod admission;
+mod agent;
 mod alerting;
 mod async_jobs;
 mod authz;
