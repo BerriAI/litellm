@@ -80,6 +80,7 @@ pub struct FilterSpec {
     pub pattern_redaction_format: Option<String>,
     pub keyword_redaction_tag: Option<String>,
     pub competitor_intent: Option<CompetitorSpec>,
+    pub image_model: Option<String>,
 }
 
 impl Default for FilterSpec {
@@ -92,6 +93,7 @@ impl Default for FilterSpec {
             pattern_redaction_format: None,
             keyword_redaction_tag: None,
             competitor_intent: None,
+            image_model: None,
         }
     }
 }

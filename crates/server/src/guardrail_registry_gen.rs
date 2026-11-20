@@ -63,5 +63,9 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["litellm_content_filter"],
         Arc::new(litellm_infra_guardrails_local::content_filter::ContentFilterDriver::new()),
     )?;
+    let registry = registry.register(
+        &["banned_keywords"],
+        Arc::new(litellm_infra_guardrails_local::content_filter::BannedKeywordsDriver::new()),
+    )?;
     Ok(registry)
 }

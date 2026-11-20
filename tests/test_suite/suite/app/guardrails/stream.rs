@@ -1662,8 +1662,14 @@ async fn a_stored_stream_keeps_the_text_the_guardrail_masked() {
 }
 
 fn content_filter_guard(config: Value, policy: StreamPolicy) -> Built {
-    let driver: Arc<dyn GuardrailDriver> =
-        Arc::new(litellm_infra_guardrails_local::content_filter::ContentFilterDriver::new());
+    guard_over(
+        Arc::new(litellm_infra_guardrails_local::content_filter::ContentFilterDriver::new()),
+        config,
+        policy,
+    )
+}
+
+fn guard_over(driver: Arc<dyn GuardrailDriver>, config: Value, policy: StreamPolicy) -> Built {
     let registry = StaticGuardrailRegistry::new()
         .register(&["stream_probe"], driver)
         .unwrap();
@@ -1741,6 +1747,29 @@ async fn content_filter_block_split_across_chunks_stops_the_stream_without_leaki
         !wire.contains("45-6789") && !wire.contains("123-45"),
         "{wire}"
     );
+    assert!(upstream.is_cancelled());
+    assert_eq!(statuses(&guard), vec![GuardrailStatus::Intervened]);
+}
+
+#[tokio::test]
+async fn banned_keyword_split_across_chunks_stops_the_stream_without_leaking_it() {
+    let driver =
+        Arc::new(litellm_infra_guardrails_local::content_filter::BannedKeywordsDriver::new());
+    let config = json!({"keywords": ["forbidden"], "stream_holdback_chars": 40});
+    let Built {
+        mut guard,
+        upstream,
+    } = guard_over(driver, config, StreamPolicy::Holdback { chars: 40 });
+    let mut wire = guard.push(chat_text("this is forbi")).await.unwrap();
+    let refused = guard
+        .push(chat_text(
+            "dden and then a long tail to flush the holdback window",
+        ))
+        .await;
+    assert!(refused.is_err());
+    wire.extend(guard.finish().await.unwrap());
+    let wire = joined(&wire);
+    assert!(!wire.contains("dden") && !wire.contains("forbi"), "{wire}");
     assert!(upstream.is_cancelled());
     assert_eq!(statuses(&guard), vec![GuardrailStatus::Intervened]);
 }

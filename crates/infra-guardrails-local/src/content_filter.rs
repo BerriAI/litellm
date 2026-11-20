@@ -7,4 +7,4 @@ pub mod data;
 pub mod driver;
 pub mod matcher;
 
-pub use driver::ContentFilterDriver;
+pub use driver::{BannedKeywordsDriver, ContentFilterDriver};

@@ -1208,11 +1208,13 @@ mod driver {
     use futures_util::future::BoxFuture;
     use litellm_domain::guardrails::Mode;
     use litellm_domain::guardrails::input::{
-        Direction, GuardrailInput, RequestFacts, TextPath, TextRef,
+        Direction, GuardrailInput, McpCall, McpPayload, RequestFacts, TextPath, TextRef, ToolCall,
     };
     use litellm_domain::guardrails::verdict::{BlockPresentation, BlockStatus, Verdict};
     use litellm_domain::ids::{GuardrailId, ModelGroupId};
-    use litellm_infra_guardrails_local::content_filter::ContentFilterDriver;
+    use litellm_infra_guardrails_local::content_filter::{
+        BannedKeywordsDriver, ContentFilterDriver,
+    };
     use litellm_ports::egress::{Egress, EgressError, EgressResponse};
     use litellm_ports::guardrail::{
         GuardrailCx, GuardrailDriver, ModelCallError, ModelCallReply, ModelCallRequest,
@@ -1255,10 +1257,20 @@ mod driver {
     }
 
     async fn run(
-        driver: &ContentFilterDriver,
+        driver: &dyn GuardrailDriver,
         config: Value,
         mode: Mode,
         texts: &[&str],
+    ) -> Verdict {
+        run_with(driver, config, mode, texts, (Vec::new(), None)).await
+    }
+
+    async fn run_with(
+        driver: &dyn GuardrailDriver,
+        config: Value,
+        mode: Mode,
+        texts: &[&str],
+        (tool_calls, mcp): (Vec<ToolCall>, Option<McpCall>),
     ) -> Verdict {
         let cfg = cfg(config);
         let input = GuardrailInput {
@@ -1274,9 +1286,9 @@ mod driver {
             images: Vec::new(),
             unscannable: Vec::new(),
             tools: Vec::new(),
-            tool_calls: Vec::new(),
+            tool_calls,
             structured_messages: None,
-            mcp: None,
+            mcp,
             model: ModelGroupId::new(Ulid::from_parts(1, 1)),
             stream_holdback_chars: None,
         };
@@ -1509,5 +1521,342 @@ mod driver {
         );
         let kind = DriverKind::from_name("litellm_content_filter").unwrap();
         assert_eq!(kind.data_categories(), &[DataCategory::Content]);
+    }
+
+    fn call(arguments: Value) -> ToolCall {
+        ToolCall {
+            id: None,
+            name: "lookup".to_owned(),
+            arguments,
+            kind: None,
+            server: None,
+            path: TextPath::new("/tool_calls/0"),
+        }
+    }
+
+    fn mcp(payload: McpPayload) -> McpCall {
+        McpCall {
+            server: "files".to_owned(),
+            tool: "read".to_owned(),
+            payload,
+        }
+    }
+
+    fn blocked(verdict: Verdict) -> String {
+        match verdict {
+            Verdict::Block(blocked) => blocked.reason,
+            other => panic!("expected a block, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_call_numbers_and_keys_are_read_and_a_mask_there_stops_the_call() {
+        let driver = ContentFilterDriver::new();
+        let args = |arguments: Value| (vec![call(arguments)], None);
+        let no_dash = json!({"patterns": [
+            {"pattern_type": "prebuilt", "pattern_name": "us_ssn_no_dash", "action": "BLOCK"}]});
+        let reason = blocked(
+            run_with(
+                &driver,
+                no_dash,
+                Mode::PreCall,
+                &[],
+                args(json!({"ssn": 123_456_789})),
+            )
+            .await,
+        );
+        assert_eq!(reason, "Content blocked: us_ssn_no_dash pattern detected");
+        let blocking = json!({"patterns": [
+            {"pattern_type": "prebuilt", "pattern_name": "us_ssn", "action": "BLOCK"}]});
+        let reason = blocked(
+            run_with(
+                &driver,
+                blocking.clone(),
+                Mode::PreCall,
+                &[],
+                args(json!({"outer": [{"123-45-6789": "x"}]})),
+            )
+            .await,
+        );
+        assert_eq!(reason, "Content blocked: us_ssn pattern detected");
+        let reason = blocked(
+            run_with(
+                &driver,
+                patterns(),
+                Mode::PreCall,
+                &[],
+                args(json!({"bob@example.com": 1})),
+            )
+            .await,
+        );
+        assert!(
+            reason.contains("cannot be rewritten"),
+            "a key cannot be masked: {reason}"
+        );
+        for clean in [json!({"count": 7, "name": "x"}), json!([1, 2]), json!(null)] {
+            assert!(matches!(
+                run_with(&driver, patterns(), Mode::PreCall, &[], args(clean)).await,
+                Verdict::Allow
+            ));
+        }
+        let deep = (0..101).fold(json!("x"), |inner, _| json!({ "k": inner }));
+        let reason = blocked(run_with(&driver, patterns(), Mode::PreCall, &[], args(deep)).await);
+        assert!(reason.contains("nesting depth"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn mcp_payloads_are_read_in_their_own_mode_and_cannot_be_rewritten() {
+        let driver = ContentFilterDriver::new();
+        let with = |payload| (Vec::new(), Some(mcp(payload)));
+        let ssn = json!({"path": "/x", "note": "ssn 123-45-6789"});
+        let blocking = json!({"patterns": [
+            {"pattern_type": "prebuilt", "pattern_name": "us_ssn", "action": "BLOCK"}]});
+        let reason = blocked(
+            run_with(
+                &driver,
+                blocking.clone(),
+                Mode::PreMcpCall,
+                &[],
+                with(McpPayload::Arguments(ssn.clone())),
+            )
+            .await,
+        );
+        assert_eq!(reason, "Content blocked: us_ssn pattern detected");
+        let reason = blocked(
+            run_with(
+                &driver,
+                patterns(),
+                Mode::PreMcpCall,
+                &[],
+                with(McpPayload::Arguments(json!({"to": "bob@example.com"}))),
+            )
+            .await,
+        );
+        assert!(reason.contains("cannot be rewritten"), "{reason}");
+        assert!(matches!(
+            run_with(
+                &driver,
+                blocking.clone(),
+                Mode::PostMcpCall,
+                &[],
+                with(McpPayload::Result(ssn.clone())),
+            )
+            .await,
+            Verdict::Block(_)
+        ));
+        for (mode, payload) in [
+            (Mode::PreMcpCall, McpPayload::Result(ssn.clone())),
+            (Mode::PostMcpCall, McpPayload::Arguments(ssn.clone())),
+        ] {
+            assert!(
+                matches!(
+                    run_with(&driver, blocking.clone(), mode, &[], with(payload)).await,
+                    Verdict::Allow
+                ),
+                "{mode:?} reads only the payload that belongs to it"
+            );
+        }
+        assert!(matches!(
+            run_with(
+                &driver,
+                blocking,
+                Mode::PreMcpCall,
+                &[],
+                with(McpPayload::Arguments(json!({"path": "/x"})))
+            )
+            .await,
+            Verdict::Allow
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_image_model_is_refused_with_a_clear_error_until_images_can_be_described() {
+        let driver = ContentFilterDriver::new();
+        let refused = driver
+            .validate(&cfg(json!({"image_model": "vision", "patterns": []})))
+            .await;
+        match refused {
+            Err(ConfigError::Rejected { path, reason }) => {
+                assert_eq!(path, "image_model");
+                assert!(reason.contains("not supported"), "{reason}");
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+        assert!(driver.validate(&cfg(json!({"patterns": []}))).await.is_ok());
+    }
+
+    fn banned(keywords: &[&str]) -> Value {
+        json!({ "keywords": keywords })
+    }
+
+    #[tokio::test]
+    async fn banned_keywords_preset_is_substring_case_insensitive_and_covers_streaming() {
+        let driver = BannedKeywordsDriver::new();
+        for mode in [Mode::PreCall, Mode::PostCall, Mode::DuringCall] {
+            for text in [
+                "this is FORBIDDEN stuff",
+                "unforbiddenly",
+                "the Bad Word here",
+            ] {
+                let Verdict::Block(blocked) = run(
+                    &driver,
+                    banned(&["Forbidden", "bad word"]),
+                    mode,
+                    &["fine", text],
+                )
+                .await
+                else {
+                    panic!("{mode:?} {text}");
+                };
+                assert_eq!(blocked.reason, "Keyword banned");
+                assert_eq!(
+                    blocked.presentation,
+                    BlockPresentation::Error {
+                        status: BlockStatus::BadRequest
+                    }
+                );
+            }
+            assert!(matches!(
+                run(&driver, banned(&["Forbidden"]), mode, &["nothing here"]).await,
+                Verdict::Allow
+            ));
+        }
+        assert_eq!(driver.name(), "banned_keywords");
+        assert!(!driver.supported_modes().contains(Mode::PreMcpCall));
+    }
+
+    #[tokio::test]
+    async fn banned_keywords_configuration_refuses_empty_and_wildcard_lists() {
+        let driver = BannedKeywordsDriver::new();
+        let check = |config: Value| {
+            let driver = &driver;
+            async move { driver.validate(&cfg(config)).await }
+        };
+        assert!(check(banned(&["word"])).await.is_ok());
+        assert!(
+            check(json!({"keywords": ["word"], "max_input_chars": 10, "stream_holdback_chars": 5}))
+                .await
+                .is_ok()
+        );
+        for bad in [banned(&[]), banned(&[" "]), banned(&["wild*card"])] {
+            assert_eq!(
+                check(bad).await,
+                Err(ConfigError::InvalidField {
+                    path: "keywords".to_owned()
+                })
+            );
+        }
+        assert!(matches!(
+            check(json!({"keywords": ["x"], "action": "MASK"})).await,
+            Err(ConfigError::InvalidField { .. })
+        ));
+    }
+}
+
+mod banned_keywords_license {
+    use litellm_app::guardrails::resolver::{
+        GuardrailBindError, ResolveRequest, ResolveStage, ResolvedGuardrails,
+    };
+    use litellm_domain::guardrails::mounts::{
+        RequestGuardrailFields, ResolveOptions, TeamGuardrailFlags,
+    };
+    use litellm_domain::license::feature::FeatureId;
+    use litellm_ports::guardrail::ResolveCtx;
+    use litellm_test_suite::tenant::{GuardrailFixture, InstanceSpec};
+
+    use crate::support::bounded;
+    use crate::support::guardrail_world::GuardrailWorld;
+
+    async fn resolve(
+        w: &GuardrailWorld,
+        ctx: &ResolveCtx,
+    ) -> Result<ResolvedGuardrails, GuardrailBindError> {
+        w.resolver()
+            .resolve(&ResolveRequest {
+                ctx,
+                stage: ResolveStage::PreCall,
+                team: TeamGuardrailFlags {
+                    allow_request_modification: false,
+                },
+                opts: ResolveOptions::default(),
+                fields: RequestGuardrailFields::default(),
+                requested: &[],
+            })
+            .await
+    }
+
+    fn names(resolved: &ResolvedGuardrails) -> Vec<&str> {
+        resolved
+            .set
+            .members()
+            .iter()
+            .filter_map(|m| resolved.instances.get(&m.guardrail))
+            .map(|row| row.name.as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn unlicensed_banned_keywords_preset_blocks_in_scope_requests_with_403() {
+        bounded(async {
+            let mut w = GuardrailWorld::new("gr_banned_keywords_license").await;
+            let mut preset = InstanceSpec::new("platform-banned", "banned_keywords", None);
+            preset.default_on = true;
+            let preset = GuardrailFixture::instance(&w.pool, &preset).await.unwrap();
+            GuardrailFixture::consent(&w.pool, w.a.org, preset, &["content"])
+                .await
+                .unwrap();
+            let mut filter = InstanceSpec::new("platform-filter", "litellm_content_filter", None);
+            filter.default_on = true;
+            let filter = GuardrailFixture::instance(&w.pool, &filter).await.unwrap();
+            GuardrailFixture::consent(&w.pool, w.a.org, filter, &["content"])
+                .await
+                .unwrap();
+            w.publish().await;
+
+            let refused = resolve(&w, &w.a.ctx()).await.unwrap_err();
+            assert_eq!(
+                refused,
+                GuardrailBindError::LicenseRequired {
+                    feature: FeatureId::EntGuardrailBannedKeywords
+                }
+            );
+            assert_eq!(
+                (refused.status(), refused.code()),
+                (403, "license_required")
+            );
+
+            sqlx::query!(
+                "UPDATE guardrail_configs SET default_on = false WHERE id = $1",
+                litellm_infra_postgres::ids::to_uuid(preset.ulid())
+            )
+            .execute(&w.pool)
+            .await
+            .unwrap();
+            w.publish().await;
+            assert_eq!(
+                names(&resolve(&w, &w.a.ctx()).await.unwrap()),
+                ["platform-filter"],
+                "the content filter itself needs no license"
+            );
+
+            sqlx::query!(
+                "UPDATE guardrail_configs SET default_on = true WHERE id = $1",
+                litellm_infra_postgres::ids::to_uuid(preset.ulid())
+            )
+            .execute(&w.pool)
+            .await
+            .unwrap();
+            w.publish().await;
+            w.kit.grant(&["ent_guardrail.banned_keywords"]).await;
+            let mut both = names(&resolve(&w, &w.a.ctx()).await.unwrap())
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            both.sort();
+            assert_eq!(both, ["platform-banned", "platform-filter"]);
+            w.close().await;
+        })
+        .await;
     }
 }
