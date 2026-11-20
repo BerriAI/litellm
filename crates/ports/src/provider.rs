@@ -149,6 +149,7 @@ pub struct DeploymentView<'a> {
 pub struct ModelFlags {
     pub reasoning: bool,
     pub thinking_always_on: bool,
+    pub adaptive_thinking: bool,
     pub function_calling: bool,
     pub response_schema: bool,
 }
@@ -160,6 +161,7 @@ impl ModelFlags {
         ModelFlags {
             reasoning: has("reasoning"),
             thinking_always_on: has("thinking_always_on"),
+            adaptive_thinking: has("adaptive_thinking"),
             function_calling: has("function_calling"),
             response_schema: has("response_schema"),
         }

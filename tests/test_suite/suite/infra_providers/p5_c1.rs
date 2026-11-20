@@ -212,6 +212,7 @@ async fn send_spec(
 const PLAIN: ModelFlags = ModelFlags {
     reasoning: false,
     thinking_always_on: false,
+    adaptive_thinking: false,
     function_calling: false,
     response_schema: false,
 };
@@ -2366,6 +2367,7 @@ fn only(flag: &str) -> ModelFlags {
     ModelFlags {
         reasoning: flag == "reasoning",
         thinking_always_on: flag == "thinking_always_on",
+        adaptive_thinking: flag == "adaptive_thinking",
         function_calling: flag == "function_calling",
         response_schema: flag == "response_schema",
     }
@@ -2598,6 +2600,7 @@ fn the_catalog_reads_the_unprefixed_thinking_always_on_key_and_a_missing_flag_is
         ModelFlags {
             reasoning: true,
             thinking_always_on: true,
+            adaptive_thinking: false,
             function_calling: false,
             response_schema: false
         }
@@ -3211,14 +3214,8 @@ async fn ovhcloud_and_hosted_vllm_transcribe_at_their_declared_path_metered_in_s
     for (id, base_path) in [("ovhcloud", "/v1"), ("hosted_vllm", "")] {
         let (seconds, sent) = transcribe_to(id, base_path).await;
         assert_eq!(seconds, Decimal::new(35, 1), "{id}");
-        let declared = ProviderSpec::from_toml(spec_text(id))
-            .unwrap()
-            .endpoint
-            .paths
-            .audio_transcriptions
-            .unwrap();
-        assert_eq!(sent.path, format!("{base_path}{declared}"), "{id}");
-        assert!(sent.path.ends_with("/audio/transcriptions"), "{id}");
+        // Both paths per the vendor pages checked 2026-11-15: ovhcloud AI Endpoints audio models, vLLM speech-to-text
+        assert_eq!(sent.path, "/v1/audio/transcriptions", "{id}");
         assert_eq!(
             sent.header("authorization"),
             Some(format!("Bearer {SECRET}").as_str()),
@@ -3260,5 +3257,66 @@ async fn hosted_vllm_rerank_posts_the_query_and_documents_under_its_version_pref
     assert_eq!(
         sent.json(),
         json!({"model": "upstream-model", "query": "q", "documents": ["a", "b"], "top_n": 1})
+    );
+}
+
+#[tokio::test]
+async fn tencent_sends_adaptive_for_enabled_only_when_the_catalog_marks_the_model_adaptive() {
+    for (extra, adaptive, plain) in [
+        (json!({"reasoning_effort": "high"}), "adaptive", "enabled"),
+        (
+            json!({"thinking": {"type": "enabled"}}),
+            "adaptive",
+            "enabled",
+        ),
+        (
+            json!({"thinking": {"type": "disabled"}}),
+            "disabled",
+            "disabled",
+        ),
+        (json!({"reasoning_effort": "none"}), "disabled", "disabled"),
+    ] {
+        let (result, server) =
+            send_flagged("tencent", Some(only("adaptive_thinking")), extra.clone()).await;
+        result.unwrap();
+        assert_eq!(
+            server.requests()[0].json()["thinking"]["type"],
+            adaptive,
+            "{extra}"
+        );
+        let (result, server) = send_flagged("tencent", Some(PLAIN), extra.clone()).await;
+        result.unwrap();
+        assert_eq!(
+            server.requests()[0].json()["thinking"]["type"],
+            plain,
+            "{extra}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tencent_keeps_an_integer_budget_and_drops_any_other_when_it_turns_enabled_into_adaptive() {
+    let adaptive = Some(only("adaptive_thinking"));
+    let (result, server) = send_flagged(
+        "tencent",
+        adaptive,
+        json!({"thinking": {"type": "enabled", "budget_tokens": 64}}),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["thinking"],
+        json!({"type": "adaptive", "budget_tokens": 64})
+    );
+    let (result, server) = send_flagged(
+        "tencent",
+        adaptive,
+        json!({"thinking": {"type": "enabled", "budget_tokens": "auto"}}),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        server.requests()[0].json()["thinking"],
+        json!({"type": "adaptive"})
     );
 }

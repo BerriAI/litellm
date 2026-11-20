@@ -886,3 +886,24 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 未实现：opencode_go | OpenCode Go 密钥 | 逐模型选择协议路径（Responses、Messages、Chat、Google）需要引擎里按模型选端点，且直连鉴权头没有写（未核实），待用户裁定 |
 | 未实现：perplexity | Perplexity 密钥 | Sonar chat 支持已于 2026-09-27 结束，请求被改写成 Agent API，用量字段与搜索计费字段在读到的页面上都没有，待用户裁定是否仍做 |
 | 未实现：codestral、text-completion-codestral | Mistral 密钥 | FIM 路径 `https://api.mistral.ai/v1/fim/completions` 已读到，但响应形状（chat 形还是 completions 形）没读到，转换钩子无证据，专用主机 `codestral.mistral.ai` 未核实 |
+
+## 65. P5 Task 33 登记（D4 的 dashscope、qwen_ai_platform、qwencloud、minimax、tencent、volcengine chat，ovhcloud 与 hosted_vllm 的转写与 rerank，E-P5T33-1、E-P5T33-2）
+
+下列事实取自 2026-11-15 读到的厂商页（doc，未录制）。标"未核实"的项没有写进 spec，缺凭据则 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| dashscope、qwen_ai_platform、qwencloud chat | DashScope 密钥（按区域） | 密钥只在创建它的区域有效，默认基址取参考实现（`dashscope.aliyuncs.com`、`dashscope-intl.aliyuncs.com`），qwencloud 与 qwen_ai_platform 的品牌与主机对应只有参考实现一个来源（未核实），`enable_thinking` 为 false 时部分模型是否拒绝，输出上限是否强制与是否计入思考 token（未核实），Anthropic 形 `/apps/anthropic`、embeddings、`X-DashScope-Async` 头未声明 |
+| minimax chat | MiniMax 密钥 | `thinking.type` 的 adaptive 与 disabled 对各模型的取值，`reasoning_effort` 取值，`service_tier` priority，`n` 只有 1，`cache_control` 是否被接受（页面没写，按计划剥离，参考实现保留），国内主机 `api.minimaxi.com` 页面上没有（未核实，部署自写基址） |
+| tencent chat | TokenHub 密钥（按站点） | 基址取厂商页的 `tokenhub-intl.tencentmaas.com`，参考实现是 `tokenhub-intl.tencentcloudmaas.com`，两者不同，以厂商页为准，需录制确认哪个主机可用，输出上限参数名（未核实），`thinking.type` 为 adaptive 的模型集合取自目录标志 |
+| volcengine chat | 火山方舟密钥 | `thinking.type` 的 auto 页面已读部分没有（参考实现允许），部分模型不支持 `stream_options.include_usage`，`max_tokens` 与 `max_completion_tokens` 不能同时设，输出上限是否强制（未核实） |
+| ovhcloud 转写 | OVHcloud 密钥 | 默认 `response_format` 是 `verbose_json`，用量以秒计，匿名可用但有限流（spec 的鉴权未设可选） |
+| hosted_vllm 转写与 rerank | 自建 vLLM 服务 | `/v1/audio/transcriptions` 只在 `diarized_json` 报用量，`/v1/rerank` 的 usage 结构未定义，二者按准入上界结算直到录制，非 vLLM 的服务可能两者都没有 |
+| 未实现：manus | Manus 密钥 | 鉴权头、端点、用量页面没读到（未核实），v1 文件接口已进入下线期，预签名上传的 PUT 不得带 Manus 凭据 |
+| 未实现：meta | Meta 密钥 | 参考实现的 `api.meta.ai` 与旧 Llama API 是两套接口，厂商页没读，待用户裁定 |
+| 未实现：chatgpt、github_copilot | 订阅账号 | 没有官方文档的后端，用户裁定不实现，保持搁置 |
+| 未实现：databricks | Databricks 工作区 | 鉴权头页面没写，流式每块都带 usage，spec 没有凭据类型字段 |
+| 未实现：dashscope 系的 rerank、img、imgedit、tts、video，minimax 的 tts 与 video | 各自密钥 | 线格式不是 OpenAI 形，引擎的视频作业只支持"同一前缀下创建与按 id 轮询"，dashscope 的轮询在 `/api/v1/tasks/{id}`，minimax 用查询参数且业务错误在 200 里，`X-DashScope-Async` 头只能整份 spec 声明，扩引擎需单独裁定 |
+| 未实现：tencent img、imgedit | 腾讯云密钥 | 签名接口（TC3-HMAC-SHA256 未核实），不是 Bearer |
+| 未实现：modelscope img、deepinfra 与 huggingface rerank、openrouter img | 各自密钥 | 官方页面没内容或路径未核实，openrouter 的用量单位不明，编辑与生成同一路径 |
+| 未实现：hosted_vllm 的 img、imgedit、video、files，volcengine 与 qwen 的 video，edenai、cometapi、nvidia_nim 各端点 | 各自密钥 | vLLM 不提供这些端点，其余未读到页面或属搁置项 |
