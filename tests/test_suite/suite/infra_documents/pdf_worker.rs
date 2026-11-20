@@ -288,7 +288,7 @@ async fn the_global_limit_holds_across_organizations() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_the_parse_kills_the_child_and_returns_the_permits_only_after_it_is_gone() {
     bounded(async {
         let dir = litellm_test_suite::workspace_root()
@@ -322,7 +322,6 @@ async fn dropping_the_parse_kills_the_child_and_returns_the_permits_only_after_i
         let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_owned();
         assert!(child_alive(&pid), "the child runs while the parse is awaited");
         first.abort();
-        assert!(first.await.unwrap_err().is_cancelled());
         let mut returned = false;
         for _ in 0..10_000 {
             if global.available_permits() == 1 {
@@ -333,6 +332,7 @@ async fn dropping_the_parse_kills_the_child_and_returns_the_permits_only_after_i
         }
         assert!(returned, "the permits come back after the parse is dropped");
         assert!(!child_alive(&pid), "the child {pid} is gone when its permits are back");
+        assert!(first.await.unwrap_err().is_cancelled());
         assert_eq!(
             run(&extractor, pdf(&["x"]), limits(org, Duration::from_secs(20))).await,
             Ok("done".to_owned()),
