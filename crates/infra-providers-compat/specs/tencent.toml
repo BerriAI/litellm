@@ -1,5 +1,5 @@
 # Tencent TokenHub (plan P5 Task 33a, batch D4). Evidence: https://cloud.tencent.com/document/product/1823/130079 and /131208 (checked 2026-11-15, doc, not recorded) for the hosts https://tokenhub.tencentmaas.com/v1 (Guangzhou) and https://tokenhub-intl.tencentmaas.com/v1 (Singapore), POST /chat/completions, Bearer auth, the thinking object {type: enabled | disabled | adaptive} and reasoning_effort, a separate parameter whose values differ per model.
-# The reference (litellm/llms/tencent) names tokenhub-intl.tencentcloudmaas.com, a host the page does not show: the page's host is declared and the difference is in the live register. A key works only on the site it was created on, so a deployment of the other site writes its base. The page does not name the output cap parameter, max_tokens is used and unverified. The hook turns reasoning_effort into thinking as the reference does (lossy: the level is dropped) and leaves an explicit thinking object as sent. The reference's coercion of enabled to adaptive for adaptive-only models needs a catalog flag outside the four ruled ones, so it is not done. Messages, images and image edit are not declared here.
+# The reference (litellm/llms/tencent) names tokenhub-intl.tencentcloudmaas.com, a host the page does not show: the page's host is declared and the difference is in the live register. A key works only on the site it was created on, so a deployment of the other site writes its base. The page does not name the output cap parameter, max_tokens is used and unverified. The hook turns reasoning_effort into thinking as the reference does (lossy: the level is dropped) leaves an explicit thinking object as sent and turns enabled into adaptive for a model whose catalog entry supports adaptive thinking. A model the catalog does not list is taken as a closable thinking model. Messages, images and image edit are not declared here.
 schema_version = 1
 id = "tencent"
 display_name = "Tencent TokenHub"
@@ -60,3 +60,7 @@ file_input = "unbounded"
 
 [capabilities]
 tools = true
+
+[capabilities.unknown_model]
+reasoning = true
+function_calling = true

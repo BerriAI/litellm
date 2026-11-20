@@ -773,6 +773,7 @@ pub struct ParamTable {
 pub enum CapabilityFlag {
     Reasoning,
     ThinkingAlwaysOn,
+    AdaptiveThinking,
     FunctionCalling,
     ResponseSchema,
 }
@@ -782,6 +783,7 @@ impl CapabilityFlag {
         match self {
             CapabilityFlag::Reasoning => flags.reasoning,
             CapabilityFlag::ThinkingAlwaysOn => flags.thinking_always_on,
+            CapabilityFlag::AdaptiveThinking => flags.adaptive_thinking,
             CapabilityFlag::FunctionCalling => flags.function_calling,
             CapabilityFlag::ResponseSchema => flags.response_schema,
         }
@@ -1106,6 +1108,8 @@ pub struct UnknownModelProfile {
     #[serde(default)]
     pub thinking_always_on: bool,
     #[serde(default)]
+    pub adaptive_thinking: bool,
+    #[serde(default)]
     pub function_calling: bool,
     #[serde(default)]
     pub response_schema: bool,
@@ -1116,6 +1120,7 @@ impl UnknownModelProfile {
         ModelFlags {
             reasoning: self.reasoning,
             thinking_always_on: self.thinking_always_on,
+            adaptive_thinking: self.adaptive_thinking,
             function_calling: self.function_calling,
             response_schema: self.response_schema,
         }
