@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_org, name, card, card_version, backend_kind, backend_url,\n                      credential_id, static_headers, passthrough_headers, kill_switch, enabled,\n                      execution_mode, price, require_trace_id, guardrails, limit_policy,\n                      visibility, identity_managed, created_by_user_id,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\",\n                      version\n                 FROM agents WHERE deleted_at IS NULL ORDER BY id",
+  "query": "SELECT id, owner_org, name, card, card_version, backend_kind, backend_url, credential_id,\n                  passthrough_headers, secrets, secrets_team, enabled, execution_mode, price,\n                  require_trace_id, guardrails, limit_policy, visibility, identity_managed,\n                  created_by_user_id,\n                  (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                  (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\",\n                  version\n             FROM agents WHERE id = $1 AND deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -45,18 +45,18 @@
       },
       {
         "ordinal": 8,
-        "name": "static_headers",
-        "type_info": "Jsonb"
-      },
-      {
-        "ordinal": 9,
         "name": "passthrough_headers",
         "type_info": "TextArray"
       },
       {
+        "ordinal": 9,
+        "name": "secrets",
+        "type_info": "Bytea"
+      },
+      {
         "ordinal": 10,
-        "name": "kill_switch",
-        "type_info": "Jsonb"
+        "name": "secrets_team",
+        "type_info": "Uuid"
       },
       {
         "ordinal": 11,
@@ -120,7 +120,9 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Uuid"
+      ]
     },
     "nullable": [
       false,
@@ -132,7 +134,7 @@
       true,
       true,
       false,
-      false,
+      true,
       true,
       false,
       false,
@@ -148,5 +150,5 @@
       false
     ]
   },
-  "hash": "ce300c55ae34d94a372f55874b2b6ad727cc8ce3cf94f0daccc10c263883030b"
+  "hash": "542c7fb791450101fb547cb0b73ecc44252417a9d954d5b1b80757a767205597"
 }

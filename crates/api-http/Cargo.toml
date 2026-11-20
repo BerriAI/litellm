@@ -33,3 +33,5 @@ serde.workspace = true
 url.workspace = true
 cookie.workspace = true
 tungstenite.workspace = true
+multer.workspace = true
+sha2.workspace = true

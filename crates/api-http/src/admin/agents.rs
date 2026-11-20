@@ -13,7 +13,7 @@ use axum::routing::{delete, get, post};
 use http::StatusCode;
 use litellm_app::agents::{
     AgentError, AgentFlows, CredentialEdit, CredentialEdits, DiscoverRequest, DiscoveryMode, Fired,
-    Grantee, MASK,
+    Grantee, IdempotencyRequest, MASK,
 };
 use litellm_domain::ids::{AgentId, CredentialId, GrantId, OrgId, ProjectId, TeamId};
 use litellm_domain::platform::agent::kill_switch::KillSwitchConfig;
@@ -22,9 +22,12 @@ use litellm_domain::platform::agent::record::{Agent, AgentSpec, CardVersion, Exe
 
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::error::AdminError;
-use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
+use super::extract::{
+    AdminAuthority, AdminCaller, Group, IdempotencyKey, IfMatch, Page, json_body,
+};
 use super::{created, no_content, ok, path_id};
 use crate::session::{PublicEdge, json_reply};
 
@@ -92,6 +95,7 @@ impl From<AgentError> for AdminError {
                 "an agent of this owner already uses the name",
             ),
             AgentError::VersionConflict => AdminError::version_conflict(),
+            AgentError::IdempotencyMismatch => AdminError::idempotency_mismatch(),
             AgentError::NotGlobal => AdminError::new(
                 StatusCode::CONFLICT,
                 "not_global",
@@ -300,16 +304,57 @@ async fn list<Au: AdminAuthority, S: AgentFlows>(
     Ok(page.reply(agents, |agent| agent.id.to_string(), agent_json))
 }
 
+fn key_names(value: &mut Value) {
+    if let Value::Object(map) = value {
+        let names: Vec<Value> = map.keys().cloned().map(Value::String).collect();
+        *value = Value::Array(names);
+    }
+}
+
+/// The digest an idempotency record keeps of a create: the request with the values of its secret
+/// fields (header values, query values and the body of the kill switch) reduced to their names.
+fn request_digest(request: &Value) -> [u8; 32] {
+    let mut canonical = request.clone();
+    if let Some(map) = canonical.as_object_mut() {
+        if let Some(headers) = map.get_mut("static_headers") {
+            key_names(headers);
+        }
+        if let Some(Value::Object(kill)) = map.get_mut("kill_switch") {
+            for field in ["headers", "query_params", "body"] {
+                if let Some(value) = kill.get_mut(field) {
+                    key_names(value);
+                }
+            }
+        }
+    }
+    Sha256::digest(canonical.to_string().as_bytes()).into()
+}
+
 async fn create<Au: AdminAuthority, S: AgentFlows>(
     State(st): State<Group<Au, S>>,
     caller: AdminCaller,
+    idempotency: IdempotencyKey,
     req: Request,
 ) -> Result<Response, AdminError> {
     let (parts, body) = req.into_parts();
-    let body: AgentBody = json_body(&parts.headers, body).await?;
+    let raw: Value = json_body(&parts.headers, body).await?;
+    let digest = request_digest(&raw);
+    let body: AgentBody = serde_json::from_value(raw)
+        .map_err(|_| AdminError::bad_request("the body is not a valid request"))?;
     let (spec, _) = spec_of(body)?;
-    let agent = st.service.create(&caller.actor, spec).await?;
-    Ok(created(&agent_json(&agent)))
+    let request = idempotency.0.map(|key| IdempotencyRequest {
+        key,
+        request_sha256: digest,
+    });
+    let outcome = st
+        .service
+        .create_idempotent(&caller.actor, spec, request)
+        .await?;
+    if outcome.replayed {
+        Ok(ok(&agent_json(&outcome.agent)))
+    } else {
+        Ok(created(&agent_json(&outcome.agent)))
+    }
 }
 
 async fn read<Au: AdminAuthority, S: AgentFlows>(

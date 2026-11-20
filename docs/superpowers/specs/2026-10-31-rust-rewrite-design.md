@@ -5421,6 +5421,8 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 
 语义搜索（`GET /v1/agents?query=`）：与 skills 相同的实例内向量检索方式，embedding 作为子调用计费。
 
+**[用户裁定，实现回写]** agent 的向量只保存在实例内（键为 agent id、版本与 embedding 模型，缓存没有的在搜索时嵌入），不写入 `agents` 表，因此不是“写入时计算并持久化”；agent 文本的嵌入以其所有者的 system team（全局 agent 为 platform-system）计费，查询的嵌入计入调用者，两者都使用搜索方组织的 `skill_search_embedding_model`（全局 agent 没有自己的组织）。skills 的向量持久化在 `skills.embedding`，并与计算它的模型 `skills.embedding_model` 一起保存，模型变更后下一次搜索重新嵌入。agent 的 `static_headers` 与 kill switch 一起用所有者 system team 的数据密钥封存在 `agents.secrets`，所用团队记在 `agents.secrets_team`。
+
 ---
 
 #### 8.23.8 RAG

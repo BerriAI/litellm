@@ -17,18 +17,22 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::{any, get};
 use axum::serve::ListenerExt;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use futures_util::future::BoxFuture;
 use litellm_app::UlidGen;
+use litellm_app::agents::SystemTeamSealer;
 use litellm_app::agents::{
     AgentCredentials, AgentDeps, AgentError, AgentService, AgentTimeouts, CredentialEdit,
     CredentialEdits, CredentialOwner, CredentialsUnavailable, DiscoverRequest, DiscoveryMode,
-    ListQuery, MASK, SearchQuery,
+    IdempotencyRequest, ListQuery, MASK, SearchQuery,
 };
 use litellm_app::auth::Principal;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::router::smart::Embedder;
+use litellm_app::secrets::TeamSealer;
 use litellm_app::subcall::{EmbedReply, SubCallError, SubCallParent};
-use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{AgentId, CredentialId, EventId, GrantId, OrgId, TeamId, UserId};
 use litellm_domain::platform::agent::kill_switch::{
     KillAuth, KillMethod, KillOutcome, KillSwitchConfig,
@@ -39,10 +43,15 @@ use litellm_domain::platform::agent::record::{
 use litellm_infra_http::{HttpAgentOutbound, HttpClients, HttpConfig};
 use litellm_infra_postgres::agents::{PgAgentRepo, PgSearchModels};
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::team_deks::PgTeamDekRepo;
+use litellm_infra_secrets::KeyRing;
 use litellm_ports::config::Grantee;
 use litellm_ports::platform::{AgentRepo, AgentScope};
+use litellm_ports::secrets::KekId;
 use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
 use litellm_util::secret::SecretValue;
+use rand::RngCore;
+use rand::rngs::OsRng;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
@@ -228,13 +237,15 @@ impl Embedder for SharedEmbed {
     }
 }
 
-type Svc =
-    AgentService<PgAgentRepo, HttpAgentOutbound, SharedCreds, SharedEmbed, PgSearchModels, UlidGen>;
+type Svc = AgentService<Repo, HttpAgentOutbound, SharedCreds, SharedEmbed, PgSearchModels, UlidGen>;
+type Sealer = TeamSealer<KeyRing, PgTeamDekRepo>;
+type Repo = PgAgentRepo<SystemTeamSealer<Sealer>>;
 
 struct Env {
     rig: Rig,
     svc: Svc,
-    repo: PgAgentRepo,
+    repo: Repo,
+    platform_team: TeamId,
     pool: PgPool,
     creds: Arc<Creds>,
     asked: Arc<Asked>,
@@ -261,7 +272,25 @@ async fn env(case: &str) -> Env {
     let outbound = HttpAgentOutbound::new(clients, vec!["127.0.0.0/8".parse().unwrap()]);
     let creds = Arc::new(Creds::default());
     let asked = Arc::new(Asked::default());
-    let repo = PgAgentRepo::new(rig.pools());
+    let platform_team = make_platform_system(&mut rig).await;
+    let mut material = [0u8; 32];
+    OsRng.fill_bytes(&mut material);
+    let ring = KeyRing::from_material(
+        KekId("responses-kek".to_owned()),
+        SecretValue::new(STANDARD.encode(material)),
+    )
+    .unwrap();
+    let team_sealer = Arc::new(TeamSealer::new(
+        ring,
+        PgTeamDekRepo::new(rig.pools()),
+        rig.services().snapshot.clone(),
+        Duration::from_secs(60),
+        16,
+    ));
+    let repo = PgAgentRepo::new(
+        rig.pools(),
+        SystemTeamSealer::new(team_sealer, rig.services().snapshot.clone()),
+    );
     let svc = AgentService::new(
         AgentDeps {
             repo: repo.clone(),
@@ -302,6 +331,7 @@ async fn env(case: &str) -> Env {
         rig,
         svc,
         repo,
+        platform_team,
         pool,
         creds,
         asked,
@@ -327,20 +357,20 @@ async fn credential(env: &Env, org: Option<OrgId>, secret: &str) -> CredentialId
     id
 }
 
-/// Makes a new organization the platform's system organization, so that maintenance work for
-/// global agents has a system team to run as. Returns that team.
-async fn platform_system(env: &mut Env) -> TeamId {
-    let platform = env.rig.other_org().await;
-    let team = mark_system(&env.rig, platform).await;
+/// Makes a new organization the platform's system organization, so that global agents have a
+/// system team to seal their secrets under and to run maintenance work as. Returns that team.
+async fn make_platform_system(rig: &mut Rig) -> TeamId {
+    let platform = rig.other_org().await;
+    let team = mark_system(rig, platform).await;
     sqlx::query!(
         "UPDATE organizations SET is_system = true WHERE id = $1",
         to_uuid(platform.ulid())
     )
-    .execute(&env.pool)
+    .execute(rig.pg())
     .await
     .unwrap();
-    env.rig.bump_org(platform).await;
-    env.rig.publish().await;
+    rig.bump_org(platform).await;
+    rig.publish().await;
     TeamId::new(uuid_ulid(team))
 }
 
@@ -407,7 +437,7 @@ fn audit_entry() -> AuditEntry {
 async fn insert_direct(env: &Env, spec: &AgentSpec) -> AgentId {
     let id = AgentId::new(Ulid::new());
     env.repo
-        .create(&audit_entry(), id, spec, None)
+        .create(&audit_entry(), id, spec, None, None)
         .await
         .unwrap();
     id
@@ -1414,8 +1444,7 @@ async fn grant_to_org(env: &Env, agent: AgentId) {
 #[serial_test::serial(pg_heavy)]
 async fn agent_search_ranks_by_cosine_over_visible_agents_only() {
     bounded(async {
-        let mut env = env("agent_search").await;
-        platform_system(&mut env).await;
+        let env = env("agent_search").await;
         let translator = named_agent(&env, Some(env.org), "translator", "translate text").await;
         let reader = named_agent(&env, Some(env.org), "reader", "extract pdf pdf pdf").await;
         let granted = named_agent(&env, None, "granted-translator", "translate translate").await;
@@ -1474,8 +1503,8 @@ async fn agent_search_ranks_by_cosine_over_visible_agents_only() {
 #[serial_test::serial(pg_heavy)]
 async fn query_embedding_is_billed_to_the_caller_and_maintenance_embeddings_to_the_system_team() {
     bounded(async {
-        let mut env = env("agent_search_billing").await;
-        let platform_team = platform_system(&mut env).await;
+        let env = env("agent_search_billing").await;
+        let platform_team = env.platform_team;
         named_agent(&env, Some(env.org), "translator", "translate").await;
         let shared = named_agent(&env, None, "shared-translator", "translate").await;
         grant_to_org(&env, shared).await;
@@ -1896,6 +1925,206 @@ async fn stored_secrets_are_only_reused_for_the_address_they_were_stored_for() {
             replaced,
             Ok(3),
             "secrets sent in clear move with the address"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn secrets_are_sealed_at_rest_under_the_owners_system_team() {
+    bounded(async {
+        let env = env("agent_sealed").await;
+        let org_team = org_system_team(&env.rig, env.org).await;
+        let mut sensitive = spec(Some(env.org), "sealed-org");
+        sensitive
+            .static_headers
+            .insert("x-token".to_owned(), CANARY.to_owned());
+        let org_agent = env.svc.create(&env.org_admin, sensitive).await.unwrap();
+        let mut global = with_kill(
+            None,
+            "sealed-global",
+            webhook("https://hook.example.com/stop", KillMethod::Post),
+        );
+        global
+            .static_headers
+            .insert("x-token".to_owned(), CANARY.to_owned());
+        let global_agent = env.svc.create(&env.platform, global).await.unwrap();
+        let plain = env
+            .svc
+            .create(&env.platform, spec(None, "no-secrets"))
+            .await
+            .unwrap();
+
+        let row = |agent: AgentId| {
+            let pool = env.pool.clone();
+            async move {
+                sqlx::query!(
+                    "SELECT secrets, secrets_team FROM agents WHERE id = $1",
+                    to_uuid(agent.ulid())
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let org_row = row(org_agent.id).await;
+        let sealed = org_row.secrets.unwrap();
+        assert!(!sealed.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()));
+        assert_eq!(org_row.secrets_team, Some(org_team));
+        let global_row = row(global_agent.id).await;
+        assert_eq!(
+            global_row.secrets_team,
+            Some(to_uuid(env.platform_team.ulid())),
+            "a global agent is sealed under the platform's system team"
+        );
+        let none = row(plain.id).await;
+        assert!(none.secrets.is_none() && none.secrets_team.is_none());
+
+        let read = env.svc.get(&env.org_admin, org_agent.id).await.unwrap();
+        assert_eq!(read.spec.static_headers["x-token"], CANARY);
+        let read = env.svc.get(&env.platform, global_agent.id).await.unwrap();
+        assert!(read.spec.kill_switch.is_some());
+
+        sqlx::query!(
+            "UPDATE agents SET secrets_team = $2 WHERE id = $1",
+            to_uuid(org_agent.id.ulid()),
+            to_uuid(env.platform_team.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            env.svc.get(&env.org_admin, org_agent.id).await,
+            Err(AgentError::Unavailable),
+            "secrets that do not open are an error, never empty headers"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn create_with_an_idempotency_key_is_replayed_and_a_different_request_is_refused() {
+    bounded(async {
+        let env = env("agent_idempotency").await;
+        let request = |digest: u8| IdempotencyRequest {
+            key: "key-1".to_owned(),
+            request_sha256: [digest; 32],
+        };
+        let first = env
+            .svc
+            .create_idempotent(&env.platform, spec(None, "once"), Some(request(1)))
+            .await
+            .unwrap();
+        assert!(!first.replayed);
+        let again = env
+            .svc
+            .create_idempotent(&env.platform, spec(None, "once"), Some(request(1)))
+            .await
+            .unwrap();
+        assert!(again.replayed);
+        assert_eq!(again.agent.id, first.agent.id);
+        assert_eq!(
+            env.svc
+                .create_idempotent(&env.platform, spec(None, "once"), Some(request(2)))
+                .await,
+            Err(AgentError::IdempotencyMismatch)
+        );
+        let count = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM agents"#)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let other_user = Actor {
+            subject: Subject {
+                caller: Caller::Key {
+                    key: litellm_domain::ids::ApiKeyId::new(Ulid::new()),
+                    owner_user: Some(env.rig.stack.fx.owner),
+                    scopes: std::collections::BTreeSet::from([
+                        KeyScope::AdminRead,
+                        KeyScope::AdminWrite,
+                    ]),
+                },
+                grants: vec![RoleGrant {
+                    role: Role::PlatformAdmin,
+                    scope: RoleScope::Platform,
+                }],
+            },
+            audit_id: "other".to_owned(),
+        };
+        let separate = env
+            .svc
+            .create_idempotent(&other_user, spec(None, "twice"), Some(request(1)))
+            .await
+            .unwrap();
+        assert!(!separate.replayed, "the key belongs to its caller");
+
+        let failed = env
+            .svc
+            .create_idempotent(
+                &env.platform,
+                spec(None, "once"),
+                Some(IdempotencyRequest {
+                    key: "key-2".to_owned(),
+                    request_sha256: [3; 32],
+                }),
+            )
+            .await;
+        assert_eq!(failed, Err(AgentError::Duplicate));
+        let records = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM idempotency_keys WHERE key = 'key-2'"#
+        )
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            records, 0,
+            "a refused create leaves no record, the key can be retried"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_changed_embedding_model_re_embeds_the_agents() {
+    bounded(async {
+        let env = env("agent_model_change").await;
+        named_agent(&env, Some(env.org), "translator", "translate").await;
+        let caller = principal(&env).await;
+        let query = ListQuery {
+            health_check: false,
+            search: Some(SearchQuery {
+                text: "translate".to_owned(),
+                top_k: 5,
+            }),
+        };
+        for model in ["embed", "embed-2"] {
+            sqlx::query!(
+                "UPDATE organizations SET skill_search_embedding_model = $2 WHERE id = $1",
+                to_uuid(env.org.ulid()),
+                model
+            )
+            .execute(&env.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                env.svc.listing(&caller, query.clone()).await.unwrap().len(),
+                1
+            );
+        }
+        let calls = env.asked.calls();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].1, "embed");
+        assert_eq!(calls[2].1, "embed-2");
+        assert!(
+            calls[2].2[0].contains("translator"),
+            "the agent text was embedded again"
         );
         env.rig.close().await;
     })

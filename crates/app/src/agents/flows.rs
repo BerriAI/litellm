@@ -8,13 +8,14 @@ use litellm_domain::ids::{AgentId, GrantId};
 use litellm_domain::platform::agent::record::{Agent, AgentSpec};
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::Grantee;
-use litellm_ports::platform::{AgentGrant, AgentOutbound, AgentRepo, SearchModelSource};
+use litellm_ports::platform::{AgentGrant, AgentOutbound, AgentRepo, Created, SearchModelSource};
 use litellm_ports::tenancy::Actor;
 use serde_json::Value;
 
 use super::kill_switch::{AgentCredentials, Fired};
 use super::service::{
-    AgentError, AgentService, CredentialEdits, DiscoverRequest, ListQuery, Listed,
+    AgentError, AgentService, CredentialEdits, DiscoverRequest, IdempotencyRequest, ListQuery,
+    Listed,
 };
 use crate::auth::Principal;
 use crate::router::smart::Embedder;
@@ -25,6 +26,13 @@ pub trait AgentFlows: Send + Sync + 'static {
         actor: &Actor,
         spec: AgentSpec,
     ) -> impl Future<Output = Result<Agent, AgentError>> + Send;
+
+    fn create_idempotent(
+        &self,
+        actor: &Actor,
+        spec: AgentSpec,
+        idempotency: Option<IdempotencyRequest>,
+    ) -> impl Future<Output = Result<Created, AgentError>> + Send;
 
     fn get(
         &self,
@@ -110,6 +118,15 @@ where
         spec: AgentSpec,
     ) -> impl Future<Output = Result<Agent, AgentError>> + Send {
         AgentService::create(self, actor, spec)
+    }
+
+    fn create_idempotent(
+        &self,
+        actor: &Actor,
+        spec: AgentSpec,
+        idempotency: Option<IdempotencyRequest>,
+    ) -> impl Future<Output = Result<Created, AgentError>> + Send {
+        AgentService::create_idempotent(self, actor, spec, idempotency)
     }
 
     fn get(

@@ -13,8 +13,8 @@ use litellm_api_http::admin::agents;
 use litellm_api_http::admin::error::AdminError;
 use litellm_api_http::admin::extract::{AdminAuthority, AdminCaller};
 use litellm_app::agents::{
-    AgentError, AgentFlows, CredentialEdit, CredentialEdits, DiscoverRequest, Fired, Grantee,
-    ListQuery, Listed,
+    AgentError, AgentFlows, Created, CredentialEdit, CredentialEdits, DiscoverRequest, Fired,
+    Grantee, IdempotencyRequest, ListQuery, Listed,
 };
 use litellm_app::auth::Principal;
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
@@ -58,6 +58,8 @@ struct Stub {
     fired: Mutex<Result<Option<Fired>, AgentError>>,
     forced: Mutex<Option<AgentError>>,
     updates: Mutex<Vec<Asked>>,
+    keys: Mutex<Vec<Option<IdempotencyRequest>>>,
+    replay: Mutex<bool>,
 }
 
 fn agent() -> Agent {
@@ -109,6 +111,8 @@ impl Stub {
             fired: Mutex::new(Ok(None)),
             forced: Mutex::new(None),
             updates: Mutex::new(Vec::new()),
+            keys: Mutex::new(Vec::new()),
+            replay: Mutex::new(false),
         })
     }
 
@@ -131,6 +135,25 @@ impl AgentFlows for Shared {
     async fn create(&self, _: &Actor, _: AgentSpec) -> Result<Agent, AgentError> {
         self.0.forced()?;
         Ok(self.0.agent.clone())
+    }
+
+    async fn create_idempotent(
+        &self,
+        _: &Actor,
+        _: AgentSpec,
+        idempotency: Option<IdempotencyRequest>,
+    ) -> Result<Created, AgentError> {
+        self.0.forced()?;
+        self.0
+            .keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(idempotency);
+        let replayed = *self.0.replay.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(Created {
+            agent: self.0.agent.clone(),
+            replayed,
+        })
     }
 
     async fn get(&self, _: &Actor, _: AgentId) -> Result<Agent, AgentError> {
@@ -399,6 +422,75 @@ async fn service_errors_map_to_stable_statuses_and_codes() {
         assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
         let bad_id = Req::get("/admin/v1/agents/not-an-id").send(&app).await;
         assert_eq!(bad_id.status(), StatusCode::NOT_FOUND);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn create_passes_the_idempotency_key_and_a_digest_that_ignores_secret_values() {
+    bounded(async {
+        let stub = Stub::new();
+        let app = app(&stub);
+        let post = |body: Value, key: Option<&str>| {
+            let mut req = Req::post("/admin/v1/agents").json(&body);
+            if let Some(key) = key {
+                req = req.header("idempotency-key", key);
+            }
+            req
+        };
+        let with_secrets = |token: &str| {
+            let mut body = base_body();
+            body["static_headers"] = json!({"x-token": token});
+            body["kill_switch"] = json!({
+                "url": "https://hook.example.com/",
+                "headers": {"x-hook": token},
+                "query_params": {"t": token},
+                "body": {"b": token},
+            });
+            body
+        };
+        assert_eq!(
+            post(with_secrets("one"), None).send(&app).await.status(),
+            StatusCode::CREATED
+        );
+        post(with_secrets("one"), Some("k-1")).send(&app).await;
+        post(with_secrets("two"), Some("k-1")).send(&app).await;
+        let mut renamed = with_secrets("one");
+        renamed["name"] = json!("other-name");
+        post(renamed, Some("k-1")).send(&app).await;
+
+        {
+            let keys = stub.keys.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(keys.len(), 4);
+            assert!(keys[0].is_none());
+            let (first, second, third) = (
+                keys[1].clone().unwrap(),
+                keys[2].clone().unwrap(),
+                keys[3].clone().unwrap(),
+            );
+            assert_eq!(first.key, "k-1");
+            assert_eq!(
+                first.request_sha256, second.request_sha256,
+                "a secret value does not enter the digest"
+            );
+            assert_ne!(first.request_sha256, third.request_sha256);
+        }
+
+        *stub.replay.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        let replay = post(base_body(), Some("k-1")).send(&app).await;
+        assert_eq!(
+            replay.status(),
+            StatusCode::OK,
+            "a replay is not a new resource"
+        );
+        *stub.forced.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(AgentError::IdempotencyMismatch);
+        let mismatch = post(base_body(), Some("k-1")).send(&app).await;
+        assert_eq!(mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            body_json(mismatch).await["error"]["code"],
+            "idempotency_mismatch"
+        );
     })
     .await;
 }

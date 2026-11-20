@@ -187,14 +187,16 @@ CREATE TABLE agents (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
   card jsonb NOT NULL, card_version text NOT NULL CHECK (card_version IN ('0.3','1.0')),
   backend_kind text NOT NULL CHECK (backend_kind <> ''), backend_url text, credential_id uuid REFERENCES credentials (id),
-  static_headers jsonb NOT NULL DEFAULT '{}', passthrough_headers text[] NOT NULL DEFAULT '{}', kill_switch jsonb,
+  passthrough_headers text[] NOT NULL DEFAULT '{}',   -- static_headers and the kill switch are sealed together in secrets (§8.23.7)
+  secrets bytea, secrets_team uuid REFERENCES teams (id),
   enabled boolean NOT NULL DEFAULT true, execution_mode text NOT NULL DEFAULT 'autonomous' CHECK (execution_mode IN ('autonomous','delegated')),
   price jsonb, require_trace_id boolean NOT NULL DEFAULT false, guardrails text[] NOT NULL DEFAULT '{}', limit_policy jsonb,
   visibility text NOT NULL DEFAULT 'private' CHECK (visibility IN ('private','public')), public boolean NOT NULL DEFAULT false,
   identity_managed boolean NOT NULL DEFAULT false, created_by_user_id uuid REFERENCES users (id),
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
-  CHECK (public = (visibility = 'public')), CHECK (visibility <> 'public' OR owner_org IS NULL)
+  CHECK (public = (visibility = 'public')), CHECK (visibility <> 'public' OR owner_org IS NULL),
+  CHECK ((secrets IS NULL) = (secrets_team IS NULL))
 );
 CREATE UNIQUE INDEX agents_owner_name_live ON agents (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 CREATE TABLE agent_identities (
@@ -507,7 +509,7 @@ CREATE TABLE skills (
   team_id uuid REFERENCES teams (id), owner_principal text, display_title text, description text, instructions text,
   visibility text NOT NULL DEFAULT 'private' CHECK (visibility IN ('private','public')),
   latest_version text, archive_blob_id uuid, archive_sha256 text CHECK (archive_sha256 ~ '^[0-9a-f]{64}$'),
-  archive_size bigint CHECK (archive_size >= 0), metadata jsonb NOT NULL DEFAULT '{}', embedding real[],
+  archive_size bigint CHECK (archive_size >= 0), metadata jsonb NOT NULL DEFAULT '{}', embedding real[], embedding_model text,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
   CHECK ((archive_blob_id IS NULL) = (archive_sha256 IS NULL) AND (archive_blob_id IS NULL) = (archive_size IS NULL))

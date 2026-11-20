@@ -38,6 +38,7 @@ use ulid::Ulid;
 use crate::support::{LogBuf, bounded};
 
 mod admission_http;
+mod agents_list_routes;
 mod error;
 mod guardrail_errors;
 mod inference;
@@ -45,6 +46,7 @@ mod integrations;
 mod ops;
 mod platform_errors;
 mod session_summary;
+mod skills_routes;
 mod files_routes;
 mod gemini_routes;
 mod media_routes;

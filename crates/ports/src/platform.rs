@@ -23,8 +23,38 @@ pub enum AgentRepoError {
     VersionConflict,
     #[error("a referenced row does not exist")]
     DanglingReference,
+    #[error("the idempotency key was used with a different request")]
+    IdempotencyMismatch,
+    #[error("the agent's secrets could not be sealed or opened")]
+    Secrets,
     #[error("database error: {0}")]
     Db(String),
+}
+
+/// Seals what an agent holds secret (its static headers and its kill switch) under the data key of
+/// the system team of its owner: the organization's `org-system` team, the platform's for a global
+/// agent. The team is recorded with the row, so opening does not depend on the configuration.
+pub trait AgentSealer: Send + Sync {
+    fn seal<'a>(
+        &'a self,
+        owner: Option<OrgId>,
+        aad: &'a [u8],
+        plain: &'a [u8],
+    ) -> BoxFuture<'a, Result<(TeamId, Vec<u8>), crate::blob::SealFailure>>;
+
+    fn open<'a>(
+        &'a self,
+        team: TeamId,
+        aad: &'a [u8],
+        sealed: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, crate::blob::SealFailure>>;
+}
+
+/// What `create` did: stored a new agent, or answered a retry with the agent the key made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Created {
+    pub agent: Agent,
+    pub replayed: bool,
 }
 
 /// Who a caller is for the purpose of seeing agents: its organization and, when the caller has
@@ -53,7 +83,8 @@ pub trait AgentRepo: Send + Sync {
         id: AgentId,
         spec: &AgentSpec,
         created_by: Option<UserId>,
-    ) -> impl Future<Output = Result<Agent, AgentRepoError>> + Send;
+        idempotency: Option<&crate::idempotency::IdempotencyKey>,
+    ) -> impl Future<Output = Result<Created, AgentRepoError>> + Send;
 
     /// A live agent; a deleted one is `None`.
     fn get(
@@ -211,6 +242,8 @@ pub struct Skill {
     pub public: bool,
     pub archive: Option<SkillArchive>,
     pub embedding: Option<Vec<f32>>,
+    /// The model the stored vector was computed with.
+    pub embedding_model: Option<String>,
     pub created_at: jiff::Timestamp,
     pub version: u64,
 }
@@ -272,7 +305,16 @@ pub trait SkillRepo: Send + Sync {
         &self,
         id: litellm_domain::ids::SkillId,
         version: u64,
+        model: &str,
         vector: &[f32],
+    ) -> impl Future<Output = Result<(), SkillRepoError>> + Send;
+
+    /// Sets whether the public index may list the skill; a missing skill is `NotFound`.
+    fn set_public(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::SkillId,
+        public: bool,
     ) -> impl Future<Output = Result<(), SkillRepoError>> + Send;
 
     /// The skills the public index lists, at most `limit`: public ones that are global or belong to

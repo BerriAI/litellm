@@ -11,10 +11,13 @@ use litellm_domain::platform::agent::record::{
     Agent, AgentSpec, CardVersion, ExecutionMode, Publicity,
 };
 use litellm_ports::config::{ConfigScope, Grantee};
+use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::platform::{
-    AgentGrant, AgentRepo, AgentRepoError, AgentScope, SearchModelError, SearchModelSource,
+    AgentGrant, AgentRepo, AgentRepoError, AgentScope, AgentSealer, Created, SearchModelError,
+    SearchModelSource,
 };
 use litellm_ports::tenancy::AuditEntry;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -26,16 +29,49 @@ use crate::tenancy::{Audited, grantee_columns, lock_live_grantee, write_audit_de
 
 const NAME_INDEX: &str = "agents_owner_name_live";
 
-#[derive(Debug, Clone)]
-pub struct PgAgentRepo {
+#[derive(Clone)]
+pub struct PgAgentRepo<S> {
     pool: PgPool,
+    sealer: S,
 }
 
-impl PgAgentRepo {
-    pub fn new(pools: &PgPools) -> PgAgentRepo {
+impl<S: AgentSealer> PgAgentRepo<S> {
+    pub fn new(pools: &PgPools, sealer: S) -> PgAgentRepo<S> {
         PgAgentRepo {
             pool: pools.admin().clone(),
+            sealer,
         }
+    }
+
+    /// The agent an earlier request with the same idempotency key made, `None` when there is no
+    /// live record; a key used with another request is `IdempotencyMismatch`.
+    async fn replay(&self, key: &IdempotencyKey) -> Result<Option<Created>, AgentRepoError> {
+        let live = sqlx::query!(
+            r#"SELECT request_sha256 = $3 AS "same!", resource_id
+                 FROM idempotency_keys
+                WHERE principal_id = $1 AND key = $2 AND expires_at > clock_timestamp()"#,
+            key.principal_id,
+            key.key,
+            hex::encode(key.request_sha256)
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        let Some(record) = live else {
+            return Ok(None);
+        };
+        if !record.same {
+            return Err(AgentRepoError::IdempotencyMismatch);
+        }
+        let id: AgentId = record
+            .resource_id
+            .and_then(|text| text.parse().ok())
+            .ok_or(AgentRepoError::NotFound)?;
+        let agent = self.get(id).await?.ok_or(AgentRepoError::NotFound)?;
+        Ok(Some(Created {
+            agent,
+            replayed: true,
+        }))
     }
 }
 
@@ -96,9 +132,9 @@ struct AgentDbRow {
     backend_kind: String,
     backend_url: Option<String>,
     credential_id: Option<Uuid>,
-    static_headers: Value,
+    secrets: Option<Vec<u8>>,
     passthrough_headers: Vec<String>,
-    kill_switch: Option<Value>,
+    secrets_team: Option<Uuid>,
     enabled: bool,
     execution_mode: String,
     price: Option<Value>,
@@ -125,14 +161,33 @@ fn decoded<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value).map_err(|_| db(format!("unreadable {column} value")))
 }
 
+/// What an agent holds secret, sealed together in `agents.secrets`.
+#[derive(Serialize, Deserialize, Default)]
+struct Secrets {
+    #[serde(default)]
+    static_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    kill_switch: Option<KillSwitchConfig>,
+}
+
+fn secrets_aad(id: AgentId) -> Vec<u8> {
+    [b"agent-secrets:".as_slice(), &id.ulid().to_bytes()].concat()
+}
+
 impl AgentDbRow {
-    fn into_agent(self) -> Result<Agent, AgentRepoError> {
-        let static_headers: BTreeMap<String, String> =
-            decoded("static_headers", self.static_headers)?;
-        let kill_switch: Option<KillSwitchConfig> = self
-            .kill_switch
-            .map(|value| decoded("kill_switch", value))
-            .transpose()?;
+    async fn into_agent<S: AgentSealer>(self, sealer: &S) -> Result<Agent, AgentRepoError> {
+        let id = AgentId::new(from_uuid(self.id));
+        let secrets: Secrets = match (&self.secrets, self.secrets_team) {
+            (Some(sealed), Some(team)) => {
+                let plain = sealer
+                    .open(TeamId::new(from_uuid(team)), &secrets_aad(id), sealed)
+                    .await
+                    .map_err(|_| AgentRepoError::Secrets)?;
+                serde_json::from_slice(&plain).map_err(|_| AgentRepoError::Secrets)?
+            }
+            _ => Secrets::default(),
+        };
+        let (static_headers, kill_switch) = (secrets.static_headers, secrets.kill_switch);
         let price: Option<AgentPrice> = self
             .price
             .map(|value| decoded("price", value))
@@ -170,20 +225,33 @@ impl AgentDbRow {
 }
 
 struct Encoded {
-    static_headers: Value,
-    kill_switch: Option<Value>,
+    secrets: Option<Vec<u8>>,
+    secrets_team: Option<Uuid>,
     price: Option<Value>,
 }
 
-fn encode(spec: &AgentSpec) -> Result<Encoded, AgentRepoError> {
+async fn encode<S: AgentSealer>(
+    sealer: &S,
+    id: AgentId,
+    spec: &AgentSpec,
+) -> Result<Encoded, AgentRepoError> {
+    let (secrets, secrets_team) = if spec.static_headers.is_empty() && spec.kill_switch.is_none() {
+        (None, None)
+    } else {
+        let plain = serde_json::to_vec(&Secrets {
+            static_headers: spec.static_headers.clone(),
+            kill_switch: spec.kill_switch.clone(),
+        })
+        .map_err(|_| AgentRepoError::Secrets)?;
+        let (team, sealed) = sealer
+            .seal(spec.owner_org, &secrets_aad(id), &plain)
+            .await
+            .map_err(|_| AgentRepoError::Secrets)?;
+        (Some(sealed), Some(to_uuid(team.ulid())))
+    };
     Ok(Encoded {
-        static_headers: serde_json::to_value(&spec.static_headers).map_err(db)?,
-        kill_switch: spec
-            .kill_switch
-            .as_ref()
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(db)?,
+        secrets,
+        secrets_team,
         price: spec
             .price
             .as_ref()
@@ -197,14 +265,15 @@ fn version_i64(version: u64) -> Result<i64, AgentRepoError> {
     i64::try_from(version).map_err(db)
 }
 
-async fn fetch_agent(
+async fn fetch_agent<S: AgentSealer>(
+    sealer: &S,
     conn: &mut PgConnection,
     id: AgentId,
 ) -> Result<Option<Agent>, AgentRepoError> {
     let row = sqlx::query_as!(
         AgentDbRow,
         r#"SELECT id, owner_org, name, card, card_version, backend_kind, backend_url, credential_id,
-                  static_headers, passthrough_headers, kill_switch, enabled, execution_mode, price,
+                  passthrough_headers, secrets, secrets_team, enabled, execution_mode, price,
                   require_trace_id, guardrails, limit_policy, visibility, identity_managed,
                   created_by_user_id,
                   (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
@@ -216,7 +285,10 @@ async fn fetch_agent(
     .fetch_optional(conn)
     .await
     .map_err(db)?;
-    row.map(AgentDbRow::into_agent).transpose()
+    match row {
+        Some(row) => Ok(Some(row.into_agent(sealer).await?)),
+        None => Ok(None),
+    }
 }
 
 async fn conflict_or_missing(
@@ -249,19 +321,25 @@ async fn live_owner(conn: &mut PgConnection, id: AgentId) -> Result<Option<OrgId
     .ok_or(AgentRepoError::NotFound)
 }
 
-impl AgentRepo for PgAgentRepo {
+impl<S: AgentSealer> AgentRepo for PgAgentRepo<S> {
     async fn create(
         &self,
         entry: &AuditEntry,
         id: AgentId,
         spec: &AgentSpec,
         created_by: Option<UserId>,
-    ) -> Result<Agent, AgentRepoError> {
-        let encoded = encode(spec)?;
+        idempotency: Option<&IdempotencyKey>,
+    ) -> Result<Created, AgentRepoError> {
+        if let Some(key) = idempotency
+            && let Some(replay) = self.replay(key).await?
+        {
+            return Ok(replay);
+        }
+        let encoded = encode(&self.sealer, id, spec).await?;
         let mut tx = self.pool.begin().await.map_err(db)?;
         sqlx::query!(
             "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind, backend_url,
-                                 credential_id, static_headers, passthrough_headers, kill_switch,
+                                 credential_id, secrets, passthrough_headers, secrets_team,
                                  enabled, execution_mode, price, require_trace_id, guardrails,
                                  limit_policy, created_by_user_id)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
@@ -273,9 +351,9 @@ impl AgentRepo for PgAgentRepo {
             spec.backend_kind,
             spec.backend_url,
             spec.credential_id.map(|c| to_uuid(c.ulid())),
-            encoded.static_headers,
+            encoded.secrets,
             &spec.passthrough_headers,
-            encoded.kill_switch,
+            encoded.secrets_team,
             spec.enabled,
             spec.execution_mode.as_str(),
             encoded.price,
@@ -297,23 +375,49 @@ impl AgentRepo for PgAgentRepo {
             &json!({}),
         )
         .await?;
-        let agent = fetch_agent(&mut tx, id)
+        if let Some(key) = idempotency {
+            let recorded = sqlx::query!(
+                "INSERT INTO idempotency_keys
+                   (principal_id, key, request_sha256, completed, resource_id, expires_at)
+                 VALUES ($1, $2, $3, true, $4, clock_timestamp() + interval '24 hours')",
+                key.principal_id,
+                key.key,
+                hex::encode(key.request_sha256),
+                id.to_string()
+            )
+            .execute(&mut *tx)
+            .await;
+            if let Err(error) = recorded {
+                let raced = error
+                    .as_database_error()
+                    .is_some_and(|d| d.code().as_deref() == Some("23505"));
+                drop(tx);
+                if raced && let Some(replay) = self.replay(key).await? {
+                    return Ok(replay);
+                }
+                return Err(db(error));
+            }
+        }
+        let agent = fetch_agent(&self.sealer, &mut tx, id)
             .await?
             .ok_or(AgentRepoError::NotFound)?;
         tx.commit().await.map_err(db)?;
-        Ok(agent)
+        Ok(Created {
+            agent,
+            replayed: false,
+        })
     }
 
     async fn get(&self, id: AgentId) -> Result<Option<Agent>, AgentRepoError> {
         let mut conn = self.pool.acquire().await.map_err(db)?;
-        fetch_agent(&mut conn, id).await
+        fetch_agent(&self.sealer, &mut conn, id).await
     }
 
     async fn list_all(&self) -> Result<Vec<Agent>, AgentRepoError> {
         let rows = sqlx::query_as!(
             AgentDbRow,
             r#"SELECT id, owner_org, name, card, card_version, backend_kind, backend_url,
-                      credential_id, static_headers, passthrough_headers, kill_switch, enabled,
+                      credential_id, passthrough_headers, secrets, secrets_team, enabled,
                       execution_mode, price, require_trace_id, guardrails, limit_policy,
                       visibility, identity_managed, created_by_user_id,
                       (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
@@ -324,15 +428,19 @@ impl AgentRepo for PgAgentRepo {
         .fetch_all(&self.pool)
         .await
         .map_err(db)?;
-        rows.into_iter().map(AgentDbRow::into_agent).collect()
+        let mut agents = Vec::with_capacity(rows.len());
+        for row in rows {
+            agents.push(row.into_agent(&self.sealer).await?);
+        }
+        Ok(agents)
     }
 
     async fn list_visible(&self, scope: AgentScope) -> Result<Vec<Agent>, AgentRepoError> {
         let rows = sqlx::query_as!(
             AgentDbRow,
             r#"SELECT a.id, a.owner_org, a.name, a.card, a.card_version, a.backend_kind,
-                      a.backend_url, a.credential_id, a.static_headers, a.passthrough_headers,
-                      a.kill_switch, a.enabled, a.execution_mode, a.price, a.require_trace_id,
+                      a.backend_url, a.credential_id, a.passthrough_headers, a.secrets,
+                      a.secrets_team, a.enabled, a.execution_mode, a.price, a.require_trace_id,
                       a.guardrails, a.limit_policy, a.visibility, a.identity_managed,
                       a.created_by_user_id,
                       (extract(epoch from a.created_at) * 1000000)::bigint AS "created_us!",
@@ -359,7 +467,11 @@ impl AgentRepo for PgAgentRepo {
         .fetch_all(&self.pool)
         .await
         .map_err(db)?;
-        rows.into_iter().map(AgentDbRow::into_agent).collect()
+        let mut agents = Vec::with_capacity(rows.len());
+        for row in rows {
+            agents.push(row.into_agent(&self.sealer).await?);
+        }
+        Ok(agents)
     }
 
     async fn update(
@@ -369,12 +481,12 @@ impl AgentRepo for PgAgentRepo {
         expected_version: u64,
         spec: &AgentSpec,
     ) -> Result<u64, AgentRepoError> {
-        let encoded = encode(spec)?;
+        let encoded = encode(&self.sealer, id, spec).await?;
         let mut tx = self.pool.begin().await.map_err(db)?;
         let row = sqlx::query_scalar!(
             "UPDATE agents SET name = $4, card = $5, card_version = $6, backend_kind = $7,
-                    backend_url = $8, credential_id = $9, static_headers = $10,
-                    passthrough_headers = $11, kill_switch = $12, enabled = $13,
+                    backend_url = $8, credential_id = $9, secrets = $10,
+                    passthrough_headers = $11, secrets_team = $12, enabled = $13,
                     execution_mode = $14, price = $15, require_trace_id = $16, guardrails = $17,
                     limit_policy = $18, version = version + 1, updated_at = now()
               WHERE id = $1 AND version = $2 AND deleted_at IS NULL
@@ -389,9 +501,9 @@ impl AgentRepo for PgAgentRepo {
             spec.backend_kind,
             spec.backend_url,
             spec.credential_id.map(|c| to_uuid(c.ulid())),
-            encoded.static_headers,
+            encoded.secrets,
             &spec.passthrough_headers,
-            encoded.kill_switch,
+            encoded.secrets_team,
             spec.enabled,
             spec.execution_mode.as_str(),
             encoded.price,
