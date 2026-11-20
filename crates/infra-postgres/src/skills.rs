@@ -44,6 +44,7 @@ struct SkillDbRow {
     archive_sha256: Option<String>,
     archive_size: Option<i64>,
     embedding: Option<Vec<f32>>,
+    embedding_model: Option<String>,
     created_us: i64,
     version: i64,
 }
@@ -70,6 +71,7 @@ impl SkillDbRow {
             public: self.visibility == "public",
             archive,
             embedding: self.embedding,
+            embedding_model: self.embedding_model,
             created_at: ts_from_micros(self.created_us).map_err(db)?,
             version: u64::try_from(self.version).map_err(db)?,
         })
@@ -149,7 +151,7 @@ impl SkillRepo for PgSkillRepo {
             SkillDbRow,
             r#"SELECT id, owner_org, name, team_id, owner_principal, display_title, description,
                       instructions, visibility, archive_blob_id, archive_sha256, archive_size,
-                      embedding,
+                      embedding, embedding_model,
                       (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
                       version
                  FROM skills WHERE id = $1 AND deleted_at IS NULL"#,
@@ -166,7 +168,7 @@ impl SkillRepo for PgSkillRepo {
             SkillDbRow,
             r#"SELECT id, owner_org, name, team_id, owner_principal, display_title, description,
                       instructions, visibility, archive_blob_id, archive_sha256, archive_size,
-                      embedding,
+                      embedding, embedding_model,
                       (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
                       version
                  FROM skills WHERE owner_org = $1 AND deleted_at IS NULL ORDER BY id"#,
@@ -210,18 +212,52 @@ impl SkillRepo for PgSkillRepo {
         &self,
         id: SkillId,
         version: u64,
+        model: &str,
         vector: &[f32],
     ) -> Result<(), SkillRepoError> {
         sqlx::query!(
-            "UPDATE skills SET embedding = $3 WHERE id = $1 AND version = $2 AND deleted_at IS NULL",
+            "UPDATE skills SET embedding = $3, embedding_model = $4
+              WHERE id = $1 AND version = $2 AND deleted_at IS NULL",
             to_uuid(id.ulid()),
             i64::try_from(version).map_err(db)?,
-            vector
+            vector,
+            model
         )
         .execute(&self.pool)
         .await
         .map_err(db)?;
         Ok(())
+    }
+
+    async fn set_public(
+        &self,
+        entry: &AuditEntry,
+        id: SkillId,
+        public: bool,
+    ) -> Result<(), SkillRepoError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let visibility = if public { "public" } else { "private" };
+        let row = sqlx::query!(
+            "UPDATE skills SET visibility = $2, updated_at = now() WHERE id = $1 AND deleted_at IS NULL
+             RETURNING owner_org, team_id",
+            to_uuid(id.ulid()),
+            visibility
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or(SkillRepoError::NotFound)?;
+        let what = Audited {
+            action: "skill.set_visibility",
+            target_kind: "skill",
+            target_id: id.to_string(),
+            org: row.owner_org.map(|org| OrgId::new(from_uuid(org))),
+            team: row.team_id.map(|team| TeamId::new(from_uuid(team))),
+        };
+        write_audit_details(&mut tx, entry, what, &json!({"visibility": visibility}))
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)
     }
 
     async fn public_index(
@@ -233,7 +269,7 @@ impl SkillRepo for PgSkillRepo {
             SkillDbRow,
             r#"SELECT s.id, s.owner_org, s.name, s.team_id, s.owner_principal, s.display_title,
                       s.description, s.instructions, s.visibility, s.archive_blob_id,
-                      s.archive_sha256, s.archive_size, s.embedding,
+                      s.archive_sha256, s.archive_size, s.embedding, s.embedding_model,
                       (extract(epoch from s.created_at) * 1000000)::bigint AS "created_us!",
                       s.version
                  FROM skills s LEFT JOIN organizations o ON o.id = s.owner_org
@@ -256,7 +292,7 @@ impl SkillRepo for PgSkillRepo {
             SkillDbRow,
             r#"SELECT s.id, s.owner_org, s.name, s.team_id, s.owner_principal, s.display_title,
                       s.description, s.instructions, s.visibility, s.archive_blob_id,
-                      s.archive_sha256, s.archive_size, s.embedding,
+                      s.archive_sha256, s.archive_size, s.embedding, s.embedding_model,
                       (extract(epoch from s.created_at) * 1000000)::bigint AS "created_us!",
                       s.version
                  FROM skills s LEFT JOIN organizations o ON o.id = s.owner_org

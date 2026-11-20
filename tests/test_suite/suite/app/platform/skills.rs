@@ -817,3 +817,144 @@ async fn an_admin_role_reaches_the_organization_it_is_granted_for_and_no_other()
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_changed_embedding_model_re_embeds_the_skills() {
+    bounded(async {
+        let env = env("skill_model_change").await;
+        let skill = env
+            .svc
+            .create(&env.owner, described("translator", "translate"))
+            .await
+            .unwrap();
+        assert!(skill.embedding.is_none());
+        for model in ["embed", "embed-2"] {
+            sqlx::query!(
+                "UPDATE organizations SET skill_search_embedding_model = $2 WHERE id = $1",
+                to_uuid(env.owner.org.ulid()),
+                model
+            )
+            .execute(&env.pool)
+            .await
+            .unwrap();
+            let hits = env.svc.search(&env.owner, "translate", 3).await.unwrap();
+            assert_eq!(hits.len(), 1, "{model}");
+            let stored = env.svc.get(&env.owner, skill.id).await.unwrap();
+            assert_eq!(stored.embedding_model.as_deref(), Some(model));
+        }
+        let calls = env
+            .asked
+            .calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let models: Vec<&str> = calls.iter().map(|call| call.1.as_str()).collect();
+        assert_eq!(models, ["embed", "embed", "embed-2", "embed-2"]);
+        env.rig.close().await;
+    })
+    .await;
+}
+
+fn platform_admin(env: &Env) -> Arc<Principal> {
+    admin(env, Role::PlatformAdmin, RoleScope::Platform)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn only_a_platform_admin_can_publish_a_skill() {
+    bounded(async {
+        let env = env("skill_publish").await;
+        let skill = create(&env, &env.owner, "shared").await;
+        sqlx::query!(
+            "UPDATE organizations SET public_skills_index = true WHERE id = $1",
+            to_uuid(env.owner.org.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let name = org_name(&env).await;
+        let org_admin = admin(&env, Role::OrgAdmin, RoleScope::Org(env.owner.org));
+        let team_admin = admin(&env, Role::TeamAdmin, RoleScope::Team(env.owner.team));
+        for caller in [env.owner.clone(), org_admin, team_admin, foreign(&env)] {
+            assert_eq!(
+                env.svc.set_visibility(&caller, skill.id, true).await,
+                Err(SkillError::Forbidden)
+            );
+        }
+        assert_eq!(
+            env.svc
+                .set_visibility(&env.owner, SkillId::new(Ulid::new()), true)
+                .await,
+            Err(SkillError::Forbidden),
+            "refused before the id is looked at"
+        );
+        assert!(env.svc.public_index(Some(&name)).await.unwrap().is_empty());
+
+        let platform = platform_admin(&env);
+        env.svc
+            .set_visibility(&platform, skill.id, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(env.svc.public_index(Some(&name)).await.unwrap()),
+            vec![skill.id]
+        );
+        assert_eq!(
+            env.svc
+                .set_visibility(&platform, SkillId::new(Ulid::new()), true)
+                .await,
+            Err(SkillError::NotFound)
+        );
+        env.svc
+            .set_visibility(&platform, skill.id, false)
+            .await
+            .unwrap();
+        assert!(env.svc.public_index(Some(&name)).await.unwrap().is_empty());
+        let audited = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = 'skill.set_visibility'"#
+        )
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, 2);
+        env.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_public_archive_is_cut_off_with_an_error_past_its_recorded_size() {
+    bounded(async {
+        let env = env("skill_outbound_cap").await;
+        let skill = create(&env, &env.owner, "shared").await;
+        publish(&env, skill.id).await;
+        sqlx::query!(
+            "UPDATE organizations SET public_skills_index = true WHERE id = $1",
+            to_uuid(env.owner.org.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE skills SET archive_size = 10 WHERE id = $1",
+            to_uuid(skill.id.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let mut chunks = env.svc.public_archive(skill.id).await.unwrap();
+        let mut outcome = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            outcome.push(chunk);
+        }
+        assert_eq!(outcome.last(), Some(&Err(BlobError::Source)));
+        assert!(
+            outcome.iter().all(|chunk| chunk.is_err()),
+            "no byte past the cap is sent"
+        );
+        env.rig.close().await;
+    })
+    .await;
+}

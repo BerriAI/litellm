@@ -130,6 +130,7 @@ fn failure(error: &AgentError) -> Response {
         | AgentError::DanglingReference
         | AgentError::Duplicate
         | AgentError::VersionConflict
+        | AgentError::IdempotencyMismatch
         | AgentError::NotGlobal
         | AgentError::DiscoverFailed => refusal(
             StatusCode::INTERNAL_SERVER_ERROR,

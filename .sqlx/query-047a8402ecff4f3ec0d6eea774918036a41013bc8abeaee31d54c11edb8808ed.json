@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind, backend_url,\n                                 credential_id, secrets, passthrough_headers, secrets_team,\n                                 enabled, execution_mode, price, require_trace_id, guardrails,\n                                 limit_policy, created_by_user_id)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Bytea",
+        "TextArray",
+        "Uuid",
+        "Bool",
+        "Text",
+        "Jsonb",
+        "Bool",
+        "TextArray",
+        "Jsonb",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "047a8402ecff4f3ec0d6eea774918036a41013bc8abeaee31d54c11edb8808ed"
+}

@@ -43,6 +43,8 @@ const EMBED_BATCH: usize = 64;
 pub enum SkillError {
     #[error("not found")]
     NotFound,
+    #[error("not permitted")]
+    Forbidden,
     #[error("the caller has no identity to own a skill")]
     NoOwner,
     #[error("the name or a text field is not valid")]
@@ -328,6 +330,36 @@ where
             .collect())
     }
 
+    /// The plaintext archive of a skill the caller can see.
+    pub async fn archive(
+        &self,
+        caller: &Principal,
+        id: SkillId,
+    ) -> Result<BoxStream<'_, Result<Bytes, BlobError>>, SkillError> {
+        let skill = self.get(caller, id).await?;
+        let archive = skill.archive.ok_or(SkillError::NotFound)?;
+        let team = skill.team.ok_or(SkillError::NotFound)?;
+        Ok(self.blobs.open(team, archive.blob))
+    }
+
+    /// Lets the public index list the skill (or not). Only a platform-level admin may: whether a
+    /// skill is published is the platform's decision, never its owner's. Anyone else is refused.
+    pub async fn set_visibility(
+        &self,
+        caller: &Principal,
+        id: SkillId,
+        public: bool,
+    ) -> Result<(), SkillError> {
+        if !holds_role(&caller.subject, Role::PlatformAdmin, RoleScope::Platform) {
+            return Err(SkillError::Forbidden);
+        }
+        self.repo.get(id).await?.ok_or(SkillError::NotFound)?;
+        Ok(self
+            .repo
+            .set_public(&self.audit(caller), id, public)
+            .await?)
+    }
+
     pub async fn delete(&self, caller: &Principal, id: SkillId) -> Result<(), SkillError> {
         let skill = self.get(caller, id).await?;
         let removed = self.repo.delete(&self.audit(caller), skill.id).await?;
@@ -356,7 +388,11 @@ where
             };
             let missing: Vec<&Skill> = skills
                 .iter()
-                .filter(|skill| skill.owner_org == owner && skill.embedding.is_none())
+                .filter(|skill| {
+                    skill.owner_org == owner
+                        && (skill.embedding.is_none()
+                            || skill.embedding_model.as_deref() != Some(model.as_str()))
+                })
                 .collect();
             let snapshot = self.snapshot.load();
             let parent = match SubCallParent::system(
@@ -383,7 +419,7 @@ where
                         for (skill, vector) in batch.iter().zip(reply.vectors) {
                             if let Err(error) = self
                                 .repo
-                                .set_embedding(skill.id, skill.version, &vector)
+                                .set_embedding(skill.id, skill.version, &model, &vector)
                                 .await
                             {
                                 tracing::error!(event = "skill_embedding_store_failed", %error);
@@ -438,6 +474,7 @@ where
             .ok_or(SkillError::SearchUnavailable)?;
         let items: Vec<(SkillId, &[f32])> = refreshed
             .iter()
+            .filter(|skill| skill.embedding_model.as_deref() == Some(model.as_str()))
             .filter_map(|skill| Some((skill.id, skill.embedding.as_deref()?)))
             .collect();
         let k = top.clamp(1, SKILL_SEARCH_TOP_K_MAX);

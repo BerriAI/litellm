@@ -256,6 +256,10 @@ pub fn router<A: ApiAuthentication + 'static>(
         .merge(crate::session_summary::routes::<A>())
         .with_state(Arc::clone(&http))
         .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&http),
+            crate::skills_local::intercept::<A>,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
             http,
             crate::passthrough::intercept::<A>,
         ))

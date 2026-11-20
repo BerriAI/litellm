@@ -22,9 +22,10 @@ use litellm_domain::platform::agent::record::{
 use litellm_domain::platform::similarity::top_k;
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::Grantee;
+use litellm_ports::idempotency::{IdempotencyKey, principal_id as idempotency_principal};
 use litellm_ports::platform::{
-    AgentGrant, AgentOutbound, AgentRepo, AgentRepoError, AgentScope, NetworkScope, OutboundCall,
-    SearchModelSource,
+    AgentGrant, AgentOutbound, AgentRepo, AgentRepoError, AgentScope, Created, NetworkScope,
+    OutboundCall, SearchModelSource,
 };
 use litellm_ports::tenancy::{Actor, AuditEntry};
 use serde_json::{Value, json};
@@ -68,6 +69,8 @@ pub enum AgentError {
     Duplicate,
     #[error("the agent changed since it was read")]
     VersionConflict,
+    #[error("the idempotency key was used with a different request")]
+    IdempotencyMismatch,
     #[error("only a global agent can be made public")]
     NotGlobal,
     #[error("semantic search needs an embedding model for the organization")]
@@ -89,6 +92,11 @@ impl From<AgentRepoError> for AgentError {
             AgentRepoError::DuplicateName => AgentError::Duplicate,
             AgentRepoError::VersionConflict => AgentError::VersionConflict,
             AgentRepoError::DanglingReference => AgentError::DanglingReference,
+            AgentRepoError::IdempotencyMismatch => AgentError::IdempotencyMismatch,
+            AgentRepoError::Secrets => {
+                tracing::error!(event = "agent_secrets_unavailable");
+                AgentError::Unavailable
+            }
             AgentRepoError::Db(detail) => {
                 tracing::error!(event = "agent_store_failed", %detail);
                 AgentError::Unavailable
@@ -515,14 +523,36 @@ where
     }
 
     pub async fn create(&self, actor: &Actor, spec: AgentSpec) -> Result<Agent, AgentError> {
+        Ok(self.create_idempotent(actor, spec, None).await?.agent)
+    }
+
+    /// As [`AgentService::create`]; with a key, a retry of the same request answers with the agent
+    /// the first one made (`replayed`) and the same key with another request is refused.
+    pub async fn create_idempotent(
+        &self,
+        actor: &Actor,
+        spec: AgentSpec,
+        idempotency: Option<IdempotencyRequest>,
+    ) -> Result<Created, AgentError> {
         if !allowed(actor, Action::Write(AdminResource::Agents), spec.owner_org) {
             return Err(AgentError::Forbidden);
         }
         self.check_spec(actor, &spec).await?;
+        let key = idempotency.map(|request| IdempotencyKey {
+            principal_id: idempotency_principal(actor),
+            key: request.key,
+            request_sha256: request.request_sha256,
+        });
         let id = AgentId::new(self.ids.ulid());
         Ok(self
             .repo
-            .create(&self.audit(actor), id, &spec, acting_user(actor))
+            .create(
+                &self.audit(actor),
+                id,
+                &spec,
+                acting_user(actor),
+                key.as_ref(),
+            )
             .await?)
     }
 
@@ -960,4 +990,12 @@ where
             }
         }
     }
+}
+
+/// The idempotency key of a create and the digest of the request it was first used with (the
+/// canonical request without its secret fields).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyRequest {
+    pub key: String,
+    pub request_sha256: [u8; 32],
 }

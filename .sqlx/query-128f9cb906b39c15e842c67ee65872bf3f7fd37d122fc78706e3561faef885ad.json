@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT s.id, s.owner_org, s.name, s.team_id, s.owner_principal, s.display_title,\n                      s.description, s.instructions, s.visibility, s.archive_blob_id,\n                      s.archive_sha256, s.archive_size, s.embedding,\n                      (extract(epoch from s.created_at) * 1000000)::bigint AS \"created_us!\",\n                      s.version\n                 FROM skills s LEFT JOIN organizations o ON o.id = s.owner_org\n                WHERE s.deleted_at IS NULL AND s.visibility = 'public'\n                  AND (s.owner_org IS NULL\n                       OR ($1::text IS NOT NULL AND o.name = $1 AND o.public_skills_index\n                           AND o.deleted_at IS NULL))\n                ORDER BY s.id LIMIT $2",
+  "query": "SELECT s.id, s.owner_org, s.name, s.team_id, s.owner_principal, s.display_title,\n                      s.description, s.instructions, s.visibility, s.archive_blob_id,\n                      s.archive_sha256, s.archive_size, s.embedding, s.embedding_model,\n                      (extract(epoch from s.created_at) * 1000000)::bigint AS \"created_us!\",\n                      s.version\n                 FROM skills s LEFT JOIN organizations o ON o.id = s.owner_org\n                WHERE s.id = $1 AND s.deleted_at IS NULL AND s.visibility = 'public'\n                  AND (s.owner_org IS NULL OR (o.public_skills_index AND o.deleted_at IS NULL))",
   "describe": {
     "columns": [
       {
@@ -70,19 +70,23 @@
       },
       {
         "ordinal": 13,
+        "name": "embedding_model",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 14,
         "name": "created_us!",
         "type_info": "Int8"
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "version",
         "type_info": "Int8"
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Int8"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -99,9 +103,10 @@
       true,
       true,
       true,
+      true,
       null,
       false
     ]
   },
-  "hash": "a287db2a0bcd31ebcf8d3e7186b6be615e179bd30d0f5976f031e13c79f6e1b1"
+  "hash": "128f9cb906b39c15e842c67ee65872bf3f7fd37d122fc78706e3561faef885ad"
 }

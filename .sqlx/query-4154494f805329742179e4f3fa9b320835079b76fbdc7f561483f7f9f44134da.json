@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_org, name, team_id, owner_principal, display_title, description,\n                      instructions, visibility, archive_blob_id, archive_sha256, archive_size,\n                      embedding,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      version\n                 FROM skills WHERE owner_org = $1 AND deleted_at IS NULL ORDER BY id",
+  "query": "SELECT id, owner_org, name, team_id, owner_principal, display_title, description,\n                      instructions, visibility, archive_blob_id, archive_sha256, archive_size,\n                      embedding, embedding_model,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      version\n                 FROM skills WHERE id = $1 AND deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -70,11 +70,16 @@
       },
       {
         "ordinal": 13,
+        "name": "embedding_model",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 14,
         "name": "created_us!",
         "type_info": "Int8"
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "version",
         "type_info": "Int8"
       }
@@ -98,9 +103,10 @@
       true,
       true,
       true,
+      true,
       null,
       false
     ]
   },
-  "hash": "f9287a18600bd1d063374e29f07ea2055ab1af931cea84f203253fcb56a4a9a6"
+  "hash": "4154494f805329742179e4f3fa9b320835079b76fbdc7f561483f7f9f44134da"
 }
