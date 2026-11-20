@@ -4,7 +4,8 @@
 //! organization, so one organization's hostile uploads cannot take every slot. Both permits are
 //! taken before a parse starts and released only when it has really ended. In process, a parse
 //! cannot be interrupted, so its permits are held until its thread ends; with a worker the
-//! child process is killed when the time is up and the permits come back at once.
+//! child process is killed when the time is up or the call is dropped, and the permits come back
+//! once it is reaped.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -124,9 +125,16 @@ async fn run(
         return Err(DocError::Timeout);
     }
     if let Some(worker) = &extractor.worker {
-        let outcome = worker::parse(worker, bytes, limits.max_pages, limits.max_chars, left).await;
-        drop((org_permit, global_permit));
-        return outcome;
+        let permits = (org_permit, global_permit);
+        return worker::parse(
+            worker,
+            bytes,
+            limits.max_pages,
+            limits.max_chars,
+            left,
+            permits,
+        )
+        .await;
     }
     let work = tokio::task::spawn_blocking(move || {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
