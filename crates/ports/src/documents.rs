@@ -82,6 +82,8 @@ pub trait ArchiveInspector: Send + Sync {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PdfLimits {
+    /// The organization the upload belongs to; each one has its own share of the parse slots.
+    pub owner: Option<litellm_domain::ids::OrgId>,
     /// The most bytes buffered for extraction (`[rag] pdf_buffer_limit`).
     pub max_bytes: u64,
     pub max_pages: usize,

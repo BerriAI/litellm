@@ -5,9 +5,11 @@
 //! that overruns its time is abandoned by the caller.
 
 mod pdf;
+mod worker;
 mod zip;
 
 pub use pdf::PdfTextExtractor;
+pub use worker::{PdfWorker, run_worker};
 pub use zip::ZipInspector;
 
 use bytes::{Bytes, BytesMut};

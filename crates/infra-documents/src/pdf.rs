@@ -1,46 +1,83 @@
 //! PDF text extraction with `pdf-extract`, bounded in size, pages, text, time and concurrency.
 //!
-//! A timeout cannot stop a thread that is already parsing, so the number of parses that may be
-//! running is capped: a permit is taken before the parse is spawned and is released only when the
-//! thread has really finished, however long the caller waited.
+//! The number of parses that may run at once is capped twice: for the whole gateway and for each
+//! organization, so one organization's hostile uploads cannot take every slot. Both permits are
+//! taken before a parse starts and released only when it has really ended. In process, a parse
+//! cannot be interrupted, so its permits are held until its thread ends; with a worker the
+//! child process is killed when the time is up and the permits come back at once.
 
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
+use litellm_domain::ids::OrgId;
 use litellm_ports::blob::BlobError;
 use litellm_ports::documents::{DocError, PdfExtractor, PdfLimits};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::collect_limited;
+use crate::worker::{self, PdfWorker};
 
-/// A parse is not started with less time than this left: it could not finish, and a parse cannot
-/// be interrupted once it runs.
+/// A parse is not started with less time than this left: it could not finish.
 const MIN_PARSE_BUDGET: Duration = Duration::from_millis(250);
+const ORG_TABLE_SWEEP: usize = 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PdfTextExtractor {
-    permits: Arc<Semaphore>,
+    global: Arc<Semaphore>,
+    per_org: usize,
+    orgs: Arc<Mutex<HashMap<Option<OrgId>, Arc<Semaphore>>>>,
+    worker: Option<Arc<PdfWorker>>,
 }
 
 impl PdfTextExtractor {
-    /// At most `max_concurrent` parses run at once, at least one.
-    pub fn new(max_concurrent: usize) -> PdfTextExtractor {
-        PdfTextExtractor::with_permits(Arc::new(Semaphore::new(max_concurrent.max(1))))
+    /// Parses in process: at most `max_concurrent` at once, and `per_org` for one organization (at
+    /// least one each).
+    pub fn new(max_concurrent: usize, per_org: usize) -> PdfTextExtractor {
+        PdfTextExtractor::with_permits(Arc::new(Semaphore::new(max_concurrent.max(1))), per_org)
     }
 
-    /// Shares `permits` with other users of the same limit.
-    pub fn with_permits(permits: Arc<Semaphore>) -> PdfTextExtractor {
-        PdfTextExtractor { permits }
+    /// Shares `global` with other users of the same limit.
+    pub fn with_permits(global: Arc<Semaphore>, per_org: usize) -> PdfTextExtractor {
+        PdfTextExtractor {
+            global,
+            per_org: per_org.max(1),
+            orgs: Arc::new(Mutex::new(HashMap::new())),
+            worker: None,
+        }
+    }
+
+    /// Parses in a child process that is killed when the time is up.
+    pub fn with_worker(self, worker: PdfWorker) -> PdfTextExtractor {
+        PdfTextExtractor {
+            worker: Some(Arc::new(worker)),
+            ..self
+        }
+    }
+
+    fn org_permits(&self, owner: Option<OrgId>) -> Arc<Semaphore> {
+        let mut orgs = self.orgs.lock().unwrap_or_else(PoisonError::into_inner);
+        if orgs.len() >= ORG_TABLE_SWEEP {
+            orgs.retain(|_, permits| Arc::strong_count(permits) > 1);
+        }
+        Arc::clone(
+            orgs.entry(owner)
+                .or_insert_with(|| Arc::new(Semaphore::new(self.per_org))),
+        )
     }
 }
 
-fn extract(bytes: &[u8], limits: PdfLimits) -> Result<String, DocError> {
+pub(crate) fn extract(
+    bytes: &[u8],
+    max_pages: usize,
+    max_chars: usize,
+) -> Result<String, DocError> {
     let document = ::pdf_extract::Document::load_mem(bytes).map_err(|_| DocError::Malformed)?;
-    if document.get_pages().len() > limits.max_pages {
+    if document.get_pages().len() > max_pages {
         return Err(DocError::TooManyPages);
     }
     let pages =
@@ -49,7 +86,7 @@ fn extract(bytes: &[u8], limits: PdfLimits) -> Result<String, DocError> {
     let mut chars = 0usize;
     for page in pages {
         chars = chars.saturating_add(page.chars().count());
-        if chars > limits.max_chars {
+        if chars > max_chars {
             return Err(DocError::TextTooLong);
         }
         text.push_str(&page);
@@ -57,8 +94,20 @@ fn extract(bytes: &[u8], limits: PdfLimits) -> Result<String, DocError> {
     Ok(text)
 }
 
-async fn run(
+async fn permit(
     permits: Arc<Semaphore>,
+    started: Instant,
+    limits: &PdfLimits,
+) -> Result<OwnedSemaphorePermit, DocError> {
+    let left = limits.timeout.saturating_sub(started.elapsed());
+    tokio::time::timeout(left, permits.acquire_owned())
+        .await
+        .map_err(|_| DocError::Busy)?
+        .map_err(|_| DocError::Failed)
+}
+
+async fn run(
+    extractor: PdfTextExtractor,
     body: BoxStream<'_, Result<Bytes, BlobError>>,
     limits: PdfLimits,
 ) -> Result<String, DocError> {
@@ -68,20 +117,24 @@ async fn run(
         .map_err(|_| DocError::Timeout)?
         .map_err(|_| DocError::Source)?
         .ok_or(DocError::TooLargeForInline)?;
+    let org_permit = permit(extractor.org_permits(limits.owner), started, &limits).await?;
+    let global_permit = permit(Arc::clone(&extractor.global), started, &limits).await?;
     let left = limits.timeout.saturating_sub(started.elapsed());
-    let permit = tokio::time::timeout(left, permits.acquire_owned())
-        .await
-        .map_err(|_| DocError::Busy)?
-        .map_err(|_| DocError::Failed)?;
-    if limits.timeout.saturating_sub(started.elapsed()) < MIN_PARSE_BUDGET {
+    if left < MIN_PARSE_BUDGET {
         return Err(DocError::Timeout);
     }
+    if let Some(worker) = &extractor.worker {
+        let outcome = worker::parse(worker, bytes, limits.max_pages, limits.max_chars, left).await;
+        drop((org_permit, global_permit));
+        return outcome;
+    }
     let work = tokio::task::spawn_blocking(move || {
-        let outcome = catch_unwind(AssertUnwindSafe(|| extract(&bytes, limits)));
-        drop(permit);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            extract(&bytes, limits.max_pages, limits.max_chars)
+        }));
+        drop((org_permit, global_permit));
         outcome
     });
-    let left = limits.timeout.saturating_sub(started.elapsed());
     match tokio::time::timeout(left, work).await {
         Err(_) => Err(DocError::Timeout),
         Ok(Ok(Ok(result))) => result,
@@ -102,6 +155,6 @@ impl PdfExtractor for PdfTextExtractor {
         body: BoxStream<'a, Result<Bytes, BlobError>>,
         limits: PdfLimits,
     ) -> BoxFuture<'a, Result<String, DocError>> {
-        Box::pin(run(Arc::clone(&self.permits), body, limits))
+        Box::pin(run(self.clone(), body, limits))
     }
 }
