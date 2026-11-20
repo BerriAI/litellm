@@ -3902,8 +3902,11 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "litellm-domain",
  "litellm-ports",
  "pdf-extract",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "zip",

@@ -7,7 +7,7 @@ use super::body;
 use crate::support::bounded;
 
 /// A PDF 1.4 file with one Helvetica text line per page and a correct cross-reference table.
-fn pdf(pages: &[&str]) -> Vec<u8> {
+pub(super) fn pdf(pages: &[&str]) -> Vec<u8> {
     let page_count = pages.len();
     let font = 3 + 2 * page_count;
     let mut objects: Vec<String> = vec![
@@ -57,6 +57,7 @@ fn pdf(pages: &[&str]) -> Vec<u8> {
 
 fn limits() -> PdfLimits {
     PdfLimits {
+        owner: None,
         max_bytes: 64 * 1024 * 1024,
         max_pages: 100,
         max_chars: 100_000,
@@ -175,14 +176,14 @@ async fn a_body_that_never_ends_is_abandoned_at_the_time_limit() {
 }
 
 fn extractor() -> PdfTextExtractor {
-    PdfTextExtractor::new(2)
+    PdfTextExtractor::new(2, 2)
 }
 
 #[tokio::test]
 async fn extractions_beyond_the_concurrency_limit_are_refused_not_queued_forever() {
     bounded(async {
         let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
-        let extractor = PdfTextExtractor::with_permits(std::sync::Arc::clone(&permits));
+        let extractor = PdfTextExtractor::with_permits(std::sync::Arc::clone(&permits), 2);
         let held = std::sync::Arc::clone(&permits)
             .acquire_many_owned(2)
             .await
@@ -221,7 +222,7 @@ async fn extractions_beyond_the_concurrency_limit_are_refused_not_queued_forever
 #[tokio::test]
 async fn parallel_uploads_all_finish_within_a_small_limit() {
     bounded(async {
-        let extractor = PdfTextExtractor::new(1);
+        let extractor = PdfTextExtractor::new(1, 1);
         let runs = (0..6).map(|n| {
             let extractor = extractor.clone();
             async move {
@@ -241,7 +242,7 @@ async fn parallel_uploads_all_finish_within_a_small_limit() {
 async fn a_parse_is_not_started_with_too_little_time_left() {
     bounded(async {
         let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
-        let extractor = PdfTextExtractor::with_permits(std::sync::Arc::clone(&permits));
+        let extractor = PdfTextExtractor::with_permits(std::sync::Arc::clone(&permits), 2);
         let hurried = PdfLimits {
             timeout: Duration::from_millis(100),
             ..limits()

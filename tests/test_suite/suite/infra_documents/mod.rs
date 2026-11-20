@@ -8,6 +8,7 @@ use futures_util::stream::{self, BoxStream};
 use litellm_ports::blob::BlobError;
 
 mod pdf;
+mod pdf_worker;
 pub(crate) mod zip;
 
 pub(super) fn body(bytes: Vec<u8>) -> BoxStream<'static, Result<Bytes, BlobError>> {

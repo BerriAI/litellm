@@ -17,3 +17,10 @@ bytes.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
 litellm-ports.workspace = true
+litellm-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "litellm-pdf-worker"
+path = "src/bin/litellm-pdf-worker.rs"
