@@ -10,17 +10,18 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use litellm_ports::documents::DocError;
 use serde::{Deserialize, Serialize};
+use tokio::sync::OwnedSemaphorePermit;
 
 const WRAPPER: &str =
     "ulimit -c 0; ulimit -v \"$1\" 2>/dev/null; ulimit -t \"$2\" 2>/dev/null; shift 2; exec \"$@\"";
 const SHELL: &str = "/bin/sh";
 const REAP_WAIT: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(10);
 
 /// How a parse child is started.
 #[derive(Debug, Clone)]
@@ -112,34 +113,82 @@ fn spawn(worker: &PdfWorker, max_pages: usize, max_chars: usize) -> std::io::Res
         .spawn()
 }
 
-fn kill_and_reap(child: &Mutex<Child>) {
-    let mut child = child.lock().unwrap_or_else(PoisonError::into_inner);
+type Permits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+
+/// Ends `child` and returns its exit status. Unless `kill_now`, the child gets `REAP_WAIT` to
+/// exit on its own first (it has closed its output but may not have exited yet).
+fn end(child: &mut Child, kill_now: bool) -> Option<ExitStatus> {
+    let grace = Instant::now() + REAP_WAIT;
+    while !kill_now && matches!(child.try_wait(), Ok(None)) && Instant::now() < grace {
+        std::thread::sleep(POLL);
+    }
     if matches!(child.try_wait(), Ok(None)) && child.kill().is_err() {
         tracing::error!(event = "pdf_worker_kill_failed");
     }
     let deadline = Instant::now() + REAP_WAIT;
-    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
+            _ => {
+                tracing::error!(event = "pdf_worker_reap_failed");
+                return None;
+            }
+        }
     }
 }
 
-/// Runs one parse in a child. The child is killed and reaped when the time is up, so the parse
-/// cannot outlive the call; the caller holds its permits until this returns.
+/// A running child and the permits that pay for it. However its owner ends, whether it finishes,
+/// runs out of time or is dropped with its future, the child is killed and reaped before the
+/// permits are released.
+struct Running {
+    child: Option<Child>,
+    permits: Option<Permits>,
+}
+
+impl Running {
+    fn finish(mut self, kill_now: bool) -> Option<ExitStatus> {
+        let mut child = self.child.take()?;
+        let status = end(&mut child, kill_now);
+        drop(self.permits.take());
+        status
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            end(&mut child, true);
+        }
+        drop(self.permits.take());
+    }
+}
+
+/// Runs one parse in a child, which cannot outlive the call: it is killed and reaped when the time
+/// is up and when the call is dropped. `permits` come back only after the child is reaped.
 pub(crate) async fn parse(
     worker: &PdfWorker,
     bytes: bytes::Bytes,
     max_pages: usize,
     max_chars: usize,
     budget: Duration,
+    permits: Permits,
 ) -> Result<String, DocError> {
-    let mut child = spawn(worker, max_pages, max_chars).map_err(|error| {
+    let child = spawn(worker, max_pages, max_chars).map_err(|error| {
         tracing::error!(event = "pdf_worker_spawn_failed", %error);
         DocError::Failed
     })?;
-    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+    let mut running = Running {
+        child: Some(child),
+        permits: Some(permits),
+    };
+    let pipes = running
+        .child
+        .as_mut()
+        .and_then(|child| Some((child.stdin.take()?, child.stdout.take()?)));
+    let Some((stdin, stdout)) = pipes else {
         return Err(DocError::Failed);
     };
-    let child = Arc::new(Mutex::new(child));
     let reply_cap =
         u64::try_from(max_chars.saturating_mul(6).saturating_add(4096)).unwrap_or(u64::MAX);
     let io = tokio::task::spawn_blocking(move || {
@@ -153,13 +202,14 @@ pub(crate) async fn parse(
         (read, wrote, out)
     });
     let outcome = tokio::time::timeout(budget, io).await;
-    let reaper = Arc::clone(&child);
-    if tokio::task::spawn_blocking(move || kill_and_reap(&reaper))
-        .await
-        .is_err()
-    {
-        tracing::error!(event = "pdf_worker_reap_failed");
-    }
+    let timed_out = outcome.is_err();
+    let status = match tokio::task::spawn_blocking(move || running.finish(timed_out)).await {
+        Ok(status) => status,
+        Err(error) => {
+            tracing::error!(event = "pdf_worker_finish_failed", %error);
+            None
+        }
+    };
     let Ok(joined) = outcome else {
         return Err(DocError::Timeout);
     };
@@ -167,11 +217,7 @@ pub(crate) async fn parse(
         return Err(DocError::Failed);
     };
     read.map_err(|_| DocError::Failed)?;
-    let finished = child
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .try_wait();
-    if !matches!(finished, Ok(Some(status)) if status.success()) {
+    if !matches!(status, Some(status) if status.success()) {
         return Err(DocError::Failed);
     }
     match serde_json::from_slice::<Answer>(&out) {

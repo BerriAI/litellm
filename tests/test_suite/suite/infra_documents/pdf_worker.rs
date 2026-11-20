@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use litellm_domain::ids::OrgId;
 use litellm_infra_documents::{PdfTextExtractor, PdfWorker};
 use litellm_ports::documents::{DocError, PdfExtractor, PdfLimits};
+use tokio::sync::Semaphore;
 use ulid::Ulid;
 
 use super::body;
@@ -217,7 +218,7 @@ async fn one_organization_cannot_take_every_slot() {
     bounded(async {
         let org_a = Some(OrgId::new(Ulid::new()));
         let org_b = Some(OrgId::new(Ulid::new()));
-        let slow = "sleep 2; printf '{\"ok\":\"done\"}'";
+        let slow = "sleep 3; printf '{\"ok\":\"done\"}'";
         let extractor = Arc::new(PdfTextExtractor::new(4, 1).with_worker(shell(slow)));
         let first = {
             let extractor = Arc::clone(&extractor);
@@ -245,7 +246,7 @@ async fn one_organization_cannot_take_every_slot() {
             run(
                 &extractor,
                 pdf(&["x"]),
-                limits(org_b, Duration::from_secs(3))
+                limits(org_b, Duration::from_secs(4))
             )
             .await,
             Ok("done".to_owned()),
@@ -259,7 +260,7 @@ async fn one_organization_cannot_take_every_slot() {
 #[tokio::test]
 async fn the_global_limit_holds_across_organizations() {
     bounded(async {
-        let slow = "sleep 2; printf '{\"ok\":\"done\"}'";
+        let slow = "sleep 3; printf '{\"ok\":\"done\"}'";
         let extractor = Arc::new(PdfTextExtractor::new(1, 4).with_worker(shell(slow)));
         let first = {
             let extractor = Arc::clone(&extractor);
@@ -285,4 +286,67 @@ async fn the_global_limit_holds_across_organizations() {
         assert_eq!(first.await.unwrap(), Ok("done".to_owned()));
     })
     .await;
+}
+
+#[tokio::test]
+async fn dropping_the_parse_kills_the_child_and_returns_the_permits_only_after_it_is_gone() {
+    bounded(async {
+        let dir = litellm_test_suite::workspace_root()
+            .join("dist")
+            .join(format!("pdf_worker_drop_{}", Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let marker = dir.join("started");
+        let script = format!(
+            "if [ -e {m} ]; then printf '{{\"ok\":\"done\"}}'; else echo $$ > {p}; : > {m}; exec sleep 30; fi",
+            m = marker.display(),
+            p = pid_file.display()
+        );
+        let global = Arc::new(Semaphore::new(1));
+        let extractor = Arc::new(
+            PdfTextExtractor::with_permits(Arc::clone(&global), 1).with_worker(shell(&script)),
+        );
+        let org = Some(OrgId::new(Ulid::new()));
+        let first = {
+            let extractor = Arc::clone(&extractor);
+            tokio::spawn(async move {
+                run(&extractor, pdf(&["x"]), limits(org, Duration::from_secs(60))).await
+            })
+        };
+        for _ in 0..100 {
+            if marker.exists() && global.available_permits() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+        assert!(child_alive(&pid), "the child runs while the parse is awaited");
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let mut returned = false;
+        for _ in 0..10_000 {
+            if global.available_permits() == 1 {
+                returned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(returned, "the permits come back after the parse is dropped");
+        assert!(!child_alive(&pid), "the child {pid} is gone when its permits are back");
+        assert_eq!(
+            run(&extractor, pdf(&["x"]), limits(org, Duration::from_secs(20))).await,
+            Ok("done".to_owned()),
+            "the organization has its slot again"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    })
+    .await;
+}
+
+fn child_alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
