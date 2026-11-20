@@ -70,6 +70,17 @@ To stop the running containers, use the following command:
 docker compose down
 ```
 
+## FIPS image
+
+`Dockerfile.fips` builds the same image on Chainguard's FIPS base. Building it needs `docker login cgr.dev` and a token for the pinned apk repo, and it fails unless the FIPS provider self-test and the bundled-crypto scan pass:
+
+```bash
+CGR_TOKEN=$(chainctl auth token --audience apk.cgr.dev) \
+docker build --secret id=cgr-token,env=CGR_TOKEN -f docker/Dockerfile.fips .
+```
+
+It leaves out the LiteAdmin agent. A PKCS#12 file passed as `sslidentity` in `DATABASE_URL` must use a PBMAC1 MAC (`openssl pkcs12 -export -pbmac1_pbkdf2 ...`), because the FIPS provider refuses the older PKCS#12 MAC. After a reviewed dependency change, regenerate `fips_elf_inventory.txt` with the command at the top of `scan_bundled_crypto.sh`
+
 ## Embedded LiteAdmin MCP
 
 Source builds containing embedded LiteAdmin MCP can serve it at `/admin/mcp` on the existing LiteLLM port. This capability is unreleased. Keep your existing database, master key, and proxy configuration, then add these settings to the serving container's environment:

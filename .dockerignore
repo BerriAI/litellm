@@ -8,6 +8,8 @@ tests
 *.tgz
 log.txt
 docker/Dockerfile.*
+docker/scan_bundled_crypto.sh
+docker/fips_elf_inventory.txt
 
 # Claude Flow generated files (must be excluded from Docker build)
 .claude/
