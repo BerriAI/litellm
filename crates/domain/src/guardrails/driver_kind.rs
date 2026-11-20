@@ -21,10 +21,11 @@ pub enum DriverKind {
     PromptInjectionHeuristic,
     SensitiveDataRouting,
     LitellmContentFilter,
+    BannedKeywords,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 15] = [
+    pub const ALL: [DriverKind; 16] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -40,6 +41,7 @@ impl DriverKind {
         DriverKind::PromptInjectionHeuristic,
         DriverKind::SensitiveDataRouting,
         DriverKind::LitellmContentFilter,
+        DriverKind::BannedKeywords,
     ];
 
     pub fn name(self) -> &'static str {
@@ -59,6 +61,7 @@ impl DriverKind {
             DriverKind::PromptInjectionHeuristic => "prompt_injection_heuristic",
             DriverKind::SensitiveDataRouting => "sensitive_data_routing",
             DriverKind::LitellmContentFilter => "litellm_content_filter",
+            DriverKind::BannedKeywords => "banned_keywords",
         }
     }
 
@@ -80,6 +83,7 @@ impl DriverKind {
             "prompt_injection_heuristic" => Some(DriverKind::PromptInjectionHeuristic),
             "sensitive_data_routing" => Some(DriverKind::SensitiveDataRouting),
             "litellm_content_filter" => Some(DriverKind::LitellmContentFilter),
+            "banned_keywords" => Some(DriverKind::BannedKeywords),
             _ => None,
         }
     }
@@ -101,6 +105,7 @@ impl DriverKind {
             DriverKind::PromptInjectionHeuristic => &[DataCategory::Content],
             DriverKind::SensitiveDataRouting => &[DataCategory::Content],
             DriverKind::LitellmContentFilter => &[DataCategory::Content],
+            DriverKind::BannedKeywords => &[DataCategory::Content],
         }
     }
 
@@ -121,6 +126,7 @@ impl DriverKind {
             DriverKind::PromptInjectionHeuristic => &[],
             DriverKind::SensitiveDataRouting => &[],
             DriverKind::LitellmContentFilter => &[],
+            DriverKind::BannedKeywords => &[],
         }
     }
 
@@ -141,6 +147,7 @@ impl DriverKind {
             DriverKind::PromptInjectionHeuristic => None,
             DriverKind::SensitiveDataRouting => None,
             DriverKind::LitellmContentFilter => None,
+            DriverKind::BannedKeywords => Some(FeatureId::EntGuardrailBannedKeywords),
         }
     }
 
@@ -161,6 +168,7 @@ impl DriverKind {
             DriverKind::PromptInjectionHeuristic => None,
             DriverKind::SensitiveDataRouting => None,
             DriverKind::LitellmContentFilter => None,
+            DriverKind::BannedKeywords => None,
         }
     }
 }

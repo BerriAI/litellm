@@ -226,3 +226,26 @@ fn a_default_api_base_renders_and_must_be_an_http_url() {
         assert!(why.contains("default_api_base"), "{bad}: {why}");
     }
 }
+
+#[test]
+fn a_preset_names_a_registered_driver_and_carries_its_own_license_feature() {
+    let preset = |base: &str, feature: &str| {
+        P8_DRIVER
+            .replace(
+                "owner = \"p8\"",
+                &format!("owner = \"p8\"\npreset_of = \"{base}\""),
+            )
+            .replace("azure/prompt_shield", "a_preset")
+            .replace("aliases = [\"azure_prompt_shield\"]", "aliases = []")
+            .replace("legacy_names = [\"prompt_shield\"]", "legacy_names = []")
+            + feature
+    };
+    let licensed = "license_feature = \"ent_guardrail.banned_keywords\"\n";
+    assert!(parse_manifest(&with_entry(&preset("litellm_content_filter", licensed))).is_ok());
+    assert!(rejection(&preset("no_such_driver", licensed)).contains("is not a registered driver"));
+    assert!(rejection(&preset("litellm_content_filter", "")).contains("its own license feature"));
+    assert!(
+        rejection(&preset("banned_keywords", licensed)).contains("preset of a preset"),
+        "the committed banned_keywords entry is itself a preset"
+    );
+}
