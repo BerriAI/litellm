@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::rest::{
-    Attempt, Backend, Job, MAX_RESPONSE_BYTES, PromptAdapter, Request, Rest, RestDeps, endpoint,
-    header_credentials, json_of, malformed, sent_failure,
+    Attempt, Backend, Generation, Job, MAX_RESPONSE_BYTES, PromptAdapter, Request, Rest, RestDeps,
+    endpoint, header_credentials, json_of, malformed, sent_failure,
 };
 
 pub const PROVIDER_ID: &str = "replicate";
@@ -167,7 +167,7 @@ impl Backend for Replicate {
         rest: &'a Rest,
         attempt: &'a Attempt<'a>,
         job: Job<'a>,
-    ) -> BoxFuture<'a, Result<String, UpstreamError>> {
+    ) -> BoxFuture<'a, Result<Generation, UpstreamError>> {
         Box::pin(async move {
             let deadline = attempt.deadline();
             let body = json!({"version": job.model, "input": {"prompt": job.prompt}});
@@ -205,7 +205,7 @@ impl Backend for Replicate {
                     }
                 }
             }
-            settled(prediction)
+            settled(prediction).map(Generation::text)
         })
     }
 }

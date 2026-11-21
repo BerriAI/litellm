@@ -17,7 +17,7 @@ use litellm_domain::cost::bound::{
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
-use litellm_domain::usage::Usage;
+use litellm_domain::usage::{Usage, UsageSource};
 use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
 use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by};
 use litellm_infra_providers_core::error::{classify, transport_error};
@@ -124,6 +124,23 @@ impl<'a> Attempt<'a> {
             self.request_budget,
         )
     }
+}
+
+/// `base` with `segments` appended to its path, each percent-encoded as one segment. An empty or
+/// dot segment could change the path and is the tenant's bad request.
+pub fn model_url(base: &Url, segments: &[&str]) -> Result<Url, UpstreamError> {
+    if segments
+        .iter()
+        .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+    {
+        return Err(refused(UpstreamErrorClass::BadRequest));
+    }
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .map_err(|()| refused(UpstreamErrorClass::Server))?
+        .pop_if_empty()
+        .extend(segments);
+    Ok(url)
 }
 
 /// `base` with `path` appended to its own path.
@@ -263,7 +280,22 @@ pub struct Sampling<'a> {
     pub cap: Option<u64>,
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
+    pub stop: Vec<String>,
+    pub seed: Option<u64>,
     pub extra: &'a Extra,
+}
+
+/// What a backend answered: the text and, for an upstream that reports them, the token counts
+/// (input, output).
+pub struct Generation {
+    pub text: String,
+    pub tokens: Option<(u64, u64)>,
+}
+
+impl Generation {
+    pub fn text(text: String) -> Generation {
+        Generation { text, tokens: None }
+    }
 }
 
 /// One prompt to answer.
@@ -297,13 +329,18 @@ pub trait Backend: Send + Sync {
     /// The upstream is documented to enforce the cap it is sent.
     fn enforces_cap(&self) -> bool;
 
-    /// The text the upstream answers, within `attempt.deadline()`.
+    /// The upstream reports token counts, which settle the call.
+    fn reports_usage(&self) -> bool {
+        false
+    }
+
+    /// The answer of the upstream, within `attempt.deadline()`.
     fn generate<'a>(
         &'a self,
         rest: &'a Rest,
         attempt: &'a Attempt<'a>,
         job: Job<'a>,
-    ) -> BoxFuture<'a, Result<String, UpstreamError>>;
+    ) -> BoxFuture<'a, Result<Generation, UpstreamError>>;
 }
 
 /// Chat and text completion over one `Backend`.
@@ -463,15 +500,15 @@ impl PromptAdapter {
         prompt: &str,
         sampling: Sampling<'_>,
         model: &str,
-    ) -> Result<(String, Meta), UpstreamError> {
+    ) -> Result<(Generation, Meta), UpstreamError> {
         let meta = Meta::new(self.rest.deps(), model);
         let job = Job {
             model,
             prompt,
             sampling,
         };
-        let text = self.backend.generate(&self.rest, &attempt, job).await?;
-        Ok((text, meta))
+        let generation = self.backend.generate(&self.rest, &attempt, job).await?;
+        Ok((generation, meta))
     }
 
     async fn chat_call(
@@ -497,14 +534,17 @@ impl PromptAdapter {
             cap: self.cap(requested, d)?,
             temperature: call.request.temperature,
             top_p: call.request.top_p,
+            stop: stop_list(call.request.stop.as_ref()),
+            seed: call.request.seed.and_then(|seed| u64::try_from(seed).ok()),
             extra: &call.request.extra,
         };
         let model = upstream_model_of(d.row, d.captured_model);
         let attempt = Attempt::of(&call);
-        let (text, meta) = self.answer(attempt, &prompt, sampling, &model).await?;
+        let (generation, meta) = self.answer(attempt, &prompt, sampling, &model).await?;
+        let (usage, wire) = usage_of(&generation);
         Ok(Outcome::Complete(
-            chat_response(text, &meta),
-            Usage::estimated(),
+            chat_response(generation.text, wire, &meta),
+            usage,
         ))
     }
 
@@ -530,14 +570,17 @@ impl PromptAdapter {
             cap: self.cap(call.request.max_tokens, d)?,
             temperature: call.request.temperature,
             top_p: call.request.top_p,
+            stop: stop_list(call.request.stop.as_ref()),
+            seed: call.request.seed.and_then(|seed| u64::try_from(seed).ok()),
             extra: &call.request.extra,
         };
         let model = upstream_model_of(d.row, d.captured_model);
         let attempt = Attempt::of(&call);
-        let (text, meta) = self.answer(attempt, prompt, sampling, &model).await?;
+        let (generation, meta) = self.answer(attempt, prompt, sampling, &model).await?;
+        let (usage, wire) = usage_of(&generation);
         Ok(Outcome::Complete(
-            completion_response(text, &meta),
-            Usage::estimated(),
+            completion_response(generation.text, wire, &meta),
+            usage,
         ))
     }
 }
@@ -560,7 +603,7 @@ impl Meta {
 }
 
 /// The upstream gives no finish reason, so the reply is a plain stop.
-fn chat_response(text: String, meta: &Meta) -> chat::Response {
+fn chat_response(text: String, usage: Option<chat::Usage>, meta: &Meta) -> chat::Response {
     chat::Response {
         id: format!("chatcmpl-{}", meta.id),
         object: OBJECT_COMPLETION.to_owned(),
@@ -581,20 +624,24 @@ fn chat_response(text: String, meta: &Meta) -> chat::Response {
             logprobs: Nullable::Absent,
             extra: Extra::new(),
         }],
-        usage: Nullable::Absent,
+        usage: usage.map_or(Nullable::Absent, Nullable::Value),
         system_fingerprint: Nullable::Absent,
         service_tier: Nullable::Absent,
         extra: Extra::new(),
     }
 }
 
-fn completion_response(text: String, meta: &Meta) -> completions::Response {
+fn completion_response(
+    text: String,
+    usage: Option<chat::Usage>,
+    meta: &Meta,
+) -> completions::Response {
     completions::Response {
         id: format!("cmpl-{}", meta.id),
         object: OBJECT_TEXT.to_owned(),
         created: meta.created,
         model: meta.model.clone(),
-        usage: None,
+        usage,
         choices: vec![completions::Choice {
             text,
             index: 0,
@@ -605,6 +652,36 @@ fn completion_response(text: String, meta: &Meta) -> completions::Response {
         system_fingerprint: Nullable::Absent,
         extra: Extra::new(),
     }
+}
+
+fn stop_list(stop: Option<&chat::Stop>) -> Vec<String> {
+    match stop {
+        None => Vec::new(),
+        Some(chat::Stop::One(one)) => vec![one.clone()],
+        Some(chat::Stop::Many(many)) => many.clone(),
+    }
+}
+
+/// The usage the call settles with and the wire usage of its reply: the upstream's counts when it
+/// gave them, else the gateway's estimate.
+fn usage_of(generation: &Generation) -> (Usage, Option<chat::Usage>) {
+    let Some((input, output)) = generation.tokens else {
+        return (Usage::estimated(), None);
+    };
+    let usage = Usage {
+        input_uncached: input,
+        output_text: output,
+        requests: 1,
+        usage_source: UsageSource::Upstream,
+        ..Usage::default()
+    };
+    let wire = chat::Usage {
+        prompt_tokens: Some(input),
+        completion_tokens: Some(output),
+        total_tokens: input.checked_add(output),
+        ..chat::Usage::default()
+    };
+    (usage, Some(wire))
 }
 
 /// The JSON of a response body.
@@ -622,6 +699,11 @@ impl Provider for PromptAdapter {
     }
 
     fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {
+        let source = if self.backend.reports_usage() {
+            UsageSource::Upstream
+        } else {
+            UsageSource::Estimated
+        };
         let native = if self.backend.serves_chat() {
             ProtocolSet::EMPTY.with(Protocol::Chat)
         } else {
@@ -631,10 +713,7 @@ impl Provider for PromptAdapter {
         Capabilities {
             native,
             params: self.matrix(),
-            usage_source: native
-                .iter()
-                .map(|protocol| (protocol, litellm_domain::usage::UsageSource::Estimated))
-                .collect(),
+            usage_source: native.iter().map(|protocol| (protocol, source)).collect(),
             max_batch: None,
             tokenizer: Some(TOKENIZER),
             count_tokens_native: false,
