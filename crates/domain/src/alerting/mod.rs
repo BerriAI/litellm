@@ -11,7 +11,7 @@ pub mod types;
 pub use dedup::{
     AlertFacts, DedupWindow, UserSpendPeriod, dedup_key, dedup_window, outbox_dedup_window,
 };
-pub use events::{AlertEvent, alert_of};
+pub use events::{AlertEvent, BudgetScope, alert_of};
 pub use detectors::{
     Tier, deprecation_tier, hanging_cutoff, outage_tier, projected_limit_exceeded, slow_request,
     spend_anomaly,

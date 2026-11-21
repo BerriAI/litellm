@@ -101,6 +101,7 @@ fn rendered(alert: &AlertEvent) -> RenderedAlert {
         dedup_key: alert.dedup_key.clone(),
         count: 1,
         resolved: false,
+        budget_scope: alert.budget_scope.clone(),
     }
 }
 
@@ -189,6 +190,7 @@ impl AlertRouter {
                 dedup_key: format!("digest:{}:{}", alert_type.name(), window.started_at),
                 count: window.count,
                 resolved: false,
+                budget_scope: None,
             };
             self.deliver(channel, &msg).await?;
         }

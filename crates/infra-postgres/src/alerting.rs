@@ -7,9 +7,13 @@
 use std::time::Duration;
 
 use jiff::Timestamp;
-use litellm_domain::alerting::{AlertPattern, AlertRoute, AlertType, Level, RouteScope, Silence};
+use litellm_domain::alerting::{
+    AlertPattern, AlertRoute, AlertType, BudgetScope, Level, RouteScope, Silence,
+};
 use litellm_domain::ids::{ChannelId, CredentialId, OrgId, TeamId};
-use litellm_ports::alerting::{AlertDelivery, AlertRepo, AlertStateRow, ChannelKind, ChannelRow};
+use litellm_ports::alerting::{
+    AlertDelivery, AlertRepo, AlertStateRow, ChannelKind, ChannelRow, RecipientRepo,
+};
 use litellm_ports::integration::RepoError;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -254,6 +258,29 @@ impl AlertRepo for PgAlerts {
             .await
             .map_err(repo_db)?;
             Ok(())
+        })
+    }
+}
+
+impl RecipientRepo for PgAlerts {
+    fn recipients<'a>(
+        &'a self,
+        scope: &'a BudgetScope,
+        limit: usize,
+    ) -> Boxed<'a, Result<Vec<String>, RepoError>> {
+        Box::pin(async move {
+            let limit = i64::try_from(limit).map_err(repo_db)?;
+            sqlx::query_scalar!(
+                "SELECT email FROM alert_recipients
+                  WHERE scope_kind = $1 AND scope_id = $2
+                  ORDER BY email LIMIT $3",
+                scope.kind,
+                scope.id,
+                limit
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)
         })
     }
 }

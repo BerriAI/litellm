@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_domain::alerting::{AlertRoute, AlertType, Level, Silence};
+use litellm_domain::alerting::{AlertRoute, AlertType, BudgetScope, Level, Silence};
 use litellm_domain::ids::{ChannelId, CredentialId, OrgId};
 use litellm_domain::integrations::DeliveryError;
 use litellm_util::secret::SecretValue;
@@ -72,6 +72,8 @@ pub struct RenderedAlert {
     pub dedup_key: String,
     pub count: u32,
     pub resolved: bool,
+    /// The budget account of a `budget_alerts` alert; it picks the recipients of a mail.
+    pub budget_scope: Option<BudgetScope>,
 }
 
 pub trait AlertChannel: Send + Sync {
@@ -114,6 +116,26 @@ pub enum EmailError {
 
 pub trait EmailSender: Send + Sync {
     fn send<'a>(&'a self, mail: Mail) -> BoxFuture<'a, Result<(), EmailError>>;
+}
+
+/// The addresses configured to receive the budget alert mail of one budget account.
+pub trait RecipientRepo: Send + Sync {
+    /// At most `limit` addresses, in a stable order.
+    fn recipients<'a>(
+        &'a self,
+        scope: &'a BudgetScope,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<String>, RepoError>>;
+}
+
+/// Whether an event mail is switched on (`email_event_settings`); `org` `None` asks for the
+/// platform default.
+pub trait EmailEventSettings: Send + Sync {
+    fn enabled<'a>(
+        &'a self,
+        org: Option<OrgId>,
+        event: &'a str,
+    ) -> BoxFuture<'a, Result<bool, RepoError>>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,4 +212,11 @@ pub enum AlertWriteError {
 /// Writes one `event_outbox` row of kind `ops` in a short transaction.
 pub trait OpsAlertWriter: Send + Sync {
     fn emit<'a>(&'a self, a: &'a OpsAlert) -> BoxFuture<'a, Result<(), AlertWriteError>>;
+}
+
+/// SHA-256 of a mail address, trimmed and lowercased: the delivery log keeps this in place of
+/// the address.
+pub fn address_sha256(address: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(address.trim().to_lowercase().as_bytes()))
 }

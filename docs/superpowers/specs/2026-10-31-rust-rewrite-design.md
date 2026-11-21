@@ -4667,6 +4667,8 @@ Redis 窗口计数键（新增，hash tag 按 deployment）：`al:{deployment}:e
 
 至少 Slack、MS Teams、webhook、SMTP 预算邮件四个渠道不受授权控制，满足"未授权部署仍可获得全部 27 类告警"。
 
+**实现期回写（Task 63）**：SMTP 渠道只能是平台级（`owner_org` 非空的 smtp 渠道在打开时拒绝，避免组织借 SMTP 连内网），连接一律加密（465 隐式 TLS，其余 STARTTLS 且必须成功，无明文模式），渠道配置可带 `tls_ca_pem` 以信任私有中继；SMTP 渠道只投递带 `budget_scope` 的 `budget_alerts`，每个收件人单独一封并各写一行 `alert_deliveries`（只记地址 sha256 与模板名），`max_budget_alert_emails` 缺省 10；没有收件人、非预算类告警返回永久失败（`no_recipients`、`smtp_budget_alerts_only`），部分收件人失败返回 `partial_delivery` 且不重试，避免重复邮件。邀请邮件的 `user_invited` 开关读平台默认（`org = NULL`）。
+
 **路由**（`alert_routes`）：`(alert_type 或通配, scope_type ∈ {global, org, team}, scope_id, min_level, channel_id, filters(CEL), enabled)`。
 
 - 旧 `alert_to_webhook_url` → 每个类型一条 global 路由；`default_webhook_url` / env → 通配路由；`alerting: ["slack","email","webhook","ms_teams"]` → 启用的渠道集合；`alert_types` → 启用的类型集合（未列出的类型不生成路由）。

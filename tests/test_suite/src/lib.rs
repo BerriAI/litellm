@@ -8,6 +8,7 @@ pub mod catalog_fixture;
 pub mod env;
 pub mod fake_destination;
 pub mod fake_ollama;
+pub mod fake_smtp;
 pub mod fake_guardrail_vendor;
 pub mod faults;
 pub mod http_fixture;
