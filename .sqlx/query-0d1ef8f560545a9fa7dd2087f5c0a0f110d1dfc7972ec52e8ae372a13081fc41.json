@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT email FROM alert_recipients\n                  WHERE scope_kind = $1 AND scope_id = $2\n                  ORDER BY email LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "email",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0d1ef8f560545a9fa7dd2087f5c0a0f110d1dfc7972ec52e8ae372a13081fc41"
+}

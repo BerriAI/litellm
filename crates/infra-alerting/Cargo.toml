@@ -1,0 +1,23 @@
+[package]
+name = "litellm-infra-alerting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+lettre.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+litellm-domain.workspace = true
+litellm-ports.workspace = true
+litellm-util.workspace = true
+litellm-infra-integrations-core.workspace = true

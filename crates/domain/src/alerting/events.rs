@@ -9,9 +9,17 @@ use crate::alerting::route::Alert;
 use crate::alerting::types::{AlertType, Level};
 use crate::integrations::{EventBody, EventKind, IntegrationEvent};
 
+/// The budget account an alert is about, as the settlement event names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetScope {
+    pub kind: String,
+    pub id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertEvent {
     pub alert: Alert,
+    pub budget_scope: Option<BudgetScope>,
     pub dedup_key: String,
     /// The one pointer to the request that raised the alert; an alert never carries its content.
     pub request_id: Option<String>,
@@ -83,7 +91,17 @@ pub fn alert_of(event: &IntegrationEvent) -> Option<AlertEvent> {
         | EventKind::UncertainBacklog
         | EventKind::FailedTrackingSpend => named_type(event.kind, metadata)?,
     };
+    let budget_scope = match event.kind {
+        EventKind::BudgetAlert => text(metadata, "scope_kind")
+            .zip(text(metadata, "scope_id"))
+            .map(|(kind, id)| BudgetScope {
+                kind: kind.to_owned(),
+                id: id.to_owned(),
+            }),
+        _ => None,
+    };
     Some(AlertEvent {
+        budget_scope,
         alert: Alert {
             alert_type,
             level: level_of(metadata, alert_type),

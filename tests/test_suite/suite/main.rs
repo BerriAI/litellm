@@ -42,6 +42,8 @@ mod infra_tokenizer;
 
 mod infra_redis;
 
+mod infra_alerting;
+
 mod infra_cache;
 
 mod infra_license;
