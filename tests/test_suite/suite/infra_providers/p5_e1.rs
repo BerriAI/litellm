@@ -15,7 +15,7 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::UsageSource;
 use litellm_infra_http::{HttpClients, HttpConfig};
 use litellm_infra_providers_native::rest::{PromptAdapter, RestDeps};
-use litellm_infra_providers_native::{petals, replicate};
+use litellm_infra_providers_native::{petals, replicate, triton};
 use litellm_ports::provider::{
     ChatProvider, CompletionProvider, CostBoundProvider, FrozenBody, Outcome, Provider,
     ResolvedCredentials, UpstreamError,
@@ -717,4 +717,255 @@ fn the_adapters_serve_chat_and_text_completion_only_with_an_estimated_usage_sour
                 .all(|source| *source == UsageSource::Estimated)
         );
     }
+}
+
+async fn complete_via(
+    adapter: &PromptAdapter,
+    server: &RecordingServer,
+    model: &str,
+    deployment: DeploymentParams,
+    request: Value,
+) -> Result<String, UpstreamError> {
+    let row = deployment_row("triton", &server.base_url(), model, deployment);
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let creds = credentials(adapter);
+    let span = tracing::Span::none();
+    let request: completions::Request = serde_json::from_value(request).unwrap();
+    match adapter
+        .complete(call(request, &view, &creds, &span))
+        .await?
+    {
+        Outcome::Complete(response, usage) => {
+            assert_eq!(usage.usage_source, UsageSource::Estimated);
+            Ok(response.choices[0].text.clone())
+        }
+        Outcome::Stream(_) => panic!("a complete answer was expected"),
+    }
+}
+
+fn triton_reply(text: &str) -> Reply {
+    Reply::json(
+        200,
+        &json!({"model_name": "m", "model_version": "1", "text_output": text}),
+    )
+}
+
+#[tokio::test]
+async fn triton_sends_the_prompt_and_the_deployments_parameters_and_nothing_it_maps_itself() {
+    let adapter = triton::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(triton_reply("out"));
+    let text = complete_via(
+        &adapter,
+        &server,
+        "upstream-model",
+        params(
+            None,
+            &[(
+                "parameters",
+                r#"{"max_tokens": 16, "temperature": 0.5, "greedy": true, "tag": "x"}"#,
+            )],
+        ),
+        json!({"model": "m", "prompt": "hello"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(text, "out");
+    let sent = &server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/v2/models/upstream-model/generate")
+    );
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    assert_eq!(
+        sent.json(),
+        json!({
+            "text_input": "hello",
+            "parameters": {"max_tokens": 16, "temperature": 0.5, "greedy": true, "tag": "x"}
+        })
+    );
+}
+
+#[tokio::test]
+async fn triton_without_deployment_parameters_sends_only_the_prompt() {
+    let adapter = triton::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(triton_reply("out"));
+    complete_via(
+        &adapter,
+        &server,
+        "m",
+        params(None, &[]),
+        json!({"model": "m", "prompt": "p"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.requests()[0].json(), json!({"text_input": "p"}));
+}
+
+#[tokio::test]
+async fn triton_never_maps_a_client_parameter_to_a_backend_name() {
+    let adapter = triton::adapter(deps());
+    for extra in [
+        json!({"max_tokens": 5}),
+        json!({"temperature": 0.1}),
+        json!({"top_p": 0.2}),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        let mut body = json!({"model": "m", "prompt": "p"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let error = complete_via(&adapter, &server, "m", params(None, &[]), body)
+            .await
+            .unwrap_err();
+        refused(&error);
+        assert!(server.requests().is_empty(), "{extra}");
+    }
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(triton_reply("out"));
+    let dropping = DeploymentParams {
+        unsupported_params: UnsupportedPolicy::Drop,
+        ..params(None, &[])
+    };
+    complete_via(
+        &adapter,
+        &server,
+        "m",
+        dropping,
+        json!({"model": "m", "prompt": "p", "max_tokens": 5}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.requests()[0].json(), json!({"text_input": "p"}));
+}
+
+#[tokio::test]
+async fn triton_refuses_a_model_name_that_could_change_the_path_and_encodes_the_rest() {
+    let adapter = triton::adapter(deps());
+    for model in ["..", ".", ""] {
+        let server = RecordingServer::start().await.unwrap();
+        let error = complete_via(
+            &adapter,
+            &server,
+            model,
+            params(None, &[]),
+            json!({"model": "m", "prompt": "p"}),
+        )
+        .await
+        .unwrap_err();
+        refused(&error);
+        assert!(server.requests().is_empty(), "{model:?}");
+    }
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(triton_reply("out"));
+    complete_via(
+        &adapter,
+        &server,
+        "a/b?c",
+        params(None, &[]),
+        json!({"model": "m", "prompt": "p"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.requests()[0].path, "/v2/models/a%2Fb%3Fc/generate");
+}
+
+#[tokio::test]
+async fn triton_misconfigured_parameters_fail_as_a_server_error_before_anything_is_sent() {
+    let adapter = triton::adapter(deps());
+    for raw in [
+        "not json",
+        "[1]",
+        r#"{"nested": {"a": 1}}"#,
+        r#"{"stream": true}"#,
+        r#"{"list": [1]}"#,
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        let error = complete_via(
+            &adapter,
+            &server,
+            "m",
+            params(None, &[("parameters", raw)]),
+            json!({"model": "m", "prompt": "p"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, false),
+            "{raw}"
+        );
+        assert!(server.requests().is_empty(), "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn triton_reads_an_error_in_a_200_body_and_an_http_error_as_failures() {
+    let adapter = triton::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(200, &json!({"error": "model exploded"})));
+    let error = complete_via(
+        &adapter,
+        &server,
+        "m",
+        params(None, &[]),
+        json!({"model": "m", "prompt": "p"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
+    );
+    assert!(!format!("{error:?}").contains("exploded"));
+    server.queue(Reply::json(400, &json!({"error": "bad"})));
+    let error = complete_via(
+        &adapter,
+        &server,
+        "m",
+        params(None, &[]),
+        json!({"model": "m", "prompt": "p"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (error.class, error.status),
+        (UpstreamErrorClass::BadRequest, Some(400))
+    );
+    server.queue(Reply::json(200, &json!({"model_name": "m"})));
+    let error = complete_via(
+        &adapter,
+        &server,
+        "m",
+        params(None, &[]),
+        json!({"model": "m", "prompt": "p"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
+    );
+}
+
+#[test]
+fn triton_serves_text_completion_only_and_cannot_be_bounded() {
+    let adapter = triton::adapter(deps());
+    let row = deployment_row("triton", "http://127.0.0.1:1", "m", params(None, &[]));
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let protocols: Vec<_> = adapter.capabilities(&view).native.iter().collect();
+    assert_eq!(
+        protocols,
+        [litellm_ports::provider::Protocol::TextCompletion]
+    );
+    assert!(triton::adapter(deps()).ports().chat.is_none());
+    let request = frozen(FrozenBody::Chat(chat_request(json!({"max_tokens": 5}))));
+    let error = adapter.bound(&view, &request, &price()).unwrap_err();
+    assert_eq!(error.reason, "output_cap_not_enforced");
 }

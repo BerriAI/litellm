@@ -8,7 +8,7 @@ use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_tokenizer::builtin_names;
 
 const TOTAL: usize = 215;
-const SPECS_IN_COMPAT: usize = 120;
+const SPECS_IN_COMPAT: usize = 121;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
@@ -215,6 +215,7 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         litellm_infra_providers_native::cohere::PROVIDER_ID,
         litellm_infra_providers_native::petals::PROVIDER_ID,
         litellm_infra_providers_native::replicate::PROVIDER_ID,
+        litellm_infra_providers_native::triton::PROVIDER_ID,
     ]);
     let rows = ledger();
     let implemented: BTreeSet<&str> = rows

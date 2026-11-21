@@ -7070,7 +7070,7 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 
 生成方法见 §7.3.1：四个来源的并集共 232 个名称，其中 215 个 provider 逐行列出，17 个非 provider 条目列在本节末尾。"原生端点"只列代码中存在的 provider 侧实现；JSON 中带 `bridges_to_chat_completion` 的 a2a、messages、generateContent、interactions、responses、text_completion 是网关桥接，可达性由 §7.5 矩阵推导，不在此重复。
 
-家族统计：OpenAI 兼容·纯配置 68，OpenAI 兼容·有差异 50，原生协议 20，云鉴权 18，媒体与工具类 59。
+家族统计：OpenAI 兼容·纯配置 69，OpenAI 兼容·有差异 50，原生协议 19，云鉴权 18，媒体与工具类 59。
 
 端点缩写：chat（chat completions）、msg（Anthropic messages）、resp（responses）、tc（text completions）、gc（generateContent）、int（interactions）、emb、img（图像生成）、imgedit、imgvar、stt（转写）、tts（语音合成）、rerank、ocr、search、mod（moderations）、rt（realtime）、video、batch、files、ft（fine-tuning）、vs（vector stores）、vsf（vector store files）、cont（containers）、asst（assistants）、evals、skills、ct（count_tokens）、dec（decisions，旧 `systemone`）、extr（extraction）、pt（passthrough）、sandbox、agent、a2a、ragi/ragq（RAG ingest/query）、model_info（模型列表/信息，§8.4.2）。
 
@@ -7110,7 +7110,7 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 | `bing_grounding` | 媒体与工具类 | search | Azure AD | `azure/search/transformation.py` | infra-providers-search | 否 | 未开始 |
 | `black_forest_labs` | 媒体与工具类 | img, imgedit | x-key | 异步轮询（`black_forest_labs/*`） | infra-providers-media | 否 | 未开始 |
 | `brave` | 媒体与工具类 | search | X-Subscription-Token | `brave/search/transformation.py`（JSON 中 brave/fastcrw/searchapi 未标 search，以代码为准） | infra-providers-search | 否 | 未开始 |
-| `bytez` | 原生协议 | chat | Bearer（`Key`） | 自有协议与自定义流包装（`bytez/chat/transformation.py`） | infra-providers-native | 否 | 未开始 |
+| `bytez` | OpenAI 兼容·纯配置 | chat | 原始密钥（无 scheme） | OpenAI 兼容路由 `/models/v2/openai/v1`，无流式、用量估算（`bytez/chat/transformation.py`，E-P5T34-1） | infra-providers-compat | 否 | 未开始 |
 | `cerebras` | OpenAI 兼容·纯配置 | chat | Bearer | 参数支持表（`cerebras/chat.py`） | infra-providers-compat | 否 | 未开始 |
 | `charity_engine` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 未开始 |
 | `chatgpt` | OpenAI 兼容·有差异 | resp, chat（经 resp） | OAuth device flow（ChatGPT 订阅） | responses-only 提供方（`responses/bridge_check.py` 的 `RESPONSES_ONLY_PROVIDERS`）；token 刷新（`chatgpt/authenticator.py`） | infra-providers-compat | 否 | 未开始 |

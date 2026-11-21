@@ -283,6 +283,12 @@ pub trait Backend: Send + Sync {
     /// or dropped by the deployment's policy.
     fn supported(&self) -> &'static [&'static str];
 
+    /// The backend answers chat calls (by the deployment's prompt template); text completion is
+    /// always served.
+    fn serves_chat(&self) -> bool {
+        true
+    }
+
     /// The upstream refuses a call without an output cap.
     fn requires_cap(&self) -> bool {
         false
@@ -397,7 +403,10 @@ impl PromptAdapter {
     pub fn ports(self) -> ProviderPorts {
         let adapter = Arc::new(self);
         ProviderPorts {
-            chat: Some(Arc::clone(&adapter) as Arc<dyn ChatProvider>),
+            chat: adapter
+                .backend
+                .serves_chat()
+                .then(|| Arc::clone(&adapter) as Arc<dyn ChatProvider>),
             messages: None,
             responses: None,
             completions: Some(Arc::clone(&adapter) as Arc<dyn CompletionProvider>),
@@ -471,8 +480,8 @@ impl PromptAdapter {
     ) -> Result<Outcome<chat::Response, chat::Chunk>, UpstreamError> {
         let id = self.backend.id();
         let d = call.deployment;
-        if call.request.stream == Some(true) {
-            return Err(unexpressible(id, "stream"));
+        if !self.backend.serves_chat() || call.request.stream == Some(true) {
+            return Err(unexpressible(id, "chat_or_stream"));
         }
         self.check_params(&chat_params(&call.request), d)?;
         let template = d
@@ -613,9 +622,12 @@ impl Provider for PromptAdapter {
     }
 
     fn capabilities(&self, _: &DeploymentView<'_>) -> Capabilities {
-        let native = ProtocolSet::EMPTY
-            .with(Protocol::Chat)
-            .with(Protocol::TextCompletion);
+        let native = if self.backend.serves_chat() {
+            ProtocolSet::EMPTY.with(Protocol::Chat)
+        } else {
+            ProtocolSet::EMPTY
+        }
+        .with(Protocol::TextCompletion);
         Capabilities {
             native,
             params: self.matrix(),
