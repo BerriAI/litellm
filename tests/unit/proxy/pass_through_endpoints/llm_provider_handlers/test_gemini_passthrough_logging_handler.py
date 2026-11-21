@@ -445,6 +445,42 @@ class TestGeminiPassthroughLoggingHandler:
         assert mock_logging_obj.model_call_details["custom_llm_provider"] == "gemini"
 
 
+def test_gemini_passthrough_keeps_usage_on_a_malformed_empty_reply() -> None:
+    model: Final = "gemini-2.5-flash"
+    started: Final = datetime(2026, 1, 1)
+    body: Final = {
+        "candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "MALFORMED_FUNCTION_CALL"}],
+        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 8, "totalTokenCount": 18},
+    }
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=started,
+        litellm_call_id="gemini-malformed-call",
+        function_id="gemini-malformed-function",
+    )
+    logging_obj.update_environment_variables(litellm_params={}, optional_params={}, model=model)
+    response: Final = httpx.Response(200, json=body)
+    converted: Final = GeminiPassthroughLoggingHandler.gemini_passthrough_handler(
+        httpx_response=response,
+        response_body=body,
+        logging_obj=logging_obj,
+        url_route=f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        result=response.text,
+        start_time=started,
+        end_time=started,
+        cache_hit=False,
+        request_body={},
+    )
+
+    result: Final = converted["result"]
+    assert isinstance(result, litellm.ModelResponse)
+    assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (10, 8, 18)
+    assert converted["kwargs"]["response_cost"] > 0
+
+
 def test_build_complete_streaming_response_assembles_gemini_sse_chunks():
     logging_obj: Final = LiteLLMLoggingObj(
         model="gemini-2.5-flash",
