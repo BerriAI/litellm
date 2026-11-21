@@ -10,9 +10,12 @@ use jiff::Timestamp;
 use litellm_domain::alerting::{
     AlertPattern, AlertRoute, AlertType, BudgetScope, Level, RouteScope, Silence,
 };
-use litellm_domain::ids::{ChannelId, CredentialId, OrgId, TeamId};
+use litellm_domain::ids::{
+    ChannelId, CredentialId, DeploymentId, OperationId, OrgId, RequestId, TeamId,
+};
 use litellm_ports::alerting::{
-    AlertDelivery, AlertRepo, AlertStateRow, ChannelKind, ChannelRow, RecipientRepo,
+    AlertDelivery, AlertRepo, AlertStateRow, ChannelKind, ChannelRow, CoreChannelRepo,
+    EmailEventSettings, EmailEventSettingsStore, HangingOperation, HangingRepo, RecipientRepo,
 };
 use litellm_ports::integration::RepoError;
 use serde_json::Value;
@@ -281,6 +284,143 @@ impl RecipientRepo for PgAlerts {
             .fetch_all(&self.pool)
             .await
             .map_err(repo_db)
+        })
+    }
+}
+
+fn level_rank(level: Level) -> i32 {
+    match level {
+        Level::Low => 0,
+        Level::Medium => 1,
+        Level::High => 2,
+    }
+}
+
+impl CoreChannelRepo for PgAlerts {
+    fn core_channels(&self, level: Level) -> Boxed<'_, Result<Vec<ChannelId>, RepoError>> {
+        Box::pin(async move {
+            let rows = sqlx::query_scalar!(
+                r#"WITH core AS (
+                     SELECT id FROM alert_channels
+                      WHERE owner_org IS NULL AND status = 'active'
+                        AND kind IN ('slack', 'teams', 'webhook', 'smtp')),
+                   routed AS (
+                     SELECT DISTINCT c.id FROM core c
+                       JOIN alert_routes r ON r.channel_id = c.id AND r.enabled
+                        AND r.scope_type = 'global'
+                        AND (CASE r.min_level WHEN 'low' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END) <= $1)
+                   SELECT id AS "id!" FROM routed
+                   UNION ALL
+                   SELECT id AS "id!" FROM core WHERE NOT EXISTS (SELECT 1 FROM routed)
+                   ORDER BY 1"#,
+                level_rank(level)
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            Ok(rows
+                .into_iter()
+                .map(|id| ChannelId::new(from_uuid(id)))
+                .collect())
+        })
+    }
+}
+
+impl EmailEventSettings for PgAlerts {
+    fn enabled<'a>(
+        &'a self,
+        org: Option<OrgId>,
+        event: &'a str,
+    ) -> Boxed<'a, Result<bool, RepoError>> {
+        Box::pin(async move {
+            let row = sqlx::query_scalar!(
+                "SELECT enabled FROM email_event_settings
+                  WHERE event = $2 AND (org_id = $1 OR org_id IS NULL)
+                  ORDER BY (org_id IS NULL) LIMIT 1",
+                org.map(|org| to_uuid(org.ulid())),
+                event
+            )
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            Ok(row.unwrap_or(true))
+        })
+    }
+}
+
+impl EmailEventSettingsStore for PgAlerts {
+    fn set<'a>(
+        &'a self,
+        org: Option<OrgId>,
+        event: &'a str,
+        enabled: bool,
+        template: Option<&'a str>,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            sqlx::query!(
+                "INSERT INTO email_event_settings (org_id, event, enabled, template)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (org_id, event) DO UPDATE
+                   SET enabled = EXCLUDED.enabled, template = EXCLUDED.template",
+                org.map(|org| to_uuid(org.ulid())),
+                event,
+                enabled,
+                template
+            )
+            .execute(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            Ok(())
+        })
+    }
+
+    fn reset(&self, org: Option<OrgId>) -> Boxed<'_, Result<(), RepoError>> {
+        Box::pin(async move {
+            sqlx::query!(
+                "DELETE FROM email_event_settings WHERE org_id IS NOT DISTINCT FROM $1",
+                org.map(|org| to_uuid(org.ulid()))
+            )
+            .execute(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            Ok(())
+        })
+    }
+}
+
+impl HangingRepo for PgAlerts {
+    fn hanging(
+        &self,
+        cutoff: Timestamp,
+        limit: usize,
+    ) -> Boxed<'_, Result<Vec<HangingOperation>, RepoError>> {
+        Box::pin(async move {
+            let limit = i64::try_from(limit).map_err(repo_db)?;
+            let rows = sqlx::query!(
+                r#"SELECT id, org_id, deployment_id, request_id,
+                          (extract(epoch FROM dispatched_at) * 1000000)::bigint AS "at!"
+                     FROM billing_operations
+                    WHERE state = 'dispatched' AND NOT realtime
+                      AND dispatched_at < timestamptz 'epoch' + $1::bigint * interval '1 microsecond'
+                    ORDER BY dispatched_at
+                    LIMIT $2"#,
+                ts_to_micros(cutoff),
+                limit
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            rows.into_iter()
+                .map(|row| {
+                    Ok(HangingOperation {
+                        operation: OperationId::new(from_uuid(row.id)),
+                        org: OrgId::new(from_uuid(row.org_id)),
+                        deployment: row.deployment_id.map(|id| DeploymentId::new(from_uuid(id))),
+                        request_id: RequestId::from_ulid(from_uuid(row.request_id)).to_string(),
+                        dispatched_at: ts_from_micros(row.at).map_err(repo_db)?,
+                    })
+                })
+                .collect()
         })
     }
 }

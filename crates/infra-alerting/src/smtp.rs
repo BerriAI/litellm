@@ -23,7 +23,7 @@ use litellm_util::secret::SecretValue;
 use serde::Deserialize;
 
 use crate::permanent;
-use crate::templates::{BUDGET_TEMPLATE, budget_mail};
+use crate::templates::{BUDGET_TEMPLATE, alert_mail};
 
 pub const IMPLICIT_TLS_PORT: u16 = 465;
 pub const DEFAULT_MAX_BUDGET_ALERT_EMAILS: usize = 10;
@@ -236,7 +236,7 @@ impl SmtpChannel {
         if recipients.is_empty() {
             return Err(permanent("no_recipients"));
         }
-        let (subject, body) = budget_mail(msg);
+        let (subject, body) = alert_mail(msg);
         let mut delivered = 0usize;
         let mut first_error = None;
         for to in &recipients {

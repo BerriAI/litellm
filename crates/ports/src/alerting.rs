@@ -220,3 +220,92 @@ pub fn address_sha256(address: &str) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(address.trim().to_lowercase().as_bytes()))
 }
+
+/// The platform-level channels of the license-free kinds (Slack, Teams, webhook, SMTP) that an
+/// alert aimed at an unlicensed channel is delivered to instead.
+pub trait CoreChannelRepo: Send + Sync {
+    /// Active platform channels with an enabled global route reaching down to `level`; every
+    /// active platform core channel when no route qualifies.
+    fn core_channels(&self, level: Level) -> BoxFuture<'_, Result<Vec<ChannelId>, RepoError>>;
+}
+
+pub trait EmailEventSettingsStore: EmailEventSettings {
+    fn set<'a>(
+        &'a self,
+        org: Option<OrgId>,
+        event: &'a str,
+        enabled: bool,
+        template: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    /// Removes the overrides of `org` (`None` for the platform defaults).
+    fn reset(&self, org: Option<OrgId>) -> BoxFuture<'_, Result<(), RepoError>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WindowKind {
+    /// Upstream errors of one deployment (408 and 5xx), one cell per minute.
+    Err5xx,
+    /// Attempts of one deployment that took longer than the slow threshold.
+    Slow,
+    /// Upstream errors of one `provider:region`.
+    RegionErr,
+}
+
+/// What one minute of one window counted: events, the largest value seen and the first sample.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WindowCell {
+    pub count: u64,
+    pub max: u64,
+    pub first: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum WindowError {
+    #[error("alert window store unavailable")]
+    Unavailable,
+    #[error("stored alert window is corrupt")]
+    Corrupt,
+}
+
+/// The per-minute counters the data plane feeds and the detectors read (design §8.22.1). A
+/// minute is `unix_seconds / 60`.
+pub trait AlertWindows: Send + Sync {
+    fn incr<'a>(
+        &'a self,
+        kind: WindowKind,
+        subject: &'a str,
+        minute: i64,
+        count: u64,
+        max: u64,
+        sample: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), WindowError>>;
+
+    /// The cells of the minutes `from..=to` that hold anything, oldest first.
+    fn read<'a>(
+        &'a self,
+        kind: WindowKind,
+        subject: &'a str,
+        from: i64,
+        to: i64,
+    ) -> BoxFuture<'a, Result<Vec<(i64, WindowCell)>, WindowError>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HangingOperation {
+    pub operation: litellm_domain::ids::OperationId,
+    pub org: OrgId,
+    pub deployment: Option<litellm_domain::ids::DeploymentId>,
+    pub request_id: String,
+    pub dispatched_at: Timestamp,
+}
+
+/// Operations dispatched before a cutoff that have not finished (design §8.22.2
+/// `llm_requests_hanging`): PostgreSQL is the truth about what is in flight.
+pub trait HangingRepo: Send + Sync {
+    fn hanging(
+        &self,
+        cutoff: Timestamp,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<HangingOperation>, RepoError>>;
+}

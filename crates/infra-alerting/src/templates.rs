@@ -38,7 +38,7 @@ pub fn count_suffix(msg: &RenderedAlert) -> String {
     }
 }
 
-pub fn budget_mail(msg: &RenderedAlert) -> (String, String) {
+pub fn alert_mail(msg: &RenderedAlert) -> (String, String) {
     let subject = format!(
         "[{}] {}{}",
         level_name(msg.level),

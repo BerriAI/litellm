@@ -499,6 +499,7 @@ impl Router {
             },
         };
         self.health.record(&key, health);
+        self.health.record_latency(&key, outcome.latency);
         self.health.add_tokens(&key, outcome.tokens);
     }
 

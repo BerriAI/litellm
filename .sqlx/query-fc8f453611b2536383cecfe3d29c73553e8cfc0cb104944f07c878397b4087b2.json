@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT metadata AS \"metadata!\" FROM event_outbox\n                WHERE kind = 'ops' AND metadata->>'alert_type' = $1 ORDER BY created_seq",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "metadata!",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "fc8f453611b2536383cecfe3d29c73553e8cfc0cb104944f07c878397b4087b2"
+}

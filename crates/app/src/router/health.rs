@@ -9,14 +9,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::try_join;
+use litellm_domain::alerting::{AlertType, Level};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::cooldown::counts_toward_failure_rate;
 use litellm_domain::router::cooldown::{AllowedFails, FailureClass, MinuteStats};
 use litellm_domain::router::health::HealthState;
+use litellm_ports::alerting::{AlertWindows, OpsAlert, OpsAlertWriter, WindowKind};
 use litellm_ports::clock::Clock;
 use litellm_ports::health::{
-    CooldownOpened, FailureSample, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage,
-    ProbeResult,
+    BreakerScope, CooldownOpened, FailureSample, HealthError, HealthKey, HealthReport, HealthStore,
+    MinuteUsage, ProbeResult,
 };
 use litellm_ports::telemetry::ServiceMetrics;
 use tokio::time::MissedTickBehavior;
@@ -27,6 +29,15 @@ use super::deployment_metrics::ORG_PRIVATE;
 use crate::config::SnapshotHandle;
 
 const UNKNOWN_PROVIDER: &str = "unknown";
+
+/// Where an instance counts the errors and slow attempts the outage and slow detectors read.
+struct AlertFeed {
+    windows: Arc<dyn AlertWindows>,
+    snapshot: SnapshotHandle,
+    slow_after: Duration,
+}
+
+type WindowCounts = HashMap<(WindowKind, String, i64), (u64, u64)>;
 
 /// How long a state read from the store is trusted.
 const STATE_TTL_MS: i64 = 1_000;
@@ -110,6 +121,9 @@ pub struct HealthView {
     unreachable: Mutex<HashSet<HealthKey>>,
     report_down: AtomicBool,
     cooldowns: Option<CooldownCounter>,
+    alerts: Option<Arc<dyn OpsAlertWriter>>,
+    feed: Option<AlertFeed>,
+    window_counts: Mutex<WindowCounts>,
 }
 
 impl HealthView {
@@ -122,6 +136,127 @@ impl HealthView {
             unreachable: Mutex::new(HashSet::new()),
             report_down: AtomicBool::new(false),
             cooldowns: None,
+            alerts: None,
+            feed: None,
+            window_counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Writes one `cooldown_deployment` alert for each cooldown this instance's reports open.
+    /// The store gives an opening to exactly one caller, so an opening alerts once across
+    /// instances.
+    pub fn with_cooldown_alerts(mut self, alerts: Arc<dyn OpsAlertWriter>) -> HealthView {
+        self.alerts = Some(alerts);
+        self
+    }
+
+    /// Counts the upstream errors (408, 5xx) and the attempts slower than `slow_after` that this
+    /// instance sees into the alert windows; they reach the store with the next flush.
+    pub fn with_alert_windows(
+        mut self,
+        windows: Arc<dyn AlertWindows>,
+        snapshot: SnapshotHandle,
+        slow_after: Duration,
+    ) -> HealthView {
+        self.feed = Some(AlertFeed {
+            windows,
+            snapshot,
+            slow_after,
+        });
+        self
+    }
+
+    fn note_window(&self, kind: WindowKind, subject: String, value: u64) {
+        let minute = self.now_ms().div_euclid(60_000);
+        let mut counts = self
+            .window_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cell = counts.entry((kind, subject, minute)).or_default();
+        cell.0 = cell.0.saturating_add(1);
+        cell.1 = cell.1.max(value);
+    }
+
+    /// Counts an attempt that took `latency` on `k` when it is slower than the slow threshold.
+    pub fn record_latency(&self, k: &HealthKey, latency: Duration) {
+        let Some(feed) = &self.feed else {
+            return;
+        };
+        if litellm_domain::alerting::slow_request(latency, feed.slow_after) {
+            let ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
+            self.note_window(WindowKind::Slow, k.deployment.to_string(), ms);
+        }
+    }
+
+    fn note_error(&self, k: &HealthKey, status: u16) {
+        let Some(feed) = &self.feed else {
+            return;
+        };
+        if status != 408 && status < 500 {
+            return;
+        }
+        self.note_window(WindowKind::Err5xx, k.deployment.to_string(), 1);
+        let snapshot = feed.snapshot.load();
+        let region = snapshot
+            .global
+            .deployments
+            .iter()
+            .chain(snapshot.orgs.values().flat_map(|org| &org.deployments))
+            .find(|row| row.id == k.deployment)
+            .and_then(|row| {
+                row.region
+                    .as_ref()
+                    .map(|region| format!("{}:{region}", row.provider))
+            });
+        if let Some(subject) = region {
+            self.note_window(WindowKind::RegionErr, subject, 1);
+        }
+    }
+
+    async fn flush_windows(&self) {
+        let Some(feed) = &self.feed else {
+            return;
+        };
+        let drained = std::mem::take(
+            &mut *self
+                .window_counts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let writes = drained
+            .iter()
+            .map(|((kind, subject, minute), (count, max))| {
+                feed.windows
+                    .incr(*kind, subject, *minute, *count, *max, None)
+            });
+        for result in futures_util::future::join_all(writes).await {
+            if let Err(error) = result {
+                tracing::warn!(%error, "alert window counts were not written");
+            }
+        }
+    }
+
+    async fn alert_opened(&self, alerts: &dyn OpsAlertWriter, opened: &CooldownOpened) {
+        let (org, scope) = match opened.scope {
+            BreakerScope::Total => (None, "total"),
+            BreakerScope::Org(org) => (Some(org), "org"),
+        };
+        let alert = OpsAlert {
+            alert_type: AlertType::CooldownDeployment,
+            level: Level::Medium,
+            org,
+            summary: format!(
+                "deployment {} cooling down until {}",
+                opened.key.deployment, opened.until_ms
+            ),
+            detail: serde_json::json!({
+                "deployment": opened.key.deployment.to_string(),
+                "scope": scope,
+                "until_ms": opened.until_ms,
+            }),
+        };
+        if let Err(error) = alerts.emit(&alert).await {
+            tracing::warn!(%error, "cooldown alert was not written");
         }
     }
 
@@ -242,6 +377,7 @@ impl HealthView {
                         ProbeResult::Succeeded
                     });
                 }
+                self.note_error(k, failure.status);
                 if counts {
                     entry.failures = entry.failures.saturating_add(1);
                     let sample = FailureSample {
@@ -264,6 +400,7 @@ impl HealthView {
     /// refuses is dropped: counts of an earlier minute must not land in the current one.
     pub async fn flush(&self) {
         let now_ms = self.now_ms();
+        self.flush_windows().await;
         self.evict_stale(now_ms);
         let drained =
             std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
@@ -291,6 +428,11 @@ impl HealthView {
                 }
                 if let Some(cooldowns) = &self.cooldowns {
                     opened.iter().for_each(|opened| cooldowns.opened(opened));
+                }
+                if let Some(alerts) = &self.alerts {
+                    for opened in &opened {
+                        self.alert_opened(alerts.as_ref(), opened).await;
+                    }
                 }
             }
             Err(error) => {

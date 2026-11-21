@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO email_event_settings (org_id, event, enabled, template)\n                 VALUES ($1, $2, $3, $4)\n                 ON CONFLICT (org_id, event) DO UPDATE\n                   SET enabled = EXCLUDED.enabled, template = EXCLUDED.template",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "549469e0bb876a20bfb49b7fbec2b27480203472ca3b8b69a4ca998bb687f08d"
+}

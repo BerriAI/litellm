@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id, deployment_id, request_id,\n                          (extract(epoch FROM dispatched_at) * 1000000)::bigint AS \"at!\"\n                     FROM billing_operations\n                    WHERE state = 'dispatched' AND NOT realtime\n                      AND dispatched_at < timestamptz 'epoch' + $1::bigint * interval '1 microsecond'\n                    ORDER BY dispatched_at\n                    LIMIT $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "deployment_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "request_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "at!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "65d0cdec71880bbb284299ba6d466f3ecfda96d7527efe5529047759c336a35f"
+}
