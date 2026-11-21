@@ -1165,6 +1165,8 @@ fn llm_exception(
         .deployment_id
         .map_or_else(|| "none".to_owned(), |d| DeploymentId::new(from_uuid(d)).to_string());
     let key = dedup_key(&AlertFacts::LlmException {
+        org: OrgId::new(from_uuid(r.org_id)),
+        team: TeamId::new(from_uuid(r.team_id)),
         deployment: deployment.clone(),
         error_class: class_name.to_owned(),
         at: ts_from_micros(r.event_at_us).map_err(persistence)?,

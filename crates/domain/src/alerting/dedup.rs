@@ -8,7 +8,7 @@ use jiff::civil::Date;
 use serde_json::Value;
 
 use crate::alerting::types::AlertType;
-use crate::ids::{EventId, McpServerId, OperationId, UserId};
+use crate::ids::{EventId, McpServerId, OperationId, OrgId, TeamId, UserId};
 use crate::integrations::EventKind;
 use crate::router::error_class::UpstreamErrorClass;
 
@@ -105,6 +105,8 @@ pub enum UserSpendPeriod {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlertFacts {
     LlmException {
+        org: OrgId,
+        team: TeamId,
         deployment: String,
         error_class: String,
         at: Timestamp,
@@ -168,13 +170,15 @@ fn component(s: &str) -> String {
 pub fn dedup_key(a: &AlertFacts) -> String {
     match a {
         AlertFacts::LlmException {
+            org,
+            team,
             deployment,
             error_class,
             at,
         } => {
             let t = AlertType::LlmExceptions;
             format!(
-                "{}:{}:{}:{}",
+                "{}:{org}:{team}:{}:{}:{}",
                 t.name(),
                 component(deployment),
                 component(error_class),

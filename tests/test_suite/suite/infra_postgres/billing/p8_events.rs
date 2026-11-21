@@ -1112,11 +1112,24 @@ async fn llm_exceptions_excludes_client_errors_and_aggregates_per_window() {
             .collect();
         assert_eq!(
             classes,
-            ["rate_limited", "payment_required", "not_found", "timeout", "server", "overloaded", "connection"]
+            [
+                "rate_limited",
+                "payment_required",
+                "not_found",
+                "timeout",
+                "server",
+                "overloaded",
+                "connection"
+            ]
         );
         for row in &rows {
             assert_eq!(row["alert_type"], "llm_exceptions");
-            let keys: BTreeSet<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+            let keys: BTreeSet<&str> = row
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
             assert_eq!(
                 keys,
                 BTreeSet::from([
@@ -1135,10 +1148,19 @@ async fn llm_exceptions_excludes_client_errors_and_aggregates_per_window() {
         let before = llm_exception_rows(&l).await.len();
         for _ in 0..3 {
             let (op, lease) = dispatched_on(&l, deployment).await;
-            fail_with(&l, op, lease, ErrorClass::Upstream(UpstreamErrorClass::Server)).await;
+            fail_with(
+                &l,
+                op,
+                lease,
+                ErrorClass::Upstream(UpstreamErrorClass::Server),
+            )
+            .await;
         }
         let added = llm_exception_rows(&l).await.len() - before;
-        assert!((1..3).contains(&added), "three failures in one window wrote {added} alert rows");
+        assert!(
+            (1..3).contains(&added),
+            "three failures in one window wrote {added} alert rows"
+        );
         l.close().await;
     })
     .await;
@@ -1153,11 +1175,23 @@ async fn hanging_detector_alerts_each_stuck_operation_once() {
         let (fresh, _) = dispatched_on(&l, deployment).await;
         let (realtime, _) = dispatched_on(&l, deployment).await;
         let (done, done_lease) = dispatched_on(&l, deployment).await;
-        settle_with(&l, done, done_lease, "0.10", SettlementBasis::Authoritative, EventMeta::default()).await;
+        settle_with(
+            &l,
+            done,
+            done_lease,
+            "0.10",
+            SettlementBasis::Authoritative,
+            EventMeta::default(),
+        )
+        .await;
         sqlx::query!(
             "UPDATE billing_operations SET dispatched_at = clock_timestamp() - interval '1 hour'
               WHERE id = ANY($1)",
-            &[to_uuid(stuck.ulid()), to_uuid(done.ulid()), to_uuid(realtime.ulid())]
+            &[
+                to_uuid(stuck.ulid()),
+                to_uuid(done.ulid()),
+                to_uuid(realtime.ulid())
+            ]
         )
         .execute(&l.pool)
         .await
@@ -1193,6 +1227,57 @@ async fn hanging_detector_alerts_each_stuck_operation_once() {
         assert_eq!(rows[0]["detail"]["operation"], stuck.to_string());
         assert_ne!(rows[0]["detail"]["operation"], fresh.to_string());
         assert_ne!(rows[0]["detail"]["operation"], realtime.to_string());
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn llm_exceptions_of_two_orgs_on_one_deployment_each_get_a_row() {
+    bounded(async {
+        let l = Ledger::open("p8_events_llm_exceptions_tenants", 2).await;
+        let other = litellm_test_suite::tenant::TenantFixture::insert_org_team_key(&l.pool)
+            .await
+            .unwrap();
+        let deployment = l.deployment().await;
+        let error = ErrorClass::Upstream(UpstreamErrorClass::Server);
+        let (mine, my_lease) = dispatched_on(&l, deployment).await;
+        let mut batch = l.batch(vec![l.budget(ScopeKind::Team, monthly("100"))], "0.25");
+        batch.attribution = l.attribution(other);
+        batch.budgets = vec![litellm_ports::billing::BudgetScope {
+            scope: super::scope_of(other, ScopeKind::Team),
+            budget: monthly("100"),
+            policy_version: 1,
+        }];
+        batch.ops[0].deployment = Some(deployment);
+        let theirs = l.repo.admit(batch).await.unwrap().ops[0].id;
+        let their_lease = l
+            .repo
+            .dispatch(&[theirs], InstanceId::new(Ulid::new()))
+            .await
+            .unwrap()
+            .lease;
+        fail_with(&l, mine, my_lease, error).await;
+        fail_with(&l, theirs, their_lease, error).await;
+        let rows = llm_exception_rows(&l).await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let keys: BTreeSet<&str> = rows
+            .iter()
+            .map(|row| row["dedup_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        let owners: BTreeSet<_> = sqlx::query_scalar!(
+            r#"SELECT org_id AS "org_id!" FROM event_outbox WHERE kind = 'alert'"#
+        )
+        .fetch_all(&l.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+        assert_eq!(
+            owners,
+            BTreeSet::from([to_uuid(l.tenant.org), to_uuid(other.org)])
+        );
         l.close().await;
     })
     .await;
