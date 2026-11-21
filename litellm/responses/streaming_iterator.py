@@ -3678,19 +3678,29 @@ class ResponsesWebSocketStreaming:
         answered_lane: Final = _ws_stream_id(event_obj)
         if answered_lane is not None:
             self._answered_lanes = self._answered_lanes | {answered_lane}
-        if event_obj.get("type") not in RESPONSES_WS_LOGGED_EVENT_TYPES:
+        event_type: Final = event_obj.get("type")
+        if self._open_turns and isinstance(event_type, str) and event_type.endswith(".delta"):
+            matched: Final = _turn_index_for_event(self._open_turns, event_obj, self._answered_lanes)
+            if matched is None:
+                return
+            logger: Final = self._open_turns[matched].logging_obj
+            if logger.completion_start_time is None:
+                logger.update_completion_start_time(
+                    completion_start_time=datetime.now()  # noqa: DTZ005  # match the turn's naive start_time
+                )
+        if event_type not in RESPONSES_WS_LOGGED_EVENT_TYPES:
             return
         turn: Final = (
             self._turn_ended_by_error(event_obj)
-            if event_obj.get("type") == "error"
+            if event_type == "error"
             else self._turn_taking_response_event(event_obj)
         )
         if turn is None:
             return
-        if event_obj.get("type") not in _RESPONSES_WS_TERMINAL_EVENT_TYPES:
+        if event_type not in _RESPONSES_WS_TERMINAL_EVENT_TYPES:
             return
         await _finish_even_if_cancelled(_settle_frame_quota(turn.quota_settlements, turn.events))
-        if event_obj.get("type") in _HISTORY_TERMINAL_EVENT_TYPES:
+        if event_type in _HISTORY_TERMINAL_EVENT_TYPES:
             self._served_histories = _with_served_history(self._served_histories, event_obj)
             served_response: Final = event_obj.get("response")
             self._remember_connection_timing(
