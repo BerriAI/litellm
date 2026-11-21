@@ -159,7 +159,9 @@ impl CohereAdapter {
             count_tokens: None,
             models: None,
             families: litellm_ports::provider::FamilyPorts {
-                rerank: Some(Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::RerankProvider>),
+                rerank: Some(
+                    Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::RerankProvider>
+                ),
                 ..litellm_ports::provider::FamilyPorts::default()
             },
             bound: adapter,

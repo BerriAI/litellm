@@ -27,6 +27,7 @@ use litellm_infra_providers_google::vertex::{self, VertexAdapter};
 use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
 use litellm_infra_providers_native::cohere::CohereDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
+use litellm_infra_providers_native::rest::RestDeps;
 use litellm_infra_providers_openai::{AZURE_ID, BuildError, OpenAiDeps, azure};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
@@ -72,6 +73,16 @@ fn cohere_deps(deps: &CompatDeps) -> CohereDeps {
         global_policy: deps.global_policy.clone(),
         prices: Arc::clone(&deps.prices),
         clock: Arc::clone(&deps.clock),
+    }
+}
+
+fn rest_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> RestDeps {
+    RestDeps {
+        http: deps.http.clone(),
+        global_policy: deps.global_policy.clone(),
+        prices: Arc::clone(&deps.prices),
+        clock: Arc::clone(&deps.clock),
+        ids: Arc::clone(&ollama.ids),
     }
 }
 
@@ -123,10 +134,11 @@ pub(crate) fn build(
         google: google_native,
         anthropic: skills,
     } = native;
+    let rest_deps = rest_deps(deps, &ollama);
     let google = google_deps(deps, &ollama);
     let bedrock = bedrock_deps(deps, &ollama);
     let ports = [
-        litellm_infra_providers_native::all(ollama, cohere_deps(deps)),
+        litellm_infra_providers_native::all(ollama, cohere_deps(deps), rest_deps),
         litellm_infra_providers_anthropic::all(anthropic_deps(deps, &anthropic_betas), skills),
         litellm_infra_providers_openai::all(deps, openai)?,
         litellm_infra_providers_google::all(google.clone(), google_native),

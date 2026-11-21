@@ -14,6 +14,7 @@ use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_google::{GoogleDeps, GoogleNativeDeps};
 use litellm_infra_providers_native::cohere::CohereDeps;
 use litellm_infra_providers_native::ollama::OllamaDeps;
+use litellm_infra_providers_native::rest::RestDeps;
 use litellm_infra_providers_openai::OpenAiDeps;
 use litellm_infra_tokenizer::builtin_names;
 use litellm_ports::passthrough::{FaultKind, UpstreamFault};
@@ -52,6 +53,16 @@ fn cohere_deps() -> CohereDeps {
         global_policy: loopback(),
         prices: Arc::new(RealCatalog),
         clock: Arc::new(FixedClock),
+    }
+}
+
+fn rest_deps() -> RestDeps {
+    RestDeps {
+        http: http(),
+        global_policy: loopback(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        ids: Arc::new(Ulids),
     }
 }
 
@@ -111,7 +122,7 @@ fn every_family(specs: &SpecSet) -> Vec<ProviderPorts> {
         estimate_margin_permille: 0,
     };
     [
-        litellm_infra_providers_native::all(ollama_deps(), cohere_deps()),
+        litellm_infra_providers_native::all(ollama_deps(), cohere_deps(), rest_deps()),
         litellm_infra_providers_anthropic::all(anthropic, skills),
         litellm_infra_providers_openai::all(&deps, openai).unwrap(),
         litellm_infra_providers_google::all(google, google_native),
@@ -137,6 +148,8 @@ fn the_family_crates_register_every_native_provider_and_every_compat_spec() {
     let native = [
         litellm_infra_providers_native::ollama::PROVIDER_ID,
         litellm_infra_providers_native::cohere::PROVIDER_ID,
+        litellm_infra_providers_native::petals::PROVIDER_ID,
+        litellm_infra_providers_native::replicate::PROVIDER_ID,
         litellm_infra_providers_anthropic::PROVIDER_ID,
         litellm_infra_providers_openai::OPENAI_ID,
         litellm_infra_providers_openai::AZURE_ID,
@@ -218,7 +231,7 @@ impl CostBoundProvider for Another {
 
 #[test]
 fn a_second_native_adapter_registers_without_touching_server_providers() {
-    let mut ports = litellm_infra_providers_native::all(ollama_deps(), cohere_deps());
+    let mut ports = litellm_infra_providers_native::all(ollama_deps(), cohere_deps(), rest_deps());
     ports.push(ProviderPorts {
         chat: None,
         messages: None,
@@ -236,6 +249,8 @@ fn a_second_native_adapter_registers_without_touching_server_providers() {
         BTreeSet::from([
             litellm_infra_providers_native::ollama::PROVIDER_ID.to_owned(),
             litellm_infra_providers_native::cohere::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::petals::PROVIDER_ID.to_owned(),
+            litellm_infra_providers_native::replicate::PROVIDER_ID.to_owned(),
             "another_native".to_owned(),
         ])
     );

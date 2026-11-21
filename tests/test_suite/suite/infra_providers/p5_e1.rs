@@ -1,0 +1,720 @@
+//! P5 Task 34, batch E1: the prompt-only REST providers petals and replicate (design §7.3.8,
+//! §7.5.1 R2). The upstream is `RecordingServer`, a local server whose replies these tests write,
+//! so what is checked is what the adapter sends and how it reads and bounds an answer, not the
+//! vendors' bytes. The wire facts the adapters follow come from the vendor pages read 2026-11-21,
+//! doc, not recorded.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use litellm_domain::router::policy::{
+    DeploymentParams, PromptTemplate, RoleAffixes, UnsupportedPolicy,
+};
+use litellm_domain::router::{Timeouts, UpstreamErrorClass};
+use litellm_domain::usage::UsageSource;
+use litellm_infra_http::{HttpClients, HttpConfig};
+use litellm_infra_providers_native::rest::{PromptAdapter, RestDeps};
+use litellm_infra_providers_native::{petals, replicate};
+use litellm_ports::provider::{
+    ChatProvider, CompletionProvider, CostBoundProvider, FrozenBody, Outcome, Provider,
+    ResolvedCredentials, UpstreamError,
+};
+use litellm_protocol::{chat, completions};
+use litellm_test_suite::recording_server::{Recorded, RecordingServer, Reply};
+use litellm_util::secret::SecretValue;
+use serde_json::{Value, json};
+use url::form_urlencoded;
+
+use super::azure_ai::{
+    FixedClock, KEY, RealCatalog, base_of, call, deployment_row, deployment_view, loopback,
+    with_provider_params,
+};
+use super::p5_services::frozen;
+use super::wire::price;
+
+fn deps() -> RestDeps {
+    RestDeps {
+        http: HttpClients::new(HttpConfig::default()).unwrap(),
+        global_policy: loopback(),
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        ids: Arc::new(litellm_app::UlidGen),
+    }
+}
+
+fn template() -> PromptTemplate {
+    let affixes = |pre: &str, post: &str| RoleAffixes {
+        pre_message: pre.to_owned(),
+        post_message: post.to_owned(),
+    };
+    PromptTemplate {
+        roles: BTreeMap::from([
+            ("system".to_owned(), affixes("[SYS]", "[/SYS]")),
+            ("user".to_owned(), affixes("[U]", "[/U]")),
+            ("assistant".to_owned(), affixes("[A]", "[/A]")),
+        ]),
+        initial_prompt_value: "I:".to_owned(),
+        final_prompt_value: "F:".to_owned(),
+        bos_token: "<b>".to_owned(),
+        eos_token: "<e>".to_owned(),
+    }
+}
+
+fn params(template: Option<PromptTemplate>, pairs: &[(&str, &str)]) -> DeploymentParams {
+    DeploymentParams {
+        prompt_template: template,
+        ..with_provider_params(pairs)
+    }
+}
+
+fn chat_request(extra: Value) -> chat::Request {
+    let mut body = json!({"model": "client-name", "messages": [{"role": "user", "content": "hi"}]});
+    if let (Some(target), Value::Object(extra)) = (body.as_object_mut(), extra) {
+        target.extend(extra);
+    }
+    serde_json::from_value(body).unwrap()
+}
+
+fn credentials(adapter: &PromptAdapter) -> ResolvedCredentials {
+    adapter.credentials_for(&SecretValue::new(KEY)).unwrap()
+}
+
+async fn chat_to(
+    adapter: &PromptAdapter,
+    server: &RecordingServer,
+    base_path: &str,
+    deployment: DeploymentParams,
+    request: chat::Request,
+    timeouts: Option<Timeouts>,
+) -> Result<String, UpstreamError> {
+    let row = deployment_row(
+        "x",
+        &format!("{}{base_path}", server.base_url()),
+        "upstream-model",
+        deployment,
+    );
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let creds = credentials(adapter);
+    let span = tracing::Span::none();
+    let mut the_call = call(request, &view, &creds, &span);
+    if let Some(timeouts) = timeouts {
+        the_call.timeouts = timeouts;
+    }
+    match adapter.chat(the_call).await? {
+        Outcome::Complete(response, usage) => {
+            assert_eq!(usage.usage_source, UsageSource::Estimated);
+            Ok(response.choices[0]
+                .message
+                .content
+                .value()
+                .cloned()
+                .unwrap_or_default())
+        }
+        Outcome::Stream(_) => panic!("a complete answer was expected"),
+    }
+}
+
+fn petals_reply(text: &str) -> Reply {
+    Reply::json(200, &json!({"ok": true, "outputs": text}))
+}
+
+fn form_of(sent: &Recorded) -> BTreeMap<String, String> {
+    form_urlencoded::parse(&sent.body)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+fn refused(error: &UpstreamError) {
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, false),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn prompt_template_renders_roles_deterministically() {
+    let adapter = petals::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(petals_reply("ok"));
+    let request = chat_request(json!({
+        "max_tokens": 5,
+        "messages": [
+            {"role": "system", "content": "s1"},
+            {"role": "user", "content": [{"type": "text", "text": "u"}, {"type": "text", "text": "1"}]},
+            {"role": "assistant", "content": "a1"},
+            {"role": "system", "content": "s2"},
+            {"role": "user", "content": "u2"}
+        ]
+    }));
+    chat_to(
+        &adapter,
+        &server,
+        "",
+        params(Some(template()), &[]),
+        request,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        form_of(&server.requests()[0])["inputs"],
+        "<b>I:[SYS]s1[/SYS][U]u1[/U][A]a1[/A]<e><b>[SYS]s2[/SYS][U]u2[/U]F:"
+    );
+}
+
+#[tokio::test]
+async fn chat_without_a_prompt_template_is_refused_for_prompt_rendering_adapters() {
+    for (adapter, base) in [
+        (petals::adapter(deps()), ""),
+        (replicate::adapter(deps()), "/v1"),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        let error = chat_to(
+            &adapter,
+            &server,
+            base,
+            params(None, &[("default_max_tokens", "5")]),
+            chat_request(json!({})),
+            None,
+        )
+        .await
+        .unwrap_err();
+        refused(&error);
+        assert!(server.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn rendering_adapters_declare_no_tool_support_and_refuse_what_the_prompt_cannot_carry() {
+    for (adapter, base) in [
+        (petals::adapter(deps()), ""),
+        (replicate::adapter(deps()), "/v1"),
+    ] {
+        for request in [
+            chat_request(json!({"tools": [{"type": "function", "function": {"name": "f"}}]})),
+            chat_request(json!({"messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}
+            ]})),
+            chat_request(
+                json!({"messages": [{"role": "tool", "tool_call_id": "c", "content": "r"}]}),
+            ),
+            chat_request(json!({"messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}]}]})),
+        ] {
+            let server = RecordingServer::start().await.unwrap();
+            let error = chat_to(
+                &adapter,
+                &server,
+                base,
+                params(Some(template()), &[("default_max_tokens", "5")]),
+                request,
+                None,
+            )
+            .await
+            .unwrap_err();
+            refused(&error);
+            assert!(server.requests().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_streaming_call_is_refused_before_anything_is_sent() {
+    for (adapter, base) in [
+        (petals::adapter(deps()), ""),
+        (replicate::adapter(deps()), "/v1"),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        let error = chat_to(
+            &adapter,
+            &server,
+            base,
+            params(Some(template()), &[("default_max_tokens", "5")]),
+            chat_request(json!({"stream": true})),
+            None,
+        )
+        .await
+        .unwrap_err();
+        refused(&error);
+        assert!(server.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn petals_sends_one_form_without_credentials_and_with_the_cap_under_its_own_name() {
+    let adapter = petals::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(petals_reply("hello"));
+    let text = chat_to(
+        &adapter,
+        &server,
+        "",
+        params(Some(template()), &[]),
+        chat_request(json!({
+            "max_completion_tokens": 7, "temperature": 0.5, "top_p": 0.9,
+            "top_k": 40, "repetition_penalty": 1.1, "do_sample": 1
+        })),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(text, "hello");
+    let sent = &server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/api/v1/generate")
+    );
+    assert_eq!(
+        sent.header("content-type"),
+        Some("application/x-www-form-urlencoded")
+    );
+    assert_eq!(sent.header("authorization"), None);
+    let form = form_of(sent);
+    assert_eq!(form["model"], "upstream-model");
+    assert_eq!(form["max_new_tokens"], "7");
+    assert_eq!(
+        (
+            form["temperature"].as_str(),
+            form["top_p"].as_str(),
+            form["top_k"].as_str()
+        ),
+        ("0.5", "0.9", "40")
+    );
+    assert_eq!(
+        (
+            form["repetition_penalty"].as_str(),
+            form["do_sample"].as_str()
+        ),
+        ("1.1", "1")
+    );
+    assert!(!form.contains_key("max_length") && !form.contains_key("max_tokens"));
+}
+
+#[tokio::test]
+async fn petals_needs_an_output_cap_from_the_request_or_the_deployment() {
+    let adapter = petals::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    let error = chat_to(
+        &adapter,
+        &server,
+        "",
+        params(Some(template()), &[]),
+        chat_request(json!({})),
+        None,
+    )
+    .await
+    .unwrap_err();
+    refused(&error);
+    assert!(server.requests().is_empty());
+    server.queue(petals_reply("ok"));
+    chat_to(
+        &adapter,
+        &server,
+        "",
+        params(Some(template()), &[("default_max_tokens", "9")]),
+        chat_request(json!({})),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(form_of(&server.requests()[0])["max_new_tokens"], "9");
+}
+
+#[tokio::test]
+async fn petals_refuses_values_it_cannot_express_and_every_unlisted_parameter() {
+    let adapter = petals::adapter(deps());
+    for extra in [
+        json!({"do_sample": 2}),
+        json!({"do_sample": true}),
+        json!({"top_k": -1}),
+        json!({"repetition_penalty": "high"}),
+        json!({"n": 2}),
+        json!({"frequency_penalty": 0.1}),
+        json!({"not_declared": 1}),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        let mut body = extra.clone();
+        body["max_tokens"] = json!(5);
+        let error = chat_to(
+            &adapter,
+            &server,
+            "",
+            params(Some(template()), &[]),
+            chat_request(body),
+            None,
+        )
+        .await
+        .unwrap_err();
+        refused(&error);
+        assert!(server.requests().is_empty(), "{extra}");
+    }
+}
+
+#[tokio::test]
+async fn an_unlisted_parameter_is_dropped_not_sent_when_the_deployment_says_drop() {
+    let adapter = petals::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(petals_reply("ok"));
+    let deployment = DeploymentParams {
+        unsupported_params: UnsupportedPolicy::Drop,
+        ..params(Some(template()), &[])
+    };
+    chat_to(
+        &adapter,
+        &server,
+        "",
+        deployment,
+        chat_request(json!({"max_tokens": 5, "frequency_penalty": 0.3})),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!server.requests()[0].text().contains("frequency_penalty"));
+}
+
+#[tokio::test]
+async fn petals_failure_is_a_server_error_that_was_sent_and_carries_no_traceback() {
+    let adapter = petals::adapter(deps());
+    for reply in [
+        Reply::json(
+            200,
+            &json!({"ok": false, "traceback": "secret internal path"}),
+        ),
+        Reply::json(200, &json!({"ok": true})),
+        Reply::json(200, &json!(["not", "an", "object"])),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(reply);
+        let error = chat_to(
+            &adapter,
+            &server,
+            "",
+            params(Some(template()), &[]),
+            chat_request(json!({"max_tokens": 5})),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true)
+        );
+        assert!(!format!("{error:?}").contains("secret"));
+    }
+}
+
+#[tokio::test]
+async fn petals_classifies_an_http_error_status() {
+    let adapter = petals::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(429, &json!({"detail": "slow down"})));
+    let error = chat_to(
+        &adapter,
+        &server,
+        "",
+        params(Some(template()), &[]),
+        chat_request(json!({"max_tokens": 5})),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (error.class, error.status, error.sent),
+        (UpstreamErrorClass::RateLimited, Some(429), true)
+    );
+}
+
+#[tokio::test]
+async fn text_completion_sends_the_prompt_as_it_is_without_a_template() {
+    let adapter = petals::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(petals_reply("done"));
+    let row = deployment_row("x", &server.base_url(), "upstream-model", params(None, &[]));
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let creds = credentials(&adapter);
+    let span = tracing::Span::none();
+    let request: completions::Request =
+        serde_json::from_value(json!({"model": "m", "prompt": "raw prompt", "max_tokens": 3}))
+            .unwrap();
+    let Outcome::Complete(response, _) = adapter
+        .complete(call(request, &view, &creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("a complete answer was expected");
+    };
+    assert_eq!(response.choices[0].text, "done");
+    assert_eq!(form_of(&server.requests()[0])["inputs"], "raw prompt");
+}
+
+fn prediction(status: &str, base: &str, output: Value) -> Reply {
+    Reply::json(
+        200,
+        &json!({
+            "id": "p1", "status": status, "output": output,
+            "urls": {"get": format!("{base}/v1/predictions/p1"), "cancel": format!("{base}/v1/predictions/p1/cancel")}
+        }),
+    )
+}
+
+async fn replicate_chat(
+    server: &RecordingServer,
+    timeouts: Option<Timeouts>,
+    extra: Value,
+    deployment: DeploymentParams,
+) -> Result<String, UpstreamError> {
+    chat_to(
+        &replicate::adapter(deps()),
+        server,
+        "/v1",
+        deployment,
+        chat_request(extra),
+        timeouts,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn replicate_creates_a_prediction_with_the_prompt_and_reads_a_finished_answer() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(prediction(
+        "succeeded",
+        &server.base_url(),
+        json!(["hel", "lo"]),
+    ));
+    let text = replicate_chat(&server, None, json!({}), params(Some(template()), &[]))
+        .await
+        .unwrap();
+    assert_eq!(text, "hello");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let sent = &requests[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/v1/predictions")
+    );
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    assert!(
+        sent.header("prefer")
+            .is_some_and(|wait| wait.starts_with("wait="))
+    );
+    assert_eq!(
+        sent.json(),
+        json!({"version": "upstream-model", "input": {"prompt": "<b>I:[U]hi[/U]F:"}})
+    );
+}
+
+#[tokio::test]
+async fn replicate_polls_an_unfinished_prediction_at_its_get_url_until_it_settles() {
+    let server = RecordingServer::start().await.unwrap();
+    let base = server.base_url();
+    server.queue(prediction("starting", &base, Value::Null));
+    server.queue(prediction("processing", &base, Value::Null));
+    server.queue(prediction("succeeded", &base, json!("done")));
+    let text = replicate_chat(&server, None, json!({}), params(Some(template()), &[]))
+        .await
+        .unwrap();
+    assert_eq!(text, "done");
+    let paths: Vec<(String, String)> = server
+        .requests()
+        .into_iter()
+        .map(|r| (r.method, r.path))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            ("POST".to_owned(), "/v1/predictions".to_owned()),
+            ("GET".to_owned(), "/v1/predictions/p1".to_owned()),
+            ("GET".to_owned(), "/v1/predictions/p1".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn replicate_prediction_poll_is_bounded_by_the_request_budget() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(prediction("processing", &server.base_url(), Value::Null));
+    let timeouts = Timeouts {
+        total_non_stream: Duration::from_secs(3),
+        ..Timeouts::default()
+    };
+    let started = Instant::now();
+    let error = replicate_chat(
+        &server,
+        Some(timeouts),
+        json!({}),
+        params(Some(template()), &[]),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Timeout, true)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    let requests = server.requests();
+    assert!(requests.len() >= 2, "it polled");
+    let last = requests.last().unwrap();
+    assert_eq!(
+        (last.method.as_str(), last.path.as_str()),
+        ("POST", "/v1/predictions/p1/cancel")
+    );
+}
+
+#[tokio::test]
+async fn replicate_prediction_url_from_the_response_never_leaves_the_deployments_origin() {
+    let server = RecordingServer::start().await.unwrap();
+    let elsewhere = RecordingServer::start().await.unwrap();
+    server.queue(prediction("starting", &elsewhere.base_url(), Value::Null));
+    let error = replicate_chat(&server, None, json!({}), params(Some(template()), &[]))
+        .await
+        .unwrap_err();
+    assert!(error.sent);
+    assert!(
+        elsewhere.requests().is_empty(),
+        "no request, and no credential, went elsewhere"
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn replicate_failed_and_canceled_predictions_are_server_errors_without_their_text() {
+    for status in ["failed", "canceled"] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(Reply::json(
+            200,
+            &json!({"id": "p1", "status": status, "error": "private model detail", "output": null}),
+        ));
+        let error = replicate_chat(&server, None, json!({}), params(Some(template()), &[]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{status}"
+        );
+        assert!(!format!("{error:?}").contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn replicate_refuses_a_malformed_answer() {
+    for body in [
+        json!({"status": "succeeded", "output": 5}),
+        json!({"status": "succeeded", "output": ["a", 1]}),
+        json!({"status": "succeeded"}),
+        json!({"output": "x"}),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(Reply::json(200, &body));
+        let error = replicate_chat(&server, None, json!({}), params(Some(template()), &[]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn replicate_forwards_no_sampling_parameter_it_has_no_documented_name_for() {
+    let server = RecordingServer::start().await.unwrap();
+    let error = replicate_chat(
+        &server,
+        None,
+        json!({"temperature": 0.2, "max_tokens": 5}),
+        params(Some(template()), &[]),
+    )
+    .await
+    .unwrap_err();
+    refused(&error);
+    assert!(server.requests().is_empty());
+    server.queue(prediction("succeeded", &server.base_url(), json!("ok")));
+    let dropping = DeploymentParams {
+        unsupported_params: UnsupportedPolicy::Drop,
+        ..params(Some(template()), &[])
+    };
+    replicate_chat(
+        &server,
+        None,
+        json!({"temperature": 0.2, "max_tokens": 5}),
+        dropping,
+    )
+    .await
+    .unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["input"].as_object().unwrap().len(), 1, "{body}");
+}
+
+#[test]
+fn an_upstream_whose_cap_is_not_documented_as_enforced_cannot_be_bounded() {
+    let row = deployment_row(
+        "replicate",
+        "http://127.0.0.1:1/v1",
+        "meta/llama-2-13b-chat",
+        params(None, &[]),
+    );
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let request = frozen(FrozenBody::Chat(chat_request(json!({"max_tokens": 5}))));
+    let error = replicate::adapter(deps())
+        .bound(&view, &request, &price())
+        .unwrap_err();
+    assert_eq!(error.reason, "output_cap_not_enforced");
+}
+
+#[test]
+fn a_documented_cap_still_needs_a_price_for_the_model() {
+    let row = deployment_row(
+        "petals",
+        "http://127.0.0.1:1",
+        "no/such-model",
+        params(None, &[]),
+    );
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let request = frozen(FrozenBody::Chat(chat_request(json!({"max_tokens": 5}))));
+    let error = petals::adapter(deps())
+        .bound(&view, &request, &price())
+        .unwrap_err();
+    assert_eq!(error.reason, "price_missing");
+}
+
+#[test]
+fn the_adapters_serve_chat_and_text_completion_only_with_an_estimated_usage_source() {
+    for adapter in [petals::adapter(deps()), replicate::adapter(deps())] {
+        let row = deployment_row("x", "http://127.0.0.1:1", "m", params(None, &[]));
+        let base = base_of(&row);
+        let view = deployment_view(&row, &base);
+        let capabilities = adapter.capabilities(&view);
+        let protocols: Vec<_> = capabilities.native.iter().collect();
+        assert_eq!(
+            protocols,
+            [
+                litellm_ports::provider::Protocol::Chat,
+                litellm_ports::provider::Protocol::TextCompletion
+            ]
+        );
+        assert!(
+            capabilities
+                .usage_source
+                .values()
+                .all(|source| *source == UsageSource::Estimated)
+        );
+    }
+}
