@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(sum(cost), 0) AS \"cost!\" FROM spend_rollups\n                    WHERE scope_type = 'org_team' AND period_type = 'day'\n                      AND period_start = $1::text::date AND provider = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cost!",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "829aeb57d6708c6ad14306738431965135733c9823233a8c60c5b3773bb9e9ad"
+}

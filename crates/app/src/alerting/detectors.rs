@@ -81,7 +81,7 @@ fn tier_name(tier: Tier) -> &'static str {
     }
 }
 
-async fn emit(ops: &dyn OpsAlertWriter, alert: OpsAlert) {
+pub(super) async fn emit(ops: &dyn OpsAlertWriter, alert: OpsAlert) {
     if let Err(error) = ops.emit(&alert).await {
         tracing::warn!(%error, alert_type = alert.alert_type.name(), "detector alert was not written");
     }

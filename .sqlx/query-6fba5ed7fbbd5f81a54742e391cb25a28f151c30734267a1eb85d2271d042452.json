@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spend_capture_checks (day, provider, captured, billed, ratio)\n                 VALUES ($1::text::date, $2, $3, $4, $5)\n                 ON CONFLICT (day, provider) DO UPDATE\n                   SET captured = EXCLUDED.captured, billed = EXCLUDED.billed, ratio = EXCLUDED.ratio",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Numeric",
+        "Numeric",
+        "Numeric"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6fba5ed7fbbd5f81a54742e391cb25a28f151c30734267a1eb85d2271d042452"
+}

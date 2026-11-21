@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH b AS (SELECT ($1::text::date)::timestamp AT TIME ZONE 'UTC' AS d0)\n                   SELECT e.requested_group_id AS \"requested!\", e.served_group_id AS \"served!\",\n                          count(*) AS \"requests!\"\n                     FROM spend_events e, b\n                    WHERE e.requested_group_id IS NOT NULL AND e.served_group_id IS NOT NULL\n                      AND e.requested_group_id <> e.served_group_id\n                      AND e.event_at >= b.d0 AND e.event_at < b.d0 + interval '1 day'\n                    GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "requested!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "served!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "requests!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "0b005844cba55b6fd248a45b047f18b0e41285b3d9a381275e8642dffe6b0e19"
+}

@@ -23,6 +23,8 @@ pub struct Capabilities {
     pub max_input_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub supports: BTreeSet<String>,
+    /// The day the provider retires the model, when the catalog lists one.
+    pub deprecation_date: Option<jiff::civil::Date>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +180,7 @@ fn capabilities(entry: &Map<String, Value>) -> (Capabilities, Vec<String>) {
             .filter_map(|(key, _)| key.strip_prefix(SUPPORTS_PREFIX))
             .map(str::to_owned)
             .collect(),
+        deprecation_date: text("deprecation_date").and_then(|date| date.parse().ok()),
     };
     (capabilities, malformed)
 }

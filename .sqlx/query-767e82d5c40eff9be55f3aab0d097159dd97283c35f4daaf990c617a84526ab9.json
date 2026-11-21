@@ -1,0 +1,56 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT scope_kind, scope_id, period_type, period_start::text AS \"period_start!\",\n                          settled, hard_limit AS \"hard_limit!\", adjustments\n                     FROM budget_accounts\n                    WHERE hard_limit IS NOT NULL AND period_type IN ('week', 'month')\n                      AND resource_kind IS NULL\n                    ORDER BY scope_kind, scope_id, period_start",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "scope_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "scope_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "period_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "period_start!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "settled",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 5,
+        "name": "hard_limit!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 6,
+        "name": "adjustments",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "767e82d5c40eff9be55f3aab0d097159dd97283c35f4daaf990c617a84526ab9"
+}

@@ -211,6 +211,10 @@ pub trait ServiceMetrics: Send + Sync {
 
     fn deployment_cooldown_opened(&self, provider: &str);
 
+    /// The share of the provider's bill the gateway captured on the last checked day; `None`
+    /// removes the series (no billing credential, no check).
+    fn spend_capture_rate(&self, _provider: &str, _ratio: Option<f64>) {}
+
     fn deployment_attempt(&self, deployment: &DeploymentLabel, outcome: AttemptOutcome);
 
     fn fallback_outcome(&self, ok: bool);
