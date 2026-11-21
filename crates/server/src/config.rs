@@ -43,6 +43,7 @@ use litellm_domain::controls::rules::Capability;
 use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
 use litellm_domain::ids::OrgId;
 use litellm_domain::keys::RotationPolicy;
+use litellm_domain::platform::limits::{DEFAULT_PDF_BUFFER_BYTES, DEFAULT_PDF_EXTRACTIONS};
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_domain::session::limits::SessionLimits;
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
@@ -234,6 +235,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) retention: PlatformRetentionSection,
     #[serde(default)]
+    pub(crate) rag: RagSection,
+    #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
     #[serde(default)]
     pub(crate) telemetry: TelemetrySection,
@@ -342,6 +345,7 @@ impl BootstrapConfig {
         self.session.check(self.server.public_base_url())?;
         self.license.check()?;
         self.uploads.body_limits()?;
+        self.rag.check()?;
         if self.http.record.is_some() {
             return Err(invalid(
                 "http.record",
@@ -2071,6 +2075,106 @@ impl Default for PlatformRetentionSection {
             body_days: 7,
         }
     }
+}
+
+/// `[rag]` (plan P9 Task 54, design §8.23.8): how PDF text is extracted for a RAG ingest.
+/// `pdf_worker_path` names the `litellm-pdf-worker` program; with it a parse runs in a child that
+/// is killed when the time is up, without it the parse runs in a thread of the gateway that
+/// cannot be interrupted, so only the concurrency limits bound a hostile document.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RagSection {
+    pub(crate) pdf_buffer_limit: u64,
+    pub(crate) pdf_max_concurrent: usize,
+    pub(crate) pdf_max_concurrent_per_org: usize,
+    #[serde(deserialize_with = "de_empty_path")]
+    pub(crate) pdf_worker_path: Option<PathBuf>,
+    pub(crate) pdf_worker_memory_mib: u64,
+    pub(crate) pdf_worker_cpu_seconds: u64,
+}
+
+impl Default for RagSection {
+    fn default() -> Self {
+        RagSection {
+            pdf_buffer_limit: DEFAULT_PDF_BUFFER_BYTES,
+            pdf_max_concurrent: DEFAULT_PDF_EXTRACTIONS,
+            pdf_max_concurrent_per_org: 1,
+            pdf_worker_path: None,
+            pdf_worker_memory_mib: 1024,
+            pdf_worker_cpu_seconds: 30,
+        }
+    }
+}
+
+impl RagSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "rag.pdf_buffer_limit",
+            self.pdf_buffer_limit,
+            MIN_PDF_BUFFER_BYTES,
+            MAX_PDF_BUFFER_BYTES,
+        )?;
+        within(
+            "rag.pdf_max_concurrent",
+            self.pdf_max_concurrent,
+            1,
+            MAX_PDF_CONCURRENT,
+        )?;
+        within(
+            "rag.pdf_max_concurrent_per_org",
+            self.pdf_max_concurrent_per_org,
+            1,
+            self.pdf_max_concurrent,
+        )?;
+        within(
+            "rag.pdf_worker_memory_mib",
+            self.pdf_worker_memory_mib,
+            MIN_PDF_WORKER_MEMORY_MIB,
+            MAX_PDF_WORKER_MEMORY_MIB,
+        )?;
+        within(
+            "rag.pdf_worker_cpu_seconds",
+            self.pdf_worker_cpu_seconds,
+            1,
+            MAX_PDF_WORKER_CPU_SECONDS,
+        )?;
+        match &self.pdf_worker_path {
+            Some(path) if !path.is_file() => Err(invalid(
+                "rag.pdf_worker_path",
+                "is not a file; build `litellm-pdf-worker` and name it, or leave the key empty",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn isolation(&self) -> &'static str {
+        match self.pdf_worker_path {
+            Some(_) => "worker_process",
+            None => "in_process",
+        }
+    }
+}
+
+const MIN_PDF_BUFFER_BYTES: u64 = 1024 * 1024;
+const MAX_PDF_BUFFER_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PDF_CONCURRENT: usize = 64;
+const MIN_PDF_WORKER_MEMORY_MIB: u64 = 64;
+const MAX_PDF_WORKER_MEMORY_MIB: u64 = 16 * 1024;
+const MAX_PDF_WORKER_CPU_SECONDS: u64 = 600;
+
+fn within<T: PartialOrd + fmt::Display + Copy>(
+    key: &str,
+    value: T,
+    min: T,
+    max: T,
+) -> Result<(), ConfigError> {
+    if value < min || value > max {
+        return Err(invalid(
+            key,
+            format_args!("must be between {min} and {max}"),
+        ));
+    }
+    Ok(())
 }
 
 /// `[telemetry]`: the dedicated metrics port (plan Task 32, D2, D30).

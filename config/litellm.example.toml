@@ -475,3 +475,24 @@ total_timeout = "1h"
 # refresh = true
 # Where a GitHub token is exchanged for a Copilot token (GitHub.com when unset).
 # copilot_token_url = "https://api.github.com/copilot_internal/v2/token"
+
+[rag]
+# The most bytes of a PDF buffered for text extraction (1 MiB to 512 MiB). A larger PDF is
+# refused with 413 pdf_too_large_for_inline_extraction.
+# pdf_buffer_limit = 67108864
+# PDF extractions that run at once on this instance (1 to 64), and the most one organization may
+# hold of them (1 to pdf_max_concurrent). A request that finds no free slot within its time is
+# answered 503.
+# pdf_max_concurrent = 2
+# pdf_max_concurrent_per_org = 1
+# The `litellm-pdf-worker` program (built with `cargo build --profile release-fast -p
+# litellm-infra-documents --bin litellm-pdf-worker`). With it every extraction runs in a child
+# process that is killed when the time is up or the request is dropped. Without it the parse runs
+# in a thread of the gateway that cannot be interrupted, so a hostile PDF keeps its slot and memory
+# until it ends. Set it in production.
+# pdf_worker_path = "/usr/local/bin/litellm-pdf-worker"
+# Limits of the child, set by a `ulimit` wrapper. The address space limit (in MiB) is honored on
+# Linux and ignored by macOS, the CPU limit (seconds) is honored on both. There is no network or
+# file system sandbox.
+# pdf_worker_memory_mib = 1024
+# pdf_worker_cpu_seconds = 30
