@@ -164,6 +164,8 @@ fn every_type_has_a_dedup_rule_and_default_level() {
 fn llm_exceptions_dedup_is_60s_per_deployment_and_class() {
     let key = |dep: &str, class: &str, at| {
         dedup_key(&AlertFacts::LlmException {
+            org: org(1),
+            team: team(2),
             deployment: dep.to_owned(),
             error_class: class.to_owned(),
             at,
@@ -178,6 +180,22 @@ fn llm_exceptions_dedup_is_60s_per_deployment_and_class() {
     assert_ne!(base, key("dep-a", "rate_limited", t(60)));
     assert_ne!(base, key("dep-b", "rate_limited", t(0)));
     assert_ne!(base, key("dep-a", "timeout", t(0)));
+    let other_org = dedup_key(&AlertFacts::LlmException {
+        org: org(3),
+        team: team(2),
+        deployment: "dep-a".to_owned(),
+        error_class: "rate_limited".to_owned(),
+        at: t(0),
+    });
+    assert_ne!(base, other_org);
+    let other_team = dedup_key(&AlertFacts::LlmException {
+        org: org(1),
+        team: team(4),
+        deployment: "dep-a".to_owned(),
+        error_class: "rate_limited".to_owned(),
+        at: t(0),
+    });
+    assert_ne!(base, other_team);
 }
 
 #[test]
@@ -502,6 +520,8 @@ fn dedup_key_parts_cannot_be_forged_with_separators() {
 
     let exception = |dep: &str, class: &str| {
         dedup_key(&AlertFacts::LlmException {
+            org: org(1),
+            team: team(2),
             deployment: dep.to_owned(),
             error_class: class.to_owned(),
             at: t(0),

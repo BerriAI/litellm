@@ -246,8 +246,10 @@ impl HealthView {
             level: Level::Medium,
             org,
             summary: format!(
-                "deployment {} cooling down until {}",
-                opened.key.deployment, opened.until_ms
+                "deployment {} cooling down ({scope}{}) until {}",
+                opened.key.deployment,
+                org.map_or_else(String::new, |org| format!(" {org}")),
+                opened.until_ms
             ),
             detail: serde_json::json!({
                 "deployment": opened.key.deployment.to_string(),
