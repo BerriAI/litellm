@@ -1480,9 +1480,23 @@ impl BatchesProvider for CompatAdapter {
     }
 }
 
+/// A search call carries at least one query and none of them is blank: an empty list would run at
+/// the vendor while metering no unit, a blank string runs a call that returns nothing.
+fn has_usable_queries(request: &search::Request) -> bool {
+    match &request.query {
+        search::Query::One(query) => !query.trim().is_empty(),
+        search::Query::Many(queries) => {
+            !queries.is_empty() && queries.iter().all(|query| !query.trim().is_empty())
+        }
+    }
+}
+
 impl SearchProvider for CompatAdapter {
     fn search<'a>(&'a self, call: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {
         Box::pin(async move {
+            if !has_usable_queries(&call.request) {
+                return Err(refusal(UpstreamErrorClass::BadRequest));
+            }
             let env = Env::of(&call);
             let queries = call.request.query_count();
             let body = self.service_body(SpecService::Search, &call.request)?;

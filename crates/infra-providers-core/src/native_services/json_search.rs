@@ -20,8 +20,8 @@ use crate::spec::SpecService;
 pub(super) struct JsonSearch {
     /// The field the query goes under.
     pub query: &'static str,
-    /// The vendor takes a list of queries: one query is a list of one and several are sent. Else
-    /// one query is a string and several are refused.
+    /// The vendor takes its query as a list: one query is a list of one. Several queries are
+    /// refused either way, no vendor documents how many a call may carry.
     pub query_list: bool,
     /// The field the result count goes under, a dot names a nested object.
     pub max_results: &'static str,
@@ -89,8 +89,7 @@ impl ServiceImpl for JsonSearch {
         let query = match (self.query_list, request.query) {
             (false, search::Query::One(query)) => Value::String(query),
             (true, search::Query::One(query)) => json!([query]),
-            (true, search::Query::Many(queries)) => json!(queries),
-            (false, search::Query::Many(_)) => return Err(unsupported()),
+            (_, search::Query::Many(_)) => return Err(unsupported()),
         };
         let mut wire = Map::new();
         wire.insert(self.query.to_owned(), query);

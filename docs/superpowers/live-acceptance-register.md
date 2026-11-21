@@ -974,3 +974,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | parallel_ai | `mode` 固定 fast（定价页：turbo 与 fast 是 basic 与 advanced 的五分之一，含 10 条结果），`max_chars_total` 不透传 | 10 |
 
 超过上限的数量与表外字段在发送前以 `BadRequest` 拒绝。要按档位计费，需要服务映射能产出 `SearchQueries { tier }`，那是引擎改动，未做。
+
+## 71. P5 搜索空查询的订正（安全评审发现，按推荐项处理）
+
+空列表、空字符串、空白字符串与含空项的列表在发送前一律以 `BadRequest` 拒绝（`CompatAdapter::search` 的共用守卫，覆盖全部搜索服务），多个查询一律拒绝，没有厂商文档说明一次调用的查询个数上限。parallel_ai 的单个查询以长度为一的列表发送。
