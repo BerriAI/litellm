@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "crates/api-http", "crates/protocol", "crates/infra-providers-core", "crates/infra-providers-openai", "crates/infra-providers-compat", "crates/infra-providers-anthropic", "crates/infra-providers-aws", "crates/infra-providers-google", "crates/infra-providers-azure-ai", "crates/infra-providers-native", "crates/infra-cache-memory", "crates/infra-license", "crates/infra-identity", "crates/infra-mcp", "crates/infra-documents", "crates/infra-integrations-core", "crates/infra-integrations-sinks", "crates/infra-integrations-tracing", "crates/infra-integrations-finops", "crates/infra-guardrails-core", "crates/infra-guardrails-local", "crates/infra-guardrails-saas", "crates/license-signer", "crates/server", "xtask", "tests/test_suite"]
+members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "crates/api-http", "crates/protocol", "crates/infra-providers-core", "crates/infra-providers-openai", "crates/infra-providers-compat", "crates/infra-providers-anthropic", "crates/infra-providers-aws", "crates/infra-providers-google", "crates/infra-providers-azure-ai", "crates/infra-providers-native", "crates/infra-cache-memory", "crates/infra-license", "crates/infra-identity", "crates/infra-mcp", "crates/infra-documents", "crates/infra-prompt-sources", "crates/infra-integrations-core", "crates/infra-integrations-sinks", "crates/infra-integrations-tracing", "crates/infra-integrations-finops", "crates/infra-guardrails-core", "crates/infra-guardrails-local", "crates/infra-guardrails-saas", "crates/license-signer", "crates/server", "xtask", "tests/test_suite"]
 exclude = ["vendor"]
 
 [workspace.package]
@@ -46,6 +46,7 @@ litellm-infra-guardrails-saas = { path = "crates/infra-guardrails-saas" }
 litellm-infra-identity = { path = "crates/infra-identity" }
 litellm-infra-mcp = { path = "crates/infra-mcp" }
 litellm-infra-documents = { path = "crates/infra-documents" }
+litellm-infra-prompt-sources = { path = "crates/infra-prompt-sources" }
 litellm-license-signer = { path = "crates/license-signer" }
 xtask = { path = "xtask" }
 serde = { version = "1.0", features = ["derive"] }
@@ -80,6 +81,7 @@ redis = { version = "1.8", features = ["tokio-comp", "cluster-async", "connectio
 serial_test = "3"
 zip = { version = "=9.7.3", default-features = false, features = ["deflate"] }
 pdf-extract = "=0.12.1"
+minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "macros", "fuel", "serde"] }
 toml = "0.8"
 phf = { version = "0.13", features = ["macros"] }
 globset = "0.4"

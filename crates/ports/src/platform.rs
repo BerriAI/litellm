@@ -331,3 +331,32 @@ pub trait SkillRepo: Send + Sync {
         id: litellm_domain::ids::SkillId,
     ) -> impl Future<Output = Result<Option<Skill>, SkillRepoError>> + Send;
 }
+
+/// Why a prompt template did not compile or render. No variant carries template or variable text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TemplateError {
+    #[error("the template does not compile")]
+    Syntax { line: Option<usize> },
+    #[error("the template uses a variable that was not given")]
+    MissingVariable,
+    #[error("the template needs more instructions than allowed")]
+    TooManyInstructions,
+    #[error("the rendered text is longer than allowed")]
+    OutputTooLong,
+    #[error("the template could not be rendered")]
+    Failed,
+}
+
+/// Compiles prompt templates when they are written and renders them for a request. An engine
+/// reads no file and no process environment and bounds the work of one render.
+pub trait TemplateEngine: Send + Sync {
+    type Compiled: Send + Sync;
+
+    fn compile(&self, src: &str) -> Result<Self::Compiled, TemplateError>;
+
+    fn render(
+        &self,
+        template: &Self::Compiled,
+        vars: &serde_json::Value,
+    ) -> Result<String, TemplateError>;
+}

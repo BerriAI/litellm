@@ -19,6 +19,7 @@ mod credential;
 mod detect;
 mod guardrails;
 mod identity;
+mod prompt;
 mod ids;
 mod integrations;
 mod keys;

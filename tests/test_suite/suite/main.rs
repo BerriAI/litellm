@@ -37,6 +37,8 @@ mod infra_cloud_auth;
 
 mod infra_documents;
 
+mod infra_prompt_sources;
+
 mod infra_telemetry;
 
 mod infra_secrets;
