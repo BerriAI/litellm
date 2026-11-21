@@ -1041,3 +1041,159 @@ async fn an_adjustment_event_carries_the_controls_of_the_event_it_adjusts() {
     })
     .await;
 }
+
+/// An operation admitted on `deployment` and dispatched, with its lease.
+async fn dispatched_on(l: &Ledger, deployment: DeploymentId) -> (OperationId, Lease) {
+    let mut batch = l.batch(vec![l.budget(ScopeKind::Team, monthly("100"))], "0.25");
+    batch.ops[0].deployment = Some(deployment);
+    let op = l.repo.admit(batch).await.unwrap().ops[0].id;
+    let lease = l
+        .repo
+        .dispatch(&[op], InstanceId::new(Ulid::new()))
+        .await
+        .unwrap()
+        .lease;
+    (op, lease)
+}
+
+async fn fail_with(l: &Ledger, op: OperationId, lease: Lease, error: ErrorClass) {
+    settle_with(
+        l,
+        op,
+        lease,
+        "0",
+        SettlementBasis::ProvenZero,
+        EventMeta {
+            error: Some(error),
+            ..EventMeta::default()
+        },
+    )
+    .await;
+}
+
+async fn llm_exception_rows(l: &Ledger) -> Vec<Value> {
+    sqlx::query_scalar!(
+        r#"SELECT metadata AS "metadata!" FROM event_outbox WHERE kind = 'alert' ORDER BY created_seq"#
+    )
+    .fetch_all(&l.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn llm_exceptions_excludes_client_errors_and_aggregates_per_window() {
+    bounded(async {
+        let l = Ledger::open("p8_events_llm_exceptions", 2).await;
+        let paged = [
+            UpstreamErrorClass::RateLimited,
+            UpstreamErrorClass::PaymentRequired,
+            UpstreamErrorClass::NotFound,
+            UpstreamErrorClass::Timeout,
+            UpstreamErrorClass::Server,
+            UpstreamErrorClass::Overloaded,
+            UpstreamErrorClass::Connection,
+        ];
+        let silent = [
+            UpstreamErrorClass::Auth,
+            UpstreamErrorClass::ContextWindow,
+            UpstreamErrorClass::ContentPolicy,
+            UpstreamErrorClass::BadRequest,
+        ];
+        for class in paged.iter().chain(&silent) {
+            let (op, lease) = dispatched(&l, SettlementContract::Metered, None).await;
+            fail_with(&l, op, lease, ErrorClass::Upstream(*class)).await;
+        }
+        let (op, lease) = dispatched(&l, SettlementContract::Metered, None).await;
+        fail_with(&l, op, lease, ErrorClass::Cancelled).await;
+        let rows = llm_exception_rows(&l).await;
+        let classes: Vec<&str> = rows
+            .iter()
+            .map(|row| row["error_class"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            classes,
+            ["rate_limited", "payment_required", "not_found", "timeout", "server", "overloaded", "connection"]
+        );
+        for row in &rows {
+            assert_eq!(row["alert_type"], "llm_exceptions");
+            let keys: BTreeSet<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(
+                keys,
+                BTreeSet::from([
+                    "alert_type",
+                    "dedup_key",
+                    "deployment_id",
+                    "error_class",
+                    "key_id",
+                    "provider",
+                    "request_id"
+                ])
+            );
+        }
+
+        let deployment = l.deployment().await;
+        let before = llm_exception_rows(&l).await.len();
+        for _ in 0..3 {
+            let (op, lease) = dispatched_on(&l, deployment).await;
+            fail_with(&l, op, lease, ErrorClass::Upstream(UpstreamErrorClass::Server)).await;
+        }
+        let added = llm_exception_rows(&l).await.len() - before;
+        assert!((1..3).contains(&added), "three failures in one window wrote {added} alert rows");
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn hanging_detector_alerts_each_stuck_operation_once() {
+    bounded(async {
+        let l = Ledger::open("p8_events_hanging", 2).await;
+        let deployment = l.deployment().await;
+        let (stuck, _) = dispatched_on(&l, deployment).await;
+        let (fresh, _) = dispatched_on(&l, deployment).await;
+        let (realtime, _) = dispatched_on(&l, deployment).await;
+        let (done, done_lease) = dispatched_on(&l, deployment).await;
+        settle_with(&l, done, done_lease, "0.10", SettlementBasis::Authoritative, EventMeta::default()).await;
+        sqlx::query!(
+            "UPDATE billing_operations SET dispatched_at = clock_timestamp() - interval '1 hour'
+              WHERE id = ANY($1)",
+            &[to_uuid(stuck.ulid()), to_uuid(done.ulid()), to_uuid(realtime.ulid())]
+        )
+        .execute(&l.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE billing_operations SET realtime = true WHERE id = $1",
+            to_uuid(realtime.ulid())
+        )
+        .execute(&l.pool)
+        .await
+        .unwrap();
+        let clock: std::sync::Arc<dyn litellm_ports::clock::Clock> =
+            std::sync::Arc::new(litellm_app::SystemClock);
+        let detector = litellm_app::alerting::HangingDetector::new(
+            litellm_infra_postgres::alerting::PgAlerts::new(&l.pools),
+            std::sync::Arc::new(litellm_infra_postgres::integrations::PgOpsAlertWriter::new(
+                &l.pools,
+                clock.clone(),
+            )),
+            clock,
+            &litellm_app::alerting::DetectorSettings::default(),
+        );
+        detector.detect().await.unwrap();
+        detector.detect().await.unwrap();
+        let rows = sqlx::query_scalar!(
+            r#"SELECT metadata AS "metadata!" FROM event_outbox
+                WHERE kind = 'ops' AND metadata->>'alert_type' = 'llm_requests_hanging'"#
+        )
+        .fetch_all(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["detail"]["operation"], stuck.to_string());
+        assert_ne!(rows[0]["detail"]["operation"], fresh.to_string());
+        assert_ne!(rows[0]["detail"]["operation"], realtime.to_string());
+        l.close().await;
+    })
+    .await;
+}

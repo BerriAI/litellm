@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT enabled FROM email_event_settings\n                  WHERE event = $2 AND (org_id = $1 OR org_id IS NULL)\n                  ORDER BY (org_id IS NULL) LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "enabled",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3a4ad7882d4acfd0c7602a5cfb4d7570a99977c3ba81fd21d9a7da06e8a552ce"
+}

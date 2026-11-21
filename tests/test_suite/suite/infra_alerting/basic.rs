@@ -45,14 +45,14 @@ use ulid::Ulid;
 
 use crate::support::bounded;
 
-struct Capture {
+pub(super) struct Capture {
     requests: Mutex<Vec<http::Request<Bytes>>>,
     status: u16,
     headers: HeaderMap,
 }
 
 impl Capture {
-    fn answering(status: u16) -> Arc<Capture> {
+    pub(super) fn answering(status: u16) -> Arc<Capture> {
         Arc::new(Capture {
             requests: Mutex::new(Vec::new()),
             status,
@@ -60,7 +60,7 @@ impl Capture {
         })
     }
 
-    fn requests(&self) -> Vec<http::Request<Bytes>> {
+    pub(super) fn requests(&self) -> Vec<http::Request<Bytes>> {
         self.requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -95,7 +95,7 @@ impl Egress for Capture {
     }
 }
 
-fn message(alert_type: AlertType) -> RenderedAlert {
+pub(super) fn message(alert_type: AlertType) -> RenderedAlert {
     RenderedAlert {
         alert_type,
         level: Level::High,
@@ -108,7 +108,7 @@ fn message(alert_type: AlertType) -> RenderedAlert {
     }
 }
 
-fn cx<'a>(
+pub(super) fn cx<'a>(
     config: &'a Value,
     secrets: &'a BTreeMap<String, SecretValue>,
     egress: &'a dyn Egress,
@@ -122,7 +122,7 @@ fn cx<'a>(
     }
 }
 
-const HOOK: &str = "https://hooks.example.com/services/T0/B0/XYZ";
+pub(super) const HOOK: &str = "https://hooks.example.com/services/T0/B0/XYZ";
 
 #[tokio::test]
 async fn slack_merges_identical_messages_in_one_batch_with_count() {
@@ -546,15 +546,15 @@ async fn smtp_answers_map_to_retryable_and_permanent() {
     .await;
 }
 
-struct Db {
+pub(crate) struct Db {
     _db: TestDb,
-    pools: PgPools,
-    pool: sqlx::PgPool,
-    repo: Arc<PgAlerts>,
+    pub(crate) pools: PgPools,
+    pub(crate) pool: sqlx::PgPool,
+    pub(crate) repo: Arc<PgAlerts>,
 }
 
 impl Db {
-    async fn open(case: &str) -> Db {
+    pub(crate) async fn open(case: &str) -> Db {
         let db = TestDb::fresh(case).unwrap();
         let pool = db.pool().await.unwrap();
         let pools = PgPools::connect(&PoolsConfig {
@@ -584,7 +584,7 @@ impl Db {
         }
     }
 
-    async fn close(self) {
+    pub(crate) async fn close(self) {
         self.pool.close().await;
         self.pools.close().await.unwrap();
     }
@@ -769,7 +769,7 @@ impl ChannelEnv for FixedEnv {
     }
 }
 
-struct Now;
+pub(super) struct Now;
 
 impl Clock for Now {
     fn now(&self) -> Timestamp {

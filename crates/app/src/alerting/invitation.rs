@@ -8,7 +8,7 @@ use litellm_ports::alerting::{EmailEventSettings, EmailSender, Mail, address_sha
 use litellm_ports::identity::{DeliveryError, InvitationDelivery};
 use litellm_util::secret::SecretValue;
 
-pub const INVITATION_EVENT: &str = "user_invited";
+pub const INVITATION_EVENT: &str = super::email_events::USER_INVITED;
 
 const SUBJECT: &str = "You have been invited";
 

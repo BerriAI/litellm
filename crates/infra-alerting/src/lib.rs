@@ -13,12 +13,18 @@ use litellm_infra_integrations_core::classify;
 use litellm_ports::alerting::ChannelCx;
 use litellm_ports::egress::EgressError;
 
+pub mod pagerduty;
+pub mod resend;
+pub mod sendgrid;
 pub mod slack;
 pub mod smtp;
 pub mod teams;
 pub mod templates;
 pub mod webhook;
 
+pub use pagerduty::PagerDutyChannel;
+pub use resend::ResendChannel;
+pub use sendgrid::SendGridChannel;
 pub use slack::SlackChannel;
 pub use smtp::{SmtpChannel, SmtpSender, SmtpSettings, TlsMode};
 pub use teams::TeamsChannel;
@@ -50,4 +56,15 @@ pub(crate) async fn post_json(
         .await
         .map_err(EgressError::delivery_error)?;
     classify::outcome(&answer, cx.now)
+}
+
+pub(crate) async fn post_authorized(
+    cx: &ChannelCx<'_>,
+    body: Vec<u8>,
+    bearer: &litellm_util::secret::SecretValue,
+) -> Result<(), DeliveryError> {
+    let mut value = HeaderValue::from_str(&format!("Bearer {}", bearer.expose()))
+        .map_err(|_| permanent("credential_invalid"))?;
+    value.set_sensitive(true);
+    post_json(cx, body, vec![(http::header::AUTHORIZATION, value)]).await
 }

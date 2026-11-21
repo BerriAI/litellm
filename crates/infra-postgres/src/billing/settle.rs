@@ -17,6 +17,7 @@ use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::bound::{UpperBound, exceeds};
 use litellm_domain::cost::free_quota::{FreeQuotaClaim, discount, freed_units};
 use litellm_domain::cost::meter::Meter;
+use litellm_domain::alerting::{AlertFacts, dedup_key, exception_class};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{
     ApiKeyId, CatalogVersionId, DeploymentId, EndUserId, EventId, InstanceId, ModelGroupId,
@@ -28,7 +29,7 @@ use litellm_domain::limits::{
 use litellm_domain::money::Money;
 use litellm_domain::resource::{ResourceKind, ResourceRef};
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_domain::usage::event::{EventControls, UsageEvent, UsageEventStatus};
+use litellm_domain::usage::event::{ErrorClass, EventControls, UsageEvent, UsageEventStatus};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{
     Accrual, BillingError, EventMeta, ExpireOutcome, Lease, SettleEffect, SettleItem,
@@ -1113,6 +1114,9 @@ impl Plan {
                     dedup_key: None,
                 });
                 add_rollups(&mut rollups, a, s)?;
+                if let Some(row) = llm_exception(a, s, idgen)? {
+                    outbox.push(row);
+                }
                 if let (Some(deployment), false) = (a.row.deployment_id, s.overage.is_empty()) {
                     let (row, pause) = overage(a, deployment, &s.overage, idgen)?;
                     outbox.push(row);
@@ -1140,6 +1144,48 @@ impl Plan {
             backlog,
         })
     }
+}
+
+/// The `llm_exceptions` alert of an attempt that ended in an upstream failure worth paging on
+/// (design §8.22.2): never a client error, an authentication failure or a cancellation. The
+/// outbox key is the dedup key, so a burst inside one window writes one row.
+fn llm_exception(
+    a: &Applied,
+    s: &Settlement,
+    idgen: &dyn IdGen,
+) -> Result<Option<OutboxRow>, BillingError> {
+    let Some(ErrorClass::Upstream(class)) = s.meta.error else {
+        return Ok(None);
+    };
+    let Some(class_name) = exception_class(class) else {
+        return Ok(None);
+    };
+    let r = &a.row;
+    let deployment = r
+        .deployment_id
+        .map_or_else(|| "none".to_owned(), |d| DeploymentId::new(from_uuid(d)).to_string());
+    let key = dedup_key(&AlertFacts::LlmException {
+        deployment: deployment.clone(),
+        error_class: class_name.to_owned(),
+        at: ts_from_micros(r.event_at_us).map_err(persistence)?,
+    });
+    Ok(Some(OutboxRow {
+        event_id: to_uuid(idgen.ulid()),
+        kind: "alert",
+        org_id: r.org_id,
+        team_id: r.team_id,
+        metadata: serde_json::json!({
+            "alert_type": "llm_exceptions",
+            "dedup_key": key,
+            "deployment_id": deployment,
+            "provider": r.provider,
+            "error_class": class_name,
+            "request_id": RequestId::from_ulid(from_uuid(r.request_id)).to_string(),
+            "key_id": r.key_id.map(|id| ApiKeyId::new(from_uuid(id)).to_string()),
+        }),
+        payload_ref: None,
+        dedup_key: Some(key),
+    }))
 }
 
 /// The `contract_overage` event of an operation (one per operation and deployment) and the pause
@@ -1232,14 +1278,27 @@ fn alerts(
                     "adjustments": row.adjustments,
                 }),
                 payload_ref: None,
-                dedup_key: Some(format!(
-                    "budget_alert:{}:{}{resource}:{}:{}:{name}",
-                    row.scope_kind, row.scope_id, row.period_type, row.period_start
-                )),
+                dedup_key: Some(dedup_key(&AlertFacts::Budget {
+                    scope: format!("{}:{}{resource}", row.scope_kind, row.scope_id),
+                    period: format!("{}:{}", row.period_type, row.period_start),
+                    threshold: name.to_owned(),
+                    limit_fingerprint: limit_fingerprint(row.hard_limit, row.soft_limit, row.adjustments),
+                })),
             });
         }
     }
     Ok(rows)
+}
+
+/// The limits an alert was raised under: a moved limit makes the same threshold alert again.
+fn limit_fingerprint(hard: Option<Decimal>, soft: Option<Decimal>, adjustments: Decimal) -> String {
+    let show = |limit: Option<Decimal>| limit.map_or_else(|| "none".to_owned(), |d| d.normalize().to_string());
+    format!(
+        "hard={};soft={};adj={}",
+        show(hard),
+        show(soft),
+        adjustments.normalize()
+    )
 }
 
 fn threshold_name(t: AlertThreshold) -> &'static str {
