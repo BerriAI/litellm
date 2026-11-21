@@ -955,8 +955,8 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 用例 | 变量 | 说明 |
 |---|---|---|
 | jina_ai embeddings 与 rerank | Jina 密钥 | 各模型接受哪些 embeddings 参数按模型而定，不合法的组合由上游拒绝，失败请求是否免费文档没写，rerank 用量按 token 读取、读不出时按准入上界结算 |
-| tavily、exa_ai、firecrawl、linkup、you_com、fastcrw 搜索 | 各自密钥 | 一次查询计一个单位，不读厂商的 credits 与 costDollars，linkup 的 `depth` 固定 standard，exa_ai 的流式与 `outputSchema`、firecrawl 的 `scrapeOptions` 未声明，除 tavily 与 exa_ai 外的错误码表只有部分文档，fastcrw 的错误与用量未文档 |
-| 未实现：parallel_ai、nimble、serper、brave、tinyfish、apiserpent、searchapi、searxng、dataforseo、google_pse、duckduckgo、bing_grounding | 各自密钥 | 字段只有示例或落地页、GET 型引擎不支持、响应体内状态码、2027-01-01 终止、无官方 API、agent 工具 |
+| tavily、exa_ai、firecrawl、linkup、parallel_ai、you_com、fastcrw 搜索 | 各自密钥 | 一次查询计一个单位，不读厂商的 credits 与 costDollars，linkup 的 `depth` 固定 standard，exa_ai 的流式与 `outputSchema`、firecrawl 的 `scrapeOptions` 未声明，除 tavily 与 exa_ai 外的错误码表只有部分文档，fastcrw 的错误与用量未文档 |
+| 未实现：nimble、serper、brave、tinyfish、apiserpent、searchapi、searxng、dataforseo、google_pse、duckduckgo、bing_grounding | 各自密钥 | 字段只有示例或落地页、GET 型引擎不支持、响应体内状态码、2027-01-01 终止、无官方 API、agent 工具 |
 | 未实现：s3_vectors、milvus | 各自密钥 | 向量端口形状未核实（用户裁定） |
 
 ## 70. P5 搜索适配器的计费订正（安全评审发现，按推荐项处理）
@@ -971,6 +971,6 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | linkup | `depth` 固定 standard，`outputType` 固定 searchResults | 10 |
 | you_com | 无（`extraction` 不透传） | 10 |
 | fastcrw | `sources` 不透传 | 5 |
-| parallel_ai | 恢复为未实现，`mode` 与 `max_chars_total` 的档位价格没有文档 | 无 |
+| parallel_ai | `mode` 固定 fast（定价页：turbo 与 fast 是 basic 与 advanced 的五分之一，含 10 条结果），`max_chars_total` 不透传 | 10 |
 
 超过上限的数量与表外字段在发送前以 `BadRequest` 拒绝。要按档位计费，需要服务映射能产出 `SearchQueries { tier }`，那是引擎改动，未做。

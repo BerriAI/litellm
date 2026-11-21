@@ -191,6 +191,7 @@ struct Case {
     query: &'static str,
     count: &'static str,
     cap: u32,
+    list_query: bool,
     answer: Value,
     results_len: usize,
     expensive: Vec<Value>,
@@ -207,6 +208,7 @@ fn cases() -> Vec<Case> {
             query: "query",
             count: "max_results",
             cap: 20,
+            list_query: false,
             answer: json!({"request_id": "r1", "results": [row(), row()]}),
             results_len: 2,
             expensive: vec![
@@ -223,6 +225,7 @@ fn cases() -> Vec<Case> {
             query: "query",
             count: "numResults",
             cap: 10,
+            list_query: false,
             answer: json!({"requestId": "r1", "results": [row()]}),
             results_len: 1,
             expensive: vec![json!({"type": "deep"}), json!({"contents": {"text": true}})],
@@ -235,6 +238,7 @@ fn cases() -> Vec<Case> {
             query: "query",
             count: "limit",
             cap: 10,
+            list_query: false,
             answer: json!({"success": true, "id": "r1", "data": {"web": [row()]}, "creditsUsed": 2}),
             results_len: 1,
             expensive: vec![
@@ -251,11 +255,28 @@ fn cases() -> Vec<Case> {
             query: "q",
             count: "maxResults",
             cap: 10,
+            list_query: false,
             answer: json!({"results": [row()]}),
             results_len: 1,
             expensive: vec![
                 json!({"depth": "deep"}),
                 json!({"outputType": "sourcedAnswer"}),
+            ],
+        },
+        Case {
+            id: "parallel_ai",
+            path: "/v1/search",
+            header: "x-api-key",
+            key_prefix: "",
+            query: "search_queries",
+            count: "advanced_settings",
+            cap: 10,
+            list_query: true,
+            answer: json!({"search_id": "s1", "results": [row()], "usage": [{"name": "sku_search", "count": 1}]}),
+            results_len: 1,
+            expensive: vec![
+                json!({"mode": "advanced"}),
+                json!({"max_chars_total": 100000}),
             ],
         },
         Case {
@@ -266,6 +287,7 @@ fn cases() -> Vec<Case> {
             query: "query",
             count: "count",
             cap: 10,
+            list_query: false,
             answer: json!({"results": {"web": [row()]}, "metadata": {"search_uuid": "u1"}}),
             results_len: 1,
             expensive: vec![json!({"extraction": {"extraction_mode": "full_page"}})],
@@ -278,11 +300,19 @@ fn cases() -> Vec<Case> {
             query: "query",
             count: "limit",
             cap: 5,
+            list_query: false,
             answer: json!({"success": true, "data": [row(), row(), row()]}),
             results_len: 3,
             expensive: vec![json!({"sources": ["news", "images"]})],
         },
     ]
+}
+
+fn count_of(body: &Value, field: &str) -> Value {
+    match field {
+        "advanced_settings" => body["advanced_settings"]["max_results"].clone(),
+        other => body[other].clone(),
+    }
 }
 
 async fn rig_for(id: &str) -> Rig {
@@ -325,8 +355,13 @@ async fn the_post_search_providers_send_the_query_and_count_under_their_document
             case.id
         );
         let body = sent.json();
-        assert_eq!(body[case.query], json!("rust"), "{}", case.id);
-        assert_eq!(body[case.count], json!(4), "{}", case.id);
+        let expected_query = if case.list_query {
+            json!(["rust"])
+        } else {
+            json!("rust")
+        };
+        assert_eq!(body[case.query], expected_query, "{}", case.id);
+        assert_eq!(count_of(&body, case.count), json!(4), "{}", case.id);
         let results = serde_json::from_str::<Value>(response.results.get()).unwrap();
         let length = match &results {
             Value::Array(items) => items.len(),
@@ -351,6 +386,9 @@ async fn the_post_search_providers_refuse_a_field_their_table_does_not_name() {
             json!({"query": "q", "not_a_field": 1}),
             json!({"query": ["a", "b"]}),
         ] {
+            if case.list_query && extra["query"].is_array() {
+                continue;
+            }
             let rig = rig_for(case.id).await;
             let error = rig.search(extra.clone()).await.unwrap_err();
             assert_eq!(
@@ -395,7 +433,7 @@ async fn a_request_for_a_dearer_tier_or_more_results_than_the_flat_price_covers_
             .await
             .unwrap();
         assert_eq!(
-            rig.server.requests()[0].json()[case.count],
+            count_of(&rig.server.requests()[0].json(), case.count),
             json!(case.cap),
             "{}",
             case.id
@@ -438,4 +476,20 @@ async fn a_search_answer_without_the_results_is_a_failure_after_the_send() {
             case.id
         );
     }
+}
+
+#[tokio::test]
+async fn parallel_ai_sends_several_queries_as_a_list_and_pins_the_cheap_mode() {
+    let rig = rig_for("parallel_ai").await;
+    rig.server
+        .queue(Reply::json(200, &json!({"search_id": "s", "results": []})));
+    rig.search(json!({"query": ["a", "b"], "objective": "find x"}))
+        .await
+        .unwrap();
+    let body = rig.server.requests()[0].json();
+    assert_eq!(body["search_queries"], json!(["a", "b"]));
+    assert_eq!(
+        (&body["mode"], &body["objective"]),
+        (&json!("fast"), &json!("find x"))
+    );
 }

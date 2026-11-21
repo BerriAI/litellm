@@ -18,9 +18,12 @@ use crate::services::ServiceImpl;
 use crate::spec::SpecService;
 
 pub(super) struct JsonSearch {
-    /// The field the one query goes under, several queries are refused.
+    /// The field the query goes under.
     pub query: &'static str,
-    /// The field the result count goes under.
+    /// The vendor takes a list of queries: one query is a list of one and several are sent. Else
+    /// one query is a string and several are refused.
+    pub query_list: bool,
+    /// The field the result count goes under, a dot names a nested object.
     pub max_results: &'static str,
     /// The most results a call may ask for: the flat per-query price covers no more, so a larger
     /// count is refused, not clamped.
@@ -37,6 +40,22 @@ pub(super) struct JsonSearch {
 
 fn unsupported() -> UpstreamError {
     refused(UpstreamErrorClass::BadRequest)
+}
+
+fn put(wire: &mut Map<String, Value>, path: &str, value: Value) {
+    match path.split_once('.') {
+        None => {
+            wire.insert(path.to_owned(), value);
+        }
+        Some((head, rest)) => {
+            let inner = wire
+                .entry(head.to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(map) = inner {
+                put(map, rest, value);
+            }
+        }
+    }
 }
 
 impl JsonSearch {
@@ -67,13 +86,16 @@ impl ServiceImpl for JsonSearch {
         if unsupported_field {
             return Err(unsupported());
         }
-        let search::Query::One(query) = request.query else {
-            return Err(unsupported());
+        let query = match (self.query_list, request.query) {
+            (false, search::Query::One(query)) => Value::String(query),
+            (true, search::Query::One(query)) => json!([query]),
+            (true, search::Query::Many(queries)) => json!(queries),
+            (false, search::Query::Many(_)) => return Err(unsupported()),
         };
         let mut wire = Map::new();
-        wire.insert(self.query.to_owned(), Value::String(query));
+        wire.insert(self.query.to_owned(), query);
         if let Some(count) = request.max_results {
-            wire.insert(self.max_results.to_owned(), json!(count));
+            put(&mut wire, self.max_results, json!(count));
         }
         for (name, value) in request.extra.iter() {
             wire.insert(name.clone(), value.clone());

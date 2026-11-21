@@ -145,6 +145,7 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("exa_ai", include_str!("../specs/exa_ai.toml")),
     ("firecrawl", include_str!("../specs/firecrawl.toml")),
     ("linkup", include_str!("../specs/linkup.toml")),
+    ("parallel_ai", include_str!("../specs/parallel_ai.toml")),
     ("you_com", include_str!("../specs/you_com.toml")),
     ("fastcrw", include_str!("../specs/fastcrw.toml")),
     (
