@@ -1,0 +1,56 @@
+# Snowflake Cortex (plan P5 Task 35). Evidence: https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api (read 2026-11-21, doc, not recorded, through a summary, so no raw JSON body or SSE frame was seen) for the host https://<account_identifier>.snowflakecomputing.com, POST /api/v2/cortex/v1/chat/completions (OpenAI shaped, every model family), Authorization: Bearer with a programmatic access token, a key-pair JWT or an OAuth token (the page's X-Snowflake-Authorization-Token-Type is optional and inferred from the token, so none is sent), tools and tool results in the OpenAI form, stream_options.include_usage for streamed usage, and usage.prompt_tokens, completion_tokens, total_tokens with prompt_tokens_details.cached_tokens and completion_tokens_details.reasoning_tokens.
+# The base is the deployment's, the account host followed by /api/v2/cortex/v1. The page names no output cap parameter, max_tokens is used and unverified, and the cap is not treated as enforced. NOT implemented: the Anthropic-shaped /api/v2/cortex/v1/messages (Claude only, its usage names are not on the page), the Responses preview, embeddings (the page documents only the SQL function AI_EMBED, no REST endpoint). A session token that has expired answers HTTP 200 with code 390112, that body is not a chat response and fails as a server error that was sent. Nothing settles at zero on a status alone.
+schema_version = 1
+id = "snowflake"
+display_name = "Snowflake Cortex"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "response_format",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.chat.allowed_values]
+"response_format.type" = ["json_schema"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

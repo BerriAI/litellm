@@ -8,7 +8,7 @@ use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_tokenizer::builtin_names;
 
 const TOTAL: usize = 215;
-const SPECS_IN_COMPAT: usize = 121;
+const SPECS_IN_COMPAT: usize = 122;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
