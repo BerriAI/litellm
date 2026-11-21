@@ -1,0 +1,110 @@
+//! P9 server wiring (plan Task 54; design §8.23.8): the `[rag]` section that bounds PDF text
+//! extraction, checked offline by `check-config` and logged at startup.
+
+use serial_test::serial;
+
+use super::config::check_config;
+use super::{Fixture, STARTUP, set};
+
+fn rag_config(fx: &Fixture, key: &str, value: toml::Value) -> String {
+    let mut config = fx.config();
+    set(&mut config, key, value);
+    toml::to_string(&config).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn rag_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
+    let fx = Fixture::new("server_p9_rag_check");
+    let cases: [(&str, toml::Value); 9] = [
+        ("rag.pdf_buffer_limit", 1024.into()),
+        ("rag.pdf_buffer_limit", (1_i64 << 40).into()),
+        ("rag.pdf_max_concurrent", 0.into()),
+        ("rag.pdf_max_concurrent", 1000.into()),
+        ("rag.pdf_max_concurrent_per_org", 0.into()),
+        ("rag.pdf_max_concurrent_per_org", 3.into()),
+        ("rag.pdf_worker_memory_mib", 1.into()),
+        ("rag.pdf_worker_cpu_seconds", 0.into()),
+        (
+            "rag.pdf_worker_path",
+            "/nonexistent/litellm-pdf-worker".into(),
+        ),
+    ];
+    for (n, (key, value)) in cases.into_iter().enumerate() {
+        let (code, stderr) = check_config(
+            &format!("server_p9_rag_range_{n}"),
+            &rag_config(&fx, key, value),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+        assert!(!stderr.contains("nonexistent"), "{key}: {stderr}");
+    }
+    let (code, stderr) = check_config(
+        "server_p9_rag_unknown",
+        &rag_config(&fx, "rag.pdf_workers", 2.into()),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("pdf_workers"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn rag_defaults_and_boundary_values_are_accepted() {
+    let fx = Fixture::new("server_p9_rag_ok");
+    let mut config = fx.config();
+    set(&mut config, "rag.pdf_buffer_limit", (1_i64 << 20).into());
+    set(&mut config, "rag.pdf_max_concurrent", 64.into());
+    set(&mut config, "rag.pdf_max_concurrent_per_org", 64.into());
+    set(&mut config, "rag.pdf_worker_memory_mib", 64.into());
+    set(&mut config, "rag.pdf_worker_cpu_seconds", 600.into());
+    let (code, stderr) = check_config("server_p9_rag_edges", &toml::to_string(&config).unwrap());
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr) = check_config(
+        "server_p9_rag_defaults",
+        &toml::to_string(&fx.config()).unwrap(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn startup_logs_the_effective_pdf_extraction_settings() {
+    let fx = Fixture::new("server_p9_rag_log");
+    let worker = litellm_test_suite::workspace_root().join("Cargo.toml");
+    let mut config = fx.config();
+    set(&mut config, "rag.pdf_max_concurrent", 5.into());
+    set(&mut config, "rag.pdf_max_concurrent_per_org", 2.into());
+    set(&mut config, "rag.pdf_buffer_limit", (8_i64 << 20).into());
+    set(
+        &mut config,
+        "rag.pdf_worker_path",
+        worker.to_str().unwrap().into(),
+    );
+    let server = fx.spawn("server_p9_rag_log", &config, &[]);
+    let line = server
+        .wait_for_log(
+            |line| line["message"] == "pdf_extraction_configured",
+            STARTUP,
+        )
+        .await
+        .unwrap();
+    let fields = &line["fields"];
+    assert_eq!(fields["pdf_isolation"], "worker_process", "{line}");
+    assert_eq!(fields["pdf_max_concurrent"], 5, "{line}");
+    assert_eq!(fields["pdf_max_concurrent_per_org"], 2, "{line}");
+    assert_eq!(fields["pdf_buffer_limit_bytes"], 8 << 20, "{line}");
+
+    let defaults = fx.spawn("server_p9_rag_log_defaults", &fx.config(), &[]);
+    let line = defaults
+        .wait_for_log(
+            |line| line["message"] == "pdf_extraction_configured",
+            STARTUP,
+        )
+        .await
+        .unwrap();
+    let fields = &line["fields"];
+    assert_eq!(fields["pdf_isolation"], "in_process", "{line}");
+    assert_eq!(fields["pdf_max_concurrent"], 2, "{line}");
+    assert_eq!(fields["pdf_max_concurrent_per_org"], 1, "{line}");
+    assert_eq!(fields["pdf_buffer_limit_bytes"], 64 << 20, "{line}");
+}

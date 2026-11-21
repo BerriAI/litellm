@@ -5442,6 +5442,10 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - 端点族并入 §8.18 的"组合调用"，路径对等。
 - ingest：
   - 上传校验（magic bytes、类型白名单、512 MiB、EICAR）对等实现；文本内容以流式处理，不整体落盘；**[设计方决定，用户已裁定 OD-18]** PDF 的文本提取库需要随机访问，所以 PDF 在 `[rag] pdf_buffer_limit`（默认 64 MiB）内缓冲后提取，超过该上限返回 413 `pdf_too_large_for_inline_extraction`，512 MiB 的 PDF 不会整体进内存也不落盘；  - PDF 文本提取用 Rust 库（`pdf-extract` / `lopdf`），提取结果与旧系统 pypdf 的差异由 golden 测试集评估；
+  - **[设计方决定，用户已裁定]** PDF 解析的隔离与并发（`[rag]`）：
+    - 同时进行的解析有两道许可：实例级 `pdf_max_concurrent`（默认 2，1 至 64）与每个组织 `pdf_max_concurrent_per_org`（默认 1，不超过前者），两者都在解析开始前取得，解析真正结束后才归还；拿不到许可且时间用尽返回 `Busy`。
+    - 配置了 `pdf_worker_path`（`litellm-pdf-worker` 程序）时，每次解析在一个子进程里运行：文档走 stdin，结果为 stdout 上的一行 JSON；超时、调用方放弃（客户端断开、外层超时）时子进程被 kill 并回收，许可在回收之后才归还。未配置时在网关线程内解析，该线程不可中断，只有并发上限约束恶意文档，生产环境应配置。
+    - 子进程经 `sh -c 'ulimit -c 0; ulimit -v <KiB>; ulimit -t <秒>; exec worker'` 启动，环境变量为空、工作目录为 `/`，不使用 `unsafe` 与 libc。**已知限制**：`ulimit -v`（`pdf_worker_memory_mib`）在 Linux 生效而在 macOS 被忽略，`ulimit -t`（`pdf_worker_cpu_seconds`）两者都生效；没有网络与文件系统沙箱（需要 seccomp、landlock 或 sandbox-exec，std::process 无法设置）。用 libc `pre_exec` 设置 rlimit 与 `setsid` 是待用户裁定的开放问题。
   - 切块器移植 `RecursiveCharacterTextSplitter` 的分隔符序列与重叠语义。
 - 子调用（OCR、embedding、vector store 写入、search、rerank、completion）都是独立 operation，共享 `request_id`。UsageEvent 分开记录（§8.7 fan-out），**不再把子费用合并进 completion 的 cost**。**[设计方决定]** 总费用的展示由 `request_id` 聚合得到，与旧系统的总额一致。
 - vector store 归属：写入 `managed_resources`（kind=`vector_store`），`ingested_files` 存入 `managed_resources.metadata`。

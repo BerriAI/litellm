@@ -426,6 +426,15 @@ async fn start(
         xff_hops = proxies.xff_hops,
         "bootstrap configuration loaded"
     );
+    tracing::info!(
+        pdf_isolation = cfg.rag.isolation(),
+        pdf_buffer_limit_bytes = cfg.rag.pdf_buffer_limit,
+        pdf_max_concurrent = cfg.rag.pdf_max_concurrent,
+        pdf_max_concurrent_per_org = cfg.rag.pdf_max_concurrent_per_org,
+        pdf_worker_memory_mib = cfg.rag.pdf_worker_memory_mib,
+        pdf_worker_cpu_seconds = cfg.rag.pdf_worker_cpu_seconds,
+        "pdf_extraction_configured"
+    );
     report_legacy_otel_variables();
     life.completed(BOOTSTRAP_CONFIG);
     let secrets = secrets_kek(cfg, &boot.http).await?;
