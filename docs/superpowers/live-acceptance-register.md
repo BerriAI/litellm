@@ -907,3 +907,17 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 未实现：tencent img、imgedit | 腾讯云密钥 | 签名接口（TC3-HMAC-SHA256 未核实），不是 Bearer |
 | 未实现：modelscope img、deepinfra 与 huggingface rerank、openrouter img | 各自密钥 | 官方页面没内容或路径未核实，openrouter 的用量单位不明，编辑与生成同一路径 |
 | 未实现：hosted_vllm 的 img、imgedit、video、files，volcengine 与 qwen 的 video，edenai、cometapi、nvidia_nim 各端点 | 各自密钥 | vLLM 不提供这些端点，其余未读到页面或属搁置项 |
+
+## 66. P5 Task 34 登记（E1 的 petals、replicate、triton、nlp_cloud、predibase、bytez，E-P5T34-1 至 E-P5T34-5）
+
+下列事实取自 2026-11-21 读到的页面（doc，未录制）。标"第三方"的项不是厂商文档，来源在对应 spec 或模块头注里，缺凭据则 skip，验收行保持"实现中"。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| petals chat 与 text completion | 自建或公共 Petals HTTP 服务 | 来源只有 README（`chat.petals.dev`，不是生产服务），`outputs` 是否回显输入、HTTP 状态码、鉴权都没写（未核实），不提供流式，库模式不适用 |
+| replicate chat 与 text completion | Replicate token | `input.prompt` 的字段名是参考实现的约定，厂商页不定义（未核实），采样参数不转发，`Prefer: wait` 与轮询间隔、取消行为需录制，计费按秒、用量估算 |
+| triton text completion | 自建 Triton 服务 | 只有协议文档，后端（vLLM、TensorRT-LLM）的 `parameters` 名未核实，由 deployment 自写，鉴权协议未定义，embeddings 与 infer 未实现 |
+| nlp_cloud chat | NLP Cloud token | 第三方：厂商自己的 Python 客户端（URL、`Token` 鉴权、请求字段）与参考实现（`generated_text`、`nb_input_tokens`、`nb_generated_tokens`、`length_no_input` 与 `remove_input` 的含义），docs.nlpcloud.com 返回 403，`stop` 字段名不一致而不转发，输出上限是否强制与 `max_length` 默认值未核实 |
+| predibase chat | Predibase API token 与 tenant id | 第三方：Hugging Face TGI 的 `/generate` OpenAPI 与参考实现的 Predibase URL，Predibase 文档站已跳转，URL、Bearer 鉴权、默认主机 `serving.app.predibase.com` 均未经厂商核实，`details` 与 finish reason 未读 |
+| bytez chat | Bytez 密钥 | 鉴权为原始密钥（用户裁定，页面如此），无用量对象与流式格式，默认输出上限 256，原生路由的 chat 输出形状未核实 |
+| 未实现：scaledown | Scaledown 密钥 | 厂商只文档了压缩端点，没有 chat，压缩留给 P8（用户裁定） |
