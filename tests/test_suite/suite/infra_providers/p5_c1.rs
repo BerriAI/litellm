@@ -1393,6 +1393,7 @@ fn only_the_builtin_local_specs_may_reach_a_private_network() {
         .chain(D2)
         .chain(D3)
         .chain(D4)
+        .chain(["bytez"])
         .filter(|id| !LOCAL.contains(id))
     {
         let spec = ProviderSpec::from_toml(spec_text(id)).unwrap();
@@ -3318,5 +3319,52 @@ async fn tencent_keeps_an_integer_budget_and_drops_any_other_when_it_turns_enabl
     assert_eq!(
         server.requests()[0].json()["thinking"],
         json!({"type": "adaptive"})
+    );
+}
+
+#[tokio::test]
+async fn bytez_sends_the_raw_key_with_no_scheme_and_the_cap_under_its_documented_name() {
+    let (result, server) = send("bytez", json!({"max_tokens": 9, "temperature": 0.4})).await;
+    result.unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/chat/completions");
+    assert_eq!(sent.header("authorization"), Some(SECRET));
+    let body = sent.json();
+    assert_eq!(body["max_completion_tokens"], 9);
+    assert!(body.get("max_tokens").is_none());
+}
+
+#[tokio::test]
+async fn bytez_refuses_what_its_page_does_not_list_and_a_streaming_call() {
+    for refused in [
+        json!({"tools": [{"type": "function", "function": {"name": "f"}}]}),
+        json!({"stream": true}),
+        json!({"seed": 1}),
+        json!({"n": 2}),
+    ] {
+        refused_before_sending("bytez", refused).await;
+    }
+}
+
+#[tokio::test]
+async fn bytez_settles_on_an_estimate_whatever_usage_the_reply_carries() {
+    let usage = chat_usage_of(
+        spec_text("bytez"),
+        json!({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    assert_eq!(usage.input_uncached, 0);
+}
+
+#[test]
+fn bytez_declares_no_cap_enforcement_so_a_hard_budget_refuses() {
+    assert!(chat_bound("bytez").is_err());
+    assert!(
+        !ProviderSpec::from_toml(spec_text("bytez"))
+            .unwrap()
+            .cost_bound
+            .output_cap_enforced
     );
 }

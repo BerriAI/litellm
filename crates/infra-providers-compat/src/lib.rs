@@ -134,6 +134,7 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("minimax", include_str!("../specs/minimax.toml")),
     ("tencent", include_str!("../specs/tencent.toml")),
     ("volcengine", include_str!("../specs/volcengine.toml")),
+    ("bytez", include_str!("../specs/bytez.toml")),
     (
         "openai",
         include_str!("../../infra-providers-openai/specs/openai.toml"),
