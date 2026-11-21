@@ -329,6 +329,7 @@ CREATE TABLE billing_operations (
   dispatched_at timestamptz, terminal_at timestamptz,
   settled_amount numeric CHECK (settled_amount >= 0), evidence jsonb, response_saved boolean NOT NULL DEFAULT false,
   async_job_id uuid, session_id text,
+  realtime boolean NOT NULL DEFAULT false,   -- P8 Task 66：realtime 会话的 operation 由会话边界结算，挂起检测（llm_requests_hanging）排除；写入点随 realtime 会话准入
   response_id text,                          -- P4：background 租约恢复据此定位 responses 行（Task 9）
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (request_id, attempt_index, part_index, slot),
