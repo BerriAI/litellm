@@ -626,6 +626,12 @@ CREATE TABLE email_event_settings (
   org_id uuid REFERENCES organizations (id), event text NOT NULL, enabled boolean NOT NULL DEFAULT true, template text
 );
 CREATE UNIQUE INDEX email_event_settings_key ON email_event_settings (org_id, event) NULLS NOT DISTINCT;
+CREATE TABLE alert_recipients (
+  scope_kind text NOT NULL CHECK (scope_kind IN ('key','project','team','membership','org','end_user','tag','model_group',
+    'agent_session','mcp_server','shadow_eval_job')),
+  scope_id text NOT NULL, email text NOT NULL CHECK (email <> ''),
+  PRIMARY KEY (scope_kind, scope_id, email)
+);
 CREATE TABLE spend_capture_checks (
   day date NOT NULL, provider text NOT NULL, captured numeric NOT NULL, billed numeric NOT NULL, ratio numeric,
   PRIMARY KEY (day, provider)

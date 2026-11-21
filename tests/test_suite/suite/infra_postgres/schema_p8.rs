@@ -274,6 +274,7 @@ const NEW_TABLES: &[(&str, &[&str])] = &[
         "email_event_settings",
         &["org_id", "event", "enabled", "template"],
     ),
+    ("alert_recipients", &["scope_kind", "scope_id", "email"]),
     (
         "spend_capture_checks",
         &["day", "provider", "captured", "billed", "ratio"],
