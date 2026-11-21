@@ -386,9 +386,6 @@ async fn the_post_search_providers_refuse_a_field_their_table_does_not_name() {
             json!({"query": "q", "not_a_field": 1}),
             json!({"query": ["a", "b"]}),
         ] {
-            if case.list_query && extra["query"].is_array() {
-                continue;
-            }
             let rig = rig_for(case.id).await;
             let error = rig.search(extra.clone()).await.unwrap_err();
             assert_eq!(
@@ -479,17 +476,43 @@ async fn a_search_answer_without_the_results_is_a_failure_after_the_send() {
 }
 
 #[tokio::test]
-async fn parallel_ai_sends_several_queries_as_a_list_and_pins_the_cheap_mode() {
+async fn parallel_ai_sends_one_query_as_a_list_of_one_and_pins_the_cheap_mode() {
     let rig = rig_for("parallel_ai").await;
     rig.server
         .queue(Reply::json(200, &json!({"search_id": "s", "results": []})));
-    rig.search(json!({"query": ["a", "b"], "objective": "find x"}))
+    rig.search(json!({"query": "a", "objective": "find x"}))
         .await
         .unwrap();
     let body = rig.server.requests()[0].json();
-    assert_eq!(body["search_queries"], json!(["a", "b"]));
+    assert_eq!(body["search_queries"], json!(["a"]));
     assert_eq!(
         (&body["mode"], &body["objective"]),
         (&json!("fast"), &json!("find x"))
     );
+}
+
+#[tokio::test]
+async fn an_empty_list_a_blank_string_or_a_blank_entry_never_reaches_a_vendor() {
+    for id in cases().iter().map(|case| case.id).chain(["deepseek"]) {
+        for query in [
+            json!([]),
+            json!(""),
+            json!("   "),
+            json!(["a", ""]),
+            json!([" "]),
+        ] {
+            let rig = if id == "deepseek" {
+                Rig::new().await
+            } else {
+                rig_for(id).await
+            };
+            let error = rig.search(json!({"query": query})).await.unwrap_err();
+            assert_eq!(
+                (error.class, error.sent),
+                (UpstreamErrorClass::BadRequest, false),
+                "{id} {query}"
+            );
+            assert!(rig.server.requests().is_empty(), "{id} {query}");
+        }
+    }
 }
