@@ -936,6 +936,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 35: E2 双协议、OAuth 与变体批（8 个）
 
+**状态（2026-11-21，E-P5T35-1 至 E-P5T35-3，已回写设计）**：已实现 snowflake 的 OpenAI 形 chat（改为 compat 纯配置 spec，测试在 `p5_c1.rs`，没有 `snowflake.rs`）。gigachat、sap 与五个变体行未实现，原因见设计回写，等用户裁定引擎项（逐 provider 信任根与令牌请求头、别名装配点）或补证据。
+
 **Files:**
 - Create: `crates/infra-providers-native/src/{snowflake.rs, gigachat.rs, sap.rs}`
 - Modify: `crates/infra-providers-native/src/lib.rs`
