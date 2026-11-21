@@ -7,14 +7,22 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
+use litellm_app::SystemClock;
+use litellm_app::alerting::{AlertRouter, ChannelSender, RetryPolicy};
 use litellm_app::integrations::{InternalConsumer, ensure_internal_consumer, internal_consumer_id};
+use litellm_domain::alerting::{AlertRoute, AlertType, Silence};
+use litellm_domain::ids::ChannelId;
 use litellm_domain::integrations::{
     DeliveryError, EventBody, EventContent, EventKind, IntegrationEvent, IntegrationKind,
 };
 use litellm_domain::usage::event::EventControls;
+use litellm_infra_postgres::alerting::PgAlerts;
 use litellm_infra_postgres::event_log::PgEventLog;
+use litellm_infra_postgres::integrations::PgOpsAlertWriter;
+use litellm_ports::alerting::{AlertDelivery, AlertRepo, AlertStateRow, ChannelRow};
+use litellm_ports::clock::Clock;
 use litellm_ports::integration::{
-    EventLogError, EventLogRepo, IntegrationRepo, RangeQuery, SequenceOutcome,
+    EventLogError, EventLogRepo, IntegrationRepo, RangeQuery, RepoError, SequenceOutcome,
 };
 use litellm_ports::jobs::LeaderLease;
 use litellm_test_suite::fake_destination::FakeDestination;
@@ -467,6 +475,92 @@ async fn consumes_filter_limits_the_event_kinds_it_sees() {
             consumer.seqs(),
             BTreeSet::from([2, 4]),
             "usage and ops events are not read, the cursor still moves past them"
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+struct BrokenRoutes(PgAlerts);
+
+impl AlertRepo for BrokenRoutes {
+    fn routes(&self) -> BoxFuture<'_, Result<Vec<AlertRoute>, RepoError>> {
+        Box::pin(async { Err(RepoError::Db("routes are unavailable".to_owned())) })
+    }
+
+    fn silences(&self, now: jiff::Timestamp) -> BoxFuture<'_, Result<Vec<Silence>, RepoError>> {
+        self.0.silences(now)
+    }
+
+    fn touch_state<'a>(
+        &'a self,
+        alert_type: AlertType,
+        dedup_key: &'a str,
+        now: jiff::Timestamp,
+        window: std::time::Duration,
+    ) -> BoxFuture<'a, Result<AlertStateRow, RepoError>> {
+        self.0.touch_state(alert_type, dedup_key, now, window)
+    }
+
+    fn channel(&self, id: ChannelId) -> BoxFuture<'_, Result<Option<ChannelRow>, RepoError>> {
+        self.0.channel(id)
+    }
+
+    fn record_delivery<'a>(
+        &'a self,
+        delivery: &'a AlertDelivery,
+    ) -> BoxFuture<'a, Result<(), RepoError>> {
+        self.0.record_delivery(delivery)
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn router_cursor_lag_does_not_affect_other_destinations() {
+    bounded(async {
+        let env = setup("alert_router_lag").await;
+        let ids = env.tenant().await;
+        let external = FakeDestination::start().await.unwrap();
+        let outside = env
+            .add("outside", org_scope(&ids), &external.endpoint())
+            .await;
+        let repo = Arc::new(BrokenRoutes(PgAlerts::new(&env.pools)));
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let sender = Arc::new(ChannelSender::new(
+            repo.clone(),
+            Vec::new(),
+            Arc::new(crate::app::alerting::router::Plain),
+            Arc::new(PgOpsAlertWriter::new(&env.pools, clock.clone())),
+            clock.clone(),
+            RetryPolicy {
+                retries: 0,
+                wait_scale: 0.0,
+            },
+        ));
+        let router = Arc::new(AlertRouter::new(repo, sender, clock));
+        let id = ensure_internal_consumer(&env.repo(), router.as_ref())
+            .await
+            .unwrap();
+        for seq in 1..=3 {
+            log_audit(&env, seq, &ids).await;
+        }
+        sqlx::query!("UPDATE event_log_watermark SET high = $1", 3_i64)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        let running = run(env.worker(
+            Rig::new(WIDE)
+                .loopback_for_every_scope()
+                .internal(vec![router]),
+        ));
+        env.wait_cursor(outside, 3).await;
+        env.wait_failures(id, 1).await;
+        running.stop().await;
+        assert_eq!(external.delivered_ids().len(), 3);
+        assert_eq!(
+            env.cursor(id).await.cursor_seq,
+            0,
+            "the router stays behind and retries, the other destination is not held back"
         );
         env.close().await;
     })

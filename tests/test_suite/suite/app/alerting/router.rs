@@ -118,7 +118,7 @@ impl AlertChannel for Recording {
     }
 }
 
-struct NoEgress;
+pub(crate) struct NoEgress;
 
 impl Egress for NoEgress {
     fn send<'a>(
@@ -129,7 +129,7 @@ impl Egress for NoEgress {
     }
 }
 
-struct Plain;
+pub(crate) struct Plain;
 
 impl ChannelEnv for Plain {
     fn open<'a>(
