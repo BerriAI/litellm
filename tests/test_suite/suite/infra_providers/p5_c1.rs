@@ -105,7 +105,7 @@ fn batch_ids() -> impl Iterator<Item = &'static str> {
         .chain(D2.into_iter().filter(|id| *id != "ragflow"))
         .chain(D3)
         .chain(D4)
-        .chain(["snowflake"])
+        .chain(["snowflake", "bedrock_mantle"])
 }
 
 fn chat_path(id: &str) -> String {
@@ -1394,7 +1394,7 @@ fn only_the_builtin_local_specs_may_reach_a_private_network() {
         .chain(D2)
         .chain(D3)
         .chain(D4)
-        .chain(["snowflake"])
+        .chain(["snowflake", "bedrock_mantle"])
         .chain(["bytez"])
         .filter(|id| !LOCAL.contains(id))
     {
@@ -3415,4 +3415,143 @@ async fn snowflake_asks_for_streamed_usage_and_only_takes_the_response_format_it
     )
     .await;
     refused_before_sending("snowflake", json!({"seed": 1})).await;
+}
+
+#[test]
+fn bedrock_mantle_serves_chat_only_and_needs_the_deployment_to_name_its_region_host() {
+    let spec = ProviderSpec::from_toml(spec_text("bedrock_mantle")).unwrap();
+    assert!(spec.endpoint.base_url.is_none());
+    assert!(spec.endpoint.paths.messages.is_none() && spec.endpoint.paths.responses.is_none());
+    assert!(spec.protocols.messages.is_none() && spec.protocols.responses.is_none());
+    assert!(
+        validated("bedrock_mantle")
+            .deployment_base_url(None)
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn bedrock_mantle_sends_a_bearer_key_only_and_an_unreadable_usage_settles_at_the_bound() {
+    let (result, server) = send("bedrock_mantle", json!({"max_completion_tokens": 4})).await;
+    result.unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/chat/completions");
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    assert!(sent.header("x-api-key").is_none());
+    assert_eq!(sent.json()["max_tokens"], 4);
+    let usage = chat_usage_of(spec_text("bedrock_mantle"), json!({"unexpected": "shape"}))
+        .await
+        .unwrap();
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+}
+
+#[tokio::test]
+async fn jina_ai_posts_embeddings_with_its_own_parameters_and_refuses_the_rest() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({
+            "object": "list", "model": "m",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.5, 0.25]}],
+            "usage": {"prompt_tokens": 2, "total_tokens": 2}
+        }),
+    ));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new("jina_ai", &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text("jina_ai"));
+    let creds = adapter
+        .credentials_for(Some(SpecProtocol::Embeddings), &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let request: embeddings::Request = serde_json::from_value(json!({
+        "model": "client-name", "input": ["a"], "dimensions": 128, "task": "retrieval.query",
+        "normalized": true, "truncate": true, "late_chunking": false, "embedding_type": "float"
+    }))
+    .unwrap();
+    adapter
+        .embed(call(request, &view, &creds, &span))
+        .await
+        .unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/embeddings");
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    let body = sent.json();
+    assert_eq!(
+        (
+            &body["dimensions"],
+            &body["task"],
+            &body["normalized"],
+            &body["truncate"]
+        ),
+        (
+            &json!(128),
+            &json!("retrieval.query"),
+            &json!(true),
+            &json!(true)
+        )
+    );
+    let refused: embeddings::Request = serde_json::from_value(
+        json!({"model": "client-name", "input": ["a"], "return_multivector": true}),
+    )
+    .unwrap();
+    let error = adapter
+        .embed(call(refused, &view, &creds, &span))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, false)
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn jina_ai_posts_rerank_and_reads_its_results() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({
+            "model": "m", "object": "list",
+            "results": [{"index": 1, "relevance_score": 0.8}],
+            "usage": {"total_tokens": 9}
+        }),
+    ));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new("jina_ai", &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text("jina_ai"));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let request: rerank::Request = serde_json::from_value(
+        json!({"model": "client-name", "query": "q", "documents": ["a", "b"], "top_n": 1}),
+    )
+    .unwrap();
+    let (response, _) = adapter
+        .rerank(call(request, &view, &creds, &span))
+        .await
+        .unwrap();
+    assert_eq!(response.results.len(), 1);
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/rerank");
+    assert_eq!(
+        sent.json(),
+        json!({"model": "upstream-model", "query": "q", "documents": ["a", "b"], "top_n": 1})
+    );
+}
+
+#[test]
+fn jina_ai_serves_embeddings_and_rerank_only() {
+    let spec = ProviderSpec::from_toml(spec_text("jina_ai")).unwrap();
+    assert!(spec.endpoint.paths.chat.is_none() && spec.protocols.chat.is_none());
+    assert!(spec.protocols.embeddings.is_some());
+    assert!(spec.endpoint.paths.rerank.is_some());
 }

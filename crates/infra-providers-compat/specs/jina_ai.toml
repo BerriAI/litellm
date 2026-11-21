@@ -1,0 +1,68 @@
+# Jina AI (plan P5 Task 38). Evidence: the vendor's OpenAPI document https://api.jina.ai/openapi.json (read 2026-11-21, doc, not recorded, through a summary) for POST /v1/embeddings (model and input required, embedding_type, normalized, truncate, task, dimensions and late_chunking on the models that take them, a data list of index and embedding and a usage object with total_tokens and prompt_tokens) and POST /v1/rerank (model, query and documents required, top_n, return_documents, a results list of index, relevance_score and document, usage.total_tokens), Authorization: Bearer, and the error body {detail, code, request_id}.
+# Which model takes which embedding parameter is per model on the document, so the parameters are declared and the upstream refuses the combinations a model does not take. The multi-vector output (return_multivector), the multimodal input objects, the sparse and ELSER shapes and the rerank embeddings are not declared. Failed requests are not documented as free on the document and nothing settles at zero on a status alone. The rerank usage is read as tokens and, when it cannot be read, the call settles at the admission bound.
+schema_version = 1
+id = "jina_ai"
+display_name = "Jina AI"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.jina.ai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+embeddings = "/embeddings"
+rerank = "/rerank"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.embeddings]
+dimensions = true
+
+[params.embeddings]
+supported = ["dimensions"]
+
+[params.embeddings.extra.embedding_type]
+type = "string"
+
+[params.embeddings.extra.normalized]
+type = "boolean"
+
+[params.embeddings.extra.truncate]
+type = "boolean"
+
+[params.embeddings.extra.task]
+type = "string"
+
+[params.embeddings.extra.late_chunking]
+type = "boolean"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.rerank]
+units = "tokens"
+
+[capabilities]
+tools = false

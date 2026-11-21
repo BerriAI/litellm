@@ -961,6 +961,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 36: F1 AWS 与 Azure 批（8 个）
 
+**状态（2026-11-21，已回写设计"Task 36 至 43"段）**：只实现 bedrock_mantle 的 Bearer chat（compat 纯配置 spec，设计 A.1 与台账随之改动）。azure_speech（SSML 的 XML 体）、azure_ai/doc-intelligence（异步作业形态）、azure_text 与 sagemaker_chat、sagemaker_nova（变体，别名无装配）、sagemaker（调用体由容器决定，无证据）、azure_ai/agents（归 P9）不实现。
+
 **Files:**
 - Create: `crates/infra-providers-aws/src/{bedrock_mantle.rs, sagemaker.rs}`、`crates/infra-providers-azure-ai/src/{agents.rs, doc_intelligence.rs}`、`crates/infra-providers-openai/src/{azure_speech.rs, azure_text.rs}`
 - Modify: 各 crate `lib.rs`
@@ -977,6 +979,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 - [ ] **Step 5: 提交** `feat(cloud): add the f1 aws and azure provider rows`。
 
 ### Task 37: F2 Google、OCI 与 IBM 批（6 个）
+
+**状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。oci 与 watsonx 记为推迟（原生适配器，部分证据未确认，oci 需要 HTTP 签名适配器，watsonx 的 IAM 交换未确认），gdc、vertex_ai/agent_engine、vertex_ai_beta 不实现。
 
 **Files:**
 - Create: `crates/infra-providers-google/src/{gdc.rs, agent_engine.rs}`、`crates/infra-providers-native/src/{oci.rs, watsonx.rs}`
@@ -1001,6 +1005,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 38: G1 embedding、rerank、OCR 与图像批（10 个，创建 `infra-providers-media`）
 
+**状态（2026-11-21）**：已实现 jina_ai 的 embeddings 与 rerank（compat 纯配置 spec，证据是厂商 OpenAPI 文档，测试在 `p5_c1.rs`），其余未实现：voyage 的 rerank、contextual、multimodal 与 reducto、aiml、recraft 需要原生映射，stability、black_forest_labs、topaz 的线形态引擎不能表达，aws_textract 需要 SigV4，infinity 的文档不可读。
+
 **Files:**
 - Create: `crates/infra-providers-media/{Cargo.toml, src/{lib.rs, jina_ai.rs, voyage.rs, infinity.rs, reducto.rs, recraft.rs, stability.rs, black_forest_labs.rs, topaz.rs, aiml.rs}}`、`crates/infra-providers-aws/src/textract.rs`、`crates/infra-providers-compat/specs/aiml.toml`（aiml 的 chat 用 spec，图像用 media 适配器）
 - Modify: 根 `Cargo.toml`（members 与 workspace 依赖）、`crates/infra-providers-aws/src/lib.rs`
@@ -1017,6 +1023,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 - [ ] **Step 5: 提交** `feat(media): add the g1 embedding, rerank, ocr and image providers`。
 
 ### Task 39: G2 音频、视频与生成式媒体批（8 个）
+
+**状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。没有 Bearer JSON 形的行：soniox（REST 加 websocket）、deepgram、elevenlabs 的 stt（multipart）、fal_ai（队列 URL，`Authorization: Key`）、assemblyai、runwayml、nvidia_riva（无可用官方文档）引擎不能表达，aws_polly 需要 SigV4 且返回二进制音频，elevenlabs 的 tts 需要原生映射。
 
 **Files:**
 - Create: `crates/infra-providers-media/src/{soniox.rs, deepgram.rs, nvidia_riva.rs, elevenlabs.rs, runwayml.rs, fal_ai.rs, assemblyai.rs}`、`crates/infra-providers-aws/src/polly.rs`、`crates/infra-providers-compat/specs/assemblyai.toml`
@@ -1035,6 +1043,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 40: G3 agent 平台 chat 适配器批（6 个，创建 `infra-providers-agents`）
 
+**状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。langgraph 与 langflow 响应与 SSE 事件未确认，microsoft_365_copilot 仅委托权限（沿用推迟），databricks_agent 无用量字段文档，agentcore 是 SigV4 与 MCP 工具调用，a2a 方法名 `SendMessage` 与计划的 `message/send` 冲突，搁置，属 P9 边界，未裁定。
+
 **Files:**
 - Create: `crates/infra-providers-agents/{Cargo.toml, src/{lib.rs, langgraph.rs, langflow.rs, microsoft_365_copilot.rs, databricks_agent.rs, a2a.rs}}`、`crates/infra-providers-aws/src/agentcore.rs`
 - Modify: 根 `Cargo.toml`、`crates/infra-providers-aws/src/lib.rs`
@@ -1051,6 +1061,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 - [ ] **Step 5: 提交** `feat(agents): add the g3 agent platform chat adapters`。
 
 ### Task 41: G4 搜索批一（9 个，创建 `infra-providers-search`）
+
+**状态（2026-11-21）**：已实现 firecrawl、linkup、fastcrw（compat 纯配置 spec 加 `json_search` 表，测试在 `p5_s2c.rs`）。其余未实现，原先的候选说明是：用 `[services.search]` 的原生映射承接，dataforseo（响应体内状态码）、google_pse（2027-01-01 终止、端点未确认）、duckduckgo（无官方 API）、bing_grounding（agent 工具，无独立搜索端点）、searchapi 与 searxng（GET）不实现。
 
 **Files:**
 - Create: `crates/infra-providers-search/{Cargo.toml, src/{lib.rs, duckduckgo.rs, searxng.rs, searchapi.rs, google_pse.rs, bing_grounding.rs, dataforseo.rs, fastcrw.rs, firecrawl.rs, linkup.rs}}`
@@ -1069,6 +1081,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 42: G5 搜索批二（9 个）
 
+**状态（2026-11-21）**：已实现 tavily、exa_ai、parallel_ai、you_com（compat 纯配置 spec 加 `json_search` 表，测试在 `p5_s2c.rs`）。未实现 nimble（字段只有示例）、serper、brave、tinyfish、apiserpent（GET 型引擎不支持），原先的候选说明是：用 `[services.search]` 的原生映射承接而不新建 crate，GET 型（brave、apiserpent、tinyfish）引擎不支持，serper 只读到落地页，其余不实现。
+
 **Files:**
 - Create: `crates/infra-providers-search/src/{nimble.rs, tavily.rs, exa_ai.rs, parallel_ai.rs, apiserpent.rs, tinyfish.rs, you_com.rs, serper.rs, brave.rs}`
 - Modify: `crates/infra-providers-search/src/lib.rs`
@@ -1085,6 +1099,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 - [ ] **Step 5: 提交** `feat(search): add the g5 search providers`。
 
 ### Task 43: G6 向量库批（6 个加 ragflow 的 vs，创建 `infra-providers-vector`）
+
+**状态（2026-11-21，已回写设计"Task 36 至 43"段）**：未实现。候选是 s3_vectors（SigV4 JSON）与 milvus（Bearer REST v2），VectorStoresProvider 端口已存在，等磁盘与裁定后再做；mongodb、pg_vector、valkey 没有 HTTP/JSON 途径，opensearch 证据只有导航页，不实现。
 
 **Files:**
 - Create: `crates/infra-providers-vector/{Cargo.toml, src/{lib.rs, milvus.rs, mongodb.rs, pg_vector.rs, valkey.rs, opensearch.rs}}`、`crates/infra-providers-aws/src/s3_vectors.rs`、`crates/infra-providers-compat/src/native_services/ragflow_vector_stores.rs`

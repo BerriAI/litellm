@@ -1343,6 +1343,10 @@ finalize：重新读一次批次，未结束为 malformed。成功行数为 0 �
 
 **实现期回写（P5 Task 35，E-P5T35-1 至 E-P5T35-3，按"取推荐项"的常设裁定）**：① snowflake 只实现 OpenAI 形 chat，由纯配置 spec 承接（A.1 的家族与 crate 列改为 `OpenAI 兼容·纯配置` 与 `infra-providers-compat`，家族统计 70 与 18），来源是 `docs.snowflake.com` 的 Cortex REST API 页（2026-11-21，经摘要读取，没有看到原始 JSON 体与 SSE 帧）：账号主机加 `/api/v2/cortex/v1/chat/completions`，Bearer 令牌（PAT、密钥对 JWT 或 OAuth，令牌类型头可省略所以不发），流式用量靠 `stream_options.include_usage`，`response_format` 页上只出现 `json_schema`，所以只放行它。Anthropic 形 `/messages`（页上没有它的用量字段名）与 embeddings（页上只有 SQL 函数 `AI_EMBED`，没有 REST 端点）不实现，会话令牌过期时 HTTP 200 加代码 390112 的响应体不是 chat 响应，按已发送的服务器错误失败关闭。② gigachat 不实现，需要用户裁定的引擎项：OAuth 令牌请求要带逐次生成的 `RqUID` 头，API 需要俄罗斯可信根证书而传输层没有按 provider 追加信任根的机制，文档站主机已改为 `api.giga.chat`、旧主机未核实，且 chat 用 `functions` 而不是 `tools`。sap 不实现：除令牌端点外（`{url}/oauth/token`、client credentials、`AI-Resource-Group`）响应体、编排端点路径与用量字段都没有官方证据，需要先取 SAP Business Accelerator Hub 的 OpenAPI。③ 五个变体行（aiohttp_openai、anthropic_text、cohere_chat、ollama_chat、text-completion-openai）不实现：别名表（Task 13）只有 `Declared` 的注入接口，生产路径没有任何适配器产生 `Declared`，也没有服务器装配，需要先裁定装配点。
 
+**实现期回写（P5 Task 36 至 43，E-P5T36-1 至 E-P5T43-1，按"取推荐项"的常设裁定，证据见 `scratchpad/research/p5/task36.md` 至 `task43.md`，2026-11-21 经摘要读取）**：① Task 36：bedrock_mantle 只实现 Bearer（Bedrock API key）的 OpenAI 形 chat，由纯配置 spec 承接（A.1 的家族与 crate 列改为 `OpenAI 兼容·纯配置` 与 `infra-providers-compat`，家族统计 71 与 17），SigV4（服务名 `bedrock-mantle` 与 `bedrock` 两种说法冲突）、Anthropic 形 messages 与 Responses 不实现。azure_speech 不实现（Azure Speech 请求体是 SSML 的 XML，原生服务只能映射 JSON）。azure_ai/doc-intelligence 不实现（analyze 是 202 加 `Operation-Location` 响应头的异步作业，引擎的作业形态只在同一前缀下按 id 轮询，扩引擎需另行裁定）。azure_text 是别名与变体行，azure 适配器已在部署路径上服务 text completion 与 containers，别名没有生产装配，同 Task 35 的变体行，不实现。sagemaker、sagemaker_chat、sagemaker_nova 不实现：SageMaker 的调用体由容器决定，TGI 的 SageMaker 响应形与 embedding 载荷没有官方证据（未确认），prompt 到请求体的映射只能猜。azure_ai/agents 不实现（agent 协议归 P9）。② Task 37：oci 与 watsonx 记为"推迟，原生适配器，部分证据未确认"（oci 需要 HTTP 签名适配器，SSE 帧与错误体未确认；watsonx 的 IAM 交换页返回 500、`version` 是否必需与生成响应字段未确认，无原生 stt 端点）。gdc（预测路径与 JSON 未读）、vertex_ai/agent_engine（响应与流形状未确认，agent 归 P9）、vertex_ai_beta（同主机同服务的 `/v1beta1` 路径段，变体行，别名无装配）不实现。③ Task 38 至 43：不整批实现。已有 `SearchProvider` 端口（`ports/src/search.rs`）与 `VectorStoresProvider` 端口（`ports/src/provider.rs`），候选顺序为 jina_ai 的 embeddings 与 rerank（规格服务，证据只有营销页，rerank 响应与 usage 字段名未确认）、搜索类中以 POST 加 header 密钥承载的适配器（用 `[services.search]` 的原生映射，GET 型如 brave、tinyfish、searchapi、searxng、apiserpent 引擎不支持）、s3_vectors 与 milvus。其余不实现：voyage 的 rerank、contextual、multimodal 与 reducto、aiml、recraft 需要原生映射且证据不全；stability、black_forest_labs、topaz、soniox、deepgram、elevenlabs 的 stt、fal_ai、assemblyai、runwayml、nvidia_riva 的线形态（multipart、返回 URL 轮询、websocket、队列 URL）引擎不能表达；aws_textract 与 aws_polly 需要 SigV4 适配器；langgraph 与 langflow 的响应与 SSE 事件未确认；microsoft_365_copilot 仅支持委托权限，沿用既有推迟；databricks_agent 无用量字段文档；agentcore 是 SigV4 与 MCP 工具调用；mongodb、pg_vector、valkey 没有 HTTP/JSON 途径；opensearch 的页面只返回导航。④ **a2a 的方法名冲突保持搁置（P9 边界，未裁定，不决定）**：当前规范把方法叫 `SendMessage`（JSON-RPC，`/rpc`，agent card 在 `/.well-known/agent-card.json`），计划写的 `message/send` 是 0.3 的旧名。
+
+**实现期回写（P5 Task 38、41、42 的已实现部分，E-P5T38-1、E-P5T41-1，用户裁定 2026-11-21 取推荐项，订正上一段的"证据只有营销页"）**：① jina_ai 的 embeddings 与 rerank 以纯配置 spec 实现（A.1 改为 `OpenAI 兼容·纯配置` 与 `infra-providers-compat`），证据是厂商自己的 OpenAPI 文档 `https://api.jina.ai/openapi.json`（2026-11-21，经摘要读取）：embeddings 的 `model`、`input`、`embedding_type`、`normalized`、`truncate`、`task`、`dimensions`、`late_chunking` 与 `usage.total_tokens`、`usage.prompt_tokens`，rerank 的 `model`、`query`、`documents`、`top_n`、`return_documents` 与 `results[index, relevance_score, document]`、`usage.total_tokens`，错误体 `{detail, code, request_id}`；multi-vector、多模态输入、稀疏与 ELSER 形、rerank 的 embeddings 不声明。② 搜索类以 POST 加 header 密钥承载、请求与响应字段在研究中已确认的七个适配器实现（tavily、exa_ai、firecrawl、linkup、parallel_ai、you_com、fastcrw），不新建 crate：`[services.search] native` 指向 `infra-providers-core::native_services::json_search` 的一张表（查询字段、数量字段、可透传字段、固定字段、结果指针），表外字段在发送前一律拒绝，A.1 改为 `OpenAI 兼容·纯配置` 与 `infra-providers-compat`，家族统计 79 与 51。linkup 要求客户端给出 `depth`（计费档位由客户端选择，缺省拒绝）并固定 `outputType = searchResults`，parallel_ai 的单个查询以长度为一的列表发送。nimble（字段只有示例）、serper（只读到落地页）与 GET 型适配器不实现。s3_vectors 与 milvus 不实现（向量端口形状未核实，用户裁定）。
+
 
 **实现期回写（P3，计划 D7、D28、E-T10-1 ⑤、E-T11-1、E-T11-2）** **[设计方决定]**：① `image_input` 只有 `unbounded | per_image_tokens:<n>` 两种形态，无法表达 OpenAI 按模型与 `detail` 变化、Anthropic 按分辨率档位的规则。openai、anthropic 是原生适配器，不受影响，compat 样板的 `image_input` 全部为 `unbounded`，该形态够用，扩展形态随需要的 spec 一起加。② 输出上限参数名按协议声明为 `[params.<p>] output_cap`，经 `ValidatedSpec::output_cap_param(protocol)` 暴露，发往上游的 `max_tokens`（或该协议的上限参数）一律用收紧后的输出上界，不用客户端原值（D7，附录 A.3.3.1 的 D-T4 行）。③ `[cost_bound]` 能表达矩阵中的 `Unboundable` 格：推理 token 不计入输出上限、server tool、文件或 PDF 输入。④ 内置 spec 的 `(spec_id, spec_hash, content)` 在激活价格目录版本时同事务写入 `catalog_provider_specs`，运行时只用与该版本 hash 一致的 spec，不一致则该 deployment 为 `Unboundable` 并记 ERROR（D28，`adr_032`）。
 
@@ -7074,7 +7078,7 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 
 生成方法见 §7.3.1：四个来源的并集共 232 个名称，其中 215 个 provider 逐行列出，17 个非 provider 条目列在本节末尾。"原生端点"只列代码中存在的 provider 侧实现；JSON 中带 `bridges_to_chat_completion` 的 a2a、messages、generateContent、interactions、responses、text_completion 是网关桥接，可达性由 §7.5 矩阵推导，不在此重复。
 
-家族统计：OpenAI 兼容·纯配置 70，OpenAI 兼容·有差异 50，原生协议 18，云鉴权 18，媒体与工具类 59。
+家族统计：OpenAI 兼容·纯配置 79，OpenAI 兼容·有差异 50，原生协议 18，云鉴权 17，媒体与工具类 51。
 
 端点缩写：chat（chat completions）、msg（Anthropic messages）、resp（responses）、tc（text completions）、gc（generateContent）、int（interactions）、emb、img（图像生成）、imgedit、imgvar、stt（转写）、tts（语音合成）、rerank、ocr、search、mod（moderations）、rt（realtime）、video、batch、files、ft（fine-tuning）、vs（vector stores）、vsf（vector store files）、cont（containers）、asst（assistants）、evals、skills、ct（count_tokens）、dec（decisions，旧 `systemone`）、extr（extraction）、pt（passthrough）、sandbox、agent、a2a、ragi/ragq（RAG ingest/query）、model_info（模型列表/信息，§8.4.2）。
 
@@ -7108,7 +7112,7 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 | `azure_text` | 云鉴权 | tc, cont | api-key / Azure AD | azure legacy completions 变体 | infra-providers-openai | 否 | 未开始 |
 | `baseten` | OpenAI 兼容·有差异 | chat, model_info | Bearer（`Api-Key`） | 按 model id 选择 dedicated deployment URL（`baseten/chat.py`） | infra-providers-compat | 否 | 未开始 |
 | `bedrock` | 云鉴权 | chat（Converse/Invoke/agentcore/invoke_agent）, msg（Invoke Claude、Claude Platform）, resp, ct, emb, img, imgedit, rerank, rt, stt, batch, files, vs, search（agentcore）, pt, ragi/ragq（KB） | SigV4 / Bedrock API key（`AWS_BEARER_TOKEN_BEDROCK`） | 多协议、多模型族 invoke 转换（`bedrock/chat/invoke_transformations/*`）；官方 Rust `llms/src/bedrock` 可移植 | infra-providers-aws | 否 | 实现中（适配器与 doc 示例用例已随 Task 32 至 38 交付，真实录制与 live 待 Part B，见路线图 live 验收欠账；P3 范围 = 原生端点 ∩ Call 端点：chat、msg（Invoke Claude）、ct、emb；已验收端点：无） |
-| `bedrock_mantle` | 云鉴权 | chat, msg（Claude）, resp, pt | SigV4 / Bearer | OpenAI 形 mantle 端点（`bedrock_mantle/*`） | infra-providers-aws | 否 | 未开始 |
+| `bedrock_mantle` | OpenAI 兼容·纯配置 | chat | Bearer（Bedrock API key） | OpenAI 形 mantle 端点，区域主机由 deployment 的基址给出，SigV4、messages、responses 未实现（`bedrock_mantle/*`，E-P5T36-1） | infra-providers-compat | 否 | 未开始 |
 | `bespoke` | 媒体与工具类 | dec | Bearer | `bespoke/decisions/transformation.py` | infra-providers-media | 否 | 未开始 |
 | `bigmodel` | OpenAI 兼容·有差异 | chat, msg, resp | Bearer / x-api-key | zai 子类（`bigmodel/*`） | infra-providers-compat | 否 | 未开始 |
 | `bing_grounding` | 媒体与工具类 | search | Azure AD | `azure/search/transformation.py` | infra-providers-search | 否 | 未开始 |
@@ -7150,11 +7154,11 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 | `empiriolabs` | OpenAI 兼容·纯配置 | chat, resp | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 未开始 |
 | `empower` | OpenAI 兼容·纯配置 | chat | Bearer | 9 行，无差异 | infra-providers-compat | 否 | 未开始 |
 | `eu_jev` | 媒体与工具类 | dec | Bearer | `eu_jev/decisions/transformation.py` | infra-providers-media | 否 | 未开始 |
-| `exa_ai` | 媒体与工具类 | search | x-api-key | `exa_ai/search/transformation.py` | infra-providers-search | 否 | 未开始 |
+| `exa_ai` | OpenAI 兼容·纯配置 | search | x-api-key | `exa_ai/search/transformation.py` | infra-providers-compat | 否 | 未开始 |
 | `fal_ai` | 媒体与工具类 | img（十余个模型族）, imgedit, video, chat | Bearer（`Key`） | 按模型族的转换类（`fal_ai/image_generation/*`） | infra-providers-media | 否 | 未开始 |
-| `fastcrw` | 媒体与工具类 | search | Bearer | `fastcrw/search/transformation.py`（JSON 中 brave/fastcrw/searchapi 未标 search，以代码为准） | infra-providers-search | 否 | 未开始 |
+| `fastcrw` | OpenAI 兼容·纯配置 | search | Bearer | `fastcrw/search/transformation.py`（JSON 中 brave/fastcrw/searchapi 未标 search，以代码为准） | infra-providers-compat | 否 | 未开始 |
 | `featherless_ai` | OpenAI 兼容·纯配置 | chat, tc | Bearer | 参数支持表 | infra-providers-compat | 否 | 未开始 |
-| `firecrawl` | 媒体与工具类 | search | Bearer | `firecrawl/search/transformation.py` | infra-providers-search | 否 | 未开始 |
+| `firecrawl` | OpenAI 兼容·纯配置 | search | Bearer | `firecrawl/search/transformation.py` | infra-providers-compat | 否 | 未开始 |
 | `fireworks_ai` | OpenAI 兼容·有差异 | chat, tc, resp, emb, rerank, dec, model_info | Bearer | tools/消息转换、`#` 模型 id、firerouter 成本键（`fireworks_ai/chat/transformation.py` 876 行）；JSON 所标 img/stt 仅属 OpenAI 形通用转发 | infra-providers-compat | 否 | 实现中（P3 范围 = 原生端点 ∩ Call 端点：chat、tc、emb；spec 与钩子的请求方向已在 Part A 测试，响应方向待录制；已验收端点：无） |
 | `friendliai` | OpenAI 兼容·有差异 | chat | Bearer | 消息转换（`friendliai/chat/transformation.py`） | infra-providers-compat | 否 | 未开始 |
 | `galadriel` | OpenAI 兼容·纯配置 | chat | Bearer | 9 行，无差异 | infra-providers-compat | 否 | 未开始 |
@@ -7176,7 +7180,7 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 | `inception` | OpenAI 兼容·纯配置 | chat | Bearer | 参数表 | infra-providers-compat | 否 | 未开始 |
 | `inferenceapis` | OpenAI 兼容·纯配置 | chat, resp, msg | Bearer | providers.json：无差异 | infra-providers-compat | 否 | 未开始 |
 | `infinity` | 媒体与工具类 | emb, rerank | Bearer（可选） | `infinity/*` | infra-providers-media | 否 | 未开始 |
-| `jina_ai` | 媒体与工具类 | emb, rerank | Bearer | `jina_ai/*` | infra-providers-media | 否 | 未开始 |
+| `jina_ai` | OpenAI 兼容·纯配置 | emb, rerank | Bearer | 官方 OpenAPI 文档为准，multi-vector、多模态输入与稀疏形不声明（`jina_ai/*`，E-P5T38-1） | infra-providers-compat | 否 | 未开始 |
 | `kyma` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：无差异 | infra-providers-compat | 否 | 未开始 |
 | `lambda_ai` | OpenAI 兼容·纯配置 | chat, tc | Bearer | 仅基址 | infra-providers-compat | 否 | 未开始 |
 | `langflow` | 媒体与工具类 | chat（fake stream）, a2a | x-api-key | flow id 解析（`langflow/chat/transformation.py`、`a2a_protocol/providers/langflow`） | infra-providers-agents | 否 | 未开始 |
@@ -7184,7 +7188,7 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 | `laya` | 媒体与工具类 | dec | Bearer | `laya/decisions/transformation.py` | infra-providers-media | 否 | 未开始 |
 | `lemonade` | OpenAI 兼容·有差异 | chat, model_info | Bearer（可选） | 模型列表与上下文窗口探测（`lemonade/chat/transformation.py`） | infra-providers-compat | 否 | 未开始 |
 | `libertai` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 未开始 |
-| `linkup` | 媒体与工具类 | search | Bearer | `linkup/search/transformation.py` | infra-providers-search | 否 | 未开始 |
+| `linkup` | OpenAI 兼容·纯配置 | search | Bearer | `linkup/search/transformation.py` | infra-providers-compat | 否 | 未开始 |
 | `litellm_proxy` | OpenAI 兼容·有差异 | chat, resp, img, imgedit, skills, model_info | Bearer | 上游为另一个网关；skills 代码执行（`litellm_proxy/skills/*`）属网关侧能力，见 §8.23 | infra-providers-compat | 否 | 未开始 |
 | `llamafile` | OpenAI 兼容·纯配置 | chat, tc | 无 / Bearer | 本地基址 | infra-providers-compat | 否 | 未开始 |
 | `llamagate` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 未开始 |
@@ -7225,7 +7229,7 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 | `opensandbox` | 媒体与工具类 | sandbox | 可配 | `opensandbox/sandbox/transformation.py`；作为 sandbox-runner 的后端实现（§8.10.13） | sandbox-runner | 否 | 未开始 |
 | `opensearch` | 媒体与工具类 | vs | SigV4 / basic | `opensearch/vector_stores/transformation.py` | infra-providers-vector | 否 | 未开始 |
 | `ovhcloud` | OpenAI 兼容·有差异 | chat, emb, stt | Bearer | 自定义流解析（`ovhcloud/chat/transformation.py`） | infra-providers-compat | 否 | 未开始 |
-| `parallel_ai` | 媒体与工具类 | search | x-api-key | `parallel_ai/search/transformation.py` | infra-providers-search | 否 | 未开始 |
+| `parallel_ai` | OpenAI 兼容·纯配置 | search | x-api-key | `parallel_ai/search/transformation.py` | infra-providers-compat | 否 | 未开始 |
 | `parasail` | OpenAI 兼容·纯配置 | chat, resp | Bearer | providers.json：force_store_false | infra-providers-compat | 否 | 未开始 |
 | `perplexity` | OpenAI 兼容·有差异 | chat, resp, emb, search, dec | Bearer | citations→annotations、搜索计费字段（`perplexity/chat/transformation.py`） | infra-providers-compat | 否 | 未开始 |
 | `petals` | 原生协议 | tc / chat（prompt 渲染） | 无 | 仅 HTTP `api_base` 模式；本地 `petals` Python 库模式不适用（零 Python，`petals/completion/handler.py:90`） | infra-providers-native | 否 | 未开始（本地库模式记为不适用） |
@@ -7265,7 +7269,7 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 | `strands_decider` | 媒体与工具类 | dec | SigV4（AgentCore runtime） | `strands_decider/decisions/transformation.py` | infra-providers-aws | 否 | 未开始 |
 | `streamlake` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_tokens→max_completion_tokens；preserve_cache_control | infra-providers-compat | 否 | 未开始 |
 | `synthetic` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 未开始 |
-| `tavily` | 媒体与工具类 | search | Bearer | `tavily/search/transformation.py` | infra-providers-search | 否 | 未开始 |
+| `tavily` | OpenAI 兼容·纯配置 | search | Bearer | `tavily/search/transformation.py` | infra-providers-compat | 否 | 未开始 |
 | `tencent` | OpenAI 兼容·有差异 | chat, msg, img, imgedit | Bearer | thinking 载荷按模型换算（`tencent/chat/transformation.py`） | infra-providers-compat | 否 | 未开始 |
 | `tensormesh` | OpenAI 兼容·纯配置 | chat, resp | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 未开始 |
 | `text-completion-codestral` | OpenAI 兼容·有差异 | tc（FIM） | Bearer | codestral FIM 变体 | infra-providers-compat | 否 | 未开始 |
@@ -7294,7 +7298,7 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 | `xai` | OpenAI 兼容·有差异 | chat, resp, stt, rt, video, img, batch, files, search, model_info | Bearer / xAI OAuth | reasoning tokens 折叠、web search 计费字段、finish_reason 修正（`xai/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（P3 范围 = 原生端点 ∩ Call 端点：chat、resp（B2、B4 目标）；spec 与钩子的请求方向已在 Part A 测试，响应方向待录制；msg 原生端点（xAI OpenAPI 有 /v1/messages）不在 P3 范围，待核实；已验收端点：无） |
 | `xiaomi_mimo` | OpenAI 兼容·纯配置 | chat | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 未开始 |
 | `xinference` | OpenAI 兼容·纯配置 | chat, img | 无 / Bearer | chat 走 openai_compatible 列表；图像见 `xinference/image_generation` | infra-providers-compat | 否 | 未开始 |
-| `you_com` | 媒体与工具类 | search | X-API-Key | `you_com/search/transformation.py` | infra-providers-search | 否 | 未开始 |
+| `you_com` | OpenAI 兼容·纯配置 | search | X-API-Key | `you_com/search/transformation.py` | infra-providers-compat | 否 | 未开始 |
 | `zai` | OpenAI 兼容·有差异 | chat | Bearer | 不支持 json_schema 时改写提示、cache_control 剥离（`zai/chat/transformation.py`） | infra-providers-compat | 否 | 未开始 |
 | `zerogpu` | OpenAI 兼容·纯配置 | chat, resp | Bearer | providers.json：无差异 | infra-providers-compat | 否 | 未开始 |
 
