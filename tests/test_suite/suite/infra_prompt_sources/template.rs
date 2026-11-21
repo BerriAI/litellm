@@ -23,7 +23,7 @@ fn import_include_and_file_access_are_rejected_at_compile() {
     }
     assert!(matches!(
         render("{{ open('/etc/passwd') }}", json!({})),
-        Err(TemplateError::Failed)
+        Err(TemplateError::Syntax { .. })
     ));
 }
 
@@ -409,4 +409,93 @@ fn numbers_booleans_and_nulls_in_variables_keep_their_types() {
         render("{% if n is number and t %}yes{% endif %}", vars),
         Ok("yes".to_owned())
     );
+}
+
+fn refused_on_deep_values(tails: &[&str]) {
+    let deep = deep_pair(24);
+    for tail in tails {
+        let src = format!("{deep}{tail}");
+        let result = within_seconds(2, move || render(&src, json!({})));
+        assert!(
+            matches!(result, Err(TemplateError::Syntax { .. })),
+            "{tail}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_map_literal_with_keys_that_are_not_literals_is_refused() {
+    refused_on_deep_values(&[
+        "{{ {a: 1, b: 2} | length }}",
+        "{{ {a: 1} | length }}",
+        "{% set m = {b: 1, a: 2} %}{{ m | length }}",
+    ]);
+    assert_eq!(
+        render("{{ {'k': 1, 'j': [1, 2]} | tojson }}", json!({})),
+        Ok("{\"j\":[1,2],\"k\":1}".to_owned())
+    );
+}
+
+#[test]
+fn no_call_but_range_is_allowed() {
+    refused_on_deep_values(&[
+        "{% for i in range(2) %}{{ loop.changed(a) }}{% endfor %}",
+        "{% for i in range(2) %}{{ loop.cycle(a, b) }}{% endfor %}",
+        "{{ namespace(x=a) }}",
+        "{{ dict(x=a) }}",
+        "{{ a.items() }}",
+        "{{ debug() }}",
+        "{% for x in [a] recursive %}{{ loop(x) }}{% endfor %}",
+    ]);
+    assert_eq!(
+        render("{% for i in range(3) %}{{ i }}{% endfor %}", json!({})),
+        Ok("012".to_owned())
+    );
+}
+
+#[test]
+fn a_string_haystack_never_turns_a_non_literal_needle_into_text() {
+    refused_on_deep_values(&[
+        "{{ a in 'abc' }}",
+        "{{ a not in 'abc' }}",
+        "{{ b in 'x' ~ 'y' }}",
+    ]);
+    assert_eq!(
+        render("{{ 'a' in 'abc' }} {{ 'z' not in 'abc' }}", json!({})),
+        Ok("True True".to_owned())
+    );
+}
+
+#[test]
+fn statements_outside_the_allowed_shapes_are_refused() {
+    let engine = MiniJinjaEngine::default();
+    for src in [
+        "{% autoescape false %}x{% endautoescape %}",
+        "{% do range(1) %}",
+        "{% set x %}y{% endset %}",
+        "{% filter upper %}y{% endfilter %}",
+        "{% macro m() %}y{% endmacro %}",
+    ] {
+        assert!(
+            matches!(engine.compile(src), Err(TemplateError::Syntax { .. })),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn indexing_with_a_non_literal_stays_cheap_on_deep_values() {
+    for tail in [
+        "{{ {'k': 1}[a] }}",
+        "{{ [1, 2][a] }}",
+        "{{ (a | length) + 0 }}",
+    ] {
+        let src = format!("{}{tail}", deep_pair(24));
+        let started = std::time::Instant::now();
+        let result = within_seconds(5, move || render(&src, json!({})));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{tail}: {result:?}"
+        );
+    }
 }
