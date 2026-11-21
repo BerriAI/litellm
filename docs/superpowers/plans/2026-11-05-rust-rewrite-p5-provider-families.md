@@ -1123,6 +1123,8 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 44: 设计、路线图、登记表、ADR 回写与阶段收尾验证
 
+**状态（2026-11-22）**：回写部分完成：台账词汇改为 `not_implemented`（理由必填）、`deferred`（理由必填）、`implemented`（带 `live`）、`n/a`，设计 A.1 状态列、家族统计、§7.3.2 的 spec 数、§14 的 P5 ADR 句、路线图 P5 状态与 live 登记 §72 已写，三份 ADR 为 `adr_037`（免费额度锁顺序，OD-14）、`adr_038`（`[services.*]` 与 native 注册表）、`adr_039`（HF tokenizer 钉住）。Step 1 的三个测试已写成 `ledger_has_no_not_started_rows_at_phase_exit`、`every_implemented_row_has_a_live_test_name_or_a_recorded_exception`、`ledger_family_counts_match_the_design_statistics_line`（总数 215 沿用既有 `ledger_ids_are_unique_and_total_215`，家族数与设计统计行对账，不再硬编码旧数字）。Step 4 的阶段收尾验证与 Step 4b 的 parity 退出项见任务总结。
+
 **Files:**
 - Modify: `docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`（§6.4 服务单位与 `service_tier` 与免费额度、§7.3.2 至 §7.3.7 实现期回写、§7.4.2 的 `[services.*]` 与 `native`、§7.4.6 落点、§7.3.8 之后新增各族费用上界矩阵小节、§8.2 与 §8.23.9 的免费额度锁顺序各补一句（方案 A，OD-14）、§8.23.9 的 §6.4 差异表补"不采信上游自报费用"（OD-15）、§8.16 两行、附录 A.1 各行状态与"凭证就绪"列、A.2-g05）、`docs/superpowers/plans/2026-11-01-rust-rewrite-roadmap.md`（P5 的入口与两层退出、P5 行备注、设计对照表 P5 行）、`docs/superpowers/live-acceptance-register.md`（G22 至 G25 与 T0 至 T3）、`docs/adrs/`（新增 ADR：免费额度锁顺序与结算内扣减、服务声明与 `native` 服务实现注册表、HF tokenizer 钉住与分发，编号取目录下一个空号，由控制方确认）、本计划（执行期裁定回写）
 - Test: `tests/test_suite/suite/app/providers/p5_ledger.rs`（终态断言）

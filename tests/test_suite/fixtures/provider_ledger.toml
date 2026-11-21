@@ -5,9 +5,10 @@ crate = "infra-providers-agents"
 mode = "media"
 task = "Task 40（G3）"
 tier = "T0"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "SendMessage versus message/send naming conflict held, P9 boundary, not ruled"
 
 [[row]]
 id = "abliteration"
@@ -19,6 +20,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "agentcore"
@@ -27,9 +29,10 @@ crate = "infra-providers-aws"
 mode = "cloud"
 task = "Task 40（G3）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "SigV4 and an MCP tool call, another protocol family"
 
 [[row]]
 id = "ai21"
@@ -41,6 +44,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "ai21_chat"
@@ -52,6 +56,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "aiand"
@@ -63,6 +68,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "aihubmix"
@@ -74,6 +80,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "aiml"
@@ -82,9 +89,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 38（G1）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = "chat spec lives in infra-providers-compat, the other endpoints in the media crate"
+reason = "documentation contradicts itself on the response shape"
 
 [[row]]
 id = "aiohttp_openai"
@@ -93,9 +101,10 @@ crate = "infra-providers-openai"
 mode = "native"
 task = "Task 35（E2）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "variant row, the alias table has no production wiring"
 
 [[row]]
 id = "amazon_nova"
@@ -107,6 +116,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "anthropic"
@@ -118,6 +128,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "anthropic_text"
@@ -126,9 +137,10 @@ crate = "infra-providers-anthropic"
 mode = "native"
 task = "Task 35（E2）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "variant row, the alias table has no production wiring"
 
 [[row]]
 id = "anyscale"
@@ -140,6 +152,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "apertis"
@@ -151,6 +164,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "apiserpent"
@@ -159,9 +173,10 @@ crate = "infra-providers-search"
 mode = "media"
 task = "Task 42（G5）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "GET search, not expressible"
 
 [[row]]
 id = "assemblyai"
@@ -170,9 +185,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 39（G2）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = "chat spec lives in infra-providers-compat, the other endpoints in the media crate"
+reason = "transcript API is an async job outside the engine and the gateway chat docs show a raw key"
 
 [[row]]
 id = "aws_polly"
@@ -181,9 +197,10 @@ crate = "infra-providers-aws"
 mode = "cloud"
 task = "Task 39（G2）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "needs SigV4 and answers binary audio"
 
 [[row]]
 id = "aws_textract"
@@ -192,9 +209,10 @@ crate = "infra-providers-aws"
 mode = "cloud"
 task = "Task 38（G1）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "needs a SigV4 adapter and the response shape is unconfirmed"
 
 [[row]]
 id = "azure"
@@ -206,6 +224,7 @@ tier = "T2"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "azure_ai"
@@ -217,6 +236,7 @@ tier = "T2"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "azure_ai/agents"
@@ -225,9 +245,10 @@ crate = "infra-providers-azure-ai"
 mode = "cloud"
 task = "Task 36（F1）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "the agent protocol belongs to P9"
 
 [[row]]
 id = "azure_ai/doc-intelligence"
@@ -236,9 +257,10 @@ crate = "infra-providers-azure-ai"
 mode = "cloud"
 task = "Task 36（F1）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "async analyze job answers 202 with an Operation-Location header, outside the engine job shape"
 
 [[row]]
 id = "azure_speech"
@@ -247,9 +269,10 @@ crate = "infra-providers-openai"
 mode = "cloud"
 task = "Task 36（F1）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "request body is SSML XML, a native service maps JSON only"
 
 [[row]]
 id = "azure_text"
@@ -258,9 +281,10 @@ crate = "infra-providers-openai"
 mode = "cloud"
 task = "Task 36（F1）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "variant row, the alias table has no production wiring"
 
 [[row]]
 id = "baseten"
@@ -272,6 +296,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "bedrock"
@@ -283,6 +308,7 @@ tier = "T2"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "bedrock_mantle"
@@ -294,6 +320,7 @@ tier = "T2"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "bespoke"
@@ -316,6 +343,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "bing_grounding"
@@ -324,9 +352,10 @@ crate = "infra-providers-search"
 mode = "media"
 task = "Task 41（G4）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "an agent tool, no standalone search endpoint"
 
 [[row]]
 id = "black_forest_labs"
@@ -335,9 +364,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 38（G1）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "async job polls a returned URL with an x-key header, outside the engine job shape"
 
 [[row]]
 id = "brave"
@@ -346,9 +376,10 @@ crate = "infra-providers-search"
 mode = "media"
 task = "Task 42（G5）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "GET search, not expressible"
 
 [[row]]
 id = "bytez"
@@ -360,6 +391,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "cerebras"
@@ -371,6 +403,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "charity_engine"
@@ -382,6 +415,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "chatgpt"
@@ -390,9 +424,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 33（D4）"
 tier = "T3"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "unofficial undocumented backend, ruled not to implement"
 
 [[row]]
 id = "chutes"
@@ -404,6 +439,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "clarifai"
@@ -412,9 +448,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 31（D2）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "vendor documentation unreachable, base URL and contract unverified (held)"
 
 [[row]]
 id = "clf_ai_gateway"
@@ -426,6 +463,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "cloudflare"
@@ -437,6 +475,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "codestral"
@@ -445,9 +484,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "FIM response shape and the dedicated host are unverified"
 
 [[row]]
 id = "cognition"
@@ -459,6 +499,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "cohere"
@@ -470,6 +511,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "cohere_chat"
@@ -478,9 +520,10 @@ crate = "infra-providers-native"
 mode = "native"
 task = "Task 35（E2）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "variant row, the alias table has no production wiring"
 
 [[row]]
 id = "cometapi"
@@ -489,9 +532,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "documentation unreachable or only search snippets, base, paths and usage unverified (held)"
 
 [[row]]
 id = "compactifai"
@@ -503,6 +547,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "coralbricks"
@@ -514,6 +559,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "cortecs"
@@ -525,6 +571,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "crusoe"
@@ -536,6 +583,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "cursor"
@@ -558,6 +606,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "darkbloom"
@@ -569,6 +618,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "dashscope"
@@ -580,6 +630,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "databricks"
@@ -588,9 +639,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 33（D4）"
 tier = "T3"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "auth header unverified, usage reported in every stream chunk, no spec-level credential kind"
 
 [[row]]
 id = "databricks_agent"
@@ -599,9 +651,10 @@ crate = "infra-providers-agents"
 mode = "media"
 task = "Task 40（G3）"
 tier = "T3"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "no usage field documentation and Apps agents are OAuth only"
 
 [[row]]
 id = "dataforseo"
@@ -610,9 +663,10 @@ crate = "infra-providers-search"
 mode = "media"
 task = "Task 41（G4）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "failures arrive in the body status_code and the error table was not read"
 
 [[row]]
 id = "datarobot"
@@ -624,6 +678,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "deepgram"
@@ -632,9 +687,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 39（G2）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "speech-to-text shape and streaming are outside the engine"
 
 [[row]]
 id = "deepinfra"
@@ -646,6 +702,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "deepseek"
@@ -657,6 +714,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "docker_model_runner"
@@ -668,6 +726,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "duckduckgo"
@@ -676,9 +735,10 @@ crate = "infra-providers-search"
 mode = "media"
 task = "Task 41（G4）"
 tier = "T0"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "no official search API"
 
 [[row]]
 id = "e2b"
@@ -698,9 +758,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "documentation host moved and the base has two spellings, usage units undocumented (held)"
 
 [[row]]
 id = "elevenlabs"
@@ -709,9 +770,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 39（G2）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "speech-to-text is multipart and text-to-speech needs a native mapper"
 
 [[row]]
 id = "empiriolabs"
@@ -723,6 +785,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "empower"
@@ -734,6 +797,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "eu_jev"
@@ -756,6 +820,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "fal_ai"
@@ -764,9 +829,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 39（G2）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "queue URLs and the Authorization Key scheme are outside the engine"
 
 [[row]]
 id = "fastcrw"
@@ -778,6 +844,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "featherless_ai"
@@ -789,6 +856,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "firecrawl"
@@ -800,6 +868,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "fireworks_ai"
@@ -811,6 +880,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "friendliai"
@@ -822,6 +892,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "galadriel"
@@ -833,6 +904,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "gdc"
@@ -841,9 +913,10 @@ crate = "infra-providers-google"
 mode = "cloud"
 task = "Task 37（F2）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "prediction paths and JSON were not read"
 
 [[row]]
 id = "gemini"
@@ -855,6 +928,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "gigachat"
@@ -863,9 +937,10 @@ crate = "infra-providers-native"
 mode = "native"
 task = "Task 35（E2）"
 tier = "T3"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "needs engine rulings: RqUID header on the token request, per-provider trust roots, host, functions versus tools"
 
 [[row]]
 id = "github"
@@ -877,6 +952,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "github_copilot"
@@ -885,9 +961,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 33（D4）"
 tier = "T3"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "undocumented internal backend, ruled not to implement"
 
 [[row]]
 id = "gmi"
@@ -899,6 +976,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "google_pse"
@@ -907,9 +985,10 @@ crate = "infra-providers-search"
 mode = "media"
 task = "Task 41（G4）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "closed to new customers and ends 2027-01-01, endpoint unconfirmed"
 
 [[row]]
 id = "gradient_ai"
@@ -921,6 +1000,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "groq"
@@ -932,6 +1012,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "helicone"
@@ -943,6 +1024,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "heroku"
@@ -954,6 +1036,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "hosted_vllm"
@@ -965,6 +1048,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "hostinger_router"
@@ -976,6 +1060,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "huggingface"
@@ -987,6 +1072,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "hyperbolic"
@@ -998,6 +1084,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "inception"
@@ -1009,6 +1096,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "inferenceapis"
@@ -1020,6 +1108,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "infinity"
@@ -1028,9 +1117,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 38（G1）"
 tier = "T0"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "documentation unreadable, paths and schemas unconfirmed"
 
 [[row]]
 id = "jina_ai"
@@ -1042,6 +1132,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "kyma"
@@ -1053,6 +1144,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "lambda_ai"
@@ -1064,6 +1156,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "langflow"
@@ -1072,9 +1165,10 @@ crate = "infra-providers-agents"
 mode = "media"
 task = "Task 40（G3）"
 tier = "T0"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "response and SSE shapes unconfirmed"
 
 [[row]]
 id = "langgraph"
@@ -1083,9 +1177,10 @@ crate = "infra-providers-agents"
 mode = "media"
 task = "Task 40（G3）"
 tier = "T0"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "response and SSE shapes unconfirmed"
 
 [[row]]
 id = "laya"
@@ -1108,6 +1203,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "libertai"
@@ -1119,6 +1215,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "linkup"
@@ -1130,6 +1227,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "litellm_proxy"
@@ -1141,6 +1239,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "llamafile"
@@ -1152,6 +1251,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "llamagate"
@@ -1163,6 +1263,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "lm_studio"
@@ -1174,6 +1275,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "manus"
@@ -1182,9 +1284,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 33（D4）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "auth header, endpoints and usage unverified"
 
 [[row]]
 id = "maritalk"
@@ -1196,6 +1299,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "meta"
@@ -1204,9 +1308,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 33（D4）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "two different APIs (api.meta.ai and the Llama API) and the vendor page was not read"
 
 [[row]]
 id = "meta_llama"
@@ -1218,6 +1323,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "microsoft_365_copilot"
@@ -1226,9 +1332,10 @@ crate = "infra-providers-agents"
 mode = "media"
 task = "Task 40（G3）"
 tier = "T3"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "delegated-only beta Graph API, application credentials cannot call it"
 
 [[row]]
 id = "milvus"
@@ -1237,9 +1344,10 @@ crate = "infra-providers-vector"
 mode = "media"
 task = "Task 43（G6）"
 tier = "T0"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "vector port shape unverified, ruled not implemented"
 
 [[row]]
 id = "minimax"
@@ -1251,6 +1359,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "mistral"
@@ -1262,6 +1371,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "modelscope"
@@ -1273,6 +1383,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "mongodb"
@@ -1281,9 +1392,10 @@ crate = "infra-providers-vector"
 mode = "media"
 task = "Task 43（G6）"
 tier = "T0"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "no HTTP or JSON route, the Data API is end of life"
 
 [[row]]
 id = "moonshot"
@@ -1295,6 +1407,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "morph"
@@ -1306,6 +1419,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "nace"
@@ -1328,6 +1442,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "nano-gpt"
@@ -1339,6 +1454,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "nanogpt"
@@ -1350,6 +1466,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "nebius"
@@ -1361,6 +1478,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "neosantara"
@@ -1372,6 +1490,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "nimble"
@@ -1380,9 +1499,10 @@ crate = "infra-providers-search"
 mode = "media"
 task = "Task 42（G5）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "fields only from examples, enums and usage unconfirmed"
 
 [[row]]
 id = "nlp_cloud"
@@ -1394,6 +1514,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "novita"
@@ -1405,6 +1526,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "nscale"
@@ -1416,6 +1538,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "nvidia_nim"
@@ -1424,9 +1547,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "chat auth header and per-model parameter limits unverified (held)"
 
 [[row]]
 id = "nvidia_riva"
@@ -1435,9 +1559,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 39（G2）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "no usable official documentation"
 
 [[row]]
 id = "oci"
@@ -1446,9 +1571,10 @@ crate = "infra-providers-native"
 mode = "cloud"
 task = "Task 37（F2）"
 tier = "T2"
-status = "not_started"
+status = "deferred"
 deferred_to = ""
 note = ""
+reason = "native adapter with an HTTP signature, SSE framing and error body unconfirmed, signing adapter not started"
 
 [[row]]
 id = "ollama"
@@ -1460,6 +1586,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "ollama_chat"
@@ -1468,9 +1595,10 @@ crate = "infra-providers-native"
 mode = "native"
 task = "Task 35（E2）"
 tier = "T0"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "variant row, the alias table has no production wiring"
 
 [[row]]
 id = "oobabooga"
@@ -1482,6 +1610,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "openai"
@@ -1493,6 +1622,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "openai_like"
@@ -1504,6 +1634,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "opencode_go"
@@ -1512,9 +1643,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "per-model protocol selection needs engine support, awaiting a ruling"
 
 [[row]]
 id = "openinfer"
@@ -1526,6 +1658,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "openrouter"
@@ -1537,6 +1670,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "opensandbox"
@@ -1556,9 +1690,10 @@ crate = "infra-providers-vector"
 mode = "media"
 task = "Task 43（G6）"
 tier = "T0"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "vendor pages returned navigation only"
 
 [[row]]
 id = "ovhcloud"
@@ -1570,6 +1705,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "parallel_ai"
@@ -1581,6 +1717,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "parasail"
@@ -1592,6 +1729,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "perplexity"
@@ -1600,9 +1738,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "Sonar chat support ended 2026-09-27 and moved to an Agent API with unverified usage fields, awaiting a ruling"
 
 [[row]]
 id = "petals"
@@ -1614,6 +1753,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "pg_vector"
@@ -1622,9 +1762,10 @@ crate = "infra-providers-vector"
 mode = "media"
 task = "Task 43（G6）"
 tier = "T0"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "SQL only"
 
 [[row]]
 id = "pinstripes"
@@ -1636,6 +1777,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "poe"
@@ -1647,6 +1789,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "predibase"
@@ -1658,6 +1801,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "prism"
@@ -1669,6 +1813,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "publicai"
@@ -1680,6 +1825,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "pydantic_ai_agents"
@@ -1702,6 +1848,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "qwencloud"
@@ -1713,6 +1860,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "ragflow"
@@ -1724,6 +1872,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "recraft"
@@ -1732,9 +1881,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 38（G1）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "needs a native JSON mapper and the evidence is incomplete"
 
 [[row]]
 id = "reducto"
@@ -1743,9 +1893,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 38（G1）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "needs a native JSON mapper and the evidence is incomplete"
 
 [[row]]
 id = "refuseless"
@@ -1757,6 +1908,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "reka"
@@ -1768,6 +1920,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "replicate"
@@ -1779,6 +1932,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "runwayml"
@@ -1787,9 +1941,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 39（G2）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "no usable official documentation and async tasks"
 
 [[row]]
 id = "s3_vectors"
@@ -1798,9 +1953,10 @@ crate = "infra-providers-aws"
 mode = "cloud"
 task = "Task 43（G6）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "vector port shape unverified, ruled not implemented"
 
 [[row]]
 id = "sagemaker"
@@ -1809,9 +1965,10 @@ crate = "infra-providers-aws"
 mode = "cloud"
 task = "Task 36（F1）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "invocation body is container specific and no official payload evidence exists"
 
 [[row]]
 id = "sagemaker_chat"
@@ -1820,9 +1977,10 @@ crate = "infra-providers-aws"
 mode = "cloud"
 task = "Task 36（F1）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "variant row, the alias table has no production wiring"
 
 [[row]]
 id = "sagemaker_nova"
@@ -1831,9 +1989,10 @@ crate = "infra-providers-aws"
 mode = "cloud"
 task = "Task 36（F1）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "variant row, the alias table has no production wiring"
 
 [[row]]
 id = "sail"
@@ -1842,9 +2001,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "documentation unknown or contradictory (held)"
 
 [[row]]
 id = "sambanova"
@@ -1856,6 +2016,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "sap"
@@ -1864,9 +2025,10 @@ crate = "infra-providers-native"
 mode = "native"
 task = "Task 35（E2）"
 tier = "T3"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "no official response, orchestration path or usage evidence"
 
 [[row]]
 id = "sarvam"
@@ -1878,6 +2040,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "scaledown"
@@ -1886,9 +2049,10 @@ crate = "infra-providers-native"
 mode = "native"
 task = "Task 34（E1）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "vendor documents no chat endpoint, only /compress/raw/, compression belongs to P8"
 
 [[row]]
 id = "scaleway"
@@ -1900,6 +2064,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "scx-ai"
@@ -1911,6 +2076,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "searchapi"
@@ -1919,9 +2085,10 @@ crate = "infra-providers-search"
 mode = "media"
 task = "Task 41（G4）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "GET search, not expressible"
 
 [[row]]
 id = "searxng"
@@ -1930,9 +2097,10 @@ crate = "infra-providers-search"
 mode = "media"
 task = "Task 41（G4）"
 tier = "T0"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "GET search, not expressible"
 
 [[row]]
 id = "serper"
@@ -1941,9 +2109,10 @@ crate = "infra-providers-search"
 mode = "media"
 task = "Task 42（G5）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "only the landing page was read"
 
 [[row]]
 id = "snowflake"
@@ -1955,6 +2124,7 @@ tier = "T2"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "soniox"
@@ -1963,9 +2133,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 39（G2）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "REST plus websocket, outside the engine"
 
 [[row]]
 id = "stability"
@@ -1974,9 +2145,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 38（G1）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "multipart request with an Accept-driven response, outside the engine"
 
 [[row]]
 id = "strands_decider"
@@ -1999,6 +2171,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "synthetic"
@@ -2010,6 +2183,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "tavily"
@@ -2021,6 +2195,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "tencent"
@@ -2032,6 +2207,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "tensormesh"
@@ -2043,6 +2219,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "text-completion-codestral"
@@ -2051,9 +2228,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "FIM response shape and the dedicated host are unverified"
 
 [[row]]
 id = "text-completion-inception"
@@ -2065,6 +2243,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "text-completion-openai"
@@ -2073,9 +2252,10 @@ crate = "infra-providers-openai"
 mode = "native"
 task = "Task 35（E2）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "variant row, the alias table has no production wiring"
 
 [[row]]
 id = "tinyfish"
@@ -2084,9 +2264,10 @@ crate = "infra-providers-search"
 mode = "media"
 task = "Task 42（G5）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "GET search, not expressible"
 
 [[row]]
 id = "together_ai"
@@ -2098,6 +2279,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "topaz"
@@ -2106,9 +2288,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 38（G1）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "multipart request, X-API-Key and a /status/{id} poll, outside the engine"
 
 [[row]]
 id = "transcribe"
@@ -2131,6 +2314,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "typesafe"
@@ -2153,6 +2337,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "valkey"
@@ -2161,9 +2346,10 @@ crate = "infra-providers-vector"
 mode = "media"
 task = "Task 43（G6）"
 tier = "T0"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "FT.SEARCH over the Redis protocol"
 
 [[row]]
 id = "venice"
@@ -2175,6 +2361,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "veniceai"
@@ -2186,6 +2373,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "vercel_ai_gateway"
@@ -2197,6 +2385,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "vertex_ai"
@@ -2208,6 +2397,7 @@ tier = "T2"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "vertex_ai/agent_engine"
@@ -2216,9 +2406,10 @@ crate = "infra-providers-google"
 mode = "cloud"
 task = "Task 37（F2）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "agent protocol belongs to P9 and the response and stream shapes are unconfirmed"
 
 [[row]]
 id = "vertex_ai_beta"
@@ -2227,9 +2418,10 @@ crate = "infra-providers-google"
 mode = "cloud"
 task = "Task 37（F2）"
 tier = "T2"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "variant row, the alias table has no production wiring"
 
 [[row]]
 id = "vllm"
@@ -2241,6 +2433,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "volcengine"
@@ -2252,6 +2445,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "voyage"
@@ -2260,9 +2454,10 @@ crate = "infra-providers-media"
 mode = "media"
 task = "Task 38（G1）"
 tier = "T1"
-status = "not_started"
+status = "not_implemented"
 deferred_to = ""
 note = ""
+reason = "rerank, contextual and multimodal need native mappers and the evidence is incomplete"
 
 [[row]]
 id = "wandb"
@@ -2274,6 +2469,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "watsonx"
@@ -2282,9 +2478,10 @@ crate = "infra-providers-native"
 mode = "cloud"
 task = "Task 37（F2）"
 tier = "T2"
-status = "not_started"
+status = "deferred"
 deferred_to = ""
 note = ""
+reason = "native adapter, IAM exchange page unreadable, version parameter and generation response unconfirmed"
 
 [[row]]
 id = "watsonx_text"
@@ -2293,9 +2490,10 @@ crate = "infra-providers-native"
 mode = "cloud"
 task = "Task 37（F2）"
 tier = "T2"
-status = "not_started"
+status = "deferred"
 deferred_to = ""
 note = ""
+reason = "follows watsonx"
 
 [[row]]
 id = "xai"
@@ -2307,6 +2505,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "xiaomi_mimo"
@@ -2318,6 +2517,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "xinference"
@@ -2329,6 +2529,7 @@ tier = "T0"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "you_com"
@@ -2340,6 +2541,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "zai"
@@ -2351,6 +2553,7 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "zerogpu"
@@ -2362,4 +2565,5 @@ tier = "T1"
 status = "implemented"
 deferred_to = ""
 note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
