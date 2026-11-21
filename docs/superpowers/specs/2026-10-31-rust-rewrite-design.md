@@ -5000,7 +5000,7 @@ PG 不可用时无法写 outbox。实例内 `AlertSidecar` 维护有界队列（
 - 请求路径（`P/utils.py:3110-3127` → `_process_prompt_template` :2753）：
   - 只对 `completion`、`acompletion`、`aresponses` 生效，请求体带 `prompt_id`（以及可选的 `prompt_version`、`prompt_environment`、`prompt_variables`、`prompt_label`）；
   - 在策略 pipeline 与 guardrail **之前**执行；
-  - 合并语义（`litellm/integrations/prompt_management_base.py:128-163`）：消息为 `template_messages + client_messages`；模板的 optional params 覆盖客户端参数；模板 `model` 替换请求 model，除非设置了 `ignore_prompt_manager_model` 或 `ignore_prompt_manager_optional_params`；
+  - 合并语义（`litellm/integrations/prompt_management_base.py:128-163`）：消息为 `template_messages + client_messages`；模板的 optional params 覆盖客户端参数；模板 `model` 替换请求 model，除非设置了 `ignore_prompt_manager_model`（`ignore_prompt_manager_optional_params` 只决定模板参数是否覆盖客户端参数，`post_compile_prompt_processing` 逐行核实）；
   - 展开后删除所有 `prompt_*` 字段。
 - 模板引擎：dotprompt 由 frontmatter（model、参数、input schema）加 Jinja2 `ImmutableSandboxedEnvironment` 组成。渲染结果按行首 `System:`、`User:`、`Assistant:` 切分成消息，无前缀的文本归为 user（`litellm/integrations/dotprompt/dotprompt_manager.py:262`）。
 - 外部源：
@@ -5035,6 +5035,12 @@ RBAC：
 请求路径（§4.2 第 2 步"展开并冻结"）：
 1. 解析 `prompt_id`：先按 base id 规则解析。**[设计方决定]** 版本只认 `prompt_version` 字段，以及 `{name}.v{n}` 这种**严格**格式（正则 `^(.+)\.v(\d+)$`），不再兼容 `_v` 切分，修复旧缺陷。随后按 env 优先级和最高版本选定 `prompt_versions` 行。
 2. 渲染：引擎为 `minijinja`，开启 sandbox，禁止 import 与文件访问，有指令数与输出长度上限。模板写入时即编译校验。dotprompt 的 role 切分规则与旧系统逐字对等，配套 golden 测试。
+   - **[设计方决定，E-P9T6-1，用户标准裁定"取推荐项"，偏离已记录]** 渲染资源上界。minijinja（`=3.1.0`，`fuel` 特性）的 fuel 对运算符（`~`、`+`、`*`）、字面量、filter 产出、捕获块（`{% set %}...{% endset %}`、宏）与输出按字节计费，体积已知的分配在执行前校验，所以字符串连续翻倍、`replace`、`join`、`indent` 链式放大、宏递归都在 fuel 内以 `TooManyInstructions` 失败（每次渲染的分配上界约 `max_instructions × 64` 字节，默认 6.4 MB）。fuel 不覆盖的是"把共享自身的容器转成文本"：`{% set a = [a, a] %}` 重复数十次得到逻辑规模 2^n 的列表，实测 2^28 时 `a | string` 耗时约 30 秒、常驻内存约 510 MB，且随 n 线性增长；`pprint` 在 2^22 时耗时 61 秒；`"x" ~ a` 与 `upper`、`replace`、`indent` 等把容器转成字符串的 filter 同理。处理：
+     - 环境用 `Environment::empty()`，只注册自有 filter：`upper`、`lower`、`trim`、`capitalize`、`title`（只接受字符串）、`length`、`default`（`d`）、`first`、`last`、`int`、`float`，以及写入定长缓冲的 `join`（元素只能是字符串、数字、布尔）与 `tojson`；test 只有 `defined`、`undefined`、`none`、`string`、`number`、`sequence`、`mapping`；全局函数只有 `range`。不存在 `string`、`pprint`、`safe`、`escape`、`replace`、`indent`、`format`、`items`、`map`、`sort` 等；升级 minijinja 时这份清单与放大用例必须重新审计。
+     - 含 `~` 字符的模板在写入时被拒绝（失败安全的文本扫描，报行号；`~` 对容器求字符串，且无法在不引入 `unstable_machinery` 的前提下做 AST 判断）。需要字面 `~` 时写 `{{ "~" }}`。
+     - 不采用子进程渲染：热路径上每次请求起进程的代价不可接受，且 macOS 上 `ulimit -v` 无效。
+     - 模板变量按 JSON 类型显式转换（数字、布尔、null 保持类型；`serde_json` 的 `arbitrary_precision` 会让数字以私有结构体出现，已规避）。对象字段按键名排序，不保留输入顺序，与旧系统（保留插入顺序）有差异；布尔值输出 `True`/`False`，与 Jinja2 对等。
+     - 回归用例：`infra_prompt_sources::template` 的放大用例（深度 40 的自引用列表对十种 sink 在 5 秒内失败，整组 28 个用例 0.02 秒、峰值常驻内存约 33 MB）。
 3. 合并：采用旧系统的合并语义（模板消息在前、模板参数覆盖客户端参数、模板 model 覆盖请求 model），`ignore_prompt_manager_*` 开关对等。
 4. 模板替换 model 时，按 §8.2 重新授权并重新计算准入上界。
 5. 冻结：删除 `prompt_*` 字段，`CallContext` 记录 `prompt_version_id` 与 `content_hash`。
