@@ -283,6 +283,7 @@ const NEW_TABLES: &[(&str, &[&str])] = &[
 
 const ADDED_COLUMNS: &[(&str, &str)] = &[
     ("billing_operations", "captured_model"),
+    ("billing_operations", "realtime"),
     ("organizations", "logging_policy"),
     ("teams", "logging_policy"),
     ("api_keys", "logging_policy"),
