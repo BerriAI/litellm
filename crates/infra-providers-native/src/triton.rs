@@ -17,7 +17,7 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_ports::provider::{ResolvedCredentials, UpstreamError};
 use litellm_util::secret::SecretValue;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::rest::{
     Attempt, Backend, Generation, Job, MAX_RESPONSE_BYTES, PromptAdapter, Request, Rest, RestDeps,
@@ -98,9 +98,10 @@ impl Backend for Triton {
     ) -> BoxFuture<'a, Result<Generation, UpstreamError>> {
         Box::pin(async move {
             let parameters = parameters(attempt.deployment.provider_params.get(PARAM_PARAMETERS))?;
-            let mut body = json!({"text_input": job.prompt});
+            let mut body = Map::new();
+            body.insert("text_input".to_owned(), Value::from(job.prompt));
             if let Some(parameters) = parameters {
-                body["parameters"] = Value::Object(parameters);
+                body.insert("parameters".to_owned(), Value::Object(parameters));
             }
             let request = Request {
                 method: Method::POST,
@@ -110,7 +111,7 @@ impl Backend for Triton {
                 )?,
                 content_type: Some(JSON),
                 headers: Vec::new(),
-                body: serde_json::to_vec(&body)
+                body: serde_json::to_vec(&Value::Object(body))
                     .map_err(|_| refused(UpstreamErrorClass::Server))?
                     .into(),
             };

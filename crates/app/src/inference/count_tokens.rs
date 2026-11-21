@@ -415,7 +415,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
                             captured_model: captured,
                             base_url: &base,
                             provider_params: &row.params.provider,
-            flags: None,
+                            flags: None,
                         })
                         .count_tokens_native
             })
@@ -485,7 +485,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
                             captured_model: captured,
                             base_url: &base,
                             provider_params: &row.params.provider,
-            flags: None,
+                            flags: None,
                         })
                         .tokenizer
                 })

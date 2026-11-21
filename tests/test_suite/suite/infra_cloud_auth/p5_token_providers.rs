@@ -488,7 +488,9 @@ async fn workload_identity_reads_the_token_file_on_every_exchange() {
 #[tokio::test]
 async fn workload_identity_fails_closed_without_a_usable_token_file() {
     let missing = std::path::absolute("dist/test_workload_identity/never_written.jwt").unwrap();
-    let _ = std::fs::remove_file(&missing);
+    if missing.exists() {
+        std::fs::remove_file(&missing).unwrap();
+    }
     let oversized = "x".repeat(33 * 1024);
     let cases = [
         missing,
