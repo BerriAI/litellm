@@ -1,17 +1,25 @@
 #![deny(warnings)]
 #![forbid(unsafe_code)]
-//! Providers with native, non-OpenAI-shaped APIs: ollama and cohere (design §7.3.8).
+//! Providers with native, non-OpenAI-shaped APIs: ollama, cohere and the prompt-only REST providers
+//! petals and replicate (design §7.3.8).
 
 pub mod cohere;
 pub mod ollama;
+pub mod petals;
+mod prompt;
+pub mod replicate;
+pub mod rest;
 
-/// Every native provider: ollama and cohere.
+/// Every native provider: ollama, cohere, petals and replicate.
 pub fn all(
     ollama: ollama::OllamaDeps,
     cohere: cohere::CohereDeps,
+    rest: rest::RestDeps,
 ) -> Vec<litellm_ports::provider::ProviderPorts> {
     vec![
         ollama::OllamaAdapter::new(ollama).ports(),
         cohere::CohereAdapter::new(cohere).ports(),
+        petals::adapter(rest.clone()).ports(),
+        replicate::adapter(rest).ports(),
     ]
 }

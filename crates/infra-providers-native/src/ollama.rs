@@ -42,6 +42,8 @@ use litellm_ports::provider::{
 };
 use litellm_protocol::{Extra, Nullable, chat, completions, embeddings};
 use litellm_util::secret::SecretValue;
+
+use crate::rest::{chat_params, completions_params, present_params, smaller};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -71,14 +73,6 @@ const OBJECT_CHUNK: &str = "chat.completion.chunk";
 const OBJECT_TEXT: &str = "text_completion";
 const OBJECT_LIST: &str = "list";
 const OBJECT_EMBEDDING: &str = "embedding";
-/// Request fields the gateway answers itself; none of them reaches the upstream.
-const GATEWAY_LEVEL: [&str; 5] = [
-    "stream_options",
-    "user",
-    "store",
-    "metadata",
-    "service_tier",
-];
 /// Parameters the adapter forwards, in the names of the OpenAI request.
 const FORWARDED: [&str; 16] = [
     "dimensions",
@@ -303,20 +297,6 @@ enum EmbedInput<'a> {
     Many(&'a [String]),
 }
 
-/// The names of the parameters of a request that reach the upstream or ask for something the
-/// adapter cannot do; the gateway-level fields are left out. `n = 1` is the default and is not
-/// a parameter.
-fn present_params(named: &[(&'static str, bool)], extra: &Extra, n: Option<u32>) -> Vec<String> {
-    named
-        .iter()
-        .filter(|(_, set)| *set)
-        .map(|(name, _)| (*name).to_owned())
-        .chain(extra.keys().cloned())
-        .chain((n.is_some_and(|n| n != 1)).then(|| "n".to_owned()))
-        .filter(|name| !GATEWAY_LEVEL.contains(&name.as_str()))
-        .collect()
-}
-
 fn matrix() -> ParamMatrix {
     ParamMatrix {
         supported: FORWARDED.iter().map(|name| (*name).to_owned()).collect(),
@@ -334,56 +314,6 @@ fn check_params(params: &[String], d: &DeploymentView<'_>) -> Result<(), Upstrea
             tracing::debug!(param = %unsupported.name, "ollama_parameter_refused");
             refused(UpstreamErrorClass::BadRequest)
         })
-}
-
-fn chat_params(req: &chat::Request) -> Vec<String> {
-    present_params(
-        &[
-            ("temperature", req.temperature.is_some()),
-            ("top_p", req.top_p.is_some()),
-            ("max_tokens", req.max_tokens.is_some()),
-            ("max_completion_tokens", req.max_completion_tokens.is_some()),
-            ("stop", req.stop.is_some()),
-            ("tools", req.tools.is_some()),
-            ("tool_choice", req.tool_choice.is_some()),
-            ("parallel_tool_calls", req.parallel_tool_calls.is_some()),
-            ("response_format", req.response_format.is_some()),
-            ("seed", req.seed.is_some()),
-            ("reasoning_effort", req.reasoning_effort.is_some()),
-            ("logprobs", req.logprobs.is_some()),
-            ("top_logprobs", req.top_logprobs.is_some()),
-            ("logit_bias", req.logit_bias.is_some()),
-            ("presence_penalty", req.presence_penalty.is_some()),
-            ("frequency_penalty", req.frequency_penalty.is_some()),
-            ("modalities", req.modalities.is_some()),
-            ("audio", req.audio.is_some()),
-            ("prediction", req.prediction.is_some()),
-            ("web_search_options", req.web_search_options.is_some()),
-        ],
-        &req.extra,
-        req.n,
-    )
-}
-
-fn completions_params(req: &completions::Request) -> Vec<String> {
-    present_params(
-        &[
-            ("suffix", req.suffix.is_some()),
-            ("max_tokens", req.max_tokens.is_some()),
-            ("temperature", req.temperature.is_some()),
-            ("top_p", req.top_p.is_some()),
-            ("logprobs", req.logprobs.is_some()),
-            ("echo", req.echo.is_some()),
-            ("stop", req.stop.is_some()),
-            ("presence_penalty", req.presence_penalty.is_some()),
-            ("frequency_penalty", req.frequency_penalty.is_some()),
-            ("best_of", req.best_of.is_some()),
-            ("logit_bias", req.logit_bias.is_some()),
-            ("seed", req.seed.is_some()),
-        ],
-        &req.extra,
-        req.n,
-    )
 }
 
 fn stop_list(stop: Option<&chat::Stop>) -> Option<Vec<String>> {
@@ -428,13 +358,6 @@ fn num_ctx(d: &DeploymentView<'_>) -> Result<Option<u32>, UpstreamError> {
             })
         })
         .transpose()
-}
-
-fn smaller(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
 }
 
 fn chat_options(req: &chat::Request, d: &DeploymentView<'_>) -> Result<Options, UpstreamError> {
