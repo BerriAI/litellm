@@ -6380,6 +6380,7 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 | `content_filter_lists` | 上传的 blocked words 与类别文件 |
 | `alert_state`、`alert_silences`、`alert_deliveries`、`alert_detector_state` | 告警去重状态、静默、投递记录、检测任务水位 |
 | `email_event_settings` | 每组织（null 为平台默认）的事件邮件开关与模板 |
+| `alert_recipients` | 预算告警邮件的收件人，`(scope_kind, scope_id, email)` 主键，作用域取预算账户的 `scope_kind` 与 `scope_id`（§8.22.3 SMTP 渠道） |
 
 **平台功能与智能路由（§8.23、§8.24）**
 
