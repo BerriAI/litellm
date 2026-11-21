@@ -921,3 +921,15 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | predibase chat | Predibase API token 与 tenant id | 第三方：Hugging Face TGI 的 `/generate` OpenAPI 与参考实现的 Predibase URL，Predibase 文档站已跳转，URL、Bearer 鉴权、默认主机 `serving.app.predibase.com` 均未经厂商核实，`details` 与 finish reason 未读 |
 | bytez chat | Bytez 密钥 | 鉴权为原始密钥（用户裁定，页面如此），无用量对象与流式格式，默认输出上限 256，原生路由的 chat 输出形状未核实 |
 | 未实现：scaledown | Scaledown 密钥 | 厂商只文档了压缩端点，没有 chat，压缩留给 P8（用户裁定） |
+
+## 67. P5 Task 35 登记（snowflake chat，E-P5T35-1 至 E-P5T35-3）
+
+下列事实取自 2026-11-21 读到的页面（doc，未录制，经摘要）。标"未核实"的项没有写进 spec。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| snowflake chat | Snowflake 账号主机与令牌 | 输出上限参数名与是否强制（未核实，按 `max_tokens`），流式帧与错误 JSON 体（未核实），`response_format` 除 `json_schema` 外是否可用（未核实），会话令牌过期的 200 加 390112 响应，PAT、JWT、OAuth 三种令牌类型头可省略是否对三者都成立（页面说按令牌推断） |
+| 未实现：snowflake 的 messages 与 embeddings | 同上 | `/messages` 的用量字段名未核实，embeddings 没有 REST 端点 |
+| 未实现：gigachat | Sber 授权密钥 | `RqUID` 令牌请求头、俄罗斯可信根证书、新旧主机、`functions` 与 `tools`，需要用户裁定引擎项 |
+| 未实现：sap | SAP AI Core 服务密钥 | 响应体、编排路径与用量字段没有官方证据 |
+| 未实现：aiohttp_openai、anthropic_text、cohere_chat、ollama_chat、text-completion-openai | 无 | 别名表没有生产装配，待裁定 |
