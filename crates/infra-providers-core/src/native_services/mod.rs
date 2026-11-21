@@ -10,7 +10,7 @@ mod mistral_tts;
 mod xai_batches;
 mod xai_video;
 
-use json_search::{JsonSearch, QueryField};
+use json_search::JsonSearch;
 
 use crate::services::ServiceRegistry;
 
@@ -23,94 +23,74 @@ static MISTRAL_TTS: mistral_tts::MistralTts = mistral_tts::MistralTts;
 static XAI_BATCHES: xai_batches::XaiBatches = xai_batches::XaiBatches;
 static XAI_VIDEO: xai_video::XaiVideo = xai_video::XaiVideo;
 
+/// `search_depth` is fixed to the basic tier, the vendor prices the advanced one higher; the answer
+/// and raw content options are not passed either.
 static TAVILY_SEARCH: JsonSearch = JsonSearch {
-    query: QueryField::One("query"),
-    max_results: Some("max_results"),
-    extras: &[
-        "search_depth",
-        "topic",
-        "time_range",
-        "include_answer",
-        "include_raw_content",
-        "include_domains",
-        "exclude_domains",
-    ],
-    required: &[],
-    fixed: &[],
+    query: "query",
+    max_results: "max_results",
+    max_results_cap: 20,
+    extras: &["topic", "time_range", "include_domains", "exclude_domains"],
+    fixed: &[("search_depth", "basic")],
     results: "/results",
     id: Some("/request_id"),
 };
 
+/// The `type` of search and the contents options move the vendor's price and are not passed.
 static EXA_AI_SEARCH: JsonSearch = JsonSearch {
-    query: QueryField::One("query"),
-    max_results: Some("numResults"),
-    extras: &["type", "includeDomains", "excludeDomains", "category"],
-    required: &[],
+    query: "query",
+    max_results: "numResults",
+    max_results_cap: 10,
+    extras: &["includeDomains", "excludeDomains"],
     fixed: &[],
     results: "/results",
     id: Some("/requestId"),
 };
 
+/// The sources (images and news cost more than web), `categories` and `scrapeOptions` are not
+/// passed.
 static FIRECRAWL_SEARCH: JsonSearch = JsonSearch {
-    query: QueryField::One("query"),
-    max_results: Some("limit"),
+    query: "query",
+    max_results: "limit",
+    max_results_cap: 10,
     extras: &[
-        "sources",
-        "categories",
         "includeDomains",
         "excludeDomains",
         "tbs",
         "location",
         "country",
-        "timeout",
     ],
-    required: &[],
     fixed: &[],
     results: "/data",
     id: Some("/id"),
 };
 
+/// `depth` is fixed to `standard`, the vendor prices `deep` higher.
 static LINKUP_SEARCH: JsonSearch = JsonSearch {
-    query: QueryField::One("q"),
-    max_results: Some("maxResults"),
-    extras: &[
-        "depth",
-        "includeDomains",
-        "excludeDomains",
-        "fromDate",
-        "toDate",
-    ],
-    required: &["depth"],
-    fixed: &[("outputType", "searchResults")],
+    query: "q",
+    max_results: "maxResults",
+    max_results_cap: 10,
+    extras: &["includeDomains", "excludeDomains", "fromDate", "toDate"],
+    fixed: &[("outputType", "searchResults"), ("depth", "standard")],
     results: "/results",
     id: None,
 };
 
-static PARALLEL_AI_SEARCH: JsonSearch = JsonSearch {
-    query: QueryField::Many("search_queries"),
-    max_results: Some("advanced_settings.max_results"),
-    extras: &["objective", "mode", "max_chars_total"],
-    required: &[],
-    fixed: &[],
-    results: "/results",
-    id: Some("/search_id"),
-};
-
 static YOU_COM_SEARCH: JsonSearch = JsonSearch {
-    query: QueryField::One("query"),
-    max_results: Some("count"),
+    query: "query",
+    max_results: "count",
+    max_results_cap: 10,
     extras: &["freshness", "country", "language", "safesearch", "offset"],
-    required: &[],
     fixed: &[],
     results: "/results",
     id: Some("/metadata/search_uuid"),
 };
 
+/// The count is capped at the page's default.
 static FASTCRW_SEARCH: JsonSearch = JsonSearch {
-    query: QueryField::One("query"),
-    max_results: Some("limit"),
-    extras: &["lang", "tbs", "sources"],
-    required: &[],
+    query: "query",
+    max_results: "limit",
+    max_results_cap: 5,
+    extras: &["lang", "tbs"],
     fixed: &[],
     results: "/data",
     id: None,
@@ -128,7 +108,6 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "exa_ai_search" => &EXA_AI_SEARCH,
     "firecrawl_search" => &FIRECRAWL_SEARCH,
     "linkup_search" => &LINKUP_SEARCH,
-    "parallel_ai_search" => &PARALLEL_AI_SEARCH,
     "you_com_search" => &YOU_COM_SEARCH,
     "fastcrw_search" => &FASTCRW_SEARCH,
 };

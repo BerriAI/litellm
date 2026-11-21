@@ -1573,12 +1573,12 @@ note = ""
 
 [[row]]
 id = "parallel_ai"
-family = "OpenAI 兼容·纯配置"
-crate = "infra-providers-compat"
-mode = "spec"
+family = "媒体与工具类"
+crate = "infra-providers-search"
+mode = "media"
 task = "Task 42（G5）"
 tier = "T1"
-status = "implemented"
+status = "not_started"
 deferred_to = ""
 note = ""
 

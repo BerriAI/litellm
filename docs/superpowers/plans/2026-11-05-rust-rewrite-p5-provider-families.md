@@ -1081,7 +1081,7 @@ E-P5E-1：spec 声明额外参数（名字、类型、范围），校验器只�
 
 ### Task 42: G5 搜索批二（9 个）
 
-**状态（2026-11-21）**：已实现 tavily、exa_ai、parallel_ai、you_com（compat 纯配置 spec 加 `json_search` 表，测试在 `p5_s2c.rs`）。未实现 nimble（字段只有示例）、serper、brave、tinyfish、apiserpent（GET 型引擎不支持），原先的候选说明是：用 `[services.search]` 的原生映射承接而不新建 crate，GET 型（brave、apiserpent、tinyfish）引擎不支持，serper 只读到落地页，其余不实现。
+**状态（2026-11-21）**：已实现 tavily、exa_ai、you_com（compat 纯配置 spec 加 `json_search` 表，测试在 `p5_s2c.rs`，提高厂商单价的字段不透传，结果数有上限）。未实现 parallel_ai（档位价格无文档）、nimble（字段只有示例）、serper、brave、tinyfish、apiserpent（GET 型引擎不支持），原先的候选说明是：用 `[services.search]` 的原生映射承接而不新建 crate，GET 型（brave、apiserpent、tinyfish）引擎不支持，serper 只读到落地页，其余不实现。
 
 **Files:**
 - Create: `crates/infra-providers-search/src/{nimble.rs, tavily.rs, exa_ai.rs, parallel_ai.rs, apiserpent.rs, tinyfish.rs, you_com.rs, serper.rs, brave.rs}`
