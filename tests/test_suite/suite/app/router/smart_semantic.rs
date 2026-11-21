@@ -38,9 +38,11 @@ use crate::support::bounded;
 const DEFAULT: &str = "default-model";
 const JOB: JobName = JobName("router_embeddings");
 
+type Rows = Arc<Mutex<BTreeMap<(RouterProfileId, u64), Vec<StoredVector>>>>;
+
 #[derive(Clone, Default)]
 struct MemStore {
-    rows: Arc<Mutex<BTreeMap<(RouterProfileId, u64), Vec<StoredVector>>>>,
+    rows: Rows,
 }
 
 impl MemStore {
