@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use litellm_ports::platform::{TemplateEngine, TemplateError};
-use minijinja::machinery::ast::{BinOpKind, CallArg, Expr, Stmt};
+use minijinja::machinery::ast::{BinOpKind, CallArg, CompareOpKind, Expr, Stmt};
 use minijinja::value::{Value, ValueKind};
 use minijinja::{Environment, Error, ErrorKind, UndefinedBehavior};
 
@@ -248,6 +248,8 @@ fn error(error: &Error) -> TemplateError {
 
 type Verdict = Result<(), u16>;
 
+const RANGE: &str = "range";
+
 fn all<T>(items: &[T], check: impl Fn(&T) -> Verdict) -> Verdict {
     items.iter().try_for_each(check)
 }
@@ -265,16 +267,27 @@ fn args(args: &[CallArg<'_>]) -> Verdict {
     })
 }
 
-fn call(call: &minijinja::machinery::ast::Call<'_>) -> Verdict {
-    check_expr(&call.expr)?;
-    args(&call.args)
+fn is_literal(expr: &Expr<'_>) -> bool {
+    expr.as_const().is_some()
+}
+
+fn is_literal_collection(expr: &Expr<'_>) -> bool {
+    expr.as_const()
+        .is_some_and(|value| matches!(value.kind(), ValueKind::Seq | ValueKind::Map))
 }
 
 fn comparable(left: &Expr<'_>, right: &Expr<'_>) -> Verdict {
-    if left.as_const().is_some() || right.as_const().is_some() {
+    if is_literal(left) || is_literal(right) {
         return Ok(());
     }
     Err(left.span().start_line)
+}
+
+fn member_of(needle: &Expr<'_>, haystack: &Expr<'_>) -> Verdict {
+    if is_literal(needle) || is_literal_collection(haystack) {
+        return Ok(());
+    }
+    Err(needle.span().start_line)
 }
 
 fn check_stmt(stmt: &Stmt<'_>) -> Verdict {
@@ -305,16 +318,58 @@ fn check_stmt(stmt: &Stmt<'_>) -> Verdict {
             check_expr(&node.target)?;
             check_expr(&node.expr)
         }
-        Stmt::SetBlock(node) => Err(node.span().start_line),
-        Stmt::FilterBlock(node) => Err(node.span().start_line),
-        Stmt::Macro(node) => Err(node.span().start_line),
-        Stmt::CallBlock(node) => Err(node.span().start_line),
-        Stmt::AutoEscape(node) => {
-            check_expr(&node.enabled)?;
-            all(&node.body, check_stmt)
-        }
-        Stmt::Do(node) => call(&node.call),
+        _ => Err(0),
     }
+}
+
+fn check_call(node: &minijinja::machinery::ast::Call<'_>) -> Verdict {
+    match &node.expr {
+        Expr::Var(callee) if callee.id == RANGE => args(&node.args),
+        other => Err(other.span().start_line),
+    }
+}
+
+fn check_binop(expr: &Expr<'_>, node: &minijinja::machinery::ast::BinOp<'_>) -> Verdict {
+    match node.op {
+        BinOpKind::Concat => return Err(expr.span().start_line),
+        BinOpKind::In => member_of(&node.left, &node.right)?,
+        BinOpKind::Eq
+        | BinOpKind::Ne
+        | BinOpKind::Lt
+        | BinOpKind::Lte
+        | BinOpKind::Gt
+        | BinOpKind::Gte => comparable(&node.left, &node.right)?,
+        BinOpKind::ScAnd
+        | BinOpKind::ScOr
+        | BinOpKind::Add
+        | BinOpKind::Sub
+        | BinOpKind::Mul
+        | BinOpKind::Div
+        | BinOpKind::FloorDiv
+        | BinOpKind::Rem
+        | BinOpKind::Pow => {}
+    }
+    check_expr(&node.left)?;
+    check_expr(&node.right)
+}
+
+fn check_compare(node: &minijinja::machinery::ast::Compare<'_>) -> Verdict {
+    let mut left = &node.expr;
+    check_expr(left)?;
+    for op in &node.ops {
+        match op.op {
+            CompareOpKind::In | CompareOpKind::NotIn => member_of(left, &op.expr)?,
+            CompareOpKind::Eq
+            | CompareOpKind::Ne
+            | CompareOpKind::Lt
+            | CompareOpKind::Lte
+            | CompareOpKind::Gt
+            | CompareOpKind::Gte => comparable(left, &op.expr)?,
+        }
+        check_expr(&op.expr)?;
+        left = &op.expr;
+    }
+    Ok(())
 }
 
 fn check_expr(expr: &Expr<'_>) -> Verdict {
@@ -327,39 +382,8 @@ fn check_expr(expr: &Expr<'_>) -> Verdict {
             maybe(&node.step)
         }
         Expr::UnaryOp(node) => check_expr(&node.expr),
-        Expr::BinOp(node) => {
-            match node.op {
-                BinOpKind::Concat => return Err(expr.span().start_line),
-                BinOpKind::Eq
-                | BinOpKind::Ne
-                | BinOpKind::Lt
-                | BinOpKind::Lte
-                | BinOpKind::Gt
-                | BinOpKind::Gte
-                | BinOpKind::In => comparable(&node.left, &node.right)?,
-                BinOpKind::ScAnd
-                | BinOpKind::ScOr
-                | BinOpKind::Add
-                | BinOpKind::Sub
-                | BinOpKind::Mul
-                | BinOpKind::Div
-                | BinOpKind::FloorDiv
-                | BinOpKind::Rem
-                | BinOpKind::Pow => {}
-            }
-            check_expr(&node.left)?;
-            check_expr(&node.right)
-        }
-        Expr::Compare(node) => {
-            let mut left = &node.expr;
-            check_expr(left)?;
-            for op in &node.ops {
-                comparable(left, &op.expr)?;
-                check_expr(&op.expr)?;
-                left = &op.expr;
-            }
-            Ok(())
-        }
+        Expr::BinOp(node) => check_binop(expr, node),
+        Expr::Compare(node) => check_compare(node),
         Expr::IfExpr(node) => {
             check_expr(&node.test_expr)?;
             check_expr(&node.true_expr)?;
@@ -378,28 +402,33 @@ fn check_expr(expr: &Expr<'_>) -> Verdict {
             check_expr(&node.expr)?;
             check_expr(&node.subscript_expr)
         }
-        Expr::Call(node) => call(node),
+        Expr::Call(node) => check_call(node),
         Expr::List(node) => all(&node.items, check_expr),
         Expr::Tuple(node) => all(&node.items, check_expr),
         Expr::Map(node) => {
-            all(&node.keys, check_expr)?;
+            if let Some(key) = node.keys.iter().find(|key| !is_literal(key)) {
+                return Err(key.span().start_line);
+            }
             all(&node.values, check_expr)
         }
     }
 }
 
-/// Refuses what no template needs and what fuel does not bound: captured output (`{% set %}`
-/// blocks, `{% filter %}`, macros and `{% call %}`: the text of a container that shares its parts
-/// with itself is built in full before fuel is charged), the `~` operator (it turns
-/// containers into text) and a comparison, `in` included, of two values neither of which is a
-/// literal (equality, ordering and hashing recurse through a container that shares its parts
-/// with itself, so one comparison of two such values can take hours). The match is exhaustive
-/// so that a minijinja upgrade that adds a node fails to compile instead of passing unchecked.
+/// Admits only the node shapes a prompt template needs and refuses everything else, so a node
+/// minijinja adds later is refused until someone allows it. Statements: text, output, `for`,
+/// `if`, `with` and `set`, but no captured output (`{% set %}` blocks, filter blocks, macros and
+/// `{% call %}` build the text of a container that shares its parts with itself in full before
+/// fuel is charged). Expressions: no `~` (it turns containers into text), no call but `range`
+/// (`loop.changed(a)` and `loop.cycle` compare values), map keys only literals (a map orders its
+/// keys by comparing them), and a comparison only when an operand is a literal, `in` only when the
+/// needle is a literal or the haystack is a literal list or map (a string haystack turns a
+/// needle into text). Equality, ordering and hashing recurse through a container that shares its
+/// parts with itself, so one comparison of two such values can take hours.
 fn guard(env: &Environment<'_>, src: &str) -> Result<(), TemplateError> {
     let ast = minijinja::machinery::parse(src, TEMPLATE_NAME, env.syntax().clone())
         .map_err(|failure| error(&failure))?;
     check_stmt(&ast).map_err(|line| TemplateError::Syntax {
-        line: Some(usize::from(line)),
+        line: (line > 0).then(|| usize::from(line)),
     })
 }
 
