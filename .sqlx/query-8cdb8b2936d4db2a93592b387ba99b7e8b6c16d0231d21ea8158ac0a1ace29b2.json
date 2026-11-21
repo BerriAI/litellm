@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT matcher,\n                          (extract(epoch FROM starts_at) * 1000000)::bigint AS \"starts!\",\n                          (extract(epoch FROM ends_at) * 1000000)::bigint AS \"ends!\"\n                     FROM alert_silences\n                    WHERE starts_at <= timestamptz 'epoch' + $1::bigint * interval '1 microsecond'\n                      AND ends_at > timestamptz 'epoch' + $1::bigint * interval '1 microsecond'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "matcher",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 1,
+        "name": "starts!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "ends!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "8cdb8b2936d4db2a93592b387ba99b7e8b6c16d0231d21ea8158ac0a1ace29b2"
+}

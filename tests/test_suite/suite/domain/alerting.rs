@@ -107,6 +107,7 @@ fn route(pattern: AlertPattern, scope: RouteScope, min_level: Level, ch: u64) ->
         channel: channel(ch),
         filter: None,
         enabled: true,
+        digest_interval: None,
     }
 }
 

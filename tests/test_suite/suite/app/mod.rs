@@ -1,4 +1,5 @@
 pub(crate) mod admission;
+mod alerting;
 mod async_jobs;
 mod auth;
 pub(crate) mod billing;

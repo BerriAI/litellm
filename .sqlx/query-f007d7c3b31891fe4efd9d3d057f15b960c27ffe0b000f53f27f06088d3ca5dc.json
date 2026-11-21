@@ -1,0 +1,68 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.alert_type, r.scope_type, r.scope_id, t.org_id AS \"team_org?\",\n                          r.min_level, r.channel_id, r.filter_cel, r.digest_interval_s, r.enabled\n                     FROM alert_routes r\n                     LEFT JOIN teams t ON r.scope_type = 'team' AND t.id = r.scope_id\n                    ORDER BY r.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "alert_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "scope_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "scope_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "team_org?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "min_level",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "channel_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "filter_cel",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "digest_interval_s",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 8,
+        "name": "enabled",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "f007d7c3b31891fe4efd9d3d057f15b960c27ffe0b000f53f27f06088d3ca5dc"
+}

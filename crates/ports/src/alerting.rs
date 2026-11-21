@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::alerting::{AlertRoute, AlertType, Level, Silence};
-use litellm_domain::ids::{ChannelId, OrgId};
+use litellm_domain::ids::{ChannelId, CredentialId, OrgId};
 use litellm_domain::integrations::DeliveryError;
 use litellm_util::secret::SecretValue;
 
@@ -25,6 +26,20 @@ pub enum ChannelKind {
 }
 
 impl ChannelKind {
+    pub fn resolve(name: &str) -> Option<ChannelKind> {
+        [
+            ChannelKind::Slack,
+            ChannelKind::Teams,
+            ChannelKind::Webhook,
+            ChannelKind::Smtp,
+            ChannelKind::SendGrid,
+            ChannelKind::Resend,
+            ChannelKind::PagerDuty,
+        ]
+        .into_iter()
+        .find(|kind| kind.name() == name)
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             ChannelKind::Slack => "slack",
@@ -113,8 +128,24 @@ pub struct AlertDelivery {
     pub channel: ChannelId,
     pub alert_type: AlertType,
     pub dedup_key: String,
-    pub delivered: bool,
+    /// How the attempt ended (`delivered`, `failed`, `circuit_open`, `rate_limited`, ...). It never
+    /// holds a message body.
+    pub result: &'static str,
+    pub template: Option<String>,
+    /// SHA-256 of the recipient of a mail, never the address.
+    pub recipient_sha256: Option<String>,
     pub at: Timestamp,
+}
+
+/// A channel as stored: its kind, owner and configuration. Secrets are not part of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChannelRow {
+    pub id: ChannelId,
+    pub kind: ChannelKind,
+    pub owner_org: Option<OrgId>,
+    pub config: serde_json::Value,
+    pub credential: Option<CredentialId>,
+    pub active: bool,
 }
 
 pub trait AlertRepo: Send + Sync {
@@ -122,13 +153,17 @@ pub trait AlertRepo: Send + Sync {
 
     fn silences(&self, now: Timestamp) -> BoxFuture<'_, Result<Vec<Silence>, RepoError>>;
 
-    /// Records an occurrence of `(alert_type, dedup_key)` and returns the state after it.
+    /// Records an occurrence of `(alert_type, dedup_key)` and returns the state after it. An
+    /// occurrence more than `window` after the first one opens a new window: count 1 again.
     fn touch_state<'a>(
         &'a self,
         alert_type: AlertType,
         dedup_key: &'a str,
         now: Timestamp,
+        window: Duration,
     ) -> BoxFuture<'a, Result<AlertStateRow, RepoError>>;
+
+    fn channel(&self, id: ChannelId) -> BoxFuture<'_, Result<Option<ChannelRow>, RepoError>>;
 
     fn record_delivery<'a>(
         &'a self,

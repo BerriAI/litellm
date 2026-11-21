@@ -1,6 +1,8 @@
 //! Route selection and authorization (§8.22.3): which channels an alert goes to and who may
 //! configure a route for which alert type.
 
+use std::time::Duration;
+
 use crate::alerting::types::{AlertType, Level};
 use crate::ids::{ChannelId, OrgId, TeamId};
 
@@ -44,6 +46,8 @@ pub struct AlertRoute {
     /// CEL source; evaluated by the caller through the `filter_ok` hook.
     pub filter: Option<String>,
     pub enabled: bool,
+    /// Alerts of one type and owner inside this interval collapse into one summary.
+    pub digest_interval: Option<Duration>,
 }
 
 impl RouteScope {

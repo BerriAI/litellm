@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod admission;
+pub mod alerting;
 pub mod auth;
 pub mod billing;
 pub mod bridge;

@@ -1,0 +1,619 @@
+//! The alert router and channel sender on the real alert tables (plan Task 62b, design §8.22):
+//! dedup, silences, digests, routes, channel breakers and what a delivery may record.
+
+use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use jiff::{SignedDuration, Timestamp};
+use litellm_app::alerting::{
+    AlertRouter, CIRCUIT_OPEN, ChannelEnv, ChannelResources, ChannelSender, DELIVERED, RetryPolicy,
+};
+use litellm_app::integrations::InternalConsumer;
+use litellm_domain::alerting::{
+    AlertPattern, AlertRoute, AlertType, Level, RouteActor, RouteForbidden, RouteScope, may_route,
+};
+use litellm_domain::ids::{ChannelId, EventId, OrgId};
+use litellm_domain::integrations::{DeliveryError, EventBody, EventKind, IntegrationEvent};
+use litellm_infra_postgres::alerting::PgAlerts;
+use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::integrations::PgOpsAlertWriter;
+use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
+use litellm_ports::alerting::{AlertChannel, ChannelCx, ChannelKind, ChannelRow, RenderedAlert};
+use litellm_ports::clock::Clock;
+use litellm_ports::egress::{Egress, EgressError, EgressResponse};
+use litellm_test_suite::pg::TestDb;
+use litellm_test_suite::tenant::{FixtureIds, TenantFixture};
+use litellm_util::secret::SecretValue;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use ulid::Ulid;
+
+use crate::support::bounded;
+
+struct ManualClock(AtomicI64);
+
+impl ManualClock {
+    fn new() -> Arc<ManualClock> {
+        let start = Timestamp::now() + SignedDuration::from_secs(5);
+        Arc::new(ManualClock(AtomicI64::new(start.as_microsecond())))
+    }
+
+    fn advance(&self, secs: i64) {
+        self.0.fetch_add(secs * 1_000_000, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_microsecond(self.0.load(Ordering::SeqCst)).unwrap()
+    }
+}
+
+struct Recording {
+    sent: Mutex<Vec<(ChannelId, RenderedAlert)>>,
+    failing: Mutex<HashSet<ChannelId>>,
+}
+
+impl Recording {
+    fn new() -> Arc<Recording> {
+        Arc::new(Recording {
+            sent: Mutex::new(Vec::new()),
+            failing: Mutex::new(HashSet::new()),
+        })
+    }
+
+    fn fail(&self, channel: ChannelId) {
+        self.failing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(channel);
+    }
+
+    fn sent(&self) -> Vec<(ChannelId, RenderedAlert)> {
+        self.sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn to(&self, channel: ChannelId) -> Vec<RenderedAlert> {
+        self.sent()
+            .into_iter()
+            .filter(|(to, _)| *to == channel)
+            .map(|(_, msg)| msg)
+            .collect()
+    }
+}
+
+impl AlertChannel for Recording {
+    fn kind(&self) -> ChannelKind {
+        ChannelKind::Slack
+    }
+
+    fn send<'a>(
+        &'a self,
+        cx: &'a ChannelCx<'a>,
+        msg: &'a RenderedAlert,
+    ) -> BoxFuture<'a, Result<(), DeliveryError>> {
+        Box::pin(async move {
+            if self
+                .failing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&cx.channel)
+            {
+                return Err(DeliveryError::Retryable { retry_after: None });
+            }
+            self.sent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((cx.channel, msg.clone()));
+            Ok(())
+        })
+    }
+}
+
+struct NoEgress;
+
+impl Egress for NoEgress {
+    fn send<'a>(
+        &'a self,
+        _req: http::Request<Bytes>,
+    ) -> BoxFuture<'a, Result<EgressResponse, EgressError>> {
+        Box::pin(async { Err(EgressError::Policy) })
+    }
+}
+
+struct Plain;
+
+impl ChannelEnv for Plain {
+    fn open<'a>(
+        &'a self,
+        _row: &'a ChannelRow,
+    ) -> BoxFuture<'a, Result<ChannelResources, DeliveryError>> {
+        Box::pin(async {
+            Ok(ChannelResources {
+                egress: Arc::new(NoEgress),
+                secrets: BTreeMap::new(),
+            })
+        })
+    }
+}
+
+struct World {
+    _db: TestDb,
+    pool: PgPool,
+    pools: PgPools,
+    clock: Arc<ManualClock>,
+    repo: Arc<PgAlerts>,
+    channel: Arc<Recording>,
+    router: AlertRouter,
+    ids: FixtureIds,
+}
+
+impl World {
+    async fn open(case: &str) -> World {
+        let db = TestDb::fresh(case).unwrap();
+        let pool = db.pool().await.unwrap();
+        let pools = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(db.url()),
+            read_replica_url: None,
+            sizes: PoolSizes {
+                auth: 1,
+                admission: 2,
+                admin: 4,
+                jobs: 4,
+                analytics: 2,
+            },
+            acquire_timeout: Duration::from_secs(10),
+            analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
+            application_name: "litellm-test-alerting".to_owned(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let ids = TenantFixture::insert_org_team_key(&pool).await.unwrap();
+        let clock = ManualClock::new();
+        let repo = Arc::new(PgAlerts::new(&pools));
+        let channel = Recording::new();
+        let router = Self::router_over(&pools, &clock, &repo, &channel);
+        World {
+            _db: db,
+            pool,
+            pools,
+            clock,
+            repo,
+            channel,
+            router,
+            ids,
+        }
+    }
+
+    fn router_over(
+        pools: &PgPools,
+        clock: &Arc<ManualClock>,
+        repo: &Arc<PgAlerts>,
+        channel: &Arc<Recording>,
+    ) -> AlertRouter {
+        let sender = Arc::new(ChannelSender::new(
+            repo.clone(),
+            vec![channel.clone()],
+            Arc::new(Plain),
+            Arc::new(PgOpsAlertWriter::new(pools, clock.clone())),
+            clock.clone(),
+            RetryPolicy {
+                retries: 0,
+                wait_scale: 0.0,
+            },
+        ));
+        AlertRouter::new(repo.clone(), sender, clock.clone())
+    }
+
+    fn restarted_router(&self) -> AlertRouter {
+        Self::router_over(&self.pools, &self.clock, &self.repo, &self.channel)
+    }
+
+    async fn close(self) {
+        self.pool.close().await;
+        self.pools.close().await.unwrap();
+    }
+
+    fn org(&self) -> OrgId {
+        OrgId::new(self.ids.org)
+    }
+
+    async fn add_channel(&self, owner: Option<Ulid>) -> ChannelId {
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO alert_channels (id, kind, owner_org, config) VALUES ($1, 'slack', $2, '{}')",
+            to_uuid(id),
+            owner.map(to_uuid)
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        ChannelId::new(id)
+    }
+
+    async fn add_route(
+        &self,
+        alert_type: &str,
+        scope: (&str, Option<Ulid>),
+        channel: ChannelId,
+        digest_s: Option<i32>,
+    ) {
+        sqlx::query!(
+            "INSERT INTO alert_routes
+               (id, alert_type, scope_type, scope_id, min_level, channel_id, digest_interval_s)
+             VALUES (gen_random_uuid(), $1, $2, $3, 'low', $4, $5)",
+            alert_type,
+            scope.0,
+            scope.1.map(to_uuid),
+            to_uuid(channel.ulid()),
+            digest_s
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn state_count(&self, alert_type: &str, key: &str) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count AS "count!" FROM alert_state WHERE alert_type = $1 AND dedup_key = $2"#,
+            alert_type,
+            key
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn deliveries(&self, channel: ChannelId) -> Vec<String> {
+        sqlx::query_scalar!(
+            "SELECT result FROM alert_deliveries WHERE channel_id = $1 ORDER BY attempted_at, id",
+            to_uuid(channel.ulid())
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    fn alert(&self, kind: EventKind, org: Option<OrgId>, metadata: Value) -> IntegrationEvent {
+        IntegrationEvent {
+            schema_version: 1,
+            seq: 1,
+            event_id: EventId::new(Ulid::new()),
+            kind,
+            org,
+            team: None,
+            key: None,
+            body: EventBody::Other(metadata),
+            content: None,
+        }
+    }
+
+    fn budget(&self, key: &str) -> IntegrationEvent {
+        self.alert(
+            EventKind::Alert,
+            Some(self.org()),
+            json!({ "alert_type": "budget_alerts", "dedup_key": key }),
+        )
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn burst_of_identical_alerts_yields_one_delivery_with_count() {
+    bounded(async {
+        let w = World::open("alert_burst").await;
+        let channel = w.add_channel(None).await;
+        w.add_route("*", ("global", None), channel, None).await;
+        let batch: Vec<IntegrationEvent> = (0..1000).map(|_| w.budget("burst")).collect();
+        w.router.handle(&batch).await.unwrap();
+        assert_eq!(w.state_count("budget_alerts", "burst").await, 1000);
+        assert_eq!(w.channel.to(channel).len(), 1);
+        assert_eq!(w.deliveries(channel).await, [DELIVERED]);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn silence_suppresses_delivery_but_keeps_state() {
+    bounded(async {
+        let w = World::open("alert_silence").await;
+        let channel = w.add_channel(None).await;
+        w.add_route("*", ("global", None), channel, None).await;
+        sqlx::query!(
+            "INSERT INTO alert_silences (id, matcher, starts_at, ends_at, created_by)
+             VALUES (gen_random_uuid(), $1, now() - interval '1 hour', now() + interval '1 hour', 'tests')",
+            json!({ "alert_type": "budget_alerts" })
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        w.router.handle(&[w.budget("quiet")]).await.unwrap();
+        assert_eq!(w.state_count("budget_alerts", "quiet").await, 1);
+        assert!(w.channel.sent().is_empty());
+        assert!(w.deliveries(channel).await.is_empty());
+
+        let other = w.alert(
+            EventKind::Alert,
+            Some(w.org()),
+            json!({ "alert_type": "db_exceptions", "dedup_key": "loud" }),
+        );
+        w.router.handle(&[other]).await.unwrap();
+        assert_eq!(w.channel.to(channel).len(), 1, "a silence covers only its type");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn digest_window_emits_one_summary_with_first_message_and_span() {
+    bounded(async {
+        let w = World::open("alert_digest").await;
+        let channel = w.add_channel(None).await;
+        w.add_route("*", ("global", None), channel, Some(60)).await;
+        for key in ["a", "b", "c"] {
+            w.router.handle(&[w.budget(key)]).await.unwrap();
+            w.clock.advance(5);
+        }
+        assert!(
+            w.channel.sent().is_empty(),
+            "inside the interval nothing is sent"
+        );
+        w.clock.advance(60);
+        w.router.flush(w.clock.now()).await.unwrap();
+        let sent = w.channel.to(channel);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].count, 3);
+        assert!(sent[0].body.contains("budget_alerts"), "{}", sent[0].body);
+        assert!(sent[0].body.contains("count: 3"), "{}", sent[0].body);
+        assert!(sent[0].body.contains("first:") && sent[0].body.contains("last:"));
+        w.router.flush(w.clock.now()).await.unwrap();
+        assert_eq!(w.channel.to(channel).len(), 1, "a summary is sent once");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn open_channel_breaker_reroutes_and_raises_channel_down() {
+    bounded(async {
+        let w = World::open("alert_breaker").await;
+        let broken = w.add_channel(None).await;
+        let healthy = w.add_channel(None).await;
+        w.add_route("*", ("global", None), broken, None).await;
+        w.add_route("*", ("global", None), healthy, None).await;
+        w.channel.fail(broken);
+        for n in 0..11 {
+            w.router
+                .handle(&[w.budget(&format!("k{n}"))])
+                .await
+                .unwrap();
+            w.clock.advance(1);
+        }
+        assert_eq!(
+            w.channel.to(healthy).len(),
+            11,
+            "the healthy channel gets every alert, the broken one never blocks it"
+        );
+        let broken_results = w.deliveries(broken).await;
+        assert_eq!(broken_results.iter().filter(|r| *r == "failed").count(), 10);
+        assert_eq!(
+            broken_results.last().map(String::as_str),
+            Some(CIRCUIT_OPEN)
+        );
+        let down = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM event_outbox
+                WHERE kind = 'ops' AND metadata->>'alert_type' = 'ops_alert_channel_down'"#
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert_eq!(down, 1, "one alert each time a breaker opens");
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn dedup_survives_the_sequencer_pass_for_budget_hour_and_day_windows() {
+    bounded(async {
+        let w = World::open("alert_windows").await;
+        let channel = w.add_channel(None).await;
+        w.add_route("*", ("global", None), channel, None).await;
+        let typed = |alert_type: &str, key: &str| {
+            w.alert(
+                EventKind::Alert,
+                Some(w.org()),
+                json!({ "alert_type": alert_type, "dedup_key": key }),
+            )
+        };
+        let hour = |key| typed("failed_tracking_spend", key);
+        let day = |key| typed("license_expiring", key);
+        let budget = |key| typed("budget_alerts", key);
+
+        for router in [&w.router, &w.restarted_router()] {
+            router
+                .handle(&[hour("h"), day("d"), budget("b")])
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            w.channel.to(channel).len(),
+            3,
+            "a restart does not alert twice"
+        );
+
+        w.clock.advance(3601);
+        w.router
+            .handle(&[hour("h"), day("d"), budget("b")])
+            .await
+            .unwrap();
+        assert_eq!(
+            w.channel.to(channel).len(),
+            4,
+            "the hourly key alerts again after its hour, the daily and the budget key do not"
+        );
+        w.clock.advance(86_400);
+        w.router
+            .handle(&[hour("h"), day("d"), budget("b")])
+            .await
+            .unwrap();
+        assert_eq!(
+            w.channel.to(channel).len(),
+            6,
+            "the daily key alerts again after its day, the budget period key stays quiet"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn org_scoped_route_receives_only_its_org_alerts() {
+    bounded(async {
+        let w = World::open("alert_org_scope").await;
+        let other = TenantFixture::insert_org_team_key(&w.pool).await.unwrap();
+        let channel = w.add_channel(Some(w.ids.org)).await;
+        w.add_route("*", ("org", Some(w.ids.org)), channel, None)
+            .await;
+        let foreign = w.alert(
+            EventKind::Alert,
+            Some(OrgId::new(other.org)),
+            json!({ "alert_type": "budget_alerts", "dedup_key": "foreign" }),
+        );
+        let platform = w.alert(
+            EventKind::Alert,
+            None,
+            json!({ "alert_type": "db_exceptions", "dedup_key": "platform" }),
+        );
+        w.router
+            .handle(&[foreign, platform, w.budget("own")])
+            .await
+            .unwrap();
+        let sent = w.channel.to(channel);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].dedup_key, "own");
+        w.close().await;
+    })
+    .await;
+}
+
+#[test]
+fn org_admin_cannot_route_platform_alerts() {
+    let org = OrgId::new(Ulid::new());
+    let route = |pattern, scope| AlertRoute {
+        pattern,
+        scope,
+        min_level: Level::Low,
+        channel: ChannelId::new(Ulid::new()),
+        filter: None,
+        enabled: true,
+        digest_interval: None,
+    };
+    let admin = RouteActor::OrgAdmin(org);
+    let own = RouteScope::Org(org);
+    assert_eq!(
+        may_route(
+            admin,
+            &route(AlertPattern::Type(AlertType::DbExceptions), own)
+        ),
+        Err(RouteForbidden::PlatformAlert(AlertType::DbExceptions))
+    );
+    assert_eq!(
+        may_route(admin, &route(AlertPattern::Any, own)),
+        Err(RouteForbidden::WildcardNotAllowed)
+    );
+    assert_eq!(
+        may_route(
+            admin,
+            &route(
+                AlertPattern::Type(AlertType::BudgetAlerts),
+                RouteScope::Global
+            )
+        ),
+        Err(RouteForbidden::ForeignScope)
+    );
+    assert_eq!(
+        may_route(
+            admin,
+            &route(AlertPattern::Type(AlertType::BudgetAlerts), own)
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        may_route(
+            RouteActor::PlatformAdmin,
+            &route(
+                AlertPattern::Type(AlertType::DbExceptions),
+                RouteScope::Global
+            )
+        ),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn two_routes_to_one_channel_deliver_once() {
+    bounded(async {
+        let w = World::open("alert_two_routes").await;
+        let channel = w.add_channel(None).await;
+        w.add_route("*", ("global", None), channel, None).await;
+        w.add_route("budget_alerts", ("org", Some(w.ids.org)), channel, None)
+            .await;
+        w.router.handle(&[w.budget("once")]).await.unwrap();
+        assert_eq!(w.channel.to(channel).len(), 1);
+        assert_eq!(w.deliveries(channel).await, [DELIVERED]);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn alert_payload_references_request_id_only() {
+    bounded(async {
+        let w = World::open("alert_payload").await;
+        let channel = w.add_channel(None).await;
+        w.add_route("*", ("global", None), channel, None).await;
+        let event = w.alert(
+            EventKind::Alert,
+            Some(w.org()),
+            json!({
+                "alert_type": "llm_exceptions",
+                "dedup_key": "payload",
+                "request_id": "req-123",
+                "prompt": "my secret prompt",
+                "response": "my secret answer",
+                "api_key": "sk-live-abc"
+            }),
+        );
+        w.router.handle(&[event]).await.unwrap();
+        let msg = &w.channel.to(channel)[0];
+        let text = format!("{} {}", msg.title, msg.body);
+        assert!(text.contains("req-123"), "{text}");
+        for leaked in ["secret prompt", "secret answer", "sk-live"] {
+            assert!(
+                !text.contains(leaked),
+                "{leaked} reached the channel: {text}"
+            );
+        }
+        w.close().await;
+    })
+    .await;
+}
