@@ -190,8 +190,10 @@ struct Case {
     key_prefix: &'static str,
     query: &'static str,
     count: &'static str,
+    cap: u32,
     answer: Value,
     results_len: usize,
+    expensive: Vec<Value>,
 }
 
 fn cases() -> Vec<Case> {
@@ -204,8 +206,14 @@ fn cases() -> Vec<Case> {
             key_prefix: "Bearer ",
             query: "query",
             count: "max_results",
+            cap: 20,
             answer: json!({"request_id": "r1", "results": [row(), row()]}),
             results_len: 2,
+            expensive: vec![
+                json!({"search_depth": "advanced"}),
+                json!({"include_raw_content": true}),
+                json!({"include_answer": true}),
+            ],
         },
         Case {
             id: "exa_ai",
@@ -214,8 +222,10 @@ fn cases() -> Vec<Case> {
             key_prefix: "Bearer ",
             query: "query",
             count: "numResults",
+            cap: 10,
             answer: json!({"requestId": "r1", "results": [row()]}),
             results_len: 1,
+            expensive: vec![json!({"type": "deep"}), json!({"contents": {"text": true}})],
         },
         Case {
             id: "firecrawl",
@@ -224,8 +234,14 @@ fn cases() -> Vec<Case> {
             key_prefix: "Bearer ",
             query: "query",
             count: "limit",
+            cap: 10,
             answer: json!({"success": true, "id": "r1", "data": {"web": [row()]}, "creditsUsed": 2}),
             results_len: 1,
+            expensive: vec![
+                json!({"sources": ["images", "news"]}),
+                json!({"scrapeOptions": {"formats": ["markdown"]}}),
+                json!({"categories": ["github"]}),
+            ],
         },
         Case {
             id: "linkup",
@@ -234,18 +250,13 @@ fn cases() -> Vec<Case> {
             key_prefix: "Bearer ",
             query: "q",
             count: "maxResults",
+            cap: 10,
             answer: json!({"results": [row()]}),
             results_len: 1,
-        },
-        Case {
-            id: "parallel_ai",
-            path: "/v1/search",
-            header: "x-api-key",
-            key_prefix: "",
-            query: "search_queries",
-            count: "advanced_settings",
-            answer: json!({"search_id": "s1", "results": [row()], "usage": [{"name": "sku_search", "count": 1}]}),
-            results_len: 1,
+            expensive: vec![
+                json!({"depth": "deep"}),
+                json!({"outputType": "sourcedAnswer"}),
+            ],
         },
         Case {
             id: "you_com",
@@ -254,8 +265,10 @@ fn cases() -> Vec<Case> {
             key_prefix: "",
             query: "query",
             count: "count",
+            cap: 10,
             answer: json!({"results": {"web": [row()]}, "metadata": {"search_uuid": "u1"}}),
             results_len: 1,
+            expensive: vec![json!({"extraction": {"extraction_mode": "full_page"}})],
         },
         Case {
             id: "fastcrw",
@@ -264,8 +277,10 @@ fn cases() -> Vec<Case> {
             key_prefix: "Bearer ",
             query: "query",
             count: "limit",
+            cap: 5,
             answer: json!({"success": true, "data": [row(), row(), row()]}),
             results_len: 3,
+            expensive: vec![json!({"sources": ["news", "images"]})],
         },
     ]
 }
@@ -290,23 +305,15 @@ async fn rig_for(id: &str) -> Rig {
     }
 }
 
-fn count_of(body: &Value, field: &str) -> Value {
-    match field {
-        "advanced_settings" => body["advanced_settings"]["max_results"].clone(),
-        other => body[other].clone(),
-    }
-}
-
 #[tokio::test]
 async fn the_post_search_providers_send_the_query_and_count_under_their_documented_names() {
     for case in cases() {
         let rig = rig_for(case.id).await;
         rig.server.queue(Reply::json(200, &case.answer));
-        let mut request = json!({"query": "rust", "max_results": 4});
-        if case.id == "linkup" {
-            request["depth"] = json!("standard");
-        }
-        let (response, usage) = rig.search(request).await.unwrap();
+        let (response, usage) = rig
+            .search(json!({"query": "rust", "max_results": 4}))
+            .await
+            .unwrap();
         assert_eq!(queries(&usage), Some(Decimal::ONE), "{}", case.id);
         let sent = &rig.server.requests()[0];
         assert_eq!(sent.method, "POST", "{}", case.id);
@@ -318,13 +325,8 @@ async fn the_post_search_providers_send_the_query_and_count_under_their_document
             case.id
         );
         let body = sent.json();
-        let expected_query = if case.id == "parallel_ai" {
-            json!(["rust"])
-        } else {
-            json!("rust")
-        };
-        assert_eq!(body[case.query], expected_query, "{}", case.id);
-        assert_eq!(count_of(&body, case.count), json!(4), "{}", case.id);
+        assert_eq!(body[case.query], json!("rust"), "{}", case.id);
+        assert_eq!(body[case.count], json!(4), "{}", case.id);
         let results = serde_json::from_str::<Value>(response.results.get()).unwrap();
         let length = match &results {
             Value::Array(items) => items.len(),
@@ -347,14 +349,10 @@ async fn the_post_search_providers_refuse_a_field_their_table_does_not_name() {
             json!({"query": "q", "search_domain_filter": ["a.test"]}),
             json!({"query": "q", "max_tokens": 5}),
             json!({"query": "q", "not_a_field": 1}),
-            json!({"query": "q", "scrapeOptions": {"formats": ["markdown"]}}),
+            json!({"query": ["a", "b"]}),
         ] {
             let rig = rig_for(case.id).await;
-            let mut request = extra.clone();
-            if case.id == "linkup" {
-                request["depth"] = json!("standard");
-            }
-            let error = rig.search(request).await.unwrap_err();
+            let error = rig.search(extra.clone()).await.unwrap_err();
             assert_eq!(
                 (error.class, error.sent),
                 (UpstreamErrorClass::BadRequest, false),
@@ -367,47 +365,62 @@ async fn the_post_search_providers_refuse_a_field_their_table_does_not_name() {
 }
 
 #[tokio::test]
-async fn several_queries_are_refused_where_the_vendor_takes_one_and_sent_where_it_takes_a_list() {
+async fn a_request_for_a_dearer_tier_or_more_results_than_the_flat_price_covers_is_refused() {
     for case in cases() {
-        let rig = rig_for(case.id).await;
-        rig.server.queue(Reply::json(200, &case.answer));
-        let mut request = json!({"query": ["a", "b"]});
-        if case.id == "linkup" {
-            request["depth"] = json!("standard");
-        }
-        let result = rig.search(request).await;
-        if case.id == "parallel_ai" {
-            result.unwrap();
+        for extra in &case.expensive {
+            let rig = rig_for(case.id).await;
+            let mut request = json!({"query": "q"});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let error = rig.search(request).await.unwrap_err();
             assert_eq!(
-                rig.server.requests()[0].json()["search_queries"],
-                json!(["a", "b"])
-            );
-        } else {
-            assert_eq!(
-                result.unwrap_err().class,
-                UpstreamErrorClass::BadRequest,
-                "{}",
+                (error.class, error.sent),
+                (UpstreamErrorClass::BadRequest, false),
+                "{} {extra}",
                 case.id
             );
-            assert!(rig.server.requests().is_empty(), "{}", case.id);
+            assert!(rig.server.requests().is_empty(), "{} {extra}", case.id);
         }
+        let rig = rig_for(case.id).await;
+        let error = rig
+            .search(json!({"query": "q", "max_results": case.cap + 1}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.class, UpstreamErrorClass::BadRequest, "{}", case.id);
+        assert!(rig.server.requests().is_empty(), "{}", case.id);
+        rig.server.queue(Reply::json(200, &case.answer));
+        rig.search(json!({"query": "q", "max_results": case.cap}))
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.server.requests()[0].json()[case.count],
+            json!(case.cap),
+            "{}",
+            case.id
+        );
     }
 }
 
 #[tokio::test]
-async fn linkup_needs_a_depth_and_always_asks_for_search_results() {
+async fn the_cheapest_tier_is_pinned_on_the_wire() {
+    for (id, field, value) in [
+        ("tavily", "search_depth", "basic"),
+        ("linkup", "depth", "standard"),
+    ] {
+        let rig = rig_for(id).await;
+        rig.server
+            .queue(Reply::json(200, &json!({"results": [], "request_id": "r"})));
+        rig.search(json!({"query": "q"})).await.unwrap();
+        assert_eq!(rig.server.requests()[0].json()[field], json!(value), "{id}");
+    }
     let rig = rig_for("linkup").await;
-    let error = rig.search(json!({"query": "q"})).await.unwrap_err();
-    assert_eq!(error.class, UpstreamErrorClass::BadRequest);
-    assert!(rig.server.requests().is_empty());
     rig.server.queue(Reply::json(200, &json!({"results": []})));
-    rig.search(json!({"query": "q", "depth": "deep"}))
-        .await
-        .unwrap();
-    let body = rig.server.requests()[0].json();
+    rig.search(json!({"query": "q"})).await.unwrap();
     assert_eq!(
-        (&body["outputType"], &body["depth"]),
-        (&json!("searchResults"), &json!("deep"))
+        rig.server.requests()[0].json()["outputType"],
+        json!("searchResults")
     );
 }
 
@@ -417,11 +430,7 @@ async fn a_search_answer_without_the_results_is_a_failure_after_the_send() {
         let rig = rig_for(case.id).await;
         rig.server
             .queue(Reply::json(200, &json!({"unexpected": true})));
-        let mut request = json!({"query": "q"});
-        if case.id == "linkup" {
-            request["depth"] = json!("standard");
-        }
-        let error = rig.search(request).await.unwrap_err();
+        let error = rig.search(json!({"query": "q"})).await.unwrap_err();
         assert_eq!(
             (error.class, error.sent),
             (UpstreamErrorClass::Server, true),

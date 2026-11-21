@@ -136,13 +136,15 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("volcengine", include_str!("../specs/volcengine.toml")),
     ("bytez", include_str!("../specs/bytez.toml")),
     ("snowflake", include_str!("../specs/snowflake.toml")),
-    ("bedrock_mantle", include_str!("../specs/bedrock_mantle.toml")),
+    (
+        "bedrock_mantle",
+        include_str!("../specs/bedrock_mantle.toml"),
+    ),
     ("jina_ai", include_str!("../specs/jina_ai.toml")),
     ("tavily", include_str!("../specs/tavily.toml")),
     ("exa_ai", include_str!("../specs/exa_ai.toml")),
     ("firecrawl", include_str!("../specs/firecrawl.toml")),
     ("linkup", include_str!("../specs/linkup.toml")),
-    ("parallel_ai", include_str!("../specs/parallel_ai.toml")),
     ("you_com", include_str!("../specs/you_com.toml")),
     ("fastcrw", include_str!("../specs/fastcrw.toml")),
     (

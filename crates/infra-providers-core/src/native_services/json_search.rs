@@ -1,8 +1,11 @@
 //! The search services whose upstream takes one JSON object over POST and answers one JSON object
 //! (design §7.4.2, §8.23.9). A provider is a `JsonSearch` table: the field its query goes under,
-//! where the result count goes, which other fields a client may pass, the fields it is fixed to and
-//! where the results are in the answer. Anything the table does not name is refused before it is
-//! sent, so a field the vendor's page does not show never reaches the vendor.
+//! where the result count goes and the most it may be, which other fields a client may pass, the
+//! fields it is fixed to and where the results are in the answer. Anything the table does not name
+//! is refused before it is sent, so a field the vendor's page does not show never reaches the
+//! vendor. A search is billed as one flat query unit, so no field that moves the vendor's own price
+//! (a deeper search, raw page content, more sources, a larger count) is passed: the cheapest tier is
+//! fixed and the count is capped.
 
 use bytes::Bytes;
 use litellm_domain::router::UpstreamErrorClass;
@@ -14,24 +17,18 @@ use crate::exchange::{malformed, refused};
 use crate::services::ServiceImpl;
 use crate::spec::SpecService;
 
-/// How the query of a request is sent.
-#[derive(Clone, Copy)]
-pub(super) enum QueryField {
-    /// One string; several queries are refused.
-    One(&'static str),
-    /// A list of strings; one query is a list of one.
-    Many(&'static str),
-}
-
 pub(super) struct JsonSearch {
-    pub query: QueryField,
-    /// The field the result count goes under, a dot names a nested object.
-    pub max_results: Option<&'static str>,
+    /// The field the one query goes under, several queries are refused.
+    pub query: &'static str,
+    /// The field the result count goes under.
+    pub max_results: &'static str,
+    /// The most results a call may ask for: the flat per-query price covers no more, so a larger
+    /// count is refused, not clamped.
+    pub max_results_cap: u32,
     /// The fields a client may pass besides the query and the count.
     pub extras: &'static [&'static str],
-    /// Extras the vendor requires and has no default for: a request without one is refused.
-    pub required: &'static [&'static str],
-    /// Fields the service always sends, with a string value.
+    /// Fields the service always sends, with a string value. They pin a tier or depth the vendor
+    /// prices higher at its other values.
     pub fixed: &'static [(&'static str, &'static str)],
     /// JSON pointer of the results in the answer.
     pub results: &'static str,
@@ -42,39 +39,11 @@ fn unsupported() -> UpstreamError {
     refused(UpstreamErrorClass::BadRequest)
 }
 
-fn put(wire: &mut Map<String, Value>, path: &str, value: Value) {
-    match path.split_once('.') {
-        None => {
-            wire.insert(path.to_owned(), value);
-        }
-        Some((head, rest)) => {
-            let inner = wire
-                .entry(head.to_owned())
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Value::Object(map) = inner {
-                put(map, rest, value);
-            }
-        }
-    }
-}
-
 impl JsonSearch {
-    fn query_value(&self, query: search::Query) -> Result<(&'static str, Value), UpstreamError> {
-        match (self.query, query) {
-            (QueryField::One(field), search::Query::One(query)) => {
-                Ok((field, Value::String(query)))
-            }
-            (QueryField::Many(field), search::Query::One(query)) => Ok((field, json!([query]))),
-            (QueryField::Many(field), search::Query::Many(queries)) => Ok((field, json!(queries))),
-            (QueryField::One(_), search::Query::Many(_)) => Err(unsupported()),
-        }
-    }
-
     fn extras_ok(&self, extra: &Extra) -> bool {
         extra
             .keys()
             .all(|name| self.extras.contains(&name.as_str()))
-            && self.required.iter().all(|name| extra.contains_key(*name))
     }
 }
 
@@ -91,22 +60,26 @@ impl ServiceImpl for JsonSearch {
             || request.country.is_some()
             || request.search_domain_filter.is_some()
             || request.search_recency_filter.is_some()
+            || request
+                .max_results
+                .is_some_and(|count| count > self.max_results_cap)
             || !self.extras_ok(&request.extra);
         if unsupported_field {
             return Err(unsupported());
         }
-        let (field, query) = self.query_value(request.query)?;
+        let search::Query::One(query) = request.query else {
+            return Err(unsupported());
+        };
         let mut wire = Map::new();
-        wire.insert(field.to_owned(), query);
+        wire.insert(self.query.to_owned(), Value::String(query));
         if let Some(count) = request.max_results {
-            let path = self.max_results.ok_or_else(unsupported)?;
-            put(&mut wire, path, json!(count));
+            wire.insert(self.max_results.to_owned(), json!(count));
         }
         for (name, value) in request.extra.iter() {
-            put(&mut wire, name, value.clone());
+            wire.insert(name.clone(), value.clone());
         }
         for (name, value) in self.fixed {
-            put(&mut wire, name, Value::String((*value).to_owned()));
+            wire.insert((*name).to_owned(), Value::String((*value).to_owned()));
         }
         Ok(Value::Object(wire))
     }
