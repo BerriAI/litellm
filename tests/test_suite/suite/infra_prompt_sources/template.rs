@@ -135,16 +135,15 @@ fn is_bounded_failure(result: &Result<String, TemplateError>) -> bool {
 
 fn within_seconds(
     limit: u64,
-    work: impl FnOnce() -> Result<String, TemplateError>,
+    work: impl FnOnce() -> Result<String, TemplateError> + Send + 'static,
 ) -> Result<String, TemplateError> {
-    let started = std::time::Instant::now();
-    let result = work();
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(limit),
-        "took {:?}",
-        started.elapsed()
-    );
-    result
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        sender.send(work()).ok();
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(limit))
+        .unwrap_or_else(|_| panic!("did not finish within {limit} s"))
 }
 
 #[test]
@@ -153,39 +152,54 @@ fn doubling_a_string_stops_before_it_allocates() {
         "{{% set a = \"xxxxxxxx\" %}}{}{{{{ a | length }}}}",
         repeated("{% set a = a + a %}", 28)
     );
-    assert!(is_bounded_failure(&within_seconds(5, || render(
+    assert!(is_bounded_failure(&within_seconds(5, move || render(
         &plus,
         json!({})
     ))));
 }
 
 #[test]
-fn doubling_through_captured_blocks_and_macros_stops() {
-    let blocks = format!(
-        "{{% set a %}}xxxxxxxx{{% endset %}}{}{{{{ a | length }}}}",
-        repeated("{% set a %}{{ a }}{{ a }}{% endset %}", 28)
+fn captured_output_and_macros_are_refused_at_compile() {
+    let deep = format!(
+        "{{% set a = [1] %}}{}",
+        repeated("{% set a = [a, a] %}", 24)
     );
-    assert!(is_bounded_failure(&within_seconds(5, || render(
-        &blocks,
-        json!({})
-    ))));
-    let recursion = "{% macro f(n) %}{% if n > 0 %}{{ f(n - 1) }}{{ f(n - 1) }}{% else %}xxxxxxxx{% endif %}{% endmacro %}{{ f(40) | length }}";
-    assert!(is_bounded_failure(&within_seconds(5, || render(
-        recursion,
-        json!({})
-    ))));
-    let repeat = "{{ \"xxxxxxxx\" * 100000000 }}";
-    assert!(within_seconds(5, || render(repeat, json!({}))).is_err());
+    let engine = MiniJinjaEngine::default();
+    for src in [
+        format!("{deep}{{% set x %}}{{{{ a }}}}{{% endset %}}{{{{ x | length }}}}"),
+        format!("{deep}{{% set x | upper %}}{{{{ a }}}}{{% endset %}}"),
+        format!("{deep}{{% filter upper %}}{{{{ a }}}}{{% endfilter %}}"),
+        format!("{deep}{{% macro m() %}}{{{{ a }}}}{{% endmacro %}}{{{{ m() | length }}}}"),
+        "{% macro f(n) %}{{ f(n) }}{% endmacro %}{{ f(1) }}".to_owned(),
+        "{% macro m() %}{{ caller() }}{% endmacro %}{% call m() %}x{% endcall %}".to_owned(),
+    ] {
+        let started = std::time::Instant::now();
+        let result = engine.compile(&src).err();
+        assert!(
+            matches!(result, Some(TemplateError::Syntax { .. })),
+            "{src}: {result:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
 }
 
 #[test]
-fn a_tilde_anywhere_in_the_template_is_refused_with_its_line() {
+fn repeating_a_string_beyond_the_limit_stops() {
+    let repeat = "{{ \"xxxxxxxx\" * 100000000 }}".to_owned();
+    assert!(within_seconds(5, move || render(&repeat, json!({}))).is_err());
+}
+
+#[test]
+fn the_concatenation_operator_is_refused_with_its_line_and_a_tilde_in_text_is_fine() {
     let engine = MiniJinjaEngine::default();
     for src in [
         "{{ a ~ a }}",
-        "first line\nsecond ~ line",
+        "first line\n{{ x ~ y }}",
         "{% set a = \"x\" ~ b %}",
-        "plain text with a ~ in it",
+        "{% if (1 ~ 2) %}x{% endif %}",
+        "{% for i in [1 ~ 2] %}{% endfor %}",
+        "{% macro m() %}{{ a ~ b }}{% endmacro %}",
+        "{% set x %}{{ a ~ b }}{% endset %}",
     ] {
         assert!(
             matches!(engine.compile(src), Err(TemplateError::Syntax { .. })),
@@ -193,8 +207,54 @@ fn a_tilde_anywhere_in_the_template_is_refused_with_its_line() {
         );
     }
     assert_eq!(
-        engine.compile("ok\nnot ok ~").err(),
+        engine.compile("ok\n{{ a ~ b }}").err(),
         Some(TemplateError::Syntax { line: Some(2) })
+    );
+    assert_eq!(
+        render("about ~5 minutes {{ \"~\" }} {{ '~' | length }}", json!({})),
+        Ok("about ~5 minutes ~ 1".to_owned())
+    );
+}
+
+fn deep_pair(depth: usize) -> String {
+    format!(
+        "{{% set a = [1] %}}{{% set b = [1] %}}{}",
+        repeated("{% set a = [a, a] %}{% set b = [b, b] %}", depth)
+    )
+}
+
+#[test]
+fn comparing_two_values_that_are_not_literals_is_refused_before_it_can_run() {
+    let deep = deep_pair(24);
+    for tail in [
+        "{{ a == b }}",
+        "{{ a != b }}",
+        "{{ a < b }}",
+        "{{ a >= b }}",
+        "{{ a in [b] }}",
+        "{{ [a] == [b] }}",
+        "{{ 1 < a < b }}",
+        "{% if a == b %}x{% endif %}",
+        "{{ 'y' if a == b else 'n' }}",
+        "{% for x in [1] %}{{ x == a }}{% endfor %}",
+        "{{ a == b and true }}",
+    ] {
+        let src = format!("{deep}{tail}");
+        let result = within_seconds(2, move || render(&src, json!({})));
+        assert!(
+            matches!(result, Err(TemplateError::Syntax { .. })),
+            "{tail}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn comparing_with_a_literal_stays_allowed() {
+    let src = "{% if role == 'admin' %}A{% endif %}{% if role != 'x' %}B{% endif %}{{ 'user' in roles }} {{ role in ['admin', 'user'] }} {{ n > 3 }} {{ n < 10 and n >= 1 }} {{ 1 < n < 10 }} {{ 'a' not in roles }}";
+    let vars = json!({"role": "admin", "roles": ["user", "x"], "n": 5});
+    assert_eq!(
+        render(src, vars),
+        Ok("ABTrue True True True True True".to_owned())
     );
 }
 
@@ -215,8 +275,11 @@ fn a_value_that_shares_itself_is_never_expanded_into_text() {
         "{{ a | safe }}",
         "{{ a | indent(2) }}",
         "{{ a | list | length }}",
+        "{{ [a, a, a] }}",
+        "{{ {'k': a} }}",
     ] {
-        let result = within_seconds(5, || render(&format!("{nested}{tail}"), json!({})));
+        let src = format!("{nested}{tail}");
+        let result = within_seconds(5, move || render(&src, json!({})));
         assert!(result.is_err(), "{tail}: {result:?}");
     }
     assert_eq!(

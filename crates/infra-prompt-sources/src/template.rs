@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use litellm_ports::platform::{TemplateEngine, TemplateError};
+use minijinja::machinery::ast::{BinOpKind, CallArg, Expr, Stmt};
 use minijinja::value::{Value, ValueKind};
 use minijinja::{Environment, Error, ErrorKind, UndefinedBehavior};
 
 const TEMPLATE_NAME: &str = "prompt";
-const FORBIDDEN_OPERATOR: char = '~';
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineLimits {
@@ -246,20 +246,169 @@ fn error(error: &Error) -> TemplateError {
     }
 }
 
-fn forbidden_operator_line(src: &str) -> Option<usize> {
-    src.lines()
-        .position(|line| line.contains(FORBIDDEN_OPERATOR))
-        .map(|index| index + 1)
+type Verdict = Result<(), u16>;
+
+fn all<T>(items: &[T], check: impl Fn(&T) -> Verdict) -> Verdict {
+    items.iter().try_for_each(check)
+}
+
+fn maybe(expr: &Option<Expr<'_>>) -> Verdict {
+    expr.as_ref().map_or(Ok(()), check_expr)
+}
+
+fn args(args: &[CallArg<'_>]) -> Verdict {
+    all(args, |arg| match arg {
+        CallArg::Pos(expr)
+        | CallArg::Kwarg(_, expr)
+        | CallArg::PosSplat(expr)
+        | CallArg::KwargSplat(expr) => check_expr(expr),
+    })
+}
+
+fn call(call: &minijinja::machinery::ast::Call<'_>) -> Verdict {
+    check_expr(&call.expr)?;
+    args(&call.args)
+}
+
+fn comparable(left: &Expr<'_>, right: &Expr<'_>) -> Verdict {
+    if left.as_const().is_some() || right.as_const().is_some() {
+        return Ok(());
+    }
+    Err(left.span().start_line)
+}
+
+fn check_stmt(stmt: &Stmt<'_>) -> Verdict {
+    match stmt {
+        Stmt::Template(node) => all(&node.children, check_stmt),
+        Stmt::EmitExpr(node) => check_expr(&node.expr),
+        Stmt::EmitRaw(_) => Ok(()),
+        Stmt::ForLoop(node) => {
+            check_expr(&node.target)?;
+            check_expr(&node.iter)?;
+            maybe(&node.filter_expr)?;
+            all(&node.body, check_stmt)?;
+            all(&node.else_body, check_stmt)
+        }
+        Stmt::IfCond(node) => {
+            check_expr(&node.expr)?;
+            all(&node.true_body, check_stmt)?;
+            all(&node.false_body, check_stmt)
+        }
+        Stmt::WithBlock(node) => {
+            all(&node.assignments, |(target, value)| {
+                check_expr(target)?;
+                check_expr(value)
+            })?;
+            all(&node.body, check_stmt)
+        }
+        Stmt::Set(node) => {
+            check_expr(&node.target)?;
+            check_expr(&node.expr)
+        }
+        Stmt::SetBlock(node) => Err(node.span().start_line),
+        Stmt::FilterBlock(node) => Err(node.span().start_line),
+        Stmt::Macro(node) => Err(node.span().start_line),
+        Stmt::CallBlock(node) => Err(node.span().start_line),
+        Stmt::AutoEscape(node) => {
+            check_expr(&node.enabled)?;
+            all(&node.body, check_stmt)
+        }
+        Stmt::Do(node) => call(&node.call),
+    }
+}
+
+fn check_expr(expr: &Expr<'_>) -> Verdict {
+    match expr {
+        Expr::Var(_) | Expr::Const(_) => Ok(()),
+        Expr::Slice(node) => {
+            check_expr(&node.expr)?;
+            maybe(&node.start)?;
+            maybe(&node.stop)?;
+            maybe(&node.step)
+        }
+        Expr::UnaryOp(node) => check_expr(&node.expr),
+        Expr::BinOp(node) => {
+            match node.op {
+                BinOpKind::Concat => return Err(expr.span().start_line),
+                BinOpKind::Eq
+                | BinOpKind::Ne
+                | BinOpKind::Lt
+                | BinOpKind::Lte
+                | BinOpKind::Gt
+                | BinOpKind::Gte
+                | BinOpKind::In => comparable(&node.left, &node.right)?,
+                BinOpKind::ScAnd
+                | BinOpKind::ScOr
+                | BinOpKind::Add
+                | BinOpKind::Sub
+                | BinOpKind::Mul
+                | BinOpKind::Div
+                | BinOpKind::FloorDiv
+                | BinOpKind::Rem
+                | BinOpKind::Pow => {}
+            }
+            check_expr(&node.left)?;
+            check_expr(&node.right)
+        }
+        Expr::Compare(node) => {
+            let mut left = &node.expr;
+            check_expr(left)?;
+            for op in &node.ops {
+                comparable(left, &op.expr)?;
+                check_expr(&op.expr)?;
+                left = &op.expr;
+            }
+            Ok(())
+        }
+        Expr::IfExpr(node) => {
+            check_expr(&node.test_expr)?;
+            check_expr(&node.true_expr)?;
+            maybe(&node.false_expr)
+        }
+        Expr::Filter(node) => {
+            maybe(&node.expr)?;
+            args(&node.args)
+        }
+        Expr::Test(node) => {
+            check_expr(&node.expr)?;
+            args(&node.args)
+        }
+        Expr::GetAttr(node) => check_expr(&node.expr),
+        Expr::GetItem(node) => {
+            check_expr(&node.expr)?;
+            check_expr(&node.subscript_expr)
+        }
+        Expr::Call(node) => call(node),
+        Expr::List(node) => all(&node.items, check_expr),
+        Expr::Tuple(node) => all(&node.items, check_expr),
+        Expr::Map(node) => {
+            all(&node.keys, check_expr)?;
+            all(&node.values, check_expr)
+        }
+    }
+}
+
+/// Refuses what no template needs and what fuel does not bound: captured output (`{% set %}`
+/// blocks, `{% filter %}`, macros and `{% call %}`: the text of a container that shares its parts
+/// with itself is built in full before fuel is charged), the `~` operator (it turns
+/// containers into text) and a comparison, `in` included, of two values neither of which is a
+/// literal (equality, ordering and hashing recurse through a container that shares its parts
+/// with itself, so one comparison of two such values can take hours). The match is exhaustive
+/// so that a minijinja upgrade that adds a node fails to compile instead of passing unchecked.
+fn guard(env: &Environment<'_>, src: &str) -> Result<(), TemplateError> {
+    let ast = minijinja::machinery::parse(src, TEMPLATE_NAME, env.syntax().clone())
+        .map_err(|failure| error(&failure))?;
+    check_stmt(&ast).map_err(|line| TemplateError::Syntax {
+        line: Some(usize::from(line)),
+    })
 }
 
 impl TemplateEngine for MiniJinjaEngine {
     type Compiled = CompiledTemplate;
 
     fn compile(&self, src: &str) -> Result<CompiledTemplate, TemplateError> {
-        if let Some(line) = forbidden_operator_line(src) {
-            return Err(TemplateError::Syntax { line: Some(line) });
-        }
         let mut env = environment(self.limits);
+        guard(&env, src)?;
         env.add_template_owned(TEMPLATE_NAME, src.to_owned())
             .map_err(|failure| error(&failure))?;
         Ok(CompiledTemplate {
