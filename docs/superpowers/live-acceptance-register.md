@@ -933,3 +933,28 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 | 未实现：gigachat | Sber 授权密钥 | `RqUID` 令牌请求头、俄罗斯可信根证书、新旧主机、`functions` 与 `tools`，需要用户裁定引擎项 |
 | 未实现：sap | SAP AI Core 服务密钥 | 响应体、编排路径与用量字段没有官方证据 |
 | 未实现：aiohttp_openai、anthropic_text、cohere_chat、ollama_chat、text-completion-openai | 无 | 别名表没有生产装配，待裁定 |
+
+## 68. P5 Task 36 至 43 登记（E-P5T36-1 至 E-P5T43-1，证据见 scratchpad/research/p5/task36.md 至 task43.md）
+
+下列条目取自 2026-11-21 经摘要读取的页面，没有进入 spec 的项都是未核实或引擎不能表达。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| bedrock_mantle chat | Bedrock API key 与区域主机 | 路径前缀按模型不同（`/v1` 或 `/openai/v1`，错的前缀是 400），usage 与错误体只写"OpenAI 兼容"（未核实），SigV4 服务名两种说法冲突（未确认），messages 与 Responses 未实现 |
+| 未实现：azure_speech | Azure Speech 密钥 | 请求体是 SSML 的 XML，区域有效性规则没有文档，错误体未确认 |
+| 未实现：azure_ai/doc-intelligence | Azure 文档智能密钥 | 异步作业加 `Operation-Location`，"页"计费单位未确认 |
+| 未实现：azure_text、sagemaker、sagemaker_chat、sagemaker_nova、azure_ai/agents | 各自凭证 | 变体行无别名装配，SageMaker 调用体与响应形、embedding 载荷未确认，agent 归 P9 |
+| 推迟：oci、watsonx | OCI 与 IBM 凭证 | oci 需要 HTTP 签名适配器，SSE 与错误体未确认，watsonx 的 IAM 交换、`version` 必需性、生成响应字段、stt 端点未确认 |
+| 未实现：gdc、vertex_ai/agent_engine、vertex_ai_beta | GDC 与 GCP 凭证 | 预测路径未读，agent 响应与流未确认，beta 是 `/v1beta1` 路径段的变体行 |
+| 未实现：Task 38 至 43 各行 | 各自密钥 | 见设计"Task 36 至 43"回写段与各 research 文件的 UNCONFIRMED 清单，a2a 方法名冲突搁置 |
+
+## 69. P5 Task 38、41、42 的已实现部分登记（jina_ai 与七个搜索适配器，E-P5T38-1、E-P5T41-1）
+
+下列条目取自 2026-11-21 经摘要读取的厂商页，标"未核实"的项没有进入 spec。
+
+| 用例 | 变量 | 说明 |
+|---|---|---|
+| jina_ai embeddings 与 rerank | Jina 密钥 | 各模型接受哪些 embeddings 参数按模型而定，不合法的组合由上游拒绝，失败请求是否免费文档没写，rerank 用量按 token 读取、读不出时按准入上界结算 |
+| tavily、exa_ai、firecrawl、linkup、parallel_ai、you_com、fastcrw 搜索 | 各自密钥 | 一次查询计一个单位，不读厂商的 credits 与 costDollars，linkup 的 `depth` 由客户端给，exa_ai 的流式与 `outputSchema`、firecrawl 的 `scrapeOptions` 未声明，除 tavily 与 exa_ai 外的错误码表只有部分文档，fastcrw 的错误与用量未文档 |
+| 未实现：nimble、serper、brave、tinyfish、apiserpent、searchapi、searxng、dataforseo、google_pse、duckduckgo、bing_grounding | 各自密钥 | 字段只有示例或落地页、GET 型引擎不支持、响应体内状态码、2027-01-01 终止、无官方 API、agent 工具 |
+| 未实现：s3_vectors、milvus | 各自密钥 | 向量端口形状未核实（用户裁定） |

@@ -1,0 +1,46 @@
+# Tavily search (plan P5 Task 41 and 42). Evidence: https://docs.tavily.com/documentation/api-reference/endpoint/search (read 2026-11-21, doc, not recorded, through a summary). Only the request and response fields the page shows are declared, the mapper refuses any other field before it is sent. One query is one billed unit and the cap is not a token cap, so there is no chat protocol. A status that proves the request did not run is not documented, so nothing settles at zero on a status alone.
+schema_version = 1
+id = "tavily"
+display_name = "Tavily"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.tavily.com"
+base_url_override = "deployment"
+
+[endpoint.paths]
+search = "/search"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.search]
+units = "queries"
+native = "tavily_search"
+
+[capabilities]
+tools = false
