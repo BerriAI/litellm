@@ -1489,6 +1489,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite infra_alerting::basic app::alerting::invitation`，并复跑 P6 `app::identity::onboarding`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(alerting): slack, teams, signed webhook and smtp channels with invitation delivery`。
 
+- **E-T63-1**：依赖裁定（用户常设裁定，按推荐）：SMTP 使用 `lettre`，固定到一个确切的稳定版本（不得是 alpha、beta、rc、pre），只开 rustls 相关特性，不启用默认的 native-tls；加入根 `Cargo.toml` 的 workspace 依赖并经 `xtask deps` 记录，版本与特性在实现提交的正文里写明理由。新 crate `infra-alerting` 承载 Slack、Teams、webhook、SMTP 渠道。
+
 ### Task 64: 受控渠道与事件邮件设置（PagerDuty、SendGrid、Resend、`email_event_settings`，§8.22.3、§8.22.5，D16）
 
 **Files:**
