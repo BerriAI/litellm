@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM event_outbox\n                WHERE kind = 'ops' AND metadata->>'alert_type' = 'ops_alert_channel_down'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1815c1a01fba80d60ca740efebfe78421bf057a93fd72a5a065e7f5b2f59f1af"
+}

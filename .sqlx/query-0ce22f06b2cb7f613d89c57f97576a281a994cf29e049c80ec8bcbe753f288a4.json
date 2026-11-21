@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH t AS (SELECT timestamptz 'epoch' + $3::bigint * interval '1 microsecond' AS at)\n                   INSERT INTO alert_state AS s (alert_type, dedup_key, first_sent_at, last_sent_at, count)\n                   SELECT $1, $2, t.at, t.at, 1 FROM t\n                   ON CONFLICT (alert_type, dedup_key) DO UPDATE SET\n                     count = CASE WHEN s.first_sent_at + $4::bigint * interval '1 microsecond'\n                                       <= (SELECT at FROM t) THEN 1 ELSE s.count + 1 END,\n                     first_sent_at = CASE WHEN s.first_sent_at + $4::bigint * interval '1 microsecond'\n                                       <= (SELECT at FROM t) THEN (SELECT at FROM t) ELSE s.first_sent_at END,\n                     last_sent_at = GREATEST(s.last_sent_at, (SELECT at FROM t))\n                   RETURNING (extract(epoch FROM first_sent_at) * 1000000)::bigint AS \"first!\",\n                             (extract(epoch FROM last_sent_at) * 1000000)::bigint AS \"last!\",\n                             count AS \"count!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "first!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "last!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "count!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "0ce22f06b2cb7f613d89c57f97576a281a994cf29e049c80ec8bcbe753f288a4"
+}

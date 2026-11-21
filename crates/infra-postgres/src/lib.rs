@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! PostgreSQL adapters: schema verification, identifier and timestamp conversions.
 
+pub mod alerting;
 pub mod async_jobs;
 pub mod audit;
 pub mod auth;

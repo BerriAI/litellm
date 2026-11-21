@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO alert_deliveries\n                   (id, alert_type, dedup_key, channel_id, recipient_sha256, template, result, attempted_at)\n                 VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6,\n                         timestamptz 'epoch' + $7::bigint * interval '1 microsecond')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a01c83cabc11b716677a190b5e565dfa58ed0e5fb16f5d8d86c49e62b37365e4"
+}

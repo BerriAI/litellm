@@ -1,0 +1,259 @@
+//! Alert routes, silences, dedup state, channels and the delivery log (design §8.22.3).
+//!
+//! `alert_deliveries` has no column that can hold a message body or a secret: a delivery is the
+//! alert type and key, the channel, the template name, a hash of a mail recipient and how the
+//! attempt ended.
+
+use std::time::Duration;
+
+use jiff::Timestamp;
+use litellm_domain::alerting::{AlertPattern, AlertRoute, AlertType, Level, RouteScope, Silence};
+use litellm_domain::ids::{ChannelId, CredentialId, OrgId, TeamId};
+use litellm_ports::alerting::{AlertDelivery, AlertRepo, AlertStateRow, ChannelKind, ChannelRow};
+use litellm_ports::integration::RepoError;
+use serde_json::Value;
+use sqlx::PgPool;
+
+use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
+use crate::integrations::{Boxed, repo_db};
+use crate::pools::PgPools;
+
+const ANY_TYPE: &str = "*";
+
+pub struct PgAlerts {
+    pool: PgPool,
+}
+
+impl PgAlerts {
+    pub fn new(pools: &PgPools) -> PgAlerts {
+        PgAlerts {
+            pool: pools.jobs().clone(),
+        }
+    }
+}
+
+fn level_of(name: &str) -> Option<Level> {
+    match name {
+        "low" => Some(Level::Low),
+        "medium" => Some(Level::Medium),
+        "high" => Some(Level::High),
+        _ => None,
+    }
+}
+
+fn pattern_of(name: &str) -> Option<AlertPattern> {
+    if name == ANY_TYPE {
+        return Some(AlertPattern::Any);
+    }
+    name.parse::<AlertType>().ok().map(AlertPattern::Type)
+}
+
+fn scope_of(
+    kind: &str,
+    id: Option<uuid::Uuid>,
+    team_org: Option<uuid::Uuid>,
+) -> Option<RouteScope> {
+    match (kind, id) {
+        ("global", None) => Some(RouteScope::Global),
+        ("org", Some(org)) => Some(RouteScope::Org(OrgId::new(from_uuid(org)))),
+        ("team", Some(team)) => Some(RouteScope::Team {
+            org: OrgId::new(from_uuid(team_org?)),
+            team: TeamId::new(from_uuid(team)),
+        }),
+        _ => None,
+    }
+}
+
+/// `{"alert_type": "<name>" | "*", "scope": {"type": "global" | "org" | "team", "org_id": …,
+/// "team_id": …}, "filter": "<cel>"}`; a matcher with no scope covers every scope.
+fn silence_of(matcher: &Value, starts_at: Timestamp, ends_at: Timestamp) -> Option<Silence> {
+    let pattern = pattern_of(
+        matcher
+            .get("alert_type")
+            .and_then(Value::as_str)
+            .unwrap_or(ANY_TYPE),
+    )?;
+    let scope = match matcher.get("scope") {
+        None | Some(Value::Null) => RouteScope::Global,
+        Some(scope) => {
+            let id = |key: &str| scope.get(key).and_then(Value::as_str);
+            match scope.get("type").and_then(Value::as_str)? {
+                "global" => RouteScope::Global,
+                "org" => RouteScope::Org(id("org_id")?.parse().ok()?),
+                "team" => RouteScope::Team {
+                    org: id("org_id")?.parse().ok()?,
+                    team: id("team_id")?.parse().ok()?,
+                },
+                _ => return None,
+            }
+        }
+    };
+    Some(Silence {
+        pattern,
+        scope,
+        filter: matcher
+            .get("filter")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        starts_at,
+        ends_at,
+    })
+}
+
+impl AlertRepo for PgAlerts {
+    fn routes(&self) -> Boxed<'_, Result<Vec<AlertRoute>, RepoError>> {
+        Box::pin(async move {
+            let rows = sqlx::query!(
+                r#"SELECT r.alert_type, r.scope_type, r.scope_id, t.org_id AS "team_org?",
+                          r.min_level, r.channel_id, r.filter_cel, r.digest_interval_s, r.enabled
+                     FROM alert_routes r
+                     LEFT JOIN teams t ON r.scope_type = 'team' AND t.id = r.scope_id
+                    ORDER BY r.id"#
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            let mut routes = Vec::with_capacity(rows.len());
+            for row in rows {
+                let parsed = (
+                    pattern_of(&row.alert_type),
+                    scope_of(&row.scope_type, row.scope_id, row.team_org),
+                    level_of(&row.min_level),
+                );
+                let (Some(pattern), Some(scope), Some(min_level)) = parsed else {
+                    tracing::warn!(channel = %from_uuid(row.channel_id), "alert route is unreadable and is skipped");
+                    continue;
+                };
+                routes.push(AlertRoute {
+                    pattern,
+                    scope,
+                    min_level,
+                    channel: ChannelId::new(from_uuid(row.channel_id)),
+                    filter: row.filter_cel,
+                    enabled: row.enabled,
+                    digest_interval: row
+                        .digest_interval_s
+                        .and_then(|s| u64::try_from(s).ok())
+                        .map(Duration::from_secs),
+                });
+            }
+            Ok(routes)
+        })
+    }
+
+    fn silences(&self, now: Timestamp) -> Boxed<'_, Result<Vec<Silence>, RepoError>> {
+        Box::pin(async move {
+            let rows = sqlx::query!(
+                r#"SELECT matcher,
+                          (extract(epoch FROM starts_at) * 1000000)::bigint AS "starts!",
+                          (extract(epoch FROM ends_at) * 1000000)::bigint AS "ends!"
+                     FROM alert_silences
+                    WHERE starts_at <= timestamptz 'epoch' + $1::bigint * interval '1 microsecond'
+                      AND ends_at > timestamptz 'epoch' + $1::bigint * interval '1 microsecond'"#,
+                ts_to_micros(now)
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            let mut silences = Vec::with_capacity(rows.len());
+            for row in rows {
+                let (starts, ends) = (
+                    ts_from_micros(row.starts).map_err(repo_db)?,
+                    ts_from_micros(row.ends).map_err(repo_db)?,
+                );
+                match silence_of(&row.matcher, starts, ends) {
+                    Some(silence) => silences.push(silence),
+                    None => tracing::warn!("alert silence is unreadable and is skipped"),
+                }
+            }
+            Ok(silences)
+        })
+    }
+
+    fn touch_state<'a>(
+        &'a self,
+        alert_type: AlertType,
+        dedup_key: &'a str,
+        now: Timestamp,
+        window: Duration,
+    ) -> Boxed<'a, Result<AlertStateRow, RepoError>> {
+        Box::pin(async move {
+            let row = sqlx::query!(
+                r#"WITH t AS (SELECT timestamptz 'epoch' + $3::bigint * interval '1 microsecond' AS at)
+                   INSERT INTO alert_state AS s (alert_type, dedup_key, first_sent_at, last_sent_at, count)
+                   SELECT $1, $2, t.at, t.at, 1 FROM t
+                   ON CONFLICT (alert_type, dedup_key) DO UPDATE SET
+                     count = CASE WHEN s.first_sent_at + $4::bigint * interval '1 microsecond'
+                                       <= (SELECT at FROM t) THEN 1 ELSE s.count + 1 END,
+                     first_sent_at = CASE WHEN s.first_sent_at + $4::bigint * interval '1 microsecond'
+                                       <= (SELECT at FROM t) THEN (SELECT at FROM t) ELSE s.first_sent_at END,
+                     last_sent_at = GREATEST(s.last_sent_at, (SELECT at FROM t))
+                   RETURNING (extract(epoch FROM first_sent_at) * 1000000)::bigint AS "first!",
+                             (extract(epoch FROM last_sent_at) * 1000000)::bigint AS "last!",
+                             count AS "count!""#,
+                alert_type.name(),
+                dedup_key,
+                ts_to_micros(now),
+                duration_to_micros(window).map_err(repo_db)?
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            Ok(AlertStateRow {
+                first_sent_at: ts_from_micros(row.first).map_err(repo_db)?,
+                last_sent_at: ts_from_micros(row.last).map_err(repo_db)?,
+                count: u32::try_from(row.count).unwrap_or(u32::MAX),
+            })
+        })
+    }
+
+    fn channel(&self, id: ChannelId) -> Boxed<'_, Result<Option<ChannelRow>, RepoError>> {
+        Box::pin(async move {
+            let row = sqlx::query!(
+                "SELECT kind, owner_org, config, credential_id, status
+                   FROM alert_channels WHERE id = $1",
+                to_uuid(id.ulid())
+            )
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            Ok(row.and_then(|row| {
+                Some(ChannelRow {
+                    id,
+                    kind: ChannelKind::resolve(&row.kind)?,
+                    owner_org: row.owner_org.map(|org| OrgId::new(from_uuid(org))),
+                    config: row.config,
+                    credential: row
+                        .credential_id
+                        .map(|credential| CredentialId::new(from_uuid(credential))),
+                    active: row.status == "active",
+                })
+            }))
+        })
+    }
+
+    fn record_delivery<'a>(
+        &'a self,
+        delivery: &'a AlertDelivery,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            sqlx::query!(
+                "INSERT INTO alert_deliveries
+                   (id, alert_type, dedup_key, channel_id, recipient_sha256, template, result, attempted_at)
+                 VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6,
+                         timestamptz 'epoch' + $7::bigint * interval '1 microsecond')",
+                delivery.alert_type.name(),
+                delivery.dedup_key,
+                to_uuid(delivery.channel.ulid()),
+                delivery.recipient_sha256,
+                delivery.template,
+                delivery.result,
+                ts_to_micros(delivery.at)
+            )
+            .execute(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            Ok(())
+        })
+    }
+}
