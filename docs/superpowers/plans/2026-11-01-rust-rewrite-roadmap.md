@@ -154,6 +154,7 @@
 - **覆盖**：（自 P1 移入，D23）HF tokenizer（随需要它的 provider 家族，需模型专用 `tokenizer.json` 与已验证 golden）；§7.3.1–§7.3.7、§7.4.6、§6.4 中依赖 PG 或覆盖价的计价（`search_free_requests` 免费额度经 `free_quota_counters`、fine-tuning 的 `training_cost_per_token` 覆盖价）、§8.18.3 各族 provider、设计 ADR-032。另含 Phase 0 Task 17 转来的 Usage schema 扩展（§6.4 实现期回写）：文本输入/输出字符、输入图片张数、输出像素/字符、`BrowserOpen`、`AdditionalResult`、输出视频 token 的计量来源，由对应家族适配器填充，消除这些计量的 `price_missing`。Phase 0 终审 M3：OpenAI Chat/Responses 的 `service_tier` 在响应顶层而非 `usage` 内，归一化不读取；适配器负责设置 `Usage.service_tier`（`default`/`auto` 映射 Standard、`scale`/`flex`/`priority` 按 §6.4），并有用例。
 - **入口**：P4 退出；每个家族的凭证到位与"凭证配置 + 真实响应录制"里程碑完成；该家族费用上界能力矩阵已确认。
 - **退出**：附录 A.1 全部行为"已验收"或"不适用（附理由）"；`LITELLM_TEST_MODE=release` 下全部 provider 录制回放通过。
+- **状态（2026-11-22，计划 Task 44）**：代码工作在能力范围内完成，阶段退出条件未达到。台账 215 行：`implemented` 129（本机请求构造与桩用例，真实录制待 Task 45 的凭证，live 欠账见 live 验收登记 §63 至 §72）、`not_implemented` 72（理由必填，证据不足、引擎不能表达、另一阶段承接或待用户裁定）、`deferred` 3（oci、watsonx、watsonx_text）、`n/a` 11。三份新 ADR 为 `adr_037` 至 `adr_039`。等待的裁定与前置：真实凭证（Task 45）、引擎扩展项（视频作业的轮询形态、按 provider 的信任根与令牌请求头、`SearchQueries { tier }` 的服务映射钩子）、别名表的生产装配点、a2a 方法名冲突、向量端口形状。
 - **依赖**：P4。
 
 ### P6 身份、SSO、SCIM 与授权机制

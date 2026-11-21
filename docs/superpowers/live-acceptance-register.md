@@ -978,3 +978,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 ## 71. P5 搜索空查询的订正（安全评审发现，按推荐项处理）
 
 空列表、空字符串、空白字符串与含空项的列表在发送前一律以 `BadRequest` 拒绝（`CompatAdapter::search` 的共用守卫，覆盖全部搜索服务），多个查询一律拒绝，没有厂商文档说明一次调用的查询个数上限。parallel_ai 的单个查询以长度为一的列表发送。
+
+## 72. P5 阶段收尾汇总（Task 44）
+
+台账层级与状态的分布（`provider_ledger.toml`，2026-11-22）：T0 的 14 行 `implemented`、12 行 `not_implemented`，T1 的 109 行 `implemented`、38 行 `not_implemented`，T2 的 6 行 `implemented`、15 行 `not_implemented`、3 行 `deferred`，T3 的 7 行全部 `not_implemented`，另有 11 行 `n/a`。每个 `implemented` 行的 `live` 字段是 `exception: live acceptance pending until credentials are provided (Task 45)`，真实录制按 Task 45 的 T0 至 T3 分层执行，凭证到位后才能把对应行改为已验收。`not_implemented` 与 `deferred` 的理由在台账 `reason` 字段与设计 A.1 状态列，各批的证据与未核实项见上面各节与 `scratchpad/research/p5/` 的研究记录。
