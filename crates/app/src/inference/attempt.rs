@@ -921,7 +921,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                         &upstream_model_of(&prepared.row, target.captured.as_deref()),
                     )
                 })
-                .map(|entry| litellm_ports::provider::ModelFlags::from_supports(&entry.capabilities.supports)),
+                .map(|entry| {
+                    litellm_ports::provider::ModelFlags::from_supports(&entry.capabilities.supports)
+                }),
         };
         let span = tracing::info_span!(
             "provider.call",
@@ -1373,7 +1375,7 @@ fn family_of(row: &DeploymentRow, base: &url::Url, captured: Option<&str>) -> St
         captured_model: captured,
         base_url: base,
         provider_params: &row.params.provider,
-            flags: None,
+        flags: None,
     })
 }
 
@@ -1443,7 +1445,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                         captured_model: target.captured.as_deref(),
                         base_url: base,
                         provider_params: &row.params.provider,
-            flags: None,
+                        flags: None,
                     })
                     .params
                     .supported
