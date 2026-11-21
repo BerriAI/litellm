@@ -5037,10 +5037,10 @@ RBAC：
 2. 渲染：引擎为 `minijinja`，开启 sandbox，禁止 import 与文件访问，有指令数与输出长度上限。模板写入时即编译校验。dotprompt 的 role 切分规则与旧系统逐字对等，配套 golden 测试。
    - **[设计方决定，E-P9T6-1，用户标准裁定"取推荐项"，偏离已记录]** 渲染资源上界。minijinja（`=3.1.0`，`fuel` 特性）的 fuel 对运算符（`~`、`+`、`*`）、字面量、filter 产出、捕获块（`{% set %}...{% endset %}`、宏）与输出按字节计费，体积已知的分配在执行前校验，所以字符串连续翻倍、`replace`、`join`、`indent` 链式放大、宏递归都在 fuel 内以 `TooManyInstructions` 失败（每次渲染的分配上界约 `max_instructions × 64` 字节，默认 6.4 MB）。fuel 不覆盖的是"把共享自身的容器转成文本"：`{% set a = [a, a] %}` 重复数十次得到逻辑规模 2^n 的列表，实测 2^28 时 `a | string` 耗时约 30 秒、常驻内存约 510 MB，且随 n 线性增长；`pprint` 在 2^22 时耗时 61 秒；`"x" ~ a` 与 `upper`、`replace`、`indent` 等把容器转成字符串的 filter 同理。处理：
      - 环境用 `Environment::empty()`，只注册自有 filter：`upper`、`lower`、`trim`、`capitalize`、`title`（只接受字符串）、`length`、`default`（`d`）、`first`、`last`、`int`、`float`，以及写入定长缓冲的 `join`（元素只能是字符串、数字、布尔）与 `tojson`；test 只有 `defined`、`undefined`、`none`、`string`、`number`、`sequence`、`mapping`；全局函数只有 `range`。不存在 `string`、`pprint`、`safe`、`escape`、`replace`、`indent`、`format`、`items`、`map`、`sort` 等；升级 minijinja 时这份清单与放大用例必须重新审计。
-     - 含 `~` 字符的模板在写入时被拒绝（失败安全的文本扫描，报行号；`~` 对容器求字符串，且无法在不引入 `unstable_machinery` 的前提下做 AST 判断）。需要字面 `~` 时写 `{{ "~" }}`。
+     - 模板在写入时经 minijinja 自带解析器（`unstable_machinery`，版本已钉死 `=3.1.0`）得到语法树，逐节点检查（匹配穷举，升级后新增节点会编译失败而不是被放过），拒绝：`~` 运算符（对容器求字符串）；捕获输出的构造 `{% set %}...{% endset %}`、`{% filter %}`、宏与 `{% call %}`（共享自身的容器的文本在 fuel 计费之前整体生成，实测 `{% set x %}{{ a }}{% endset %}` 在深度 40 时占满 CPU 超过 3 分钟）；两个操作数都不是字面量的比较（`==`、`!=`、`<`、`<=`、`>`、`>=`、`in`、`not in`，含链式比较），因为相等、排序与哈希会沿共享结构递归，fuel 只按顶层计费（实测两个深度 22 的相等列表比较 1.05 秒，随逻辑规模线性增长）。代价：没有宏与捕获块，`role in roles` 这类两个变量之间的比较需改写为与字面量比较；`~` 字符出现在文本或字符串字面量中不受影响。
      - 不采用子进程渲染：热路径上每次请求起进程的代价不可接受，且 macOS 上 `ulimit -v` 无效。
      - 模板变量按 JSON 类型显式转换（数字、布尔、null 保持类型；`serde_json` 的 `arbitrary_precision` 会让数字以私有结构体出现，已规避）。对象字段按键名排序，不保留输入顺序，与旧系统（保留插入顺序）有差异；布尔值输出 `True`/`False`，与 Jinja2 对等。
-     - 回归用例：`infra_prompt_sources::template` 的放大用例（深度 40 的自引用列表对十种 sink 在 5 秒内失败，整组 28 个用例 0.02 秒、峰值常驻内存约 33 MB）。
+     - 回归用例：`infra_prompt_sources::template` 的放大用例（深度 40 的自引用列表经十余种 sink 在 5 秒内失败，深度 24 的比较与捕获块在编译期被拒绝；整组 31 个用例 0.02 秒、峰值常驻内存约 26 MB，深层值的用例在线程里带超时执行，回归时失败而不是挂起）。复核记录：打印深层容器、`[a, a, a]`、`{'k': a}` 经主输出写入器在 4 毫秒内以 `OutputTooLong` 失败（输出已有上限），该项审查意见只对捕获块成立。
 3. 合并：采用旧系统的合并语义（模板消息在前、模板参数覆盖客户端参数、模板 model 覆盖请求 model），`ignore_prompt_manager_*` 开关对等。
 4. 模板替换 model 时，按 §8.2 重新授权并重新计算准入上界。
 5. 冻结：删除 `prompt_*` 字段，`CallContext` 记录 `prompt_version_id` 与 `content_hash`。

@@ -81,7 +81,7 @@ redis = { version = "1.8", features = ["tokio-comp", "cluster-async", "connectio
 serial_test = "3"
 zip = { version = "=9.7.3", default-features = false, features = ["deflate"] }
 pdf-extract = "=0.12.1"
-minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "macros", "fuel", "serde"] }
+minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "macros", "fuel", "serde", "unstable_machinery"] }
 toml = "0.8"
 phf = { version = "0.13", features = ["macros"] }
 globset = "0.4"
