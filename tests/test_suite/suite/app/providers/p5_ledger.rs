@@ -216,6 +216,8 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         litellm_infra_providers_native::petals::PROVIDER_ID,
         litellm_infra_providers_native::replicate::PROVIDER_ID,
         litellm_infra_providers_native::triton::PROVIDER_ID,
+        litellm_infra_providers_native::nlp_cloud::PROVIDER_ID,
+        litellm_infra_providers_native::predibase::PROVIDER_ID,
     ]);
     let rows = ledger();
     let implemented: BTreeSet<&str> = rows

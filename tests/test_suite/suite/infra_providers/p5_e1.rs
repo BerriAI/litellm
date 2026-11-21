@@ -15,7 +15,7 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::UsageSource;
 use litellm_infra_http::{HttpClients, HttpConfig};
 use litellm_infra_providers_native::rest::{PromptAdapter, RestDeps};
-use litellm_infra_providers_native::{petals, replicate, triton};
+use litellm_infra_providers_native::{nlp_cloud, petals, predibase, replicate, triton};
 use litellm_ports::provider::{
     ChatProvider, CompletionProvider, CostBoundProvider, FrozenBody, Outcome, Provider,
     ResolvedCredentials, UpstreamError,
@@ -88,6 +88,20 @@ async fn chat_to(
     request: chat::Request,
     timeouts: Option<Timeouts>,
 ) -> Result<String, UpstreamError> {
+    let (text, usage) =
+        chat_with_usage(adapter, server, base_path, deployment, request, timeouts).await?;
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    Ok(text)
+}
+
+async fn chat_with_usage(
+    adapter: &PromptAdapter,
+    server: &RecordingServer,
+    base_path: &str,
+    deployment: DeploymentParams,
+    request: chat::Request,
+    timeouts: Option<Timeouts>,
+) -> Result<(String, litellm_domain::usage::Usage), UpstreamError> {
     let row = deployment_row(
         "x",
         &format!("{}{base_path}", server.base_url()),
@@ -103,15 +117,15 @@ async fn chat_to(
         the_call.timeouts = timeouts;
     }
     match adapter.chat(the_call).await? {
-        Outcome::Complete(response, usage) => {
-            assert_eq!(usage.usage_source, UsageSource::Estimated);
-            Ok(response.choices[0]
+        Outcome::Complete(response, usage) => Ok((
+            response.choices[0]
                 .message
                 .content
                 .value()
                 .cloned()
-                .unwrap_or_default())
-        }
+                .unwrap_or_default(),
+            usage,
+        )),
         Outcome::Stream(_) => panic!("a complete answer was expected"),
     }
 }
@@ -968,4 +982,313 @@ fn triton_serves_text_completion_only_and_cannot_be_bounded() {
     let request = frozen(FrozenBody::Chat(chat_request(json!({"max_tokens": 5}))));
     let error = adapter.bound(&view, &request, &price()).unwrap_err();
     assert_eq!(error.reason, "output_cap_not_enforced");
+}
+
+fn nlp_reply(text: &str, input: u64, output: u64) -> Reply {
+    Reply::json(
+        200,
+        &json!({"generated_text": text, "nb_input_tokens": input, "nb_generated_tokens": output}),
+    )
+}
+
+#[tokio::test]
+async fn nlp_cloud_posts_the_rendered_prompt_under_the_model_with_a_token_credential() {
+    let adapter = nlp_cloud::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(nlp_reply("hi there", 4, 2));
+    let (text, usage) = chat_with_usage(
+        &adapter,
+        &server,
+        "/v1",
+        params(Some(template()), &[]),
+        chat_request(json!({
+            "max_tokens": 12, "temperature": 0.3, "top_p": 0.8, "top_k": 30, "repetition_penalty": 1.2
+        })),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(text, "hi there");
+    assert_eq!(
+        (usage.input_uncached, usage.output_text, usage.usage_source),
+        (4, 2, UsageSource::Upstream)
+    );
+    let sent = &server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/v1/upstream-model/generation")
+    );
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Token {KEY}").as_str())
+    );
+    let body = sent.json();
+    assert_eq!(body["text"], "<b>I:[U]hi[/U]F:");
+    assert_eq!(
+        (
+            &body["max_length"],
+            &body["length_no_input"],
+            &body["remove_input"]
+        ),
+        (&json!(12), &json!(true), &json!(true))
+    );
+    assert_eq!(
+        (
+            &body["temperature"],
+            &body["top_p"],
+            &body["top_k"],
+            &body["repetition_penalty"]
+        ),
+        (&json!(0.3), &json!(0.8), &json!(30), &json!(1.2))
+    );
+}
+
+#[tokio::test]
+async fn nlp_cloud_settles_on_an_estimate_when_the_answer_carries_no_counts() {
+    let adapter = nlp_cloud::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({"generated_text": "x", "nb_input_tokens": 3}),
+    ));
+    let (_, usage) = chat_with_usage(
+        &adapter,
+        &server,
+        "/v1",
+        params(Some(template()), &[]),
+        chat_request(json!({})),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+}
+
+#[tokio::test]
+async fn nlp_cloud_refuses_what_it_cannot_express_and_reads_failures() {
+    let adapter = nlp_cloud::adapter(deps());
+    for extra in [
+        json!({"stop": ["x"]}),
+        json!({"n": 2}),
+        json!({"top_k": -1}),
+        json!({"repetition_penalty": "x"}),
+        json!({"seed": 1}),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        let error = chat_to(
+            &adapter,
+            &server,
+            "/v1",
+            params(Some(template()), &[]),
+            chat_request(extra.clone()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        refused(&error);
+        assert!(server.requests().is_empty(), "{extra}");
+    }
+    for (reply, class) in [
+        (
+            Reply::json(200, &json!({"error": "quota"})),
+            UpstreamErrorClass::Server,
+        ),
+        (
+            Reply::json(200, &json!({"nb_input_tokens": 1})),
+            UpstreamErrorClass::Server,
+        ),
+        (
+            Reply::json(401, &json!({"detail": "bad key"})),
+            UpstreamErrorClass::Auth,
+        ),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(reply);
+        let error = chat_to(
+            &adapter,
+            &server,
+            "/v1",
+            params(Some(template()), &[]),
+            chat_request(json!({})),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((error.class, error.sent), (class, true));
+        assert!(!format!("{error:?}").contains("quota"));
+    }
+}
+
+#[tokio::test]
+async fn predibase_posts_inputs_and_bounded_parameters_under_the_tenants_deployment() {
+    let adapter = predibase::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(200, &json!({"generated_text": "answer"})));
+    let text = chat_to(
+        &adapter,
+        &server,
+        "",
+        params(Some(template()), &[("tenant_id", "t1")]),
+        chat_request(json!({
+            "max_completion_tokens": 20, "temperature": 0.4, "top_p": 0.9, "seed": 7,
+            "stop": ["a", "b"], "top_k": 10, "repetition_penalty": 1.1
+        })),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(text, "answer");
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/t1/deployments/v2/llms/upstream-model/generate");
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    let body = sent.json();
+    assert_eq!(body["inputs"], "<b>I:[U]hi[/U]F:");
+    let parameters = &body["parameters"];
+    assert_eq!(parameters["max_new_tokens"], 20);
+    assert_eq!(parameters["return_full_text"], false);
+    assert_eq!(parameters["details"], false);
+    assert_eq!(
+        (
+            &parameters["temperature"],
+            &parameters["top_p"],
+            &parameters["seed"],
+            &parameters["stop"]
+        ),
+        (&json!(0.4), &json!(0.9), &json!(7), &json!(["a", "b"]))
+    );
+    assert_eq!(
+        (&parameters["top_k"], &parameters["repetition_penalty"]),
+        (&json!(10), &json!(1.1))
+    );
+}
+
+#[tokio::test]
+async fn predibase_needs_a_tenant_and_an_output_cap_and_refuses_values_its_schema_forbids() {
+    let adapter = predibase::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    let error = chat_to(
+        &adapter,
+        &server,
+        "",
+        params(Some(template()), &[]),
+        chat_request(json!({"max_tokens": 5})),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, false)
+    );
+    let tenant = params(Some(template()), &[("tenant_id", "t1")]);
+    let error = chat_to(&adapter, &server, "", tenant, chat_request(json!({})), None)
+        .await
+        .unwrap_err();
+    refused(&error);
+    for extra in [
+        json!({"temperature": 0.0}),
+        json!({"top_p": 0.0}),
+        json!({"top_p": 1.5}),
+        json!({"stop": ["1", "2", "3", "4", "5"]}),
+        json!({"top_k": 0}),
+        json!({"repetition_penalty": 0}),
+        json!({"n": 2}),
+        json!({"response_format": {"type": "json_object"}}),
+    ] {
+        let mut body = extra.clone();
+        body["max_tokens"] = json!(5);
+        let error = chat_to(
+            &adapter,
+            &server,
+            "",
+            params(Some(template()), &[("tenant_id", "t1")]),
+            chat_request(body),
+            None,
+        )
+        .await
+        .unwrap_err();
+        refused(&error);
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn predibase_encodes_the_tenant_and_model_as_single_path_segments_and_reads_failures() {
+    let adapter = predibase::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(200, &json!({"generated_text": "x"})));
+    let row = deployment_row(
+        "predibase",
+        &server.base_url(),
+        "a/b",
+        params(
+            Some(template()),
+            &[("tenant_id", "t/1"), ("default_max_tokens", "4")],
+        ),
+    );
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let creds = credentials(&adapter);
+    let span = tracing::Span::none();
+    adapter
+        .chat(call(chat_request(json!({})), &view, &creds, &span))
+        .await
+        .unwrap();
+    assert_eq!(
+        server.requests()[0].path,
+        "/t%2F1/deployments/v2/llms/a%2Fb/generate"
+    );
+    for reply in [
+        Reply::json(200, &json!({"error": "overloaded", "error_type": "x"})),
+        Reply::json(200, &json!({"details": {}})),
+    ] {
+        server.queue(reply);
+        let error = adapter
+            .chat(call(chat_request(json!({})), &view, &creds, &span))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true)
+        );
+        assert!(!format!("{error:?}").contains("overloaded"));
+    }
+    server.queue(Reply::json(
+        422,
+        &json!({"error": "bad", "error_type": "validation"}),
+    ));
+    let error = adapter
+        .chat(call(chat_request(json!({})), &view, &creds, &span))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        (error.class, error.status),
+        (UpstreamErrorClass::BadRequest, Some(422))
+    );
+}
+
+#[tokio::test]
+async fn the_estimated_usage_adapters_never_read_counts_the_answer_happens_to_carry() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({"ok": true, "outputs": "x", "nb_input_tokens": 9, "nb_generated_tokens": 9}),
+    ));
+    let (_, usage) = chat_with_usage(
+        &petals::adapter(deps()),
+        &server,
+        "",
+        params(Some(template()), &[]),
+        chat_request(json!({"max_tokens": 3})),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    assert_eq!(usage.input_uncached, 0);
 }

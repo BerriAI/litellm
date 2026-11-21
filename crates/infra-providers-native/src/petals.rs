@@ -20,8 +20,8 @@ use serde_json::Value;
 use url::form_urlencoded;
 
 use crate::rest::{
-    Attempt, Backend, Job, MAX_RESPONSE_BYTES, PromptAdapter, Request, Rest, RestDeps, endpoint,
-    json_of, malformed, sent_failure, unexpressible,
+    Attempt, Backend, Generation, Job, MAX_RESPONSE_BYTES, PromptAdapter, Request, Rest, RestDeps,
+    endpoint, json_of, malformed, sent_failure, unexpressible,
 };
 
 pub const PROVIDER_ID: &str = "petals";
@@ -109,7 +109,7 @@ impl Backend for Petals {
         rest: &'a Rest,
         attempt: &'a Attempt<'a>,
         job: Job<'a>,
-    ) -> BoxFuture<'a, Result<String, UpstreamError>> {
+    ) -> BoxFuture<'a, Result<Generation, UpstreamError>> {
         Box::pin(async move {
             let cap = job
                 .sampling
@@ -126,7 +126,7 @@ impl Backend for Petals {
             let bytes = rest.exchange(attempt, request, MAX_RESPONSE_BYTES).await?;
             let reply: Reply = serde_json::from_value(json_of(&bytes)?).map_err(|_| malformed())?;
             match (reply.ok, reply.outputs) {
-                (true, Some(text)) => Ok(text),
+                (true, Some(text)) => Ok(Generation::text(text)),
                 (true, None) => Err(malformed()),
                 (false, _) => {
                     tracing::debug!("petals_generation_failed");

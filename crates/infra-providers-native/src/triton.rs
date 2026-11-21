@@ -20,8 +20,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::rest::{
-    Attempt, Backend, Job, MAX_RESPONSE_BYTES, PromptAdapter, Request, Rest, RestDeps,
-    header_credentials, json_of, malformed, refused, sent_failure,
+    Attempt, Backend, Generation, Job, MAX_RESPONSE_BYTES, PromptAdapter, Request, Rest, RestDeps,
+    header_credentials, json_of, malformed, model_url, refused, sent_failure,
 };
 
 pub const PROVIDER_ID: &str = "triton";
@@ -66,18 +66,6 @@ fn parameters(raw: Option<&String>) -> Result<Option<Map<String, Value>>, Upstre
     }
 }
 
-fn generate_url(base: &url::Url, model: &str) -> Result<url::Url, UpstreamError> {
-    if model.is_empty() || model == "." || model == ".." {
-        return Err(refused(UpstreamErrorClass::BadRequest));
-    }
-    let mut url = base.clone();
-    url.path_segments_mut()
-        .map_err(|()| refused(UpstreamErrorClass::Server))?
-        .pop_if_empty()
-        .extend(["v2", "models", model, "generate"]);
-    Ok(url)
-}
-
 impl Backend for Triton {
     fn id(&self) -> &'static str {
         PROVIDER_ID
@@ -107,7 +95,7 @@ impl Backend for Triton {
         rest: &'a Rest,
         attempt: &'a Attempt<'a>,
         job: Job<'a>,
-    ) -> BoxFuture<'a, Result<String, UpstreamError>> {
+    ) -> BoxFuture<'a, Result<Generation, UpstreamError>> {
         Box::pin(async move {
             let parameters = parameters(attempt.deployment.provider_params.get(PARAM_PARAMETERS))?;
             let mut body = json!({"text_input": job.prompt});
@@ -116,7 +104,10 @@ impl Backend for Triton {
             }
             let request = Request {
                 method: Method::POST,
-                url: generate_url(attempt.deployment.base_url, job.model)?,
+                url: model_url(
+                    attempt.deployment.base_url,
+                    &["v2", "models", job.model, "generate"],
+                )?,
                 content_type: Some(JSON),
                 headers: Vec::new(),
                 body: serde_json::to_vec(&body)
@@ -126,7 +117,7 @@ impl Backend for Triton {
             let bytes = rest.exchange(attempt, request, MAX_RESPONSE_BYTES).await?;
             let reply: Reply = serde_json::from_value(json_of(&bytes)?).map_err(|_| malformed())?;
             match (reply.error, reply.text_output) {
-                (None | Some(Value::Null), Some(text)) => Ok(text),
+                (None | Some(Value::Null), Some(text)) => Ok(Generation::text(text)),
                 (None | Some(Value::Null), None) => Err(malformed()),
                 (Some(_), _) => {
                     tracing::debug!("triton_error_in_a_response_body");
