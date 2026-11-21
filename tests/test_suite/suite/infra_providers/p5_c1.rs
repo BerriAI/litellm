@@ -105,6 +105,7 @@ fn batch_ids() -> impl Iterator<Item = &'static str> {
         .chain(D2.into_iter().filter(|id| *id != "ragflow"))
         .chain(D3)
         .chain(D4)
+        .chain(["snowflake"])
 }
 
 fn chat_path(id: &str) -> String {
@@ -1393,6 +1394,7 @@ fn only_the_builtin_local_specs_may_reach_a_private_network() {
         .chain(D2)
         .chain(D3)
         .chain(D4)
+        .chain(["snowflake"])
         .chain(["bytez"])
         .filter(|id| !LOCAL.contains(id))
     {
@@ -3367,4 +3369,50 @@ fn bytez_declares_no_cap_enforcement_so_a_hard_budget_refuses() {
             .cost_bound
             .output_cap_enforced
     );
+}
+
+#[tokio::test]
+async fn snowflake_posts_the_openai_form_under_the_account_base_with_a_bearer_token_and_no_token_type()
+ {
+    let (result, server) = send("snowflake", json!({"max_completion_tokens": 6})).await;
+    result.unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/chat/completions");
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    assert_eq!(sent.header("x-snowflake-authorization-token-type"), None);
+    assert_eq!(sent.json()["max_tokens"], 6);
+}
+
+#[test]
+fn snowflake_serves_chat_only_and_needs_the_deployment_to_name_its_account() {
+    let spec = ProviderSpec::from_toml(spec_text("snowflake")).unwrap();
+    assert!(spec.endpoint.paths.messages.is_none());
+    assert!(spec.endpoint.paths.embeddings.is_none());
+    assert!(spec.protocols.messages.is_none() && spec.protocols.embeddings.is_none());
+    assert!(spec.endpoint.base_url.is_none());
+    assert!(validated("snowflake").deployment_base_url(None).is_err());
+}
+
+#[tokio::test]
+async fn snowflake_asks_for_streamed_usage_and_only_takes_the_response_format_its_page_shows() {
+    let (_, server) = send_spec(
+        spec_text("snowflake"),
+        "snowflake",
+        None,
+        json!({"stream": true}),
+    )
+    .await;
+    assert_eq!(
+        server.requests()[0].json()["stream_options"]["include_usage"],
+        true
+    );
+    refused_before_sending(
+        "snowflake",
+        json!({"response_format": {"type": "json_object"}}),
+    )
+    .await;
+    refused_before_sending("snowflake", json!({"seed": 1})).await;
 }

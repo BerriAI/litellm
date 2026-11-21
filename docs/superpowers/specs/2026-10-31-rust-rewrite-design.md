@@ -7072,7 +7072,7 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 
 生成方法见 §7.3.1：四个来源的并集共 232 个名称，其中 215 个 provider 逐行列出，17 个非 provider 条目列在本节末尾。"原生端点"只列代码中存在的 provider 侧实现；JSON 中带 `bridges_to_chat_completion` 的 a2a、messages、generateContent、interactions、responses、text_completion 是网关桥接，可达性由 §7.5 矩阵推导，不在此重复。
 
-家族统计：OpenAI 兼容·纯配置 69，OpenAI 兼容·有差异 50，原生协议 19，云鉴权 18，媒体与工具类 59。
+家族统计：OpenAI 兼容·纯配置 70，OpenAI 兼容·有差异 50，原生协议 18，云鉴权 18，媒体与工具类 59。
 
 端点缩写：chat（chat completions）、msg（Anthropic messages）、resp（responses）、tc（text completions）、gc（generateContent）、int（interactions）、emb、img（图像生成）、imgedit、imgvar、stt（转写）、tts（语音合成）、rerank、ocr、search、mod（moderations）、rt（realtime）、video、batch、files、ft（fine-tuning）、vs（vector stores）、vsf（vector store files）、cont（containers）、asst（assistants）、evals、skills、ct（count_tokens）、dec（decisions，旧 `systemone`）、extr（extraction）、pt（passthrough）、sandbox、agent、a2a、ragi/ragq（RAG ingest/query）、model_info（模型列表/信息，§8.4.2）。
 
@@ -7257,7 +7257,7 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 | `searchapi` | 媒体与工具类 | search | API key | `searchapi/search/transformation.py`（JSON 中 brave/fastcrw/searchapi 未标 search，以代码为准） | infra-providers-search | 否 | 未开始 |
 | `searxng` | 媒体与工具类 | search | 无 / Bearer | `searxng/search/transformation.py` | infra-providers-search | 否 | 未开始 |
 | `serper` | 媒体与工具类 | search | X-API-KEY | `serper/search/transformation.py` | infra-providers-search | 否 | 未开始 |
-| `snowflake` | 原生协议 | chat（OpenAI 形与 Anthropic 形双协议）, emb | Bearer（PAT/JWT，`X-Snowflake-Authorization-Token-Type`） | 按模型选 Cortex OpenAI 或 Anthropic 线协议（`snowflake/chat/transformation.py`） | infra-providers-native | 否 | 未开始 |
+| `snowflake` | OpenAI 兼容·纯配置 | chat | Bearer（PAT/JWT/OAuth，令牌类型头可省） | Cortex OpenAI 形 `/api/v2/cortex/v1/chat/completions`，Anthropic 形与 embeddings 未实现（`snowflake/chat/transformation.py`，E-P5T35-1） | infra-providers-compat | 否 | 未开始 |
 | `soniox` | 媒体与工具类 | stt, rt | Bearer | 异步转写与 realtime（`soniox/*`） | infra-providers-media | 否 | 未开始 |
 | `stability` | 媒体与工具类 | img, imgedit | Bearer | `stability/*` | infra-providers-media | 否 | 未开始 |
 | `strands_decider` | 媒体与工具类 | dec | SigV4（AgentCore runtime） | `strands_decider/decisions/transformation.py` | infra-providers-aws | 否 | 未开始 |
