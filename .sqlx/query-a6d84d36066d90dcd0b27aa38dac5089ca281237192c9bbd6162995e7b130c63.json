@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT provider, captured, billed, ratio FROM spend_capture_checks ORDER BY provider",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "captured",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 2,
+        "name": "billed",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 3,
+        "name": "ratio",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "a6d84d36066d90dcd0b27aa38dac5089ca281237192c9bbd6162995e7b130c63"
+}

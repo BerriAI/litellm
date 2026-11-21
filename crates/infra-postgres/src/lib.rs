@@ -40,6 +40,7 @@ pub mod revision;
 pub mod schema;
 pub mod scrape_stats;
 pub mod scim;
+pub mod spend_alerts;
 pub mod seed;
 pub mod snapshot;
 pub mod team_deks;

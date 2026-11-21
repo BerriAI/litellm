@@ -13,6 +13,7 @@ use litellm_infra_integrations_core::classify;
 use litellm_ports::alerting::ChannelCx;
 use litellm_ports::egress::EgressError;
 
+pub mod openai_costs;
 pub mod pagerduty;
 pub mod resend;
 pub mod sendgrid;
@@ -22,6 +23,7 @@ pub mod teams;
 pub mod templates;
 pub mod webhook;
 
+pub use openai_costs::OpenAiCosts;
 pub use pagerduty::PagerDutyChannel;
 pub use resend::ResendChannel;
 pub use sendgrid::SendGridChannel;

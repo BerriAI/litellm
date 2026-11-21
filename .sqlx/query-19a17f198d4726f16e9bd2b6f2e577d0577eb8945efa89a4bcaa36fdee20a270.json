@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT resource_id::text AS \"id!\", sum(cost) AS \"cost!\" FROM spend_rollups\n                        WHERE scope_type = 'org_team' AND period_type = 'day'\n                          AND resource_kind = 'model_group'\n                          AND period_start BETWEEN $1::text::date AND $2::text::date\n                        GROUP BY resource_id ORDER BY 2 DESC, 1 LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "cost!",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "19a17f198d4726f16e9bd2b6f2e577d0577eb8945efa89a4bcaa36fdee20a270"
+}

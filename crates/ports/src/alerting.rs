@@ -309,3 +309,111 @@ pub trait HangingRepo: Send + Sync {
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<HangingOperation>, RepoError>>;
 }
+
+/// What one user spent on `day` and in the month containing it, and the daily average of the
+/// days before `day`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserSpend {
+    pub user: litellm_domain::ids::UserId,
+    pub org: OrgId,
+    pub day: rust_decimal::Decimal,
+    pub month: rust_decimal::Decimal,
+    pub baseline_daily: rust_decimal::Decimal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RankBy {
+    Team,
+    Key,
+    ModelGroup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendRank {
+    pub id: String,
+    pub cost: rust_decimal::Decimal,
+}
+
+/// Requests that left their requested model group, per requested and served group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackStat {
+    pub requested: litellm_domain::ids::ModelGroupId,
+    pub served: litellm_domain::ids::ModelGroupId,
+    pub requests: u64,
+}
+
+/// A budget account with a hard limit and what its period has spent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedAccount {
+    pub scope_kind: String,
+    pub scope_id: String,
+    pub period_type: String,
+    pub period_start: jiff::civil::Date,
+    pub org: Option<OrgId>,
+    pub settled: rust_decimal::Decimal,
+    pub hard_limit: rust_decimal::Decimal,
+}
+
+/// What the spend and report detectors read (design §8.22.2): reads only, over `spend_events`,
+/// `spend_rollups`, `budget_accounts` and the partition catalog.
+pub trait SpendAlertSource: Send + Sync {
+    fn user_spend(
+        &self,
+        day: jiff::civil::Date,
+        baseline_days: u32,
+    ) -> BoxFuture<'_, Result<Vec<UserSpend>, RepoError>>;
+
+    fn top_spend(
+        &self,
+        from: jiff::civil::Date,
+        to: jiff::civil::Date,
+        by: RankBy,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<SpendRank>, RepoError>>;
+
+    fn fallbacks(
+        &self,
+        day: jiff::civil::Date,
+    ) -> BoxFuture<'_, Result<Vec<FallbackStat>, RepoError>>;
+
+    fn price_missing_since(&self, since: Timestamp) -> BoxFuture<'_, Result<u64, RepoError>>;
+
+    fn default_partition_rows(&self) -> BoxFuture<'_, Result<u64, RepoError>>;
+
+    fn accounts_with_hard_limit(
+        &self,
+        today: jiff::civil::Date,
+    ) -> BoxFuture<'_, Result<Vec<ProjectedAccount>, RepoError>>;
+
+    /// Spend of the organization-team rollups of `provider` on `day`.
+    fn captured(
+        &self,
+        day: jiff::civil::Date,
+        provider: &str,
+    ) -> BoxFuture<'_, Result<rust_decimal::Decimal, RepoError>>;
+
+    fn record_capture<'a>(
+        &'a self,
+        day: jiff::civil::Date,
+        provider: &'a str,
+        captured: rust_decimal::Decimal,
+        billed: rust_decimal::Decimal,
+        ratio: Option<rust_decimal::Decimal>,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BillingSourceError {
+    #[error("the billing source is unavailable")]
+    Unavailable,
+    #[error("the billing source answered something unreadable")]
+    Unreadable,
+}
+
+/// The provider's own bill for a UTC day, in the currency the gateway prices in.
+pub trait BillingSource: Send + Sync {
+    fn billed(
+        &self,
+        day: jiff::civil::Date,
+    ) -> BoxFuture<'_, Result<rust_decimal::Decimal, BillingSourceError>>;
+}
