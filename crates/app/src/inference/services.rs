@@ -29,6 +29,7 @@ use tokio_util::task::TaskTracker;
 
 use super::InferenceConfig;
 use super::attached::AttachedRuntime;
+use super::prompt::PromptExpander;
 use crate::admission::{
     AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, NotArmed, SettleError, Ticket,
 };
@@ -350,6 +351,9 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub plugins: Arc<[PluginBinding]>,
     /// The guardrails of each request, appended to `plugins` when the request is frozen (D8).
     pub guardrails: Arc<dyn GuardrailBinder>,
+    /// Expands a request that names a prompt before the body is read as the endpoint's request
+    /// (§8.23.1).
+    pub prompts: Arc<dyn PromptExpander>,
     /// The attached operations of a call (§8.18.8): what step 2 freezes and what runs before the
     /// upstream call.
     pub attached: Arc<dyn AttachedRuntime>,

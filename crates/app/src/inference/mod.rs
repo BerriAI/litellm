@@ -27,6 +27,7 @@ pub mod models;
 pub mod moderations;
 pub mod ocr;
 mod pipeline;
+pub mod prompt;
 pub mod rerank;
 mod responses;
 mod services;
@@ -89,6 +90,7 @@ pub use messages::MessagesEndpoint;
 pub use moderations::ModerationsEndpoint;
 pub use ocr::{OcrDocuments, OcrEndpoint};
 pub use pipeline::{CallPipeline, InternalCall};
+pub use prompt::{ExpandedPrompt, NoPrompts, PromptExpander};
 pub use rerank::RerankEndpoint;
 pub use responses::{
     ConversationUse, Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget,

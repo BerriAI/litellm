@@ -503,11 +503,13 @@ pub trait PromptRepo: Send + Sync {
         prompt: litellm_domain::ids::PromptId,
     ) -> impl Future<Output = Result<Vec<PromptVersion>, PromptRepoError>> + Send;
 
-    /// The live prompt `name` of `owner` with the version a request for `environment` and
-    /// `version` is served from, chosen by `domain::platform::prompt::select`.
-    fn resolve(
+    /// The prompt `name` a caller of `scope` may reference, with the version a request for
+    /// `environment` and `version` is served from (chosen by `domain::platform::prompt::select`):
+    /// the organization's own prompt, else a global one granted to its organization, team or
+    /// project. A prompt of another organization does not exist for the caller.
+    fn resolve_visible(
         &self,
-        owner: Option<OrgId>,
+        scope: AgentScope,
         name: &str,
         environment: Option<&str>,
         version: Option<u32>,

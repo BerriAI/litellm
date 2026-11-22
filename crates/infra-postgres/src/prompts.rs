@@ -580,18 +580,28 @@ impl PromptRepo for PgPromptRepo {
         fetch_versions(&mut conn, prompt).await
     }
 
-    async fn resolve(
+    async fn resolve_visible(
         &self,
-        owner: Option<OrgId>,
+        scope: AgentScope,
         name: &str,
         environment: Option<&str>,
         version: Option<u32>,
     ) -> Result<Option<(Prompt, PromptVersion)>, PromptRepoError> {
         let id = sqlx::query_scalar!(
-            "SELECT id FROM prompts
-              WHERE name = $1 AND owner_org IS NOT DISTINCT FROM $2 AND deleted_at IS NULL",
+            r#"SELECT p.id FROM prompts p
+                WHERE p.name = $1 AND p.deleted_at IS NULL
+                  AND (p.owner_org = $2
+                       OR (p.owner_org IS NULL
+                           AND EXISTS (SELECT 1 FROM grants g
+                                        WHERE g.prompt_id = p.id
+                                          AND (g.org_id = $2 OR g.team_id = $3
+                                               OR g.project_id = $4))))
+                ORDER BY (p.owner_org IS NULL)
+                LIMIT 1"#,
             name,
-            org_uuid(owner)
+            to_uuid(scope.org.ulid()),
+            scope.team.map(|t| to_uuid(t.ulid())),
+            scope.project.map(|p| to_uuid(p.ulid()))
         )
         .fetch_optional(&self.pool)
         .await

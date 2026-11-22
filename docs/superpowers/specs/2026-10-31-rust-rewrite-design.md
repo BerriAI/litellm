@@ -5069,6 +5069,13 @@ RBAC：
 - **绑定写入点**：创建 key 的 `KeyRequest.allowed_prompts`（名称合法且至多 1000 个，列出任何名称需 `scoped_prompts` 许可，`Gate::check_write` 以 `GatedConfig::Names` 分类，绑定为空不问许可，轮换与认领从前任复制）；`PromptBindings::set` 改 team 的绑定（`Action::Write(Teams)`，team 不可读按 404，可读不可写按 403；首次绑定或加名称需许可，缩小与清空不需要；写入同一事务更新 team、使组织配置修订加一并写 `team.prompts_bind` 审计，审计只含两个列表的 SHA-256、数量，不含名称；并发修改按预期列表比较，不一致为冲突）。project 层只读接入（列已有，写入面不在本任务）。keys、teams 目前没有 HTTP 管理路由，所以绑定写入先以用例层提供。
 - **授权矩阵不变**：Member、Viewer 的 `Read(Prompts)` 仍待用户裁定。
 
+实现回写（P9 Task 8，用户标准裁定"取推荐项"，偏离与补充已记录）：
+- **展开位置与形态**：`PromptExpander::expand(principal, protocol, body)` 在 `freeze` 里、`from_value` 之前调用（只对 `Source::Json`，内部子调用的 `Source::Typed` 不展开）。只有 chat（`messages`）、text completion（`prompt`，模板消息与客户端文本以空行连接）和 responses（`input`）三类协议展开，其他协议的 body 原样保留。body 没有 `prompt_id` 时什么都不做，不访问 PG。`prompt_version`、`prompt_environment`、`prompt_variables`、`prompt_label` 与 `prompt_id` 一起移除（`prompt_label` 目前只接受不使用），`ignore_prompt_manager_model` 与 `ignore_prompt_manager_optional_params` 是请求体里的布尔字段，同样移除。客户端其余字段原样保留，模板参数覆盖同名客户端参数。
+- **顺序与拒绝**：先按严格格式解析引用，再看调用者的 `PromptAllowance`（未列出一律 404，不访问 PG），再看 `Gate::runtime(ScopedPrompts)`（Block 或 Skip 按 403 `license_required` 拒绝），再按 `resolve_visible` 取版本：调用者组织自己的 prompt 遮蔽同名全局 prompt，全局 prompt 只在授予了调用者组织、团队或项目时可见，别的组织的 prompt 等同不存在（404）。变量行首角色标记、`input.schema` 类型不符、缺变量、超限、渲染结果没有消息都是 400 `prompt_render_error`（原因取自 `RenderReason`），不调用上游，不产生 operation 与费用。`ports::PromptRepo::resolve` 被 `resolve_visible` 取代（同一功能一个实现）。
+- **用量记录**：`spend_events.controls_used` 的元素由字符串扩为 JSON 值，prompt 展开写入 `{"control":"prompt","version_id","content_hash"}`；内容哈希是请求当时版本的哈希，之后原地修改版本不改写已记录的哈希。`EventMeta.controls_used` 因此是 `Vec<serde_json::Value>`。
+- **装配**：`PipelineServices.prompts` 是新增字段。计划 D17 说只有 Task 54 改 `crates/server/`，但结构体字面量必须补这个字段，所以 `startup.rs` 装配了 `NoPrompts`（带 `prompt_id` 的请求按 404 拒绝），真正的 `RepoPromptExpander` 装配留给 Task 54。
+- **未做**：计划里的"非 prompt 请求不增加 PG 往返"没有用 `pg_stat_database` 差值测量（鉴权与准入本身有查询，差值不为零），改由代码保证：无 `prompt_id` 的 body 在取出该字段处即返回，测试里 Block 许可下的普通请求照常通过证明没有走许可与解析路径。
+
 ---
 
 #### 8.23.2 策略引擎

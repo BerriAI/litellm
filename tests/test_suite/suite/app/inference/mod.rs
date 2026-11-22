@@ -14,6 +14,7 @@ mod mock_stream;
 mod p8_events;
 mod moderations;
 mod pipeline;
+mod prompt;
 mod rerank_ocr;
 mod services;
 mod session_summary;

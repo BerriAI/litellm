@@ -38,8 +38,8 @@ use litellm_app::end_users::EndUserCache;
 use litellm_app::guardrails::binder::NoGuardrails;
 use litellm_app::inference::models::Models;
 use litellm_app::inference::{
-    BoundedCache, CredentialResolver, NoAttached, PipelineServices, PlatformCapabilities,
-    Tokenizers,
+    BoundedCache, CredentialResolver, NoAttached, NoPrompts, PipelineServices,
+    PlatformCapabilities, Tokenizers,
 };
 use litellm_app::integrations::{ContentRecorder, PayloadStore, SnapshotPolicies};
 use litellm_app::jobs::{
@@ -1094,6 +1094,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         cache: Arc::new(cache),
         plugins: Arc::from(Vec::new()),
         guardrails: Arc::new(NoGuardrails),
+        prompts: Arc::new(NoPrompts),
         attached: Arc::new(NoAttached),
         providers: registry,
         snapshot: snapshot.clone(),

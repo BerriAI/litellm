@@ -45,6 +45,7 @@ use super::continuity::unwrap_request;
 use super::controls::{
     CallPolicy, bypass, cache_controls, call_policy, control_context, keyed_controls,
 };
+use super::prompt::ExpandedPrompt;
 use super::services::PipelineServices;
 use super::settle::{Admitted, OwnedPricing, llm_detail, settle_with_retries, tokens_of};
 use super::{
@@ -116,7 +117,7 @@ pub(super) struct Frozen<E: CallEndpoint> {
     /// origin its usage is booked under and whether it is limited to one attempt.
     pub(super) internal: Option<InternalCall>,
     /// The `Capability` controls the request used, for the usage event (§8.4.1.4).
-    pub(super) controls_used: Vec<String>,
+    pub(super) controls_used: Vec<Value>,
     pub(super) cancel: CancellationToken,
     pub(super) started: Instant,
     pub(super) deadline: Instant,
@@ -150,7 +151,7 @@ type RouteTarget = (
     GroupSettings,
     ResolvedModel,
     RequestFallbacks,
-    Vec<String>,
+    Vec<Value>,
 );
 
 /// Tokens and cost of the parts of a fan-out that were billed although the call failed.
@@ -505,9 +506,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     ) -> Result<(Frozen<E>, ModelGroupRow), AppError> {
         let svc = &*self.svc;
         let snapshot = svc.snapshot.load();
+        let mut expanded = None;
         let mut req: E::Req = match source {
-            Source::Json(body) => serde_json::from_value(body)
-                .map_err(|_| invalid("the request does not match the endpoint's schema"))?,
+            Source::Json(mut body) => {
+                expanded = svc
+                    .prompts
+                    .expand(&principal, E::PROTOCOL, &mut body)
+                    .await?;
+                serde_json::from_value(body)
+                    .map_err(|_| invalid("the request does not match the endpoint's schema"))?
+            }
             Source::Typed(request) => request,
         };
         E::check(&req, &svc.cfg).map_err(|reason| AppError::InvalidRequest { reason })?;
@@ -661,7 +669,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             dropped,
             bound,
             unboundable,
-            controls_used,
+            controls_used: controls_used
+                .into_iter()
+                .chain(expanded.iter().map(ExpandedPrompt::control))
+                .collect(),
             deadline,
             chain: Arc::new(chain),
             view: Arc::new(view),
@@ -702,7 +713,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         principal: &Principal,
         row: &ModelGroupRow,
         controls: &RequestControls,
-    ) -> Result<(RequestFallbacks, Vec<String>), AppError> {
+    ) -> Result<(RequestFallbacks, Vec<Value>), AppError> {
         let svc = &*self.svc;
         let ctx = control_context(
             snapshot,
@@ -716,7 +727,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let controls_used = used
             .iter()
             .filter(|control| matches!(control.rule, ControlRule::Capability(_)))
-            .map(|control| control.field.path().to_owned())
+            .map(|control| Value::String(control.field.path().to_owned()))
             .collect();
         let resolve = |names: &[String]| -> Result<Vec<ModelGroupId>, AppError> {
             names
