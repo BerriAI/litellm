@@ -6,13 +6,14 @@ import pytest
 from _pytest.mark.structures import ParameterSet
 from integration._support.parameter_matrix import Cell, Endpoint, Group, Model, cells, groups, unroutable
 from integration._support.parameter_matrix_known_gaps import (
+    ANSWERED_BY_LITELLM,
     KNOWN_GAPS,
     KNOWN_PLAIN_FAILURES,
     KNOWN_UNROUTABLE,
     KnownGap,
     KnownPlainFailure,
     candidates,
-    known_gap,
+    covered,
 )
 from integration._support.parameter_matrix_rig import (
     SILENT,
@@ -40,6 +41,7 @@ _LOCAL_MAP: Final = (
 )
 _LEDGER: Final = "tests/integration/_support/parameter_matrix_known_gaps.json"
 _FIXED: Final = f"is fixed, remove it from {_LEDGER}"
+_GONE: Final = f"no longer shows, remove it from {_LEDGER}"
 _NARROW: Final = (
     f"no longer shows for every model group it covers. In {_LEDGER}, replace its provider with `models` naming one "
     "model of each group that still shows it. It stopped showing for the groups of"
@@ -86,10 +88,10 @@ def test_litellm_sends_drops_or_refuses_a_request_parameter_as_its_supported_lis
         pytest.skip(_NO_PLAIN_REQUEST)
 
     problem: Final = gap(cell, outcome)
-    if problem is not None and known_gap(cell, problem.kind):
+    if problem is not None and covered(KNOWN_GAPS, cell, problem.kind):
         pytest.xfail(f"BUG: {problem.problem}")
 
-    assert problem is None, problem.problem
+    assert problem is None or covered(ANSWERED_BY_LITELLM, cell, problem.kind), problem.problem
 
 
 @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params_on", "drop_params_off"])
@@ -127,14 +129,16 @@ def test_every_listed_chat_and_responses_model_resolves_to_a_provider() -> None:
     assert not new, f"LiteLLM lists {len(new)} models it cannot resolve to a provider: {', '.join(new)}"
 
 
-@pytest.mark.parametrize("known", [pytest.param(known, id=known.id) for known in sorted(KNOWN_GAPS, key=str)])
+@pytest.mark.parametrize(
+    "known", [pytest.param(known, id=known.id) for known in sorted(KNOWN_GAPS | ANSWERED_BY_LITELLM, key=str)]
+)
 def test_every_known_parameter_gap_still_reproduces(rig: Rig, known: KnownGap) -> None:
     seen: Final = tuple((cell.group, _shows(rig, known, cell)) for cell in candidates(known))
     showing: Final = frozenset(group for group, shows in seen if shows)
     stopped: Final = sorted({group.models[0].key for group, shows in seen if shows is False and group not in showing})
 
-    assert showing, f"The known gap {known.id} {_FIXED}"
-    assert not stopped, f"The known gap {known.id} {_NARROW} {', '.join(stopped)}"
+    assert showing, f"The ledger row {known.id} {_GONE}"
+    assert not stopped, f"The ledger row {known.id} {_NARROW} {', '.join(stopped)}"
 
 
 @pytest.mark.parametrize("known", [pytest.param(known, id=known.id) for known in sorted(KNOWN_PLAIN_FAILURES, key=str)])

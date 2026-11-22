@@ -598,8 +598,6 @@ def _consumed_by_litellm(cell: Cell) -> bool:
 
 def _dropped(cell: Cell) -> Gap | None:
     attribute: Final = cell.attribute
-    if _consumed_by_litellm(cell):
-        return None
     if attribute in cell.group.supported:
         setting: Final = "on" if cell.drop_params else "off"
         return Gap(
@@ -607,7 +605,7 @@ def _dropped(cell: Cell) -> Gap | None:
             f"{_claim(cell)}, but with drop_params {setting} the request it sends the provider is the same with and "
             f"without {attribute}",
         )
-    if cell.drop_params:
+    if cell.drop_params or _consumed_by_litellm(cell):
         return None
     return Gap(
         GapKind.UNLISTED_VANISHES,

@@ -72,6 +72,7 @@ class _KnownPlain(_Record):
 
 class _Ledger(_Record):
     gaps: tuple[_Known, ...]
+    answered_by_litellm: tuple[_Known, ...]
     plain_failures: tuple[_KnownPlain, ...]
     unroutable: frozenset[str]
 
@@ -80,6 +81,9 @@ _LEDGER: Final = _Ledger.model_validate_json(Path(__file__).with_suffix(".json")
 
 KNOWN_UNROUTABLE: Final = _LEDGER.unroutable
 KNOWN_GAPS: Final = frozenset(itertools.chain.from_iterable(known.gaps() for known in _LEDGER.gaps))
+ANSWERED_BY_LITELLM: Final = frozenset(
+    itertools.chain.from_iterable(known.gaps() for known in _LEDGER.answered_by_litellm)
+)
 KNOWN_PLAIN_FAILURES: Final = frozenset(
     itertools.chain.from_iterable(known.failures() for known in _LEDGER.plain_failures)
 )
@@ -94,8 +98,8 @@ def _known_slot(known: KnownGap) -> tuple[str, bool, str]:
 
 
 @functools.cache
-def _known_by_slot() -> Mapping[tuple[str, bool, str], tuple[KnownGap, ...]]:
-    ordered: Final = sorted(KNOWN_GAPS, key=_known_slot)
+def _rows_by_slot(rows: frozenset[KnownGap]) -> Mapping[tuple[str, bool, str], tuple[KnownGap, ...]]:
+    ordered: Final = sorted(rows, key=_known_slot)
     return MappingProxyType({slot: tuple(found) for slot, found in itertools.groupby(ordered, key=_known_slot)})
 
 
@@ -110,8 +114,8 @@ def _covers(known: KnownGap, group: Group) -> bool:
     return known.provider in (EVERY_PROVIDER, group.provider)
 
 
-def known_gap(cell: Cell, kind: GapKind) -> bool:
-    return any(known.kind is kind and _covers(known, cell.group) for known in _known_by_slot().get(_slot(cell), ()))
+def covered(rows: frozenset[KnownGap], cell: Cell, kind: GapKind) -> bool:
+    return any(known.kind is kind and _covers(known, cell.group) for known in _rows_by_slot(rows).get(_slot(cell), ()))
 
 
 @functools.cache
