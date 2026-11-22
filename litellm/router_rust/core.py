@@ -292,6 +292,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.router_api import UntypedDict
+    from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
     from litellm.router_utils.cooldown_cache import CooldownCache
     from litellm.router_utils.health_state_cache import DeploymentHealthCache
     from litellm.rust_bridge._native import (
@@ -1545,6 +1546,9 @@ class RustCore(
             DeploymentHealthStore(redis.deployment_health())
         )
         self._session_pins: Final = RouterSessionPinStore(redis.router_session_pins())
+        self._max_parallel_requests_limits: Final[
+            dict[str, MaxParallelRequestsLimit]
+        ] = {}  # mutable-ok: the live slot limit per deployment, retained outside the bounded routing cache so capacity eviction cannot rebuild it mid-flight
         self._version: int = 1
         self._settings: RustSettings | None = None
         self._tag_filtering_models: tuple[int, bool] | None = None

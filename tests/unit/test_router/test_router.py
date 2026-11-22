@@ -12926,6 +12926,85 @@ async def test_router_max_parallel_requests_cap_holds_after_cache_expiry_while_i
 
 
 @pytest.mark.asyncio
+async def test_router_max_parallel_requests_survives_capacity_eviction(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tracker: Final = _InFlightTracker()
+    router: Final = _max_parallel_router(max_parallel_requests=2)
+    cache = router._core_ctx.health().store.in_memory_cache
+    release: Final = asyncio.Event()
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        tracker.enter()
+        try:
+            await asyncio.wait_for(release.wait(), timeout=10)
+        finally:
+            tracker.exit()
+        return httpx.Response(
+            200,
+            json={
+                "id": "c",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-5.6",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            },
+        )
+
+    async def call() -> str:
+        try:
+            await router.acompletion(model="gpt-5.6", messages=[{"role": "user", "content": "hi"}])
+        except litellm.RateLimitError as e:
+            return f"rejected:{e.status_code}"
+        return "ok"
+
+    first: list[asyncio.Task[str]] = []
+    second: list[asyncio.Task[str]] = []
+    with respx.mock(assert_all_called=True) as mock:
+        route = mock.post("https://max-parallel.local/v1/chat/completions").mock(side_effect=upstream)
+        try:
+            first = [asyncio.create_task(call()) for _ in range(2)]
+            deadline: Final = asyncio.get_running_loop().time() + 5
+            while tracker.current < 2:
+                if asyncio.get_running_loop().time() > deadline:
+                    pytest.fail("first two requests did not reach upstream")
+                await asyncio.sleep(0.01)
+
+            entries: Final = [
+                (key, value)
+                for key, value in cache.cache_dict.items()
+                if isinstance(value, MaxParallelRequestsLimit) and value.in_flight == 2
+            ]
+            assert len(entries) == 1
+            key, original = entries[0]
+
+            monkeypatch.setattr(cache, "max_size_in_memory", 3)
+            for i in range(50):
+                cache.set_cache(f"eviction-test-filler-{i}", "noise", ttl=20 * 365 * 24 * 3600)
+                if cache.get_cache(key) is None:
+                    break
+            assert cache.get_cache(key) is None, "test setup did not evict active limiter"
+            assert original.in_flight == 2
+
+            second = [asyncio.create_task(call()) for _ in range(2)]
+            deadline = asyncio.get_running_loop().time() + 5
+            while not all(t.done() for t in second) and tracker.peak <= 2:
+                if asyncio.get_running_loop().time() > deadline:
+                    pytest.fail("second batch did not finish or enter upstream")
+                await asyncio.sleep(0.01)
+        finally:
+            release.set()
+        outcomes = await asyncio.wait_for(asyncio.gather(*first, *second, return_exceptions=True), timeout=10)
+
+    assert outcomes.count("ok") == 2, outcomes
+    assert outcomes.count("rejected:429") == 2, outcomes
+    assert route.call_count == 2
+    assert tracker.peak == 2
+    assert tracker.current == 0
+
+
+@pytest.mark.asyncio
 async def test_router_max_parallel_requests_lowered_cap_takes_effect_while_in_flight(
     monkeypatch: pytest.MonkeyPatch,
 ):

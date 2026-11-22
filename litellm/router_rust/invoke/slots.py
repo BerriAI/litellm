@@ -6,7 +6,9 @@ or falls back, and a streamed speech response keeps it until its audio ends. A c
 every slot is taken gets a 429, which the core records as that attempt's failure.
 
 The limit object is the one the Python router caches (``MaxParallelRequestsLimit``), kept in the
-core's routing cache under the same key, so its in-flight count is shared by every attempt.
+core's routing cache under the same key, so its in-flight count is shared by every attempt. The
+cache is bounded and can evict the entry while calls are in flight, so the core also retains each
+limit in router-scoped state under the same key and the cache lookup below is only a fallback.
 """
 
 import contextlib
@@ -65,21 +67,29 @@ def max_parallel_requests_limit(
         tpm=params.get("tpm"),  # pyright: ignore[reportArgumentType]  # same
         default_max_parallel_requests=core.endpoints.default_max_parallel_requests,  # pyright: ignore[reportArgumentType]  # the setting as given, as the Python router passes it
     )
+    retained: Final = core.router._max_parallel_requests_limits.get(key)  # pyright: ignore[reportPrivateUsage]  # the core's own slot-limit registry, read through its port
+    if isinstance(retained, MaxParallelRequestsLimit):
+        if calculated is not None and calculated != retained.max_parallel_requests:
+            retained.update_max_parallel_requests(calculated)
+        return retained
     cached: Final[object] = cache.get_cache(key=key, local_only=True, parent_otel_span=span)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # the cache holds untyped values
     if isinstance(cached, MaxParallelRequestsLimit):
         if calculated is not None and calculated != cached.max_parallel_requests:
             cached.update_max_parallel_requests(calculated)
+        core.router._max_parallel_requests_limits[key] = cached  # pyright: ignore[reportPrivateUsage]  # see above
         return cached
     if cached is not None:
         return cached  # pyright: ignore[reportUnknownVariableType]  # the cache holds untyped values
     if calculated:
+        limit: Final = MaxParallelRequestsLimit(
+            max_parallel_requests=calculated,
+            model_id=str(model_id),
+            model_group=str(deployment.get("model_name", "")),
+        )
+        core.router._max_parallel_requests_limits[key] = limit  # pyright: ignore[reportPrivateUsage]  # see above
         cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # the routing cache
             key=key,
-            value=MaxParallelRequestsLimit(
-                max_parallel_requests=calculated,
-                model_id=str(model_id),
-                model_group=str(deployment.get("model_name", "")),
-            ),
+            value=limit,
             local_only=True,
             ttl=_LIMIT_TTL_SECONDS,
         )
