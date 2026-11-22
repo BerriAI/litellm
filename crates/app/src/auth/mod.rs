@@ -49,6 +49,7 @@ use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::keys::{KeyHash, KeyPrefix, ParsedKey, hash_matches, hash_token, parse_key};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::{LimitPolicy, LimitScope, ScopeKind};
+use litellm_domain::platform::prompt::allowance::PromptAllowance;
 use litellm_domain::ratelimit::{LimitCheck, RetryAfter};
 use litellm_domain::state::api_key::ApiKeyState;
 use litellm_ports::auth::{
@@ -103,6 +104,9 @@ pub struct Principal {
     pub network: KeyNetwork,
     pub facts: PrincipalFacts,
     pub subject: Subject,
+    /// The prompts the principal may reference: a prompt must be listed by its key, its project and
+    /// its team, and a layer that lists none allows none (§8.23.1).
+    pub prompts: PromptAllowance,
     /// The configuration snapshot the facts were taken from.
     pub snapshot_generation: u64,
 }
@@ -546,7 +550,10 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         now: Timestamp,
     ) -> Result<Resolved, AuthError> {
         if selection.method == AuthMethod::System {
-            tracing::warn!(event = "auth_rejected", reason = "system_method_from_outside");
+            tracing::warn!(
+                event = "auth_rejected",
+                reason = "system_method_from_outside"
+            );
             return Err(AuthError::Unauthenticated);
         }
         match &selection.entity {
@@ -1061,6 +1068,11 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
         network: key_network(key),
         facts,
         subject: admin_subject(record),
+        prompts: PromptAllowance::from_layers(
+            std::iter::once(key.allowed_prompts.clone())
+                .chain(project.map(|p| p.allowed_prompts.clone()))
+                .chain(std::iter::once(team.allowed_prompts.clone())),
+        ),
         snapshot_generation: snap.generation,
     })
 }
@@ -1111,6 +1123,7 @@ fn assemble_keyless(
         network: KeyNetwork::default(),
         facts,
         subject,
+        prompts: PromptAllowance::from_layers([team.allowed_prompts.clone()]),
         snapshot_generation: snap.generation,
     })
 }
@@ -1156,6 +1169,7 @@ pub fn system_principal(snap: &Snapshot, org: Option<OrgId>) -> Result<Principal
         membership: None,
         scopes: scopes.clone(),
         key_admission: KeyAdmission::default(),
+        prompts: PromptAllowance::from_layers([team.allowed_prompts.clone()]),
         network: KeyNetwork::default(),
         facts,
         subject: Subject {

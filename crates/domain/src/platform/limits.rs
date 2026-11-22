@@ -27,3 +27,6 @@ pub const MAX_SKILL_FILES: usize = 1_000;
 /// the ratio is not judged (§8.23.4).
 pub const MAX_SKILL_RATIO: u64 = 100;
 pub const SKILL_RATIO_FLOOR_BYTES: u64 = 1024 * 1024;
+
+/// Prompt names one key or team may be bound to (§8.23.1); the design gives no number.
+pub const MAX_BOUND_PROMPTS: usize = 1_000;

@@ -2,14 +2,15 @@
 //! revision of the prompt's scope and records its audit entry with the outbox event in the same
 //! transaction. An audit entry names content hashes and never the template text.
 
-use litellm_domain::ids::{OrgId, PromptId, PromptVersionId, UserId};
+use litellm_domain::ids::{OrgId, PromptId, PromptVersionId, TeamId, UserId};
+use litellm_domain::platform::prompt::allowance::names_hash;
 use litellm_domain::platform::prompt::select::{VersionKey, pick};
 use litellm_domain::platform::prompt::template::{PromptTemplate, SourceKind, VersionOrigin};
 use litellm_ports::config::ConfigScope;
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::platform::{
-    AgentScope, CreatedPrompt, NewPrompt, NewVersion, PatchedVersion, Prompt, PromptRepo,
-    PromptRepoError, PromptVersion,
+    AgentScope, CreatedPrompt, NewPrompt, NewVersion, PatchedVersion, Prompt, PromptBindingRepo,
+    PromptRepo, PromptRepoError, PromptVersion, TeamBinding,
 };
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::{Value, json};
@@ -618,5 +619,74 @@ impl PromptRepo for PgPromptRepo {
             .into_iter()
             .find(|row| row.environment == chosen.environment && row.version_no == chosen.version)
             .map(|row| (prompt, row)))
+    }
+}
+
+impl PromptBindingRepo for PgPromptRepo {
+    async fn team_binding(&self, team: TeamId) -> Result<Option<TeamBinding>, PromptRepoError> {
+        let row = sqlx::query!(
+            "SELECT org_id, allowed_prompts FROM teams WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(team.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(row.map(|row| TeamBinding {
+            org: OrgId::new(from_uuid(row.org_id)),
+            allowed_prompts: row.allowed_prompts,
+        }))
+    }
+
+    async fn set_team_binding(
+        &self,
+        entry: &AuditEntry,
+        team: TeamId,
+        before: &[String],
+        after: &[String],
+    ) -> Result<(), PromptRepoError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let current = sqlx::query!(
+            "SELECT org_id, allowed_prompts FROM teams
+              WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            to_uuid(team.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or(PromptRepoError::NotFound)?;
+        if names_hash(&current.allowed_prompts) != names_hash(before) {
+            return Err(PromptRepoError::VersionConflict);
+        }
+        sqlx::query!(
+            "UPDATE teams SET allowed_prompts = $2, version = version + 1, updated_at = now()
+              WHERE id = $1",
+            to_uuid(team.ulid()),
+            after
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        let org = OrgId::new(from_uuid(current.org_id));
+        bump_scope(&mut tx, Some(org)).await?;
+        let what = Audited {
+            action: "team.prompts_bind",
+            target_kind: "team",
+            target_id: team.to_string(),
+            org: Some(org),
+            team: Some(team),
+        };
+        write_audit_details(
+            &mut tx,
+            entry,
+            what,
+            &json!({
+                "hash_before": names_hash(before),
+                "hash_after": names_hash(after),
+                "count": after.len(),
+            }),
+        )
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)
     }
 }

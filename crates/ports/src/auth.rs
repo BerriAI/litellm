@@ -38,6 +38,8 @@ pub struct KeyRecord {
     pub scopes: BTreeSet<KeyScope>,
     /// Model group names; empty = inherit (D20).
     pub allowed_models: Vec<String>,
+    /// Prompt names the key may reference; empty = none (fail closed).
+    pub allowed_prompts: Vec<String>,
     /// Tag names a request through this key may carry (design §6.1 tag trust).
     pub allowed_tags: Vec<String>,
     /// Tags attached to every request through this key.

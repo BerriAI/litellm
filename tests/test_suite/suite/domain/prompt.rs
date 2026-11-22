@@ -409,3 +409,38 @@ mod template {
         ));
     }
 }
+
+mod allowance {
+    use litellm_domain::platform::prompt::allowance::{PromptAllowance, names_hash};
+
+    fn layer(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_prompt_needs_every_layer_to_list_it() {
+        let allowance = PromptAllowance::from_layers([layer(&["a", "b"]), layer(&["a", "c"])]);
+        assert!(allowance.permits("a"));
+        assert!(!allowance.permits("b"));
+        assert!(!allowance.permits("c"));
+        assert!(!allowance.permits("unknown"));
+    }
+
+    #[test]
+    fn an_empty_layer_or_no_layer_allows_nothing() {
+        let empty_layer = PromptAllowance::from_layers([layer(&["a"]), layer(&[])]);
+        assert!(!empty_layer.permits("a"));
+        assert!(!PromptAllowance::from_layers(Vec::<Vec<String>>::new()).permits("a"));
+        assert!(!PromptAllowance::default().permits("a"));
+    }
+
+    #[test]
+    fn the_names_hash_ignores_order_and_repeats_and_follows_every_name() {
+        let base = names_hash(&layer(&["a", "b"]));
+        assert_eq!(base, names_hash(&layer(&["b", "a", "a"])));
+        assert_eq!(base.len(), 64);
+        assert_ne!(base, names_hash(&layer(&["a"])));
+        assert_ne!(base, names_hash(&layer(&["a", "bb"])));
+        assert_ne!(names_hash(&layer(&["ab"])), names_hash(&layer(&["a", "b"])));
+    }
+}

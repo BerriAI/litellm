@@ -52,6 +52,8 @@ pub struct NewKey {
     pub name: String,
     pub scopes: BTreeSet<KeyScope>,
     pub allowed_models: Vec<String>,
+    /// Prompt names the key may reference; empty = none (fail closed).
+    pub allowed_prompts: Vec<String>,
     pub allowed_tags: Vec<String>,
     pub default_tags: Vec<String>,
     pub limit_policy: Option<LimitPolicy>,

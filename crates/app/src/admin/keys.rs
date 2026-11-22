@@ -29,6 +29,8 @@ use litellm_domain::keys::{KeyFormatError, RotationPolicy, parse_key, render_key
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
 use litellm_domain::limits::LimitPolicy;
+use litellm_domain::platform::limits::MAX_BOUND_PROMPTS;
+use litellm_domain::platform::prompt::template::valid_name as valid_prompt_name;
 use litellm_domain::state::api_key::BlockReason;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo, principal_id};
@@ -72,6 +74,8 @@ pub struct KeyRequest {
     pub name: String,
     pub scopes: BTreeSet<KeyScope>,
     pub allowed_models: Vec<String>,
+    /// The prompts the key may reference; empty = none (fail closed).
+    pub allowed_prompts: Vec<String>,
     pub allowed_tags: Vec<String>,
     pub default_tags: Vec<String>,
     pub limit_policy: Option<LimitPolicy>,
@@ -212,6 +216,8 @@ where
             allowed_routes.as_deref(),
         )
         .await?;
+        self.gate_prompts(actor, target.org, id, &req.allowed_prompts)
+            .await?;
         let k = NewKey {
             id,
             team: req.team,
@@ -220,6 +226,7 @@ where
             name: req.name,
             scopes,
             allowed_models: req.allowed_models,
+            allowed_prompts: req.allowed_prompts,
             allowed_tags: req.allowed_tags,
             default_tags: req.default_tags,
             limit_policy: req.limit_policy,
@@ -516,6 +523,31 @@ where
         Ok(())
     }
 
+    /// Runs the license gate for the prompts a new key is bound to; a key bound to none is core and
+    /// never asks. A rotation or claim copies the list from its predecessor and never asks either.
+    async fn gate_prompts(
+        &self,
+        actor: &Actor,
+        org: Option<OrgId>,
+        key: ApiKeyId,
+        names: &[String],
+    ) -> Result<(), KeyError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let object = GatedObject {
+            kind: "api_key",
+            id: key.to_string(),
+            org,
+        };
+        let after = GatedConfig::Names(names.iter().cloned().collect());
+        self.gate
+            .check_write(actor, FeatureId::ScopedPrompts, None, Some(&after), &object)
+            .await
+            .map_err(gate_error)?;
+        Ok(())
+    }
+
     /// A live record of the same request means the issue already committed (409); one of a
     /// different request is a 422.
     async fn check_replay(&self, idem: &IdempotencyKey) -> Result<(), KeyError> {
@@ -674,6 +706,14 @@ fn validate_request(req: &KeyRequest, now: Timestamp) -> Result<(), KeyError> {
     }
     for tag in req.allowed_tags.iter().chain(&req.default_tags) {
         validate_tag_name(tag).map_err(|e| KeyError::Validation(e.to_string()))?;
+    }
+    if req.allowed_prompts.len() > MAX_BOUND_PROMPTS
+        || req
+            .allowed_prompts
+            .iter()
+            .any(|name| !valid_prompt_name(name))
+    {
+        return invalid("`allowed_prompts` holds too many or invalid prompt names".to_owned());
     }
     req.limit_policy
         .as_ref()

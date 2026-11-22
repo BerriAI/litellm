@@ -28,6 +28,7 @@ use litellm_domain::ids::{
     RouterProfileId, TeamId, UserId,
 };
 use litellm_domain::limits::{LimitScope, ScopeKind};
+use litellm_domain::platform::prompt::allowance::PromptAllowance;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::affinity::AffinityKey;
 use litellm_domain::router::health::HealthState;
@@ -670,6 +671,7 @@ impl World {
             membership: None,
             scopes: BTreeSet::from([KeyScope::Inference]),
             key_admission: KeyAdmission::default(),
+            prompts: PromptAllowance::default(),
             network: KeyNetwork::default(),
             facts: PrincipalFacts {
                 key: None,

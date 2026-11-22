@@ -438,8 +438,8 @@ async fn fetch_teams(
     org_ids: &[Uuid],
 ) -> Result<BTreeMap<OrgId, Vec<TeamRow>>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, org_id, name, limit_policy, version, allowed_models, model_aliases, blocked, \
-         allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, \
+        "SELECT id, org_id, name, limit_policy, version, allowed_models, allowed_prompts, \
+         model_aliases, blocked, allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, \
          store_policy, body_retention_days, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
     )
@@ -456,6 +456,7 @@ async fn fetch_teams(
             limit_policy: policy("teams", r.id, "limit_policy", r.limit_policy)?,
             version: version("teams", r.id, r.version)?,
             allowed_models: r.allowed_models,
+            allowed_prompts: r.allowed_prompts,
             model_aliases: team_aliases(r.id, r.model_aliases)?,
             blocked: r.blocked,
             allowed_tags: tag_names("teams", r.id, "allowed_tags", r.allowed_tags)?,
@@ -484,7 +485,8 @@ async fn fetch_projects(
     org_ids: &[Uuid],
 ) -> Result<BTreeMap<OrgId, Vec<ProjectRow>>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, org_id, team_id, name, limit_policy, allowed_models, priority_class, version \
+        "SELECT id, org_id, team_id, name, limit_policy, allowed_models, allowed_prompts, \
+         priority_class, version \
          FROM projects WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
     )
@@ -499,6 +501,7 @@ async fn fetch_projects(
             name: r.name,
             limit_policy: policy("projects", r.id, "limit_policy", r.limit_policy)?,
             allowed_models: r.allowed_models,
+            allowed_prompts: r.allowed_prompts,
             priority_class: r.priority_class,
             version: version("projects", r.id, r.version)?,
         });
