@@ -28,7 +28,7 @@ CREATE TABLE teams (
   allow_request_modification boolean NOT NULL DEFAULT false,   -- P8 H-T39-2：false = 请求体不得带 guardrails 等字段（fail closed）
   disable_global_guardrails boolean NOT NULL DEFAULT false, opted_out_global_guardrails uuid[] NOT NULL DEFAULT '{}',   -- P8 H-T39-2：默认不退出任何全局 guardrail
   managed_by_provider_id uuid, scim_detached_at timestamptz,   -- P6；外键在身份块（identity_providers 晚于本表创建）
-  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：空 = 不受限
+  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：allowed_prompts 空 = 不得引用任何 prompt（fail closed），allowed_plugins 空 = 不受限
   allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
   body_retention_days integer CHECK (body_retention_days >= 0),   -- P9：NULL 取平台默认，0 为不保留
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
@@ -46,7 +46,7 @@ CREATE TABLE users (
   password_hash text, password_changed_at timestamptz, managed_by_provider_id uuid,   -- P6；外键在身份块
   platform_role_granted_by_provider_id uuid,   -- P6；外键在身份块；仅 IdP 角色同步授予的平台角色有值
   display_name text CHECK (display_name IS NULL OR char_length(display_name) BETWEEN 1 AND 128),   -- P6 Task 24；SSO webhook 返回的显示名
-  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：空 = 不受限
+  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：allowed_prompts 空 = 不得引用任何 prompt（fail closed），allowed_plugins 空 = 不受限
   allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
@@ -56,7 +56,7 @@ CREATE UNIQUE INDEX users_email_live ON users (lower(email)) WHERE deleted_at IS
 CREATE TABLE projects (
   id uuid PRIMARY KEY, org_id uuid NOT NULL, team_id uuid NOT NULL, name text NOT NULL, limit_policy jsonb,
   allowed_models text[] NOT NULL DEFAULT '{}', priority_class text,
-  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：空 = 不受限
+  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：allowed_prompts 空 = 不得引用任何 prompt（fail closed），allowed_plugins 空 = 不受限
   allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
@@ -135,7 +135,7 @@ CREATE TABLE api_keys (
   allowed_passthrough_routes text[], denied_passthrough_routes text[],   -- P4 passthrough_route_acl（Task 24）
   logging_policy jsonb,   -- P8（§8.19.8）
   disable_global_guardrails boolean NOT NULL DEFAULT false,   -- P8 H-T39-2
-  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：空 = 不受限
+  policies text[] NOT NULL DEFAULT '{}', allowed_prompts text[] NOT NULL DEFAULT '{}', allowed_plugins text[] NOT NULL DEFAULT '{}',   -- P9：allowed_prompts 空 = 不得引用任何 prompt（fail closed），allowed_plugins 空 = 不受限
   allowed_search_tools text[] NOT NULL DEFAULT '{}', allowed_harnesses text[] NOT NULL DEFAULT '{}',
   agent_id uuid,   -- P9：agent key（actor agent，§8.23.7）；外键在 agents 之后补加
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),

@@ -163,6 +163,8 @@ pub struct TeamRow {
     pub version: u64,
     /// Model group names the team may use; empty = inherit from the organization (D20).
     pub allowed_models: Vec<String>,
+    /// Prompt names the team may reference; empty = none (fail closed).
+    pub allowed_prompts: Vec<String>,
     /// Requested model name to model group name (§6.3 resolution step 1).
     pub model_aliases: BTreeMap<String, String>,
     pub blocked: bool,
@@ -287,6 +289,8 @@ pub struct ProjectRow {
     pub limit_policy: Option<LimitPolicy>,
     /// Model group names the project may use; empty = inherit from the team (D20).
     pub allowed_models: Vec<String>,
+    /// Prompt names the project may reference; empty = none (fail closed).
+    pub allowed_prompts: Vec<String>,
     pub priority_class: Option<String>,
     pub version: u64,
 }

@@ -513,3 +513,31 @@ pub trait PromptRepo: Send + Sync {
         version: Option<u32>,
     ) -> impl Future<Output = Result<Option<(Prompt, PromptVersion)>, PromptRepoError>> + Send;
 }
+
+/// The prompts a team is bound to and the organization it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamBinding {
+    pub org: OrgId,
+    pub allowed_prompts: Vec<String>,
+}
+
+/// Persistence of the prompt names a team may reference. A write is one transaction that updates
+/// the team, bumps the organization's configuration revision and records the audit entry, whose
+/// details hold content hashes of the lists and never the names.
+pub trait PromptBindingRepo: Send + Sync {
+    /// A live team's binding.
+    fn team_binding(
+        &self,
+        team: litellm_domain::ids::TeamId,
+    ) -> impl Future<Output = Result<Option<TeamBinding>, PromptRepoError>> + Send;
+
+    /// Replaces the binding of `team` when it still equals `before`; another list is
+    /// `VersionConflict`.
+    fn set_team_binding(
+        &self,
+        audit: &AuditEntry,
+        team: litellm_domain::ids::TeamId,
+        before: &[String],
+        after: &[String],
+    ) -> impl Future<Output = Result<(), PromptRepoError>> + Send;
+}

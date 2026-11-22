@@ -5060,9 +5060,14 @@ RBAC：
 - **写入范围**：API 只写 `inline` 与 `dotprompt` 两类 prompt；外部来源类型（gitlab、bitbucket、generic_api、arize_phoenix、langfuse、humanloop）的 prompt 与版本由 Task 9 的同步与按需拉取写入，API 对其写入返回 400 `source_not_authored`。`managed_by = seed` 的 prompt 在仓储层与用例层都拒绝一切写入（409 `seed_managed`）。
 - **`prompts/test`（偏离计划）**：计划写"渲染后经 `SubCallRunner::chat` 强制流式并按调用者计费"，但 `SubCallRunner::chat` 拒绝流式，且管理 actor 没有数据面 `Principal`。本任务的 `test` 渲染并返回将要发送的流式 chat 请求体（`model`、`messages`、`params`，`stream` 恒为 `true`），不执行上游调用，渲染规则与请求路径一致（变量行首角色标记拒绝、input schema 类型检查、缺变量 400 `prompt_render_error`）；真正执行与计费作为 Task 54、Task 55 的登记债务（需要管理调用者到数据面主体的映射与流式子调用入口）。调用者需对 `org_id` 有写权限。
 - **读权限（未改授权矩阵，待用户裁定）**：当前授权矩阵里 Member 与 Viewer 没有 `Read(Prompts)`，所以设计中"本组织成员可读内容、viewer 只读元数据"尚未落地，管理 API 的读由 platform_admin、platform_viewer 与 org_admin 提供；成员对 prompt 的实际使用走请求路径（Task 8）。扩展授权矩阵需要用户单独裁定，本任务不改。
-- **`allowed_prompts`**：用例以 `AllowedPrompts`（无限制或名称集合）约束列表与 `info`、`versions`，未列出的 prompt 一律 404。key 与 team 上的 `allowed_prompts` 列尚未接入 `Principal` 与 keys、teams 管理面，管理路由暂传 `Unrestricted`；`Gate::check_write(ScopedPrompts)` 对绑定变更的判定随该接入一起做（Task 8 的请求路径需要同一接入）。
+- **`allowed_prompts`**：用例以 `AllowedPrompts`（无限制或名称集合）约束列表与 `info`、`versions`，未列出的 prompt 一律 404。管理路由暂传 `Unrestricted`（管理调用者不是带绑定的 key）；key、project、team 的 `allowed_prompts` 已接入 `Principal`，绑定写入与许可判定见下面 Task 8 第 0 步的回写。
 - **全局 prompt 的可见性**：全局 prompt 只经 `grants.prompt_id` 的直接授权对组织、团队、项目可见（`access_group_members` 没有 prompt 列）；授权管理接口不在本任务内。
 - **审计与幂等**：审计只写 `environment`、`version_no` 与内容哈希，PATCH 写 `hash_before` 与 `hash_after`，不含模板文本；POST 创建支持 `Idempotency-Key`（同键同请求 200 回放，同键异请求 422），PUT 与 PATCH 用 `If-Match` 比较 prompt 行的 `version`，每次写入（含追加版本与原地修改）使其加一。
+
+实现回写（P9 Task 8 第 0 步，`allowed_prompts` 接入，用户标准裁定"取推荐项"，偏离已记录）：
+- **语义（偏离 DDL 注释与"空 = 不受限"的惯例）**：key、project、team 三层的 `allowed_prompts` 是 allowlist，空列表表示不得引用任何 prompt（fail closed）。`Principal.prompts`（`PromptAllowance`）由 key、project（有则）、team 三层的列表组成，一个 prompt 名称必须被每一层同时列出才被允许，任何一层为空、名称未知、或没有任何层都拒绝。无 key 的调用者（JWT、webhook、trusted header）与系统主体只有 team 层。`scripts/schema.sql` 里这几列的注释已改为"空 = 不得引用任何 prompt"。组织没有该列，所以组织层不参与；解析一个被允许的名称时仍只在调用者组织的私有 prompt 与授予它的全局 prompt 中查找，组织之外的 prompt 等同不存在（Task 8 实现）。
+- **绑定写入点**：创建 key 的 `KeyRequest.allowed_prompts`（名称合法且至多 1000 个，列出任何名称需 `scoped_prompts` 许可，`Gate::check_write` 以 `GatedConfig::Names` 分类，绑定为空不问许可，轮换与认领从前任复制）；`PromptBindings::set` 改 team 的绑定（`Action::Write(Teams)`，team 不可读按 404，可读不可写按 403；首次绑定或加名称需许可，缩小与清空不需要；写入同一事务更新 team、使组织配置修订加一并写 `team.prompts_bind` 审计，审计只含两个列表的 SHA-256、数量，不含名称；并发修改按预期列表比较，不一致为冲突）。project 层只读接入（列已有，写入面不在本任务）。keys、teams 目前没有 HTTP 管理路由，所以绑定写入先以用例层提供。
+- **授权矩阵不变**：Member、Viewer 的 `Read(Prompts)` 仍待用户裁定。
 
 ---
 
