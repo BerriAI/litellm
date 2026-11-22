@@ -402,7 +402,7 @@ pub struct BacklogSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventMeta {
     pub mock: bool,
-    pub controls_used: Vec<String>,
+    pub controls_used: Vec<serde_json::Value>,
     pub credential_source: Option<String>,
     pub routing_decision: Option<serde_json::Value>,
     /// The request's W3C trace context and the instants of the attempt: carried by the event

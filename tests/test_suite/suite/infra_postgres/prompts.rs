@@ -102,6 +102,14 @@ fn org(ids: &FixtureIds) -> OrgId {
     OrgId::new(ids.org)
 }
 
+fn scope(ids: &FixtureIds) -> AgentScope {
+    AgentScope {
+        org: org(ids),
+        team: Some(TeamId::new(ids.team)),
+        project: None,
+    }
+}
+
 fn template(text: &str) -> PromptTemplate {
     PromptTemplate::from_value(&json!({"content": text, "metadata": {"model": "m"}})).unwrap()
 }
@@ -177,7 +185,7 @@ async fn versions_are_numbered_per_environment_and_resolve_follows_the_selection
 
         let (_, served) = h
             .repo
-            .resolve(owner, "greet", None, None)
+            .resolve_visible(scope(&h.a), "greet", None, None)
             .await
             .unwrap()
             .unwrap();
@@ -187,34 +195,27 @@ async fn versions_are_numbered_per_environment_and_resolve_follows_the_selection
         );
         let (_, dev) = h
             .repo
-            .resolve(owner, "greet", Some("development"), None)
+            .resolve_visible(scope(&h.a), "greet", Some("development"), None)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(dev.version_no, 2);
         let (_, first) = h
             .repo
-            .resolve(owner, "greet", Some("development"), Some(1))
+            .resolve_visible(scope(&h.a), "greet", Some("development"), Some(1))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(first.template.content(), "dev one");
         let missing = h
             .repo
-            .resolve(owner, "greet", Some("production"), Some(2))
+            .resolve_visible(scope(&h.a), "greet", Some("production"), Some(2))
             .await
             .unwrap();
         assert!(missing.is_none());
-        assert!(
-            h.repo
-                .resolve(None, "greet", None, None)
-                .await
-                .unwrap()
-                .is_none()
-        );
         let elsewhere = h
             .repo
-            .resolve(Some(org(&h.b)), "greet", None, None)
+            .resolve_visible(scope(&h.b), "greet", None, None)
             .await
             .unwrap();
         assert!(elsewhere.is_none());
@@ -364,10 +365,21 @@ async fn a_soft_delete_hides_every_version_frees_the_name_and_drops_grants() {
         .execute(&h.pool)
         .await
         .unwrap();
+        let before = h
+            .repo
+            .resolve_visible(scope(&h.a), "gone", None, None)
+            .await
+            .unwrap();
+        assert!(before.is_some());
         h.repo.soft_delete(&entry(), id).await.unwrap();
         assert!(h.repo.get(id).await.unwrap().is_none());
         assert!(h.repo.versions(id).await.unwrap().is_empty());
-        assert!(h.repo.resolve(None, "gone", None, None).await.unwrap().is_none());
+        let gone = h
+            .repo
+            .resolve_visible(scope(&h.a), "gone", None, None)
+            .await
+            .unwrap();
+        assert!(gone.is_none());
         let grants = sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM grants WHERE prompt_id = $1"#,
             to_uuid(id.ulid())
@@ -526,6 +538,55 @@ async fn every_write_bumps_the_revision_of_its_own_scope_only() {
         create(&h, &new_prompt(None, "g", "development", "x")).await;
         assert_eq!(h.revision(ConfigScope::Global).await, g0 + 1);
         assert_eq!(h.revision(a).await, a0 + 1);
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_prompt_resolves_only_for_the_organization_it_belongs_to_or_was_granted_to() {
+    bounded(async {
+        let h = harness("prompt_repo_resolve_visible").await;
+        let own = create(&h, &new_prompt(Some(org(&h.a)), "shared", "development", "own")).await;
+        let global = create(&h, &new_prompt(None, "shared", "development", "global")).await;
+        create(&h, &new_prompt(None, "ungranted", "development", "x")).await;
+        let foreign = create(&h, &new_prompt(Some(org(&h.b)), "foreign", "development", "x")).await;
+        sqlx::query!(
+            "INSERT INTO grants (id, prompt_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+            to_uuid(Ulid::new()),
+            to_uuid(global.ulid()),
+            to_uuid(h.a.org),
+            to_uuid(h.a.user)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO grants (id, prompt_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+            to_uuid(Ulid::new()),
+            to_uuid(global.ulid()),
+            to_uuid(h.b.org),
+            to_uuid(h.b.user)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let found = |ids: &FixtureIds, name: &'static str| {
+            let scope = scope(ids);
+            let repo = h.repo.clone();
+            async move {
+                repo.resolve_visible(scope, name, None, None)
+                    .await
+                    .unwrap()
+                    .map(|(prompt, _)| prompt.id)
+            }
+        };
+        assert_eq!(found(&h.a, "shared").await, Some(own), "an own prompt shadows a global one");
+        assert_eq!(found(&h.b, "shared").await, Some(global), "a granted global prompt resolves");
+        assert_eq!(found(&h.a, "ungranted").await, None);
+        assert_eq!(found(&h.a, "foreign").await, None, "another organization's prompt does not exist");
+        assert_eq!(found(&h.b, "foreign").await, Some(foreign));
         h.close().await;
     })
     .await;

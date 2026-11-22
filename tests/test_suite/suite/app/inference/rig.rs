@@ -28,7 +28,9 @@ use litellm_app::inference::{
     CallAdmission, CallCache, CallPipeline, CapabilitySource, ChatEndpoint, CredentialResolver,
     Inbound, InferenceConfig, PipelineServices, Tokenizers,
 };
+use litellm_app::license::{RuntimeDecision, RuntimeGate};
 use litellm_app::plugins::PluginBinding;
+use litellm_app::prompts::RepoPromptExpander;
 use litellm_app::responses::{ResponsesConfig, ResponsesService, StoredResponses};
 use litellm_app::router::Router;
 use litellm_app::router::health::HealthView;
@@ -38,15 +40,18 @@ use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::controls::rules::Capability;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
+use litellm_domain::license::feature::FeatureId;
 use litellm_domain::router::affinity::AffinityKey;
 use litellm_domain::router::health::HealthState;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint};
 use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::kek::PgKekStore;
+use litellm_infra_postgres::prompts::PgPromptRepo;
 use litellm_infra_postgres::responses::PgResponseRepo;
 use litellm_infra_postgres::revision::bump;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
+use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine};
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
@@ -580,7 +585,23 @@ pub(crate) struct Rig {
     pub(in crate::app) sessions_store: Arc<FlakySessions>,
     pub(crate) session_fallback: Arc<ScriptedFallback>,
     pub(crate) guardrails: Arc<GuardrailSlot>,
+    pub(crate) prompt_gate: Arc<PromptGate>,
     pub(in crate::app) _health: TestRedis,
+}
+
+/// The runtime license decision for scoped prompts: allowed until a test sets another.
+pub(crate) struct PromptGate(Mutex<RuntimeDecision>);
+
+impl PromptGate {
+    pub(crate) fn set(&self, decision: RuntimeDecision) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = decision;
+    }
+}
+
+impl RuntimeGate for PromptGate {
+    fn runtime(&self, _: FeatureId, _: &str) -> RuntimeDecision {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The guardrail binder of the rig: none until a test installs one.
@@ -784,6 +805,7 @@ impl Rig {
         let metrics = Arc::new(MetricsRegistry::with_prometheus(whitelist, prometheus).unwrap());
         let attached = Arc::new(super::attached::ScriptedAttached::default());
         let guardrails = Arc::new(GuardrailSlot(Mutex::new(Arc::new(NoGuardrails))));
+        let prompt_gate = Arc::new(PromptGate(Mutex::new(RuntimeDecision::Allowed)));
         let plans = Arc::new(Mutex::new(Vec::new()));
         let admit_delay = Arc::new(AtomicU64::new(0));
         let admit_window = Window::default();
@@ -921,6 +943,11 @@ impl Rig {
             }),
             plugins: Arc::from(plugins),
             guardrails: Arc::clone(&guardrails) as Arc<dyn GuardrailBinder>,
+            prompts: Arc::new(RepoPromptExpander::new(
+                PgPromptRepo::new(&stack.pools),
+                MiniJinjaEngine::new(EngineLimits::default()),
+                Arc::clone(&prompt_gate) as Arc<dyn RuntimeGate>,
+            )),
             attached: Arc::clone(&attached) as Arc<dyn litellm_app::inference::AttachedRuntime>,
             providers,
             snapshot: handle,
@@ -985,6 +1012,7 @@ impl Rig {
             sessions_store,
             session_fallback,
             guardrails,
+            prompt_gate,
             _health: health_redis,
         }
     }
