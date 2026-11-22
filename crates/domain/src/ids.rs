@@ -160,6 +160,7 @@ define_ulid_id!(
     EmailDomainClaimId,
     JwtKeyMappingId,
     PromptId,
+    PromptVersionId,
     PolicyId,
     SkillId,
     BlobId,

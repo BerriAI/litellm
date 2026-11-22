@@ -5,3 +5,4 @@ pub mod dotprompt;
 pub mod merge;
 pub mod reference;
 pub mod select;
+pub mod template;
