@@ -168,8 +168,7 @@ pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= NAME_MAX_CHARS
         && !name.chars().any(char::is_control)
-        && reference::parse(name, None)
-            .is_ok_and(|parsed| parsed.version.is_none() && parsed.name == name)
+        && reference::parse(name, None).is_ok_and(|parsed| parsed.name == name)
 }
 
 pub fn valid_environment(environment: &str) -> bool {
