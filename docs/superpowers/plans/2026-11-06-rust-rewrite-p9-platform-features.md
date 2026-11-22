@@ -332,6 +332,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**（真实 PG）：`app::prompts::put_appends_and_patch_edits_in_place_with_before_after_hash_in_audit`、`seed_managed_prompt_modification_is_409`、`org_private_prompt_is_invisible_to_other_orgs`（跨租户）、`global_prompt_visible_only_with_grant`、`member_reads_content_viewer_reads_metadata_only`、`allowed_prompts_filters_list_and_hides_unauthorized_reference_as_404`、`write_requires_platform_admin_for_global_and_org_admin_for_private`、`invalid_template_is_rejected_at_write`、`delete_is_soft_and_hides_every_version`、`test_endpoint_bills_the_caller_and_forces_stream`、`stale_if_match_is_rejected`、`prompt_content_is_not_written_to_logs_or_audit_details`（审计只含 hash）。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::prompts:: infra_postgres::prompts:: api_http::prompts::`，含 `sqlx-prepare --check`。
 - [ ] **Step 5: 提交** `feat(prompts): prompt registry, versions and admin api`。
+- **实现回写（E-P9T7）**：`prompts/test` 渲染并返回流式 chat 请求，不执行上游调用（`SubCallRunner::chat` 拒绝流式，管理 actor 无数据面主体），执行与计费登记为 Task 54、55 债务；授权矩阵不改，Member 与 Viewer 的读待用户裁定；`allowed_prompts` 以 `AllowedPrompts` 值传入，key、team 列接入与 `Gate::check_write(ScopedPrompts)` 随 Task 8 的接入；API 只写 inline 与 dotprompt 两类。详见设计 §8.23.1 实现回写。
 
 ### Task 8: 请求路径展开：`PromptExpander` 在 `freeze` 中先于模型解析（§8.23.1 请求路径，§4.2 第 2 步，D4、E-8、OD-12）
 

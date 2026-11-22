@@ -78,9 +78,9 @@ fn db(error: impl std::fmt::Display) -> PromptRepoError {
 }
 
 fn write_error(error: sqlx::Error) -> PromptRepoError {
-    let duplicate = error
-        .as_database_error()
-        .is_some_and(|d| d.code().as_deref() == Some("23505") && d.constraint() == Some(NAME_INDEX));
+    let duplicate = error.as_database_error().is_some_and(|d| {
+        d.code().as_deref() == Some("23505") && d.constraint() == Some(NAME_INDEX)
+    });
     if duplicate {
         PromptRepoError::DuplicateName
     } else {

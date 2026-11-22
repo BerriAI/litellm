@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::Deserializer;
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 
@@ -45,7 +45,10 @@ pub struct PromptTemplate {
 }
 
 impl PromptTemplate {
-    pub fn new(content: String, metadata: Map<String, Value>) -> Result<PromptTemplate, TemplateInvalid> {
+    pub fn new(
+        content: String,
+        metadata: Map<String, Value>,
+    ) -> Result<PromptTemplate, TemplateInvalid> {
         if content.len() > CONTENT_MAX_BYTES {
             return Err(TemplateInvalid::ContentTooLarge);
         }
@@ -66,7 +69,10 @@ impl PromptTemplate {
 
     pub fn from_value(value: &Value) -> Result<PromptTemplate, TemplateInvalid> {
         let object = value.as_object().ok_or(TemplateInvalid::Shape)?;
-        if object.keys().any(|key| key != "content" && key != "metadata") {
+        if object
+            .keys()
+            .any(|key| key != "content" && key != "metadata")
+        {
             return Err(TemplateInvalid::Shape);
         }
         let content = object
@@ -162,7 +168,8 @@ pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= NAME_MAX_CHARS
         && !name.chars().any(char::is_control)
-        && reference::parse(name, None).is_ok_and(|parsed| parsed.version.is_none() && parsed.name == name)
+        && reference::parse(name, None)
+            .is_ok_and(|parsed| parsed.version.is_none() && parsed.name == name)
 }
 
 pub fn valid_environment(environment: &str) -> bool {
@@ -177,19 +184,24 @@ pub fn valid_environment(environment: &str) -> bool {
 /// `---` line closes it (the reference `^---\s*\n(.*?)\n---\s*\n(.*)$`).
 fn split_frontmatter(source: &str) -> Option<(&str, &str)> {
     let rest = source.strip_prefix("---")?;
-    let rest = rest.trim_start_matches([' ', '\t', '\r']);
-    let rest = rest.strip_prefix('\n')?;
-    let mut offset = 0;
-    for line in rest.split_inclusive('\n') {
-        let bare = line.trim_end_matches(['\n', '\r']);
-        if bare.trim_end() == "---" && bare.starts_with("---") && line.ends_with('\n') {
-            let yaml = rest.get(..offset)?.trim_end_matches(['\n', '\r']);
-            let body = rest.get(offset + line.len()..)?;
-            return Some((yaml, body));
-        }
-        offset += line.len();
-    }
-    None
+    let gap = rest.len() - rest.trim_start().len();
+    let starts = rest
+        .get(..gap)?
+        .match_indices('\n')
+        .map(|(at, _)| at + 1)
+        .rev();
+    starts
+        .filter_map(|start| rest.get(start..))
+        .find_map(closing_line)
+}
+
+fn closing_line(tail: &str) -> Option<(&str, &str)> {
+    tail.match_indices('\n').find_map(|(at, _)| {
+        let after = tail.get(at + 1..)?.strip_prefix("---")?;
+        let gap = after.len() - after.trim_start().len();
+        let last_newline = after.get(..gap)?.rfind('\n')?;
+        Some((tail.get(..at)?, after.get(last_newline + 1..)?))
+    })
 }
 
 fn frontmatter(yaml: &str) -> Result<Map<String, Value>, TemplateInvalid> {

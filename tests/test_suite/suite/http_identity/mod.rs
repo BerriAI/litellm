@@ -7,6 +7,7 @@ mod admin_diagnostics;
 mod admin_identity;
 mod admin_invitations;
 pub(crate) mod admin_license;
+mod admin_prompts;
 mod admin_scim;
 mod auth_v1;
 mod extract;

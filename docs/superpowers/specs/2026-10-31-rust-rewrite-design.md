@@ -5054,6 +5054,16 @@ RBAC：
 
 失败处理：模板渲染失败（缺变量、超限）返回 400 `prompt_render_error`，不调用上游，不产生费用。
 
+实现回写（P9 Task 7，用户标准裁定"取推荐项"，均为偏离或补充，已记录）：
+- **模板存储形态**：`prompt_versions.template` 存 `{"content": <含占位符的文本>, "metadata": <.prompt 前置 YAML 对象>}`，与旧 `/utils/dotprompt_json_converter` 返回的 `{content, metadata}` 同形；`model` 取 `metadata.model`，请求参数取 `metadata` 中除 `model`、`input`、`output` 之外的全部键，`input.schema` 是变量名到类型名的映射，写入时校验，渲染前对已给出的变量按声明类型检查。`content_hash` 是该 JSON 规范化（键排序）后的 SHA-256。前置 YAML 解析按节点预算读取（上限 10 000 个节点），锚点与别名展开超限按 `TooComplex` 拒绝，防止指数展开。前置块的切分与参考源正则 `^---\s*\n(.*?)\n---\s*\n(.*)$` 等价，空白行归入分隔符，所以正文不以空行开头。
+- **名称规则**：prompt 名称不得以 `.v` 加数字结尾（请求会把它读成版本），长度至多 128 个字符且无控制字符；environment 为 `[A-Za-z0-9_.-]{1,64}`。
+- **写入范围**：API 只写 `inline` 与 `dotprompt` 两类 prompt；外部来源类型（gitlab、bitbucket、generic_api、arize_phoenix、langfuse、humanloop）的 prompt 与版本由 Task 9 的同步与按需拉取写入，API 对其写入返回 400 `source_not_authored`。`managed_by = seed` 的 prompt 在仓储层与用例层都拒绝一切写入（409 `seed_managed`）。
+- **`prompts/test`（偏离计划）**：计划写"渲染后经 `SubCallRunner::chat` 强制流式并按调用者计费"，但 `SubCallRunner::chat` 拒绝流式，且管理 actor 没有数据面 `Principal`。本任务的 `test` 渲染并返回将要发送的流式 chat 请求体（`model`、`messages`、`params`，`stream` 恒为 `true`），不执行上游调用，渲染规则与请求路径一致（变量行首角色标记拒绝、input schema 类型检查、缺变量 400 `prompt_render_error`）；真正执行与计费作为 Task 54、Task 55 的登记债务（需要管理调用者到数据面主体的映射与流式子调用入口）。调用者需对 `org_id` 有写权限。
+- **读权限（未改授权矩阵，待用户裁定）**：当前授权矩阵里 Member 与 Viewer 没有 `Read(Prompts)`，所以设计中"本组织成员可读内容、viewer 只读元数据"尚未落地，管理 API 的读由 platform_admin、platform_viewer 与 org_admin 提供；成员对 prompt 的实际使用走请求路径（Task 8）。扩展授权矩阵需要用户单独裁定，本任务不改。
+- **`allowed_prompts`**：用例以 `AllowedPrompts`（无限制或名称集合）约束列表与 `info`、`versions`，未列出的 prompt 一律 404。key 与 team 上的 `allowed_prompts` 列尚未接入 `Principal` 与 keys、teams 管理面，管理路由暂传 `Unrestricted`；`Gate::check_write(ScopedPrompts)` 对绑定变更的判定随该接入一起做（Task 8 的请求路径需要同一接入）。
+- **全局 prompt 的可见性**：全局 prompt 只经 `grants.prompt_id` 的直接授权对组织、团队、项目可见（`access_group_members` 没有 prompt 列）；授权管理接口不在本任务内。
+- **审计与幂等**：审计只写 `environment`、`version_no` 与内容哈希，PATCH 写 `hash_before` 与 `hash_after`，不含模板文本；POST 创建支持 `Idempotency-Key`（同键同请求 200 回放，同键异请求 422），PUT 与 PATCH 用 `If-Match` 比较 prompt 行的 `version`，每次写入（含追加版本与原地修改）使其加一。
+
 ---
 
 #### 8.23.2 策略引擎

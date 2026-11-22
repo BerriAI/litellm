@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use litellm_domain::authz::{Action, AdminResource, Caller, Decision, RoleScope, Target, authorize};
+use litellm_domain::authz::{
+    Action, AdminResource, Caller, Decision, RoleScope, Target, authorize,
+};
 use litellm_domain::ids::{EventId, OrgId, PromptId, PromptVersionId, UserId};
 use litellm_domain::platform::prompt::dotprompt::{split_roles, variables_forge_roles};
 use litellm_domain::platform::prompt::merge::Params;
@@ -260,7 +262,11 @@ where
 
     async fn load_for_write(&self, actor: &Actor, id: PromptId) -> Result<Prompt, PromptError> {
         let prompt = self.load(actor, id, &AllowedPrompts::Unrestricted).await?;
-        if !allowed(actor, Action::Write(AdminResource::Prompts), prompt.owner_org) {
+        if !allowed(
+            actor,
+            Action::Write(AdminResource::Prompts),
+            prompt.owner_org,
+        ) {
             return Err(PromptError::Forbidden);
         }
         if prompt.managed_by_seed {
@@ -456,9 +462,7 @@ where
             .map_err(PromptError::Render)?;
         let rendered_messages: Vec<Value> = split_roles(&rendered)
             .into_iter()
-            .map(|message| {
-                json!({"role": message.role.as_str(), "content": message.content})
-            })
+            .map(|message| json!({"role": message.role.as_str(), "content": message.content}))
             .collect();
         if rendered_messages.is_empty() {
             return Err(PromptError::NoMessages);
