@@ -7228,6 +7228,128 @@ async def test_a_router_sends_the_callers_fields_and_none_of_the_deployments(
     }
 
 
+_LOOKUP_TOOLS: Final[tuple[Mapping[str, str], ...]] = (MappingProxyType({"type": "function", "name": "lookup"}),)
+
+
+def _native_caller(through_router: bool, **router_options: object) -> tuple[object, Mapping[str, object]]:
+    if not through_router:
+        return litellm, MappingProxyType({"model": "openai/gpt-6-luna", "api_key": "caller-key"})
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "decider", "litellm_params": {"model": "openai/gpt-6-luna", "api_key": "deployment-key"}}
+        ],
+        num_retries=0,
+        **router_options,
+    )
+    return router, MappingProxyType({"model": "decider"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("through_router", (False, True), ids=("sdk", "router"))
+@pytest.mark.parametrize("method", ("decisions", "adecisions"))
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (("stream", True), ("stream", False), ("tools", [dict(_LOOKUP_TOOLS[0])]), ("tools", [])),
+    ids=("stream_true", "stream_false", "tools", "empty_tools"),
+)
+async def test_openai_refuses_any_stream_or_tools_value_unless_the_call_drops_params(
+    through_router: bool,
+    method: str,
+    field: str,
+    value: object,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+    target, connection = _native_caller(through_router)
+    request: Final = {**connection, "input": "review", "questions": _PREDICATE_QUESTIONS, field: value}
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=rf"\['{field}'\].*drop_params") as caught:
+        await _decide(target, method, **request)
+    assert caught.value.status_code == 400
+    assert not route.called
+
+    await _decide(target, method, **request, drop_params=True)
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "gpt-6-luna",
+        "input": "review",
+        "questions": list(_PREDICATE_QUESTIONS),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("through_router", (False, True), ids=("sdk", "router"))
+@pytest.mark.parametrize("method", ("decisions", "adecisions"))
+@pytest.mark.parametrize("in_extra_body", (False, True), ids=("top_level", "extra_body"))
+async def test_extra_query_is_never_sent_in_an_openai_body(
+    through_router: bool, method: str, in_extra_body: bool, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+    target, connection = _native_caller(through_router)
+    extra_query: Final = {"extra_query": {"probe": "1"}}
+    option: Final = {"extra_body": extra_query} if in_extra_body else extra_query
+
+    await _decide(target, method, **connection, input="review", questions=_PREDICATE_QUESTIONS, **option)
+
+    assert str(route.calls[0].request.url) == _OPENAI_DECISIONS_URL
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "gpt-6-luna",
+        "input": "review",
+        "questions": list(_PREDICATE_QUESTIONS),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("method", ("decisions", "adecisions"))
+async def test_router_default_params_never_reach_an_openai_body(method: str, respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+    router, connection = _native_caller(
+        True, default_litellm_params={"temperature": 0.4, "router_default_field": "default value"}
+    )
+
+    await _decide(router, method, **connection, input="review", questions=_PREDICATE_QUESTIONS, **_UNKNOWN_FIELD)
+
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "gpt-6-luna",
+        "input": "review",
+        "questions": list(_PREDICATE_QUESTIONS),
+        **_UNKNOWN_FIELD,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("method", ("decisions", "adecisions"))
+@pytest.mark.parametrize(
+    "defaults",
+    (
+        {"stream": False, "tools": []},
+        {"stream": True, "tools": [dict(_LOOKUP_TOOLS[0])]},
+        {"extra_body": {"stream": False, "tools": [dict(_LOOKUP_TOOLS[0])]}},
+    ),
+    ids=("empty", "filled", "extra_body"),
+)
+async def test_router_default_stream_or_tools_is_neither_refused_nor_sent(
+    method: str, defaults: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+    router, connection = _native_caller(True, default_litellm_params=dict(defaults))
+
+    await _decide(router, method, **connection, input="review", questions=_PREDICATE_QUESTIONS)
+
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "gpt-6-luna",
+        "input": "review",
+        "questions": list(_PREDICATE_QUESTIONS),
+    }
+
+
 _TRANSLATED_OPENAI_FORMAT: Final[tuple[tuple[str, str, str], ...]] = (
     (
         "vercel_ai_gateway/openai/gpt-6-luna-decisions",

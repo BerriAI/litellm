@@ -377,6 +377,7 @@ def test_every_deployment_refusing_media_still_picks(make_core: MakeCore, host: 
 _RANKING: Final = {"type": "ranking", "name": "remedy", "instructions": "Rank the remedies"}
 _IS_IT: Final = {"type": "predicate", "name": "is_it", "instructions": "Is it true?"}
 _TEXT_INSTRUCTION: Final = {"type": "input_text", "text": "Is it true?"}
+_FUTURE_INSTRUCTION: Final = {"type": "input_future", "value": 1}
 
 
 @pytest.mark.parametrize(
@@ -385,9 +386,10 @@ _TEXT_INSTRUCTION: Final = {"type": "input_text", "text": "Is it true?"}
         [_RANKING],
         [{**_IS_IT, "rubric": "strict"}],
         [{**_IS_IT, "instructions": [_TEXT_INSTRUCTION, _RECEIPT]}],
+        [{**_IS_IT, "instructions": [_TEXT_INSTRUCTION, _FUTURE_INSTRUCTION]}],
         [{**_IS_IT, "name": f"question_{number}"} for number in range(129)],
     ],
-    ids=["unknown_type", "unknown_field", "instruction_image", "129_questions"],
+    ids=["unknown_type", "unknown_field", "instruction_image", "instruction_unknown_type", "129_questions"],
 )
 @pytest.mark.parametrize("op", ["adecisions", "decisions"])
 def test_questions_only_openai_takes_skip_the_deployment_that_translates_them(
@@ -407,9 +409,22 @@ def test_questions_only_openai_takes_skip_the_deployment_that_translates_them(
         ([{**_IS_IT, "rubric": "strict"}], ["no-json"] * 3),
         ([{**_IS_IT, "instructions": [_TEXT_INSTRUCTION, _RECEIPT]}], ["no-json"] * 3),
         ([{**_IS_IT, "instructions": [_RECEIPT]}], ["json"] * 3),
+        ([{**_IS_IT, "instructions": [_TEXT_INSTRUCTION, _FUTURE_INSTRUCTION]}], ["no-json"] * 3),
+        ([{**_IS_IT, "instructions": [{**_TEXT_INSTRUCTION, "rubric": "strict"}]}], ["no-json"] * 3),
+        ([{**_IS_IT, "instructions": [_TEXT_INSTRUCTION, "Is it?"]}], ["no-json"] * 3),
+        ([{**_IS_IT, "instructions": [_FUTURE_INSTRUCTION]}], ["json"] * 3),
         ([_RANKING], ["json"] * 3),
     ],
-    ids=["unknown_field", "instruction_image", "only_an_image", "unknown_type"],
+    ids=[
+        "unknown_field",
+        "instruction_image",
+        "only_an_image",
+        "instruction_unknown_type",
+        "instruction_unknown_field",
+        "instruction_not_an_object",
+        "only_an_unknown_part",
+        "unknown_type",
+    ],
 )
 def test_drop_params_skips_the_deployment_that_translates_only_when_dropping_cannot_make_questions_fit(
     make_core: MakeCore, host: EndpointHost, questions: list[Mapping[str, object]], expected: list[str]

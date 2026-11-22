@@ -733,6 +733,57 @@ def test_a_non_string_openai_format_safety_identifier_is_left_to_openai_unless_t
         assert dropped_call["body"] == _OPENAI.upstream_body()
 
 
+@pytest.mark.parametrize(("field", "value"), (("stream", False), ("tools", [])), ids=("stream", "tools"))
+def test_openai_refuses_stream_and_tools_even_empty_unless_the_deployment_drops_params(
+    gateway: Gateway, field: str, value: JsonValue
+) -> None:
+    with gateway.scenario() as scenario:
+        handle: Final = _register(scenario, _OPENAI.upstream_reply())
+        refused: Final = _decide(gateway, _deployment(scenario, handle, _OPENAI), **{field: value})
+        assert refused.status_code == 400, refused.text
+        assert f"['{field}']" in refused.text and "drop_params" in refused.text, refused.text
+        assert _upstream_calls(gateway, handle) == []
+
+        dropping: Final = _deployment(scenario, handle, _OPENAI, drop_params=True)
+        accepted: Final = _decide(gateway, dropping, **{field: value})
+        assert accepted.status_code == 200, accepted.text
+        assert [call["body"] for call in _upstream_calls(gateway, handle)] == [_OPENAI.upstream_body()]
+
+
+def test_openai_never_gets_extra_query_in_the_body(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        handle: Final = _register(scenario, _OPENAI.upstream_reply())
+        model: Final = _deployment(scenario, handle, _OPENAI)
+        response: Final = _decide(gateway, model, extra_query={"probe": "1"})
+        assert response.status_code == 200, response.text
+        (call,) = _upstream_calls(gateway, handle)
+        assert call["body"] == _OPENAI.upstream_body()
+
+
+def test_a_system_one_provider_refuses_an_unknown_instruction_part_unless_the_deployment_drops_params(
+    gateway: Gateway,
+) -> None:
+    instructions: Final[list[JsonValue]] = [
+        {"type": "input_text", "text": "Is this a defect?"},
+        {"type": "input_future", "value": 1},
+    ]
+    questions: Final[list[JsonValue]] = [
+        {"type": "predicate", "name": "defect", "instructions": instructions},
+        *_QUESTIONS[1:],
+    ]
+    with gateway.scenario() as scenario:
+        handle: Final = _register(scenario, _PERPLEXITY.upstream_reply())
+        refused: Final = _decide(gateway, _deployment(scenario, handle, _PERPLEXITY), questions=questions)
+        assert refused.status_code == 400, refused.text
+        assert "input_future in question instructions" in refused.text and "drop_params" in refused.text, refused.text
+        assert _upstream_calls(gateway, handle) == []
+
+        dropping: Final = _deployment(scenario, handle, _PERPLEXITY, drop_params=True)
+        accepted: Final = _decide(gateway, dropping, questions=questions)
+        assert accepted.status_code == 200, accepted.text
+        assert [call["body"] for call in _upstream_calls(gateway, handle)] == [_PERPLEXITY.upstream_body()]
+
+
 def test_openai_gets_fields_litellm_does_not_know_as_sent(gateway: Gateway) -> None:
     question: Final[dict[str, JsonValue]] = {**_PREDICATE, "rubric": "strict"}
     with gateway.scenario() as scenario:

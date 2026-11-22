@@ -33,6 +33,7 @@ _LITELLM_ONLY_FIELDS: Final = frozenset(
         "disable_global_guardrails",
         "extra_body",
         "extra_headers",
+        "extra_query",
         "failure_callback",
         "guardrail_config",
         "guardrail_to_apply",
@@ -51,9 +52,9 @@ _LITELLM_ONLY_FIELDS: Final = frozenset(
         "user_config",
     )
 )
-_FIELDS_EXTRA_BODY_CANNOT_SET: Final = frozenset(("model", "input", "questions", "stream"))
-_INSTRUCTION_PART_TYPES: Final = ("input_text", "input_image", "input_json")
-_TEXT_PART_FIELDS: Final = frozenset(("type", "text", "prompt_cache_breakpoint"))
+_FIELDS_EXTRA_BODY_CANNOT_SET: Final = frozenset(("model", "input", "questions", "stream", "extra_query"))
+_FIELDS_ONLY_A_CALLERS_EXTRA_BODY_CAN_SET: Final = frozenset(("tools",))
+_TEXT_PART_FIELDS: Final = frozenset(("type", "text"))
 
 _RECORDED_NAMES_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 _OBJECT_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
@@ -104,13 +105,12 @@ def _is_litellm_only(name: str) -> bool:
     return name in _LITELLM_ONLY_FIELDS or name.startswith(("_", "user_api_key")) or is_litellm_owned_kwarg(name)
 
 
-def _caller_field_names(kwargs: Mapping[str, object]) -> frozenset[str]:
+def _sent_field_names(kwargs: Mapping[str, object]) -> frozenset[str]:
     own: Final = _own_field_names(kwargs)
     proxy_request: Final = as_str_mapping(kwargs.get("proxy_server_request")) or MappingProxyType({})
-    sent_to_proxy: Final = (
+    return (
         own & _recorded_names(proxy_request.get(PROXY_CALLER_FIELDS_KEY)) if "proxy_server_request" in kwargs else own
     )
-    return frozenset(name for name in sent_to_proxy if not _is_litellm_only(name))
 
 
 def _json_default(value: object) -> object:
@@ -127,12 +127,18 @@ def json_value(value: object) -> object:
 
 
 def caller_body(kwargs: Mapping[str, object], named_fields: Mapping[str, object]) -> Mapping[str, object]:
-    names: Final = _caller_field_names(kwargs)
+    sent: Final = _sent_field_names(kwargs)
+    names: Final = frozenset(name for name in sent if not _is_litellm_only(name))
     extra_body: Final = _EXTRA_BODY_ADAPTER.validate_python(kwargs.get("extra_body")) or MappingProxyType({})
+    unsettable: Final = (
+        _FIELDS_EXTRA_BODY_CANNOT_SET
+        if "extra_body" in sent
+        else _FIELDS_EXTRA_BODY_CANNOT_SET | _FIELDS_ONLY_A_CALLERS_EXTRA_BODY_CAN_SET
+    )
     merged: Final = MappingProxyType(
         {
             **{name: value for name, value in kwargs.items() if name in names and value is not None},
-            **{name: value for name, value in extra_body.items() if name not in _FIELDS_EXTRA_BODY_CANNOT_SET},
+            **{name: value for name, value in extra_body.items() if name not in unsettable},
             **{name: value for name, value in named_fields.items() if value is not None},
         }
     )
@@ -140,29 +146,42 @@ def caller_body(kwargs: Mapping[str, object], named_fields: Mapping[str, object]
     return delete_nested_values(body, sorted(drop_policy(kwargs).additional_drop_params))
 
 
-def _is_instruction_part(part: object) -> bool:
+def _part_text(part: object) -> str | None:
     fields: Final = as_str_mapping(part) or MappingProxyType({})
-    if fields.get("type") == "input_text":
-        return isinstance(fields.get("text"), str) and frozenset(fields) <= _TEXT_PART_FIELDS
-    return fields.get("type") in _INSTRUCTION_PART_TYPES
+    text: Final = fields.get("text")
+    return text if fields.get("type") == "input_text" and isinstance(text, str) else None
 
 
-def _instruction_parts(question: object) -> tuple[Mapping[str, object], ...]:
+def _instruction_parts(question: object) -> Sequence[object]:
     fields: Final = as_str_mapping(question) or MappingProxyType({})
-    parts: Final = as_object_list(fields.get("instructions")) or ()
-    if not all(map(_is_instruction_part, parts)):
-        return ()
-    return tuple(part for part in map(as_str_mapping, parts) if part is not None)
+    return as_object_list(fields.get("instructions")) or ()
 
 
-def _untranslatable(part: Mapping[str, object]) -> str | None:
-    if part.get("type") != "input_text":
-        return str(part.get("type"))
-    return "prompt_cache_breakpoint" if part.get("prompt_cache_breakpoint") is not None else None
+def _textless_part(part_type: object) -> str:
+    match part_type:
+        case "input_text":
+            return "input_text without text"
+        case str():
+            return part_type
+        case _:
+            return "a part without a type"
 
 
-def _instruction_texts(parts: Sequence[Mapping[str, object]]) -> tuple[str, ...]:
-    return tuple(text for part in parts if isinstance(text := part.get("text"), str) and part["type"] == "input_text")
+def _untranslatable_text_field(name: str, value: object) -> bool:
+    if name == "prompt_cache_breakpoint":
+        return value is not None
+    return name not in _TEXT_PART_FIELDS
+
+
+def _untranslatable(part: object) -> tuple[str, ...]:
+    fields: Final = as_str_mapping(part) or MappingProxyType({})
+    if _part_text(part) is None:
+        return (_textless_part(fields.get("type")),)
+    return tuple(name for name, value in fields.items() if _untranslatable_text_field(name, value))
+
+
+def _instruction_texts(parts: Sequence[object]) -> tuple[str, ...]:
+    return tuple(text for text in map(_part_text, parts) if text is not None)
 
 
 def _with_joined_instructions(question: object) -> object:
@@ -220,8 +239,7 @@ def translated_questions(
     instructions: Final = tuple(map(_instruction_parts, entries))
     untranslatable: Final = tuple(
         f"{name} in question instructions"
-        for name in dict.fromkeys(map(_untranslatable, chain.from_iterable(instructions)))
-        if name is not None
+        for name in dict.fromkeys(chain.from_iterable(map(_untranslatable, chain.from_iterable(instructions))))
     )
     if untranslatable and not drops_params:
         return UnsupportedParams(names=untranslatable)

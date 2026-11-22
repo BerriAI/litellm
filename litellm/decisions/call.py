@@ -151,6 +151,7 @@ _PROVIDER_SPECIFIC_HEADER_ADAPTER: Final[
 _HANDLER: Final = BaseLLMHTTPHandler()
 _NATIVE_PROVIDERS: Final = frozenset((LlmProviders.OPENAI.value, LlmProviders.AZURE.value))
 _FIELDS_OPENAI_DECISIONS_CANNOT_TAKE: Final = ("images", "assets", "state", "stream", "tools")
+_FIELDS_REFUSED_EVEN_EMPTY: Final = frozenset(("stream", "tools"))
 _BASE64_MARKER: Final = ";base64,"
 
 
@@ -1088,6 +1089,10 @@ def _without_malformed_fields(body: Mapping[str, object]) -> Mapping[str, object
     )
 
 
+def _is_sent(name: str, value: object) -> bool:
+    return value is not None if name in _FIELDS_REFUSED_EVEN_EMPTY else bool(value)
+
+
 def _supported_body(
     body: Mapping[str, object], support: _ResolvedSupport, drops_params: bool
 ) -> _NativeBody | UnsupportedParams | NothingLeftAfterDrop:
@@ -1099,7 +1104,10 @@ def _supported_body(
         *(() if support.videos else ("videos",)),
         *_FIELDS_OPENAI_DECISIONS_CANNOT_TAKE,
     )
-    unsupported: Final = (*(("box questions",) if dropped else ()), *(name for name in untaken if body.get(name)))
+    unsupported: Final = (
+        *(("box questions",) if dropped else ()),
+        *(name for name in untaken if _is_sent(name, body.get(name))),
+    )
     if unsupported and not drops_params:
         return UnsupportedParams(names=unsupported)
     if dropped and len(dropped) == len(questions):
