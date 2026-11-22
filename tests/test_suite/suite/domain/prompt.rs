@@ -444,3 +444,114 @@ mod allowance {
         assert_ne!(names_hash(&layer(&["ab"])), names_hash(&layer(&["a", "b"])));
     }
 }
+
+mod source {
+    use litellm_domain::platform::prompt::source::{SourceConfig, SourceInvalid, valid_ref};
+    use litellm_domain::platform::prompt::template::SourceKind;
+    use serde_json::{Value, json};
+
+    fn gitlab(extra: Value) -> Result<SourceConfig, SourceInvalid> {
+        let mut config = json!({"project": "group/proj", "path": "dir/a.prompt"});
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        SourceConfig::from_value(SourceKind::Gitlab, &config)
+    }
+
+    fn bitbucket(extra: Value) -> Result<SourceConfig, SourceInvalid> {
+        let mut config = json!({"workspace": "ws", "repository": "repo", "path": "a.prompt"});
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        SourceConfig::from_value(SourceKind::Bitbucket, &config)
+    }
+
+    #[test]
+    fn the_ref_is_the_requested_one_then_the_managers_then_the_branch() {
+        let both = gitlab(json!({"branch": "dev", "ref": "release"})).unwrap();
+        assert_eq!(both.effective_ref(Some("tag")), "tag");
+        assert_eq!(both.effective_ref(None), "release");
+        let branch = gitlab(json!({"branch": "dev"})).unwrap();
+        assert_eq!(branch.effective_ref(None), "dev");
+        assert_eq!(gitlab(json!({})).unwrap().effective_ref(None), "main");
+        assert_eq!(
+            gitlab(json!({"branch": "  "})).unwrap().effective_ref(None),
+            "main"
+        );
+    }
+
+    #[test]
+    fn a_file_address_encodes_every_part_as_one_segment_or_value() {
+        let url = gitlab(json!({"base_url": "https://git.example.com/api/v4/", "project": "a/b c", "path": "x/y z.prompt"}))
+            .unwrap()
+            .file_url("feature/one&two")
+            .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://git.example.com/api/v4/projects/a%2Fb%20c/repository/files/x%2Fy%20z.prompt/raw?ref=feature%2Fone%26two"
+        );
+        let url = bitbucket(json!({"base_url": "https://bb.example.com/2.0"}))
+            .unwrap()
+            .file_url("v1")
+            .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://bb.example.com/2.0/repositories/ws/repo/src/v1/a.prompt"
+        );
+        let default = bitbucket(json!({})).unwrap().file_url("main").unwrap();
+        assert_eq!(default.host_str(), Some("api.bitbucket.org"));
+    }
+
+    #[test]
+    fn a_configuration_that_could_reach_another_route_or_host_is_refused() {
+        for path in ["../x", "a/../x", "/abs", "a//b", "a\\b", "", "a/./b"] {
+            assert_eq!(
+                gitlab(json!({"path": path})),
+                Err(SourceInvalid::Path),
+                "{path:?}"
+            );
+        }
+        for base in [
+            "ftp://x.example",
+            "https://user:pw@x.example",
+            "https://x.example/?q=1",
+            "https://x.example/#f",
+            "not a url",
+        ] {
+            assert_eq!(
+                gitlab(json!({"base_url": base})),
+                Err(SourceInvalid::BaseUrl),
+                "{base}"
+            );
+        }
+        assert_eq!(
+            bitbucket(json!({"workspace": "a/b"})),
+            Err(SourceInvalid::Config)
+        );
+        assert_eq!(
+            bitbucket(json!({"repository": ""})),
+            Err(SourceInvalid::Config)
+        );
+        assert_eq!(gitlab(json!({"branch": "a..b"})), Err(SourceInvalid::Ref));
+        assert_eq!(gitlab(json!({"ref": "-x"})), Err(SourceInvalid::Ref));
+        assert_eq!(
+            gitlab(json!({"environment": "has space"})),
+            Err(SourceInvalid::Config)
+        );
+        assert_eq!(gitlab(json!({"unknown": 1})), Err(SourceInvalid::Config));
+        assert_eq!(
+            SourceConfig::from_value(SourceKind::Inline, &json!({"path": "a"})),
+            Err(SourceInvalid::NotExternal)
+        );
+        assert_eq!(
+            SourceConfig::from_value(SourceKind::Langfuse, &json!({"path": "a"})),
+            Err(SourceInvalid::NotExternal)
+        );
+        let config = gitlab(json!({})).unwrap();
+        assert_eq!(config.file_url("a..b"), Err(SourceInvalid::Ref));
+        assert!(!valid_ref("") && !valid_ref("bad\nref") && valid_ref("release/1.0"));
+        assert_eq!(config.environment, "production");
+    }
+}
