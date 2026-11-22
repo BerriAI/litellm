@@ -11925,7 +11925,7 @@
     "paths": {
       "/decisions": {
         "post": {
-          "description": "Judge an `input` against one or more `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe, with `confidence`). `model` is any decision model in the proxy model list. `input` is\nchecked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and\nAzure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the\ndeployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question\ntypes work without a LiteLLM update. Other decision models accept this format too and LiteLLM translates the\nrequest and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and\nwith `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the\nquestion still stands. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge an `input` against one or more `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe, with `confidence`). `model` is any decision model in the proxy model list. `input` is\nchecked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and\nAzure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the\ndeployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question\ntypes work without a LiteLLM update. Other decision models accept this format too and LiteLLM translates the\nrequest and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and\nwith `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the\nquestion still stands. They also reject assistant messages, tool calls and tool call outputs, or drop them with\n`drop_params` when other input remains. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "decisions_decisions_post",
           "requestBody": {
             "content": {
@@ -12020,202 +12020,803 @@
                         },
                         {
                           "items": {
-                            "additionalProperties": false,
-                            "properties": {
-                              "content": {
-                                "anyOf": [
-                                  {
-                                    "type": "string"
-                                  },
-                                  {
-                                    "items": {
-                                      "discriminator": {
-                                        "propertyName": "type"
+                            "oneOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "content": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
                                       },
-                                      "oneOf": [
-                                        {
-                                          "additionalProperties": false,
-                                          "properties": {
-                                            "prompt_cache_breakpoint": {
-                                              "anyOf": [
-                                                {
-                                                  "additionalProperties": true,
-                                                  "properties": {
-                                                    "mode": {
-                                                      "const": "explicit",
-                                                      "title": "Mode",
-                                                      "type": "string"
-                                                    },
-                                                    "ttl": {
-                                                      "anyOf": [
-                                                        {
+                                      {
+                                        "items": {
+                                          "discriminator": {
+                                            "propertyName": "type"
+                                          },
+                                          "oneOf": [
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "prompt_cache_breakpoint": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "properties": {
+                                                        "mode": {
+                                                          "const": "explicit",
+                                                          "title": "Mode",
                                                           "type": "string"
                                                         },
-                                                        {
-                                                          "type": "null"
+                                                        "ttl": {
+                                                          "anyOf": [
+                                                            {
+                                                              "type": "string"
+                                                            },
+                                                            {
+                                                              "type": "null"
+                                                            }
+                                                          ],
+                                                          "title": "Ttl"
                                                         }
+                                                      },
+                                                      "required": [
+                                                        "mode"
                                                       ],
-                                                      "title": "Ttl"
+                                                      "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "type": "null"
                                                     }
-                                                  },
-                                                  "required": [
-                                                    "mode"
-                                                  ],
-                                                  "title": "OpenAIDecisionPromptCacheBreakpoint",
-                                                  "type": "object"
+                                                  ]
                                                 },
-                                                {
-                                                  "type": "null"
-                                                }
-                                              ]
-                                            },
-                                            "text": {
-                                              "title": "Text",
-                                              "type": "string"
-                                            },
-                                            "type": {
-                                              "const": "input_text",
-                                              "title": "Type",
-                                              "type": "string"
-                                            }
-                                          },
-                                          "required": [
-                                            "type",
-                                            "text"
-                                          ],
-                                          "title": "OpenAIDecisionInputText",
-                                          "type": "object"
-                                        },
-                                        {
-                                          "additionalProperties": false,
-                                          "properties": {
-                                            "detail": {
-                                              "anyOf": [
-                                                {
+                                                "text": {
+                                                  "title": "Text",
                                                   "type": "string"
                                                 },
-                                                {
-                                                  "type": "null"
+                                                "type": {
+                                                  "const": "input_text",
+                                                  "title": "Type",
+                                                  "type": "string"
                                                 }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "text"
                                               ],
-                                              "title": "Detail"
+                                              "title": "OpenAIDecisionInputText",
+                                              "type": "object"
                                             },
-                                            "image_url": {
-                                              "title": "Image Url",
-                                              "type": "string"
-                                            },
-                                            "prompt_cache_breakpoint": {
-                                              "anyOf": [
-                                                {
-                                                  "additionalProperties": true,
-                                                  "properties": {
-                                                    "mode": {
-                                                      "const": "explicit",
-                                                      "title": "Mode",
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "detail": {
+                                                  "anyOf": [
+                                                    {
                                                       "type": "string"
                                                     },
-                                                    "ttl": {
-                                                      "anyOf": [
-                                                        {
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ],
+                                                  "title": "Detail"
+                                                },
+                                                "image_url": {
+                                                  "title": "Image Url",
+                                                  "type": "string"
+                                                },
+                                                "prompt_cache_breakpoint": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "properties": {
+                                                        "mode": {
+                                                          "const": "explicit",
+                                                          "title": "Mode",
                                                           "type": "string"
                                                         },
-                                                        {
-                                                          "type": "null"
+                                                        "ttl": {
+                                                          "anyOf": [
+                                                            {
+                                                              "type": "string"
+                                                            },
+                                                            {
+                                                              "type": "null"
+                                                            }
+                                                          ],
+                                                          "title": "Ttl"
                                                         }
+                                                      },
+                                                      "required": [
+                                                        "mode"
                                                       ],
-                                                      "title": "Ttl"
+                                                      "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "type": "null"
                                                     }
-                                                  },
-                                                  "required": [
-                                                    "mode"
-                                                  ],
-                                                  "title": "OpenAIDecisionPromptCacheBreakpoint",
-                                                  "type": "object"
+                                                  ]
                                                 },
-                                                {
-                                                  "type": "null"
+                                                "type": {
+                                                  "const": "input_image",
+                                                  "title": "Type",
+                                                  "type": "string"
                                                 }
-                                              ]
-                                            },
-                                            "type": {
-                                              "const": "input_image",
-                                              "title": "Type",
-                                              "type": "string"
-                                            }
-                                          },
-                                          "required": [
-                                            "type",
-                                            "image_url"
-                                          ],
-                                          "title": "OpenAIDecisionInputImage",
-                                          "type": "object"
-                                        },
-                                        {
-                                          "additionalProperties": false,
-                                          "properties": {
-                                            "data": {
-                                              "anyOf": [
-                                                {
-                                                  "additionalProperties": true,
-                                                  "type": "object"
-                                                },
-                                                {
-                                                  "items": {
-                                                    "additionalProperties": true,
-                                                    "type": "object"
-                                                  },
-                                                  "type": "array"
-                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "image_url"
                                               ],
-                                              "title": "Data"
+                                              "title": "OpenAIDecisionInputImage",
+                                              "type": "object"
                                             },
-                                            "type": {
-                                              "const": "input_json",
-                                              "title": "Type",
-                                              "type": "string"
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "data": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "items": {
+                                                        "additionalProperties": true,
+                                                        "type": "object"
+                                                      },
+                                                      "type": "array"
+                                                    }
+                                                  ],
+                                                  "title": "Data"
+                                                },
+                                                "type": {
+                                                  "const": "input_json",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "data"
+                                              ],
+                                              "title": "OpenAIDecisionInputJSON",
+                                              "type": "object"
                                             }
-                                          },
-                                          "required": [
-                                            "type",
-                                            "data"
-                                          ],
-                                          "title": "OpenAIDecisionInputJSON",
-                                          "type": "object"
-                                        }
-                                      ]
-                                    },
-                                    "type": "array"
+                                          ]
+                                        },
+                                        "type": "array"
+                                      }
+                                    ],
+                                    "title": "Content"
+                                  },
+                                  "role": {
+                                    "default": "user",
+                                    "enum": [
+                                      "user",
+                                      "developer",
+                                      "system"
+                                    ],
+                                    "title": "Role",
+                                    "type": "string"
+                                  },
+                                  "type": {
+                                    "const": "message",
+                                    "default": "message",
+                                    "title": "Type",
+                                    "type": "string"
                                   }
+                                },
+                                "required": [
+                                  "content"
                                 ],
-                                "title": "Content"
+                                "title": "OpenAIDecisionInputMessage",
+                                "type": "object"
                               },
-                              "role": {
-                                "default": "user",
-                                "enum": [
-                                  "user",
-                                  "developer",
-                                  "system"
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "content": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "items": {
+                                          "discriminator": {
+                                            "propertyName": "type"
+                                          },
+                                          "oneOf": [
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "text": {
+                                                  "title": "Text",
+                                                  "type": "string"
+                                                },
+                                                "type": {
+                                                  "const": "output_text",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "text"
+                                              ],
+                                              "title": "OpenAIDecisionOutputText",
+                                              "type": "object"
+                                            },
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "refusal": {
+                                                  "title": "Refusal",
+                                                  "type": "string"
+                                                },
+                                                "type": {
+                                                  "const": "refusal",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "refusal"
+                                              ],
+                                              "title": "OpenAIDecisionRefusalPart",
+                                              "type": "object"
+                                            }
+                                          ]
+                                        },
+                                        "type": "array"
+                                      }
+                                    ],
+                                    "title": "Content"
+                                  },
+                                  "phase": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "commentary",
+                                          "final_answer"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Phase"
+                                  },
+                                  "role": {
+                                    "const": "assistant",
+                                    "title": "Role",
+                                    "type": "string"
+                                  },
+                                  "type": {
+                                    "const": "message",
+                                    "default": "message",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "role",
+                                  "content"
                                 ],
-                                "title": "Role",
-                                "type": "string"
+                                "title": "OpenAIDecisionAssistantMessage",
+                                "type": "object"
                               },
-                              "type": {
-                                "const": "message",
-                                "default": "message",
-                                "title": "Type",
-                                "type": "string"
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "arguments": {
+                                    "title": "Arguments",
+                                    "type": "string"
+                                  },
+                                  "call_id": {
+                                    "title": "Call Id",
+                                    "type": "string"
+                                  },
+                                  "id": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Id"
+                                  },
+                                  "name": {
+                                    "title": "Name",
+                                    "type": "string"
+                                  },
+                                  "namespace": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Namespace"
+                                  },
+                                  "status": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "in_progress",
+                                          "completed",
+                                          "incomplete"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Status"
+                                  },
+                                  "type": {
+                                    "const": "function_call",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "call_id",
+                                  "name",
+                                  "arguments"
+                                ],
+                                "title": "OpenAIDecisionFunctionCall",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "call_id": {
+                                    "title": "Call Id",
+                                    "type": "string"
+                                  },
+                                  "id": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Id"
+                                  },
+                                  "output": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "items": {
+                                          "discriminator": {
+                                            "propertyName": "type"
+                                          },
+                                          "oneOf": [
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "prompt_cache_breakpoint": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "properties": {
+                                                        "mode": {
+                                                          "const": "explicit",
+                                                          "title": "Mode",
+                                                          "type": "string"
+                                                        },
+                                                        "ttl": {
+                                                          "anyOf": [
+                                                            {
+                                                              "type": "string"
+                                                            },
+                                                            {
+                                                              "type": "null"
+                                                            }
+                                                          ],
+                                                          "title": "Ttl"
+                                                        }
+                                                      },
+                                                      "required": [
+                                                        "mode"
+                                                      ],
+                                                      "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                },
+                                                "text": {
+                                                  "title": "Text",
+                                                  "type": "string"
+                                                },
+                                                "type": {
+                                                  "const": "input_text",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "text"
+                                              ],
+                                              "title": "OpenAIDecisionInputText",
+                                              "type": "object"
+                                            },
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "detail": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "string"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ],
+                                                  "title": "Detail"
+                                                },
+                                                "image_url": {
+                                                  "title": "Image Url",
+                                                  "type": "string"
+                                                },
+                                                "prompt_cache_breakpoint": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "properties": {
+                                                        "mode": {
+                                                          "const": "explicit",
+                                                          "title": "Mode",
+                                                          "type": "string"
+                                                        },
+                                                        "ttl": {
+                                                          "anyOf": [
+                                                            {
+                                                              "type": "string"
+                                                            },
+                                                            {
+                                                              "type": "null"
+                                                            }
+                                                          ],
+                                                          "title": "Ttl"
+                                                        }
+                                                      },
+                                                      "required": [
+                                                        "mode"
+                                                      ],
+                                                      "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                },
+                                                "type": {
+                                                  "const": "input_image",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "image_url"
+                                              ],
+                                              "title": "OpenAIDecisionInputImage",
+                                              "type": "object"
+                                            }
+                                          ]
+                                        },
+                                        "type": "array"
+                                      }
+                                    ],
+                                    "title": "Output"
+                                  },
+                                  "status": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "in_progress",
+                                          "completed",
+                                          "incomplete"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Status"
+                                  },
+                                  "type": {
+                                    "const": "function_call_output",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "call_id",
+                                  "output"
+                                ],
+                                "title": "OpenAIDecisionFunctionCallOutput",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "call_id": {
+                                    "title": "Call Id",
+                                    "type": "string"
+                                  },
+                                  "id": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Id"
+                                  },
+                                  "input": {
+                                    "title": "Input",
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "title": "Name",
+                                    "type": "string"
+                                  },
+                                  "namespace": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Namespace"
+                                  },
+                                  "status": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "in_progress",
+                                          "completed",
+                                          "incomplete"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Status"
+                                  },
+                                  "type": {
+                                    "const": "custom_tool_call",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "call_id",
+                                  "name",
+                                  "input"
+                                ],
+                                "title": "OpenAIDecisionCustomToolCall",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "call_id": {
+                                    "title": "Call Id",
+                                    "type": "string"
+                                  },
+                                  "id": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Id"
+                                  },
+                                  "output": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "items": {
+                                          "discriminator": {
+                                            "propertyName": "type"
+                                          },
+                                          "oneOf": [
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "prompt_cache_breakpoint": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "properties": {
+                                                        "mode": {
+                                                          "const": "explicit",
+                                                          "title": "Mode",
+                                                          "type": "string"
+                                                        },
+                                                        "ttl": {
+                                                          "anyOf": [
+                                                            {
+                                                              "type": "string"
+                                                            },
+                                                            {
+                                                              "type": "null"
+                                                            }
+                                                          ],
+                                                          "title": "Ttl"
+                                                        }
+                                                      },
+                                                      "required": [
+                                                        "mode"
+                                                      ],
+                                                      "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                },
+                                                "text": {
+                                                  "title": "Text",
+                                                  "type": "string"
+                                                },
+                                                "type": {
+                                                  "const": "input_text",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "text"
+                                              ],
+                                              "title": "OpenAIDecisionInputText",
+                                              "type": "object"
+                                            },
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "detail": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "string"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ],
+                                                  "title": "Detail"
+                                                },
+                                                "image_url": {
+                                                  "title": "Image Url",
+                                                  "type": "string"
+                                                },
+                                                "prompt_cache_breakpoint": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "properties": {
+                                                        "mode": {
+                                                          "const": "explicit",
+                                                          "title": "Mode",
+                                                          "type": "string"
+                                                        },
+                                                        "ttl": {
+                                                          "anyOf": [
+                                                            {
+                                                              "type": "string"
+                                                            },
+                                                            {
+                                                              "type": "null"
+                                                            }
+                                                          ],
+                                                          "title": "Ttl"
+                                                        }
+                                                      },
+                                                      "required": [
+                                                        "mode"
+                                                      ],
+                                                      "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                },
+                                                "type": {
+                                                  "const": "input_image",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "image_url"
+                                              ],
+                                              "title": "OpenAIDecisionInputImage",
+                                              "type": "object"
+                                            }
+                                          ]
+                                        },
+                                        "type": "array"
+                                      }
+                                    ],
+                                    "title": "Output"
+                                  },
+                                  "status": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "in_progress",
+                                          "completed",
+                                          "incomplete"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Status"
+                                  },
+                                  "type": {
+                                    "const": "custom_tool_call_output",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "call_id",
+                                  "output"
+                                ],
+                                "title": "OpenAIDecisionCustomToolCallOutput",
+                                "type": "object"
                               }
-                            },
-                            "required": [
-                              "content"
-                            ],
-                            "title": "OpenAIDecisionInputMessage",
-                            "type": "object"
+                            ]
                           },
                           "type": "array"
                         }
                       ],
-                      "description": "The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.",
+                      "description": "The text being judged, or user, developer, system, and assistant messages, tool calls, and tool call outputs. Developer and system messages are input text. User messages can mix input text, images, and JSON. Assistant messages are output text or refusals. Tool call outputs are text or images. Assistant messages, tool calls, and tool call outputs are sent to OpenAI and Azure. Other providers reject them, or drop them with drop_params.",
                       "title": "Input"
                     },
                     "model": {
@@ -13488,7 +14089,7 @@
       },
       "/v1/decisions": {
         "post": {
-          "description": "Judge an `input` against one or more `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe, with `confidence`). `model` is any decision model in the proxy model list. `input` is\nchecked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and\nAzure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the\ndeployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question\ntypes work without a LiteLLM update. Other decision models accept this format too and LiteLLM translates the\nrequest and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and\nwith `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the\nquestion still stands. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge an `input` against one or more `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe, with `confidence`). `model` is any decision model in the proxy model list. `input` is\nchecked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and\nAzure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the\ndeployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question\ntypes work without a LiteLLM update. Other decision models accept this format too and LiteLLM translates the\nrequest and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and\nwith `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the\nquestion still stands. They also reject assistant messages, tool calls and tool call outputs, or drop them with\n`drop_params` when other input remains. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "decisions_v1_decisions_post",
           "requestBody": {
             "content": {
@@ -13583,202 +14184,803 @@
                         },
                         {
                           "items": {
-                            "additionalProperties": false,
-                            "properties": {
-                              "content": {
-                                "anyOf": [
-                                  {
-                                    "type": "string"
-                                  },
-                                  {
-                                    "items": {
-                                      "discriminator": {
-                                        "propertyName": "type"
+                            "oneOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "content": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
                                       },
-                                      "oneOf": [
-                                        {
-                                          "additionalProperties": false,
-                                          "properties": {
-                                            "prompt_cache_breakpoint": {
-                                              "anyOf": [
-                                                {
-                                                  "additionalProperties": true,
-                                                  "properties": {
-                                                    "mode": {
-                                                      "const": "explicit",
-                                                      "title": "Mode",
-                                                      "type": "string"
-                                                    },
-                                                    "ttl": {
-                                                      "anyOf": [
-                                                        {
+                                      {
+                                        "items": {
+                                          "discriminator": {
+                                            "propertyName": "type"
+                                          },
+                                          "oneOf": [
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "prompt_cache_breakpoint": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "properties": {
+                                                        "mode": {
+                                                          "const": "explicit",
+                                                          "title": "Mode",
                                                           "type": "string"
                                                         },
-                                                        {
-                                                          "type": "null"
+                                                        "ttl": {
+                                                          "anyOf": [
+                                                            {
+                                                              "type": "string"
+                                                            },
+                                                            {
+                                                              "type": "null"
+                                                            }
+                                                          ],
+                                                          "title": "Ttl"
                                                         }
+                                                      },
+                                                      "required": [
+                                                        "mode"
                                                       ],
-                                                      "title": "Ttl"
+                                                      "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "type": "null"
                                                     }
-                                                  },
-                                                  "required": [
-                                                    "mode"
-                                                  ],
-                                                  "title": "OpenAIDecisionPromptCacheBreakpoint",
-                                                  "type": "object"
+                                                  ]
                                                 },
-                                                {
-                                                  "type": "null"
-                                                }
-                                              ]
-                                            },
-                                            "text": {
-                                              "title": "Text",
-                                              "type": "string"
-                                            },
-                                            "type": {
-                                              "const": "input_text",
-                                              "title": "Type",
-                                              "type": "string"
-                                            }
-                                          },
-                                          "required": [
-                                            "type",
-                                            "text"
-                                          ],
-                                          "title": "OpenAIDecisionInputText",
-                                          "type": "object"
-                                        },
-                                        {
-                                          "additionalProperties": false,
-                                          "properties": {
-                                            "detail": {
-                                              "anyOf": [
-                                                {
+                                                "text": {
+                                                  "title": "Text",
                                                   "type": "string"
                                                 },
-                                                {
-                                                  "type": "null"
+                                                "type": {
+                                                  "const": "input_text",
+                                                  "title": "Type",
+                                                  "type": "string"
                                                 }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "text"
                                               ],
-                                              "title": "Detail"
+                                              "title": "OpenAIDecisionInputText",
+                                              "type": "object"
                                             },
-                                            "image_url": {
-                                              "title": "Image Url",
-                                              "type": "string"
-                                            },
-                                            "prompt_cache_breakpoint": {
-                                              "anyOf": [
-                                                {
-                                                  "additionalProperties": true,
-                                                  "properties": {
-                                                    "mode": {
-                                                      "const": "explicit",
-                                                      "title": "Mode",
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "detail": {
+                                                  "anyOf": [
+                                                    {
                                                       "type": "string"
                                                     },
-                                                    "ttl": {
-                                                      "anyOf": [
-                                                        {
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ],
+                                                  "title": "Detail"
+                                                },
+                                                "image_url": {
+                                                  "title": "Image Url",
+                                                  "type": "string"
+                                                },
+                                                "prompt_cache_breakpoint": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "properties": {
+                                                        "mode": {
+                                                          "const": "explicit",
+                                                          "title": "Mode",
                                                           "type": "string"
                                                         },
-                                                        {
-                                                          "type": "null"
+                                                        "ttl": {
+                                                          "anyOf": [
+                                                            {
+                                                              "type": "string"
+                                                            },
+                                                            {
+                                                              "type": "null"
+                                                            }
+                                                          ],
+                                                          "title": "Ttl"
                                                         }
+                                                      },
+                                                      "required": [
+                                                        "mode"
                                                       ],
-                                                      "title": "Ttl"
+                                                      "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "type": "null"
                                                     }
-                                                  },
-                                                  "required": [
-                                                    "mode"
-                                                  ],
-                                                  "title": "OpenAIDecisionPromptCacheBreakpoint",
-                                                  "type": "object"
+                                                  ]
                                                 },
-                                                {
-                                                  "type": "null"
+                                                "type": {
+                                                  "const": "input_image",
+                                                  "title": "Type",
+                                                  "type": "string"
                                                 }
-                                              ]
-                                            },
-                                            "type": {
-                                              "const": "input_image",
-                                              "title": "Type",
-                                              "type": "string"
-                                            }
-                                          },
-                                          "required": [
-                                            "type",
-                                            "image_url"
-                                          ],
-                                          "title": "OpenAIDecisionInputImage",
-                                          "type": "object"
-                                        },
-                                        {
-                                          "additionalProperties": false,
-                                          "properties": {
-                                            "data": {
-                                              "anyOf": [
-                                                {
-                                                  "additionalProperties": true,
-                                                  "type": "object"
-                                                },
-                                                {
-                                                  "items": {
-                                                    "additionalProperties": true,
-                                                    "type": "object"
-                                                  },
-                                                  "type": "array"
-                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "image_url"
                                               ],
-                                              "title": "Data"
+                                              "title": "OpenAIDecisionInputImage",
+                                              "type": "object"
                                             },
-                                            "type": {
-                                              "const": "input_json",
-                                              "title": "Type",
-                                              "type": "string"
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "data": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "items": {
+                                                        "additionalProperties": true,
+                                                        "type": "object"
+                                                      },
+                                                      "type": "array"
+                                                    }
+                                                  ],
+                                                  "title": "Data"
+                                                },
+                                                "type": {
+                                                  "const": "input_json",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "data"
+                                              ],
+                                              "title": "OpenAIDecisionInputJSON",
+                                              "type": "object"
                                             }
-                                          },
-                                          "required": [
-                                            "type",
-                                            "data"
-                                          ],
-                                          "title": "OpenAIDecisionInputJSON",
-                                          "type": "object"
-                                        }
-                                      ]
-                                    },
-                                    "type": "array"
+                                          ]
+                                        },
+                                        "type": "array"
+                                      }
+                                    ],
+                                    "title": "Content"
+                                  },
+                                  "role": {
+                                    "default": "user",
+                                    "enum": [
+                                      "user",
+                                      "developer",
+                                      "system"
+                                    ],
+                                    "title": "Role",
+                                    "type": "string"
+                                  },
+                                  "type": {
+                                    "const": "message",
+                                    "default": "message",
+                                    "title": "Type",
+                                    "type": "string"
                                   }
+                                },
+                                "required": [
+                                  "content"
                                 ],
-                                "title": "Content"
+                                "title": "OpenAIDecisionInputMessage",
+                                "type": "object"
                               },
-                              "role": {
-                                "default": "user",
-                                "enum": [
-                                  "user",
-                                  "developer",
-                                  "system"
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "content": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "items": {
+                                          "discriminator": {
+                                            "propertyName": "type"
+                                          },
+                                          "oneOf": [
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "text": {
+                                                  "title": "Text",
+                                                  "type": "string"
+                                                },
+                                                "type": {
+                                                  "const": "output_text",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "text"
+                                              ],
+                                              "title": "OpenAIDecisionOutputText",
+                                              "type": "object"
+                                            },
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "refusal": {
+                                                  "title": "Refusal",
+                                                  "type": "string"
+                                                },
+                                                "type": {
+                                                  "const": "refusal",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "refusal"
+                                              ],
+                                              "title": "OpenAIDecisionRefusalPart",
+                                              "type": "object"
+                                            }
+                                          ]
+                                        },
+                                        "type": "array"
+                                      }
+                                    ],
+                                    "title": "Content"
+                                  },
+                                  "phase": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "commentary",
+                                          "final_answer"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Phase"
+                                  },
+                                  "role": {
+                                    "const": "assistant",
+                                    "title": "Role",
+                                    "type": "string"
+                                  },
+                                  "type": {
+                                    "const": "message",
+                                    "default": "message",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "role",
+                                  "content"
                                 ],
-                                "title": "Role",
-                                "type": "string"
+                                "title": "OpenAIDecisionAssistantMessage",
+                                "type": "object"
                               },
-                              "type": {
-                                "const": "message",
-                                "default": "message",
-                                "title": "Type",
-                                "type": "string"
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "arguments": {
+                                    "title": "Arguments",
+                                    "type": "string"
+                                  },
+                                  "call_id": {
+                                    "title": "Call Id",
+                                    "type": "string"
+                                  },
+                                  "id": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Id"
+                                  },
+                                  "name": {
+                                    "title": "Name",
+                                    "type": "string"
+                                  },
+                                  "namespace": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Namespace"
+                                  },
+                                  "status": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "in_progress",
+                                          "completed",
+                                          "incomplete"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Status"
+                                  },
+                                  "type": {
+                                    "const": "function_call",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "call_id",
+                                  "name",
+                                  "arguments"
+                                ],
+                                "title": "OpenAIDecisionFunctionCall",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "call_id": {
+                                    "title": "Call Id",
+                                    "type": "string"
+                                  },
+                                  "id": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Id"
+                                  },
+                                  "output": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "items": {
+                                          "discriminator": {
+                                            "propertyName": "type"
+                                          },
+                                          "oneOf": [
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "prompt_cache_breakpoint": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "properties": {
+                                                        "mode": {
+                                                          "const": "explicit",
+                                                          "title": "Mode",
+                                                          "type": "string"
+                                                        },
+                                                        "ttl": {
+                                                          "anyOf": [
+                                                            {
+                                                              "type": "string"
+                                                            },
+                                                            {
+                                                              "type": "null"
+                                                            }
+                                                          ],
+                                                          "title": "Ttl"
+                                                        }
+                                                      },
+                                                      "required": [
+                                                        "mode"
+                                                      ],
+                                                      "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                },
+                                                "text": {
+                                                  "title": "Text",
+                                                  "type": "string"
+                                                },
+                                                "type": {
+                                                  "const": "input_text",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "text"
+                                              ],
+                                              "title": "OpenAIDecisionInputText",
+                                              "type": "object"
+                                            },
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "detail": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "string"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ],
+                                                  "title": "Detail"
+                                                },
+                                                "image_url": {
+                                                  "title": "Image Url",
+                                                  "type": "string"
+                                                },
+                                                "prompt_cache_breakpoint": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "properties": {
+                                                        "mode": {
+                                                          "const": "explicit",
+                                                          "title": "Mode",
+                                                          "type": "string"
+                                                        },
+                                                        "ttl": {
+                                                          "anyOf": [
+                                                            {
+                                                              "type": "string"
+                                                            },
+                                                            {
+                                                              "type": "null"
+                                                            }
+                                                          ],
+                                                          "title": "Ttl"
+                                                        }
+                                                      },
+                                                      "required": [
+                                                        "mode"
+                                                      ],
+                                                      "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                },
+                                                "type": {
+                                                  "const": "input_image",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "image_url"
+                                              ],
+                                              "title": "OpenAIDecisionInputImage",
+                                              "type": "object"
+                                            }
+                                          ]
+                                        },
+                                        "type": "array"
+                                      }
+                                    ],
+                                    "title": "Output"
+                                  },
+                                  "status": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "in_progress",
+                                          "completed",
+                                          "incomplete"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Status"
+                                  },
+                                  "type": {
+                                    "const": "function_call_output",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "call_id",
+                                  "output"
+                                ],
+                                "title": "OpenAIDecisionFunctionCallOutput",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "call_id": {
+                                    "title": "Call Id",
+                                    "type": "string"
+                                  },
+                                  "id": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Id"
+                                  },
+                                  "input": {
+                                    "title": "Input",
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "title": "Name",
+                                    "type": "string"
+                                  },
+                                  "namespace": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Namespace"
+                                  },
+                                  "status": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "in_progress",
+                                          "completed",
+                                          "incomplete"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Status"
+                                  },
+                                  "type": {
+                                    "const": "custom_tool_call",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "call_id",
+                                  "name",
+                                  "input"
+                                ],
+                                "title": "OpenAIDecisionCustomToolCall",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "call_id": {
+                                    "title": "Call Id",
+                                    "type": "string"
+                                  },
+                                  "id": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Id"
+                                  },
+                                  "output": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "items": {
+                                          "discriminator": {
+                                            "propertyName": "type"
+                                          },
+                                          "oneOf": [
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "prompt_cache_breakpoint": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "properties": {
+                                                        "mode": {
+                                                          "const": "explicit",
+                                                          "title": "Mode",
+                                                          "type": "string"
+                                                        },
+                                                        "ttl": {
+                                                          "anyOf": [
+                                                            {
+                                                              "type": "string"
+                                                            },
+                                                            {
+                                                              "type": "null"
+                                                            }
+                                                          ],
+                                                          "title": "Ttl"
+                                                        }
+                                                      },
+                                                      "required": [
+                                                        "mode"
+                                                      ],
+                                                      "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                },
+                                                "text": {
+                                                  "title": "Text",
+                                                  "type": "string"
+                                                },
+                                                "type": {
+                                                  "const": "input_text",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "text"
+                                              ],
+                                              "title": "OpenAIDecisionInputText",
+                                              "type": "object"
+                                            },
+                                            {
+                                              "additionalProperties": false,
+                                              "properties": {
+                                                "detail": {
+                                                  "anyOf": [
+                                                    {
+                                                      "type": "string"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ],
+                                                  "title": "Detail"
+                                                },
+                                                "image_url": {
+                                                  "title": "Image Url",
+                                                  "type": "string"
+                                                },
+                                                "prompt_cache_breakpoint": {
+                                                  "anyOf": [
+                                                    {
+                                                      "additionalProperties": true,
+                                                      "properties": {
+                                                        "mode": {
+                                                          "const": "explicit",
+                                                          "title": "Mode",
+                                                          "type": "string"
+                                                        },
+                                                        "ttl": {
+                                                          "anyOf": [
+                                                            {
+                                                              "type": "string"
+                                                            },
+                                                            {
+                                                              "type": "null"
+                                                            }
+                                                          ],
+                                                          "title": "Ttl"
+                                                        }
+                                                      },
+                                                      "required": [
+                                                        "mode"
+                                                      ],
+                                                      "title": "OpenAIDecisionPromptCacheBreakpoint",
+                                                      "type": "object"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ]
+                                                },
+                                                "type": {
+                                                  "const": "input_image",
+                                                  "title": "Type",
+                                                  "type": "string"
+                                                }
+                                              },
+                                              "required": [
+                                                "type",
+                                                "image_url"
+                                              ],
+                                              "title": "OpenAIDecisionInputImage",
+                                              "type": "object"
+                                            }
+                                          ]
+                                        },
+                                        "type": "array"
+                                      }
+                                    ],
+                                    "title": "Output"
+                                  },
+                                  "status": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "in_progress",
+                                          "completed",
+                                          "incomplete"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Status"
+                                  },
+                                  "type": {
+                                    "const": "custom_tool_call_output",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "call_id",
+                                  "output"
+                                ],
+                                "title": "OpenAIDecisionCustomToolCallOutput",
+                                "type": "object"
                               }
-                            },
-                            "required": [
-                              "content"
-                            ],
-                            "title": "OpenAIDecisionInputMessage",
-                            "type": "object"
+                            ]
                           },
                           "type": "array"
                         }
                       ],
-                      "description": "The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.",
+                      "description": "The text being judged, or user, developer, system, and assistant messages, tool calls, and tool call outputs. Developer and system messages are input text. User messages can mix input text, images, and JSON. Assistant messages are output text or refusals. Tool call outputs are text or images. Assistant messages, tool calls, and tool call outputs are sent to OpenAI and Azure. Other providers reject them, or drop them with drop_params.",
                       "title": "Input"
                     },
                     "model": {

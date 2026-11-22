@@ -53,6 +53,8 @@ from litellm.types.decisions import (
     NoulAnswer,
     NoulQuestion,
     OpenAIDecisionContentPart,
+    OpenAIDecisionCustomToolCallOutput,
+    OpenAIDecisionFunctionCallOutput,
     OpenAIDecisionInputImage,
     OpenAIDecisionInputJSON,
     OpenAIDecisionInputMessage,
@@ -140,6 +142,18 @@ def input_images(decision_input: DecisionsIRState | DecisionsIRMessages) -> tupl
             assert_never(decision_input)
 
 
+def tool_output_images(decision_input: DecisionsIRState | DecisionsIRMessages) -> tuple[DecisionsImage, ...]:
+    if isinstance(decision_input, DecisionsIRState):
+        return ()
+    outputs: Final = (
+        item.output
+        for item in decision_input.untranslated
+        if isinstance(item, OpenAIDecisionFunctionCallOutput | OpenAIDecisionCustomToolCallOutput)
+    )
+    parts: Final = chain.from_iterable(output for output in outputs if not isinstance(output, str))
+    return tuple(part.image_url for part in parts if isinstance(part, OpenAIDecisionInputImage))
+
+
 def image_param(decision_input: DecisionsIRState | DecisionsIRMessages) -> str | None:
     if not input_images(decision_input):
         return None
@@ -164,12 +178,13 @@ def _message_with_parts_where(
 def _messages_with_parts_where(
     decision_input: DecisionsIRMessages, keep: Callable[[OpenAIDecisionContentPart], bool]
 ) -> DecisionsIRMessages:
-    return DecisionsIRMessages(
+    return replace(
+        decision_input,
         messages=tuple(
             kept
             for message in decision_input.messages
             if (kept := _message_with_parts_where(message, keep)) is not None
-        )
+        ),
     )
 
 
@@ -242,8 +257,9 @@ def with_inlined_images(
                 decision_input, images=tuple(_inlined_image(image, data_urls) for image in decision_input.images)
             )
         case DecisionsIRMessages():
-            return DecisionsIRMessages(
-                messages=tuple(_inlined_message(message, data_urls) for message in decision_input.messages)
+            return replace(
+                decision_input,
+                messages=tuple(_inlined_message(message, data_urls) for message in decision_input.messages),
             )
         case _:
             assert_never(decision_input)
@@ -264,8 +280,9 @@ def without_prompt_cache_breakpoints(
         case DecisionsIRState():
             return decision_input
         case DecisionsIRMessages():
-            return DecisionsIRMessages(
-                messages=tuple(_message_without_breakpoints(message) for message in decision_input.messages)
+            return replace(
+                decision_input,
+                messages=tuple(_message_without_breakpoints(message) for message in decision_input.messages),
             )
         case _:
             assert_never(decision_input)
@@ -273,6 +290,7 @@ def without_prompt_cache_breakpoints(
 
 _RAW_ENTRIES_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 _RAW_FIELDS_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_INPUT_PART_TYPES: Final = ("input_text", "input_image", "input_json")
 
 
 def _raw_entries(value: object) -> tuple[object, ...] | None:
@@ -291,15 +309,20 @@ def _raw_fields(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _raw_part_without_breakpoint(part: object) -> object:
+def _raw_input_part_fields(part: object) -> Mapping[str, object] | None:
     fields: Final = _raw_fields(part)
+    return fields if fields is not None and fields.get("type") in _INPUT_PART_TYPES else None
+
+
+def _raw_part_without_breakpoint(part: object) -> object:
+    fields: Final = _raw_input_part_fields(part)
     if fields is None:
         return part
     return {key: value for key, value in fields.items() if key != "prompt_cache_breakpoint"}
 
 
 def _raw_part_with_readable_breakpoint(part: object) -> object:
-    fields: Final = _raw_fields(part)
+    fields: Final = _raw_input_part_fields(part)
     marker: Final = None if fields is None else fields.get("prompt_cache_breakpoint")
     if fields is None or marker is None:
         return part
@@ -315,10 +338,16 @@ def _raw_part_with_readable_breakpoint(part: object) -> object:
 
 def _raw_message_with_parts(message: object, raw_part: Callable[[object], object]) -> object:
     fields: Final = _raw_fields(message)
-    parts: Final = None if fields is None else _raw_entries(fields.get("content"))
-    if fields is None or parts is None:
+    if fields is None:
         return message
-    return {**fields, "content": tuple(map(raw_part, parts))}
+    mapped: Final = MappingProxyType(
+        {
+            name: tuple(map(raw_part, parts))
+            for name in ("content", "output")
+            if (parts := _raw_entries(fields.get(name))) is not None
+        }
+    )
+    return {**fields, **mapped} if mapped else message
 
 
 def _raw_input_with_parts(decision_input: object, raw_part: Callable[[object], object]) -> object:
@@ -343,12 +372,13 @@ def _keeps_raw_part(part: object, keep: Callable[[DecisionsImage], bool]) -> boo
 
 
 def _raw_message_with_images_where(message: object, keep: Callable[[DecisionsImage], bool]) -> object | None:
-    fields: Final = _raw_fields(message)
-    parts: Final = None if fields is None else _raw_entries(fields.get("content"))
-    if fields is None or parts is None:
+    fields: Final = _raw_fields(message) or MappingProxyType({})
+    part_list: Final = "output" if "output" in fields else "content"
+    parts: Final = _raw_entries(fields.get(part_list))
+    if parts is None:
         return message
     kept_parts: Final = tuple(part for part in parts if _keeps_raw_part(part, keep))
-    return {**fields, "content": kept_parts} if kept_parts else None
+    return {**fields, part_list: kept_parts} if kept_parts or part_list == "output" else None
 
 
 def raw_messages_with_images_where(

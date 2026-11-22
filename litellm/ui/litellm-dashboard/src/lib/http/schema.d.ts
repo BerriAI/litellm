@@ -5062,7 +5062,8 @@ export interface paths {
          *     types work without a LiteLLM update. Other decision models accept this format too and LiteLLM translates the
          *     request and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and
          *     with `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the
-         *     question still stands. Streaming is not supported.
+         *     question still stands. They also reject assistant messages, tool calls and tool call outputs, or drop them with
+         *     `drop_params` when other input remains. Streaming is not supported.
          *
          *     [Docs](https://docs.litellm.ai/docs/decisions)
          */
@@ -21987,7 +21988,8 @@ export interface paths {
          *     types work without a LiteLLM update. Other decision models accept this format too and LiteLLM translates the
          *     request and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and
          *     with `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the
-         *     question still stands. Streaming is not supported.
+         *     question still stands. They also reject assistant messages, tool calls and tool call outputs, or drop them with
+         *     `drop_params` when other input remains. Streaming is not supported.
          *
          *     [Docs](https://docs.litellm.ai/docs/decisions)
          */
@@ -64474,9 +64476,9 @@ export interface operations {
                     })[];
                     /**
                      * Input
-                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.
+                     * @description The text being judged, or user, developer, system, and assistant messages, tool calls, and tool call outputs. Developer and system messages are input text. User messages can mix input text, images, and JSON. Assistant messages are output text or refusals. Tool call outputs are text or images. Assistant messages, tool calls, and tool call outputs are sent to OpenAI and Azure. Other providers reject them, or drop them with drop_params.
                      */
-                    input: string | {
+                    input: string | ({
                         /** Content */
                         content: string | ({
                             prompt_cache_breakpoint?: ({
@@ -64543,7 +64545,183 @@ export interface operations {
                          * @constant
                          */
                         type?: "message";
-                    }[];
+                    } | {
+                        /** Content */
+                        content: string | ({
+                            /** Text */
+                            text: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "output_text";
+                        } | {
+                            /** Refusal */
+                            refusal: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "refusal";
+                        })[];
+                        /** Phase */
+                        phase?: ("commentary" | "final_answer") | null;
+                        /**
+                         * Role
+                         * @constant
+                         */
+                        role: "assistant";
+                        /**
+                         * Type
+                         * @default message
+                         * @constant
+                         */
+                        type?: "message";
+                    } | {
+                        /** Arguments */
+                        arguments: string;
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Name */
+                        name: string;
+                        /** Namespace */
+                        namespace?: string | null;
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "function_call";
+                    } | {
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Output */
+                        output: string | ({
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /** Text */
+                            text: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_text";
+                        } | {
+                            /** Detail */
+                            detail?: string | null;
+                            /** Image Url */
+                            image_url: string;
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_image";
+                        })[];
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "function_call_output";
+                    } | {
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Input */
+                        input: string;
+                        /** Name */
+                        name: string;
+                        /** Namespace */
+                        namespace?: string | null;
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "custom_tool_call";
+                    } | {
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Output */
+                        output: string | ({
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /** Text */
+                            text: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_text";
+                        } | {
+                            /** Detail */
+                            detail?: string | null;
+                            /** Image Url */
+                            image_url: string;
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_image";
+                        })[];
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "custom_tool_call_output";
+                    })[];
                     /**
                      * Model
                      * @description A decision model from the proxy model_list
@@ -88559,9 +88737,9 @@ export interface operations {
                     })[];
                     /**
                      * Input
-                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.
+                     * @description The text being judged, or user, developer, system, and assistant messages, tool calls, and tool call outputs. Developer and system messages are input text. User messages can mix input text, images, and JSON. Assistant messages are output text or refusals. Tool call outputs are text or images. Assistant messages, tool calls, and tool call outputs are sent to OpenAI and Azure. Other providers reject them, or drop them with drop_params.
                      */
-                    input: string | {
+                    input: string | ({
                         /** Content */
                         content: string | ({
                             prompt_cache_breakpoint?: ({
@@ -88628,7 +88806,183 @@ export interface operations {
                          * @constant
                          */
                         type?: "message";
-                    }[];
+                    } | {
+                        /** Content */
+                        content: string | ({
+                            /** Text */
+                            text: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "output_text";
+                        } | {
+                            /** Refusal */
+                            refusal: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "refusal";
+                        })[];
+                        /** Phase */
+                        phase?: ("commentary" | "final_answer") | null;
+                        /**
+                         * Role
+                         * @constant
+                         */
+                        role: "assistant";
+                        /**
+                         * Type
+                         * @default message
+                         * @constant
+                         */
+                        type?: "message";
+                    } | {
+                        /** Arguments */
+                        arguments: string;
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Name */
+                        name: string;
+                        /** Namespace */
+                        namespace?: string | null;
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "function_call";
+                    } | {
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Output */
+                        output: string | ({
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /** Text */
+                            text: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_text";
+                        } | {
+                            /** Detail */
+                            detail?: string | null;
+                            /** Image Url */
+                            image_url: string;
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_image";
+                        })[];
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "function_call_output";
+                    } | {
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Input */
+                        input: string;
+                        /** Name */
+                        name: string;
+                        /** Namespace */
+                        namespace?: string | null;
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "custom_tool_call";
+                    } | {
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Output */
+                        output: string | ({
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /** Text */
+                            text: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_text";
+                        } | {
+                            /** Detail */
+                            detail?: string | null;
+                            /** Image Url */
+                            image_url: string;
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_image";
+                        })[];
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "custom_tool_call_output";
+                    })[];
                     /**
                      * Model
                      * @description A decision model from the proxy model_list

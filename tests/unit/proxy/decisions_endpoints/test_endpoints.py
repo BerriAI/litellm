@@ -811,8 +811,28 @@ def test_only_a_deployment_that_cannot_take_an_openai_format_body_as_sent_refuse
 @pytest.mark.parametrize("model", ("decider", "not-configured"), ids=("configured_model", "unconfigured_model"))
 @pytest.mark.parametrize(
     "item",
-    ({"type": "litellm_qa_item", "content": "review"}, {"role": "user", "content": "review", "litellm_qa_item_field": "x"}),
-    ids=("item_type", "item_field"),
+    (
+        {"type": "litellm_qa_item", "content": "review"},
+        {"role": "user", "content": "review", "litellm_qa_item_field": "x"},
+        {"role": "assistant", "content": "review", "litellm_qa_item_field": "x"},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "review", "litellm_qa_item_field": "x"}]},
+        {"role": "assistant", "content": [{"type": "refusal", "refusal": "no", "litellm_qa_item_field": "x"}]},
+        {"type": "function_call", "call_id": "c", "name": "n", "arguments": "{}", "litellm_qa_item_field": "x"},
+        {"type": "function_call_output", "call_id": "c", "output": "done", "litellm_qa_item_field": "x"},
+        {"type": "custom_tool_call", "call_id": "c", "name": "n", "input": "go", "litellm_qa_item_field": "x"},
+        {"type": "custom_tool_call_output", "call_id": "c", "output": "done", "litellm_qa_item_field": "x"},
+    ),
+    ids=(
+        "item_type",
+        "item_field",
+        "assistant_field",
+        "output_text_field",
+        "refusal_field",
+        "function_call_field",
+        "function_call_output_field",
+        "custom_tool_call_field",
+        "custom_tool_call_output_field",
+    ),
 )
 def test_an_input_item_outside_the_schema_is_a_client_error_before_routing(
     client: TestClient,
@@ -1417,6 +1437,14 @@ def _policy_message_marked(prompt_cache_breakpoint: object) -> Mapping[str, obje
     }
 
 
+def _tool_output_marked(**marker: object) -> Mapping[str, object]:
+    return {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": [{"type": "input_text", "text": _CACHE_POLICY, **marker}],
+    }
+
+
 _UNMARKED_POLICY_MESSAGE: Final[Mapping[str, object]] = {
     "type": "message",
     "role": "user",
@@ -1434,6 +1462,10 @@ _MALFORMED_BREAKPOINT_REQUESTS: Final[tuple[tuple[Mapping[str, object], Mapping[
     (
         {"input": [_policy_message_marked({"mode": "explicit", "ttl": 30}), _IMAGE_TEXT_MESSAGE]},
         {"input": [_policy_message_marked({"mode": "explicit"}), _IMAGE_TEXT_MESSAGE]},
+    ),
+    (
+        {"input": [_tool_output_marked(prompt_cache_breakpoint={"mode": "sometimes"}), _IMAGE_TEXT_MESSAGE]},
+        {"input": [_tool_output_marked(), _IMAGE_TEXT_MESSAGE]},
     ),
 )
 _MALFORMED_PROMPT_CACHE_REQUESTS: Final[tuple[tuple[Mapping[str, object], Mapping[str, object]], ...]] = (
@@ -1454,7 +1486,7 @@ _MALFORMED_PROMPT_CACHE_REQUESTS: Final[tuple[tuple[Mapping[str, object], Mappin
         {**_PROMPT_CACHE_FIELDS, "input": [_IMAGE_TEXT_MESSAGE], "prompt_cache_options": {"mode": "explicit"}},
     ),
 )
-_MALFORMED_BREAKPOINT_IDS: Final = ("breakpoint_mode", "breakpoint_ttl")
+_MALFORMED_BREAKPOINT_IDS: Final = ("breakpoint_mode", "breakpoint_ttl", "tool_output_breakpoint_mode")
 _MALFORMED_PROMPT_CACHE_IDS: Final = (
     "non_string_key",
     "string_options",
@@ -3097,3 +3129,34 @@ def test_a_caller_field_reaches_the_fallback_deployment_as_sent(
         **_native_request(caller_note="kept"),
         "model": "gpt-6-luna",
     }
+
+
+@pytest.mark.parametrize(
+    "items",
+    (
+        [{"role": "assistant", "content": [{"type": "output_text", "text": "It shipped yesterday."}]}],
+        [
+            {"type": "function_call", "call_id": "call_1", "name": "get_order", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "shipped"},
+        ],
+        [
+            {"type": "custom_tool_call", "call_id": "call_2", "name": "lookup", "input": "order 4411"},
+            {"type": "custom_tool_call_output", "call_id": "call_2", "output": "shipped"},
+        ],
+    ),
+    ids=("assistant_message", "function_call", "custom_tool_call"),
+)
+def test_assistant_and_tool_items_reach_openai_as_sent(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, items: list[Mapping[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _route_decider_to(monkeypatch, {"model": "openai/gpt-6-luna", "api_key": "k"})
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_OPENAI_DECISION_RESPONSE)
+    sent: Final = {"input": [{"role": "user", "content": "Where is order 4411?"}, *items], "questions": [_PREDICATE]}
+
+    response: Final = client.post("/v1/decisions", json={"model": "decider", **sent})
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {"model": "gpt-6-luna", **sent}

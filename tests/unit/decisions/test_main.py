@@ -20,6 +20,7 @@ import respx
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
+from pydantic import TypeAdapter
 from respx.models import Call
 
 import litellm
@@ -38,6 +39,7 @@ from litellm.types.decisions import (
     DecisionsUsage,
     NoulAnswer,
     OpenAIChoiceAnswer,
+    OpenAIDecisionInput,
     OpenAIDecisionInputMessage,
     OpenAIDecisionInputText,
     OpenAIDecisionPromptCacheBreakpoint,
@@ -7510,3 +7512,220 @@ async def test_a_dropped_stream_still_logs_a_billed_success(
 
     assert recording_logger.standard_logging_object is not None
     assert recording_logger.standard_logging_object["response_cost"] > 0
+
+
+_ORDER_QUESTION: Final[Mapping[str, object]] = {"role": "user", "content": "Where is order 4411?"}
+_ASSISTANT_TURN: Final[tuple[Mapping[str, object], ...]] = (
+    _ORDER_QUESTION,
+    {"role": "assistant", "content": [{"type": "output_text", "text": "It shipped yesterday."}]},
+)
+_FUNCTION_TURN: Final[tuple[Mapping[str, object], ...]] = (
+    _ORDER_QUESTION,
+    {"type": "function_call", "call_id": "call_1", "name": "orders.get", "arguments": '{"order": 4411}'},
+    {"type": "function_call_output", "call_id": "call_1", "output": "shipped"},
+)
+_CUSTOM_TOOL_TURN: Final[tuple[Mapping[str, object], ...]] = (
+    _ORDER_QUESTION,
+    {"type": "custom_tool_call", "call_id": "call_2", "name": "lookup", "input": "order 4411"},
+    {"type": "custom_tool_call_output", "call_id": "call_2", "output": "shipped"},
+)
+_EVERY_DOCUMENTED_ITEM_FIELD: Final[tuple[Mapping[str, object], ...]] = (
+    {"type": "message", "role": "assistant", "phase": "commentary", "content": "Checking the order."},
+    {"role": "assistant", "phase": "final_answer", "content": [{"type": "refusal", "refusal": "I cannot help."}]},
+    {"role": "assistant", "phase": None, "content": "One more check."},
+    {
+        "type": "function_call",
+        "id": "fc_1",
+        "namespace": "orders",
+        "status": "completed",
+        "call_id": "call_1",
+        "name": "get",
+        "arguments": "{}",
+    },
+    {
+        "type": "function_call_output",
+        "id": None,
+        "status": "incomplete",
+        "call_id": "call_1",
+        "output": [
+            {"type": "input_text", "text": "shipped", "prompt_cache_breakpoint": {"mode": "explicit"}},
+            {"type": "input_image", "image_url": _PNG_DATA_URL, "detail": "low"},
+        ],
+    },
+    {
+        "type": "custom_tool_call",
+        "id": None,
+        "namespace": None,
+        "status": "in_progress",
+        "call_id": "call_2",
+        "name": "lookup",
+        "input": "order 4411",
+    },
+    {
+        "type": "custom_tool_call_output",
+        "id": "cto_1",
+        "status": None,
+        "call_id": "call_2",
+        "output": [{"type": "input_text", "text": "shipped"}],
+    },
+)
+
+
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("drop_params", (False, True), ids=("strict", "drop_params"))
+@pytest.mark.parametrize(
+    "items",
+    (_ASSISTANT_TURN, _FUNCTION_TURN, _CUSTOM_TOOL_TURN, _EVERY_DOCUMENTED_ITEM_FIELD),
+    ids=("assistant_message", "function_call", "custom_tool_call", "every_documented_field"),
+)
+def test_openai_gets_assistant_and_tool_items_as_sent(
+    items: tuple[Mapping[str, object], ...], drop_params: bool, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+
+    litellm.decisions(
+        model="openai/gpt-6-luna",
+        api_key="caller-key",
+        input=list(items),
+        questions=list(_PREDICATE_QUESTIONS),
+        drop_params=drop_params,
+    )
+
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "gpt-6-luna",
+        "input": list(items),
+        "questions": list(_PREDICATE_QUESTIONS),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
+async def test_pydantic_assistant_and_tool_items_reach_openai_without_their_unset_fields(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+    items: Final = TypeAdapter(OpenAIDecisionInput).validate_python([_ASSISTANT_TURN[1], *_CUSTOM_TOOL_TURN[1:]])
+
+    await litellm.adecisions(
+        model="openai/gpt-6-luna", api_key="caller-key", input=items, questions=list(_PREDICATE_QUESTIONS)
+    )
+
+    assert json.loads(route.calls[0].request.content)["input"] == [
+        {"type": "message", **_ASSISTANT_TURN[1]},
+        *_CUSTOM_TOOL_TURN[1:],
+    ]
+
+
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("item_type", ("function_call_output", "custom_tool_call_output"))
+@pytest.mark.parametrize(
+    "well_formed_parts",
+    ((), ({"type": "input_text", "text": "shipped"}, {"type": "input_image", "image_url": _PNG_DATA_URL})),
+    ids=("only_a_malformed_image", "beside_other_parts"),
+)
+@pytest.mark.parametrize("drop_params", (False, True), ids=("strict", "drop_params"))
+def test_a_malformed_image_in_a_tool_output_is_refused_unless_dropped_from_that_output(
+    drop_params: bool,
+    well_formed_parts: tuple[Mapping[str, object], ...],
+    item_type: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+    malformed: Final = {"type": "input_image", "image_url": "not-an-image"}
+    item: Final = {"type": item_type, "call_id": "call_1", "output": [*well_formed_parts, malformed]}
+    send: Final = partial(
+        litellm.decisions,
+        model="openai/gpt-6-luna",
+        api_key="caller-key",
+        input=[item],
+        questions=list(_PREDICATE_QUESTIONS),
+        drop_params=drop_params,
+    )
+
+    if not drop_params:
+        with pytest.raises(litellm.BadRequestError, match="Invalid Decisions request: 1 input_image"):
+            send()
+        assert not route.called
+        return
+    send()
+    assert json.loads(route.calls[0].request.content)["input"] == [{**item, "output": list(well_formed_parts)}]
+
+
+_TRANSLATING_DEPLOYMENTS: Final[tuple[tuple[str, str, Mapping[str, object], Mapping[str, object]], ...]] = (
+    (
+        "vercel_ai_gateway/openai/gpt-6-luna-decisions",
+        "https://ai-gateway.vercel.sh/v1/decisions",
+        _OPENAI_PREDICATE_RESPONSE,
+        {"input": [{"type": "message", **_ORDER_QUESTION}]},
+    ),
+    ("cloudflare/clef", f"{_CLOUDFLARE_RUN_URL}/clef", _RESPONSE, {"state": _ORDER_QUESTION["content"]}),
+)
+
+
+@pytest.mark.usefixtures("cloudflare_account")
+@pytest.mark.parametrize("drop_params", (False, True), ids=("strict", "drop_params"))
+@pytest.mark.parametrize(
+    ("model", "upstream", "provider_response", "sent_without_the_items"),
+    _TRANSLATING_DEPLOYMENTS,
+    ids=("gateway", "clef"),
+)
+@pytest.mark.parametrize(
+    ("items", "named"),
+    (
+        (_ASSISTANT_TURN, ["assistant messages"]),
+        (_FUNCTION_TURN, ["function_call", "function_call_output"]),
+        (_CUSTOM_TOOL_TURN, ["custom_tool_call", "custom_tool_call_output"]),
+    ),
+    ids=("assistant_message", "function_call", "custom_tool_call"),
+)
+def test_translating_providers_refuse_assistant_and_tool_items_unless_they_drop_params(
+    items: tuple[Mapping[str, object], ...],
+    named: list[str],
+    model: str,
+    upstream: str,
+    provider_response: Mapping[str, object],
+    sent_without_the_items: Mapping[str, object],
+    drop_params: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.delenv("VERCEL_AI_GATEWAY_API_BASE", raising=False)
+    route: Final = respx_mock.post(upstream).respond(json=provider_response)
+    send: Final = partial(
+        litellm.decisions,
+        model=model,
+        api_key="caller-key",
+        input=list(items),
+        questions=list(_PREDICATE_QUESTIONS),
+        drop_params=drop_params,
+    )
+
+    if not drop_params:
+        with pytest.raises(litellm.UnsupportedParamsError, match=re.escape(str(named))):
+            send()
+        assert not route.called
+        return
+    send()
+    sent: Final = json.loads(route.calls[0].request.content)
+    assert {name: sent.get(name) for name in sent_without_the_items} == sent_without_the_items
+
+
+@pytest.mark.usefixtures("cloudflare_account")
+def test_dropping_the_only_tool_items_is_rejected_before_http(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = respx_mock.post(f"{_CLOUDFLARE_RUN_URL}/clef").respond(json=_RESPONSE)
+
+    with pytest.raises(litellm.BadRequestError, match=r"\['function_call', 'function_call_output'\].*leaves no input"):
+        litellm.decisions(
+            model="cloudflare/clef",
+            input=list(_FUNCTION_TURN[1:]),
+            questions=list(_PREDICATE_QUESTIONS),
+            drop_params=True,
+        )
+
+    assert not route.called

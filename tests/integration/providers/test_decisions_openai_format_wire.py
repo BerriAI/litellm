@@ -232,7 +232,7 @@ _INVALID_BODIES: Final[tuple[tuple[str, dict[str, JsonValue]], ...]] = (
     ("missing questions", {"input": _INPUT}),
     ("missing input", {"questions": _QUESTIONS}),
     ("numeric input", {"input": 5, "questions": _QUESTIONS}),
-    ("assistant message input", {"input": [{"role": "assistant", "content": "hi"}], "questions": _QUESTIONS}),
+    ("assistant message with a number", {"input": [{"role": "assistant", "content": 5}], "questions": _QUESTIONS}),
     ("empty questions", {"input": _INPUT, "questions": []}),
     ("questions as a map", {"input": _INPUT, "questions": {"q": _PREDICATE}}),
     ("predicate without instructions", {"input": _INPUT, "questions": [{"type": "predicate", "name": "q"}]}),
@@ -553,6 +553,26 @@ def test_a_system_one_provider_refuses_input_json_unless_the_deployment_drops_pa
         assert [call["body"] for call in _upstream_calls(gateway, handle)] == [_PERPLEXITY.upstream_body()]
 
 
+def test_a_system_one_provider_refuses_an_assistant_message_unless_the_deployment_drops_params(
+    gateway: Gateway,
+) -> None:
+    request_input: Final[list[JsonValue]] = [
+        {"role": "user", "content": _INPUT},
+        {"role": "assistant", "content": "I will check the order."},
+    ]
+    with gateway.scenario() as scenario:
+        handle: Final = _register(scenario, _PERPLEXITY.upstream_reply())
+        refused: Final = _decide(gateway, _deployment(scenario, handle, _PERPLEXITY), input=request_input)
+        assert refused.status_code == 400, refused.text
+        assert "['assistant messages']" in refused.text and "drop_params" in refused.text, refused.text
+        assert _upstream_calls(gateway, handle) == []
+
+        dropping: Final = _deployment(scenario, handle, _PERPLEXITY, drop_params=True)
+        accepted: Final = _decide(gateway, dropping, input=request_input)
+        assert accepted.status_code == 200, accepted.text
+        assert [call["body"] for call in _upstream_calls(gateway, handle)] == [_PERPLEXITY.upstream_body()]
+
+
 def test_openai_box_answers_reach_the_caller_as_boxes_not_refusals(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         box: Final[dict[str, JsonValue]] = {"top": 0.1, "bottom": 0.4, "left": 0.2, "right": 0.6}
@@ -722,6 +742,24 @@ def test_openai_gets_fields_litellm_does_not_know_as_sent(gateway: Gateway) -> N
         assert response.status_code == 200, response.text
         (call,) = _upstream_calls(gateway, handle)
         assert call["body"] == {**_OPENAI.upstream_body(), "questions": [question], "future_field": {"level": 3}}
+
+
+def test_openai_gets_assistant_and_tool_items_as_sent(gateway: Gateway) -> None:
+    request_input: Final[list[JsonValue]] = [
+        {"role": "user", "content": _INPUT},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "I will check the order."}]},
+        {"type": "function_call", "call_id": "call_1", "name": "get_order", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "charged twice"},
+        {"type": "custom_tool_call", "call_id": "call_2", "name": "lookup", "input": "refund policy"},
+        {"type": "custom_tool_call_output", "call_id": "call_2", "output": "refund duplicates"},
+    ]
+    with gateway.scenario() as scenario:
+        handle: Final = _register(scenario, _OPENAI.upstream_reply())
+        model: Final = _deployment(scenario, handle, _OPENAI)
+        response: Final = _decide(gateway, model, input=request_input)
+        assert response.status_code == 200, response.text
+        (call,) = _upstream_calls(gateway, handle)
+        assert call["body"] == {**_OPENAI.upstream_body(), "input": request_input}
 
 
 def test_litellm_settings_drop_params_drops_the_safety_identifier_for_a_strict_deployment(

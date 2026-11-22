@@ -336,7 +336,8 @@ async def decisions(
     types work without a LiteLLM update. Other decision models accept this format too and LiteLLM translates the
     request and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and
     with `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the
-    question still stands. Streaming is not supported.
+    question still stands. They also reject assistant messages, tool calls and tool call outputs, or drop them with
+    `drop_params` when other input remains. Streaming is not supported.
 
     [Docs](https://docs.litellm.ai/docs/decisions)
     """

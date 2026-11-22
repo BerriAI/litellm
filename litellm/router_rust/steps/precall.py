@@ -41,6 +41,7 @@ from litellm.types.decisions import (
     DecisionsIRState,
     OpenAIDecisionInputJSON,
     OpenAIDecisionInputMessage,
+    decision_input_item_kind,
 )
 from litellm.types.router import LiteLLM_Params
 
@@ -634,6 +635,10 @@ def request_carries_json_input(request_input: object) -> bool:
     """A Decisions ``input`` holding an ``input_json`` part, as sent or as validated messages."""
     messages: Final = parts_of(request_input)
     return any(map(_is_json_input_part, chain.from_iterable(map(_content_parts, messages))))
+
+
+def request_carries_conversation_items(request_input: object) -> bool:
+    return any(decision_input_item_kind(item) != "message" for item in parts_of(request_input))
 
 
 def request_questions_need_openai(handler: str | None, request: Mapping[str, object]) -> bool:

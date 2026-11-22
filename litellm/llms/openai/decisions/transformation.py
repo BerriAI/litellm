@@ -74,7 +74,10 @@ _SINGLE_OPTION: Final = UnsupportedDecisionsRequest(
 def openai_input_to_ir(decision_input: OpenAIDecisionInput) -> DecisionsIRState | DecisionsIRMessages:
     if isinstance(decision_input, str):
         return DecisionsIRState(state=decision_input)
-    return DecisionsIRMessages(messages=tuple(decision_input))
+    return DecisionsIRMessages(
+        messages=tuple(item for item in decision_input if isinstance(item, OpenAIDecisionInputMessage)),
+        untranslated=tuple(item for item in decision_input if not isinstance(item, OpenAIDecisionInputMessage)),
+    )
 
 
 def _ir_question(question: OpenAIDecisionQuestion) -> DecisionsIRQuestion:

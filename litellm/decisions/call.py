@@ -50,6 +50,7 @@ from litellm.llms.base_llm.decisions.transformation import (
     raw_messages_with_images_where,
     remote_image_urls,
     systemone_request_to_ir,
+    tool_output_images,
     with_images_where,
     with_inlined_images,
     with_readable_raw_prompt_cache_breakpoints,
@@ -85,6 +86,8 @@ from litellm.types.decisions import (
     DecisionsResponse,
     DecisionsVideo,
     OpenAIDecisionAnswer,
+    OpenAIDecisionAssistantMessage,
+    OpenAIDecisionConversationItem,
     OpenAIDecisionInput,
     OpenAIDecisionInputMessage,
     OpenAIDecisionPromptCacheOptions,
@@ -483,9 +486,11 @@ def deployment_refuses_media(
 ) -> bool:
     json_input: Final = decision_input is not None and has_json_input(decision_input)
     drops_params: Final = _drops_params(call_kwargs)
-    if custom_llm_provider not in _NATIVE_PROVIDERS and _refuses_questions(call_kwargs, drops_params):
+    translates: Final = custom_llm_provider not in _NATIVE_PROVIDERS
+    if translates and _refuses_questions(call_kwargs, drops_params):
         return True
-    if drops_params and not json_input:
+    untranslated: Final = translates and decision_input is not None and bool(_untranslated_names(decision_input))
+    if drops_params and not json_input and not untranslated:
         return False
     provider_config: Final = get_decisions_provider_config(model, custom_llm_provider)
     if drops_params and decision_input is not None:
@@ -499,6 +504,7 @@ def deployment_refuses_media(
         (audio and not _takes_audio(provider_config, canonical_model, custom_llm_provider, deployment))
         or (videos and not _takes_videos(provider_config, canonical_model, custom_llm_provider, deployment))
         or (json_input and not provider_config.supports_json_input)
+        or untranslated
     )
 
 
@@ -607,7 +613,18 @@ def _unsupported_params(
         *(("prompt_cache_key",) if refuses_prompt_cache_key else ()),
         *(("prompt_cache_options",) if refuses_prompt_cache_options else ()),
         *(("input_json",) if refuses_json_input else ()),
+        *_untranslated_names(ir_request.input),
     )
+
+
+def _untranslated_name(item: OpenAIDecisionConversationItem) -> str:
+    return "assistant messages" if isinstance(item, OpenAIDecisionAssistantMessage) else item.type
+
+
+def _untranslated_names(decision_input: DecisionsIRState | DecisionsIRMessages) -> tuple[str, ...]:
+    if isinstance(decision_input, DecisionsIRState):
+        return ()
+    return tuple(dict.fromkeys(map(_untranslated_name, decision_input.untranslated)))
 
 
 def _has_box_question(questions: Sequence[DecisionsIRQuestion]) -> bool:
@@ -629,8 +646,10 @@ def _has_developer_or_system_message(decision_input: DecisionsIRState | Decision
 def _supported_messages(
     decision_input: DecisionsIRState | DecisionsIRMessages, provider_config: BaseDecisionsConfig
 ) -> DecisionsIRState | DecisionsIRMessages:
-    if provider_config.supports_developer_and_system_messages or isinstance(decision_input, DecisionsIRState):
+    if isinstance(decision_input, DecisionsIRState):
         return decision_input
+    if provider_config.supports_developer_and_system_messages:
+        return DecisionsIRMessages(messages=decision_input.messages)
     return DecisionsIRMessages(messages=tuple(filter(_is_user_message, decision_input.messages)))
 
 
@@ -671,14 +690,14 @@ def _leaves_no_input(decision_input: DecisionsIRState | DecisionsIRMessages) -> 
     return isinstance(decision_input, DecisionsIRMessages) and not decision_input.messages
 
 
-def _malformed_image_count(decision_input: DecisionsIRState | DecisionsIRMessages) -> int:
-    return sum(1 for image in input_images(decision_input) if not _is_well_formed_image(image))
+def _malformed_image_count(images: Sequence[DecisionsImage]) -> int:
+    return sum(1 for image in images if not _is_well_formed_image(image))
 
 
 def _without_malformed_images(
     ir_request: DecisionsIRRequest, drops_params: bool
 ) -> DecisionsIRRequest | _MalformedImages:
-    malformed: Final = _malformed_image_count(ir_request.input)
+    malformed: Final = _malformed_image_count(input_images(ir_request.input))
     if not malformed:
         return ir_request
     well_formed: Final = replace(ir_request, input=with_images_where(ir_request.input, _is_well_formed_image))
@@ -1017,12 +1036,12 @@ def _ir_call(
 def _native_input(decision_input: object, drops_params: bool) -> object:
     request_input: Final = _request_input(decision_input, keeps_breakpoints=True, drops_params=drops_params)
     checked: Final = openai_input_to_ir(_OPENAI_INPUT_ADAPTER.validate_python(request_input))
-    malformed: Final = _malformed_image_count(checked)
+    malformed: Final = _malformed_image_count((*input_images(checked), *tool_output_images(checked)))
     if not malformed:
         return request_input
-    if not drops_params or _leaves_no_input(with_images_where(checked, _is_well_formed_image)):
+    if not drops_params:
         return _MalformedImages(count=malformed)
-    return raw_messages_with_images_where(request_input, _is_well_formed_image)
+    return raw_messages_with_images_where(request_input, _is_well_formed_image) or _MalformedImages(count=malformed)
 
 
 def _named_fields(fields: OpenAIDecisionRequestFields, safety_identifier: object) -> Mapping[str, object]:

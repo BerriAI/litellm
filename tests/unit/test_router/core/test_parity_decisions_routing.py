@@ -442,3 +442,46 @@ def test_questions_that_are_not_json_leave_the_choice_of_deployment_alone(
     _call(core, op, model="j", input="Is it?", questions=[{**_IS_IT, "instructions": b"Is it true?"}])
 
     assert host.deployments_called(op) == ["no-json"]
+
+
+_ASSISTANT: Final = {"role": "assistant", "content": [{"type": "output_text", "text": "It shipped."}]}
+_FUNCTION_CALL: Final = {"type": "function_call", "call_id": "call_1", "name": "get_order", "arguments": "{}"}
+_FUNCTION_OUTPUT: Final = {"type": "function_call_output", "call_id": "call_1", "output": "shipped"}
+_CUSTOM_CALL: Final = {"type": "custom_tool_call", "call_id": "call_2", "name": "lookup", "input": "4411"}
+_CUSTOM_OUTPUT: Final = {"type": "custom_tool_call_output", "call_id": "call_2", "output": "shipped"}
+
+
+@pytest.mark.parametrize("op", ["adecisions", "decisions"])
+@pytest.mark.parametrize(
+    "item",
+    [_ASSISTANT, _FUNCTION_CALL, _FUNCTION_OUTPUT, _CUSTOM_CALL, _CUSTOM_OUTPUT],
+    ids=["assistant", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output"],
+)
+def test_items_only_openai_takes_skip_the_deployment_that_translates_them(
+    make_core: MakeCore, host: EndpointHost, op: str, item: Mapping[str, object]
+) -> None:
+    core: Final = make_core(model_list=_json_group(), num_retries=0)
+
+    for _ in range(3):
+        _call(core, op, model="j", input=[{"role": "user", "content": "Is it?"}, item], questions=[_IS_IT])
+
+    assert host.deployments_called(op) == ["json"] * 3
+
+
+@pytest.mark.parametrize(
+    ("request_input", "expected"),
+    [
+        ([{"role": "user", "content": "Is it?"}, _ASSISTANT], ["no-json"] * 3),
+        ([_FUNCTION_CALL, _FUNCTION_OUTPUT], ["json"] * 3),
+    ],
+    ids=["beside_a_user_message", "nothing_else"],
+)
+def test_drop_params_skips_the_deployment_that_translates_only_when_dropping_items_leaves_no_input(
+    make_core: MakeCore, host: EndpointHost, request_input: list[Mapping[str, object]], expected: list[str]
+) -> None:
+    core: Final = make_core(model_list=_json_group(), num_retries=0)
+
+    for _ in range(3):
+        _call(core, "adecisions", model="j", drop_params=True, input=request_input, questions=[_IS_IT])
+
+    assert host.deployments_called("adecisions") == expected
