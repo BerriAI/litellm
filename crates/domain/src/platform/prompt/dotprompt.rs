@@ -72,3 +72,24 @@ pub fn split_roles(rendered: &str) -> Vec<RoleMessage> {
 pub fn role_marker_in_value(value: &str) -> bool {
     value.split('\n').any(|line| marker(line.trim()).is_some())
 }
+
+/// Whether any text inside `variables` (at any depth) could start a line that the split reads as a
+/// role marker, so a caller cannot forge a system or assistant message through a variable.
+pub fn variables_forge_roles(variables: &serde_json::Value) -> bool {
+    match variables {
+        serde_json::Value::String(text) => role_marker_in_value(text),
+        serde_json::Value::Array(items) => items.iter().any(variables_forge_roles),
+        serde_json::Value::Object(fields) => fields.values().any(variables_forge_roles),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => false,
+    }
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        }
+    }
+}

@@ -360,3 +360,156 @@ pub trait TemplateEngine: Send + Sync {
         vars: &serde_json::Value,
     ) -> Result<String, TemplateError>;
 }
+
+/// A prompt (§8.23.1). `owner_org` is `None` for a global prompt; `managed_by_seed` marks one the
+/// seed import made, which the API does not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub id: litellm_domain::ids::PromptId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub source_kind: litellm_domain::platform::prompt::template::SourceKind,
+    pub description: Option<String>,
+    pub managed_by_seed: bool,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptVersion {
+    pub id: litellm_domain::ids::PromptVersionId,
+    pub prompt: litellm_domain::ids::PromptId,
+    pub environment: String,
+    pub version_no: u32,
+    pub template: litellm_domain::platform::prompt::template::PromptTemplate,
+    pub content_hash: String,
+    pub origin: litellm_domain::platform::prompt::template::VersionOrigin,
+    pub created_by: Option<UserId>,
+    pub created_at: jiff::Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPrompt {
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub source_kind: litellm_domain::platform::prompt::template::SourceKind,
+    pub description: Option<String>,
+    pub environment: String,
+    pub template: litellm_domain::platform::prompt::template::PromptTemplate,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewVersion<'a> {
+    pub id: litellm_domain::ids::PromptVersionId,
+    pub environment: &'a str,
+    pub template: &'a litellm_domain::platform::prompt::template::PromptTemplate,
+    pub created_by: Option<UserId>,
+}
+
+/// What a create did: stored a new prompt with its first version, or answered a retry with what
+/// the key made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatedPrompt {
+    pub prompt: Prompt,
+    pub version: PromptVersion,
+    pub replayed: bool,
+}
+
+/// A patch of one version: what its content hash was before and after, as the audit records them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatchedVersion {
+    pub version: PromptVersion,
+    pub hash_before: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PromptRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("a prompt of this owner already uses the name")]
+    DuplicateName,
+    #[error("the prompt changed since it was read")]
+    VersionConflict,
+    #[error("the prompt is managed by the seed import")]
+    SeedManaged,
+    #[error("the idempotency key was used with a different request")]
+    IdempotencyMismatch,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Prompt persistence. Each write is one transaction that writes the rows, bumps the
+/// configuration revision of the scope and records the audit entry with its outbox event. An audit
+/// entry never carries template text, only content hashes.
+pub trait PromptRepo: Send + Sync {
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PromptId,
+        version_id: litellm_domain::ids::PromptVersionId,
+        new: &NewPrompt,
+        created_by: Option<UserId>,
+        idempotency: Option<&crate::idempotency::IdempotencyKey>,
+    ) -> impl Future<Output = Result<CreatedPrompt, PromptRepoError>> + Send;
+
+    /// Appends the next version of `environment` and returns it; the prompt must be at
+    /// `expected_version`.
+    fn append_version(
+        &self,
+        audit: &AuditEntry,
+        prompt: litellm_domain::ids::PromptId,
+        expected_version: u64,
+        new: &NewVersion<'_>,
+    ) -> impl Future<Output = Result<PromptVersion, PromptRepoError>> + Send;
+
+    /// Rewrites one version in place: `version_no` of `environment`, the latest one of it when
+    /// `None`.
+    fn patch_version(
+        &self,
+        audit: &AuditEntry,
+        prompt: litellm_domain::ids::PromptId,
+        expected_version: u64,
+        environment: &str,
+        version_no: Option<u32>,
+        template: &litellm_domain::platform::prompt::template::PromptTemplate,
+    ) -> impl Future<Output = Result<PatchedVersion, PromptRepoError>> + Send;
+
+    /// Soft-deletes the prompt, which hides every version; its grants go with it.
+    fn soft_delete(
+        &self,
+        audit: &AuditEntry,
+        prompt: litellm_domain::ids::PromptId,
+    ) -> impl Future<Output = Result<(), PromptRepoError>> + Send;
+
+    /// A live prompt; a deleted one is `None`.
+    fn get(
+        &self,
+        id: litellm_domain::ids::PromptId,
+    ) -> impl Future<Output = Result<Option<Prompt>, PromptRepoError>> + Send;
+
+    fn list_all(&self) -> impl Future<Output = Result<Vec<Prompt>, PromptRepoError>> + Send;
+
+    /// The live prompts owned by `scope.org` and the global ones granted to its organization, team
+    /// or project.
+    fn list_visible(
+        &self,
+        scope: AgentScope,
+    ) -> impl Future<Output = Result<Vec<Prompt>, PromptRepoError>> + Send;
+
+    /// Every version of the prompt, by environment and version number.
+    fn versions(
+        &self,
+        prompt: litellm_domain::ids::PromptId,
+    ) -> impl Future<Output = Result<Vec<PromptVersion>, PromptRepoError>> + Send;
+
+    /// The live prompt `name` of `owner` with the version a request for `environment` and
+    /// `version` is served from, chosen by `domain::platform::prompt::select`.
+    fn resolve(
+        &self,
+        owner: Option<OrgId>,
+        name: &str,
+        environment: Option<&str>,
+        version: Option<u32>,
+    ) -> impl Future<Output = Result<Option<(Prompt, PromptVersion)>, PromptRepoError>> + Send;
+}

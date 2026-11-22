@@ -40,6 +40,7 @@ pub mod platform_stats;
 pub mod passthrough;
 pub mod pools;
 pub mod pricing;
+pub mod prompts;
 pub mod resources;
 pub mod responses;
 pub mod revision;

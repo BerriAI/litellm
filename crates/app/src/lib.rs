@@ -25,6 +25,7 @@ pub mod passthrough;
 pub mod platform;
 pub mod plugins;
 pub mod pricing;
+pub mod prompts;
 pub mod providers;
 pub mod resources;
 pub mod responses;

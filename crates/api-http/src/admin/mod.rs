@@ -18,6 +18,7 @@ pub mod identity;
 pub mod invitations;
 pub mod license;
 pub mod me;
+pub mod prompts;
 
 use std::str::FromStr;
 use std::sync::Arc;
