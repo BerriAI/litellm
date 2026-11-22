@@ -30,6 +30,7 @@ mod subcall;
 mod p8_ports;
 pub(crate) mod passthrough;
 mod platform;
+mod prompts;
 mod plugins;
 mod pricing;
 mod providers;

@@ -23,6 +23,7 @@ mod p5_spec_attestations;
 mod p9_schema;
 mod partitions;
 mod platform_stats;
+mod prompts;
 mod passthrough;
 mod pools;
 mod resources;

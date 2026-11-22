@@ -80,7 +80,9 @@ pub fn variables_forge_roles(variables: &serde_json::Value) -> bool {
         serde_json::Value::String(text) => role_marker_in_value(text),
         serde_json::Value::Array(items) => items.iter().any(variables_forge_roles),
         serde_json::Value::Object(fields) => fields.values().any(variables_forge_roles),
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => false,
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            false
+        }
     }
 }
 
