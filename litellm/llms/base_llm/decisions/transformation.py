@@ -336,6 +336,31 @@ def with_readable_raw_prompt_cache_breakpoints(decision_input: object) -> object
     return _raw_input_with_parts(decision_input, _raw_part_with_readable_breakpoint)
 
 
+def _keeps_raw_part(part: object, keep: Callable[[DecisionsImage], bool]) -> bool:
+    fields: Final = _raw_fields(part) or MappingProxyType({})
+    image_url: Final = fields.get("image_url") if fields.get("type") == "input_image" else None
+    return not isinstance(image_url, str) or keep(image_url)
+
+
+def _raw_message_with_images_where(message: object, keep: Callable[[DecisionsImage], bool]) -> object | None:
+    fields: Final = _raw_fields(message)
+    parts: Final = None if fields is None else _raw_entries(fields.get("content"))
+    if fields is None or parts is None:
+        return message
+    kept_parts: Final = tuple(part for part in parts if _keeps_raw_part(part, keep))
+    return {**fields, "content": kept_parts} if kept_parts else None
+
+
+def raw_messages_with_images_where(
+    decision_input: object, keep: Callable[[DecisionsImage], bool]
+) -> tuple[object, ...]:
+    return tuple(
+        kept
+        for message in _RAW_ENTRIES_ADAPTER.validate_python(decision_input)
+        if (kept := _raw_message_with_images_where(message, keep)) is not None
+    )
+
+
 def _message_texts(message: OpenAIDecisionInputMessage) -> tuple[str, ...]:
     if isinstance(message.content, str):
         return (message.content,)

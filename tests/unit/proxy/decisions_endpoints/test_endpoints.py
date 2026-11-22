@@ -755,7 +755,7 @@ _UNTRANSLATABLE_OPENAI_FORMAT_REQUEST: Final[Mapping[str, object]] = {
     "model": "decider",
     "input": [
         {"type": "message", "role": "developer", "content": "Judge for the refunds team."},
-        {"role": "user", "content": [{"type": "input_json", "json": {"order": 1234}}]},
+        {"role": "user", "content": [{"type": "input_json", "data": {"order": 1234}}]},
     ],
     "questions": [
         {"type": "choice", "instructions": "Pick one", "choices": [{"value": True}, {"value": "true"}]},
@@ -805,6 +805,32 @@ def test_only_a_deployment_that_cannot_take_an_openai_format_body_as_sent_refuse
         "model": "gpt-6-luna",
     }
     assert response.json()["answers"] == _UNTRANSLATABLE_OPENAI_FORMAT_ANSWERS
+
+
+@pytest.mark.parametrize("model", ("decider", "not-configured"), ids=("configured_model", "unconfigured_model"))
+@pytest.mark.parametrize(
+    "item",
+    ({"type": "litellm_qa_item", "content": "review"}, {"role": "user", "content": "review", "litellm_qa_item_field": "x"}),
+    ids=("item_type", "item_field"),
+)
+def test_an_input_item_outside_the_schema_is_a_client_error_before_routing(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    item: Mapping[str, object],
+    model: str,
+) -> None:
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _route_decider_to(monkeypatch, {"model": "openai/gpt-6-luna", "api_key": "k"})
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_RESPONSE)
+
+    response: Final = client.post("/v1/decisions", json={"model": model, "input": [item], "questions": [_PREDICATE]})
+
+    assert response.status_code == 400, response.text
+    assert "Invalid Decisions request" in response.json()["error"]["message"]
+    assert not upstream.called
 
 
 _CLEF_OMNI_MEDIA: Final[Mapping[str, object]] = {
@@ -1400,7 +1426,7 @@ _PROMPT_CACHE_FIELDS: Final[Mapping[str, object]] = {
     "prompt_cache_key": "defect-review",
     "prompt_cache_options": {"mode": "explicit", "ttl": "12h"},
 }
-_MALFORMED_PROMPT_CACHE_REQUESTS: Final[tuple[tuple[Mapping[str, object], Mapping[str, object]], ...]] = (
+_MALFORMED_BREAKPOINT_REQUESTS: Final[tuple[tuple[Mapping[str, object], Mapping[str, object]], ...]] = (
     (
         {"input": [_MALFORMED_BREAKPOINT_MESSAGE, _IMAGE_TEXT_MESSAGE], **_PROMPT_CACHE_FIELDS},
         {"input": [_UNMARKED_POLICY_MESSAGE, _IMAGE_TEXT_MESSAGE], **_PROMPT_CACHE_FIELDS},
@@ -1409,6 +1435,8 @@ _MALFORMED_PROMPT_CACHE_REQUESTS: Final[tuple[tuple[Mapping[str, object], Mappin
         {"input": [_policy_message_marked({"mode": "explicit", "ttl": 30}), _IMAGE_TEXT_MESSAGE]},
         {"input": [_policy_message_marked({"mode": "explicit"}), _IMAGE_TEXT_MESSAGE]},
     ),
+)
+_MALFORMED_PROMPT_CACHE_REQUESTS: Final[tuple[tuple[Mapping[str, object], Mapping[str, object]], ...]] = (
     (
         {**_PROMPT_CACHE_FIELDS, "input": [_IMAGE_TEXT_MESSAGE], "prompt_cache_key": 7},
         {"input": [_IMAGE_TEXT_MESSAGE], "prompt_cache_options": _PROMPT_CACHE_FIELDS["prompt_cache_options"]},
@@ -1426,9 +1454,8 @@ _MALFORMED_PROMPT_CACHE_REQUESTS: Final[tuple[tuple[Mapping[str, object], Mappin
         {**_PROMPT_CACHE_FIELDS, "input": [_IMAGE_TEXT_MESSAGE], "prompt_cache_options": {"mode": "explicit"}},
     ),
 )
+_MALFORMED_BREAKPOINT_IDS: Final = ("breakpoint_mode", "breakpoint_ttl")
 _MALFORMED_PROMPT_CACHE_IDS: Final = (
-    "breakpoint_mode",
-    "breakpoint_ttl",
     "non_string_key",
     "string_options",
     "options_ttl",
@@ -1493,6 +1520,44 @@ _OPENAI_DECISION_RESPONSE: Final[Mapping[str, object]] = {
         "total_tokens": _INPUT_TOKENS + _OUTPUT_TOKENS,
     },
 }
+
+
+@pytest.mark.parametrize("deployment_drops_params", (False, True), ids=("strict", "drop_params"))
+@pytest.mark.parametrize(
+    ("request_fields", "drop_params_wire_fields"), _MALFORMED_BREAKPOINT_REQUESTS, ids=_MALFORMED_BREAKPOINT_IDS
+)
+def test_malformed_breakpoints_are_refused_unless_the_openai_deployment_drops_params(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_drops_params: bool,
+    request_fields: Mapping[str, object],
+    drop_params_wire_fields: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _route_decider_to(
+        monkeypatch, {"model": "openai/gpt-6-luna", "api_key": "k", "drop_params": deployment_drops_params}
+    )
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_OPENAI_DECISION_RESPONSE)
+
+    response: Final = client.post(
+        "/v1/decisions", json={"model": "decider", "questions": [_PREDICATE], **request_fields}
+    )
+
+    if not deployment_drops_params:
+        assert response.status_code == 400, response.text
+        assert "prompt_cache_breakpoint" in response.json()["error"]["message"]
+        assert not upstream.called
+        return
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": "gpt-6-luna",
+        "questions": [_PREDICATE],
+        **drop_params_wire_fields,
+    }
 
 
 @pytest.mark.parametrize("deployment_drops_params", (False, True), ids=("strict", "drop_params"))

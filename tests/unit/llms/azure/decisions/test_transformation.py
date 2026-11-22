@@ -100,7 +100,7 @@ async def test_azure_decisions_send_the_caller_body_and_return_the_answers_as_se
 ) -> None:
     sent_input: Final = [
         {"type": "message", "role": "developer", "content": "Judge exports only."},
-        {"role": "user", "content": [{"type": "input_json", "json": {"job": "export", "state": "hung"}}]},
+        {"role": "user", "content": [{"type": "input_json", "data": {"job": "export", "state": "hung"}}]},
     ]
     sent_questions: Final = [
         {"type": "predicate", "name": "defect", "instructions": "Is this a defect?", "rubric": "crashes only"}

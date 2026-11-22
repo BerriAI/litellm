@@ -33,6 +33,7 @@ from litellm.llms.base_llm.decisions.transformation import (
     input_images,
     ir_to_systemone_request,
     ir_to_systemone_response,
+    raw_messages_with_images_where,
     remote_image_urls,
     systemone_request_to_ir,
     with_images_where,
@@ -99,7 +100,9 @@ _OPENAI_REQUEST_ADAPTER: Final[TypeAdapter[OpenAIDecisionRequestBody]] = TypeAda
 _OPENAI_QUESTIONS_ADAPTER: Final[TypeAdapter[OpenAIDecisionQuestions | None]] = TypeAdapter(
     OpenAIDecisionQuestions | None
 )
-_OPENAI_INPUT_ADAPTER: Final[TypeAdapter[OpenAIDecisionInput]] = TypeAdapter(OpenAIDecisionInput)
+_OPENAI_INPUT_ADAPTER: Final[TypeAdapter[OpenAIDecisionInput]] = TypeAdapter(
+    OpenAIDecisionInput, config=ConfigDict(title="input")
+)
 _SAFETY_IDENTIFIER_ADAPTER: Final[TypeAdapter[str | None]] = TypeAdapter(
     str | None, config=ConfigDict(title="safety_identifier")
 )
@@ -663,10 +666,14 @@ def _leaves_no_input(decision_input: DecisionsIRState | DecisionsIRMessages) -> 
     return isinstance(decision_input, DecisionsIRMessages) and not decision_input.messages
 
 
+def _malformed_image_count(decision_input: DecisionsIRState | DecisionsIRMessages) -> int:
+    return sum(1 for image in input_images(decision_input) if not _is_well_formed_image(image))
+
+
 def _without_malformed_images(
     ir_request: DecisionsIRRequest, drops_params: bool
 ) -> DecisionsIRRequest | _MalformedImages:
-    malformed: Final = sum(1 for image in input_images(ir_request.input) if not _is_well_formed_image(image))
+    malformed: Final = _malformed_image_count(ir_request.input)
     if not malformed:
         return ir_request
     well_formed: Final = replace(ir_request, input=with_images_where(ir_request.input, _is_well_formed_image))
@@ -874,6 +881,17 @@ def _connection(route: _Route, kwargs: Mapping[str, object]) -> tuple[str, str |
     return resolved_api_base, resolved_api_key
 
 
+def _malformed_images_error(malformed: _MalformedImages, route: _Route) -> litellm.BadRequestError:
+    return litellm.BadRequestError(
+        message=(
+            f"Invalid Decisions request: {malformed.count} input_image part(s) have an image_url that is "
+            "neither a data:image/...;base64, URL nor an http(s) URL"
+        ),
+        model=route.requested_model,
+        llm_provider=route.custom_llm_provider,
+    )
+
+
 def _unsupported_params_error(names: Sequence[str], route: _Route) -> litellm.UnsupportedParamsError:
     return litellm.UnsupportedParamsError(
         message=(
@@ -952,14 +970,7 @@ def _ir_call(
         _drops_params(kwargs),
     )
     if isinstance(caller_ir_request, _MalformedImages):
-        raise litellm.BadRequestError(
-            message=(
-                f"Invalid Decisions request: {caller_ir_request.count} input_image part(s) have an image_url that is "
-                "neither a data:image/...;base64, URL nor an http(s) URL"
-            ),
-            model=route.requested_model,
-            llm_provider=route.custom_llm_provider,
-        )
+        raise _malformed_images_error(caller_ir_request, route)
     ir_request: Final = _provider_ir_request(
         caller_ir_request, provider_config=provider_config, headers=headers, support=support, kwargs=kwargs
     )
@@ -1032,12 +1043,23 @@ def _plain_mapping(value: object) -> Mapping[str, object]:
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
+def _native_input(decision_input: object, drops_params: bool) -> object:
+    request_input: Final = _request_input(decision_input, keeps_breakpoints=True, drops_params=drops_params)
+    checked: Final = openai_input_to_ir(_OPENAI_INPUT_ADAPTER.validate_python(request_input))
+    malformed: Final = _malformed_image_count(checked)
+    if not malformed:
+        return request_input
+    if not drops_params or _leaves_no_input(with_images_where(checked, _is_well_formed_image)):
+        return _MalformedImages(count=malformed)
+    return raw_messages_with_images_where(request_input, _is_well_formed_image)
+
+
 def _sent_fields(
-    route: _Route, fields: OpenAIDecisionRequestFields, kwargs: Mapping[str, object]
+    route: _Route, fields: OpenAIDecisionRequestFields, native_input: object, kwargs: Mapping[str, object]
 ) -> Mapping[str, object]:
     drops_params: Final = _drops_params(kwargs)
     explicit: Final = (
-        ("input", _request_input(fields.input, keeps_breakpoints=True, drops_params=drops_params)),
+        ("input", native_input),
         ("questions", fields.questions),
         ("audio", fields.audio),
         ("videos", fields.videos),
@@ -1066,7 +1088,9 @@ def _sent_fields(
         )
     except (TypeError, ValueError) as error:
         raise _invalid_request(error, route) from error
-    return MappingProxyType({**fields_sent, **(extra_body or {})})
+    return MappingProxyType(
+        {**fields_sent, **{name: value for name, value in (extra_body or {}).items() if name != "input"}}
+    )
 
 
 def _native_body(
@@ -1100,10 +1124,13 @@ def _native_openai_call(
             provider_config, route.model, route.custom_llm_provider, headers, kwargs, fields
         )
         request_safety_identifier: Final = _request_safety_identifier(safety_identifier, provider_config, kwargs)
+        native_input: Final = _native_input(fields.input, _drops_params(kwargs))
     except ValidationError as error:
         raise _invalid_request(error, route) from error
+    if isinstance(native_input, _MalformedImages):
+        raise _malformed_images_error(native_input, route)
     resolved_api_base, resolved_api_key = _connection(route, kwargs)
-    sent: Final = _sent_fields(route, fields, kwargs)
+    sent: Final = _sent_fields(route, fields, native_input, kwargs)
     questions: Final = _native_questions(sent.get("questions"), support, fields, kwargs)
     if isinstance(questions, _UnsupportedParams):
         raise _unsupported_params_error(questions.names, route)

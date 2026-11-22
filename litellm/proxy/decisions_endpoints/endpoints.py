@@ -15,6 +15,7 @@ from litellm.types.decisions import (
     DecisionsRequest,
     DecisionsRequestBody,
     DecisionsResponse,
+    OpenAIDecisionInput,
     OpenAIDecisionRequest,
     OpenAIDecisionResponse,
 )
@@ -26,6 +27,7 @@ _DECISIONS_REQUEST_BODY_ADAPTER: Final[TypeAdapter[DecisionsRequestBody]] = Type
 
 
 class _OpenAIFormatBody(BaseModel):
+    input: OpenAIDecisionInput
     state: None = None
 
     model_config = ConfigDict(extra="allow", frozen=True, title="OpenAI format Decisions request")
@@ -327,11 +329,13 @@ async def decisions(
 
     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
-    `instructions` describe, with `confidence`). `model` is any decision model in the proxy model list. OpenAI
-    and Azure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the
-    deployment's model, and return OpenAI's answers as sent, so any field OpenAI adds works without a LiteLLM
-    update. System One decision models accept this format too, LiteLLM translates the request and the answers and
-    rejects a request it cannot translate with a 400 before calling the provider. Streaming is not supported.
+    `instructions` describe, with `confidence`). `model` is any decision model in the proxy model list. `input` is
+    checked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and
+    Azure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the
+    deployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question
+    types work without a LiteLLM update. System One decision models accept this format too, LiteLLM translates the
+    request and the answers and rejects a request it cannot translate with a 400 before calling the provider.
+    Streaming is not supported.
 
     [Docs](https://docs.litellm.ai/docs/decisions)
     """

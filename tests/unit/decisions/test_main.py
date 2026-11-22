@@ -3241,7 +3241,7 @@ async def test_openai_receives_input_json_parts_as_sent(data: object, respx_mock
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("default_openai_base")
-async def test_input_json_with_a_prompt_cache_breakpoint_reaches_openai_as_written(
+async def test_input_json_with_a_prompt_cache_breakpoint_is_refused_before_openai(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
@@ -3252,14 +3252,15 @@ async def test_input_json_with_a_prompt_cache_breakpoint_reaches_openai_as_writt
         "prompt_cache_breakpoint": {"mode": "explicit"},
     }
 
-    await litellm.adecisions(
-        model="openai/gpt-6-luna",
-        api_key="caller-key",
-        input=[{"role": "user", "content": [marked]}],
-        questions=_PREDICATE_QUESTIONS,
-    )
+    with pytest.raises(litellm.BadRequestError, match=r"(?s)Invalid Decisions request.*prompt_cache_breakpoint"):
+        await litellm.adecisions(
+            model="openai/gpt-6-luna",
+            api_key="caller-key",
+            input=[{"role": "user", "content": [marked]}],
+            questions=_PREDICATE_QUESTIONS,
+        )
 
-    assert json.loads(route.calls[0].request.content)["input"] == [{"role": "user", "content": [marked]}]
+    assert not route.called
 
 
 @pytest.mark.asyncio
@@ -3298,20 +3299,21 @@ async def test_drop_params_drops_a_prompt_cache_breakpoint_on_input_json_before_
     ),
     ids=("string_data", "scalar_array_data", "developer_message"),
 )
-async def test_input_json_shapes_litellm_cannot_type_reach_openai_as_written(
+async def test_input_json_shapes_openai_refuses_are_refused_before_http(
     message: Mapping[str, object], respx_mock: respx.MockRouter
 ) -> None:
     route: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
 
-    await litellm.adecisions(
-        model="openai/gpt-6-luna",
-        api_key="caller-key",
-        input=[message],
-        questions=_PREDICATE_QUESTIONS,
-        drop_params=True,
-    )
+    with pytest.raises(litellm.BadRequestError, match="Invalid Decisions request"):
+        await litellm.adecisions(
+            model="openai/gpt-6-luna",
+            api_key="caller-key",
+            input=[message],
+            questions=_PREDICATE_QUESTIONS,
+            drop_params=True,
+        )
 
-    assert json.loads(route.calls[0].request.content)["input"] == [message]
+    assert not route.called
 
 
 @pytest.mark.asyncio
@@ -3454,7 +3456,7 @@ def test_malformed_prompt_cache_breakpoints_are_ignored_by_a_provider_without_pr
     }
 
 
-def test_malformed_prompt_cache_breakpoints_reach_openai_as_written(
+def test_malformed_prompt_cache_breakpoints_are_refused_for_openai(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
@@ -3463,14 +3465,15 @@ def test_malformed_prompt_cache_breakpoints_reach_openai_as_written(
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
     route: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_OPENAI_RESPONSE)
 
-    litellm.decisions(
-        model="openai/gpt-6-luna",
-        api_key="caller-key",
-        input=[_MALFORMED_BREAKPOINT_MESSAGE, _REVIEW_MESSAGE],
-        questions=_PREDICATE_QUESTIONS,
-    )
+    with pytest.raises(litellm.BadRequestError, match="prompt_cache_breakpoint"):
+        litellm.decisions(
+            model="openai/gpt-6-luna",
+            api_key="caller-key",
+            input=[_MALFORMED_BREAKPOINT_MESSAGE, _REVIEW_MESSAGE],
+            questions=_PREDICATE_QUESTIONS,
+        )
 
-    assert json.loads(route.calls[0].request.content)["input"] == [_MALFORMED_BREAKPOINT_MESSAGE, _REVIEW_MESSAGE]
+    assert not route.called
 
 
 def test_prompt_cache_controls_next_to_state_are_ignored(
@@ -3709,20 +3712,22 @@ def openai_default_base(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
 
 
-@pytest.mark.usefixtures("cloudflare_account")
+@pytest.mark.usefixtures("cloudflare_account", "openai_default_base")
+@pytest.mark.parametrize(
+    ("model", "upstream"),
+    (("cloudflare/clef", f"{_CLOUDFLARE_RUN_URL}/clef"), ("openai/gpt-6-luna", _OPENAI_DECISIONS_URL)),
+    ids=("clef", "luna"),
+)
 @pytest.mark.parametrize("image_url", _MALFORMED_IMAGE_URLS, ids=_MALFORMED_IMAGE_URL_IDS)
 def test_malformed_input_image_urls_are_rejected_before_http(
-    image_url: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    model: str, upstream: str, image_url: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
-    route: Final = respx_mock.post(f"{_CLOUDFLARE_RUN_URL}/clef").respond(json=_RESPONSE)
+    route: Final = respx_mock.post(upstream).respond(json=_RESPONSE)
 
     with pytest.raises(litellm.BadRequestError, match=r"Invalid Decisions request: 1 input_image") as caught:
         litellm.decisions(
-            model="cloudflare/clef",
-            api_key="caller-key",
-            input=_screen_messages(image_url),
-            questions=_PREDICATE_QUESTIONS,
+            model=model, api_key="caller-key", input=_screen_messages(image_url), questions=_PREDICATE_QUESTIONS
         )
 
     assert caught.value.status_code == 400
@@ -3778,6 +3783,110 @@ async def test_dropping_the_only_malformed_input_images_is_rejected_before_http(
 
     assert caught.value.status_code == 400
     assert not route.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("image_url", _MALFORMED_IMAGE_URLS, ids=_MALFORMED_IMAGE_URL_IDS)
+async def test_openai_gets_input_without_its_malformed_images_under_drop_params(
+    image_url: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+    text_part: Final = {"type": "input_text", "text": _SCREEN_TEXT}
+    good_part: Final = {"type": "input_image", "image_url": _PNG_DATA_URL}
+    bad_part: Final = {"type": "input_image", "image_url": image_url}
+
+    await litellm.adecisions(
+        model="openai/gpt-6-luna",
+        api_key="caller-key",
+        input=[
+            {"role": "system", "content": "Judge the screen."},
+            {"content": [text_part, bad_part, good_part], "role": "user"},
+            {"role": "user", "content": [bad_part]},
+        ],
+        questions=_PREDICATE_QUESTIONS,
+        drop_params=True,
+    )
+
+    assert json.loads(route.calls[0].request.content)["input"] == [
+        {"role": "system", "content": "Judge the screen."},
+        {"content": [text_part, good_part], "role": "user"},
+    ]
+
+
+@pytest.mark.usefixtures("openai_default_base")
+def test_openai_is_not_called_when_dropping_malformed_images_leaves_no_input(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+
+    with pytest.raises(litellm.BadRequestError, match=r"Invalid Decisions request: 2 input_image"):
+        litellm.decisions(
+            model="openai/gpt-6-luna",
+            api_key="caller-key",
+            input=[
+                {"role": "user", "content": [{"type": "input_image", "image_url": url}]}
+                for url in _MALFORMED_IMAGE_URLS[:2]
+            ],
+            questions=_PREDICATE_QUESTIONS,
+            drop_params=True,
+        )
+
+    assert not route.called
+
+
+_INPUT_ITEMS_OUTSIDE_THE_SCHEMA: Final[tuple[Mapping[str, object], ...]] = (
+    {"type": "litellm_qa_item", "content": "review"},
+    {"role": "user", "content": "review", "litellm_qa_item_field": "x"},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("entry_point", ("decisions", "adecisions", "router.decisions", "router.adecisions"))
+@pytest.mark.parametrize("item", _INPUT_ITEMS_OUTSIDE_THE_SCHEMA, ids=("item_type", "item_field"))
+async def test_an_input_item_outside_the_schema_is_refused_before_openai(
+    item: Mapping[str, object], entry_point: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+    target: Final = (
+        litellm.Router(
+            model_list=[
+                {"model_name": "decider", "litellm_params": {"model": "openai/gpt-6-luna", "api_key": "caller-key"}}
+            ],
+            num_retries=0,
+        )
+        if entry_point.startswith("router.")
+        else litellm
+    )
+    method: Final = entry_point.removeprefix("router.")
+    request: Final = {
+        "model": "decider" if entry_point.startswith("router.") else "openai/gpt-6-luna",
+        **({} if entry_point.startswith("router.") else {"api_key": "caller-key"}),
+        "input": [item],
+        "questions": _PREDICATE_QUESTIONS,
+    }
+
+    send: Final = getattr(target, method)
+
+    with pytest.raises(litellm.BadRequestError, match="Invalid Decisions request") as caught:
+        await send(**request) if method.startswith("a") else send(**request)
+
+    assert caught.value.status_code == 400
+    assert not route.called
+
+
+@pytest.mark.usefixtures("openai_default_base")
+def test_extra_body_never_replaces_input(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+
+    litellm.decisions(
+        model="openai/gpt-6-luna",
+        api_key="caller-key",
+        input="review",
+        questions=_PREDICATE_QUESTIONS,
+        extra_body={"input": "other input"},
+    )
+
+    assert json.loads(route.calls[0].request.content)["input"] == "review"
 
 
 _MIB: Final = 1024 * 1024
@@ -5595,7 +5704,7 @@ def test_dropping_every_question_answers_400_before_http(
 
 _NATIVE_OPENAI_INPUT: Final[tuple[Mapping[str, object], ...]] = (
     {"type": "message", "role": "developer", "content": "Judge for the refunds team."},
-    {"role": "user", "content": [{"type": "input_json", "json": {"order": 1234, "status": "damaged"}}]},
+    {"role": "user", "content": [{"type": "input_json", "data": {"order": 1234, "status": "damaged"}}]},
 )
 _NATIVE_OPENAI_QUESTIONS: Final[tuple[Mapping[str, object], ...]] = (
     {"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?", "rubric": "visible damage only"},
