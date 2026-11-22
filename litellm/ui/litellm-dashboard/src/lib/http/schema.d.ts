@@ -5059,9 +5059,10 @@ export interface paths {
          *     checked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and
          *     Azure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the
          *     deployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question
-         *     types work without a LiteLLM update. System One decision models accept this format too, LiteLLM translates the
-         *     request and the answers and rejects a request it cannot translate with a 400 before calling the provider.
-         *     Streaming is not supported.
+         *     types work without a LiteLLM update. Other decision models accept this format too and LiteLLM translates the
+         *     request and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and
+         *     with `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the
+         *     question still stands. Streaming is not supported.
          *
          *     [Docs](https://docs.litellm.ai/docs/decisions)
          */
@@ -21983,9 +21984,10 @@ export interface paths {
          *     checked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and
          *     Azure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the
          *     deployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question
-         *     types work without a LiteLLM update. System One decision models accept this format too, LiteLLM translates the
-         *     request and the answers and rejects a request it cannot translate with a 400 before calling the provider.
-         *     Streaming is not supported.
+         *     types work without a LiteLLM update. Other decision models accept this format too and LiteLLM translates the
+         *     request and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and
+         *     with `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the
+         *     question still stands. Streaming is not supported.
          *
          *     [Docs](https://docs.litellm.ai/docs/decisions)
          */
@@ -64562,9 +64564,9 @@ export interface operations {
                     }) | null;
                     /**
                      * Questions
-                     * @description Predicate, choice and score questions. Answers come back in the same order
+                     * @description Questions, answered in the same order. OpenAI and Azure models also take question types and fields that are not listed here. Other providers take up to 128 of the listed questions
                      */
-                    questions: ({
+                    questions: (({
                         /**
                          * Instructions
                          * @description The yes/no question to ask about the input
@@ -64648,6 +64650,8 @@ export interface operations {
                          * @constant
                          */
                         type: "box";
+                    }) | {
+                        [key: string]: unknown;
                     })[];
                     /**
                      * Safety Identifier
@@ -88645,9 +88649,9 @@ export interface operations {
                     }) | null;
                     /**
                      * Questions
-                     * @description Predicate, choice and score questions. Answers come back in the same order
+                     * @description Questions, answered in the same order. OpenAI and Azure models also take question types and fields that are not listed here. Other providers take up to 128 of the listed questions
                      */
-                    questions: ({
+                    questions: (({
                         /**
                          * Instructions
                          * @description The yes/no question to ask about the input
@@ -88731,6 +88735,8 @@ export interface operations {
                          * @constant
                          */
                         type: "box";
+                    }) | {
+                        [key: string]: unknown;
                     })[];
                     /**
                      * Safety Identifier

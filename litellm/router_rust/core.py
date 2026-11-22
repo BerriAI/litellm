@@ -153,6 +153,7 @@ from litellm.router_rust.steps.precall import (
     refuses_decisions_media,
     request_carries_image,
     request_carries_json_input,
+    request_questions_need_openai,
     serves_route_capability,
 )
 from litellm.router_rust.steps.prerouting import PreRouter, PreRoutingStrategies, picks_async
@@ -2896,7 +2897,10 @@ class RustCore(
         # drops the others, and a Decisions call carrying media skips the deployments refusing it.
         handler: Final = plan.handler
         decisions_media: Final = handler in DECISIONS_MEDIA_CALL_TYPES and bool(
-            request.get("audio") or request.get("videos") or request_carries_json_input(request.get("input"))
+            request.get("audio")
+            or request.get("videos")
+            or request_carries_json_input(request.get("input"))
+            or request_questions_need_openai(handler, request)
         )
         return {
             **_request_narrowing(request),

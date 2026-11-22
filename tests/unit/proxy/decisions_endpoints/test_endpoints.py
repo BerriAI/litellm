@@ -24,6 +24,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.decisions_pricing import apply_decisions_pricing
 from litellm.proxy._lazy_features import LAZY_FEATURES, LazyFeature, attach_lazy_features
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.decisions_endpoints.endpoints import decisions, router, systemone
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import SafeRouteAdder
@@ -37,7 +38,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.decisions import DecisionsRequestBody, OpenAIDecisionRequestBody
 from litellm.types.extraction import ExtractionRequestBody
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import GenericGuardrailAPIInputs
+from litellm.types.utils import CredentialItem, GenericGuardrailAPIInputs
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
 
@@ -944,7 +945,7 @@ def test_proxy_refuses_decisions_media_it_cannot_send(
 
 @pytest.mark.parametrize("safety_identifier", (7, ["end-user-1"]), ids=("numeric", "list"))
 @pytest.mark.parametrize("deployment_drops_params", (False, True), ids=("strict", "drop_params"))
-def test_a_non_string_safety_identifier_is_refused_unless_the_deployment_drops_params(
+def test_a_non_string_safety_identifier_is_forwarded_unless_the_deployment_drops_params(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
@@ -992,9 +993,8 @@ def test_a_non_string_safety_identifier_is_refused_unless_the_deployment_drops_p
     response: Final = client.post("/v1/decisions", json=request_body)
 
     if not deployment_drops_params:
-        assert response.status_code == 400, response.text
-        assert "safety_identifier" in response.json()["error"]["message"]
-        assert not upstream.called
+        assert response.status_code == 200, response.text
+        assert json.loads(upstream.calls[0].request.content) == {**request_body, "model": "gpt-6-luna"}
         return
     assert response.status_code == 200, response.text
     assert json.loads(upstream.calls[0].request.content) == {
@@ -2563,3 +2563,537 @@ def test_proxy_decisions_report_the_billed_gateway_charge_in_the_header_and_body
     assert response.status_code == 200, response.text
     assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(response.json()["usage"]["cost"])
     assert response.json()["usage"]["cost"] == pytest.approx(float(gateway_cost))
+
+
+_OPENAI_UPSTREAM: Final = "https://api.openai.com/v1/decisions"
+_PERPLEXITY_UPSTREAM: Final = "https://api.perplexity.ai/v1/decisions"
+_NATIVE_INPUT: Final = "The package arrived with a broken screen."
+
+
+def _route_decider_to_openai(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, **deployment_params: object
+) -> respx.Route:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _route_decider_to(monkeypatch, {"model": "openai/gpt-6-luna", "api_key": "k", **deployment_params})
+    return respx_mock.post(_OPENAI_UPSTREAM).respond(json=_OPENAI_DECISION_RESPONSE)
+
+
+def _native_request(**fields: object) -> Mapping[str, object]:
+    return {"model": "decider", "input": _NATIVE_INPUT, "questions": [_PREDICATE], **fields}
+
+
+@pytest.mark.parametrize("endpoint", ("/v1/decisions", "/decisions"))
+def test_a_field_litellm_does_not_know_reaches_openai_as_sent(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, endpoint: str
+) -> None:
+    upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock)
+    request_body: Final = _native_request(
+        litellm_qa_unknown_field={"depth": 2, "note": None, "levels": [None, False, 0, ""]},
+        service_tier="flex",
+    )
+
+    response: Final = client.post(endpoint, json=request_body)
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**request_body, "model": "gpt-6-luna"}
+
+
+_QUESTIONS_ONLY_OPENAI_CAN_TAKE: Final[Mapping[str, list[Mapping[str, object]]]] = {
+    "unknown_field": [{**_PREDICATE, "rubric": {"weight": None, "note": "visible damage"}}],
+    "unknown_type": [{"type": "ranking", "name": "remedy", "options": ["refund", "replace"]}],
+    "instruction_image": [
+        {
+            **_PREDICATE,
+            "instructions": [
+                {"type": "input_text", "text": "Does the item look like this?"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+            ],
+        }
+    ],
+    "instruction_json": [
+        {
+            **_PREDICATE,
+            "instructions": [
+                {"type": "input_text", "text": "Does the order match this?"},
+                {"type": "input_json", "data": {"order": 1234, "refund": None}},
+            ],
+        }
+    ],
+    "129_questions": [{**_PREDICATE, "name": f"question_{number}"} for number in range(129)],
+    "one_option": [{"type": "choice", "instructions": "Pick one", "choices": [{"value": "refund"}]}],
+    "colliding_options": [
+        {"type": "choice", "instructions": "Pick one", "choices": [{"value": True}, {"value": "true"}]}
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "questions", tuple(_QUESTIONS_ONLY_OPENAI_CAN_TAKE.values()), ids=tuple(_QUESTIONS_ONLY_OPENAI_CAN_TAKE)
+)
+def test_questions_reach_openai_as_sent(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    questions: list[Mapping[str, object]],
+) -> None:
+    upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock)
+    request_body: Final = _native_request(questions=questions)
+
+    response: Final = client.post("/v1/decisions", json=request_body)
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**request_body, "model": "gpt-6-luna"}
+
+
+def test_only_named_decisions_fields_and_extra_body_come_from_the_deployment(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = _route_decider_to_openai(
+        monkeypatch,
+        respx_mock,
+        temperature=0.3,
+        max_tokens=64,
+        deployment_only_field="deployment value",
+        prompt_cache_key="deployment-cache",
+        safety_identifier="deployment-end-user",
+        extra_body={"service_tier": "flex"},
+    )
+
+    response: Final = client.post("/v1/decisions", json=_native_request(caller_note="kept"))
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        **_native_request(caller_note="kept"),
+        "model": "gpt-6-luna",
+        "prompt_cache_key": "deployment-cache",
+        "safety_identifier": "deployment-end-user",
+        "service_tier": "flex",
+    }
+
+
+@pytest.mark.parametrize(
+    "caller_fields", ({}, {"credential_only_field": None}), ids=("field_omitted", "field_sent_as_null")
+)
+def test_named_credential_values_never_become_body_fields(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_fields: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="decisions-credential",
+                credential_info={},
+                credential_values={"credential_only_field": "credential value"},
+            )
+        ],
+    )
+    upstream: Final = _route_decider_to_openai(
+        monkeypatch, respx_mock, litellm_credential_name="decisions-credential"
+    )
+
+    response: Final = client.post("/v1/decisions", json=_native_request(**caller_fields))
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**_native_request(), "model": "gpt-6-luna"}
+
+
+def test_team_callback_variables_never_become_body_fields(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(
+            team_id="decisions-team",
+            team_metadata={"callback_settings": {"callback_vars": {"langsmith_project": "team value"}}},
+        ),
+    )
+    upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock)
+
+    response: Final = client.post("/v1/decisions", json=_native_request(langsmith_project="caller value"))
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**_native_request(), "model": "gpt-6-luna"}
+
+
+def test_the_cli_generation_defaults_never_replace_or_add_decisions_fields(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_max_tokens", 256)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_temperature", 0.2)
+    upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock)
+
+    response: Final = client.post("/v1/decisions", json=_native_request(max_tokens=7))
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**_native_request(max_tokens=7), "model": "gpt-6-luna"}
+
+
+@pytest.mark.parametrize(
+    "setting",
+    (
+        {"user": "end-user-7"},
+        {"metadata": {"trace": "caller"}},
+        {"tags": ["decisions"]},
+        {"num_retries": 0},
+        {"disable_fallbacks": True},
+        {"context_window_fallbacks": []},
+        {"include_fallback_errors": True},
+        {"model_id": "caller-model-id"},
+        {"litellm_params": {}},
+        {"priority": 1},
+        {"additional_drop_params": []},
+        {"guardrail_config": {}},
+        {"include_guardrail_response": True},
+    ),
+    ids=lambda setting: next(iter(setting)),
+)
+def test_litellm_settings_are_never_sent_to_openai(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    setting: Mapping[str, object],
+) -> None:
+    upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock)
+
+    response: Final = client.post("/v1/decisions", json=_native_request(**setting))
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**_native_request(), "model": "gpt-6-luna"}
+
+
+class _RequestRewriter(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict, call_type: str
+    ) -> dict:
+        return {
+            **data,
+            "input": "The rewritten report.",
+            "questions": [{**_PREDICATE, "instructions": "Rewritten question?"}],
+            "caller_note": "rewritten note",
+            "hook_only_field": "hook value",
+        }
+
+
+def test_a_value_a_hook_changed_is_sent_as_changed_and_a_field_a_hook_added_is_not_sent(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_RequestRewriter()])
+    upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock)
+
+    response: Final = client.post("/v1/decisions", json=_native_request(caller_note="original note"))
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": "gpt-6-luna",
+        "input": "The rewritten report.",
+        "questions": [{**_PREDICATE, "instructions": "Rewritten question?"}],
+        "caller_note": "rewritten note",
+    }
+
+
+_CLAIMED_FIELD_NAMES: Final[tuple[object, ...]] = (["deployment_only_field"], "deployment_only_field", None)
+_CLAIMED_FIELD_NAME_IDS: Final = ("list", "string", "null")
+
+
+@pytest.mark.parametrize("claimed", _CLAIMED_FIELD_NAMES, ids=_CLAIMED_FIELD_NAME_IDS)
+@pytest.mark.parametrize("in_fallback", (False, True), ids=("top_level", "fallback_entry"))
+def test_a_caller_cannot_claim_a_deployment_param_as_its_own_field(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    claimed: object,
+    in_fallback: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    deployment_params: Final = {"api_key": "k", "deployment_only_field": "deployment value"}
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": name,
+                    "litellm_params": {
+                        **deployment_params,
+                        "model": "openai/gpt-6-luna",
+                        "api_base": f"https://{name}.example/v1",
+                    },
+                }
+                for name in ("decider", "backup")
+            ],
+            num_retries=0,
+        ),
+    )
+    decider: Final = respx_mock.post("https://decider.example/v1/decisions").respond(
+        status_code=500 if in_fallback else 200, json=_OPENAI_DECISION_RESPONSE
+    )
+    backup: Final = respx_mock.post("https://backup.example/v1/decisions").respond(json=_OPENAI_DECISION_RESPONSE)
+    claim: Final = {"proxy_server_request": {"caller_fields": claimed}, "_litellm_caller_fields": claimed}
+    fields: Final = {"fallbacks": [{"model": "backup", **claim}]} if in_fallback else claim
+
+    response: Final = client.post("/v1/decisions", json=_native_request(**fields))
+
+    assert response.status_code == 200, response.text
+    served: Final = backup if in_fallback else decider
+    assert json.loads(served.calls[0].request.content) == {**_native_request(), "model": "gpt-6-luna"}
+
+
+@pytest.mark.parametrize("extra_body_from", ("caller", "deployment"))
+def test_extra_body_adds_fields_but_never_replaces_the_named_ones(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, extra_body_from: str
+) -> None:
+    extra_body: Final = {
+        "model": "other-model",
+        "input": "other input",
+        "questions": [{**_PREDICATE, "name": "other"}],
+        "stream": True,
+        "safety_identifier": "other-end-user",
+        "prompt_cache_key": "other-cache",
+        "service_tier": "flex",
+    }
+    deployment_params: Final = {"extra_body": extra_body} if extra_body_from == "deployment" else {}
+    caller_params: Final = {"extra_body": extra_body} if extra_body_from == "caller" else {}
+    upstream: Final = _route_decider_to_openai(
+        monkeypatch, respx_mock, safety_identifier="enforced-end-user", **deployment_params
+    )
+
+    response: Final = client.post(
+        "/v1/decisions", json=_native_request(prompt_cache_key="caller-cache", **caller_params)
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        **_native_request(prompt_cache_key="caller-cache"),
+        "model": "gpt-6-luna",
+        "safety_identifier": "enforced-end-user",
+        "service_tier": "flex",
+    }
+
+
+def test_additional_drop_params_remove_top_level_and_nested_fields(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = _route_decider_to_openai(
+        monkeypatch,
+        respx_mock,
+        additional_drop_params=["service_tier", "caller_options.removed", "prompt_cache_key"],
+    )
+
+    response: Final = client.post(
+        "/v1/decisions",
+        json=_native_request(
+            service_tier="flex", prompt_cache_key="caller-cache", caller_options={"removed": 1, "kept": 2}
+        ),
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        **_native_request(caller_options={"kept": 2}),
+        "model": "gpt-6-luna",
+    }
+
+
+_FIELDS_DECISIONS_CANNOT_TAKE: Final[tuple[tuple[str, object], ...]] = (
+    ("stream", True),
+    ("tools", [{"type": "function", "name": "lookup"}]),
+    ("images", ["data:image/png;base64,AA=="]),
+    ("assets", {"photo": {"url": "https://media.example/photo"}}),
+)
+
+
+@pytest.mark.parametrize(("field", "value"), _FIELDS_DECISIONS_CANNOT_TAKE)
+@pytest.mark.parametrize("deployment_drops_params", (False, True), ids=("strict", "drop_params"))
+def test_a_field_decisions_cannot_take_is_refused_unless_the_deployment_drops_params(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    field: str,
+    value: object,
+    deployment_drops_params: bool,
+) -> None:
+    upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock, drop_params=deployment_drops_params)
+
+    response: Final = client.post("/v1/decisions", json=_native_request(**{field: value}))
+
+    if not deployment_drops_params:
+        assert response.status_code == 400, response.text
+        assert field in response.json()["error"]["message"]
+        assert not upstream.called
+        return
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    assert json.loads(upstream.calls[0].request.content) == {**_native_request(), "model": "gpt-6-luna"}
+
+
+@pytest.mark.parametrize("field", ("stream", "unknown_field"))
+def test_a_false_stream_or_a_null_field_is_left_out(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, field: str
+) -> None:
+    upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock)
+
+    response: Final = client.post(
+        "/v1/decisions", json=_native_request(**{field: False if field == "stream" else None})
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**_native_request(), "model": "gpt-6-luna"}
+
+
+_TEXT_INSTRUCTIONS: Final[tuple[Mapping[str, object], ...]] = (
+    {"type": "input_text", "text": "Is this a defect?"},
+    {"type": "input_text", "text": "Count cracks only."},
+)
+
+
+def test_instruction_text_parts_reach_a_translated_provider_as_one_instruction(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    upstream: Final = respx_mock.post(_PERPLEXITY_UPSTREAM).respond(json=_RESPONSE)
+
+    response: Final = client.post(
+        "/v1/decisions", json=_native_request(questions=[{**_PREDICATE, "instructions": list(_TEXT_INSTRUCTIONS)}])
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": "pplx-decider-v1-27b",
+        "state": _NATIVE_INPUT,
+        "questions": {"is_defect": {"type": "noul", "instructions": "Is this a defect?\n\nCount cracks only."}},
+    }
+
+
+_UNTRANSLATABLE_INSTRUCTION_PARTS: Final[Mapping[str, Mapping[str, object]]] = {
+    "input_image": {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+    "input_json": {"type": "input_json", "data": {"order": 1234}},
+    "prompt_cache_breakpoint": {
+        "type": "input_text",
+        "text": "Count cracks only.",
+        "prompt_cache_breakpoint": {"mode": "explicit"},
+    },
+}
+
+
+@pytest.mark.parametrize("part_name", tuple(_UNTRANSLATABLE_INSTRUCTION_PARTS))
+@pytest.mark.parametrize("deployment_drops_params", (False, True), ids=("strict", "drop_params"))
+def test_instruction_parts_a_translated_provider_cannot_take_are_refused_unless_it_drops_params(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    part_name: str,
+    deployment_drops_params: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    _route_decider_to(
+        monkeypatch,
+        {"model": "perplexity/pplx-decider-v1-27b", "api_key": "k", "drop_params": deployment_drops_params},
+    )
+    upstream: Final = respx_mock.post(_PERPLEXITY_UPSTREAM).respond(json=_RESPONSE)
+    instructions: Final = [_TEXT_INSTRUCTIONS[0], _UNTRANSLATABLE_INSTRUCTION_PARTS[part_name]]
+
+    response: Final = client.post(
+        "/v1/decisions", json=_native_request(questions=[{**_PREDICATE, "instructions": instructions}])
+    )
+
+    if not deployment_drops_params:
+        assert response.status_code == 400, response.text
+        assert part_name in response.json()["error"]["message"]
+        assert not upstream.called
+        return
+    assert response.status_code == 200, response.text
+    sent_text: Final = "Is this a defect?" + (
+        "\n\nCount cracks only." if part_name == "prompt_cache_breakpoint" else ""
+    )
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": "pplx-decider-v1-27b",
+        "state": _NATIVE_INPUT,
+        "questions": {"is_defect": {"type": "noul", "instructions": sent_text}},
+    }
+
+
+def test_a_question_left_without_instructions_after_the_drop_is_refused(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _route_decider_to(monkeypatch, {"model": "perplexity/pplx-decider-v1-27b", "api_key": "k", "drop_params": True})
+    upstream: Final = respx_mock.post(_PERPLEXITY_UPSTREAM).respond(json=_RESPONSE)
+    instructions: Final = [_UNTRANSLATABLE_INSTRUCTION_PARTS["input_image"]]
+
+    response: Final = client.post(
+        "/v1/decisions", json=_native_request(questions=[{**_PREDICATE, "instructions": instructions}])
+    )
+
+    assert response.status_code == 400, response.text
+    assert "leaves no question instructions" in response.json()["error"]["message"]
+    assert not upstream.called
+
+
+@pytest.mark.parametrize(
+    "questions",
+    (
+        {"is_defect": {"type": "noul", "instructions": "Is this a defect?"}},
+        [{"type": "ranking", "name": "remedy", "instructions": "Rank the remedies"}],
+        "not questions",
+        [],
+        _QUESTIONS_ONLY_OPENAI_CAN_TAKE["129_questions"],
+    ),
+    ids=("map", "unknown_type", "string", "empty", "129_questions"),
+)
+@pytest.mark.parametrize("drop_params", (False, True), ids=("strict", "drop_params"))
+def test_questions_a_translated_provider_cannot_hold_are_a_client_error(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    questions: object,
+    drop_params: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", drop_params)
+    upstream: Final = respx_mock.post(_PERPLEXITY_UPSTREAM).respond(json=_RESPONSE)
+
+    response: Final = client.post("/v1/decisions", json=_native_request(questions=questions))
+
+    assert response.status_code == 400, response.text
+    assert not upstream.called
+
+
+def test_a_caller_field_reaches_the_fallback_deployment_as_sent(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": name,
+                    "litellm_params": {
+                        "model": "openai/gpt-6-luna",
+                        "api_key": "k",
+                        "api_base": f"https://{name}.example/v1",
+                        "deployment_only_field": "deployment value",
+                    },
+                }
+                for name in ("decider", "backup")
+            ],
+            fallbacks=[{"decider": ["backup"]}],
+            num_retries=0,
+        ),
+    )
+    respx_mock.post("https://decider.example/v1/decisions").respond(status_code=500, json={"error": "down"})
+    backup: Final = respx_mock.post("https://backup.example/v1/decisions").respond(json=_OPENAI_DECISION_RESPONSE)
+
+    response: Final = client.post("/v1/decisions", json=_native_request(caller_note="kept"))
+
+    assert response.status_code == 200, response.text
+    assert json.loads(backup.calls[0].request.content) == {
+        **_native_request(caller_note="kept"),
+        "model": "gpt-6-luna",
+    }

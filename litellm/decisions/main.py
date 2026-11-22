@@ -52,6 +52,7 @@ def _request_fields(
             videos=videos,
             prompt_cache_key=prompt_cache_key,
             prompt_cache_options=prompt_cache_options,
+            assets=kwargs.get("assets"),
         )
     warnings.warn(
         "litellm.decisions(state=...) is deprecated, call litellm.systemone for the System One request format",

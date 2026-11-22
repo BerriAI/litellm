@@ -20,6 +20,7 @@ from litellm import verbose_logger
 from litellm.constants import (
     DEFAULT_MAX_LRU_CACHE_SIZE,
     DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND,
+    NATIVE_DECISIONS_RESPONSE,
     OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS,
     OPENAI_LIVE_TERMINAL_RESPONSE_EVENT_TYPES,
     REALTIME_METERED_USAGE_KEY,
@@ -1460,6 +1461,27 @@ def _decisions_prompt_tokens_details(usage: DecisionsUsage | OpenAIDecisionUsage
             assert_never(usage)
 
 
+def _without_unbilled_provider_fields(completion_response: object) -> object:
+    if not isinstance(completion_response, OpenAIDecisionResponse) or (
+        completion_response.hidden_params.get(NATIVE_DECISIONS_RESPONSE) is not True
+    ):
+        return completion_response
+    usage: Final = completion_response.usage
+    billed: Final = OpenAIDecisionResponse(
+        model=completion_response.model,
+        answers=completion_response.answers,
+        usage=OpenAIDecisionUsage(
+            input_tokens=usage.input_tokens,
+            input_tokens_details=usage.input_tokens_details,
+            output_tokens=usage.output_tokens,
+            output_tokens_details=usage.output_tokens_details,
+            total_tokens=usage.total_tokens,
+        ),
+    )
+    billed.set_hidden_params(completion_response.hidden_params)
+    return billed
+
+
 def _decisions_usage(usage: DecisionsUsage | OpenAIDecisionUsage) -> Usage:
     return Usage(
         prompt_tokens=usage.input_tokens,
@@ -1915,6 +1937,9 @@ def completion_cost(
     or add it to model_prices_and_context_window.json.
     """
     try:
+        completion_response = _without_unbilled_provider_fields(  # rebind-ok: every pricing read below shares it
+            completion_response
+        )
         call_type = infer_call_type(call_type, completion_response) or "completion"
         if isinstance(completion_response, DecisionsResponse) and completion_response.usage is None:
             raise ValueError("Cannot calculate Decisions cost: provider did not report usage")

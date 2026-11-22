@@ -11925,7 +11925,7 @@
     "paths": {
       "/decisions": {
         "post": {
-          "description": "Judge an `input` against one or more `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe, with `confidence`). `model` is any decision model in the proxy model list. `input` is\nchecked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and\nAzure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the\ndeployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question\ntypes work without a LiteLLM update. System One decision models accept this format too, LiteLLM translates the\nrequest and the answers and rejects a request it cannot translate with a 400 before calling the provider.\nStreaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge an `input` against one or more `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe, with `confidence`). `model` is any decision model in the proxy model list. `input` is\nchecked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and\nAzure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the\ndeployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question\ntypes work without a LiteLLM update. Other decision models accept this format too and LiteLLM translates the\nrequest and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and\nwith `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the\nquestion still stands. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "decisions_decisions_post",
           "requestBody": {
             "content": {
@@ -12272,220 +12272,227 @@
                       ]
                     },
                     "questions": {
-                      "description": "Predicate, choice and score questions. Answers come back in the same order",
+                      "description": "Questions, answered in the same order. OpenAI and Azure models also take question types and fields that are not listed here. Other providers take up to 128 of the listed questions",
                       "items": {
-                        "discriminator": {
-                          "propertyName": "type"
-                        },
-                        "oneOf": [
+                        "anyOf": [
                           {
-                            "additionalProperties": false,
-                            "properties": {
-                              "instructions": {
-                                "description": "The yes/no question to ask about the input",
-                                "title": "Instructions",
-                                "type": "string"
-                              },
-                              "name": {
-                                "anyOf": [
-                                  {
+                            "discriminator": {
+                              "propertyName": "type"
+                            },
+                            "oneOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "instructions": {
+                                    "description": "The yes/no question to ask about the input",
+                                    "title": "Instructions",
                                     "type": "string"
                                   },
-                                  {
-                                    "type": "null"
-                                  }
-                                ],
-                                "description": "Echoed in the matching answer",
-                                "title": "Name"
-                              },
-                              "type": {
-                                "const": "predicate",
-                                "title": "Type",
-                                "type": "string"
-                              }
-                            },
-                            "required": [
-                              "type",
-                              "instructions"
-                            ],
-                            "title": "OpenAIPredicateQuestion",
-                            "type": "object"
-                          },
-                          {
-                            "additionalProperties": false,
-                            "properties": {
-                              "choices": {
-                                "description": "The options the model picks from. Values must be unique",
-                                "items": {
-                                  "additionalProperties": false,
-                                  "properties": {
-                                    "description": {
-                                      "anyOf": [
-                                        {
-                                          "type": "string"
-                                        },
-                                        {
-                                          "type": "null"
-                                        }
-                                      ],
-                                      "title": "Description"
-                                    },
-                                    "value": {
-                                      "anyOf": [
-                                        {
-                                          "type": "string"
-                                        },
-                                        {
-                                          "type": "boolean"
-                                        }
-                                      ],
-                                      "title": "Value"
-                                    }
+                                  "name": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "Echoed in the matching answer",
+                                    "title": "Name"
                                   },
-                                  "required": [
-                                    "value"
-                                  ],
-                                  "title": "OpenAIChoiceOption",
-                                  "type": "object"
+                                  "type": {
+                                    "const": "predicate",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
                                 },
-                                "maxItems": 255,
-                                "minItems": 2,
-                                "title": "Choices",
-                                "type": "array"
-                              },
-                              "instructions": {
-                                "description": "The question to ask about the input",
-                                "title": "Instructions",
-                                "type": "string"
-                              },
-                              "name": {
-                                "anyOf": [
-                                  {
-                                    "type": "string"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
+                                "required": [
+                                  "type",
+                                  "instructions"
                                 ],
-                                "description": "Echoed in the matching answer",
-                                "title": "Name"
+                                "title": "OpenAIPredicateQuestion",
+                                "type": "object"
                               },
-                              "type": {
-                                "const": "choice",
-                                "title": "Type",
-                                "type": "string"
-                              }
-                            },
-                            "required": [
-                              "type",
-                              "instructions",
-                              "choices"
-                            ],
-                            "title": "OpenAIChoiceQuestion",
-                            "type": "object"
-                          },
-                          {
-                            "additionalProperties": false,
-                            "properties": {
-                              "instructions": {
-                                "description": "The question to ask about the input",
-                                "title": "Instructions",
-                                "type": "string"
-                              },
-                              "levels": {
-                                "description": "Scale levels from lowest to highest. The score is a level index",
-                                "items": {
-                                  "additionalProperties": false,
-                                  "properties": {
-                                    "description": {
-                                      "anyOf": [
-                                        {
-                                          "type": "string"
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "choices": {
+                                    "description": "The options the model picks from. Values must be unique",
+                                    "items": {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "description": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Description"
                                         },
-                                        {
-                                          "type": "null"
+                                        "value": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "boolean"
+                                            }
+                                          ],
+                                          "title": "Value"
                                         }
+                                      },
+                                      "required": [
+                                        "value"
                                       ],
-                                      "title": "Description"
+                                      "title": "OpenAIChoiceOption",
+                                      "type": "object"
                                     },
-                                    "label": {
-                                      "title": "Label",
-                                      "type": "string"
-                                    }
+                                    "maxItems": 255,
+                                    "minItems": 2,
+                                    "title": "Choices",
+                                    "type": "array"
                                   },
-                                  "required": [
-                                    "label"
-                                  ],
-                                  "title": "OpenAIScoreLevel",
-                                  "type": "object"
-                                },
-                                "maxItems": 10,
-                                "minItems": 2,
-                                "title": "Levels",
-                                "type": "array"
-                              },
-                              "name": {
-                                "anyOf": [
-                                  {
+                                  "instructions": {
+                                    "description": "The question to ask about the input",
+                                    "title": "Instructions",
                                     "type": "string"
                                   },
-                                  {
-                                    "type": "null"
+                                  "name": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "Echoed in the matching answer",
+                                    "title": "Name"
+                                  },
+                                  "type": {
+                                    "const": "choice",
+                                    "title": "Type",
+                                    "type": "string"
                                   }
+                                },
+                                "required": [
+                                  "type",
+                                  "instructions",
+                                  "choices"
                                 ],
-                                "description": "Echoed in the matching answer",
-                                "title": "Name"
+                                "title": "OpenAIChoiceQuestion",
+                                "type": "object"
                               },
-                              "type": {
-                                "const": "score",
-                                "title": "Type",
-                                "type": "string"
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "instructions": {
+                                    "description": "The question to ask about the input",
+                                    "title": "Instructions",
+                                    "type": "string"
+                                  },
+                                  "levels": {
+                                    "description": "Scale levels from lowest to highest. The score is a level index",
+                                    "items": {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "description": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Description"
+                                        },
+                                        "label": {
+                                          "title": "Label",
+                                          "type": "string"
+                                        }
+                                      },
+                                      "required": [
+                                        "label"
+                                      ],
+                                      "title": "OpenAIScoreLevel",
+                                      "type": "object"
+                                    },
+                                    "maxItems": 10,
+                                    "minItems": 2,
+                                    "title": "Levels",
+                                    "type": "array"
+                                  },
+                                  "name": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "Echoed in the matching answer",
+                                    "title": "Name"
+                                  },
+                                  "type": {
+                                    "const": "score",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "instructions",
+                                  "levels"
+                                ],
+                                "title": "OpenAIScoreQuestion",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "instructions": {
+                                    "description": "What to find in the input's image",
+                                    "title": "Instructions",
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "Echoed in the matching answer",
+                                    "title": "Name"
+                                  },
+                                  "type": {
+                                    "const": "box",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "instructions"
+                                ],
+                                "title": "OpenAIBoxQuestion",
+                                "type": "object"
                               }
-                            },
-                            "required": [
-                              "type",
-                              "instructions",
-                              "levels"
-                            ],
-                            "title": "OpenAIScoreQuestion",
-                            "type": "object"
+                            ]
                           },
                           {
-                            "additionalProperties": false,
-                            "properties": {
-                              "instructions": {
-                                "description": "What to find in the input's image",
-                                "title": "Instructions",
-                                "type": "string"
-                              },
-                              "name": {
-                                "anyOf": [
-                                  {
-                                    "type": "string"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ],
-                                "description": "Echoed in the matching answer",
-                                "title": "Name"
-                              },
-                              "type": {
-                                "const": "box",
-                                "title": "Type",
-                                "type": "string"
-                              }
-                            },
-                            "required": [
-                              "type",
-                              "instructions"
-                            ],
-                            "title": "OpenAIBoxQuestion",
+                            "additionalProperties": true,
                             "type": "object"
                           }
                         ]
                       },
-                      "maxItems": 128,
                       "minItems": 1,
                       "title": "Questions",
                       "type": "array"
@@ -13481,7 +13488,7 @@
       },
       "/v1/decisions": {
         "post": {
-          "description": "Judge an `input` against one or more `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe, with `confidence`). `model` is any decision model in the proxy model list. `input` is\nchecked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and\nAzure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the\ndeployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question\ntypes work without a LiteLLM update. System One decision models accept this format too, LiteLLM translates the\nrequest and the answers and rejects a request it cannot translate with a 400 before calling the provider.\nStreaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge an `input` against one or more `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe, with `confidence`). `model` is any decision model in the proxy model list. `input` is\nchecked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and\nAzure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the\ndeployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question\ntypes work without a LiteLLM update. Other decision models accept this format too and LiteLLM translates the\nrequest and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and\nwith `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the\nquestion still stands. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "decisions_v1_decisions_post",
           "requestBody": {
             "content": {
@@ -13828,220 +13835,227 @@
                       ]
                     },
                     "questions": {
-                      "description": "Predicate, choice and score questions. Answers come back in the same order",
+                      "description": "Questions, answered in the same order. OpenAI and Azure models also take question types and fields that are not listed here. Other providers take up to 128 of the listed questions",
                       "items": {
-                        "discriminator": {
-                          "propertyName": "type"
-                        },
-                        "oneOf": [
+                        "anyOf": [
                           {
-                            "additionalProperties": false,
-                            "properties": {
-                              "instructions": {
-                                "description": "The yes/no question to ask about the input",
-                                "title": "Instructions",
-                                "type": "string"
-                              },
-                              "name": {
-                                "anyOf": [
-                                  {
+                            "discriminator": {
+                              "propertyName": "type"
+                            },
+                            "oneOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "instructions": {
+                                    "description": "The yes/no question to ask about the input",
+                                    "title": "Instructions",
                                     "type": "string"
                                   },
-                                  {
-                                    "type": "null"
-                                  }
-                                ],
-                                "description": "Echoed in the matching answer",
-                                "title": "Name"
-                              },
-                              "type": {
-                                "const": "predicate",
-                                "title": "Type",
-                                "type": "string"
-                              }
-                            },
-                            "required": [
-                              "type",
-                              "instructions"
-                            ],
-                            "title": "OpenAIPredicateQuestion",
-                            "type": "object"
-                          },
-                          {
-                            "additionalProperties": false,
-                            "properties": {
-                              "choices": {
-                                "description": "The options the model picks from. Values must be unique",
-                                "items": {
-                                  "additionalProperties": false,
-                                  "properties": {
-                                    "description": {
-                                      "anyOf": [
-                                        {
-                                          "type": "string"
-                                        },
-                                        {
-                                          "type": "null"
-                                        }
-                                      ],
-                                      "title": "Description"
-                                    },
-                                    "value": {
-                                      "anyOf": [
-                                        {
-                                          "type": "string"
-                                        },
-                                        {
-                                          "type": "boolean"
-                                        }
-                                      ],
-                                      "title": "Value"
-                                    }
+                                  "name": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "Echoed in the matching answer",
+                                    "title": "Name"
                                   },
-                                  "required": [
-                                    "value"
-                                  ],
-                                  "title": "OpenAIChoiceOption",
-                                  "type": "object"
+                                  "type": {
+                                    "const": "predicate",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
                                 },
-                                "maxItems": 255,
-                                "minItems": 2,
-                                "title": "Choices",
-                                "type": "array"
-                              },
-                              "instructions": {
-                                "description": "The question to ask about the input",
-                                "title": "Instructions",
-                                "type": "string"
-                              },
-                              "name": {
-                                "anyOf": [
-                                  {
-                                    "type": "string"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
+                                "required": [
+                                  "type",
+                                  "instructions"
                                 ],
-                                "description": "Echoed in the matching answer",
-                                "title": "Name"
+                                "title": "OpenAIPredicateQuestion",
+                                "type": "object"
                               },
-                              "type": {
-                                "const": "choice",
-                                "title": "Type",
-                                "type": "string"
-                              }
-                            },
-                            "required": [
-                              "type",
-                              "instructions",
-                              "choices"
-                            ],
-                            "title": "OpenAIChoiceQuestion",
-                            "type": "object"
-                          },
-                          {
-                            "additionalProperties": false,
-                            "properties": {
-                              "instructions": {
-                                "description": "The question to ask about the input",
-                                "title": "Instructions",
-                                "type": "string"
-                              },
-                              "levels": {
-                                "description": "Scale levels from lowest to highest. The score is a level index",
-                                "items": {
-                                  "additionalProperties": false,
-                                  "properties": {
-                                    "description": {
-                                      "anyOf": [
-                                        {
-                                          "type": "string"
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "choices": {
+                                    "description": "The options the model picks from. Values must be unique",
+                                    "items": {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "description": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Description"
                                         },
-                                        {
-                                          "type": "null"
+                                        "value": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "boolean"
+                                            }
+                                          ],
+                                          "title": "Value"
                                         }
+                                      },
+                                      "required": [
+                                        "value"
                                       ],
-                                      "title": "Description"
+                                      "title": "OpenAIChoiceOption",
+                                      "type": "object"
                                     },
-                                    "label": {
-                                      "title": "Label",
-                                      "type": "string"
-                                    }
+                                    "maxItems": 255,
+                                    "minItems": 2,
+                                    "title": "Choices",
+                                    "type": "array"
                                   },
-                                  "required": [
-                                    "label"
-                                  ],
-                                  "title": "OpenAIScoreLevel",
-                                  "type": "object"
-                                },
-                                "maxItems": 10,
-                                "minItems": 2,
-                                "title": "Levels",
-                                "type": "array"
-                              },
-                              "name": {
-                                "anyOf": [
-                                  {
+                                  "instructions": {
+                                    "description": "The question to ask about the input",
+                                    "title": "Instructions",
                                     "type": "string"
                                   },
-                                  {
-                                    "type": "null"
+                                  "name": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "Echoed in the matching answer",
+                                    "title": "Name"
+                                  },
+                                  "type": {
+                                    "const": "choice",
+                                    "title": "Type",
+                                    "type": "string"
                                   }
+                                },
+                                "required": [
+                                  "type",
+                                  "instructions",
+                                  "choices"
                                 ],
-                                "description": "Echoed in the matching answer",
-                                "title": "Name"
+                                "title": "OpenAIChoiceQuestion",
+                                "type": "object"
                               },
-                              "type": {
-                                "const": "score",
-                                "title": "Type",
-                                "type": "string"
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "instructions": {
+                                    "description": "The question to ask about the input",
+                                    "title": "Instructions",
+                                    "type": "string"
+                                  },
+                                  "levels": {
+                                    "description": "Scale levels from lowest to highest. The score is a level index",
+                                    "items": {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "description": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Description"
+                                        },
+                                        "label": {
+                                          "title": "Label",
+                                          "type": "string"
+                                        }
+                                      },
+                                      "required": [
+                                        "label"
+                                      ],
+                                      "title": "OpenAIScoreLevel",
+                                      "type": "object"
+                                    },
+                                    "maxItems": 10,
+                                    "minItems": 2,
+                                    "title": "Levels",
+                                    "type": "array"
+                                  },
+                                  "name": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "Echoed in the matching answer",
+                                    "title": "Name"
+                                  },
+                                  "type": {
+                                    "const": "score",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "instructions",
+                                  "levels"
+                                ],
+                                "title": "OpenAIScoreQuestion",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "instructions": {
+                                    "description": "What to find in the input's image",
+                                    "title": "Instructions",
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "Echoed in the matching answer",
+                                    "title": "Name"
+                                  },
+                                  "type": {
+                                    "const": "box",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "instructions"
+                                ],
+                                "title": "OpenAIBoxQuestion",
+                                "type": "object"
                               }
-                            },
-                            "required": [
-                              "type",
-                              "instructions",
-                              "levels"
-                            ],
-                            "title": "OpenAIScoreQuestion",
-                            "type": "object"
+                            ]
                           },
                           {
-                            "additionalProperties": false,
-                            "properties": {
-                              "instructions": {
-                                "description": "What to find in the input's image",
-                                "title": "Instructions",
-                                "type": "string"
-                              },
-                              "name": {
-                                "anyOf": [
-                                  {
-                                    "type": "string"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ],
-                                "description": "Echoed in the matching answer",
-                                "title": "Name"
-                              },
-                              "type": {
-                                "const": "box",
-                                "title": "Type",
-                                "type": "string"
-                              }
-                            },
-                            "required": [
-                              "type",
-                              "instructions"
-                            ],
-                            "title": "OpenAIBoxQuestion",
+                            "additionalProperties": true,
                             "type": "object"
                           }
                         ]
                       },
-                      "maxItems": 128,
                       "minItems": 1,
                       "title": "Questions",
                       "type": "array"

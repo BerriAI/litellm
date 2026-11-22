@@ -372,3 +372,73 @@ def test_every_deployment_refusing_media_still_picks(make_core: MakeCore, host: 
     _call(core, "adecisions", model="m", videos=CLIP, **QUESTION)
 
     assert host.deployments_called("adecisions") == ["refuse"]
+
+
+_RANKING: Final = {"type": "ranking", "name": "remedy", "instructions": "Rank the remedies"}
+_IS_IT: Final = {"type": "predicate", "name": "is_it", "instructions": "Is it true?"}
+_TEXT_INSTRUCTION: Final = {"type": "input_text", "text": "Is it true?"}
+
+
+@pytest.mark.parametrize(
+    "questions",
+    [
+        [_RANKING],
+        [{**_IS_IT, "rubric": "strict"}],
+        [{**_IS_IT, "instructions": [_TEXT_INSTRUCTION, _RECEIPT]}],
+        [{**_IS_IT, "name": f"question_{number}"} for number in range(129)],
+    ],
+    ids=["unknown_type", "unknown_field", "instruction_image", "129_questions"],
+)
+@pytest.mark.parametrize("op", ["adecisions", "decisions"])
+def test_questions_only_openai_takes_skip_the_deployment_that_translates_them(
+    make_core: MakeCore, host: EndpointHost, op: str, questions: list[Mapping[str, object]]
+) -> None:
+    core: Final = make_core(model_list=_json_group(), num_retries=0)
+
+    for _ in range(3):
+        _call(core, op, model="j", input="Is it?", questions=questions)
+
+    assert host.deployments_called(op) == ["json"] * 3
+
+
+@pytest.mark.parametrize(
+    ("questions", "expected"),
+    [
+        ([{**_IS_IT, "rubric": "strict"}], ["no-json"] * 3),
+        ([{**_IS_IT, "instructions": [_TEXT_INSTRUCTION, _RECEIPT]}], ["no-json"] * 3),
+        ([{**_IS_IT, "instructions": [_RECEIPT]}], ["json"] * 3),
+        ([_RANKING], ["json"] * 3),
+    ],
+    ids=["unknown_field", "instruction_image", "only_an_image", "unknown_type"],
+)
+def test_drop_params_skips_the_deployment_that_translates_only_when_dropping_cannot_make_questions_fit(
+    make_core: MakeCore, host: EndpointHost, questions: list[Mapping[str, object]], expected: list[str]
+) -> None:
+    core: Final = make_core(model_list=_json_group(), num_retries=0)
+
+    for _ in range(3):
+        _call(core, "adecisions", model="j", drop_params=True, input="Is it?", questions=questions)
+
+    assert host.deployments_called("adecisions") == expected
+
+
+@pytest.mark.parametrize("op", ["adecisions", "decisions"])
+def test_text_instruction_parts_keep_the_deployment_that_translates_them(
+    make_core: MakeCore, host: EndpointHost, op: str
+) -> None:
+    core: Final = make_core(model_list=_json_group(), num_retries=0)
+
+    _call(core, op, model="j", input="Is it?", questions=[{**_IS_IT, "instructions": [_TEXT_INSTRUCTION]}])
+
+    assert host.deployments_called(op) == ["no-json"]
+
+
+@pytest.mark.parametrize("op", ["adecisions", "decisions"])
+def test_questions_that_are_not_json_leave_the_choice_of_deployment_alone(
+    make_core: MakeCore, host: EndpointHost, op: str
+) -> None:
+    core: Final = make_core(model_list=_json_group(), num_retries=0)
+
+    _call(core, op, model="j", input="Is it?", questions=[{**_IS_IT, "instructions": b"Is it true?"}])
+
+    assert host.deployments_called(op) == ["no-json"]

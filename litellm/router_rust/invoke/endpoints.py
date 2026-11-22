@@ -24,6 +24,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
 from litellm._logging import verbose_router_logger
+from litellm.constants import CALLER_FIELDS_KWARG, DECISIONS_HANDLERS
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
     add_retry_headers_to_response,
@@ -750,7 +751,14 @@ def prepare_request(
 ) -> dict[str, object]:  # mutable-ok: the call's kwargs
     """What the router adds once before the first attempt (`_update_kwargs_before_fallbacks`): a
     trace id and the requested group, in the caller's own metadata dict."""
-    prepared: Final = dict(request)
+    prepared: Final = {
+        **request,
+        **(
+            {CALLER_FIELDS_KWARG: tuple(name for name, value in request.items() if value is not None)}
+            if plan.handler in DECISIONS_HANDLERS
+            else {}
+        ),
+    }
     if plan.kind == "vector_store_create":
         return prepared  # routed straight to a deployment, with no group recorded
     if plan.prepare_field is None:

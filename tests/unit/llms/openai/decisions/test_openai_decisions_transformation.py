@@ -217,6 +217,7 @@ _UNNAMED_ANSWER: Final[Mapping[str, object]] = {"type": "predicate", "name": Non
         (_OPENAI_REQUEST, [*_OPENAI_RESPONSE["answers"], _PREDICATE_ANSWER]),
         (_TWO_UNNAMED_QUESTIONS, [_UNNAMED_ANSWER, _PREDICATE_ANSWER, _UNNAMED_ANSWER]),
         (_TWO_UNNAMED_QUESTIONS, [_UNNAMED_ANSWER, _PREDICATE_ANSWER]),
+        (_OPENAI_REQUEST, [{"type": "ranking", "name": "damaged", "ranking": ["yes", "no"]}]),
     ],
     ids=(
         "name_no_question_has",
@@ -225,6 +226,7 @@ _UNNAMED_ANSWER: Final[Mapping[str, object]] = {"type": "predicate", "name": Non
         "extra_answer_repeating_a_name",
         "unnamed_answers_out_of_order",
         "one_unnamed_answer_for_two_unnamed_questions",
+        "unknown_answer_type",
     ),
 )
 def test_answers_that_cannot_be_matched_to_a_question_are_a_provider_error(

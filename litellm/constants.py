@@ -1804,6 +1804,10 @@ PASS_THROUGH_HEADER_PREFIX: Final = "x-pass-"
 TYPESAFE_DANGER_ZONE_HEADER_PREFIX: Final = "typesafe-danger-zone-"
 INTERNAL_KWARG_PREFIX: Final = "_litellm_"
 CONTROL_OPTIONS_KEY: Final = f"{INTERNAL_KWARG_PREFIX}control"
+CALLER_FIELDS_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}caller_fields"
+PROXY_CALLER_FIELDS_KEY: Final = "caller_fields"
+NATIVE_DECISIONS_RESPONSE: Final = "native_decisions_response"
+DECISIONS_HANDLERS: Final = frozenset({"adecisions", "decisions"})
 SESSION_ID_FROM_TRACE_ID_PARAM_KEY: Final = f"{INTERNAL_KWARG_PREFIX}session_id_from_trace_id"
 
 AZURE_SPEECH_CUSTOM_LLM_PROVIDER: Final = "azure_speech"

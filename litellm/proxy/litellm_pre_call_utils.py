@@ -41,6 +41,7 @@ from litellm.constants import (
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     OTEL_SERVICE_NAME_METADATA_KEYS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
+    PROXY_CALLER_FIELDS_KEY,
     REDACTED_HEADER_VALUE,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
@@ -3020,6 +3021,10 @@ async def add_litellm_data_to_request(
     verbose_proxy_logger.debug("Request Headers: %s", _logging_safe_headers)
     verbose_proxy_logger.debug("Raw Headers: %s", _raw_headers)
 
+    _caller_fields: Final = tuple(
+        name for name, value in _REQUEST_FIELDS.validate_python(data).items() if value is not None
+    )
+
     if forward_llm_auth and "x-api-key" in _headers:
         data["api_key"] = _headers["x-api-key"]
         verbose_proxy_logger.debug(
@@ -3047,6 +3052,7 @@ async def add_litellm_data_to_request(
         "headers": _logging_safe_headers,
         "body": None,  # filled in post-strip; see below
         "credential_fields": tuple(sorted(name for name in _TRANSPORT_ONLY_CREDENTIAL_KEYS if name in data)),
+        PROXY_CALLER_FIELDS_KEY: _caller_fields,
         "arrival_time": arrival_time,  # Track when request arrived at proxy
     }
 

@@ -60,6 +60,7 @@ from litellm.types.decisions import (
     OpenAIScoreAnswer,
     OpenAIScoreProbability,
     OpenAIScoreQuestion,
+    OpenAIUnknownAnswer,
     UnsupportedDecisionsRequest,
     systemone_choice_key,
 )
@@ -277,6 +278,9 @@ def _unmatched_answers(reason: str) -> DecisionsResponseValidationError:
 def _answers_in_question_order(
     questions: Sequence[DecisionsIRQuestion], answers: Sequence[OpenAIDecisionAnswer]
 ) -> tuple[OpenAIDecisionAnswer | None, ...] | DecisionsResponseValidationError:
+    unknown_types: Final = tuple(answer.type for answer in answers if isinstance(answer, OpenAIUnknownAnswer))
+    if unknown_types:
+        return _unmatched_answers(f"the answer type {unknown_types[0]!r} is not one this provider route can translate")
     question_names: Final = tuple(question.name for question in questions)
     answer_names: Final = tuple(answer.name for answer in answers)
     if answer_names == question_names[: len(answer_names)]:

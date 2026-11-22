@@ -464,6 +464,16 @@ class OpenAIDecisionRequestBody(DecisionsMediaBody):
 
 class OpenAIDecisionRequest(OpenAIDecisionRequestBody):
     model: Annotated[str, Field(description="A decision model from the proxy model_list")]
+    questions: Annotated[  # pyright: ignore[reportIncompatibleVariableOverride]  # docs-only, wider schema
+        Sequence[OpenAIDecisionQuestion | Mapping[str, object]],
+        Field(
+            min_length=1,
+            description=(
+                "Questions, answered in the same order. OpenAI and Azure models also take question types and fields "
+                f"that are not listed here. Other providers take up to {MAX_DECISION_QUESTIONS} of the listed questions"
+            ),
+        ),
+    ]
 
 
 class OpenAIPredicateAnswer(LiteLLMPydanticObjectBase):

@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial, reduce
 from types import MappingProxyType
-from typing import Annotated, Final, Literal, TypeAlias
+from typing import Annotated, Final, TypeAlias
 
 import httpx
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
@@ -12,8 +12,22 @@ from pydantic_core import ErrorDetails, InitErrorDetails, to_jsonable_python
 from typing_extensions import assert_never
 
 import litellm
+from litellm.constants import NATIVE_DECISIONS_RESPONSE
 from litellm.cost_calculator import cost_map_key_prices_anything
-from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER, normalize_drop_params
+from litellm.decisions.caller_request import (
+    NothingLeftAfterDrop,
+    UnsupportedParams,
+    caller_body,
+    json_value,
+    questions_translate,
+    translated_questions,
+)
+from litellm.litellm_core_utils.core_helpers import (
+    RESPONSE_COST_HEADER,
+    as_object_list,
+    as_str_mapping,
+    normalize_drop_params,
+)
 from litellm.litellm_core_utils.decisions_pricing import QUERY_PRICED_DECISIONS_PROVIDERS
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -84,7 +98,7 @@ from litellm.types.decisions import (
 from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders, ProviderSpecificHeader, is_decisions_model_mode
-from litellm.utils import ProviderConfigManager, filter_out_litellm_params, get_model_cost_key
+from litellm.utils import ProviderConfigManager, get_model_cost_key
 
 SystemOneQuestions: TypeAlias = Mapping[str, DecisionQuestion | Mapping[str, object]]
 OpenAIDecisionQuestions: TypeAlias = Sequence[OpenAIDecisionQuestion | Mapping[str, object]]
@@ -97,9 +111,6 @@ DecisionsRequestFormat: TypeAlias = DecisionsRequestBody | OpenAIDecisionRequest
 
 _SYSTEMONE_REQUEST_ADAPTER: Final[TypeAdapter[DecisionsRequestBody]] = TypeAdapter(DecisionsRequestBody)
 _OPENAI_REQUEST_ADAPTER: Final[TypeAdapter[OpenAIDecisionRequestBody]] = TypeAdapter(OpenAIDecisionRequestBody)
-_OPENAI_QUESTIONS_ADAPTER: Final[TypeAdapter[OpenAIDecisionQuestions | None]] = TypeAdapter(
-    OpenAIDecisionQuestions | None
-)
 _OPENAI_INPUT_ADAPTER: Final[TypeAdapter[OpenAIDecisionInput]] = TypeAdapter(
     OpenAIDecisionInput, config=ConfigDict(title="input")
 )
@@ -136,7 +147,7 @@ _PROVIDER_SPECIFIC_HEADER_ADAPTER: Final[
 ] = TypeAdapter(ProviderSpecificHeader | tuple[ProviderSpecificHeader, ...] | None)
 _HANDLER: Final = BaseLLMHTTPHandler()
 _NATIVE_PROVIDERS: Final = frozenset((LlmProviders.OPENAI.value, LlmProviders.AZURE.value))
-_LITELLM_SETTINGS: Final = frozenset((*GenericLiteLLMParams.model_fields, "base_url", "additional_drop_params", "user"))
+_FIELDS_OPENAI_DECISIONS_CANNOT_TAKE: Final = ("images", "assets", "state", "stream", "tools")
 _BASE64_MARKER: Final = ";base64,"
 
 
@@ -150,9 +161,6 @@ _ASSET_ENTRY_ADAPTER: Final[TypeAdapter[tuple[DecisionsAssetReference, Decisions
 )
 _ASSET_ENTRIES_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _HEADER_ENTRIES_ADAPTER: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
-_EXTRA_BODY_ADAPTER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(
-    Mapping[str, object] | None, config=ConfigDict(title="extra_body")
-)
 
 
 def _valid_image(image: object) -> DecisionsImage | None:
@@ -276,6 +284,7 @@ class OpenAIDecisionRequestFields:
     videos: DecisionsVideoClips | None = None
     prompt_cache_key: str | None = None
     prompt_cache_options: DecisionsPromptCacheOptions | None = None
+    assets: object = None
     keeps_prompt_cache_breakpoints: bool = True
 
     def validate(self, *, safety_identifier: str | None, drops_params: bool) -> OpenAIDecisionRequestBody:
@@ -474,6 +483,8 @@ def deployment_refuses_media(
 ) -> bool:
     json_input: Final = decision_input is not None and has_json_input(decision_input)
     drops_params: Final = _drops_params(call_kwargs)
+    if custom_llm_provider not in _NATIVE_PROVIDERS and _refuses_questions(call_kwargs, drops_params):
+        return True
     if drops_params and not json_input:
         return False
     provider_config: Final = get_decisions_provider_config(model, custom_llm_provider)
@@ -489,6 +500,11 @@ def deployment_refuses_media(
         or (videos and not _takes_videos(provider_config, canonical_model, custom_llm_provider, deployment))
         or (json_input and not provider_config.supports_json_input)
     )
+
+
+def _refuses_questions(call_kwargs: Mapping[str, object], drops_params: bool) -> bool:
+    questions: Final = call_kwargs.get("questions")
+    return questions is not None and "state" not in call_kwargs and not questions_translate(questions, drops_params)
 
 
 def routed_decision_input(request_input: object) -> DecisionsIRState | DecisionsIRMessages | None:
@@ -546,17 +562,6 @@ def _without_unsupported_breakpoints(
     if provider_config.supports_prompt_cache:
         return ir_request
     return replace(ir_request, input=without_prompt_cache_breakpoints(ir_request.input))
-
-
-@dataclass(frozen=True, slots=True)
-class _UnsupportedParams:
-    names: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _NothingLeftAfterDrop:
-    names: tuple[str, ...]
-    missing: Literal["input to decide on", "questions to answer"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -689,17 +694,17 @@ def _provider_ir_request(
     headers: Mapping[str, str],
     support: _ResolvedSupport,
     kwargs: Mapping[str, object],
-) -> DecisionsIRRequest | _UnsupportedParams | _NothingLeftAfterDrop:
+) -> DecisionsIRRequest | UnsupportedParams | NothingLeftAfterDrop:
     unsupported: Final = _unsupported_params(ir_request, provider_config, headers, support)
     if not unsupported:
         return ir_request
     if not _drops_params(kwargs):
-        return _UnsupportedParams(names=unsupported)
+        return UnsupportedParams(names=unsupported)
     supported: Final = _without_unsupported_params(ir_request, provider_config, headers, support)
     if _leaves_no_input(supported.input):
-        return _NothingLeftAfterDrop(names=unsupported, missing="input to decide on")
+        return NothingLeftAfterDrop(names=unsupported, missing="input to decide on")
     if not supported.questions:
-        return _NothingLeftAfterDrop(names=unsupported, missing="questions to answer")
+        return NothingLeftAfterDrop(names=unsupported, missing="questions to answer")
     return supported
 
 
@@ -905,7 +910,7 @@ def _unsupported_params_error(names: Sequence[str], route: _Route) -> litellm.Un
     )
 
 
-def _nothing_left_error(nothing_left: _NothingLeftAfterDrop, route: _Route) -> litellm.BadRequestError:
+def _nothing_left_error(nothing_left: NothingLeftAfterDrop, route: _Route) -> litellm.BadRequestError:
     return litellm.BadRequestError(
         message=(
             f"{route.custom_llm_provider} does not support parameters: {list(nothing_left.names)}, "
@@ -937,6 +942,17 @@ def _call_logging_obj(route: _Route, api_base: str, kwargs: Mapping[str, object]
     return logging_obj
 
 
+def _translated_fields(
+    fields: RequestFields, drops_params: bool
+) -> RequestFields | UnsupportedParams | NothingLeftAfterDrop:
+    if isinstance(fields, SystemOneRequestFields):
+        return fields
+    translated: Final = translated_questions(fields.questions, drops_params)
+    if isinstance(translated, (UnsupportedParams, NothingLeftAfterDrop)):
+        return translated
+    return replace(fields, questions=translated.questions)
+
+
 def _ir_call(
     route: _Route,
     fields: RequestFields,
@@ -946,11 +962,14 @@ def _ir_call(
     kwargs: Mapping[str, object],
 ) -> DecisionsCall:
     provider_config: Final = route.provider_config
-    checked_fields: Final = (
-        replace(fields, questions=_OPENAI_QUESTIONS_ADAPTER.validate_python(fields.questions))
-        if isinstance(fields, OpenAIDecisionRequestFields)
-        else fields
-    )
+    try:
+        checked_fields: Final = _translated_fields(fields, _drops_params(kwargs))
+    except (TypeError, ValueError) as error:
+        raise _invalid_request(error, route) from error
+    if isinstance(checked_fields, UnsupportedParams):
+        raise _unsupported_params_error(checked_fields.names, route)
+    if isinstance(checked_fields, NothingLeftAfterDrop):
+        raise _nothing_left_error(checked_fields, route)
     try:
         headers: Final = decisions_outbound_headers(extra_headers, route.custom_llm_provider, kwargs)
         support: Final = _resolved_support(
@@ -974,9 +993,9 @@ def _ir_call(
     ir_request: Final = _provider_ir_request(
         caller_ir_request, provider_config=provider_config, headers=headers, support=support, kwargs=kwargs
     )
-    if isinstance(ir_request, _UnsupportedParams):
+    if isinstance(ir_request, UnsupportedParams):
         raise _unsupported_params_error(ir_request.names, route)
-    if isinstance(ir_request, _NothingLeftAfterDrop):
+    if isinstance(ir_request, NothingLeftAfterDrop):
         raise _nothing_left_error(ir_request, route)
     return DecisionsCall(
         model=route.model,
@@ -995,54 +1014,6 @@ def _ir_call(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _NativeQuestions:
-    sent: object
-    dropped: tuple[DroppedQuestion, ...]
-
-
-def _question_name(question: object) -> str | None:
-    name: Final = _asset_entries(question).get("name")
-    return name if isinstance(name, str) else None
-
-
-def _native_questions(
-    questions: object, support: _ResolvedSupport, fields: OpenAIDecisionRequestFields, kwargs: Mapping[str, object]
-) -> _NativeQuestions | _UnsupportedParams | _NothingLeftAfterDrop:
-    entries: Final = _image_entries(questions)
-    box_positions: Final = frozenset(
-        position for position, question in enumerate(entries) if _asset_entries(question).get("type") == "box"
-    )
-    refuses_box_questions: Final = bool(box_positions) and not support.box_questions
-    unsupported: Final = (
-        *(("box questions",) if refuses_box_questions else ()),
-        *(("audio",) if fields.audio and not support.audio else ()),
-        *(("videos",) if fields.videos and not support.videos else ()),
-    )
-    if not unsupported:
-        return _NativeQuestions(sent=questions, dropped=())
-    if not _drops_params(kwargs):
-        return _UnsupportedParams(names=unsupported)
-    if not refuses_box_questions:
-        return _NativeQuestions(sent=questions, dropped=())
-    kept: Final = tuple(question for position, question in enumerate(entries) if position not in box_positions)
-    if not kept:
-        return _NothingLeftAfterDrop(names=unsupported, missing="questions to answer")
-    return _NativeQuestions(
-        sent=kept,
-        dropped=tuple(
-            DroppedQuestion(position=position, name=_question_name(entries[position]))
-            for position in sorted(box_positions)
-        ),
-    )
-
-
-def _plain_mapping(value: object) -> Mapping[str, object]:
-    if isinstance(value, Mapping):
-        return _ASSET_ENTRIES_ADAPTER.validate_python(value)
-    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
-
-
 def _native_input(decision_input: object, drops_params: bool) -> object:
     request_input: Final = _request_input(decision_input, keeps_breakpoints=True, drops_params=drops_params)
     checked: Final = openai_input_to_ir(_OPENAI_INPUT_ADAPTER.validate_python(request_input))
@@ -1054,58 +1025,78 @@ def _native_input(decision_input: object, drops_params: bool) -> object:
     return raw_messages_with_images_where(request_input, _is_well_formed_image)
 
 
-def _sent_fields(
-    route: _Route, fields: OpenAIDecisionRequestFields, native_input: object, kwargs: Mapping[str, object]
-) -> Mapping[str, object]:
-    drops_params: Final = _drops_params(kwargs)
-    explicit: Final = (
-        ("input", native_input),
-        ("questions", fields.questions),
-        ("audio", fields.audio),
-        ("videos", fields.videos),
-        (
-            "prompt_cache_key",
-            _valid_prompt_cache_key(fields.prompt_cache_key) if drops_params else fields.prompt_cache_key,
-        ),
-        (
-            "prompt_cache_options",
-            _valid_prompt_cache_options(fields.prompt_cache_options) if drops_params else fields.prompt_cache_options,
-        ),
-    )
-    forwarded: Final = filter_out_litellm_params(kwargs=kwargs, excluding=_LITELLM_SETTINGS)
-    sent: Final = MappingProxyType(
-        {
-            **{name: value for name, value in explicit if value is not None},
-            **{name: value for name, value in forwarded.items() if name != "extra_body"},
-        }
-    )
-    try:
-        fields_sent: Final = _ASSET_ENTRIES_ADAPTER.validate_python(
-            to_jsonable_python(sent, exclude_none=True, fallback=_plain_mapping)
-        )
-        extra_body: Final = _EXTRA_BODY_ADAPTER.validate_python(
-            to_jsonable_python(forwarded.get("extra_body"), fallback=_plain_mapping)
-        )
-    except (TypeError, ValueError) as error:
-        raise _invalid_request(error, route) from error
+def _named_fields(fields: OpenAIDecisionRequestFields, safety_identifier: object) -> Mapping[str, object]:
     return MappingProxyType(
-        {**fields_sent, **{name: value for name, value in (extra_body or {}).items() if name != "input"}}
+        {
+            "questions": fields.questions,
+            "audio": fields.audio,
+            "videos": fields.videos,
+            "assets": fields.assets,
+            "prompt_cache_key": fields.prompt_cache_key,
+            "prompt_cache_options": fields.prompt_cache_options,
+            "safety_identifier": safety_identifier,
+        }
     )
 
 
-def _native_body(
-    model: str, sent: Mapping[str, object], questions: object, safety_identifier: str | None, support: _ResolvedSupport
-) -> Mapping[str, object]:
-    unsupported_media: Final = frozenset(
-        name for name, supported in (("audio", support.audio), ("videos", support.videos)) if not supported
+@dataclass(frozen=True, slots=True)
+class _NativeBody:
+    fields: Mapping[str, object]
+    dropped_questions: tuple[DroppedQuestion, ...]
+
+
+def _box_question(position: int, question: object) -> DroppedQuestion | None:
+    entry: Final = as_str_mapping(question) or MappingProxyType({})
+    if entry.get("type") != "box":
+        return None
+    return DroppedQuestion(position=position, name=_str_or_none(entry.get("name")))
+
+
+def _without_malformed_fields(body: Mapping[str, object]) -> Mapping[str, object]:
+    checked: Final = MappingProxyType(
+        {
+            "prompt_cache_key": _valid_prompt_cache_key(body.get("prompt_cache_key")),
+            "prompt_cache_options": _valid_prompt_cache_options(body.get("prompt_cache_options")),
+            "safety_identifier": _str_or_none(body.get("safety_identifier")),
+        }
     )
     return MappingProxyType(
         {
-            "model": model,
-            **{name: value for name, value in sent.items() if name not in unsupported_media},
-            **({} if questions is None else {"questions": questions}),
-            **({} if safety_identifier is None else {"safety_identifier": safety_identifier}),
+            name: checked.get(name, value)
+            for name, value in body.items()
+            if name not in checked or checked[name] is not None
         }
+    )
+
+
+def _supported_body(
+    body: Mapping[str, object], support: _ResolvedSupport, drops_params: bool
+) -> _NativeBody | UnsupportedParams | NothingLeftAfterDrop:
+    questions: Final = as_object_list(body.get("questions")) or ()
+    boxes: Final = () if support.box_questions else tuple(map(_box_question, range(len(questions)), questions))
+    dropped: Final = tuple(box for box in boxes if box is not None)
+    untaken: Final = (
+        *(() if support.audio else ("audio",)),
+        *(() if support.videos else ("videos",)),
+        *_FIELDS_OPENAI_DECISIONS_CANNOT_TAKE,
+    )
+    unsupported: Final = (*(("box questions",) if dropped else ()), *(name for name in untaken if body.get(name)))
+    if unsupported and not drops_params:
+        return UnsupportedParams(names=unsupported)
+    if dropped and len(dropped) == len(questions):
+        return NothingLeftAfterDrop(names=unsupported, missing="questions to answer")
+    dropped_positions: Final = frozenset(question.position for question in dropped)
+    kept_questions: Final = tuple(
+        question for position, question in enumerate(questions) if position not in dropped_positions
+    )
+    supported: Final = MappingProxyType(
+        {
+            **{name: value for name, value in body.items() if name not in untaken},
+            **({"questions": kept_questions} if dropped else {}),
+        }
+    )
+    return _NativeBody(
+        fields=_without_malformed_fields(supported) if drops_params else supported, dropped_questions=dropped
     )
 
 
@@ -1113,38 +1104,42 @@ def _native_openai_call(
     route: _Route,
     provider_config: OpenAIDecisionsConfig,
     fields: OpenAIDecisionRequestFields,
-    safety_identifier: str | None,
+    safety_identifier: object,
     timeout: float | httpx.Timeout | None,
     extra_headers: Mapping[str, str] | None,
     kwargs: Mapping[str, object],
 ) -> NativeOpenAIDecisionsCall:
+    drops_params: Final = _drops_params(kwargs)
     try:
         headers: Final = decisions_outbound_headers(extra_headers, route.custom_llm_provider, kwargs)
         support: Final = _resolved_support(
             provider_config, route.model, route.custom_llm_provider, headers, kwargs, fields
         )
-        request_safety_identifier: Final = _request_safety_identifier(safety_identifier, provider_config, kwargs)
-        native_input: Final = _native_input(fields.input, _drops_params(kwargs))
+        native_input: Final = _native_input(fields.input, drops_params)
     except ValidationError as error:
         raise _invalid_request(error, route) from error
     if isinstance(native_input, _MalformedImages):
         raise _malformed_images_error(native_input, route)
     resolved_api_base, resolved_api_key = _connection(route, kwargs)
-    sent: Final = _sent_fields(route, fields, native_input, kwargs)
-    questions: Final = _native_questions(sent.get("questions"), support, fields, kwargs)
-    if isinstance(questions, _UnsupportedParams):
-        raise _unsupported_params_error(questions.names, route)
-    if isinstance(questions, _NothingLeftAfterDrop):
-        raise _nothing_left_error(questions, route)
+    try:
+        sent_input: Final = json_value(native_input)
+        body: Final = caller_body(kwargs, _named_fields(fields, safety_identifier))
+    except (TypeError, ValueError) as error:
+        raise _invalid_request(error, route) from error
+    supported: Final = _supported_body(body, support, drops_params)
+    if isinstance(supported, UnsupportedParams):
+        raise _unsupported_params_error(supported.names, route)
+    if isinstance(supported, NothingLeftAfterDrop):
+        raise _nothing_left_error(supported, route)
     return NativeOpenAIDecisionsCall(
         model=route.model,
         requested_model=route.requested_model,
         custom_llm_provider=route.custom_llm_provider,
         provider_config=provider_config,
-        body=_native_body(
-            provider_config.request_model(route.model), sent, questions.sent, request_safety_identifier, support
+        body=MappingProxyType(
+            {**supported.fields, "model": provider_config.request_model(route.model), "input": sent_input}
         ),
-        dropped_questions=questions.dropped,
+        dropped_questions=supported.dropped_questions,
         api_base=resolved_api_base,
         api_key=resolved_api_key,
         logging_obj=_call_logging_obj(route, resolved_api_base, kwargs),
@@ -1489,6 +1484,7 @@ def _format_native_response(
             "model": f"{call.custom_llm_provider}/{call.model}",
             "custom_llm_provider": call.custom_llm_provider,
             "provider_response_model": _pricing_model(response.model, call),
+            NATIVE_DECISIONS_RESPONSE: True,
         }
     )
     return formatted

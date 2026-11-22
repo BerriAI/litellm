@@ -3103,6 +3103,10 @@ _SPEECH_CALL_TYPES: Final = frozenset(
 
 _NEVER_STREAMING_CALL_TYPES: Final = _SPEECH_CALL_TYPES | frozenset(
     {
+        CallTypes.decisions,
+        CallTypes.adecisions,
+        CallTypes.decisions.value,
+        CallTypes.adecisions.value,
         CallTypes.extraction,
         CallTypes.aextraction,
         CallTypes.extraction.value,
@@ -3123,7 +3127,7 @@ def _is_streaming_request(
         - if "stream=True" in kwargs  (litellm chat completion, litellm text completion, litellm messages)
         - if call_type is generate_content_stream or agenerate_content_stream (litellm google genai)
 
-    Speech and extraction are excluded. Extraction never streams, and "stream=True" on speech asks
+    Speech, Decisions and extraction are excluded. Decisions and extraction never stream, and "stream=True" on speech asks
     for the audio bytes to be forwarded as they arrive while the return value is still a single
     response object, so both are logged like any other non-streaming call.
     """
