@@ -13,3 +13,7 @@ workspace = true
 minijinja.workspace = true
 litellm-ports.workspace = true
 serde_json.workspace = true
+litellm-domain.workspace = true
+litellm-util.workspace = true
+futures-util.workspace = true
+http.workspace = true

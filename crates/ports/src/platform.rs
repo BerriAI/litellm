@@ -543,3 +543,118 @@ pub trait PromptBindingRepo: Send + Sync {
         after: &[String],
     ) -> impl Future<Output = Result<(), PromptRepoError>> + Send;
 }
+
+/// The bounds of one fetch from an external prompt source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchLimits {
+    pub timeout: Duration,
+    pub max_bytes: usize,
+}
+
+/// One file to read from an external prompt source. It has no `Debug`: the token is a credential.
+pub struct SourceRequest<'a> {
+    pub config: &'a litellm_domain::platform::prompt::source::SourceConfig,
+    pub reference: &'a str,
+    pub token: Option<&'a SecretValue>,
+    pub network: NetworkScope,
+    pub limits: FetchLimits,
+}
+
+/// Why no text came back. No variant carries an address, a credential or a body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SourceError {
+    #[error("the file does not exist at this ref")]
+    NotFound,
+    #[error("the destination is refused by the outbound policy")]
+    Refused,
+    #[error("the source did not answer")]
+    Unavailable,
+    #[error("the file is larger than allowed")]
+    TooLarge,
+    #[error("the file is not text")]
+    NotText,
+}
+
+/// Reads one prompt file from a repository host. Every connection passes the URL policy and a
+/// redirect is an answer, never followed.
+pub trait PromptSource: Send + Sync {
+    fn fetch<'a>(
+        &'a self,
+        request: &'a SourceRequest<'a>,
+    ) -> BoxFuture<'a, Result<String, SourceError>>;
+}
+
+/// A prompt whose versions come from an external source, with where it reads them from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourcedPrompt {
+    pub prompt: Prompt,
+    pub config: serde_json::Value,
+    pub credential: Option<litellm_domain::ids::CredentialId>,
+    pub tracked_refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewSourcedPrompt {
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub source_kind: litellm_domain::platform::prompt::template::SourceKind,
+    pub description: Option<String>,
+    pub config: serde_json::Value,
+    pub credential: Option<litellm_domain::ids::CredentialId>,
+    pub tracked_refs: Vec<String>,
+}
+
+/// What recording a fetched version did: stored a new one, or found the latest version of the ref
+/// already holding the same content.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourcedWrite {
+    Inserted(PromptVersion),
+    Unchanged(PromptVersion),
+}
+
+pub trait PromptSourceRepo: Send + Sync {
+    /// Stores a prompt with no version yet; its versions come from the source.
+    fn create_sourced(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PromptId,
+        new: &NewSourcedPrompt,
+    ) -> impl Future<Output = Result<Prompt, PromptRepoError>> + Send;
+
+    fn sourced(
+        &self,
+        id: litellm_domain::ids::PromptId,
+    ) -> impl Future<Output = Result<Option<SourcedPrompt>, PromptRepoError>> + Send;
+
+    /// Every live prompt that has a source.
+    fn all_sourced(
+        &self,
+    ) -> impl Future<Output = Result<Vec<SourcedPrompt>, PromptRepoError>> + Send;
+
+    /// The newest version of `prompt` that was read at `source_ref` into `environment`.
+    fn version_for_ref(
+        &self,
+        prompt: litellm_domain::ids::PromptId,
+        environment: &str,
+        source_ref: &str,
+    ) -> impl Future<Output = Result<Option<PromptVersion>, PromptRepoError>> + Send;
+
+    /// Stores `template` as the next version of `environment` unless the newest version read at
+    /// `source_ref` already has its content hash.
+    fn record_sourced_version(
+        &self,
+        audit: &AuditEntry,
+        prompt: litellm_domain::ids::PromptId,
+        version_id: litellm_domain::ids::PromptVersionId,
+        placement: SourcedPlacement<'_>,
+        template: &litellm_domain::platform::prompt::template::PromptTemplate,
+    ) -> impl Future<Output = Result<SourcedWrite, PromptRepoError>> + Send;
+}
+
+/// Where a fetched version goes and how it got there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourcedPlacement<'a> {
+    pub environment: &'a str,
+    pub source_ref: &'a str,
+    pub origin: litellm_domain::platform::prompt::template::VersionOrigin,
+}

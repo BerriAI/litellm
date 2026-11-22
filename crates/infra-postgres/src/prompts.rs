@@ -2,15 +2,16 @@
 //! revision of the prompt's scope and records its audit entry with the outbox event in the same
 //! transaction. An audit entry names content hashes and never the template text.
 
-use litellm_domain::ids::{OrgId, PromptId, PromptVersionId, TeamId, UserId};
+use litellm_domain::ids::{CredentialId, OrgId, PromptId, PromptVersionId, TeamId, UserId};
 use litellm_domain::platform::prompt::allowance::names_hash;
 use litellm_domain::platform::prompt::select::{VersionKey, pick};
 use litellm_domain::platform::prompt::template::{PromptTemplate, SourceKind, VersionOrigin};
 use litellm_ports::config::ConfigScope;
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::platform::{
-    AgentScope, CreatedPrompt, NewPrompt, NewVersion, PatchedVersion, Prompt, PromptBindingRepo,
-    PromptRepo, PromptRepoError, PromptVersion, TeamBinding,
+    AgentScope, CreatedPrompt, NewPrompt, NewSourcedPrompt, NewVersion, PatchedVersion, Prompt,
+    PromptBindingRepo, PromptRepo, PromptRepoError, PromptSourceRepo, PromptVersion,
+    SourcedPlacement, SourcedPrompt, SourcedWrite, TeamBinding,
 };
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::{Value, json};
@@ -698,5 +699,227 @@ impl PromptBindingRepo for PgPromptRepo {
         .await
         .map_err(db)?;
         tx.commit().await.map_err(db)
+    }
+}
+
+struct SourcedRow {
+    id: Uuid,
+    owner_org: Option<Uuid>,
+    name: String,
+    source_kind: String,
+    source_config: Value,
+    credential_id: Option<Uuid>,
+    tracked_refs: Vec<String>,
+    description: Option<String>,
+    managed_by: Option<String>,
+    created_us: i64,
+    updated_us: i64,
+    version: i64,
+}
+
+impl SourcedRow {
+    fn into_sourced(self) -> Result<SourcedPrompt, PromptRepoError> {
+        let prompt = PromptDbRow {
+            id: self.id,
+            owner_org: self.owner_org,
+            name: self.name,
+            source_kind: self.source_kind,
+            description: self.description,
+            managed_by: self.managed_by,
+            created_us: self.created_us,
+            updated_us: self.updated_us,
+            version: self.version,
+        }
+        .into_prompt()?;
+        Ok(SourcedPrompt {
+            prompt,
+            config: self.source_config,
+            credential: self
+                .credential_id
+                .map(|id| CredentialId::new(from_uuid(id))),
+            tracked_refs: self.tracked_refs,
+        })
+    }
+}
+
+impl PromptSourceRepo for PgPromptRepo {
+    async fn create_sourced(
+        &self,
+        entry: &AuditEntry,
+        id: PromptId,
+        new: &NewSourcedPrompt,
+    ) -> Result<Prompt, PromptRepoError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        sqlx::query!(
+            "INSERT INTO prompts (id, owner_org, name, source_kind, source_config, credential_id,
+                                  tracked_refs, description)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            to_uuid(id.ulid()),
+            org_uuid(new.owner_org),
+            new.name,
+            new.source_kind.as_str(),
+            new.config,
+            new.credential.map(|credential| to_uuid(credential.ulid())),
+            &new.tracked_refs,
+            new.description
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        bump_scope(&mut tx, new.owner_org).await?;
+        audit(
+            &mut tx,
+            entry,
+            "prompt.create_sourced",
+            id,
+            new.owner_org,
+            &json!({"source_kind": new.source_kind.as_str(), "tracked_refs": new.tracked_refs.len()}),
+        )
+        .await?;
+        let prompt = fetch_prompt(&mut tx, id)
+            .await?
+            .ok_or(PromptRepoError::NotFound)?;
+        tx.commit().await.map_err(db)?;
+        Ok(prompt)
+    }
+
+    async fn sourced(&self, id: PromptId) -> Result<Option<SourcedPrompt>, PromptRepoError> {
+        let row = sqlx::query_as!(
+            SourcedRow,
+            r#"SELECT id, owner_org, name, source_kind, source_config, credential_id, tracked_refs,
+                      description, managed_by,
+                      (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
+                      (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
+                      version
+                 FROM prompts
+                WHERE id = $1 AND deleted_at IS NULL
+                  AND source_kind NOT IN ('inline', 'dotprompt')"#,
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.map(SourcedRow::into_sourced).transpose()
+    }
+
+    async fn all_sourced(&self) -> Result<Vec<SourcedPrompt>, PromptRepoError> {
+        let rows = sqlx::query_as!(
+            SourcedRow,
+            r#"SELECT id, owner_org, name, source_kind, source_config, credential_id, tracked_refs,
+                      description, managed_by,
+                      (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
+                      (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!",
+                      version
+                 FROM prompts
+                WHERE deleted_at IS NULL AND source_kind NOT IN ('inline', 'dotprompt')
+                ORDER BY id"#
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter().map(SourcedRow::into_sourced).collect()
+    }
+
+    async fn version_for_ref(
+        &self,
+        prompt: PromptId,
+        environment: &str,
+        source_ref: &str,
+    ) -> Result<Option<PromptVersion>, PromptRepoError> {
+        let row = sqlx::query_as!(
+            VersionDbRow,
+            r#"SELECT v.id, v.prompt_id, v.environment, v.version_no, v.template, v.content_hash,
+                      v.origin, v.created_by_user_id,
+                      (extract(epoch from v.created_at) * 1000000)::bigint AS "created_us!"
+                 FROM prompt_versions v JOIN prompts p ON p.id = v.prompt_id
+                WHERE v.prompt_id = $1 AND p.deleted_at IS NULL AND v.environment = $2
+                  AND v.source_ref = $3
+                ORDER BY v.version_no DESC LIMIT 1"#,
+            to_uuid(prompt.ulid()),
+            environment,
+            source_ref
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.map(VersionDbRow::into_version).transpose()
+    }
+
+    async fn record_sourced_version(
+        &self,
+        entry: &AuditEntry,
+        prompt: PromptId,
+        version_id: PromptVersionId,
+        placement: SourcedPlacement<'_>,
+        template: &PromptTemplate,
+    ) -> Result<SourcedWrite, PromptRepoError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let locked = lock(&mut tx, prompt, None).await?;
+        let hash = template.content_hash();
+        let newest = sqlx::query_as!(
+            VersionDbRow,
+            r#"SELECT id, prompt_id, environment, version_no, template, content_hash, origin,
+                      created_by_user_id,
+                      (extract(epoch from created_at) * 1000000)::bigint AS "created_us!"
+                 FROM prompt_versions
+                WHERE prompt_id = $1 AND environment = $2 AND source_ref = $3
+                ORDER BY version_no DESC LIMIT 1"#,
+            to_uuid(prompt.ulid()),
+            placement.environment,
+            placement.source_ref
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if let Some(newest) = newest
+            && newest.content_hash == hash
+        {
+            return Ok(SourcedWrite::Unchanged(newest.into_version()?));
+        }
+        let version_no = sqlx::query_scalar!(
+            r#"SELECT COALESCE(MAX(version_no), 0) + 1 AS "next!"
+                 FROM prompt_versions WHERE prompt_id = $1 AND environment = $2"#,
+            to_uuid(prompt.ulid()),
+            placement.environment
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        sqlx::query!(
+            "INSERT INTO prompt_versions
+               (id, prompt_id, environment, version_no, template, content_hash, source_ref, origin)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            to_uuid(version_id.ulid()),
+            to_uuid(prompt.ulid()),
+            placement.environment,
+            version_no,
+            template.to_value(),
+            hash,
+            placement.source_ref,
+            placement.origin.as_str()
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        touch(&mut tx, prompt).await?;
+        bump_scope(&mut tx, locked.owner).await?;
+        audit(
+            &mut tx,
+            entry,
+            "prompt.version_sourced",
+            prompt,
+            locked.owner,
+            &json!({
+                "environment": placement.environment,
+                "version_no": version_no,
+                "source_ref": placement.source_ref,
+                "origin": placement.origin.as_str(),
+                "content_hash": hash,
+            }),
+        )
+        .await?;
+        let version = fetch_version(&mut tx, version_id).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(SourcedWrite::Inserted(version))
     }
 }

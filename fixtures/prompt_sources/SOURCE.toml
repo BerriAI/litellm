@@ -1,0 +1,31 @@
+# Where the request shapes of the prompt source tests come from. The peer in
+# tests/test_suite/suite/app/prompts/sources.rs serves what each test chooses and records the
+# request; it imitates no vendor behavior beyond these public paths.
+
+[[source]]
+kind = "gitlab"
+shape = "GET {base}/projects/{url-encoded project}/repository/files/{url-encoded path}/raw?ref={ref}, header Private-Token"
+doc = "https://docs.gitlab.com/api/repository_files/#get-raw-file-from-repository"
+checked = "2026-11-23 against the reference client litellm/integrations/gitlab/gitlab_client.py"
+
+[[source]]
+kind = "bitbucket"
+shape = "GET {base}/repositories/{workspace}/{repository}/src/{ref}/{path}, header Authorization: Bearer"
+doc = "https://developer.atlassian.com/cloud/bitbucket/rest/api-group-source/"
+checked = "2026-11-23 against the reference client litellm/integrations/bitbucket/bitbucket_client.py; the reference ignores base_url (config.get with an empty key), this gateway honors it"
+
+[[not_implemented]]
+kind = "generic_api"
+reason = "the contract is defined by LiteLLM's own generic prompt manager, there is no public vendor document to follow"
+
+[[not_implemented]]
+kind = "arize_phoenix"
+reason = "the prompt API wire shape was not verified from a public document in this pass"
+
+[[not_implemented]]
+kind = "langfuse"
+reason = "the prompt API wire shape was not verified from a public document in this pass"
+
+[[not_implemented]]
+kind = "humanloop"
+reason = "the vendor service has been wound down, no endpoint to build against"
