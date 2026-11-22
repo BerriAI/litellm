@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, version_no, content_hash FROM prompt_versions\n              WHERE prompt_id = $1 AND environment = $2\n                AND ($3::int IS NULL OR version_no = $3)\n              ORDER BY version_no DESC LIMIT 1 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "version_no",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "content_hash",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "0c6c5bd63f786efc05442cd2b7c39a3948fa5426d04da20016ec4826348b90c1"
+}

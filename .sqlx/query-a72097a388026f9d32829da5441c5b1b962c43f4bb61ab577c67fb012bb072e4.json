@@ -1,0 +1,72 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id, p.owner_org, p.name, p.source_kind, p.description, p.managed_by,\n                      (extract(epoch from p.created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from p.updated_at) * 1000000)::bigint AS \"updated_us!\",\n                      p.version\n                 FROM prompts p\n                WHERE p.deleted_at IS NULL\n                  AND (p.owner_org = $1\n                       OR (p.owner_org IS NULL\n                           AND EXISTS (SELECT 1 FROM grants g\n                                        WHERE g.prompt_id = p.id\n                                          AND (g.org_id = $1 OR g.team_id = $2\n                                               OR g.project_id = $3))))\n                ORDER BY p.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "source_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "description",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "managed_by",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "a72097a388026f9d32829da5441c5b1b962c43f4bb61ab577c67fb012bb072e4"
+}
