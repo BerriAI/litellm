@@ -43,6 +43,7 @@ mod p5_training_override;
 mod passthrough;
 mod platform;
 mod policy;
+mod policy_templates;
 mod persist;
 mod ratelimit;
 mod resilience;
