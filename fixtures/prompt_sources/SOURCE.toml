@@ -1,6 +1,6 @@
 # Where the request shapes of the prompt source tests come from. The peer in
-# tests/test_suite/suite/app/prompts/sources.rs serves what each test chooses and records the
-# request; it imitates no vendor behavior beyond these public paths.
+# tests/test_suite/suite/app/prompts/peer.rs serves what each test chooses and records the request;
+# it imitates no vendor behavior beyond these public shapes.
 
 [[source]]
 kind = "gitlab"
@@ -14,17 +14,21 @@ shape = "GET {base}/repositories/{workspace}/{repository}/src/{ref}/{path}, head
 doc = "https://developer.atlassian.com/cloud/bitbucket/rest/api-group-source/"
 checked = "2026-11-23 against the reference client litellm/integrations/bitbucket/bitbucket_client.py; the reference ignores base_url (config.get with an empty key), this gateway honors it"
 
+[[source]]
+kind = "langfuse"
+shape = "GET {base}/api/public/v2/prompts/{url-encoded name}?label={ref}, header Authorization: Basic base64(public_key:secret_key); answer is Prompt (type text with prompt string, or chat with prompt array of {role, content}; name, version, config, labels, tags)"
+doc = "OpenAPI document https://raw.githubusercontent.com/langfuse/langfuse/main/web/public/generated/api/openapi.yml (operation prompts_get, schemas Prompt, TextPrompt, ChatPrompt, ChatMessage, BasePrompt); authentication from https://langfuse.com/docs/api-and-data-platform/features/public-api"
+checked = "2026-11-23 by reading the document. label defaults to production on the server when neither label nor version is sent; this gateway always sends a label. Placeholder messages are refused."
+
+[[source]]
+kind = "arize_phoenix"
+shape = "GET {base}/v1/prompts/{prompt_identifier}/latest or /v1/prompts/{prompt_identifier}/tags/{tag}, header Authorization: Bearer; answer is GetPromptResponseBody {data: PromptVersion with template (type chat with messages of {role, content string or text parts} or type string with template), template_format MUSTACHE|F_STRING|NONE, model_name}"
+doc = "OpenAPI document https://raw.githubusercontent.com/Arize-ai/phoenix/main/schemas/openapi.json (operations getPromptVersionLatest, getPromptVersionByTagName, schemas GetPromptResponseBody, PromptVersion, PromptChatTemplate, PromptStringTemplate, PromptMessage, TextContentPart); authentication from https://arize.com/docs/phoenix/self-hosting/features/authentication"
+checked = "2026-11-23 by reading the documents. The ref latest is reserved for the latest endpoint. F_STRING templates, tool roles and tool parts are refused; only model_name of the version is kept. A Phoenix server has no default address."
+
 [[not_implemented]]
 kind = "generic_api"
 reason = "the contract is defined by LiteLLM's own generic prompt manager, there is no public vendor document to follow"
-
-[[not_implemented]]
-kind = "arize_phoenix"
-reason = "the prompt API wire shape was not verified from a public document in this pass"
-
-[[not_implemented]]
-kind = "langfuse"
-reason = "the prompt API wire shape was not verified from a public document in this pass"
 
 [[not_implemented]]
 kind = "humanloop"

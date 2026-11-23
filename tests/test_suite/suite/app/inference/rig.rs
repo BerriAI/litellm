@@ -806,6 +806,7 @@ impl Rig {
         let attached = Arc::new(super::attached::ScriptedAttached::default());
         let guardrails = Arc::new(GuardrailSlot(Mutex::new(Arc::new(NoGuardrails))));
         let prompt_gate = Arc::new(PromptGate(Mutex::new(RuntimeDecision::Allowed)));
+        let prompt_creds = Arc::new(crate::app::prompts::peer::Creds::default());
         let plans = Arc::new(Mutex::new(Vec::new()));
         let admit_delay = Arc::new(AtomicU64::new(0));
         let admit_window = Window::default();
@@ -947,6 +948,14 @@ impl Rig {
                 PgPromptRepo::new(&stack.pools),
                 MiniJinjaEngine::new(EngineLimits::default()),
                 Arc::clone(&prompt_gate) as Arc<dyn RuntimeGate>,
+                Arc::new(crate::app::prompts::peer::test_sources(
+                    &stack.pools,
+                    Arc::clone(&prompt_creds),
+                    litellm_ports::platform::FetchLimits {
+                        timeout: Duration::from_secs(5),
+                        max_bytes: 256 * 1024,
+                    },
+                )),
             )),
             attached: Arc::clone(&attached) as Arc<dyn litellm_app::inference::AttachedRuntime>,
             providers,

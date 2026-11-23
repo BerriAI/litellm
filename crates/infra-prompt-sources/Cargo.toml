@@ -17,3 +17,4 @@ litellm-domain.workspace = true
 litellm-util.workspace = true
 futures-util.workspace = true
 http.workspace = true
+base64.workspace = true

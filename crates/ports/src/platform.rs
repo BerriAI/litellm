@@ -503,6 +503,14 @@ pub trait PromptRepo: Send + Sync {
         prompt: litellm_domain::ids::PromptId,
     ) -> impl Future<Output = Result<Vec<PromptVersion>, PromptRepoError>> + Send;
 
+    /// The prompt `name` a caller of `scope` may reference (the organization's own, else a global one
+    /// granted to its organization, team or project), whether or not it has a version yet.
+    fn visible_prompt(
+        &self,
+        scope: AgentScope,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<Prompt>, PromptRepoError>> + Send;
+
     /// The prompt `name` a caller of `scope` may reference, with the version a request for
     /// `environment` and `version` is served from (chosen by `domain::platform::prompt::select`):
     /// the organization's own prompt, else a global one granted to its organization, team or
@@ -571,17 +579,20 @@ pub enum SourceError {
     Unavailable,
     #[error("the file is larger than allowed")]
     TooLarge,
-    #[error("the file is not text")]
-    NotText,
+    #[error("the answer is not a usable prompt template")]
+    NotTemplate,
 }
 
-/// Reads one prompt file from a repository host. Every connection passes the URL policy and a
+/// Reads one prompt from a repository host or a prompt service. Every connection passes the URL policy and a
 /// redirect is an answer, never followed.
 pub trait PromptSource: Send + Sync {
     fn fetch<'a>(
         &'a self,
         request: &'a SourceRequest<'a>,
-    ) -> BoxFuture<'a, Result<String, SourceError>>;
+    ) -> BoxFuture<
+        'a,
+        Result<litellm_domain::platform::prompt::template::PromptTemplate, SourceError>,
+    >;
 }
 
 /// A prompt whose versions come from an external source, with where it reads them from.

@@ -6,13 +6,16 @@
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use litellm_domain::ids::PromptId;
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::platform::prompt::dotprompt::{split_roles, variables_forge_roles};
 use litellm_domain::platform::prompt::merge::{
     ClientParts, MergeFlags, Merged, Params, TemplateParts, merge,
 };
 use litellm_domain::platform::prompt::reference::parse;
-use litellm_ports::platform::{AgentScope, PromptRepo, TemplateEngine, TemplateError};
+use litellm_ports::platform::{
+    AgentScope, PromptRepo, PromptRepoError, PromptVersion, TemplateEngine, TemplateError,
+};
 use litellm_ports::provider::Protocol;
 use serde_json::{Map, Value, json};
 
@@ -21,6 +24,7 @@ use crate::error::AppError;
 use crate::inference::prompt::{ExpandedPrompt, PromptExpander};
 use crate::license::{RuntimeDecision, RuntimeGate};
 use crate::platform::error::{PlatformError, RenderReason};
+use crate::prompts::sources::PromptSourceError;
 
 const ID: &str = "prompt_id";
 const VERSION: &str = "prompt_version";
@@ -57,15 +61,35 @@ impl Surface {
     }
 }
 
+/// The versions of prompts whose text lives in an external source.
+pub trait ExternalVersions: Send + Sync {
+    fn version_at<'a>(
+        &'a self,
+        prompt: PromptId,
+        reference: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<PromptVersion, PromptSourceError>>;
+}
+
 pub struct RepoPromptExpander<R, E> {
     repo: R,
     engine: E,
     gate: Arc<dyn RuntimeGate>,
+    external: Arc<dyn ExternalVersions>,
 }
 
 impl<R: PromptRepo, E: TemplateEngine> RepoPromptExpander<R, E> {
-    pub fn new(repo: R, engine: E, gate: Arc<dyn RuntimeGate>) -> RepoPromptExpander<R, E> {
-        RepoPromptExpander { repo, engine, gate }
+    pub fn new(
+        repo: R,
+        engine: E,
+        gate: Arc<dyn RuntimeGate>,
+        external: Arc<dyn ExternalVersions>,
+    ) -> RepoPromptExpander<R, E> {
+        RepoPromptExpander {
+            repo,
+            engine,
+            gate,
+            external,
+        }
     }
 
     async fn run(
@@ -95,20 +119,30 @@ impl<R: PromptRepo, E: TemplateEngine> RepoPromptExpander<R, E> {
             team: Some(principal.team),
             project: principal.project,
         };
-        let (_, version) = self
+        let prompt = self
             .repo
-            .resolve_visible(
-                scope,
-                &reference.name,
-                request.environment.as_deref(),
-                reference.version,
-            )
+            .visible_prompt(scope, &reference.name)
             .await
-            .map_err(|error| {
-                tracing::error!(event = "prompt_resolve_failed", %error);
-                AppError::Internal("prompt registry")
-            })?
+            .map_err(registry_failed)?
             .ok_or(AppError::NotFound)?;
+        let version = if prompt.source_kind.is_authored() || reference.version.is_some() {
+            self.repo
+                .resolve_visible(
+                    scope,
+                    &reference.name,
+                    request.environment.as_deref(),
+                    reference.version,
+                )
+                .await
+                .map_err(registry_failed)?
+                .ok_or(AppError::NotFound)?
+                .1
+        } else {
+            self.external
+                .version_at(prompt.id, request.label.as_deref())
+                .await
+                .map_err(source_failed)?
+        };
         let template = &version.template;
         if variables_forge_roles(&request.variables) {
             return Err(render(RenderReason::RoleMarkerInjection));
@@ -177,6 +211,7 @@ struct Request {
     id: String,
     version: Option<u32>,
     environment: Option<String>,
+    label: Option<String>,
     variables: Value,
     flags: MergeFlags,
 }
@@ -206,11 +241,16 @@ impl Request {
             Some(value @ Value::Object(_)) => value,
             Some(_) => return Err(invalid("`prompt_variables` must be an object")),
         };
-        object.remove(LABEL);
+        let label = match object.remove(LABEL) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text),
+            Some(_) => return Err(invalid("`prompt_label` must be a string")),
+        };
         Ok(Request {
             id,
             version,
             environment,
+            label,
             variables,
             flags: MergeFlags {
                 ignore_prompt_manager_model: flag(object, IGNORE_MODEL)?,
@@ -272,6 +312,23 @@ fn rebuilt(surface: Surface, merged: Merged) -> Map<String, Value> {
     };
     out.insert(surface.conversation().to_owned(), conversation);
     out
+}
+
+fn registry_failed(error: PromptRepoError) -> AppError {
+    tracing::error!(event = "prompt_resolve_failed", %error);
+    AppError::Internal("prompt registry")
+}
+
+fn source_failed(error: PromptSourceError) -> AppError {
+    match error {
+        PromptSourceError::InvalidRef => invalid("`prompt_label` is not a valid ref"),
+        PromptSourceError::Store => AppError::Internal("prompt registry"),
+        PromptSourceError::NoSource
+        | PromptSourceError::Unavailable
+        | PromptSourceError::InvalidContent => {
+            AppError::Platform(PlatformError::PromptSourceUnavailable)
+        }
+    }
 }
 
 fn reason_of(error: TemplateError) -> RenderReason {

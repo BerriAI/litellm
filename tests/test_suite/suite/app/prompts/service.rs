@@ -2,11 +2,13 @@
 //! template engine: who may read and write what, what a write checks, and the test render.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use litellm_app::UlidGen;
 use litellm_app::prompts::{
-    AllowedPrompts, CreatePrompt, IdempotencyRequest, PromptError, PromptService, TestPrompt,
+    AllowedPrompts, CreatePrompt, CreateSourcedPrompt, IdempotencyRequest, PromptError,
+    PromptService, TestPrompt,
 };
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{OrgId, PromptId, UserId};
@@ -23,11 +25,12 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use ulid::Ulid;
 
+use super::peer::{Creds, SharedCreds};
 use crate::support::bounded;
 
 const CANARY: &str = "canary-template-text-8b64";
 
-type Svc = PromptService<PgPromptRepo, MiniJinjaEngine, UlidGen>;
+type Svc = PromptService<PgPromptRepo, MiniJinjaEngine, SharedCreds, UlidGen>;
 
 struct Env {
     _db: TestDb,
@@ -35,6 +38,7 @@ struct Env {
     pools: PgPools,
     svc: Svc,
     a: FixtureIds,
+    b: FixtureIds,
     platform: Actor,
     admin_a: Actor,
     admin_b: Actor,
@@ -72,6 +76,7 @@ async fn env(case: &str) -> Env {
     let svc = PromptService::new(
         PgPromptRepo::new(&pools),
         MiniJinjaEngine::new(EngineLimits::default()),
+        SharedCreds(Arc::new(Creds::default())),
         UlidGen,
     );
     let platform = actor(
@@ -101,6 +106,7 @@ async fn env(case: &str) -> Env {
         pools,
         svc,
         a,
+        b,
         platform,
         admin_a,
         admin_b,
@@ -701,6 +707,259 @@ async fn convert_reads_front_matter_into_the_stored_shape() {
             .unwrap();
         assert_eq!(stored.version.template, converted);
         assert!(env.svc.convert_dotprompt("---\n- a\n---\nbody").is_err());
+        env.close().await;
+    })
+    .await;
+}
+
+fn sourced(owner: Option<OrgId>, name: &str, config: Value) -> CreateSourcedPrompt {
+    CreateSourcedPrompt {
+        owner_org: owner,
+        name: name.to_owned(),
+        source_kind: SourceKind::Gitlab,
+        description: None,
+        config,
+        credential: None,
+        tracked_refs: vec!["main".to_owned()],
+    }
+}
+
+fn gitlab_config(base: &str) -> Value {
+    json!({"base_url": base, "project": "group/proj", "path": "a.prompt"})
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_sourced_prompt_is_created_without_a_version_by_whoever_may_write_prompts() {
+    bounded(async {
+        let env = env("prompt_svc_sourced_create").await;
+        let denied = env
+            .svc
+            .create_sourced(
+                &env.admin_a,
+                sourced(
+                    None,
+                    "global",
+                    gitlab_config("https://git.example.com/api/v4"),
+                ),
+            )
+            .await;
+        assert_eq!(denied.unwrap_err(), PromptError::Forbidden);
+        let foreign = env
+            .svc
+            .create_sourced(
+                &env.admin_b,
+                sourced(
+                    env.org_a(),
+                    "own",
+                    gitlab_config("https://git.example.com/api/v4"),
+                ),
+            )
+            .await;
+        assert_eq!(foreign.unwrap_err(), PromptError::Forbidden);
+
+        let prompt = env
+            .svc
+            .create_sourced(
+                &env.admin_a,
+                sourced(
+                    env.org_a(),
+                    "own",
+                    gitlab_config("https://git.example.com/api/v4"),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prompt.source_kind, SourceKind::Gitlab);
+        let any = AllowedPrompts::Unrestricted;
+        assert!(
+            env.svc
+                .versions(&env.admin_a, prompt.id, &any)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let duplicate = env
+            .svc
+            .create_sourced(
+                &env.admin_a,
+                sourced(
+                    env.org_a(),
+                    "own",
+                    gitlab_config("https://git.example.com/api/v4"),
+                ),
+            )
+            .await;
+        assert_eq!(duplicate.unwrap_err(), PromptError::Duplicate);
+        let rows = env.audit_details("prompt.create_sourced").await;
+        assert_eq!(rows.len(), 1);
+        assert!(
+            !rows[0].to_string().contains("git.example.com"),
+            "the address is not audited"
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_sourced_prompt_that_could_reach_further_than_its_owner_may_is_refused() {
+    bounded(async {
+        let env = env("prompt_svc_sourced_refusals").await;
+        let create = |request: CreateSourcedPrompt| {
+            let svc = &env.svc;
+            let actor = env.admin_a.clone();
+            async move { svc.create_sourced(&actor, request).await }
+        };
+        let private = create(sourced(
+            env.org_a(),
+            "p1",
+            gitlab_config("http://127.0.0.1:8080/api/v4"),
+        ))
+        .await;
+        assert_eq!(
+            private.unwrap_err(),
+            PromptError::PrivateNetworkNeedsPlatformAdmin
+        );
+        let metadata = create(sourced(
+            env.org_a(),
+            "p2",
+            gitlab_config("http://169.254.169.254/x"),
+        ))
+        .await;
+        assert_eq!(
+            metadata.unwrap_err(),
+            PromptError::PrivateNetworkNeedsPlatformAdmin
+        );
+        env.svc
+            .create_sourced(
+                &env.platform,
+                sourced(
+                    None,
+                    "platform-internal",
+                    gitlab_config("http://127.0.0.1:8080/api/v4"),
+                ),
+            )
+            .await
+            .unwrap();
+
+        let mut with_credential = sourced(
+            env.org_a(),
+            "p3",
+            gitlab_config("https://git.example.com/api/v4"),
+        );
+        with_credential.credential = Some(litellm_domain::ids::CredentialId::new(Ulid::new()));
+        assert_eq!(
+            create(with_credential).await.unwrap_err(),
+            PromptError::CredentialUnavailable,
+            "an unknown credential is not usable"
+        );
+
+        let mut kind = sourced(env.org_a(), "p4", json!({"name": "x"}));
+        kind.source_kind = SourceKind::Humanloop;
+        assert_eq!(
+            create(kind).await.unwrap_err(),
+            PromptError::SourceKindNotSupported
+        );
+        let mut inline = sourced(env.org_a(), "p5", json!({}));
+        inline.source_kind = SourceKind::Inline;
+        assert_eq!(
+            create(inline).await.unwrap_err(),
+            PromptError::SourceKindNotSupported
+        );
+
+        let bad_path = create(sourced(
+            env.org_a(),
+            "p6",
+            json!({"project": "p", "path": "../escape.prompt"}),
+        ))
+        .await;
+        assert!(matches!(
+            bad_path.unwrap_err(),
+            PromptError::InvalidSource(_)
+        ));
+        let mut refs = sourced(
+            env.org_a(),
+            "p7",
+            gitlab_config("https://git.example.com/api/v4"),
+        );
+        refs.tracked_refs = vec!["a..b".to_owned()];
+        assert!(matches!(
+            create(refs).await.unwrap_err(),
+            PromptError::InvalidSource(_)
+        ));
+        let mut many = sourced(
+            env.org_a(),
+            "p8",
+            gitlab_config("https://git.example.com/api/v4"),
+        );
+        many.tracked_refs = (0..101).map(|n| format!("r{n}")).collect();
+        assert!(matches!(
+            create(many).await.unwrap_err(),
+            PromptError::InvalidSource(_)
+        ));
+        let name = create(sourced(
+            env.org_a(),
+            "a.v2",
+            gitlab_config("https://git.example.com/api/v4"),
+        ))
+        .await;
+        assert_eq!(name.unwrap_err(), PromptError::InvalidName);
+        assert_eq!(
+            env.svc
+                .list(&env.admin_a, &AllowedPrompts::Unrestricted)
+                .await
+                .unwrap()
+                .len(),
+            0,
+            "nothing was stored for a refused request"
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_credential_that_belongs_to_the_prompts_owner_is_accepted() {
+    bounded(async {
+        let env = env("prompt_svc_sourced_credential").await;
+        let own = litellm_domain::ids::CredentialId::new(Ulid::new());
+        let foreign = litellm_domain::ids::CredentialId::new(Ulid::new());
+        let creds = Arc::new(Creds::default());
+        {
+            let mut rows = creds.rows.lock().unwrap();
+            let owner = |org| litellm_app::agents::CredentialOwner { org, user: None };
+            rows.insert(own, (owner(env.org_a()), "t".to_owned()));
+            rows.insert(foreign, (owner(Some(OrgId::new(env.b.org))), "t".to_owned()));
+        }
+        for id in [own, foreign] {
+            sqlx::query!(
+                "INSERT INTO credentials (id, owner_org, name, credential_kind, ciphertext, wrapped_dek, kek_id)
+                 VALUES ($1, $2, $3, 'api_key', '\\x00', '\\x00', 'kek')",
+                to_uuid(id.ulid()),
+                to_uuid(if id == own { env.a.org } else { env.b.org }),
+                id.to_string()
+            )
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        }
+        let svc = PromptService::new(
+            PgPromptRepo::new(&env.pools),
+            MiniJinjaEngine::new(EngineLimits::default()),
+            SharedCreds(creds),
+            UlidGen,
+        );
+        let mut request = sourced(env.org_a(), "with-credential", gitlab_config("https://git.example.com/api/v4"));
+        request.credential = Some(foreign);
+        assert_eq!(
+            svc.create_sourced(&env.admin_a, request.clone()).await.unwrap_err(),
+            PromptError::CredentialUnavailable
+        );
+        request.credential = Some(own);
+        svc.create_sourced(&env.admin_a, request).await.unwrap();
         env.close().await;
     })
     .await;

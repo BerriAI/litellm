@@ -25,6 +25,7 @@ use sqlx::PgPool;
 use ulid::Ulid;
 
 use super::{Req, body_json, ctx, edge};
+use crate::app::prompts::peer::{Creds, SharedCreds};
 use crate::support::bounded;
 
 #[derive(Clone)]
@@ -61,6 +62,7 @@ fn router(user: Ulid, grant: RoleGrant, pools: &PgPools) -> axum::Router {
     let service = PromptService::new(
         PgPromptRepo::new(pools),
         MiniJinjaEngine::new(EngineLimits::default()),
+        SharedCreds(Arc::new(Creds::default())),
         UlidGen,
     );
     prompts::router(Fixed(actor), Arc::new(service), edge(&[], false, None))
@@ -283,12 +285,14 @@ async fn writes_are_mapped_to_their_statuses() {
         assert!(!rejected.to_string().contains("for x in"));
 
         let mut external = env.body("e");
-        external["source_kind"] = json!("gitlab");
+        external["source_kind"] = json!("humanloop");
+        external["source_config"] = json!({"name": "x"});
+        external.as_object_mut().unwrap().remove("template");
         let refused = Req::post("/admin/v1/prompts")
             .json(&external)
             .send(&env.admin)
             .await;
-        assert_eq!(code_of(refused).await, "source_not_authored");
+        assert_eq!(code_of(refused).await, "source_kind_not_supported");
 
         let versioned_name = Req::post("/admin/v1/prompts")
             .json(&env.body("a.v2"))
@@ -450,6 +454,75 @@ async fn test_and_convert_answer_without_storing_anything() {
 
         let listed = body_json(Req::get("/admin/v1/prompts").send(&env.platform).await).await;
         assert!(listed["items"].as_array().unwrap().is_empty());
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_prompt_with_an_external_source_is_created_without_a_template() {
+    bounded(async {
+        let env = env("prompt_http_sourced").await;
+        let body = |extra: Value| {
+            let mut base = json!({
+                "owner_org_id": OrgId::new(env.ids.org),
+                "name": "remote",
+                "source_kind": "gitlab",
+                "source_config": {"project": "group/proj", "path": "prompts/a.prompt"},
+                "tracked_refs": ["main"],
+            });
+            base.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            base
+        };
+        let created = Req::post("/admin/v1/prompts").json(&body(json!({}))).send(&env.admin).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = body_json(created).await;
+        assert_eq!(created["prompt"]["source_kind"], "gitlab");
+        assert!(created["version"].is_null());
+        let id = created["prompt"]["id"].as_str().unwrap().to_owned();
+        let versions = body_json(
+            Req::get(&format!("/admin/v1/prompts/{id}/versions")).send(&env.admin).await,
+        )
+        .await;
+        assert!(versions["items"].as_array().unwrap().is_empty());
+
+        let refusals = [
+            body(json!({"name": "a", "template": {"content": "x"}})),
+            body(json!({"name": "b", "environment": "production"})),
+            body(json!({"name": "c", "source_config": {"project": "p", "path": "../x"}})),
+            body(json!({"name": "d", "source_config": null})),
+            body(json!({"name": "e", "source_kind": "humanloop"})),
+            body(json!({"name": "f", "tracked_refs": ["a..b"]})),
+        ];
+        for refused in refusals {
+            let reply = Req::post("/admin/v1/prompts").json(&refused).send(&env.admin).await;
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{refused}");
+        }
+        let keyed = Req::post("/admin/v1/prompts")
+            .header("idempotency-key", "k")
+            .json(&body(json!({"name": "g"})))
+            .send(&env.admin)
+            .await;
+        assert_eq!(keyed.status(), StatusCode::BAD_REQUEST);
+        let inline_with_source = Req::post("/admin/v1/prompts")
+            .json(&json!({"name": "h", "template": {"content": "x"}, "source_config": {"path": "a"}}))
+            .send(&env.platform)
+            .await;
+        assert_eq!(inline_with_source.status(), StatusCode::BAD_REQUEST);
+        let private = Req::post("/admin/v1/prompts")
+            .json(&body(json!({"name": "i", "source_config": {"base_url": "http://127.0.0.1:9/api/v4", "project": "p", "path": "a"}})))
+            .send(&env.admin)
+            .await;
+        assert_eq!(private.status(), StatusCode::FORBIDDEN);
+        assert_eq!(code_of(private).await, "private_network_requires_platform_admin");
+        let stranger = Req::post("/admin/v1/prompts")
+            .json(&json!({"name": "j", "source_kind": "gitlab", "source_config": {"project": "p", "path": "a"}}))
+            .send(&env.admin)
+            .await;
+        assert_eq!(stranger.status(), StatusCode::FORBIDDEN, "an org admin does not create global prompts");
+        let listed = body_json(Req::get("/admin/v1/prompts").send(&env.platform).await).await;
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
         env.close().await;
     })
     .await;

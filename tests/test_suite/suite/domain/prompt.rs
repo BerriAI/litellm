@@ -505,6 +505,47 @@ mod source {
     }
 
     #[test]
+    fn the_prompt_services_have_their_own_addresses_and_default_refs() {
+        let langfuse =
+            SourceConfig::from_value(SourceKind::Langfuse, &json!({"name": "folder/greet"}))
+                .unwrap();
+        assert_eq!(langfuse.effective_ref(None), "production");
+        assert_eq!(
+            langfuse.file_url("staging").unwrap().as_str(),
+            "https://cloud.langfuse.com/api/public/v2/prompts/folder%2Fgreet?label=staging"
+        );
+        let phoenix = SourceConfig::from_value(
+            SourceKind::ArizePhoenix,
+            &json!({"base_url": "https://phoenix.example.com/", "name": "support bot"}),
+        )
+        .unwrap();
+        assert_eq!(phoenix.effective_ref(None), "latest");
+        assert_eq!(
+            phoenix.file_url("latest").unwrap().as_str(),
+            "https://phoenix.example.com/v1/prompts/support%20bot/latest"
+        );
+        assert_eq!(
+            phoenix.file_url("prod/1").unwrap().as_str(),
+            "https://phoenix.example.com/v1/prompts/support%20bot/tags/prod%2F1"
+        );
+        assert_eq!(
+            SourceConfig::from_value(SourceKind::ArizePhoenix, &json!({"name": "x"})),
+            Err(SourceInvalid::BaseUrl),
+            "a Phoenix server has no default address"
+        );
+        assert_eq!(
+            SourceConfig::from_value(SourceKind::Langfuse, &json!({})),
+            Err(SourceInvalid::Config)
+        );
+        assert_eq!(
+            SourceConfig::from_value(SourceKind::Langfuse, &json!({"name": "x", "path": "a"}))
+                .map(|_| ()),
+            Ok(()),
+            "a path is ignored by a service kind"
+        );
+    }
+
+    #[test]
     fn a_configuration_that_could_reach_another_route_or_host_is_refused() {
         for path in ["../x", "a/../x", "/abs", "a//b", "a\\b", "", "a/./b"] {
             assert_eq!(
@@ -546,7 +587,7 @@ mod source {
             Err(SourceInvalid::NotExternal)
         );
         assert_eq!(
-            SourceConfig::from_value(SourceKind::Langfuse, &json!({"path": "a"})),
+            SourceConfig::from_value(SourceKind::Humanloop, &json!({"name": "a"})),
             Err(SourceInvalid::NotExternal)
         );
         let config = gitlab(json!({})).unwrap();

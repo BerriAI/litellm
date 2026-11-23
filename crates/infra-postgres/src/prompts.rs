@@ -581,13 +581,11 @@ impl PromptRepo for PgPromptRepo {
         fetch_versions(&mut conn, prompt).await
     }
 
-    async fn resolve_visible(
+    async fn visible_prompt(
         &self,
         scope: AgentScope,
         name: &str,
-        environment: Option<&str>,
-        version: Option<u32>,
-    ) -> Result<Option<(Prompt, PromptVersion)>, PromptRepoError> {
+    ) -> Result<Option<Prompt>, PromptRepoError> {
         let id = sqlx::query_scalar!(
             r#"SELECT p.id FROM prompts p
                 WHERE p.name = $1 AND p.deleted_at IS NULL
@@ -610,11 +608,22 @@ impl PromptRepo for PgPromptRepo {
         let Some(id) = id else {
             return Ok(None);
         };
-        let id = PromptId::new(from_uuid(id));
         let mut conn = self.pool.acquire().await.map_err(db)?;
-        let Some(prompt) = fetch_prompt(&mut conn, id).await? else {
+        fetch_prompt(&mut conn, PromptId::new(from_uuid(id))).await
+    }
+
+    async fn resolve_visible(
+        &self,
+        scope: AgentScope,
+        name: &str,
+        environment: Option<&str>,
+        version: Option<u32>,
+    ) -> Result<Option<(Prompt, PromptVersion)>, PromptRepoError> {
+        let Some(prompt) = self.visible_prompt(scope, name).await? else {
             return Ok(None);
         };
+        let id = prompt.id;
+        let mut conn = self.pool.acquire().await.map_err(db)?;
         let versions = fetch_versions(&mut conn, id).await?;
         let keys: Vec<VersionKey> = versions
             .iter()

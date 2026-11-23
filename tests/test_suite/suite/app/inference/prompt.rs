@@ -12,7 +12,7 @@ use litellm_domain::ids::{OrgId, PromptId, PromptVersionId};
 use litellm_domain::platform::prompt::template::{PromptTemplate, SourceKind};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::prompts::PgPromptRepo;
-use litellm_ports::platform::{NewPrompt, PromptRepo};
+use litellm_ports::platform::{NewPrompt, NewSourcedPrompt, PromptRepo, PromptSourceRepo};
 use litellm_ports::provider::Protocol;
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ use ulid::Ulid;
 
 use super::rig::{Rig, STUB, chat, closed_base};
 use crate::app::admission::e2e::Setup;
+use crate::app::prompts::peer::{Mode, Peer};
 use crate::support::bounded;
 
 const GREETING: &str = "---\nmodel: stubbed\ntemperature: 0.2\ninput:\n  schema:\n    name: string\n---\nSystem: Be brief.\nUser: Hello {{name}}";
@@ -550,6 +551,116 @@ async fn the_request_picks_the_environment_and_version_it_names() {
             .call(json!({"prompt_id": "greet", "prompt_version": 9}), &[])
             .await;
         assert!(matches!(missing, Err(AppError::NotFound)), "{missing:?}");
+        rig.close().await;
+    })
+    .await;
+}
+
+async fn external_prompt(rig: &Rig, peer: &Peer, tracked: &[&str]) {
+    let id = PromptId::new(Ulid::new());
+    PgPromptRepo::new(rig.pools())
+        .create_sourced(
+            &entry(),
+            id,
+            &NewSourcedPrompt {
+                owner_org: None,
+                name: "greet".to_owned(),
+                source_kind: SourceKind::Gitlab,
+                description: None,
+                config: json!({"base_url": peer.base("/api/v4"), "project": "p", "path": "a.prompt"}),
+                credential: None,
+                tracked_refs: tracked.iter().map(|text| (*text).to_owned()).collect(),
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query!(
+        "INSERT INTO grants (id, prompt_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+        to_uuid(Ulid::new()),
+        to_uuid(id.ulid()),
+        to_uuid(rig.org().ulid()),
+        to_uuid(rig.stack.fx.owner.ulid())
+    )
+    .execute(rig.pg())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_prompt_with_an_external_source_is_fetched_for_the_label_and_then_served_from_the_store()
+{
+    bounded(async {
+        let mut rig = world("prompt_pipe_external").await;
+        let peer = Peer::start(Mode::Text(GREETING.to_owned())).await;
+        external_prompt(&rig, &peer, &[]).await;
+        bind(&mut rig, &["greet"]).await;
+        rig.call(prompt_call(json!({"prompt_label": "release-2"})), &[])
+            .await
+            .unwrap();
+        assert_eq!(upstream(&rig)["messages"][1]["content"], "Hello Ada");
+        assert!(
+            peer.hits()[0].uri.ends_with("?ref=release-2"),
+            "{:?}",
+            peer.hits()
+        );
+        rig.call(prompt_call(json!({"prompt_label": "release-2"})), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.hits().len(),
+            1,
+            "the second request is served from the store"
+        );
+        rig.call(prompt_call(json!({})), &[]).await.unwrap();
+        assert!(
+            peer.hits()[1].uri.ends_with("?ref=main"),
+            "the default ref is the branch"
+        );
+
+        rig.call(prompt_call(json!({"prompt_version": 1})), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.hits().len(),
+            2,
+            "a stored version number never touches the network"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_failing_external_source_answers_502_and_never_serves_another_version() {
+    bounded(async {
+        let mut rig = world("prompt_pipe_external_failure").await;
+        let peer = Peer::start(Mode::Text(GREETING.to_owned())).await;
+        external_prompt(&rig, &peer, &["main"]).await;
+        bind(&mut rig, &["greet"]).await;
+        rig.call(prompt_call(json!({"prompt_label": "known"})), &[])
+            .await
+            .unwrap();
+        let calls = rig.stub.calls.load(Ordering::SeqCst);
+        peer.set(Mode::Status(500));
+        for label in ["other", "main"] {
+            let refused = rig
+                .call(prompt_call(json!({"prompt_label": label})), &[])
+                .await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(AppError::Platform(PlatformError::PromptSourceUnavailable))
+                ),
+                "{label}: {refused:?}"
+            );
+        }
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            calls,
+            "no upstream call was made"
+        );
         rig.close().await;
     })
     .await;

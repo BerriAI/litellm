@@ -3,17 +3,19 @@
 
 use std::future::Future;
 
+use crate::agents::AgentCredentials;
 use litellm_domain::ids::PromptId;
 use litellm_domain::platform::prompt::template::PromptTemplate;
 use litellm_ports::clock::IdGen;
 use litellm_ports::platform::{
-    CreatedPrompt, PatchedVersion, Prompt, PromptRepo, PromptVersion, TemplateEngine,
+    CreatedPrompt, PatchedVersion, Prompt, PromptRepo, PromptSourceRepo, PromptVersion,
+    TemplateEngine,
 };
 use litellm_ports::tenancy::Actor;
 
 use super::service::{
-    AllowedPrompts, CreatePrompt, IdempotencyRequest, PromptError, PromptService, TestPrompt,
-    TestRequest,
+    AllowedPrompts, CreatePrompt, CreateSourcedPrompt, IdempotencyRequest, PromptError,
+    PromptService, TestPrompt, TestRequest,
 };
 
 pub trait PromptFlows: Send + Sync + 'static {
@@ -23,6 +25,12 @@ pub trait PromptFlows: Send + Sync + 'static {
         request: CreatePrompt,
         idempotency: Option<IdempotencyRequest>,
     ) -> impl Future<Output = Result<CreatedPrompt, PromptError>> + Send;
+
+    fn create_sourced(
+        &self,
+        actor: &Actor,
+        request: CreateSourcedPrompt,
+    ) -> impl Future<Output = Result<Prompt, PromptError>> + Send;
 
     fn put(
         &self,
@@ -74,10 +82,11 @@ pub trait PromptFlows: Send + Sync + 'static {
     fn test(&self, actor: &Actor, request: TestPrompt) -> Result<TestRequest, PromptError>;
 }
 
-impl<R, E, G> PromptFlows for PromptService<R, E, G>
+impl<R, E, C, G> PromptFlows for PromptService<R, E, C, G>
 where
-    R: PromptRepo + 'static,
+    R: PromptRepo + PromptSourceRepo + 'static,
     E: TemplateEngine + 'static,
+    C: AgentCredentials + 'static,
     G: IdGen + 'static,
 {
     fn create(
@@ -87,6 +96,14 @@ where
         idempotency: Option<IdempotencyRequest>,
     ) -> impl Future<Output = Result<CreatedPrompt, PromptError>> + Send {
         PromptService::create(self, actor, request, idempotency)
+    }
+
+    fn create_sourced(
+        &self,
+        actor: &Actor,
+        request: CreateSourcedPrompt,
+    ) -> impl Future<Output = Result<Prompt, PromptError>> + Send {
+        PromptService::create_sourced(self, actor, request)
     }
 
     fn put(
