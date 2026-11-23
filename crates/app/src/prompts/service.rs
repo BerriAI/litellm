@@ -10,22 +10,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use litellm_domain::authz::{
     Action, AdminResource, Caller, Decision, RoleScope, Target, authorize,
 };
-use litellm_domain::ids::{EventId, OrgId, PromptId, PromptVersionId, UserId};
+use litellm_domain::ids::{CredentialId, EventId, OrgId, PromptId, PromptVersionId, UserId};
 use litellm_domain::platform::prompt::dotprompt::{split_roles, variables_forge_roles};
 use litellm_domain::platform::prompt::merge::Params;
+use litellm_domain::platform::prompt::source::{
+    SourceConfig, SourceInvalid, TRACKED_REFS_MAX, valid_ref,
+};
 use litellm_domain::platform::prompt::template::{
     PromptTemplate, SourceKind, TemplateInvalid, valid_environment, valid_name,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::idempotency::{IdempotencyKey, principal_id as idempotency_principal};
 use litellm_ports::platform::{
-    AgentScope, CreatedPrompt, NewPrompt, NewVersion, PatchedVersion, Prompt, PromptRepo,
-    PromptRepoError, PromptVersion, TemplateEngine, TemplateError,
+    AgentScope, CreatedPrompt, NewPrompt, NewSourcedPrompt, NewVersion, PatchedVersion, Prompt,
+    PromptRepo, PromptRepoError, PromptSourceRepo, PromptVersion, TemplateEngine, TemplateError,
 };
 use litellm_ports::tenancy::{Actor, AuditEntry};
 use serde_json::{Value, json};
 
 use crate::admin::tenancy::audit_entry;
+use crate::agents::AgentCredentials;
 
 pub const DEFAULT_ENVIRONMENT: &str = "development";
 
@@ -45,6 +49,14 @@ pub enum PromptError {
     TemplateRejected { line: Option<usize> },
     #[error("only an inline or dotprompt prompt takes its versions from the API")]
     SourceNotAuthored,
+    #[error("this kind of source is not available")]
+    SourceKindNotSupported,
+    #[error("{0}")]
+    InvalidSource(SourceInvalid),
+    #[error("a credential is not available to this prompt")]
+    CredentialUnavailable,
+    #[error("an address in a private network needs the platform administrator")]
+    PrivateNetworkNeedsPlatformAdmin,
     #[error("a prompt of this owner already uses the name")]
     Duplicate,
     #[error("the prompt changed since it was read")]
@@ -109,6 +121,18 @@ pub struct CreatePrompt {
     pub template: PromptTemplate,
 }
 
+/// What a create of a prompt whose versions come from an external source writes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateSourcedPrompt {
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub source_kind: SourceKind,
+    pub description: Option<String>,
+    pub config: Value,
+    pub credential: Option<CredentialId>,
+    pub tracked_refs: Vec<String>,
+}
+
 /// The idempotency key of a create and the digest of the request it was first used with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdempotencyRequest {
@@ -134,9 +158,10 @@ pub struct TestRequest {
     pub params: Params,
 }
 
-pub struct PromptService<R, E, G> {
+pub struct PromptService<R, E, C, G> {
     repo: R,
     engine: E,
+    credentials: C,
     ids: G,
 }
 
@@ -193,14 +218,20 @@ fn environment_of(given: Option<&str>) -> Result<&str, PromptError> {
     }
 }
 
-impl<R, E, G> PromptService<R, E, G>
+impl<R, E, C, G> PromptService<R, E, C, G>
 where
-    R: PromptRepo,
+    R: PromptRepo + PromptSourceRepo,
     E: TemplateEngine,
+    C: AgentCredentials,
     G: IdGen,
 {
-    pub fn new(repo: R, engine: E, ids: G) -> PromptService<R, E, G> {
-        PromptService { repo, engine, ids }
+    pub fn new(repo: R, engine: E, credentials: C, ids: G) -> PromptService<R, E, C, G> {
+        PromptService {
+            repo,
+            engine,
+            credentials,
+            ids,
+        }
     }
 
     fn audit(&self, actor: &Actor) -> AuditEntry {
@@ -322,6 +353,70 @@ where
                 acting_user(actor),
                 key.as_ref(),
             )
+            .await?)
+    }
+
+    /// Stores a prompt whose versions come from an external source: the configuration must parse for
+    /// its kind, an address in a private network is the platform administrator's to name, and a
+    /// credential must belong to the prompt's own owner. Its first version arrives with the sync, or
+    /// with the first request that names a ref.
+    pub async fn create_sourced(
+        &self,
+        actor: &Actor,
+        request: CreateSourcedPrompt,
+    ) -> Result<Prompt, PromptError> {
+        if !allowed(
+            actor,
+            Action::Write(AdminResource::Prompts),
+            request.owner_org,
+        ) {
+            return Err(PromptError::Forbidden);
+        }
+        if !valid_name(&request.name) {
+            return Err(PromptError::InvalidName);
+        }
+        let config =
+            SourceConfig::from_value(request.source_kind, &request.config).map_err(|reason| {
+                match reason {
+                    SourceInvalid::NotExternal => PromptError::SourceKindNotSupported,
+                    other => PromptError::InvalidSource(other),
+                }
+            })?;
+        let refs_valid = request.tracked_refs.len() <= TRACKED_REFS_MAX
+            && request
+                .tracked_refs
+                .iter()
+                .all(|reference| valid_ref(reference));
+        if !refs_valid {
+            return Err(PromptError::InvalidSource(SourceInvalid::Ref));
+        }
+        let internal = litellm_domain::net::is_internal_host_literal(&config.base);
+        if internal && !allowed(actor, Action::Write(AdminResource::Prompts), None) {
+            return Err(PromptError::PrivateNetworkNeedsPlatformAdmin);
+        }
+        if let Some(credential) = request.credential {
+            let usable = self
+                .credentials
+                .owner(credential)
+                .await
+                .map_err(|_| PromptError::Unavailable)?
+                .is_some_and(|owner| owner.user.is_none() && owner.org == request.owner_org);
+            if !usable {
+                return Err(PromptError::CredentialUnavailable);
+            }
+        }
+        let new = NewSourcedPrompt {
+            owner_org: request.owner_org,
+            name: request.name,
+            source_kind: request.source_kind,
+            description: request.description,
+            config: request.config,
+            credential: request.credential,
+            tracked_refs: request.tracked_refs,
+        };
+        Ok(self
+            .repo
+            .create_sourced(&self.audit(actor), PromptId::new(self.ids.ulid()), &new)
             .await?)
     }
 

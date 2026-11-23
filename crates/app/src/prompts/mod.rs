@@ -7,11 +7,11 @@ pub mod service;
 pub mod sources;
 
 pub use bindings::{BindingError, PromptBindings};
-pub use expander::RepoPromptExpander;
+pub use expander::{ExternalVersions, RepoPromptExpander};
 pub use flows::PromptFlows;
 pub use litellm_ports::platform::{CreatedPrompt, PatchedVersion, Prompt, PromptVersion};
 pub use service::{
-    AllowedPrompts, CreatePrompt, IdempotencyRequest, PromptError, PromptService, TestPrompt,
-    TestRequest,
+    AllowedPrompts, CreatePrompt, CreateSourcedPrompt, IdempotencyRequest, PromptError,
+    PromptService, TestPrompt, TestRequest,
 };
 pub use sources::{ON_DEMAND_LIMITS, PromptSourceError, PromptSources, SyncReport};

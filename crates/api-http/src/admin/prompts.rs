@@ -11,10 +11,10 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use http::StatusCode;
 use litellm_app::prompts::{
-    AllowedPrompts, CreatePrompt, IdempotencyRequest, Prompt, PromptError, PromptFlows,
-    PromptVersion, TestPrompt, TestRequest,
+    AllowedPrompts, CreatePrompt, CreateSourcedPrompt, IdempotencyRequest, Prompt, PromptError,
+    PromptFlows, PromptVersion, TestPrompt, TestRequest,
 };
-use litellm_domain::ids::{OrgId, PromptId};
+use litellm_domain::ids::{CredentialId, OrgId, PromptId};
 use litellm_domain::platform::prompt::template::{PromptTemplate, SourceKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -82,6 +82,22 @@ impl From<PromptError> for AdminError {
                 StatusCode::BAD_REQUEST,
                 "source_not_authored",
                 "only an inline or dotprompt prompt takes its versions from the API",
+            ),
+            PromptError::SourceKindNotSupported => AdminError::new(
+                StatusCode::BAD_REQUEST,
+                "source_kind_not_supported",
+                "this kind of source is not available",
+            ),
+            PromptError::InvalidSource(reason) => AdminError::bad_request(&reason.to_string()),
+            PromptError::CredentialUnavailable => AdminError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "credential_unavailable",
+                "a credential is not available to this prompt",
+            ),
+            PromptError::PrivateNetworkNeedsPlatformAdmin => AdminError::new(
+                StatusCode::FORBIDDEN,
+                "private_network_requires_platform_admin",
+                "an address in a private network needs the platform administrator",
             ),
             PromptError::Duplicate => AdminError::new(
                 StatusCode::CONFLICT,
@@ -153,6 +169,12 @@ struct CreateBody {
     template: Option<Value>,
     #[serde(default)]
     dotprompt: Option<String>,
+    #[serde(default)]
+    source_config: Option<Value>,
+    #[serde(default)]
+    credential_id: Option<CredentialId>,
+    #[serde(default)]
+    tracked_refs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -212,6 +234,15 @@ async fn create<Au: AdminAuthority, S: PromptFlows>(
             .parse()
             .map_err(|_| AdminError::bad_request("`source_kind` is not valid"))?,
     };
+    if !source_kind.is_authored() {
+        return create_sourced(&st, &caller, body, source_kind, idempotency).await;
+    }
+    if body.source_config.is_some() || body.credential_id.is_some() || !body.tracked_refs.is_empty()
+    {
+        return Err(AdminError::bad_request(
+            "`source_config`, `credential_id` and `tracked_refs` belong to a prompt with an external source",
+        ));
+    }
     let request = CreatePrompt {
         owner_org: body.owner_org_id,
         name: body.name,
@@ -234,6 +265,48 @@ async fn create<Au: AdminAuthority, S: PromptFlows>(
     } else {
         Ok(created(&reply))
     }
+}
+
+/// A prompt whose versions come from an external source: no template is sent and the first
+/// version arrives with the sync or with the first request that names a ref.
+async fn create_sourced<Au: AdminAuthority, S: PromptFlows>(
+    st: &Group<Au, S>,
+    caller: &AdminCaller,
+    body: CreateBody,
+    source_kind: SourceKind,
+    idempotency: IdempotencyKey,
+) -> Result<Response, AdminError> {
+    if idempotency.0.is_some() {
+        return Err(AdminError::bad_request(
+            "`Idempotency-Key` is not supported for a prompt with an external source",
+        ));
+    }
+    if body.template.is_some() || body.dotprompt.is_some() || body.environment.is_some() {
+        return Err(AdminError::bad_request(
+            "a prompt with an external source takes no template and no environment",
+        ));
+    }
+    let config = body
+        .source_config
+        .ok_or_else(|| AdminError::bad_request("`source_config` is required"))?;
+    let prompt = st
+        .service
+        .create_sourced(
+            &caller.actor,
+            CreateSourcedPrompt {
+                owner_org: body.owner_org_id,
+                name: body.name,
+                source_kind,
+                description: body.description,
+                config,
+                credential: body.credential_id,
+                tracked_refs: body.tracked_refs,
+            },
+        )
+        .await?;
+    Ok(created(
+        &json!({"prompt": prompt_json(&prompt), "version": Value::Null}),
+    ))
 }
 
 async fn read<Au: AdminAuthority, S: PromptFlows>(

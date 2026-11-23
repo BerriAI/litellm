@@ -10,7 +10,7 @@ use litellm_domain::platform::prompt::template::{PromptTemplate, VersionOrigin};
 use litellm_ports::clock::IdGen;
 use litellm_ports::platform::{
     FetchLimits, NetworkScope, PromptRepoError, PromptSource, PromptSourceRepo, PromptVersion,
-    SourceRequest, SourcedPlacement, SourcedPrompt, SourcedWrite, TemplateEngine,
+    SourceError, SourceRequest, SourcedPlacement, SourcedPrompt, SourcedWrite, TemplateEngine,
 };
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_util::secret::SecretValue;
@@ -146,12 +146,13 @@ where
             },
             limits,
         };
-        let text = self.source.fetch(&request).await.map_err(|error| {
+        let template = self.source.fetch(&request).await.map_err(|error| {
             tracing::warn!(event = "prompt_source_fetch_failed", prompt = %sourced.prompt.id, %error);
-            PromptSourceError::Unavailable
+            match error {
+                SourceError::NotTemplate => PromptSourceError::InvalidContent,
+                _ => PromptSourceError::Unavailable,
+            }
         })?;
-        let template =
-            PromptTemplate::from_dotprompt(&text).map_err(|_| PromptSourceError::InvalidContent)?;
         self.engine
             .compile(template.content())
             .map_err(|_| PromptSourceError::InvalidContent)?;
@@ -264,5 +265,22 @@ where
         {
             SourcedWrite::Inserted(version) | SourcedWrite::Unchanged(version) => Ok(version),
         }
+    }
+}
+
+impl<R, S, C, E, G> super::expander::ExternalVersions for PromptSources<R, S, C, E, G>
+where
+    R: PromptSourceRepo,
+    S: PromptSource,
+    C: AgentCredentials,
+    E: TemplateEngine,
+    G: IdGen,
+{
+    fn version_at<'a>(
+        &'a self,
+        prompt: PromptId,
+        reference: Option<&'a str>,
+    ) -> futures_util::future::BoxFuture<'a, Result<PromptVersion, PromptSourceError>> {
+        Box::pin(PromptSources::version_at(self, prompt, reference))
     }
 }

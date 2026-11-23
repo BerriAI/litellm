@@ -4207,6 +4207,7 @@ dependencies = [
 name = "litellm-infra-prompt-sources"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "futures-util",
  "http",
  "litellm-domain",
