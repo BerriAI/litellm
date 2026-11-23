@@ -36,6 +36,9 @@ pub use email_events::{
 };
 pub use env::EgressChannelEnv;
 pub use invitation::{EmailInvitationDelivery, INVITATION_EVENT};
+pub use litellm_ports::alerting::{
+    ChannelKind, ChannelRow, DetectorSetting, EmailEventRow, HistoryRow, StoredRoute, StoredSilence,
+};
 pub use router::{AlertRouter, DEFAULT_BUCKET, ROUTER_NAME};
 pub use sidecar::{
     AlertPipelineWatchdog, AlertSidecar, DbFailure, ROUTER_STALL_AFTER, SETTLE_FAIL_ALERT_AFTER,
