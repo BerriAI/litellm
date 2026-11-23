@@ -488,6 +488,7 @@ CREATE TABLE policies (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL CHECK (name <> ''),
   version_no integer NOT NULL CHECK (version_no >= 1), status text NOT NULL CHECK (status IN ('draft','published','production')),
   parent_version_id uuid REFERENCES policies (id), inherit_policy_name text, description text,
+  managed_by text CHECK (managed_by IN ('seed')),   -- P9：配置文件 seed 导入的策略不可经 API 修改
   guardrails_add text[] NOT NULL DEFAULT '{}', guardrails_remove text[] NOT NULL DEFAULT '{}',
   condition jsonb, pipeline jsonb, published_at timestamptz, production_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
