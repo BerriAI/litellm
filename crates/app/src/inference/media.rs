@@ -71,7 +71,7 @@ macro_rules! never_streams {
     };
 }
 
-pub(super) use never_streams;
+pub(crate) use never_streams;
 
 /// The members of a [`CallEndpoint`] that name an output cap, for a call that generates no
 /// capped output.
@@ -89,14 +89,14 @@ macro_rules! no_output_cap {
     };
 }
 
-pub(super) use no_output_cap;
+pub(crate) use no_output_cap;
 
-pub(super) fn unreadable() -> String {
+pub(crate) fn unreadable() -> String {
     "the request cannot be read".to_owned()
 }
 
 /// The end-user identities of a request whose body carries only a `user`.
-pub(super) fn user_identities(
+pub(crate) fn user_identities(
     user: Option<&String>,
 ) -> litellm_domain::admission::end_user::RequestIdentities {
     litellm_domain::admission::end_user::RequestIdentities {
@@ -111,7 +111,7 @@ pub(super) fn user_identities(
 /// that is not prose for the model names, or holds, a reference to something the upstream would
 /// fetch or look up with the gateway's account. `prose` are the fields whose text the upstream
 /// only reads; they are left out of the walk, every other value is looked at, whatever its key.
-pub(super) fn refuse_references<T: Serialize>(request: &T, prose: &[&str]) -> Result<(), String> {
+pub(crate) fn refuse_references<T: Serialize>(request: &T, prose: &[&str]) -> Result<(), String> {
     let Value::Object(mut fields) = serde_json::to_value(request).map_err(|_| unreadable())? else {
         return Err(unreadable());
     };
@@ -123,7 +123,7 @@ pub(super) fn refuse_references<T: Serialize>(request: &T, prose: &[&str]) -> Re
 
 /// The `Prepared` of a media call: unchanged but for the endpoint family the catalog must agree
 /// with, after the check that some deployment of the group serves the endpoint.
-pub(super) fn prepare_media<'a, E: CallEndpoint, A: ApiAuthentication + 'static>(
+pub(crate) fn prepare_media<'a, E: CallEndpoint, A: ApiAuthentication + 'static>(
     svc: &'a PipelineServices<A>,
     principal: &'a Principal,
     group: ModelGroupId,
@@ -532,7 +532,7 @@ pub(super) fn upload_call<'a, F>(call: Call<'a, Staged<F>>) -> Call<'a, Upload<F
 
 /// Whether the usage an upstream reported names nothing the call can be priced by, so that the
 /// endpoint settles on what the request and the response themselves say (basis E).
-pub(super) fn unmetered(usage: &litellm_domain::usage::Usage) -> bool {
+pub(crate) fn unmetered(usage: &litellm_domain::usage::Usage) -> bool {
     usage.service.is_empty()
         && usage.prompt_total().is_ok_and(|total| total == 0)
         && usage.output_text == 0

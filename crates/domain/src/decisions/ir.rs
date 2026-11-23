@@ -44,6 +44,52 @@ pub enum Input {
     Messages(Vec<Message>),
 }
 
+impl Input {
+    /// What the model is asked about: a state as it is, the texts of the messages (image parts
+    /// left out) joined by a blank line.
+    pub fn state(&self) -> Json {
+        match self {
+            Input::State { state, .. } => state.clone(),
+            Input::Messages(messages) => Value::String(
+                messages
+                    .iter()
+                    .flat_map(|message| match &message.content {
+                        MessageContent::Text(content) => vec![content.as_str()],
+                        MessageContent::Parts(parts) => parts
+                            .iter()
+                            .filter_map(|part| match part {
+                                Part::Text(content) => Some(content.as_str()),
+                                Part::Image { .. } => None,
+                            })
+                            .collect(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            ),
+        }
+    }
+
+    /// The images the input carries, in order: those of a state, or the `input_image` parts of the
+    /// messages (each as the URL it names).
+    pub fn images(&self) -> Vec<Media> {
+        match self {
+            Input::State { images, .. } => images.clone(),
+            Input::Messages(messages) => messages
+                .iter()
+                .filter_map(|message| match &message.content {
+                    MessageContent::Text(_) => None,
+                    MessageContent::Parts(parts) => Some(parts),
+                })
+                .flatten()
+                .filter_map(|part| match part {
+                    Part::Image { url, .. } => Some(Media::Url(url.clone())),
+                    Part::Text(_) => None,
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Asset {
     pub typed: bool,
@@ -408,6 +454,21 @@ impl Media {
                 })
             }
             _ => Err(invalid(path, "must be a string or an object")),
+        }
+    }
+
+    /// Whether the image is carried in the request itself: a `data:image/...;base64,` URL or an
+    /// `image/*` base64 object, not an address.
+    pub fn is_inline_image(&self) -> bool {
+        match self {
+            Media::Url(url) => image_data_url(url),
+            Media::Base64 {
+                content_type,
+                base64,
+            } => {
+                lower_prefix(content_type, "image/").is_some_and(|rest| !rest.is_empty())
+                    && !base64.is_empty()
+            }
         }
     }
 

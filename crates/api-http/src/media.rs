@@ -158,7 +158,7 @@ fn ocr_route<A: ApiAuthentication + 'static>() -> MethodRouter<Arc<Http<A>>> {
 }
 
 /// What the edge holds for a request that passed authentication before its body was read.
-struct Admitted {
+pub(crate) struct Admitted {
     creds: Credentials,
     ctx: RequestContext,
     in_flight: InFlightGuard,
@@ -166,7 +166,7 @@ struct Admitted {
     client_gone: DropGuard,
 }
 
-async fn admit<A: ApiAuthentication + 'static>(
+pub(crate) async fn admit<A: ApiAuthentication + 'static>(
     http: &Http<A>,
     parts: &Parts,
     pattern: &str,
@@ -191,7 +191,7 @@ async fn admit<A: ApiAuthentication + 'static>(
 
 impl Admitted {
     /// The inbound request the pipeline takes, with the guards that outlive it.
-    fn into_inbound(
+    pub(crate) fn into_inbound(
         self,
         entry: &Entry,
         parts: &Parts,
@@ -213,7 +213,7 @@ impl Admitted {
 
 /// Runs the pipeline for `E` on the service's task tracker, apart from the request, and turns
 /// its answer into a response.
-async fn run<E: CallEndpoint, A: ApiAuthentication + 'static>(
+pub(crate) async fn run<E: CallEndpoint, A: ApiAuthentication + 'static>(
     http: &Arc<Http<A>>,
     inbound: Inbound,
     staged: Option<E::Req>,

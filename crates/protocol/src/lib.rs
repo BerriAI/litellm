@@ -18,6 +18,7 @@ pub mod chat;
 mod common;
 pub mod completions;
 pub mod containers;
+pub mod decisions;
 pub mod embeddings;
 pub mod evals;
 mod extra;

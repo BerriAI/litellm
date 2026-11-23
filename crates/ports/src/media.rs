@@ -1,4 +1,4 @@
-//! What the media call families (images, audio, moderations, rerank, OCR) hand an adapter: the
+//! What the media call families (images, audio, moderations, rerank, OCR, decisions, extraction) hand an adapter: the
 //! requests as the gateway accepted them, with the facts the cost bound is derived from, and
 //! the one derivation of those facts (design §8.18.3 A table).
 //!
@@ -22,6 +22,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::decisions::{DecisionsCall, ExtractionCall};
 use crate::provider::{Protocol, Upload, UploadPart};
 
 /// The highest bitrate an audio file can plausibly have (a 192 kHz, 32 bit, 8 channel PCM stream
@@ -155,6 +156,8 @@ pub enum MediaBody {
     Moderations(moderations::Request),
     Rerank(rerank::Request),
     Ocr(OcrCall),
+    Decisions(DecisionsCall),
+    Extraction(ExtractionCall),
 }
 
 impl MediaBody {
@@ -169,6 +172,8 @@ impl MediaBody {
             MediaBody::Moderations(_) => Protocol::Moderations,
             MediaBody::Rerank(_) => Protocol::Rerank,
             MediaBody::Ocr(_) => Protocol::Ocr,
+            MediaBody::Decisions(_) => Protocol::Decisions,
+            MediaBody::Extraction(_) => Protocol::Extraction,
         }
     }
 }
@@ -298,6 +303,14 @@ pub fn bound_inputs(body: &MediaBody) -> BoundInputs {
         },
         MediaBody::Ocr(call) => BoundInputs {
             ocr_pages: call.pages,
+            ..BoundInputs::default()
+        },
+        MediaBody::Decisions(call) => BoundInputs {
+            image_in_n: Some(u64::try_from(call.request.input.images().len()).unwrap_or(u64::MAX)),
+            ..BoundInputs::default()
+        },
+        MediaBody::Extraction(call) => BoundInputs {
+            image_in_n: Some(u64::try_from(call.request.images.len()).unwrap_or(u64::MAX)),
             ..BoundInputs::default()
         },
     }

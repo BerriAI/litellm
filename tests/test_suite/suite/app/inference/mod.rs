@@ -22,5 +22,5 @@ mod utils;
 
 pub(crate) mod rig;
 mod spans;
-mod stream;
+pub(crate) mod stream;
 pub(crate) mod success;

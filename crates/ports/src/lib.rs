@@ -14,6 +14,7 @@ pub mod clock;
 pub mod config;
 pub mod continuity;
 pub mod credentials;
+pub mod decisions;
 pub mod documents;
 pub mod egress;
 pub mod end_users;

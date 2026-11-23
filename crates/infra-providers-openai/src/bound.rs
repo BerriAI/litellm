@@ -64,7 +64,10 @@ impl CostBoundProvider for OpenAiFamilies {
                     &self.pricing(price),
                 );
             }
-            MediaBody::Rerank(_) | MediaBody::Ocr(_) => {
+            MediaBody::Rerank(_)
+            | MediaBody::Ocr(_)
+            | MediaBody::Decisions(_)
+            | MediaBody::Extraction(_) => {
                 return Err(fail("cost", "protocol_not_served"));
             }
         };

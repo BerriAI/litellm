@@ -134,7 +134,7 @@ pub(super) async fn settled_operations(rig: &Rig, n: i64) {
     panic!("{n} operations were not settled in time");
 }
 
-pub(super) fn written(rig: &Rig) -> Vec<litellm_ports::billing::SettleItem> {
+pub(crate) fn written(rig: &Rig) -> Vec<litellm_ports::billing::SettleItem> {
     rig.settled.lock().unwrap().clone()
 }
 
@@ -149,7 +149,7 @@ pub(super) fn evidence_of(item: &litellm_ports::billing::SettleItem) -> PartialE
     serde_json::from_value(item.evidence.clone().expect("evidence is saved")).unwrap()
 }
 
-pub(super) fn usage_of(item: &litellm_ports::billing::SettleItem) -> Usage {
+pub(crate) fn usage_of(item: &litellm_ports::billing::SettleItem) -> Usage {
     match &item.usage_detail {
         UsageDetail::Llm { usage, .. } => usage.clone(),
         other => panic!("not a model call: {other:?}"),

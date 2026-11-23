@@ -12,15 +12,13 @@ use super::{
 
 pub const MAX_IMAGES: usize = 4;
 const MAX_FIELD_NAME: usize = 64;
-const BODY_KEYS: [&str; 8] = [
+const BODY_KEYS: [&str; 6] = [
     "model",
     "state",
     "fields",
     "images",
     "reference_date",
     "options",
-    "drop_params",
-    "additional_drop_params",
 ];
 const ITEM_KINDS: [&str; 3] = ["text", "number", "date"];
 const SCALES: [&str; 2] = ["linear", "log"];
