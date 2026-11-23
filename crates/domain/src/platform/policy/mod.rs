@@ -9,4 +9,5 @@ pub mod matcher;
 pub mod order;
 pub mod pipeline;
 pub mod state;
+pub mod templates;
 pub mod wire;
