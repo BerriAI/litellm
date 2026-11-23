@@ -14,9 +14,10 @@ use litellm_domain::ids::{
     ChannelId, CredentialId, DeploymentId, OperationId, OrgId, RequestId, TeamId,
 };
 use litellm_ports::alerting::{
-    AlertAdminRepo, AlertDelivery, AlertRepo, AlertStateRow, ChannelKind, ChannelRow, ConsumerLag,
-    CoreChannelRepo, EmailEventSettings, EmailEventSettingsStore, HangingOperation, HangingRepo,
-    RecipientRepo, StoredRoute, StoredSilence,
+    AlertAdminExtraRepo, AlertAdminRepo, AlertDelivery, AlertRepo, AlertStateRow, ChannelKind,
+    ChannelRow, ConsumerLag, CoreChannelRepo, DetectorSetting, EmailEventRow, EmailEventSettings,
+    EmailEventSettingsStore, HangingOperation, HangingRepo, HistoryRow, RecipientRepo, StoredRoute,
+    StoredSilence,
 };
 use litellm_ports::integration::RepoError;
 use litellm_ports::tenancy::AuditEntry;
@@ -26,7 +27,7 @@ use sqlx::PgPool;
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::integrations::{Boxed, repo_db};
 use crate::pools::PgPools;
-use crate::tenancy::{Audited, write_audit};
+use crate::tenancy::{Audited, write_audit, write_audit_details};
 
 const ANY_TYPE: &str = "*";
 
@@ -818,6 +819,258 @@ impl AlertAdminRepo for PgAlerts {
                     target_id: stored.id.to_string(),
                     org,
                     team,
+                },
+            )
+            .await
+            .map_err(repo_db)?;
+            tx.commit().await.map_err(repo_db)
+        })
+    }
+}
+
+impl AlertAdminExtraRepo for PgAlerts {
+    fn update_channel<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        row: &'a ChannelRow,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(repo_db)?;
+            let changed = sqlx::query!(
+                "UPDATE alert_channels SET config = $2, credential_id = $3, status = $4
+                  WHERE id = $1",
+                to_uuid(row.id.ulid()),
+                row.config,
+                row.credential.map(|c| to_uuid(c.ulid())),
+                if row.active { "active" } else { "disabled" }
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(repo_db)?
+            .rows_affected();
+            if changed == 0 {
+                return Err(RepoError::NotFound);
+            }
+            write_audit(
+                &mut tx,
+                audit,
+                Audited {
+                    action: "alert_channel.update",
+                    target_kind: "alert_channel",
+                    target_id: row.id.to_string(),
+                    org: row.owner_org,
+                    team: None,
+                },
+            )
+            .await
+            .map_err(repo_db)?;
+            tx.commit().await.map_err(repo_db)
+        })
+    }
+
+    fn audit_channel_test<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        row: &'a ChannelRow,
+        result: &'a str,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            let mut conn = self.pool.acquire().await.map_err(repo_db)?;
+            write_audit_details(
+                &mut conn,
+                audit,
+                Audited {
+                    action: "alert_channel.test",
+                    target_kind: "alert_channel",
+                    target_id: row.id.to_string(),
+                    org: row.owner_org,
+                    team: None,
+                },
+                &serde_json::json!({ "result": result }),
+            )
+            .await
+            .map_err(repo_db)
+        })
+    }
+
+    fn history(
+        &self,
+        owner: Option<OrgId>,
+        limit: u32,
+    ) -> Boxed<'_, Result<Vec<HistoryRow>, RepoError>> {
+        Box::pin(async move {
+            let rows = sqlx::query!(
+                r#"SELECT d.alert_type, d.dedup_key, d.channel_id, d.template, d.result,
+                          (extract(epoch FROM d.attempted_at) * 1000000)::bigint AS "at!",
+                          COALESCE(s.count, 0) AS "count!"
+                     FROM alert_deliveries d
+                     LEFT JOIN alert_channels c ON c.id = d.channel_id
+                     LEFT JOIN alert_state s
+                       ON s.alert_type = d.alert_type AND s.dedup_key = d.dedup_key
+                    WHERE ($1::uuid IS NULL OR c.owner_org = $1)
+                    ORDER BY d.attempted_at DESC, d.id
+                    LIMIT $2"#,
+                owner.map(|org| to_uuid(org.ulid())),
+                i64::from(limit)
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                out.push(HistoryRow {
+                    alert_type: row.alert_type,
+                    dedup_key: row.dedup_key,
+                    channel: ChannelId::new(from_uuid(row.channel_id)),
+                    template: row.template,
+                    result: row.result,
+                    attempted_at: ts_from_micros(row.at).map_err(repo_db)?,
+                    count: row.count,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn detector_settings(&self) -> Boxed<'_, Result<Vec<DetectorSetting>, RepoError>> {
+        Box::pin(async move {
+            let rows = sqlx::query!(
+                "SELECT detector, org_id, settings FROM alert_detector_settings
+                  ORDER BY detector, org_id NULLS FIRST"
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            Ok(rows
+                .into_iter()
+                .map(|row| DetectorSetting {
+                    detector: row.detector,
+                    org: row.org_id.map(|org| OrgId::new(from_uuid(org))),
+                    settings: row.settings,
+                })
+                .collect())
+        })
+    }
+
+    fn set_detector_setting<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        setting: &'a DetectorSetting,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(repo_db)?;
+            sqlx::query!(
+                "INSERT INTO alert_detector_settings (detector, org_id, settings)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (detector, org_id) DO UPDATE
+                   SET settings = EXCLUDED.settings, updated_at = now()",
+                setting.detector,
+                setting.org.map(|org| to_uuid(org.ulid())),
+                setting.settings
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(repo_db)?;
+            write_audit_details(
+                &mut tx,
+                audit,
+                Audited {
+                    action: "alert_detector.update",
+                    target_kind: "alert_detector",
+                    target_id: setting.detector.clone(),
+                    org: setting.org,
+                    team: None,
+                },
+                &serde_json::json!({ "settings": setting.settings }),
+            )
+            .await
+            .map_err(repo_db)?;
+            tx.commit().await.map_err(repo_db)
+        })
+    }
+
+    fn email_events(&self, org: Option<OrgId>) -> Boxed<'_, Result<Vec<EmailEventRow>, RepoError>> {
+        Box::pin(async move {
+            let rows = sqlx::query!(
+                "SELECT event, enabled, template FROM email_event_settings
+                  WHERE org_id IS NOT DISTINCT FROM $1 ORDER BY event",
+                org.map(|org| to_uuid(org.ulid()))
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            Ok(rows
+                .into_iter()
+                .map(|row| EmailEventRow {
+                    event: row.event,
+                    enabled: row.enabled,
+                    template: row.template,
+                })
+                .collect())
+        })
+    }
+
+    fn set_email_event<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        org: Option<OrgId>,
+        row: &'a EmailEventRow,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(repo_db)?;
+            sqlx::query!(
+                "INSERT INTO email_event_settings (org_id, event, enabled, template)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (org_id, event) DO UPDATE
+                   SET enabled = EXCLUDED.enabled, template = EXCLUDED.template",
+                org.map(|org| to_uuid(org.ulid())),
+                row.event,
+                row.enabled,
+                row.template
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(repo_db)?;
+            write_audit(
+                &mut tx,
+                audit,
+                Audited {
+                    action: "email_event_setting.update",
+                    target_kind: "email_event_setting",
+                    target_id: row.event.clone(),
+                    org,
+                    team: None,
+                },
+            )
+            .await
+            .map_err(repo_db)?;
+            tx.commit().await.map_err(repo_db)
+        })
+    }
+
+    fn reset_email_events<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        org: Option<OrgId>,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(repo_db)?;
+            sqlx::query!(
+                "DELETE FROM email_event_settings WHERE org_id IS NOT DISTINCT FROM $1",
+                org.map(|org| to_uuid(org.ulid()))
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(repo_db)?;
+            write_audit(
+                &mut tx,
+                audit,
+                Audited {
+                    action: "email_event_setting.reset",
+                    target_kind: "email_event_setting",
+                    target_id: org.map_or_else(|| "platform".to_owned(), |o| o.to_string()),
+                    org,
+                    team: None,
                 },
             )
             .await

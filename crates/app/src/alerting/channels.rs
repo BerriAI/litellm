@@ -315,3 +315,30 @@ impl ChannelSender {
         }
     }
 }
+
+impl super::admin::ChannelTester for ChannelSender {
+    fn send_test<'a>(
+        &'a self,
+        row: &'a ChannelRow,
+        msg: &'a RenderedAlert,
+    ) -> BoxFuture<'a, Result<(), DeliveryError>> {
+        Box::pin(async move {
+            let driver = self
+                .channels
+                .iter()
+                .find(|driver| driver.kind() == row.kind)
+                .ok_or(DeliveryError::PermanentBatch {
+                    reason: "no_driver",
+                })?;
+            let resources = self.env.open(row).await?;
+            let cx = ChannelCx {
+                channel: row.id,
+                config: &row.config,
+                secrets: &resources.secrets,
+                egress: resources.egress.as_ref(),
+                now: self.clock.now(),
+            };
+            driver.send(&cx, msg).await
+        })
+    }
+}

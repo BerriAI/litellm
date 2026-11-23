@@ -563,3 +563,81 @@ pub trait AlertAdminRepo: Send + Sync {
         silence: &'a StoredSilence,
     ) -> BoxFuture<'a, Result<(), RepoError>>;
 }
+
+/// One delivery of an alert, with the state of its dedup key; no body and no recipient.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRow {
+    pub alert_type: String,
+    pub dedup_key: String,
+    pub channel: ChannelId,
+    pub template: Option<String>,
+    pub result: String,
+    pub attempted_at: Timestamp,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetectorSetting {
+    pub detector: String,
+    pub org: Option<OrgId>,
+    pub settings: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailEventRow {
+    pub event: String,
+    pub enabled: bool,
+    pub template: Option<String>,
+}
+
+/// The rest of the alert management writes and reads (design §8.22.6): channel updates, the
+/// delivery history, detector settings and the event mail settings. Every write stores its audit
+/// record in the same transaction.
+pub trait AlertAdminExtraRepo: Send + Sync {
+    fn update_channel<'a>(
+        &'a self,
+        audit: &'a crate::tenancy::AuditEntry,
+        row: &'a ChannelRow,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    /// Records that `row` was tested and how that ended; nothing else is stored.
+    fn audit_channel_test<'a>(
+        &'a self,
+        audit: &'a crate::tenancy::AuditEntry,
+        row: &'a ChannelRow,
+        result: &'a str,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    /// The newest deliveries first; with `owner` only those to channels of that organization.
+    fn history(
+        &self,
+        owner: Option<OrgId>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<HistoryRow>, RepoError>>;
+
+    fn detector_settings(&self) -> BoxFuture<'_, Result<Vec<DetectorSetting>, RepoError>>;
+
+    fn set_detector_setting<'a>(
+        &'a self,
+        audit: &'a crate::tenancy::AuditEntry,
+        setting: &'a DetectorSetting,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn email_events(
+        &self,
+        org: Option<OrgId>,
+    ) -> BoxFuture<'_, Result<Vec<EmailEventRow>, RepoError>>;
+
+    fn set_email_event<'a>(
+        &'a self,
+        audit: &'a crate::tenancy::AuditEntry,
+        org: Option<OrgId>,
+        row: &'a EmailEventRow,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn reset_email_events<'a>(
+        &'a self,
+        audit: &'a crate::tenancy::AuditEntry,
+        org: Option<OrgId>,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+}

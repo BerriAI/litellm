@@ -12,13 +12,14 @@ use http::header::{CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, HeaderValue};
 use jiff::Timestamp;
 use litellm_app::alerting::{
-    ChannelEnv, ChannelResources, ChannelSender, DELIVERED, EgressChannelEnv, RetryPolicy,
+    ChannelEnv, ChannelResources, ChannelSender, ChannelTester, DELIVERED, EgressChannelEnv,
+    RetryPolicy,
 };
 use litellm_app::integrations::{IntegrationSecrets, SecretOpenError};
 use litellm_domain::alerting::{AlertType, BudgetScope, Level};
 use litellm_domain::identity::webhook::verify_signature;
-use litellm_domain::ids::{ChannelId, OrgId};
-use litellm_domain::integrations::DeliveryError;
+use litellm_domain::ids::{ChannelId, CredentialId, OrgId};
+use litellm_domain::integrations::{DeliveryError, IntegrationScope};
 use litellm_infra_alerting::smtp::{SmtpConfig, SmtpSettings};
 use litellm_infra_alerting::{
     SlackChannel, SmtpChannel, SmtpSender, TeamsChannel, TlsMode, WebhookChannel,
@@ -820,6 +821,87 @@ async fn all_twenty_seven_types_deliver_with_no_license() {
             .collect();
         let expected: Vec<String> = designed.iter().map(|t| t.name().to_owned()).collect();
         assert_eq!(events, expected);
+        db.close().await;
+    })
+    .await;
+}
+
+struct ScopeSecrets(Mutex<Vec<IntegrationScope>>);
+
+impl IntegrationSecrets for ScopeSecrets {
+    fn authorize<'a>(
+        &'a self,
+        _rec: &'a IntegrationRecord,
+    ) -> BoxFuture<'a, Result<(), SecretOpenError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn open<'a>(
+        &'a self,
+        rec: &'a IntegrationRecord,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, SecretValue>, SecretOpenError>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(rec.scope);
+            Ok(BTreeMap::new())
+        })
+    }
+}
+
+fn test_message() -> RenderedAlert {
+    message(AlertType::OpsAlertChannelDown)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_channel_test_opens_the_channel_with_its_owner_scope_and_keeps_the_private_range_closed()
+{
+    bounded(async {
+        let db = Db::open("alert_channel_test_scope").await;
+        let clock: Arc<dyn Clock> = Arc::new(Now);
+        let secrets = Arc::new(ScopeSecrets(Mutex::new(Vec::new())));
+        let env = Arc::new(EgressChannelEnv::new(
+            factory(&["10.0.0.0/8"]),
+            secrets.clone(),
+        ));
+        let sender = ChannelSender::new(
+            db.repo.clone(),
+            vec![Arc::new(WebhookChannel)],
+            env,
+            Arc::new(PgOpsAlertWriter::new(&db.pools, clock.clone())),
+            clock,
+            RetryPolicy::default(),
+        );
+        let org = OrgId::new(Ulid::new());
+        let private = json!({ "endpoint": "https://10.0.0.5/hook" });
+        assert_eq!(
+            sender
+                .send_test(&row(ChannelKind::Webhook, Some(org), private), &test_message())
+                .await,
+            Err(DeliveryError::PermanentBatch {
+                reason: "destination_refused"
+            }),
+            "an organization's channel cannot reach the private range, test or not"
+        );
+
+        let mut owned = row(ChannelKind::Webhook, Some(org), json!({}));
+        owned.credential = Some(CredentialId::new(Ulid::new()));
+        assert!(sender.send_test(&owned, &test_message()).await.is_err());
+        let mut platform_row = row(ChannelKind::Webhook, None, json!({}));
+        platform_row.credential = Some(CredentialId::new(Ulid::new()));
+        assert!(sender.send_test(&platform_row, &test_message()).await.is_err());
+        let scopes = secrets
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            scopes,
+            [IntegrationScope::Org(org), IntegrationScope::Global],
+            "secrets are opened for the owner of the channel, never the platform's for an organization"
+        );
         db.close().await;
     })
     .await;

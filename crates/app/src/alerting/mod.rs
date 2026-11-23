@@ -13,7 +13,8 @@ mod router;
 mod sidecar;
 
 pub use admin::{
-    AlertAdmin, AlertAdminError, InvalidReason as AlertInvalidReason, NewChannel, NewSilence,
+    AlertAdmin, AlertAdminError, AlertAdminParts, ChannelPatch, ChannelTester,
+    InvalidReason as AlertInvalidReason, NewChannel, NewSilence, TestResult,
 };
 pub use capture::{CAPTURE_AT, CAPTURE_JOB, ProviderBill, SpendCaptureCheck};
 pub use channels::{
