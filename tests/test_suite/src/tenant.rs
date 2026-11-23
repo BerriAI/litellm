@@ -5,7 +5,9 @@
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::cache::CachePolicy;
-use litellm_domain::ids::{DeploymentId, GuardrailId, ModelGroupId, OrgId, RouterProfileId};
+use litellm_domain::ids::{
+    DeploymentId, GuardrailId, ModelGroupId, OrgId, PolicyId, RouterProfileId,
+};
 use litellm_domain::keys::parse_key;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
 use litellm_infra_postgres::ids::to_uuid;
@@ -475,6 +477,169 @@ impl GuardrailFixture {
             "UPDATE guardrail_configs SET status = $2 WHERE id = $1",
             to_uuid(guardrail.ulid()),
             status
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+}
+
+/// The columns of a policy version a test sets; the rest keep the table defaults.
+#[derive(Debug, Clone)]
+pub struct PolicySpec {
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub version_no: i32,
+    pub status: String,
+    pub inherit: Option<String>,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub condition: Option<serde_json::Value>,
+    pub pipeline: Option<serde_json::Value>,
+}
+
+impl PolicySpec {
+    /// The production version of the policy `name` that adds `add`.
+    pub fn production(name: &str, owner_org: Option<OrgId>, add: &[&str]) -> PolicySpec {
+        PolicySpec {
+            owner_org,
+            name: name.to_owned(),
+            version_no: 1,
+            status: "production".to_owned(),
+            inherit: None,
+            add: add.iter().map(|g| (*g).to_owned()).collect(),
+            remove: Vec::new(),
+            condition: None,
+            pipeline: None,
+        }
+    }
+}
+
+/// The columns of a policy attachment a test sets.
+#[derive(Debug, Clone)]
+pub struct AttachmentSpec {
+    pub owner_org: Option<OrgId>,
+    pub policy: String,
+    pub global: bool,
+    pub teams: Vec<String>,
+    pub keys: Vec<String>,
+    pub models: Vec<String>,
+    pub tags: Vec<String>,
+    pub priority: Option<i32>,
+    pub is_default: bool,
+    pub scope_orgs: Vec<OrgId>,
+}
+
+impl AttachmentSpec {
+    /// An attachment of `policy` that names nothing: it matches every request it can see.
+    pub fn new(policy: &str, owner_org: Option<OrgId>) -> AttachmentSpec {
+        AttachmentSpec {
+            owner_org,
+            policy: policy.to_owned(),
+            global: false,
+            teams: Vec::new(),
+            keys: Vec::new(),
+            models: Vec::new(),
+            tags: Vec::new(),
+            priority: None,
+            is_default: false,
+            scope_orgs: Vec::new(),
+        }
+    }
+}
+
+/// Inserts policy versions and attachments, and the policies attached to entities, for tests.
+#[derive(Debug)]
+pub struct PolicyFixture;
+
+impl PolicyFixture {
+    pub async fn policy(pool: &PgPool, spec: &PolicySpec) -> Result<PolicyId, SupportError> {
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO policies (id, owner_org, name, version_no, status, inherit_policy_name, \
+             guardrails_add, guardrails_remove, condition, pipeline) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            to_uuid(id),
+            spec.owner_org.map(|o| to_uuid(o.ulid())),
+            spec.name,
+            spec.version_no,
+            spec.status,
+            spec.inherit,
+            &spec.add,
+            &spec.remove,
+            spec.condition,
+            spec.pipeline
+        )
+        .execute(pool)
+        .await?;
+        Ok(PolicyId::new(id))
+    }
+
+    pub async fn attach(pool: &PgPool, spec: &AttachmentSpec) -> Result<(), SupportError> {
+        let scope_orgs: Vec<_> = spec.scope_orgs.iter().map(|o| to_uuid(o.ulid())).collect();
+        sqlx::query!(
+            "INSERT INTO policy_attachments (id, owner_org, policy_name, is_global, team_patterns, \
+             key_patterns, model_patterns, tags, priority, is_default, scope_orgs) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            to_uuid(Ulid::new()),
+            spec.owner_org.map(|o| to_uuid(o.ulid())),
+            spec.policy,
+            spec.global,
+            &spec.teams,
+            &spec.keys,
+            &spec.models,
+            &spec.tags,
+            spec.priority,
+            spec.is_default,
+            &scope_orgs
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_team(pool: &PgPool, team: Ulid, names: &[String]) -> Result<(), SupportError> {
+        sqlx::query!(
+            "UPDATE teams SET policies = $2 WHERE id = $1",
+            to_uuid(team),
+            names
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_project(
+        pool: &PgPool,
+        project: Ulid,
+        names: &[String],
+    ) -> Result<(), SupportError> {
+        sqlx::query!(
+            "UPDATE projects SET policies = $2 WHERE id = $1",
+            to_uuid(project),
+            names
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_key(pool: &PgPool, key: Ulid, names: &[String]) -> Result<(), SupportError> {
+        sqlx::query!(
+            "UPDATE api_keys SET policies = $2 WHERE id = $1",
+            to_uuid(key),
+            names
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_user(pool: &PgPool, user: Ulid, names: &[String]) -> Result<(), SupportError> {
+        sqlx::query!(
+            "UPDATE users SET policies = $2 WHERE id = $1",
+            to_uuid(user),
+            names
         )
         .execute(pool)
         .await?;

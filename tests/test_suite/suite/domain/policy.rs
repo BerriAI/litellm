@@ -804,3 +804,117 @@ fn a_pipeline_is_checked_when_written_and_forwards_data_by_mode() {
     );
     assert!("explode".parse::<Action>().is_err());
 }
+
+#[test]
+fn stored_condition_reads_one_model_or_a_list_and_refuses_unknown_keys() {
+    use litellm_domain::platform::policy::wire::parse_condition;
+    use serde_json::json;
+
+    assert_eq!(
+        parse_condition(&json!({ "model": "gpt-4o" })).unwrap(),
+        Condition {
+            model: Some(strings(&["gpt-4o"])),
+            cel: None
+        }
+    );
+    assert_eq!(
+        parse_condition(&json!({ "model": ["a", "b.*"], "cel": "model == 'a'" })).unwrap(),
+        Condition {
+            model: Some(strings(&["a", "b.*"])),
+            cel: Some("model == 'a'".to_owned())
+        }
+    );
+    for bad in [
+        json!({ "models": ["a"] }),
+        json!({ "model": 7 }),
+        json!({ "cel": ["x"] }),
+        json!("gpt-4o"),
+    ] {
+        assert!(parse_condition(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn stored_pipeline_takes_the_documented_step_defaults_and_refuses_unknown_names() {
+    use litellm_domain::platform::policy::wire::parse_pipeline;
+    use serde_json::json;
+
+    let parsed = parse_pipeline(&json!({
+        "mode": "post_call",
+        "steps": [
+            { "guardrail": "pii" },
+            {
+                "guardrail": "tone",
+                "on_pass": "next",
+                "on_fail": "modify_response",
+                "on_error": "allow",
+                "pass_data": true,
+                "modify_response_message": "blocked"
+            }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(parsed.mode, PipelineMode::PostCall);
+    assert_eq!(
+        parsed.steps,
+        vec![
+            Step {
+                guardrail: "pii".to_owned(),
+                on_pass: Action::Allow,
+                on_fail: Action::Block,
+                on_error: None,
+                pass_data: false,
+                modify_response_message: None,
+            },
+            Step {
+                guardrail: "tone".to_owned(),
+                on_pass: Action::Next,
+                on_fail: Action::ModifyResponse,
+                on_error: Some(Action::Allow),
+                pass_data: true,
+                modify_response_message: Some("blocked".to_owned()),
+            }
+        ]
+    );
+    for bad in [
+        json!({ "mode": "sideways", "steps": [] }),
+        json!({ "mode": "pre_call" }),
+        json!({ "mode": "pre_call", "steps": [{ "guardrail": "g", "on_pass": "explode" }] }),
+        json!({ "mode": "pre_call", "steps": [{ "guardrail": "g", "extra": 1 }] }),
+    ] {
+        assert!(parse_pipeline(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_request_entry_is_a_version_only_as_policy_prefix_plus_a_uuid() {
+    use litellm_domain::platform::policy::wire::{
+        RequestedPolicy, parse_requested, valid_policy_name,
+    };
+
+    let uuid = "0192f3a4-7b1c-7d2e-8f3a-4b5c6d7e8f90";
+    let RequestedPolicy::Version(id) = parse_requested(&format!("policy_{uuid}")) else {
+        panic!("a prefixed uuid names a version");
+    };
+    let bytes = id.ulid().to_bytes();
+    assert_eq!(
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        uuid.replace('-', "")
+    );
+    for name in [
+        "baseline",
+        "policy_",
+        "policy_not-a-uuid",
+        "Policy_0192f3a4-7b1c-7d2e-8f3a-4b5c6d7e8f90",
+    ] {
+        assert_eq!(
+            parse_requested(name),
+            RequestedPolicy::Named(name.to_owned()),
+            "{name}"
+        );
+    }
+    assert!(valid_policy_name("hipaa-baseline"));
+    for bad in ["", "has space", "tab\tname", "naïve", &"x".repeat(129)] {
+        assert!(!valid_policy_name(bad), "{bad}");
+    }
+}

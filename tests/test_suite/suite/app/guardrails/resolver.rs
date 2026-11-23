@@ -19,7 +19,7 @@ use litellm_domain::integrations::consent::DataCategory;
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{GatedConfig, WriteClass};
 use litellm_ports::clock::RandomDraw;
-use litellm_ports::guardrail::{PolicyAttachment, PolicySource, ResolveCtx};
+use litellm_ports::guardrail::{PolicyAttachment, PolicyFailure, PolicySource, ResolveCtx};
 use litellm_test_suite::tenant::{GuardrailFixture, InstanceSpec};
 use serde_json::{Map, Value, json};
 
@@ -629,12 +629,15 @@ struct FixedPolicies {
 }
 
 impl PolicySource for FixedPolicies {
-    fn attachments<'a>(&'a self, ctx: &'a ResolveCtx) -> BoxFuture<'a, Vec<PolicyAttachment>> {
+    fn attachments<'a>(
+        &'a self,
+        ctx: &'a ResolveCtx,
+    ) -> BoxFuture<'a, Result<Vec<PolicyAttachment>, PolicyFailure>> {
         self.seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(ctx.clone());
-        Box::pin(std::future::ready(self.attachments.clone()))
+        Box::pin(std::future::ready(Ok(self.attachments.clone())))
     }
 }
 
@@ -668,6 +671,7 @@ async fn policy_source_returns_empty_in_p8_and_p9_can_plug_in() {
         let source = Arc::new(FixedPolicies {
             attachments: vec![PolicyAttachment {
                 policy: "baseline".to_owned(),
+                via: "scope:default".to_owned(),
                 mounts: vec![policy_mount(policy, -5), policy_mount(foreign, -9)],
             }],
             seen: Mutex::new(Vec::new()),
