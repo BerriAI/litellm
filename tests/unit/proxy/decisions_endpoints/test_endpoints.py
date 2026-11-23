@@ -2927,7 +2927,6 @@ def test_extra_body_adds_fields_but_never_replaces_the_named_ones(
         "model": "other-model",
         "input": "other input",
         "questions": [{**_PREDICATE, "name": "other"}],
-        "stream": True,
         "safety_identifier": "other-end-user",
         "prompt_cache_key": "other-cache",
         "service_tier": "flex",
@@ -3021,22 +3020,27 @@ def test_a_null_field_is_left_out(
     assert json.loads(upstream.calls[0].request.content) == {**_native_request(), "model": "gpt-6-luna"}
 
 
-@pytest.mark.parametrize("tools", ([], _LOOKUP_TOOLS), ids=("empty", "listed"))
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (("stream", False), ("stream", True), ("tools", []), ("tools", _LOOKUP_TOOLS)),
+    ids=("stream_false", "stream_true", "empty_tools", "tools"),
+)
 @pytest.mark.parametrize("deployment_drops_params", (False, True), ids=("strict", "drop_params"))
-def test_tools_in_a_callers_extra_body_are_refused_unless_the_deployment_drops_params(
+def test_stream_or_tools_in_a_callers_extra_body_are_refused_unless_the_deployment_drops_params(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
-    tools: list[Mapping[str, str]],
+    field: str,
+    value: object,
     deployment_drops_params: bool,
 ) -> None:
     upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock, drop_params=deployment_drops_params)
 
-    response: Final = client.post("/v1/decisions", json=_native_request(extra_body={"tools": tools}))
+    response: Final = client.post("/v1/decisions", json=_native_request(extra_body={field: value}))
 
     if not deployment_drops_params:
         assert response.status_code == 400, response.text
-        assert "['tools']" in response.json()["error"]["message"]
+        assert f"['{field}']" in response.json()["error"]["message"]
         assert not upstream.called
         return
     assert response.status_code == 200, response.text
@@ -3049,6 +3053,7 @@ _INJECTED_STREAM_AND_TOOLS: Final[Mapping[str, Mapping[str, object]]] = {
     "empty_tools": {"tools": []},
     "tools": {"tools": _LOOKUP_TOOLS},
     "extra_body_stream": {"extra_body": {"stream": False}},
+    "extra_body_streaming": {"extra_body": {"stream": True}},
     "extra_body_empty_tools": {"extra_body": {"tools": []}},
     "extra_body_tools": {"extra_body": {"tools": _LOOKUP_TOOLS}},
 }

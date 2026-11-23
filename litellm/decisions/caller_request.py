@@ -52,8 +52,8 @@ _LITELLM_ONLY_FIELDS: Final = frozenset(
         "user_config",
     )
 )
-_FIELDS_EXTRA_BODY_CANNOT_SET: Final = frozenset(("model", "input", "questions", "stream", "extra_query"))
-_FIELDS_ONLY_A_CALLERS_EXTRA_BODY_CAN_SET: Final = frozenset(("tools",))
+_FIELDS_EXTRA_BODY_CANNOT_SET: Final = frozenset(("model", "input", "questions", "extra_query"))
+_FIELDS_ONLY_A_CALLERS_EXTRA_BODY_CAN_SET: Final = frozenset(("stream", "tools"))
 _TEXT_PART_FIELDS: Final = frozenset(("type", "text"))
 
 _RECORDED_NAMES_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])

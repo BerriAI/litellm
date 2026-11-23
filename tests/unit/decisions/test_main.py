@@ -3884,7 +3884,6 @@ async def test_an_input_item_outside_the_schema_is_refused_before_openai(
         ("model", "other-model"),
         ("input", "other input"),
         ("questions", [{"type": "predicate", "instructions": "Another question?"}]),
-        ("stream", True),
     ),
 )
 def test_extra_body_never_replaces_a_protected_field(
@@ -7248,6 +7247,7 @@ def _native_caller(through_router: bool, **router_options: object) -> tuple[obje
 @pytest.mark.usefixtures("openai_default_base")
 @pytest.mark.parametrize("through_router", (False, True), ids=("sdk", "router"))
 @pytest.mark.parametrize("method", ("decisions", "adecisions"))
+@pytest.mark.parametrize("in_extra_body", (False, True), ids=("top_level", "extra_body"))
 @pytest.mark.parametrize(
     ("field", "value"),
     (("stream", True), ("stream", False), ("tools", [dict(_LOOKUP_TOOLS[0])]), ("tools", [])),
@@ -7256,6 +7256,7 @@ def _native_caller(through_router: bool, **router_options: object) -> tuple[obje
 async def test_openai_refuses_any_stream_or_tools_value_unless_the_call_drops_params(
     through_router: bool,
     method: str,
+    in_extra_body: bool,
     field: str,
     value: object,
     respx_mock: respx.MockRouter,
@@ -7264,7 +7265,8 @@ async def test_openai_refuses_any_stream_or_tools_value_unless_the_call_drops_pa
     monkeypatch.setattr(litellm, "drop_params", False)
     route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
     target, connection = _native_caller(through_router)
-    request: Final = {**connection, "input": "review", "questions": _PREDICATE_QUESTIONS, field: value}
+    sent: Final = {"extra_body": {field: value}} if in_extra_body else {field: value}
+    request: Final = {**connection, "input": "review", "questions": _PREDICATE_QUESTIONS, **sent}
 
     with pytest.raises(litellm.UnsupportedParamsError, match=rf"\['{field}'\].*drop_params") as caught:
         await _decide(target, method, **request)
@@ -7331,8 +7333,9 @@ async def test_router_default_params_never_reach_an_openai_body(method: str, res
         {"stream": False, "tools": []},
         {"stream": True, "tools": [dict(_LOOKUP_TOOLS[0])]},
         {"extra_body": {"stream": False, "tools": [dict(_LOOKUP_TOOLS[0])]}},
+        {"extra_body": {"stream": True, "tools": []}},
     ),
-    ids=("empty", "filled", "extra_body"),
+    ids=("empty", "filled", "extra_body", "extra_body_streaming"),
 )
 async def test_router_default_stream_or_tools_is_neither_refused_nor_sent(
     method: str, defaults: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
