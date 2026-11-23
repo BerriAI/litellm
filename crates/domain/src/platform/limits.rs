@@ -30,3 +30,10 @@ pub const SKILL_RATIO_FLOOR_BYTES: u64 = 1024 * 1024;
 
 /// Prompt names one key or team may be bound to (§8.23.1); the design gives no number.
 pub const MAX_BOUND_PROMPTS: usize = 1_000;
+
+/// Policy names one key, project, team or user may be attached to (§8.23.2); the design gives no
+/// number.
+pub const MAX_BOUND_POLICIES: usize = 1_000;
+
+/// Entries of the `policies` a request body may name; the design gives no number.
+pub const MAX_REQUEST_POLICIES: usize = 32;

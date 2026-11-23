@@ -40,6 +40,10 @@ pub struct KeyRecord {
     pub allowed_models: Vec<String>,
     /// Prompt names the key may reference; empty = none (fail closed).
     pub allowed_prompts: Vec<String>,
+    /// Policy names attached directly to the key (§8.23.2).
+    pub policies: Vec<String>,
+    /// The key's alias, which a policy attachment may match (§8.23.2).
+    pub name: Option<String>,
     /// Tag names a request through this key may carry (design §6.1 tag trust).
     pub allowed_tags: Vec<String>,
     /// Tags attached to every request through this key.
@@ -84,6 +88,8 @@ pub enum OwnerRecord {
         platform_role: Option<Role>,
         /// Every membership of the user in the key's organization.
         memberships: Vec<MembershipRecord>,
+        /// Policy names attached directly to the user (§8.23.2).
+        policies: Vec<String>,
     },
     ServiceAccount {
         id: ServiceAccountId,
@@ -111,6 +117,8 @@ pub struct ExternalUser {
     pub email: String,
     pub active: bool,
     pub platform_role: Option<Role>,
+    /// Policy names attached directly to the user (§8.23.2).
+    pub policies: Vec<String>,
     pub memberships: Vec<(OrgId, MembershipRecord)>,
 }
 

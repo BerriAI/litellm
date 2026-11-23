@@ -66,6 +66,7 @@ use crate::auth::{Credentials, Principal, RequestContext};
 use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
 use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport};
 use crate::error::AppError;
+use crate::guardrails::resolver::AppliedPolicy;
 use crate::identity::api_auth::ApiAuthentication;
 
 pub use attached::{
@@ -481,6 +482,8 @@ pub struct ResponseHeaders {
     pub deployment: Option<DeploymentId>,
     pub fallback: bool,
     pub dropped_params: Vec<String>,
+    /// The policies that applied to the request, in application order.
+    pub policies: Vec<AppliedPolicy>,
     /// The spend of the call; absent for a stream, whose cost is only known at its end.
     pub response_cost: Option<Money>,
     pub ratelimit: RateLimitHeaders,

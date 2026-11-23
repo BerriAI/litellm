@@ -14,7 +14,7 @@ use litellm_domain::guardrails::failure::OnFail;
 use litellm_domain::guardrails::mounts::InstanceStatus;
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, DeploymentId, GrantId, GuardrailId, InstanceId, McpServerId,
-    McpToolsetId, ModelGroupId, OrgId, ProjectId, RouterProfileId, TagId, TeamId, UserId,
+    McpToolsetId, ModelGroupId, OrgId, PolicyId, ProjectId, RouterProfileId, TagId, TeamId, UserId,
 };
 use litellm_domain::integrations::consent::DataCategory;
 use litellm_domain::integrations::policy::LoggingPolicy;
@@ -24,6 +24,9 @@ use litellm_domain::mcp::permission::{McpPermissionSet, ToolsetDef};
 use litellm_domain::mcp::price::ToolPrice;
 use litellm_domain::mcp::server::McpServerDef;
 use litellm_domain::mcp::variable::McpVariable;
+use litellm_domain::platform::policy::condition::Condition;
+use litellm_domain::platform::policy::pipeline::Pipeline;
+use litellm_domain::platform::policy::state::PolicyStatus;
 use litellm_domain::responses::StorePolicy;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
 use litellm_domain::smart_routing::profile::{RouterKind, RouterProfileConfig};
@@ -165,6 +168,8 @@ pub struct TeamRow {
     pub allowed_models: Vec<String>,
     /// Prompt names the team may reference; empty = none (fail closed).
     pub allowed_prompts: Vec<String>,
+    /// Policy names attached directly to the team (§8.23.2).
+    pub policies: Vec<String>,
     /// Requested model name to model group name (§6.3 resolution step 1).
     pub model_aliases: BTreeMap<String, String>,
     pub blocked: bool,
@@ -291,6 +296,8 @@ pub struct ProjectRow {
     pub allowed_models: Vec<String>,
     /// Prompt names the project may reference; empty = none (fail closed).
     pub allowed_prompts: Vec<String>,
+    /// Policy names attached directly to the project (§8.23.2).
+    pub policies: Vec<String>,
     pub priority_class: Option<String>,
     pub version: u64,
 }
@@ -443,6 +450,47 @@ pub struct GuardrailConfigs {
     pub consents: Vec<GuardrailConsentRow>,
 }
 
+/// A stored policy version (§8.23.2) with its condition and pipeline decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyRow {
+    pub id: PolicyId,
+    /// `None`: a gateway-wide policy.
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub version_no: u32,
+    pub status: PolicyStatus,
+    pub inherit: Option<String>,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub condition: Option<Condition>,
+    pub pipeline: Option<Pipeline>,
+    pub version: u64,
+}
+
+/// Where a policy applies (`policy_attachments`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyAttachmentRow {
+    /// `None`: a gateway-wide attachment, limited to `scope_orgs` when that is not empty.
+    pub owner_org: Option<OrgId>,
+    pub policy: String,
+    pub global: bool,
+    pub teams: Vec<String>,
+    pub keys: Vec<String>,
+    pub models: Vec<String>,
+    pub tags: Vec<String>,
+    pub priority: Option<i32>,
+    pub is_default: bool,
+    pub scope_orgs: Vec<OrgId>,
+}
+
+/// The policy rows of one configuration scope: the production version of each policy and the
+/// attachments, which the request path reads without a database round trip.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolicyConfigs {
+    pub production: Vec<PolicyRow>,
+    pub attachments: Vec<PolicyAttachmentRow>,
+}
+
 /// Gateway-wide configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlobalConfig {
@@ -458,6 +506,7 @@ pub struct GlobalConfig {
     pub price_overrides: Option<serde_json::Value>,
     pub mcp: McpConfig,
     pub guardrails: GuardrailConfigs,
+    pub policies: PolicyConfigs,
     pub router_profiles: Vec<RouterProfileRow>,
 }
 
@@ -476,6 +525,7 @@ pub struct OrgConfig {
     pub grants: Vec<GrantRow>,
     pub mcp: McpConfig,
     pub guardrails: GuardrailConfigs,
+    pub policies: PolicyConfigs,
     pub router_profiles: Vec<RouterProfileRow>,
 }
 

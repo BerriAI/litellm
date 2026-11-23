@@ -471,7 +471,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .ok_or_else(|| invalid("the request body must be a JSON object"))?;
         let litellm = object.remove("litellm");
         let guardrails = RequestGuardrails::take_from(object)
-            .map_err(|_| invalid("the guardrails field of the request is malformed"))?;
+            .map_err(|_| invalid("the guardrails or policies field of the request is malformed"))?;
         let mut controls = parse_controls(&inbound.headers, litellm.as_ref())
             .map_err(|error| self.control_refused(error))?;
         controls.guardrails = guardrails;
@@ -1511,6 +1511,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             deployment,
             fallback,
             dropped_params: f.dropped.clone(),
+            policies: f.guardrails.policies.clone(),
             response_cost: Some(Money::ZERO),
             ratelimit: ticket.headers().clone(),
         }

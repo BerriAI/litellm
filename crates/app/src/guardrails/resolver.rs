@@ -19,7 +19,7 @@ use litellm_domain::integrations::consent::{DataCategory, declared_categories};
 use litellm_domain::license::feature::FeatureId;
 use litellm_ports::clock::RandomDraw;
 use litellm_ports::config::{GuardrailConfigRow, GuardrailConfigs, MountScope};
-use litellm_ports::guardrail::{PolicyAttachment, PolicySource, ResolveCtx};
+use litellm_ports::guardrail::{PolicyAttachment, PolicyFailure, PolicySource, ResolveCtx};
 use serde_json::{Map, Value};
 
 use crate::config::{Snapshot, SnapshotHandle};
@@ -51,6 +51,8 @@ pub enum GuardrailBindError {
     InvalidInstance { guardrail: GuardrailId },
     #[error(transparent)]
     ProtocolUnsupported(#[from] GuardrailProtocolUnsupported),
+    #[error(transparent)]
+    Policy(PolicyFailure),
 }
 
 impl GuardrailBindError {
@@ -64,6 +66,11 @@ impl GuardrailBindError {
             GuardrailBindError::UnknownDriver { .. }
             | GuardrailBindError::InvalidInstance { .. } => 503,
             GuardrailBindError::ProtocolUnsupported(_) => GuardrailProtocolUnsupported::STATUS,
+            GuardrailBindError::Policy(failure) => match failure {
+                PolicyFailure::Unresolvable => 503,
+                PolicyFailure::UnknownPolicy => 400,
+                PolicyFailure::TestForbidden | PolicyFailure::LicenseRequired { .. } => 403,
+            },
         }
     }
 
@@ -77,6 +84,12 @@ impl GuardrailBindError {
             GuardrailBindError::UnknownDriver { .. }
             | GuardrailBindError::InvalidInstance { .. } => "guardrail_unavailable",
             GuardrailBindError::ProtocolUnsupported(_) => GuardrailProtocolUnsupported::CODE,
+            GuardrailBindError::Policy(failure) => match failure {
+                PolicyFailure::Unresolvable => "policy_unresolvable",
+                PolicyFailure::UnknownPolicy => "unknown_policy",
+                PolicyFailure::TestForbidden => "policy_test_forbidden",
+                PolicyFailure::LicenseRequired { .. } => "license_required",
+            },
         }
     }
 }
@@ -109,6 +122,14 @@ pub struct Disclosure {
     pub headers: bool,
 }
 
+/// A policy that applies to a request and why, for `x-litellm-applied-policies` and
+/// `x-litellm-policy-sources`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedPolicy {
+    pub name: String,
+    pub via: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedGuardrails {
     pub set: FrozenGuardrailSet,
@@ -116,6 +137,8 @@ pub struct ResolvedGuardrails {
     pub disclosure: BTreeMap<GuardrailId, Disclosure>,
     /// Request-supplied parameter overrides the license and the driver allow, by instance.
     pub overrides: BTreeMap<GuardrailId, Map<String, Value>>,
+    /// The policies that apply to the request, in application order.
+    pub policies: Vec<AppliedPolicy>,
 }
 
 impl ResolvedGuardrails {
@@ -125,7 +148,31 @@ impl ResolvedGuardrails {
             instances: BTreeMap::new(),
             disclosure: BTreeMap::new(),
             overrides: BTreeMap::new(),
+            policies: Vec::new(),
         }
+    }
+}
+
+/// The values of `x-litellm-applied-policies` and `x-litellm-policy-sources`; none when no policy
+/// applied.
+pub fn policy_header_values(policies: &[AppliedPolicy]) -> Option<(String, String)> {
+    if policies.is_empty() {
+        return None;
+    }
+    let applied: Vec<&str> = policies.iter().map(|policy| policy.name.as_str()).collect();
+    let sources: Vec<String> = policies
+        .iter()
+        .map(|policy| format!("{}={}", policy.name, policy.via))
+        .collect();
+    Some((applied.join(","), sources.join("; ")))
+}
+
+fn bind_failure(failure: PolicyFailure) -> GuardrailBindError {
+    match failure {
+        PolicyFailure::LicenseRequired { feature } => {
+            GuardrailBindError::LicenseRequired { feature }
+        }
+        other => GuardrailBindError::Policy(other),
     }
 }
 
@@ -134,8 +181,11 @@ impl ResolvedGuardrails {
 pub struct NoPolicySource;
 
 impl PolicySource for NoPolicySource {
-    fn attachments<'a>(&'a self, _ctx: &'a ResolveCtx) -> BoxFuture<'a, Vec<PolicyAttachment>> {
-        Box::pin(std::future::ready(Vec::new()))
+    fn attachments<'a>(
+        &'a self,
+        _ctx: &'a ResolveCtx,
+    ) -> BoxFuture<'a, Result<Vec<PolicyAttachment>, PolicyFailure>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
     }
 }
 
@@ -174,7 +224,7 @@ impl DriverFacts for ManifestDrivers {
     }
 }
 
-fn candidate(row: &GuardrailConfigRow, source: MountSource) -> MountCandidate {
+pub(crate) fn candidate(row: &GuardrailConfigRow, source: MountSource) -> MountCandidate {
     MountCandidate {
         guardrail: row.id,
         source,
@@ -433,7 +483,17 @@ impl GuardrailResolver {
         let (mounted, licensed_scopes) = library.mount_candidates(req)?;
         candidates.extend(mounted);
         self.require_scoped_license(&licensed_scopes)?;
-        for attachment in self.policies.attachments(req.ctx).await {
+        let mut policies = Vec::new();
+        let attachments = self
+            .policies
+            .attachments(req.ctx)
+            .await
+            .map_err(bind_failure)?;
+        for attachment in attachments {
+            policies.push(AppliedPolicy {
+                name: attachment.policy,
+                via: attachment.via,
+            });
             for mount in attachment.mounts {
                 if library.admitted(mount.guardrail)?.is_some() {
                     candidates.push(mount);
@@ -456,6 +516,7 @@ impl GuardrailResolver {
             instances,
             disclosure,
             overrides,
+            policies,
         })
     }
 }

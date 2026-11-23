@@ -37,6 +37,7 @@ pub mod oauth;
 pub mod org_dek;
 pub mod partitions;
 pub mod platform_stats;
+pub mod policies;
 pub mod passthrough;
 pub mod pools;
 pub mod pricing;
