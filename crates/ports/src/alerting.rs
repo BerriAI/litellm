@@ -502,3 +502,64 @@ pub trait AlertFilter: Send + Sync {
 
     fn passes(&self, source: &str, alert: &litellm_domain::alerting::Alert) -> bool;
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredRoute {
+    pub id: ulid::Ulid,
+    pub route: AlertRoute,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredSilence {
+    pub id: ulid::Ulid,
+    pub silence: Silence,
+    pub created_by: String,
+    pub reason: Option<String>,
+}
+
+/// The management writes of channels, routes and silences (design §8.22.6). Each write stores
+/// its audit record in the same transaction.
+pub trait AlertAdminRepo: Send + Sync {
+    fn create_channel<'a>(
+        &'a self,
+        audit: &'a crate::tenancy::AuditEntry,
+        row: &'a ChannelRow,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn channels(&self) -> BoxFuture<'_, Result<Vec<ChannelRow>, RepoError>>;
+
+    /// Removes the channel and, with it, the routes that point at it.
+    fn delete_channel<'a>(
+        &'a self,
+        audit: &'a crate::tenancy::AuditEntry,
+        row: &'a ChannelRow,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn create_route<'a>(
+        &'a self,
+        audit: &'a crate::tenancy::AuditEntry,
+        route: &'a StoredRoute,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn stored_routes(&self) -> BoxFuture<'_, Result<Vec<StoredRoute>, RepoError>>;
+
+    fn delete_route<'a>(
+        &'a self,
+        audit: &'a crate::tenancy::AuditEntry,
+        route: &'a StoredRoute,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn create_silence<'a>(
+        &'a self,
+        audit: &'a crate::tenancy::AuditEntry,
+        silence: &'a StoredSilence,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn stored_silences(&self) -> BoxFuture<'_, Result<Vec<StoredSilence>, RepoError>>;
+
+    fn delete_silence<'a>(
+        &'a self,
+        audit: &'a crate::tenancy::AuditEntry,
+        silence: &'a StoredSilence,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+}

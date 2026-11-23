@@ -249,7 +249,7 @@ impl World {
         self.pools.close().await.unwrap();
     }
 
-    fn org(&self) -> OrgId {
+    pub(crate) fn org(&self) -> OrgId {
         OrgId::new(self.ids.org)
     }
 

@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM event_outbox\n                WHERE kind = 'admin_audit' AND metadata->>'action' LIKE 'alert_%'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "31972a0b0506534e89f669245f35d87faff0a866fdfbe8fcafc8cf66f53d77b6"
+}

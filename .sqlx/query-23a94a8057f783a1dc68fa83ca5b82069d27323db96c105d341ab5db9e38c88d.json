@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT action FROM audit_log WHERE action LIKE 'alert_%' ORDER BY action, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "action",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "23a94a8057f783a1dc68fa83ca5b82069d27323db96c105d341ab5db9e38c88d"
+}
