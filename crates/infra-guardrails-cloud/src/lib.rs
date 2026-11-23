@@ -6,4 +6,8 @@
 //! secrets, never the host's identity, and a vendor that cannot be reached or does not answer
 //! in the documented shape is a failure, never an allow.
 
+pub mod azure;
+pub mod azure_prompt_shield;
+pub mod azure_text;
 pub mod bedrock;
+mod common;

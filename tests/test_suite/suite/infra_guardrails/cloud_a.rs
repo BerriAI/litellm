@@ -54,7 +54,7 @@ fn bedrock_config(vendor: &FakeGuardrailVendor) -> Value {
     })
 }
 
-fn guardrail(config: Value, secrets: &[(&str, &str)]) -> ResolvedGuardrail {
+pub(super) fn guardrail(config: Value, secrets: &[(&str, &str)]) -> ResolvedGuardrail {
     ResolvedGuardrail {
         id: GuardrailId::new(Ulid::from_parts(1, 1)),
         driver: "bedrock".to_owned(),
@@ -70,7 +70,7 @@ fn static_keys() -> Vec<(&'static str, &'static str)> {
     vec![("access_key_id", ACCESS), ("secret_access_key", SECRET)]
 }
 
-async fn run(
+pub(super) async fn run(
     driver: &dyn GuardrailDriver,
     cfg: &ResolvedGuardrail,
     egress: &dyn Egress,
@@ -90,7 +90,7 @@ async fn run(
     .await
 }
 
-async fn run_metered(
+pub(super) async fn run_metered(
     driver: &dyn GuardrailDriver,
     cfg: &ResolvedGuardrail,
     egress: &dyn Egress,
@@ -131,7 +131,7 @@ async fn run_metered(
     driver.check(&cx).await
 }
 
-fn loopback(vendor: &FakeGuardrailVendor) -> Arc<dyn Egress> {
+pub(super) fn loopback(vendor: &FakeGuardrailVendor) -> Arc<dyn Egress> {
     LoopbackEgressProvider::new()
         .egress_for(&IntegrationScope::Global, &vendor.base().unwrap(), None)
         .unwrap()
@@ -630,4 +630,42 @@ async fn an_anonymized_long_text_is_rebuilt_from_its_chunks_and_a_block_stops_th
         1,
         "after a block the other chunks are not sent"
     );
+}
+
+#[tokio::test]
+async fn a_request_that_needs_more_calls_than_the_bound_makes_none() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    vendor.always(Behavior::Json(json!({ "action": "NONE" })));
+    let mut config = bedrock_config(&vendor);
+    config["max_chunk_chars"] = json!(100);
+    config["max_calls_per_request"] = json!(2);
+    let cfg = guardrail(config, &static_keys());
+    let check = |text: String| {
+        let cfg = &cfg;
+        let vendor = &vendor;
+        async move {
+            run(
+                &BedrockDriver::new(),
+                cfg,
+                loopback(vendor).as_ref(),
+                Direction::Request,
+                Mode::PreCall,
+                &[text.as_str()],
+            )
+            .await
+        }
+    };
+    assert!(matches!(check("x".repeat(200)).await, Ok(Verdict::Allow)));
+    assert_eq!(vendor.requests().len(), 2);
+    assert!(matches!(
+        check("x".repeat(201)).await,
+        Err(DriverFailure::Error)
+    ));
+    assert_eq!(vendor.requests().len(), 2);
+    for bad in [json!(0), json!(1001)] {
+        let mut config = bedrock_config(&vendor);
+        config["max_calls_per_request"] = bad;
+        let cfg = guardrail(config, &static_keys());
+        assert!(BedrockDriver::new().validate(&cfg).await.is_err());
+    }
 }

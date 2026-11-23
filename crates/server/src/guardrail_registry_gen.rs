@@ -71,5 +71,15 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["bedrock"],
         Arc::new(litellm_infra_guardrails_cloud::bedrock::BedrockDriver::new()),
     )?;
+    let registry = registry.register(
+        &["azure/text_moderations", "azure_content_safety"],
+        Arc::new(litellm_infra_guardrails_cloud::azure_text::AzureTextModerationDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["azure/prompt_shield"],
+        Arc::new(
+            litellm_infra_guardrails_cloud::azure_prompt_shield::AzurePromptShieldDriver::new(),
+        ),
+    )?;
     Ok(registry)
 }

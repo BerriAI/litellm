@@ -54,6 +54,7 @@ pub enum Behavior {
 #[derive(Debug, Clone)]
 pub struct Received {
     pub path: String,
+    pub query: Option<String>,
     pub headers: HeaderMap,
     pub body: Bytes,
     pub at: Instant,
@@ -121,6 +122,7 @@ async fn handle(State(inner): State<Arc<Inner>>, request: Request) -> Response {
         .unwrap_or_default();
     locked(&inner.received).push(Received {
         path: parts.uri.path().to_owned(),
+        query: parts.uri.query().map(str::to_owned),
         headers: parts.headers,
         body,
         at: Instant::now(),
