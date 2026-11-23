@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE policies SET managed_by = 'seed' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "30dda81f5978a739b4a364cf7a95b3ad8d7cfb4867733bba163dbd5817a7eab1"
+}

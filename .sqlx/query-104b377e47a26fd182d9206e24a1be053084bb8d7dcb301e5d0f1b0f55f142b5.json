@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_org, name, version_no, status, parent_version_id, inherit_policy_name,\n                  description, guardrails_add, guardrails_remove, condition, pipeline, version,\n                  (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                  (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\"\n             FROM policies WHERE id = $1 AND deleted_at IS NULL",
+  "query": "SELECT id, owner_org, name, version_no, status, parent_version_id, inherit_policy_name,\n                      description, managed_by, guardrails_add, guardrails_remove, condition, pipeline, version,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\"\n                 FROM policies\n                WHERE deleted_at IS NULL\n                  AND ($1::boolean OR owner_org IS NULL OR owner_org = ANY($2))\n                ORDER BY name, owner_org NULLS FIRST, version_no",
   "describe": {
     "columns": [
       {
@@ -45,43 +45,49 @@
       },
       {
         "ordinal": 8,
+        "name": "managed_by",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
         "name": "guardrails_add",
         "type_info": "TextArray"
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "guardrails_remove",
         "type_info": "TextArray"
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "condition",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "pipeline",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 12,
+        "ordinal": 13,
         "name": "version",
         "type_info": "Int8"
       },
       {
-        "ordinal": 13,
+        "ordinal": 14,
         "name": "created_us!",
         "type_info": "Int8"
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "updated_us!",
         "type_info": "Int8"
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Bool",
+        "UuidArray"
       ]
     },
     "nullable": [
@@ -90,6 +96,7 @@
       false,
       false,
       false,
+      true,
       true,
       true,
       true,
@@ -102,5 +109,5 @@
       null
     ]
   },
-  "hash": "05969c1db915114d7b09e6d3416e5fd32a76c77946e8934e50b35e228325a00c"
+  "hash": "104b377e47a26fd182d9206e24a1be053084bb8d7dcb301e5d0f1b0f55f142b5"
 }

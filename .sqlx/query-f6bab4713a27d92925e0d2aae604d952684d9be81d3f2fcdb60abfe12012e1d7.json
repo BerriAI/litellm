@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM guardrail_configs WHERE name = 'g'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "f6bab4713a27d92925e0d2aae604d952684d9be81d3f2fcdb60abfe12012e1d7"
+}
