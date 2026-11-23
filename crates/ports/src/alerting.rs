@@ -417,3 +417,68 @@ pub trait BillingSource: Send + Sync {
         day: jiff::civil::Date,
     ) -> BoxFuture<'_, Result<rust_decimal::Decimal, BillingSourceError>>;
 }
+
+/// How a PostgreSQL transaction failed (design §8.22.4): the class `db_exceptions` aggregates by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DbFailureClass {
+    Connection,
+    Timeout,
+    Serialization,
+}
+
+impl DbFailureClass {
+    pub fn name(self) -> &'static str {
+        match self {
+            DbFailureClass::Connection => "connection",
+            DbFailureClass::Timeout => "timeout",
+            DbFailureClass::Serialization => "serialization",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ClaimError {
+    #[error("claim store unavailable")]
+    Unavailable,
+}
+
+/// One claim per `(error class, window)` across instances: the first caller gets `true`, so one
+/// instance sends the `db_exceptions` alert of a window (design §8.22.4).
+pub trait SidecarClaims: Send + Sync {
+    fn claim<'a>(
+        &'a self,
+        class: &'a str,
+        window: i64,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<bool, ClaimError>>;
+}
+
+/// A `db_exceptions` alert the sidecar sent while PostgreSQL could not take it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarAlert {
+    pub instance: String,
+    pub class: DbFailureClass,
+    pub window: i64,
+    pub operations: BTreeMap<String, u64>,
+    pub message: String,
+    pub sent_at: Timestamp,
+}
+
+/// Writes the alerts the sidecar sent into `event_outbox` once PostgreSQL is back, marked
+/// `sidecar = true`, so they reach `event_log` and `alert_state` through the one sequencer
+/// (design §8.22.4). A repeated write of one alert is a no-op.
+pub trait SidecarLedger: Send + Sync {
+    fn record<'a>(
+        &'a self,
+        alert: &'a SidecarAlert,
+    ) -> BoxFuture<'a, Result<(), AlertWriteError>>;
+}
+
+/// How far behind an internal consumer is: when the oldest event it has not consumed was
+/// sequenced, or `None` when it has consumed everything (design §8.22.2 watchdog).
+pub trait ConsumerLag: Send + Sync {
+    fn oldest_pending<'a>(
+        &'a self,
+        consumer: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Timestamp>, RepoError>>;
+}

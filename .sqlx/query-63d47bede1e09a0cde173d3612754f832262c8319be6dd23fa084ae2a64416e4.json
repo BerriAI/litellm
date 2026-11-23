@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_log (seq, event_day, event_id, kind, metadata, sequenced_at)\n             VALUES (1, current_date, gen_random_uuid(), 'alert', '{}',\n                     timestamptz 'epoch' + $1::bigint * interval '1 microsecond')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "63d47bede1e09a0cde173d3612754f832262c8319be6dd23fa084ae2a64416e4"
+}

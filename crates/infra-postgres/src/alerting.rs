@@ -14,7 +14,7 @@ use litellm_domain::ids::{
     ChannelId, CredentialId, DeploymentId, OperationId, OrgId, RequestId, TeamId,
 };
 use litellm_ports::alerting::{
-    AlertDelivery, AlertRepo, AlertStateRow, ChannelKind, ChannelRow, CoreChannelRepo,
+    AlertDelivery, AlertRepo, AlertStateRow, ChannelKind, ChannelRow, ConsumerLag, CoreChannelRepo,
     EmailEventSettings, EmailEventSettingsStore, HangingOperation, HangingRepo, RecipientRepo,
 };
 use litellm_ports::integration::RepoError;
@@ -421,6 +421,30 @@ impl HangingRepo for PgAlerts {
                     })
                 })
                 .collect()
+        })
+    }
+}
+
+impl ConsumerLag for PgAlerts {
+    fn oldest_pending<'a>(
+        &'a self,
+        consumer: &'a str,
+    ) -> Boxed<'a, Result<Option<Timestamp>, RepoError>> {
+        Box::pin(async move {
+            let at = sqlx::query_scalar!(
+                r#"SELECT (extract(epoch FROM l.sequenced_at) * 1000000)::bigint AS "at!"
+                     FROM integrations i
+                     JOIN integration_cursors c ON c.integration_id = i.id
+                     JOIN event_log l ON l.seq > c.cursor_seq
+                    WHERE i.kind = 'internal' AND i.config->>'consumer' = $1
+                    ORDER BY l.seq
+                    LIMIT 1"#,
+                consumer
+            )
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            at.map(|at| ts_from_micros(at).map_err(repo_db)).transpose()
         })
     }
 }

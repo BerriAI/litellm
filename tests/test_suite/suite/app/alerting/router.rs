@@ -35,15 +35,15 @@ use ulid::Ulid;
 
 use crate::support::bounded;
 
-struct ManualClock(AtomicI64);
+pub(crate) struct ManualClock(AtomicI64);
 
 impl ManualClock {
-    fn new() -> Arc<ManualClock> {
+    pub(crate) fn new() -> Arc<ManualClock> {
         let start = Timestamp::now() + SignedDuration::from_secs(5);
         Arc::new(ManualClock(AtomicI64::new(start.as_microsecond())))
     }
 
-    fn advance(&self, secs: i64) {
+    pub(crate) fn advance(&self, secs: i64) {
         self.0.fetch_add(secs * 1_000_000, Ordering::SeqCst);
     }
 }
@@ -54,13 +54,13 @@ impl Clock for ManualClock {
     }
 }
 
-struct Recording {
+pub(crate) struct Recording {
     sent: Mutex<Vec<(ChannelId, RenderedAlert)>>,
     failing: Mutex<HashSet<ChannelId>>,
 }
 
 impl Recording {
-    fn new() -> Arc<Recording> {
+    pub(crate) fn new() -> Arc<Recording> {
         Arc::new(Recording {
             sent: Mutex::new(Vec::new()),
             failing: Mutex::new(HashSet::new()),
@@ -81,7 +81,7 @@ impl Recording {
             .clone()
     }
 
-    fn to(&self, channel: ChannelId) -> Vec<RenderedAlert> {
+    pub(crate) fn to(&self, channel: ChannelId) -> Vec<RenderedAlert> {
         self.sent()
             .into_iter()
             .filter(|(to, _)| *to == channel)
@@ -145,19 +145,33 @@ impl ChannelEnv for Plain {
     }
 }
 
-struct World {
+pub(crate) struct World {
     _db: TestDb,
-    pool: PgPool,
-    pools: PgPools,
-    clock: Arc<ManualClock>,
-    repo: Arc<PgAlerts>,
-    channel: Arc<Recording>,
+    pub(crate) pool: PgPool,
+    pub(crate) pools: PgPools,
+    pub(crate) clock: Arc<ManualClock>,
+    pub(crate) repo: Arc<PgAlerts>,
+    pub(crate) channel: Arc<Recording>,
     router: AlertRouter,
     ids: FixtureIds,
 }
 
 impl World {
-    async fn open(case: &str) -> World {
+    pub(crate) fn db(&self) -> &TestDb {
+        &self._db
+    }
+
+    pub(crate) fn clock_micros(&self) -> i64 {
+        use litellm_ports::clock::Clock;
+        self.clock.now().as_microsecond()
+    }
+
+    pub(crate) fn clock_second(&self) -> i64 {
+        use litellm_ports::clock::Clock;
+        self.clock.now().as_second()
+    }
+
+    pub(crate) async fn open(case: &str) -> World {
         let db = TestDb::fresh(case).unwrap();
         let pool = db.pool().await.unwrap();
         let pools = PgPools::connect(&PoolsConfig {
@@ -219,7 +233,7 @@ impl World {
         Self::router_over(&self.pools, &self.clock, &self.repo, &self.channel)
     }
 
-    async fn close(self) {
+    pub(crate) async fn close(self) {
         self.pool.close().await;
         self.pools.close().await.unwrap();
     }
@@ -228,7 +242,7 @@ impl World {
         OrgId::new(self.ids.org)
     }
 
-    async fn add_channel(&self, owner: Option<Ulid>) -> ChannelId {
+    pub(crate) async fn add_channel(&self, owner: Option<Ulid>) -> ChannelId {
         let id = Ulid::new();
         sqlx::query!(
             "INSERT INTO alert_channels (id, kind, owner_org, config) VALUES ($1, 'slack', $2, '{}')",
@@ -241,7 +255,7 @@ impl World {
         ChannelId::new(id)
     }
 
-    async fn add_route(
+    pub(crate) async fn add_route(
         &self,
         alert_type: &str,
         scope: (&str, Option<Ulid>),
