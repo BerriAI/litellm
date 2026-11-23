@@ -1,5 +1,6 @@
 mod alert_filter;
 mod cel_rule;
+mod cloud_a;
 mod content_filter;
 mod envelope;
 mod generic_api;

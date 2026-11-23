@@ -224,6 +224,7 @@ fn infra_edge_allowed(from: &str, to: &str) -> bool {
     family_core("providers-", &PROVIDER_FAMILY, "providers-core")
         || family_core("integrations-", &INTEGRATION_FAMILY, "integrations-core")
         || family_core("guardrails-", &GUARDRAIL_FAMILY, "guardrails-core")
+        || (from == "alerting" && to == "integrations-core")
         || (matches!(from, "integrations-core" | "guardrails-core") && to == "plugins")
 }
 

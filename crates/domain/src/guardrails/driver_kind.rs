@@ -22,10 +22,11 @@ pub enum DriverKind {
     SensitiveDataRouting,
     LitellmContentFilter,
     BannedKeywords,
+    Bedrock,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 16] = [
+    pub const ALL: [DriverKind; 17] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -42,6 +43,7 @@ impl DriverKind {
         DriverKind::SensitiveDataRouting,
         DriverKind::LitellmContentFilter,
         DriverKind::BannedKeywords,
+        DriverKind::Bedrock,
     ];
 
     pub fn name(self) -> &'static str {
@@ -62,6 +64,7 @@ impl DriverKind {
             DriverKind::SensitiveDataRouting => "sensitive_data_routing",
             DriverKind::LitellmContentFilter => "litellm_content_filter",
             DriverKind::BannedKeywords => "banned_keywords",
+            DriverKind::Bedrock => "bedrock",
         }
     }
 
@@ -84,6 +87,7 @@ impl DriverKind {
             "sensitive_data_routing" => Some(DriverKind::SensitiveDataRouting),
             "litellm_content_filter" => Some(DriverKind::LitellmContentFilter),
             "banned_keywords" => Some(DriverKind::BannedKeywords),
+            "bedrock" => Some(DriverKind::Bedrock),
             _ => None,
         }
     }
@@ -106,6 +110,7 @@ impl DriverKind {
             DriverKind::SensitiveDataRouting => &[DataCategory::Content],
             DriverKind::LitellmContentFilter => &[DataCategory::Content],
             DriverKind::BannedKeywords => &[DataCategory::Content],
+            DriverKind::Bedrock => &[DataCategory::Content],
         }
     }
 
@@ -127,6 +132,7 @@ impl DriverKind {
             DriverKind::SensitiveDataRouting => &[],
             DriverKind::LitellmContentFilter => &[],
             DriverKind::BannedKeywords => &[],
+            DriverKind::Bedrock => &[],
         }
     }
 
@@ -148,6 +154,7 @@ impl DriverKind {
             DriverKind::SensitiveDataRouting => None,
             DriverKind::LitellmContentFilter => None,
             DriverKind::BannedKeywords => Some(FeatureId::EntGuardrailBannedKeywords),
+            DriverKind::Bedrock => None,
         }
     }
 
@@ -169,6 +176,7 @@ impl DriverKind {
             DriverKind::SensitiveDataRouting => None,
             DriverKind::LitellmContentFilter => None,
             DriverKind::BannedKeywords => None,
+            DriverKind::Bedrock => None,
         }
     }
 }
