@@ -19,6 +19,7 @@ pub mod invitations;
 pub mod license;
 pub mod me;
 pub mod policies;
+pub mod policy_templates;
 pub mod prompts;
 
 use std::str::FromStr;
