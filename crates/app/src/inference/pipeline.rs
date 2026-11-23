@@ -221,6 +221,7 @@ pub(super) fn plugin_error(error: crate::plugins::PluginRejection) -> AppError {
                 cause: unavailable.cause,
                 retry_after: unavailable.retry_after,
             },
+            RejectDetail::PipelineBlocked(blocked) => AppError::GuardrailPipelineBlocked(blocked),
         },
         other => AppError::Plugin(other),
     }

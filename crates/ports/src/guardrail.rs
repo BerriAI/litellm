@@ -15,6 +15,7 @@ use litellm_domain::guardrails::mounts::MountCandidate;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{ApiKeyId, GuardrailId, ModelGroupId, OrgId, ProjectId, TeamId};
 use litellm_domain::license::feature::FeatureId;
+use litellm_domain::platform::policy::pipeline::Pipeline;
 use litellm_domain::usage::GuardrailUnitName;
 use litellm_util::secret::SecretValue;
 
@@ -226,12 +227,22 @@ pub struct PolicyFacts {
     pub may_test: bool,
 }
 
+/// A policy's pipeline with the guardrails its steps name, by name. A name that is not in the
+/// configuration is absent: its step cannot run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelinePlan {
+    pub policy: String,
+    pub pipeline: Pipeline,
+    pub guardrails: BTreeMap<String, GuardrailId>,
+}
+
 /// One policy that applies to a request: why it applies, and the guardrails it mounts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyAttachment {
     pub policy: String,
     pub via: String,
     pub mounts: Vec<MountCandidate>,
+    pub pipeline: Option<PipelinePlan>,
 }
 
 /// Why the policies of a request cannot be collected. No variant carries request content.

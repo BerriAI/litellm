@@ -37,6 +37,7 @@ use super::resolver::{
 use super::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
 use crate::auth::Principal;
 use crate::plugins::{PluginBinding, PluginMode};
+use crate::policy::pipeline::{PipelineExecutor, PipelinePlugin};
 
 /// What the inference pipeline knows of the caller that a guardrail may be given, once the
 /// instance declares the class and the organization consented to it ([`Disclosure`]).
@@ -398,6 +399,51 @@ fn instance_of(
 }
 
 impl SnapshotGuardrailBinder {
+    /// One plugin per policy pipeline, over the guardrails its steps name. Those guardrails run in
+    /// the pipeline and nowhere else, and a guardrail that costs money cannot be a step: its checks
+    /// settle as attached operations of their own, which a pipeline step does not have.
+    fn pipeline_plugins(
+        &self,
+        resolved: &ResolvedGuardrails,
+        plugins: &[Bound],
+    ) -> Result<Vec<Arc<PipelinePlugin>>, GuardrailBindError> {
+        let managed = |bound: &Bound| resolved.managed.contains(&bound.plugin.guardrail());
+        if let Some(paid) = plugins
+            .iter()
+            .find(|bound| managed(bound) && bound.metering.is_some())
+        {
+            let guardrail = paid.plugin.guardrail();
+            tracing::error!(
+                event = "pipeline_step_guardrail_metered",
+                %guardrail,
+                "a guardrail that costs money cannot be a pipeline step"
+            );
+            return Err(GuardrailBindError::InvalidInstance { guardrail });
+        }
+        Ok(resolved
+            .pipelines
+            .iter()
+            .map(|plan| {
+                let steps = plan
+                    .guardrails
+                    .iter()
+                    .filter_map(|(name, id)| {
+                        plugins
+                            .iter()
+                            .find(|bound| bound.plugin.guardrail() == *id)
+                            .map(|bound| (name.clone(), Arc::clone(&bound.plugin)))
+                    })
+                    .collect();
+                Arc::new(PipelinePlugin::new(
+                    plan.policy.clone(),
+                    plan.pipeline.clone(),
+                    steps,
+                    PipelineExecutor::new(self.runner.metrics()),
+                ))
+            })
+            .collect())
+    }
+
     fn plugin_for(
         &self,
         ctx: &BindCtx<'_>,
@@ -492,10 +538,13 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
                 ttl: self.pin_ttl,
             });
             let pinned = self.pinned(session.as_ref()).await;
+            let pipelines = self.pipeline_plugins(&resolved, &plugins)?;
             Ok(BoundGuardrails {
                 bindings: plugins
                     .iter()
+                    .filter(|bound| !resolved.managed.contains(&bound.plugin.guardrail()))
                     .map(|bound| bound.plugin.binding(PluginMode::Blocking))
+                    .chain(pipelines.iter().map(PipelinePlugin::binding))
                     .collect(),
                 set: resolved.set,
                 policies: resolved.policies,

@@ -6,7 +6,9 @@ use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::mounts::{MountCandidate, MountSource};
 use litellm_domain::ids::OrgId;
 use litellm_ports::config::GuardrailConfigRow;
-use litellm_ports::guardrail::{PolicyAttachment, PolicyFailure, PolicySource, ResolveCtx};
+use litellm_ports::guardrail::{
+    PipelinePlan, PolicyAttachment, PolicyFailure, PolicySource, ResolveCtx,
+};
 use litellm_ports::platform::PolicyRepo;
 
 use super::resolver::{PolicyResolver, ResolvedPolicy};
@@ -70,10 +72,23 @@ fn attachment(
                 })
         })
         .collect::<Result<Vec<MountCandidate>, _>>()?;
+    let pipeline = policy.pipeline.map(|pipeline| PipelinePlan {
+        policy: policy.name.clone(),
+        guardrails: pipeline
+            .steps
+            .iter()
+            .filter_map(|step| {
+                guardrail(snapshot, org, &step.guardrail)
+                    .map(|row| (step.guardrail.clone(), row.id))
+            })
+            .collect(),
+        pipeline,
+    });
     Ok(PolicyAttachment {
         policy: policy.name,
         via: header_safe(&policy.via),
         mounts,
+        pipeline,
     })
 }
 

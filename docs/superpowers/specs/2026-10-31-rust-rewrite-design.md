@@ -5177,6 +5177,14 @@ pipeline 执行器：
 - 请求体 `policies` 仍先过 P8 的 `allow_request_modification`（`may_modify`）；binder 目前对该团队标志硬编码 false，所以请求体 `policies` 在团队标志落地前会被 403 `guardrail_modification_forbidden` 拒绝，resolver 层的行为由直接调用 `resolve` 的测试覆盖。
 - 响应头 `x-litellm-applied-policies`（名字以逗号连接）与 `x-litellm-policy-sources`（`名字=来源`，以 "; " 连接），来源文本净化为可打印 ASCII；策略名限制为可打印 ASCII 无空格且不超过 128 字节，使其可作头值。头值由 `policy_header_values` 唯一生成。
 
+实现回写（P9 Task 12，用户标准裁定"取推荐项"，偏离与补充已记录）：
+- 执行器 `PipelineExecutor::run` 对数据类型泛型，按 `StepRunner` 逐步执行；`PipelinePlugin` 是接入 plugin chain 的实现（pre_call 管道挂 `pre_call` 钩子，post_call 管道挂 `post_call` 钩子）。步骤结果经域层 `next` 折叠；只有 `pass_data` 为真（post_call 恒真）的步骤才把改写转发给下一步，没有转发的改写被丢弃，管道终态只携带已转发的数据（对等旧系统 `working_data` 的更新条件）。
+- 失败放行：步骤出错而 `on_error`（缺省 `on_fail`）为 `next` 或 `allow` 时，计入 `PipelineRun::failed_open`，写 WARN 日志 `pipeline_step_failed_open`，并以 `ServiceMetrics::guardrail("policy_pipeline", 模式, FailedOpen)` 上报，不静默。
+- block：步骤的 guardrail 自己给出了拒绝（blocked 或 unavailable）时原样重抛（对等"重新抛出原始异常"）；没有时（`on_pass` 为 block、步骤找不到 guardrail 等）为 400 `guardrail_pipeline_error`，`RejectDetail::PipelineBlocked` 带 `policy` 与 `step_results`。`PipelineBlocked`、`PipelineStepResult`、`StepResult` 下沉到 `domain::platform::policy::block`，`app::guardrails::errors` 重导出，`ports::plugin::RejectDetail` 增 `PipelineBlocked`。
+- modify_response：以 `GuardrailBlocked { presentation: ContentFilter, reason: 消息 }` 的拒绝表达，由 P8 的内容过滤呈现层渲染（非流式替换输出，流式尚未发出首个内容事件时替换，已开始则以协议错误事件结束），不另造替换逻辑；消息缺省取导致它的失败原因，再缺省为固定句。
+- 绑定：步骤引用的 guardrail 由解析器记入 `managed` 并仍进入集合（实例要构建），binder 不为 managed 的 guardrail 生成独立 binding，只为每条 pipeline 生成一个 `PipelinePlugin`，所以它们不会再独立执行。步骤引用的 guardrail 不在配置或未获准入时该步骤为 error，guardrail 不在管道模式下检查时该步骤为 skip（按 `next` 处理）。计价的 guardrail 不能做步骤（其检查是各自的附属 operation，步骤没有对应的 operation），绑定时按失败关闭处理（503 `guardrail_unavailable` 并记 ERROR），登记为债务，待计价 guardrail 的 pipeline 结算设计后放开。
+- 流式：post_call pipeline 的 binding `requires_full_response = true` 且 `full_buffer_limit = None`，现有管道对任何这样的绑定的流式请求返回 400（拒绝而不是跳过，跳过会绕过检查）。"显式缓冲模式"（带 `full_buffer_limit` 的整体缓冲）与 `StreamGuard` 接入调用管道同属 P8 Task 70 的流式装配，计划中的 `secret_split_across_chunks_is_blocked_in_buffered_mode` 与 `modify_response_after_first_content_event_ends_with_a_protocol_error_event` 两个用例随该装配交付，本任务以绑定标志与链构造的断言覆盖"默认要求完整响应"。
+
 ---
 
 #### 8.23.3 decisions / extraction / systemone

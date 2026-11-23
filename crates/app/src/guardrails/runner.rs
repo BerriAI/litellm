@@ -287,6 +287,11 @@ impl GuardrailRunner {
         }
     }
 
+    /// The metrics the checks of this runner report to.
+    pub fn metrics(&self) -> Arc<dyn ServiceMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
     /// How the driver of `instance` is metered, if it costs money.
     pub fn metering(&self, instance: &GuardrailInstance) -> Option<Metering> {
         self.registry
