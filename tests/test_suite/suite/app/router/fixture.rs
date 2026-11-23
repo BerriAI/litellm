@@ -622,6 +622,7 @@ impl World {
             grants: self.grants.clone(),
             mcp: self.mcp_org.clone(),
             guardrails: Default::default(),
+            policies: Default::default(),
             router_profiles: Vec::new(),
         };
         let data = ConfigSnapshotData {
@@ -636,6 +637,7 @@ impl World {
                 price_overrides: None,
                 mcp: self.mcp_global.clone(),
                 guardrails: Default::default(),
+                policies: Default::default(),
                 router_profiles: Vec::new(),
             },
             orgs: BTreeMap::from([(self.org, org)]),
@@ -672,6 +674,8 @@ impl World {
             scopes: BTreeSet::from([KeyScope::Inference]),
             key_admission: KeyAdmission::default(),
             prompts: PromptAllowance::default(),
+            policies: Vec::new(),
+            key_alias: None,
             network: KeyNetwork::default(),
             facts: PrincipalFacts {
                 key: None,
