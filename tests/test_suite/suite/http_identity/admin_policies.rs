@@ -664,6 +664,20 @@ async fn compare_resolved_guardrails_and_overview_read_what_the_rows_say() {
             .send(&r.other)
             .await;
         assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+        let draft_view = body_json(
+            Req::get(&format!("/admin/v1/policies/{b}/resolved-guardrails"))
+                .send(&r.admin)
+                .await,
+        )
+        .await;
+        assert_eq!(draft_view["resolved_guardrails"], json!(["g1", "g2"]));
+        let production_view = body_json(
+            Req::get(&format!("/admin/v1/policies/{a}/resolved-guardrails"))
+                .send(&r.admin)
+                .await,
+        )
+        .await;
+        assert_eq!(production_view["resolved_guardrails"], json!(["g1"]));
         let malformed = Req::get("/admin/v1/policies/compare?a=x&b=y")
             .send(&r.admin)
             .await;
