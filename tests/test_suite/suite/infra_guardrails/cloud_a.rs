@@ -45,8 +45,9 @@ impl ModelCaller for NoModels {
     }
 }
 
-fn bedrock_config(vendor: &FakeGuardrailVendor) -> Value {
+pub(super) fn bedrock_config(vendor: &FakeGuardrailVendor) -> Value {
     json!({
+        "allow_insecure_http": true,
         "guardrail_id": "abc123def",
         "guardrail_version": "7",
         "region": REGION,
@@ -66,7 +67,7 @@ pub(super) fn guardrail(config: Value, secrets: &[(&str, &str)]) -> ResolvedGuar
     }
 }
 
-fn static_keys() -> Vec<(&'static str, &'static str)> {
+pub(super) fn static_keys() -> Vec<(&'static str, &'static str)> {
     vec![("access_key_id", ACCESS), ("secret_access_key", SECRET)]
 }
 

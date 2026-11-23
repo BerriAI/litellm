@@ -14,13 +14,18 @@ use litellm_ports::guardrail::{GuardrailDriver, ResolvedGuardrail, UnitMeter};
 use litellm_test_suite::fake_guardrail_vendor::{Behavior, FakeGuardrailVendor, Received};
 use serde_json::{Value, json};
 
-use super::cloud_a::{guardrail, loopback, run, run_metered};
+use litellm_infra_guardrails_cloud::bedrock::BedrockDriver;
+
+use super::cloud_a::{bedrock_config, guardrail, loopback, run, run_metered, static_keys};
 
 const KEY: &str = "test-only-subscription-key";
 const TOKEN: &str = "test-only-bearer-token";
 
 fn config(vendor: &FakeGuardrailVendor, extra: Value) -> Value {
-    let mut config = json!({ "api_base": vendor.base().unwrap().to_string() });
+    let mut config = json!({
+        "api_base": vendor.base().unwrap().to_string(),
+        "allow_insecure_http": true,
+    });
     for (key, value) in extra.as_object().unwrap() {
         config[key] = value.clone();
     }
@@ -449,5 +454,127 @@ async fn a_call_bound_outside_the_allowed_range_is_refused_on_every_azure_driver
                 .is_err()
         );
         assert!(AzurePromptShieldDriver::new().validate(&cfg).await.is_err());
+    }
+}
+
+fn every_driver(
+    vendor: &FakeGuardrailVendor,
+    extra: Value,
+) -> [(Box<dyn GuardrailDriver>, ResolvedGuardrail); 3] {
+    let mut bedrock = bedrock_config(vendor);
+    let mut azure = config(vendor, json!({}));
+    for (key, value) in extra.as_object().unwrap() {
+        bedrock[key] = value.clone();
+        azure[key] = value.clone();
+    }
+    [
+        (
+            Box::new(BedrockDriver::new()),
+            guardrail(bedrock, &static_keys()),
+        ),
+        (
+            Box::new(AzureTextModerationDriver::new()),
+            keyed(azure.clone()),
+        ),
+        (Box::new(AzurePromptShieldDriver::new()), keyed(azure)),
+    ]
+}
+
+#[tokio::test]
+async fn an_endpoint_that_could_carry_a_credential_elsewhere_is_refused_by_every_cloud_driver() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let plain = vendor.base().unwrap().to_string();
+    for (api_base, insecure) in [
+        (plain.as_str(), false),
+        ("ftp://vendor.example/api", true),
+        ("https://user:pw@vendor.example/api", true),
+        ("https://vendor.example/api?token=1", true),
+        ("https://vendor.example/api#frag", true),
+        ("not a url", true),
+    ] {
+        for (driver, cfg) in every_driver(
+            &vendor,
+            json!({ "api_base": api_base, "allow_insecure_http": insecure }),
+        ) {
+            assert!(
+                driver.validate(&cfg).await.is_err(),
+                "{} accepted {api_base} (insecure {insecure})",
+                driver.name()
+            );
+        }
+    }
+    for (driver, cfg) in every_driver(&vendor, json!({})) {
+        assert!(driver.validate(&cfg).await.is_ok(), "{}", driver.name());
+    }
+}
+
+#[tokio::test]
+async fn no_cloud_driver_can_be_told_to_use_the_identity_of_the_host() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    for key in [
+        "role_arn",
+        "external_id",
+        "profile",
+        "use_default_credentials",
+        "managed_identity",
+        "credential_chain",
+    ] {
+        for (driver, cfg) in every_driver(&vendor, json!({ key: "x" })) {
+            assert!(
+                driver.validate(&cfg).await.is_err(),
+                "{} accepted {key}",
+                driver.name()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cloud_driver_without_its_own_secrets_sends_nothing() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    vendor.always(Behavior::Json(json!({ "action": "NONE" })));
+    for (driver, mut cfg) in every_driver(&vendor, json!({})) {
+        cfg.secrets.clear();
+        assert!(driver.validate(&cfg).await.is_err(), "{}", driver.name());
+        let verdict = run(
+            driver.as_ref(),
+            &cfg,
+            loopback(&vendor).as_ref(),
+            Direction::Request,
+            Mode::PreCall,
+            &["hello"],
+        )
+        .await;
+        assert_eq!(verdict, Err(DriverFailure::Error), "{}", driver.name());
+    }
+    assert!(vendor.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_redirect_never_carries_the_credentials_of_a_cloud_driver_to_another_address() {
+    for index in 0..3 {
+        let vendor = FakeGuardrailVendor::start().await.unwrap();
+        let landing = FakeGuardrailVendor::start().await.unwrap();
+        vendor.always(Behavior::Redirect(landing.base().unwrap().to_string()));
+        let (driver, cfg) = every_driver(&vendor, json!({}))
+            .into_iter()
+            .nth(index)
+            .unwrap();
+        let verdict = run(
+            driver.as_ref(),
+            &cfg,
+            loopback(&vendor).as_ref(),
+            Direction::Request,
+            Mode::PreCall,
+            &["hello"],
+        )
+        .await;
+        assert_eq!(verdict, Err(DriverFailure::Error), "{}", driver.name());
+        assert_eq!(vendor.requests().len(), 1, "{}", driver.name());
+        assert!(
+            landing.requests().is_empty(),
+            "{} followed the redirect",
+            driver.name()
+        );
     }
 }
