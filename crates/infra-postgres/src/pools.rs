@@ -12,6 +12,8 @@ use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
+use litellm_ports::alerting::DbFailureClass;
+
 use crate::error::PoolError;
 
 /// Maximum connections per pool.
@@ -193,4 +195,25 @@ async fn open_pool(
         .connect_with(opts)
         .await
         .map_err(PoolError::Connect)
+}
+
+/// The class a failed transaction is reported under (design §8.22.4), or `None` for an error
+/// that says nothing about the database being unwell: a constraint violation, a missing row.
+pub fn failure_class(error: &sqlx::Error) -> Option<DbFailureClass> {
+    match error {
+        sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::WorkerCrashed => Some(DbFailureClass::Connection),
+        sqlx::Error::PoolTimedOut => Some(DbFailureClass::Timeout),
+        sqlx::Error::Database(db) => match db.code().as_deref() {
+            Some("57014" | "55P03") => Some(DbFailureClass::Timeout),
+            Some("40001" | "40P01") => Some(DbFailureClass::Serialization),
+            Some(code) if code == "53300" || code.starts_with("08") || code.starts_with("57P") => {
+                Some(DbFailureClass::Connection)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }

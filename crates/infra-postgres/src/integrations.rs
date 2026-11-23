@@ -29,7 +29,9 @@ use litellm_domain::integrations::{
     EventBody, EventKind, IntegrationEvent, IntegrationKind, IntegrationScope,
 };
 use litellm_domain::resilience::{BreakerSnapshot, BreakerState};
-use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
+use litellm_ports::alerting::{
+    AlertWriteError, OpsAlert, OpsAlertWriter, SidecarAlert, SidecarLedger,
+};
 use litellm_ports::clock::Clock;
 use litellm_ports::integration::{
     ClaimedCursor, CursorError, CursorRepo, DeferredBacklogRepo, DeferredEviction, DeferredLimits,
@@ -1280,6 +1282,56 @@ impl OpsAlertWriter for PgOpsAlertWriter {
                     "ops alert was not written to the outbox"
                 );
             }
+            Ok(())
+        })
+    }
+}
+
+/// [`SidecarLedger`]: one `ops` row in `event_outbox` per alert the sidecar sent, marked
+/// `sidecar = true`. The dedup key is the instance, class and window, so a retry changes nothing.
+pub struct PgSidecarLedger {
+    pool: PgPool,
+}
+
+impl PgSidecarLedger {
+    pub fn new(pools: &PgPools) -> PgSidecarLedger {
+        PgSidecarLedger {
+            pool: pools.jobs().clone(),
+        }
+    }
+}
+
+impl SidecarLedger for PgSidecarLedger {
+    fn record<'a>(&'a self, alert: &'a SidecarAlert) -> Boxed<'a, Result<(), AlertWriteError>> {
+        Box::pin(async move {
+            let dedup = dedup_key(&AlertFacts::Keyed {
+                alert_type: AlertType::DbExceptions,
+                subject: format!("sidecar:{}:{}:{}", alert.instance, alert.class.name(), alert.window),
+                at: alert.sent_at,
+            });
+            let metadata = json!({
+                "alert_type": AlertType::DbExceptions.name(),
+                "level": level_name(Level::High),
+                "summary": alert.message,
+                "detail": {
+                    "sidecar": true,
+                    "instance": alert.instance,
+                    "error_class": alert.class.name(),
+                    "window": alert.window,
+                    "operations": alert.operations,
+                },
+            });
+            sqlx::query!(
+                "INSERT INTO event_outbox (event_id, kind, org_id, metadata, dedup_key)
+                 VALUES ($1, 'ops', NULL, $2, $3)
+                 ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING",
+                to_uuid(Ulid::new()),
+                metadata,
+                dedup
+            )
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AlertWriteError::Db(e.to_string()))?;
             Ok(())
         })
     }
