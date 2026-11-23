@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_org, policy_name, is_global, team_patterns, key_patterns,\n                  model_patterns, tags, priority, is_default, scope_orgs, version,\n                  (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                  (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\"\n             FROM policy_attachments WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "policy_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "is_global",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 4,
+        "name": "team_patterns",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 5,
+        "name": "key_patterns",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 6,
+        "name": "model_patterns",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 7,
+        "name": "tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 8,
+        "name": "priority",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 9,
+        "name": "is_default",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 10,
+        "name": "scope_orgs",
+        "type_info": "UuidArray"
+      },
+      {
+        "ordinal": 11,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 12,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 13,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "15ea66fb162f99dc70c9c56938cc3c50080d591e7264405cd4687bb0da19791e"
+}

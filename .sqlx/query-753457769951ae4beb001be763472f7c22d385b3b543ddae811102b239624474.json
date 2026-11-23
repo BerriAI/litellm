@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE policies SET deleted_at = now(), updated_at = now(), version = version + 1\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "753457769951ae4beb001be763472f7c22d385b3b543ddae811102b239624474"
+}

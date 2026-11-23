@@ -1,0 +1,67 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT e.org_id, e.team_id, t.name AS team_name, e.key_id, k.name AS \"key_name?\",\n                      g.name AS \"model?\", e.tags,\n                      count(DISTINCT e.request_id) AS \"requests!\"\n                 FROM spend_events e\n                 JOIN teams t ON t.id = e.team_id\n                 LEFT JOIN api_keys k ON k.id = e.key_id\n                 LEFT JOIN model_groups g ON g.id = e.requested_group_id\n                WHERE e.event_at > now() - make_interval(days => $2::int)\n                  AND ($4::boolean OR e.org_id = ANY($1)) AND e.origin = 'user' AND e.kind = 'usage'\n                GROUP BY e.org_id, e.team_id, t.name, e.key_id, k.name, g.name, e.tags\n                LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "key_name?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "model?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 7,
+        "name": "requests!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Int4",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "3706fb83dd33a944a86e24c6e8974ea729f80b98f4205636c5ae01d571f1732b"
+}
