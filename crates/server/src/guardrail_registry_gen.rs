@@ -67,5 +67,9 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["banned_keywords"],
         Arc::new(litellm_infra_guardrails_local::content_filter::BannedKeywordsDriver::new()),
     )?;
+    let registry = registry.register(
+        &["bedrock"],
+        Arc::new(litellm_infra_guardrails_cloud::bedrock::BedrockDriver::new()),
+    )?;
     Ok(registry)
 }
