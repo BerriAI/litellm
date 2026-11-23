@@ -201,7 +201,7 @@ fn measure(
         .try_for_each(|child| measure(child, depth + 1, limits, m))
 }
 
-fn children(e: &Expr) -> Vec<&IdedExpr> {
+pub(crate) fn children(e: &Expr) -> Vec<&IdedExpr> {
     match e {
         Expr::Unspecified | Expr::Ident(_) | Expr::Literal(_) => Vec::new(),
         Expr::Call(c) => c
