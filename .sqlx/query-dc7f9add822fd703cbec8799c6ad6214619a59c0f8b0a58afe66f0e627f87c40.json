@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE policies SET inherit_policy_name = $2, description = $3, guardrails_add = $4,\n                    guardrails_remove = $5, condition = $6, pipeline = $7,\n                    version = version + 1, updated_at = now()\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dc7f9add822fd703cbec8799c6ad6214619a59c0f8b0a58afe66f0e627f87c40"
+}

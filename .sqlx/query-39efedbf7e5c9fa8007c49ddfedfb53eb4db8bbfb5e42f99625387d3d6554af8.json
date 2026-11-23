@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO policy_attachments (id, owner_org, policy_name, is_global, team_patterns,\n                    key_patterns, model_patterns, tags, priority, is_default, scope_orgs)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Bool",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int4",
+        "Bool",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "39efedbf7e5c9fa8007c49ddfedfb53eb4db8bbfb5e42f99625387d3d6554af8"
+}

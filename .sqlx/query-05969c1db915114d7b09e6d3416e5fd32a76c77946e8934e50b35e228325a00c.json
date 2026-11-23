@@ -1,0 +1,106 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_org, name, version_no, status, parent_version_id, inherit_policy_name,\n                  description, guardrails_add, guardrails_remove, condition, pipeline, version,\n                  (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                  (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\"\n             FROM policies WHERE id = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "version_no",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "parent_version_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "inherit_policy_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "description",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "guardrails_add",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 9,
+        "name": "guardrails_remove",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 10,
+        "name": "condition",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 11,
+        "name": "pipeline",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 12,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 13,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 14,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "05969c1db915114d7b09e6d3416e5fd32a76c77946e8934e50b35e228325a00c"
+}

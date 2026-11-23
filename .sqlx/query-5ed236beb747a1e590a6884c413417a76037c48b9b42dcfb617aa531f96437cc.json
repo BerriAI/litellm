@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO policies (id, owner_org, name, version_no, status, parent_version_id,\n                                   inherit_policy_name, description, guardrails_add,\n                                   guardrails_remove, condition, pipeline)\n             VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7, $8, $9, $10, $11)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int4",
+        "Uuid",
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5ed236beb747a1e590a6884c413417a76037c48b9b42dcfb617aa531f96437cc"
+}

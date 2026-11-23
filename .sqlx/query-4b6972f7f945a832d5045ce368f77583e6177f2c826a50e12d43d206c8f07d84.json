@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE policies SET status = 'published', version = version + 1, updated_at = now()\n                  WHERE owner_org IS NOT DISTINCT FROM $1 AND name = $2\n                    AND status = 'production' AND deleted_at IS NULL AND id <> $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4b6972f7f945a832d5045ce368f77583e6177f2c826a50e12d43d206c8f07d84"
+}
