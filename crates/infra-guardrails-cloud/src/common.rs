@@ -8,6 +8,7 @@ use litellm_domain::guardrails::verdict::{
 };
 use litellm_infra_guardrails_core::config::invalid;
 use litellm_ports::integration::ConfigError;
+use url::Url;
 
 const BLOCK_REASON: &str = "the request was blocked by the cloud guardrail";
 
@@ -75,4 +76,27 @@ pub(crate) fn within_bound(needed: usize, max: usize) -> Result<(), DriverFailur
         return Err(DriverFailure::Error);
     }
     Ok(())
+}
+
+/// The endpoint a driver sends credentials to. It must be `https` (`http` only when the
+/// instance says so, for a vendor behind a trusted internal hop), name a host, and carry no
+/// userinfo, query or fragment, so a credential never rides along to an address the
+/// configuration did not plainly state.
+pub(crate) fn checked_base(raw: &str, allow_insecure_http: bool) -> Result<Url, ConfigError> {
+    let url = Url::parse(raw).map_err(|_| invalid("api_base"))?;
+    let scheme_ok = match url.scheme() {
+        "https" => true,
+        "http" => allow_insecure_http,
+        _ => false,
+    };
+    let clean = url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    if scheme_ok && clean {
+        Ok(url)
+    } else {
+        Err(invalid("api_base"))
+    }
 }

@@ -36,7 +36,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::common::{Piece, blocked, max_calls, pieces, within_bound};
+use crate::common::{Piece, blocked, checked_base, max_calls, pieces, within_bound};
 
 const SIGNING_SERVICE: &str = "bedrock";
 const ACCESS_KEY: &str = "access_key_id";
@@ -73,6 +73,8 @@ struct Config {
     guardrail_version: String,
     region: String,
     api_base: Option<String>,
+    #[serde(default)]
+    allow_insecure_http: bool,
     max_chunk_chars: Option<usize>,
     max_calls_per_request: Option<usize>,
 }
@@ -146,10 +148,7 @@ fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
     let raw = wire
         .api_base
         .unwrap_or_else(|| format!("https://bedrock-runtime.{}.amazonaws.com", wire.region));
-    let base = Url::parse(&raw).map_err(|_| invalid("api_base"))?;
-    if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
-        return Err(invalid("api_base"));
-    }
+    let base = checked_base(&raw, wire.allow_insecure_http)?;
     let max_chunk_chars = wire.max_chunk_chars.unwrap_or(DEFAULT_CHUNK_CHARS);
     if !CHUNK_RANGE.contains(&max_chunk_chars) {
         return Err(invalid("max_chunk_chars"));

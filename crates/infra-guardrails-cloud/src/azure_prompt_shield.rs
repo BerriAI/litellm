@@ -25,8 +25,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::azure::{DEFAULT_CHUNK_CHARS, base_url, check_credential, post};
-use crate::common::{blocked, max_calls, pieces, within_bound};
+use crate::azure::{DEFAULT_CHUNK_CHARS, check_credential, post};
+use crate::common::{blocked, checked_base, max_calls, pieces, within_bound};
 
 const CATEGORY: &str = "azure_prompt_shield";
 const CHARS_PER_RECORD: u64 = 1000;
@@ -48,6 +48,8 @@ enum CostTier {
 struct Config {
     api_base: String,
     #[serde(default)]
+    allow_insecure_http: bool,
+    #[serde(default)]
     cost_tier: CostTier,
     max_chunk_chars: Option<usize>,
     max_calls_per_request: Option<usize>,
@@ -68,7 +70,7 @@ fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
         return Err(invalid("max_chunk_chars"));
     }
     Ok(Settings {
-        base: base_url(&wire.api_base)?,
+        base: checked_base(&wire.api_base, wire.allow_insecure_http)?,
         tier: wire.cost_tier,
         max_chunk_chars,
         max_calls: max_calls(wire.max_calls_per_request)?,

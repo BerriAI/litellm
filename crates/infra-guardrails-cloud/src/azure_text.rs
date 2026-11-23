@@ -20,8 +20,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::azure::{DEFAULT_CHUNK_CHARS, base_url, check_credential, post};
-use crate::common::{blocked, max_calls, pieces, within_bound};
+use crate::azure::{DEFAULT_CHUNK_CHARS, check_credential, post};
+use crate::common::{blocked, checked_base, max_calls, pieces, within_bound};
 
 const CATEGORY: &str = "azure_text_moderation";
 const CATEGORIES: [&str; 4] = ["Hate", "SelfHarm", "Sexual", "Violence"];
@@ -34,6 +34,8 @@ const BLOCKLISTS_MAX: usize = 100;
 #[serde(deny_unknown_fields)]
 struct Config {
     api_base: String,
+    #[serde(default)]
+    allow_insecure_http: bool,
     severity_threshold: Option<u8>,
     #[serde(default)]
     category_thresholds: BTreeMap<String, u8>,
@@ -77,7 +79,7 @@ fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
         return Err(invalid("max_chunk_chars"));
     }
     Ok(Settings {
-        base: base_url(&wire.api_base)?,
+        base: checked_base(&wire.api_base, wire.allow_insecure_http)?,
         thresholds: CATEGORIES
             .iter()
             .map(|name| {

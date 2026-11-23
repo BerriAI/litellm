@@ -526,6 +526,11 @@ async fn fail_closed_is_503_and_fail_open_is_counted() {
     assert_eq!(refused.error.cause, DriverFailure::Unreachable);
     assert_eq!(GuardrailUnavailable::STATUS, 503);
     assert_eq!(statuses(&outcome), vec![GuardrailStatus::FailedClosed]);
+    assert_eq!(
+        rig.metrics.statuses(),
+        vec![("test_vendor_envelope", GuardrailStatus::FailedClosed)],
+        "a default instance never counts as failed open"
+    );
 
     let open = policy(OnFail::Open, OnFail::Open, Duration::from_secs(5), 0);
     let outcome = run_one(

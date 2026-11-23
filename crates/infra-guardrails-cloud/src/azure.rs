@@ -26,14 +26,6 @@ const KEY_HEADER: &str = "ocp-apim-subscription-key";
 const API_KEY: &str = "api_key";
 const BEARER_TOKEN: &str = "bearer_token";
 
-pub(crate) fn base_url(raw: &str) -> Result<Url, ConfigError> {
-    let base = Url::parse(raw).map_err(|_| invalid("api_base"))?;
-    if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
-        return Err(invalid("api_base"));
-    }
-    Ok(base)
-}
-
 fn secret<'a>(cfg: &'a ResolvedGuardrail, name: &str) -> Option<&'a SecretValue> {
     cfg.secrets.get(name).filter(|s| !s.expose().is_empty())
 }
