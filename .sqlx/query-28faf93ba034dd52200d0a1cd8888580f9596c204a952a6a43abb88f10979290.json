@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, team_id, name, limit_policy, allowed_models, allowed_prompts, priority_class, version FROM projects WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
+  "query": "SELECT id, org_id, team_id, name, limit_policy, allowed_models, allowed_prompts, policies, priority_class, version FROM projects WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -40,11 +40,16 @@
       },
       {
         "ordinal": 7,
+        "name": "policies",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 8,
         "name": "priority_class",
         "type_info": "Text"
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "version",
         "type_info": "Int8"
       }
@@ -62,9 +67,10 @@
       true,
       false,
       false,
+      false,
       true,
       false
     ]
   },
-  "hash": "608dea05e9cd8f968f8a3181d388611d8855839c24a17c4bde1adc6d62054561"
+  "hash": "28faf93ba034dd52200d0a1cd8888580f9596c204a952a6a43abb88f10979290"
 }

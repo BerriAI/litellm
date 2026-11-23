@@ -1,0 +1,77 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT owner_org, policy_name, is_global, team_patterns, key_patterns, model_patterns, tags, priority, is_default, scope_orgs FROM policy_attachments WHERE (owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2) ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "policy_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "is_global",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 3,
+        "name": "team_patterns",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 4,
+        "name": "key_patterns",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 5,
+        "name": "model_patterns",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 6,
+        "name": "tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 7,
+        "name": "priority",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 8,
+        "name": "is_default",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 9,
+        "name": "scope_orgs",
+        "type_info": "UuidArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "0d5d4efa25d3029fd4c8ecf78d79c83d4ad2c3c4b720762116928415bf0f6bfb"
+}
