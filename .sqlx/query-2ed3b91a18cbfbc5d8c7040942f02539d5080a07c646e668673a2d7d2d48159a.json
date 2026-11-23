@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT details::text AS \"d!\" FROM audit_log WHERE action = 'policy.bind'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "d!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2ed3b91a18cbfbc5d8c7040942f02539d5080a07c646e668673a2d7d2d48159a"
+}
