@@ -2,6 +2,7 @@
 //! attachments apply to a request, in which order, how a policy inherits guardrails, when its
 //! condition holds, which status changes are legal, and how a pipeline's steps fold into one verdict.
 
+pub mod block;
 pub mod condition;
 pub mod inherit;
 pub mod matcher;

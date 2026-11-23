@@ -12,6 +12,7 @@ use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::block::GuardrailBlocked;
 use litellm_domain::guardrails::failure::GuardrailUnavailable;
 use litellm_domain::ids::{ApiKeyId, GuardrailId, OrgId, TeamId};
+use litellm_domain::platform::policy::block::PipelineBlocked;
 use litellm_domain::usage::GuardrailUnitName;
 
 /// Which pipeline hooks a plugin subscribes to.
@@ -82,6 +83,8 @@ pub struct UnavailableDetail {
 pub enum RejectDetail {
     GuardrailBlocked(Box<GuardrailBlocked>),
     GuardrailUnavailable(Box<UnavailableDetail>),
+    /// A guardrail pipeline stopped the call without a refusal of a guardrail of its own.
+    PipelineBlocked(Box<PipelineBlocked>),
 }
 
 /// What a plugin decided about the call.

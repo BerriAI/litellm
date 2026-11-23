@@ -19,7 +19,9 @@ use litellm_domain::integrations::consent::{DataCategory, declared_categories};
 use litellm_domain::license::feature::FeatureId;
 use litellm_ports::clock::RandomDraw;
 use litellm_ports::config::{GuardrailConfigRow, GuardrailConfigs, MountScope};
-use litellm_ports::guardrail::{PolicyAttachment, PolicyFailure, PolicySource, ResolveCtx};
+use litellm_ports::guardrail::{
+    PipelinePlan, PolicyAttachment, PolicyFailure, PolicySource, ResolveCtx,
+};
 use serde_json::{Map, Value};
 
 use crate::config::{Snapshot, SnapshotHandle};
@@ -139,6 +141,10 @@ pub struct ResolvedGuardrails {
     pub overrides: BTreeMap<GuardrailId, Map<String, Value>>,
     /// The policies that apply to the request, in application order.
     pub policies: Vec<AppliedPolicy>,
+    /// The pipelines of those policies.
+    pub pipelines: Vec<PipelinePlan>,
+    /// The guardrails the pipelines run step by step, which are not also run on their own.
+    pub managed: BTreeSet<GuardrailId>,
 }
 
 impl ResolvedGuardrails {
@@ -149,6 +155,8 @@ impl ResolvedGuardrails {
             disclosure: BTreeMap::new(),
             overrides: BTreeMap::new(),
             policies: Vec::new(),
+            pipelines: Vec::new(),
+            managed: BTreeSet::new(),
         }
     }
 }
@@ -484,6 +492,8 @@ impl GuardrailResolver {
         candidates.extend(mounted);
         self.require_scoped_license(&licensed_scopes)?;
         let mut policies = Vec::new();
+        let mut pipelines = Vec::new();
+        let mut managed = BTreeSet::new();
         let attachments = self
             .policies
             .attachments(req.ctx)
@@ -499,10 +509,38 @@ impl GuardrailResolver {
                     candidates.push(mount);
                 }
             }
+            if let Some(plan) = attachment.pipeline {
+                for id in plan.guardrails.values() {
+                    let Some(row) = library.admitted(*id)? else {
+                        continue;
+                    };
+                    managed.insert(row.id);
+                    let mounted = candidates
+                        .iter()
+                        .any(|c| c.guardrail == row.id && c.source == MountSource::Policy);
+                    if !mounted {
+                        candidates.push(candidate(row, MountSource::Policy));
+                    }
+                }
+                pipelines.push(plan);
+            }
         }
         let picks = library.request_picks(req.requested)?;
         candidates.extend(picks.iter().map(|pick| pick.candidate));
         let replaced = self.pick_group_members(&library, &mut candidates);
+        let chosen = |id: GuardrailId| replaced.get(&id).copied().unwrap_or(id);
+        let managed: BTreeSet<GuardrailId> = managed.into_iter().map(chosen).collect();
+        let pipelines: Vec<PipelinePlan> = pipelines
+            .into_iter()
+            .map(|plan: PipelinePlan| PipelinePlan {
+                guardrails: plan
+                    .guardrails
+                    .into_iter()
+                    .map(|(name, id)| (name, chosen(id)))
+                    .collect(),
+                ..plan
+            })
+            .collect();
         let opts = self.effective_opts(&req.opts, org)?;
         let (candidates, instances) = self.gate_members(&library, candidates, &opts)?;
         let mut overrides = self.overrides(&library, &picks, &replaced, org)?;
@@ -517,6 +555,8 @@ impl GuardrailResolver {
             disclosure,
             overrides,
             policies,
+            pipelines,
+            managed,
         })
     }
 }
