@@ -61,19 +61,19 @@ impl RouteScope {
 }
 
 /// An enabled route matches when type, scope, minimum level and the CEL filter all agree.
-pub fn matches(r: &AlertRoute, a: &Alert, filter_ok: &dyn Fn(&str) -> bool) -> bool {
+pub fn matches(r: &AlertRoute, a: &Alert, filter_ok: &dyn Fn(&str, &Alert) -> bool) -> bool {
     r.enabled
         && r.pattern.covers(a.alert_type)
         && r.scope.covers(a)
         && a.level >= r.min_level
-        && r.filter.as_deref().is_none_or(filter_ok)
+        && r.filter.as_deref().is_none_or(|f| filter_ok(f, a))
 }
 
 /// The channels to deliver to, in route order; a channel hit by several routes appears once.
 pub fn select(
     routes: &[AlertRoute],
     a: &Alert,
-    filter_ok: &dyn Fn(&str) -> bool,
+    filter_ok: &dyn Fn(&str, &Alert) -> bool,
 ) -> Vec<ChannelId> {
     routes
         .iter()

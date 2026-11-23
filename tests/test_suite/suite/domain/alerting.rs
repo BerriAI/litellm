@@ -111,11 +111,11 @@ fn route(pattern: AlertPattern, scope: RouteScope, min_level: Level, ch: u64) ->
     }
 }
 
-fn accept_all(_: &str) -> bool {
+fn accept_all(_: &str, _: &Alert) -> bool {
     true
 }
 
-fn reject_all(_: &str) -> bool {
+fn reject_all(_: &str, _: &Alert) -> bool {
     false
 }
 
@@ -718,7 +718,7 @@ fn silence_matches_type_scope_and_expiry() {
         starts_at: t(100),
         ends_at: t(200),
     };
-    let check = |s: &Silence, alert: &Alert, now, f: &dyn Fn(&str) -> bool| {
+    let check = |s: &Silence, alert: &Alert, now, f: &dyn Fn(&str, &Alert) -> bool| {
         silenced(std::slice::from_ref(s), alert, t(now), f)
     };
     assert!(check(&silence, &a, 100, &accept_all));

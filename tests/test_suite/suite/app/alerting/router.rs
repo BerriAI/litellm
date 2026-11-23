@@ -19,11 +19,14 @@ use litellm_domain::alerting::{
 };
 use litellm_domain::ids::{ChannelId, EventId, OrgId};
 use litellm_domain::integrations::{DeliveryError, EventBody, EventKind, IntegrationEvent};
+use litellm_infra_guardrails_local::cel::CelAlertFilter;
 use litellm_infra_postgres::alerting::PgAlerts;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::integrations::PgOpsAlertWriter;
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
-use litellm_ports::alerting::{AlertChannel, ChannelCx, ChannelKind, ChannelRow, RenderedAlert};
+use litellm_ports::alerting::{
+    AlertChannel, AlertFilter, ChannelCx, ChannelKind, ChannelRow, RenderedAlert,
+};
 use litellm_ports::clock::Clock;
 use litellm_ports::egress::{Egress, EgressError, EgressResponse};
 use litellm_test_suite::pg::TestDb;
@@ -227,6 +230,14 @@ impl World {
             },
         ));
         AlertRouter::new(repo.clone(), sender, clock.clone())
+    }
+
+    fn router_with_filter(&self, filter: Option<Arc<dyn AlertFilter>>) -> AlertRouter {
+        let router = Self::router_over(&self.pools, &self.clock, &self.repo, &self.channel);
+        match filter {
+            Some(filter) => router.with_filter(filter),
+            None => router,
+        }
     }
 
     fn restarted_router(&self) -> AlertRouter {
@@ -627,6 +638,52 @@ async fn alert_payload_references_request_id_only() {
                 "{leaked} reached the channel: {text}"
             );
         }
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_route_with_a_cel_filter_matches_only_the_alerts_the_filter_names() {
+    bounded(async {
+        let w = World::open("alert_cel_route").await;
+        let channel = w.add_channel(None).await;
+        sqlx::query!(
+            "INSERT INTO alert_routes
+               (id, alert_type, scope_type, min_level, channel_id, filter_cel)
+             VALUES (gen_random_uuid(), '*', 'global', 'low', $1, $2)",
+            to_uuid(channel.ulid()),
+            r#"alert_type == "budget_alerts" && org != """#
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        let budget = w.budget("a-budget");
+        let other = w.alert(
+            EventKind::Alert,
+            Some(w.org()),
+            json!({ "alert_type": "job_failed", "dedup_key": "a-job" }),
+        );
+
+        let bare = w.router_with_filter(None);
+        bare.handle(&[budget.clone(), other.clone()]).await.unwrap();
+        assert!(
+            w.channel.to(channel).is_empty(),
+            "a router without an evaluator never routes on a filter"
+        );
+
+        let filtered = w.router_with_filter(Some(Arc::new(CelAlertFilter::new())));
+        let budget_again = w.budget("a-budget-2");
+        let other_again = w.alert(
+            EventKind::Alert,
+            Some(w.org()),
+            json!({ "alert_type": "job_failed", "dedup_key": "a-job-2" }),
+        );
+        filtered.handle(&[budget_again, other_again]).await.unwrap();
+        let sent = w.channel.to(channel);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].alert_type, AlertType::BudgetAlerts);
         w.close().await;
     })
     .await;
