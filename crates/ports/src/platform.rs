@@ -687,3 +687,213 @@ pub trait PolicyRepo: Send + Sync {
         id: litellm_domain::ids::PolicyId,
     ) -> impl Future<Output = Result<Option<crate::config::PolicyRow>, PolicyRepoError>> + Send;
 }
+
+/// A stored policy version as the admin API shows it: the decoded row with the text columns the
+/// request path does not read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolicyRecord {
+    pub row: crate::config::PolicyRow,
+    pub description: Option<String>,
+    pub parent_version: Option<litellm_domain::ids::PolicyId>,
+    pub condition: Option<serde_json::Value>,
+    pub pipeline: Option<serde_json::Value>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+}
+
+/// What a new draft version of a policy holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPolicyVersion {
+    pub id: litellm_domain::ids::PolicyId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub inherit: Option<String>,
+    pub description: Option<String>,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub condition: Option<serde_json::Value>,
+    pub pipeline: Option<serde_json::Value>,
+}
+
+/// The fields of a draft that a patch replaces.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DraftChange {
+    pub inherit: Option<Option<String>>,
+    pub description: Option<Option<String>>,
+    pub add: Option<Vec<String>>,
+    pub remove: Option<Vec<String>>,
+    pub condition: Option<Option<serde_json::Value>>,
+    pub pipeline: Option<Option<serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyAdminError {
+    #[error("not found")]
+    NotFound,
+    #[error("the policy changed since it was read")]
+    VersionConflict,
+    #[error("only a draft can be edited")]
+    NotDraft,
+    #[error("{0}")]
+    Transition(litellm_domain::platform::policy::state::IllegalTransition),
+    #[error("a production version cannot be deleted")]
+    ProductionDelete,
+    #[error("a stored policy cannot be decoded")]
+    Corrupt,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// A stored attachment with its id and version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttachmentRecord {
+    pub id: litellm_domain::ids::PolicyAttachmentId,
+    pub row: crate::config::PolicyAttachmentRow,
+    pub version: u64,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewAttachment {
+    pub id: litellm_domain::ids::PolicyAttachmentId,
+    pub row: crate::config::PolicyAttachmentRow,
+}
+
+/// One combination of what the requests of a period carried and how many there were.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestShape {
+    pub org: OrgId,
+    pub team_id: TeamId,
+    pub team_alias: String,
+    pub key_id: Option<litellm_domain::ids::ApiKeyId>,
+    pub key_alias: Option<String>,
+    pub model: Option<String>,
+    pub tags: Vec<String>,
+    pub requests: u64,
+}
+
+/// Policy versions and attachments for the management API. A write is one transaction that writes
+/// the row, bumps the configuration revision of its scope and records the audit entry, whose
+/// details hold hashes and counts only.
+pub trait PolicyAdminRepo: Send + Sync {
+    /// Every live version a caller that reaches `orgs` may see (gateway-wide ones included);
+    /// `None` is every organization.
+    fn list(
+        &self,
+        orgs: Option<&[OrgId]>,
+    ) -> impl Future<Output = Result<Vec<PolicyRecord>, PolicyAdminError>> + Send;
+
+    fn get(
+        &self,
+        id: litellm_domain::ids::PolicyId,
+    ) -> impl Future<Output = Result<Option<PolicyRecord>, PolicyAdminError>> + Send;
+
+    /// A new draft numbered after the newest version of the policy.
+    fn create_version(
+        &self,
+        audit: &AuditEntry,
+        new: &NewPolicyVersion,
+    ) -> impl Future<Output = Result<PolicyRecord, PolicyAdminError>> + Send;
+
+    fn update_draft(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PolicyId,
+        expected: u64,
+        change: &DraftChange,
+    ) -> impl Future<Output = Result<PolicyRecord, PolicyAdminError>> + Send;
+
+    /// Moves a version to `to` by the status machine. Promoting to production demotes the current
+    /// production version of the policy in the same transaction.
+    fn set_status(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PolicyId,
+        expected: u64,
+        to: litellm_domain::platform::policy::state::PolicyStatus,
+    ) -> impl Future<Output = Result<PolicyRecord, PolicyAdminError>> + Send;
+
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PolicyId,
+    ) -> impl Future<Output = Result<(), PolicyAdminError>> + Send;
+
+    fn attachments(
+        &self,
+        orgs: Option<&[OrgId]>,
+    ) -> impl Future<Output = Result<Vec<AttachmentRecord>, PolicyAdminError>> + Send;
+
+    fn attachment(
+        &self,
+        id: litellm_domain::ids::PolicyAttachmentId,
+    ) -> impl Future<Output = Result<Option<AttachmentRecord>, PolicyAdminError>> + Send;
+
+    fn create_attachment(
+        &self,
+        audit: &AuditEntry,
+        new: &NewAttachment,
+    ) -> impl Future<Output = Result<AttachmentRecord, PolicyAdminError>> + Send;
+
+    fn update_attachment(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PolicyAttachmentId,
+        expected: u64,
+        row: &crate::config::PolicyAttachmentRow,
+    ) -> impl Future<Output = Result<AttachmentRecord, PolicyAdminError>> + Send;
+
+    fn delete_attachment(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PolicyAttachmentId,
+    ) -> impl Future<Output = Result<(), PolicyAdminError>> + Send;
+
+    /// The distinct shapes of the requests of the last `days` days in `orgs`, at most `limit`.
+    fn request_shapes(
+        &self,
+        orgs: Option<&[OrgId]>,
+        days: u32,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<RequestShape>, PolicyAdminError>> + Send;
+
+    /// Whether the organization and team have a live guardrail named `name` visible to them.
+    fn guardrail_exists(
+        &self,
+        owner: Option<OrgId>,
+        name: &str,
+    ) -> impl Future<Output = Result<bool, PolicyAdminError>> + Send;
+}
+
+/// What an entity a policy can be attached to is, with its organization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyHolder {
+    Team(TeamId),
+    Project(ProjectId),
+    User(UserId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderBinding {
+    pub org: Option<OrgId>,
+    pub team: Option<TeamId>,
+    pub policies: Vec<String>,
+}
+
+/// The policies attached directly to a team, project or user. A write is one transaction that
+/// updates the entity, bumps the configuration revision and records an audit entry with hashes.
+pub trait PolicyBindingRepo: Send + Sync {
+    fn binding(
+        &self,
+        holder: PolicyHolder,
+    ) -> impl Future<Output = Result<Option<HolderBinding>, PolicyAdminError>> + Send;
+
+    fn set_binding(
+        &self,
+        audit: &AuditEntry,
+        holder: PolicyHolder,
+        before: &[String],
+        after: &[String],
+    ) -> impl Future<Output = Result<(), PolicyAdminError>> + Send;
+}

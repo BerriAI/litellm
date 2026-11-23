@@ -1,0 +1,934 @@
+//! The management use cases of the policy engine (design §8.23.2): policies and their versions,
+//! attachments, the impact estimate, and the policies attached directly to a team, project or
+//! user. Every write is validated before it is stored, so that the request path never meets a
+//! policy it cannot resolve. A row the caller cannot read is `NotFound`, exactly like one that does
+//! not exist.
+
+use std::collections::BTreeSet;
+
+use litellm_domain::authz::{Action, AdminResource, Decision, RoleScope, Target, authorize};
+use litellm_domain::ids::{EventId, OrgId, PolicyAttachmentId, PolicyId};
+use litellm_domain::license::feature::FeatureId;
+use litellm_domain::license::gate::GatedConfig;
+use litellm_domain::platform::limits::MAX_BOUND_POLICIES;
+use litellm_domain::platform::policy::condition::{ConditionInvalid, validate_condition};
+use litellm_domain::platform::policy::inherit::{InheritanceGraph, PolicyNode, ensure_acyclic};
+use litellm_domain::platform::policy::matcher::{Attachment, MatchCtx, PolicyMatcher};
+use litellm_domain::platform::policy::pipeline::{PipelineInvalid, validate as validate_pipeline};
+use litellm_domain::platform::policy::state::{IllegalTransition, PolicyStatus};
+use litellm_domain::platform::policy::wire::{parse_condition, parse_pipeline, valid_policy_name};
+use litellm_ports::clock::IdGen;
+use litellm_ports::license::LicenseRepo;
+use litellm_ports::platform::{
+    NewAttachment, NewPolicyVersion, PolicyAdminError, PolicyAdminRepo, PolicyBindingRepo,
+};
+use litellm_ports::tenancy::Actor;
+use serde_json::Value;
+
+use crate::admin::tenancy::audit_entry;
+use crate::license::{Gate, GatedObject, LicenseError};
+
+/// How many shapes of past requests an impact estimate reads.
+pub const IMPACT_SHAPE_LIMIT: u32 = 10_000;
+pub const IMPACT_MAX_DAYS: u32 = 90;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyError {
+    #[error("not found")]
+    NotFound,
+    #[error("not permitted")]
+    Forbidden,
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("a guardrail the policy adds does not exist")]
+    UnknownGuardrail { name: String },
+    #[error("the policy inherits from itself")]
+    InheritanceCycle,
+    #[error("{0}")]
+    Condition(ConditionInvalid),
+    #[error("{0}")]
+    Pipeline(PipelineInvalid),
+    #[error("{0}")]
+    Transition(IllegalTransition),
+    #[error("only a draft can be edited")]
+    NotDraft,
+    #[error("a production version cannot be deleted")]
+    ProductionDelete,
+    #[error("the row changed since it was read")]
+    VersionConflict,
+    #[error("the feature {feature:?} needs a license")]
+    LicenseRequired { feature: FeatureId },
+    #[error("the service is unavailable")]
+    Unavailable,
+}
+
+impl From<PolicyAdminError> for PolicyError {
+    fn from(error: PolicyAdminError) -> PolicyError {
+        match error {
+            PolicyAdminError::NotFound => PolicyError::NotFound,
+            PolicyAdminError::VersionConflict => PolicyError::VersionConflict,
+            PolicyAdminError::NotDraft => PolicyError::NotDraft,
+            PolicyAdminError::Transition(illegal) => PolicyError::Transition(illegal),
+            PolicyAdminError::ProductionDelete => PolicyError::ProductionDelete,
+            PolicyAdminError::Corrupt | PolicyAdminError::Db(_) => {
+                tracing::error!(event = "policy_store_failed", detail = %error);
+                PolicyError::Unavailable
+            }
+        }
+    }
+}
+
+/// What a create writes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatePolicy {
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub inherit: Option<String>,
+    pub description: Option<String>,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub condition: Option<Value>,
+    pub pipeline: Option<Value>,
+}
+
+/// A stored version with what the write found worth saying: a removed guardrail that does not
+/// exist is a warning, not an error.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Saved {
+    pub record: PolicyRecord,
+    pub warnings: Vec<String>,
+}
+
+/// How many requests of a period an attachment would have applied to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Impact {
+    pub requests: u64,
+    pub shapes: u64,
+    pub truncated: bool,
+}
+
+fn decision(actor: &Actor, action: Action, owner: Option<OrgId>) -> bool {
+    let target = Target {
+        org: owner,
+        ..Target::default()
+    };
+    matches!(authorize(&actor.subject, &action, &target), Decision::Allow)
+}
+
+fn actor_orgs(actor: &Actor) -> Vec<OrgId> {
+    let orgs: BTreeSet<OrgId> = actor
+        .subject
+        .grants
+        .iter()
+        .filter_map(|grant| match grant.scope {
+            RoleScope::Org(org) => Some(org),
+            RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
+        })
+        .collect();
+    orgs.into_iter().collect()
+}
+
+/// `None` reaches every organization (a caller that reads gateway-wide rows), `Some` only these.
+fn reach(actor: &Actor, resource: AdminResource) -> Option<Vec<OrgId>> {
+    if decision(actor, Action::Read(resource), None) {
+        None
+    } else {
+        Some(actor_orgs(actor))
+    }
+}
+
+pub struct PolicyAdmin<R, G> {
+    repo: R,
+    ids: G,
+}
+
+struct Parts<'a> {
+    owner: Option<OrgId>,
+    name: &'a str,
+    inherit: Option<&'a str>,
+    add: &'a [String],
+    remove: &'a [String],
+    condition: Option<&'a Value>,
+    pipeline: Option<&'a Value>,
+}
+
+impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
+    pub fn new(repo: R, ids: G) -> PolicyAdmin<R, G> {
+        PolicyAdmin { repo, ids }
+    }
+
+    fn readable(actor: &Actor, record: &PolicyRecord) -> bool {
+        decision(
+            actor,
+            Action::Read(AdminResource::Policies),
+            record.row.owner_org,
+        )
+    }
+
+    async fn load(&self, actor: &Actor, id: PolicyId) -> Result<PolicyRecord, PolicyError> {
+        let record = self.repo.get(id).await?.ok_or(PolicyError::NotFound)?;
+        if Self::readable(actor, &record) {
+            Ok(record)
+        } else {
+            Err(PolicyError::NotFound)
+        }
+    }
+
+    async fn load_for_write(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+    ) -> Result<PolicyRecord, PolicyError> {
+        let record = self.load(actor, id).await?;
+        if decision(
+            actor,
+            Action::Write(AdminResource::Policies),
+            record.row.owner_org,
+        ) {
+            Ok(record)
+        } else {
+            Err(PolicyError::Forbidden)
+        }
+    }
+
+    pub async fn list(&self, actor: &Actor) -> Result<Vec<PolicyRecord>, PolicyError> {
+        let orgs = reach(actor, AdminResource::Policies);
+        let records = self.repo.list(orgs.as_deref()).await?;
+        Ok(records
+            .into_iter()
+            .filter(|record| Self::readable(actor, record))
+            .collect())
+    }
+
+    pub async fn get(&self, actor: &Actor, id: PolicyId) -> Result<PolicyRecord, PolicyError> {
+        self.load(actor, id).await
+    }
+
+    /// The versions of the policy `id` belongs to, oldest first.
+    pub async fn versions(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+    ) -> Result<Vec<PolicyRecord>, PolicyError> {
+        let record = self.load(actor, id).await?;
+        let owner = record.row.owner_org;
+        let all = self
+            .repo
+            .list(Some(owner.as_slice()))
+            .await?
+            .into_iter()
+            .filter(|other| other.row.owner_org == owner && other.row.name == record.row.name)
+            .collect();
+        Ok(all)
+    }
+
+    async fn graph(&self, owner: Option<OrgId>) -> Result<InheritanceGraph, PolicyError> {
+        let visible = self.repo.list(Some(owner.as_slice())).await?;
+        let mut graph = InheritanceGraph::new();
+        for record in visible
+            .iter()
+            .filter(|record| record.row.status == PolicyStatus::Production)
+        {
+            graph.insert(
+                record.row.name.clone(),
+                PolicyNode {
+                    inherit: record.row.inherit.clone(),
+                    ..PolicyNode::default()
+                },
+            );
+        }
+        Ok(graph)
+    }
+
+    /// Checks everything a stored policy must satisfy, and returns the warnings of a removal of a
+    /// guardrail that does not exist.
+    async fn validate(&self, parts: Parts<'_>) -> Result<Vec<String>, PolicyError> {
+        if !valid_policy_name(parts.name) {
+            return Err(PolicyError::Invalid("the policy name is not valid"));
+        }
+        if parts
+            .inherit
+            .is_some_and(|parent| !valid_policy_name(parent))
+        {
+            return Err(PolicyError::Invalid("the parent policy name is not valid"));
+        }
+        if parts
+            .add
+            .iter()
+            .chain(parts.remove)
+            .any(|name| !valid_policy_name(name))
+        {
+            return Err(PolicyError::Invalid("a guardrail name is not valid"));
+        }
+        if let Some(value) = parts.condition {
+            let condition = parse_condition(value)
+                .map_err(|_| PolicyError::Invalid("the condition is malformed"))?;
+            validate_condition(&condition).map_err(PolicyError::Condition)?;
+        }
+        if let Some(parent) = parts.inherit {
+            let mut graph = self.graph(parts.owner).await?;
+            graph.insert(
+                parts.name.to_owned(),
+                PolicyNode {
+                    inherit: Some(parent.to_owned()),
+                    ..PolicyNode::default()
+                },
+            );
+            ensure_acyclic(&graph, parts.name).map_err(|_| PolicyError::InheritanceCycle)?;
+        }
+        let mut warnings = Vec::new();
+        for name in parts.add {
+            if !self.repo.guardrail_exists(parts.owner, name).await? {
+                return Err(PolicyError::UnknownGuardrail { name: name.clone() });
+            }
+        }
+        for name in parts.remove {
+            if !self.repo.guardrail_exists(parts.owner, name).await? {
+                warnings.push(format!("the removed guardrail `{name}` does not exist"));
+            }
+        }
+        if let Some(value) = parts.pipeline {
+            let pipeline = parse_pipeline(value)
+                .map_err(|_| PolicyError::Invalid("the pipeline is malformed"))?;
+            validate_pipeline(&pipeline).map_err(PolicyError::Pipeline)?;
+            for step in &pipeline.steps {
+                if !self
+                    .repo
+                    .guardrail_exists(parts.owner, &step.guardrail)
+                    .await?
+                {
+                    return Err(PolicyError::UnknownGuardrail {
+                        name: step.guardrail.clone(),
+                    });
+                }
+            }
+        }
+        Ok(warnings)
+    }
+
+    pub async fn create(&self, actor: &Actor, request: CreatePolicy) -> Result<Saved, PolicyError> {
+        if !decision(
+            actor,
+            Action::Write(AdminResource::Policies),
+            request.owner_org,
+        ) {
+            return Err(PolicyError::Forbidden);
+        }
+        let warnings = self
+            .validate(Parts {
+                owner: request.owner_org,
+                name: &request.name,
+                inherit: request.inherit.as_deref(),
+                add: &request.add,
+                remove: &request.remove,
+                condition: request.condition.as_ref(),
+                pipeline: request.pipeline.as_ref(),
+            })
+            .await?;
+        let new = NewPolicyVersion {
+            id: PolicyId::new(self.ids.ulid()),
+            owner_org: request.owner_org,
+            name: request.name,
+            inherit: request.inherit,
+            description: request.description,
+            add: request.add,
+            remove: request.remove,
+            condition: request.condition,
+            pipeline: request.pipeline,
+        };
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        let record = self.repo.create_version(&audit, &new).await?;
+        Ok(Saved { record, warnings })
+    }
+
+    pub async fn patch(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+        expected: u64,
+        change: DraftChange,
+    ) -> Result<Saved, PolicyError> {
+        let current = self.load_for_write(actor, id).await?;
+        let inherit = change
+            .inherit
+            .clone()
+            .unwrap_or_else(|| current.row.inherit.clone());
+        let add = change
+            .add
+            .clone()
+            .unwrap_or_else(|| current.row.add.clone());
+        let remove = change
+            .remove
+            .clone()
+            .unwrap_or_else(|| current.row.remove.clone());
+        let condition = change
+            .condition
+            .clone()
+            .unwrap_or_else(|| current.condition.clone());
+        let pipeline = change
+            .pipeline
+            .clone()
+            .unwrap_or_else(|| current.pipeline.clone());
+        let warnings = self
+            .validate(Parts {
+                owner: current.row.owner_org,
+                name: &current.row.name,
+                inherit: inherit.as_deref(),
+                add: &add,
+                remove: &remove,
+                condition: condition.as_ref(),
+                pipeline: pipeline.as_ref(),
+            })
+            .await?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        let record = self
+            .repo
+            .update_draft(&audit, id, expected, &change)
+            .await?;
+        Ok(Saved { record, warnings })
+    }
+
+    /// Moves a version along the status machine; a promotion to production demotes the version
+    /// that was in production, in the same transaction.
+    pub async fn set_status(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+        expected: u64,
+        to: PolicyStatus,
+    ) -> Result<PolicyRecord, PolicyError> {
+        self.load_for_write(actor, id).await?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        Ok(self.repo.set_status(&audit, id, expected, to).await?)
+    }
+
+    pub async fn delete(&self, actor: &Actor, id: PolicyId) -> Result<(), PolicyError> {
+        self.load_for_write(actor, id).await?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        Ok(self.repo.delete(&audit, id).await?)
+    }
+
+    pub async fn attachments(&self, actor: &Actor) -> Result<Vec<AttachmentRecord>, PolicyError> {
+        let orgs = reach(actor, AdminResource::PolicyAttachments);
+        let rows = self.repo.attachments(orgs.as_deref()).await?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| {
+                decision(
+                    actor,
+                    Action::Read(AdminResource::PolicyAttachments),
+                    row.row.owner_org,
+                )
+            })
+            .collect())
+    }
+
+    async fn load_attachment(
+        &self,
+        actor: &Actor,
+        id: PolicyAttachmentId,
+        action: Action,
+    ) -> Result<AttachmentRecord, PolicyError> {
+        let record = self
+            .repo
+            .attachment(id)
+            .await?
+            .ok_or(PolicyError::NotFound)?;
+        let read = Action::Read(AdminResource::PolicyAttachments);
+        if !decision(actor, read, record.row.owner_org) {
+            return Err(PolicyError::NotFound);
+        }
+        if decision(actor, action, record.row.owner_org) {
+            Ok(record)
+        } else {
+            Err(PolicyError::Forbidden)
+        }
+    }
+
+    pub async fn attachment(
+        &self,
+        actor: &Actor,
+        id: PolicyAttachmentId,
+    ) -> Result<AttachmentRecord, PolicyError> {
+        self.load_attachment(actor, id, Action::Read(AdminResource::PolicyAttachments))
+            .await
+    }
+
+    fn check_attachment(row: &PolicyAttachmentRow) -> Result<(), PolicyError> {
+        if !valid_policy_name(&row.policy) {
+            return Err(PolicyError::Invalid("the policy name is not valid"));
+        }
+        if row.owner_org.is_some() && !row.scope_orgs.is_empty() {
+            return Err(PolicyError::Invalid(
+                "an organization's attachment cannot name other organizations",
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn create_attachment(
+        &self,
+        actor: &Actor,
+        row: PolicyAttachmentRow,
+    ) -> Result<AttachmentRecord, PolicyError> {
+        if !decision(
+            actor,
+            Action::Write(AdminResource::PolicyAttachments),
+            row.owner_org,
+        ) {
+            return Err(PolicyError::Forbidden);
+        }
+        Self::check_attachment(&row)?;
+        let new = NewAttachment {
+            id: PolicyAttachmentId::new(self.ids.ulid()),
+            row,
+        };
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        Ok(self.repo.create_attachment(&audit, &new).await?)
+    }
+
+    pub async fn update_attachment(
+        &self,
+        actor: &Actor,
+        id: PolicyAttachmentId,
+        expected: u64,
+        row: PolicyAttachmentRow,
+    ) -> Result<AttachmentRecord, PolicyError> {
+        let current = self
+            .load_attachment(actor, id, Action::Write(AdminResource::PolicyAttachments))
+            .await?;
+        let row = PolicyAttachmentRow {
+            owner_org: current.row.owner_org,
+            ..row
+        };
+        Self::check_attachment(&row)?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        Ok(self
+            .repo
+            .update_attachment(&audit, id, expected, &row)
+            .await?)
+    }
+
+    pub async fn delete_attachment(
+        &self,
+        actor: &Actor,
+        id: PolicyAttachmentId,
+    ) -> Result<(), PolicyError> {
+        self.load_attachment(actor, id, Action::Write(AdminResource::PolicyAttachments))
+            .await?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        Ok(self.repo.delete_attachment(&audit, id).await?)
+    }
+
+    /// The requests of the last `days` days that `row` would have applied to. Only the requests
+    /// of organizations the caller reaches are counted, and an organization's attachment counts
+    /// only that organization's.
+    pub async fn estimate_impact(
+        &self,
+        actor: &Actor,
+        row: &PolicyAttachmentRow,
+        days: u32,
+    ) -> Result<Impact, PolicyError> {
+        if days == 0 || days > IMPACT_MAX_DAYS {
+            return Err(PolicyError::Invalid("`days` is out of range"));
+        }
+        Self::check_attachment(row)?;
+        let read = Action::Read(AdminResource::PolicyAttachments);
+        if !decision(actor, read, row.owner_org) {
+            return Err(PolicyError::Forbidden);
+        }
+        let reached = reach(actor, AdminResource::PolicyAttachments);
+        let orgs: Option<Vec<OrgId>> = match (row.owner_org, reached) {
+            (Some(owner), _) => Some(vec![owner]),
+            (None, reached) => reached,
+        };
+        let shapes = self
+            .repo
+            .request_shapes(orgs.as_deref(), days, IMPACT_SHAPE_LIMIT + 1)
+            .await?;
+        let truncated = shapes.len() > usize::try_from(IMPACT_SHAPE_LIMIT).unwrap_or(usize::MAX);
+        let attachment = Attachment {
+            policy: row.policy.clone(),
+            global: row.global,
+            teams: row.teams.clone(),
+            keys: row.keys.clone(),
+            models: row.models.clone(),
+            tags: row.tags.clone(),
+            priority: row.priority,
+            is_default: row.is_default,
+        };
+        let applies = |shape: &litellm_ports::platform::RequestShape| {
+            let listed = row.scope_orgs.is_empty() || row.scope_orgs.contains(&shape.org);
+            listed
+                && PolicyMatcher::matches(
+                    &attachment,
+                    &MatchCtx {
+                        team_alias: Some(shape.team_alias.clone()),
+                        team_id: Some(shape.team_id.to_string()),
+                        key_alias: shape.key_alias.clone(),
+                        key_id: shape.key_id.map(|id| id.to_string()),
+                        model: shape.model.clone(),
+                        tags: shape.tags.clone(),
+                        ..MatchCtx::default()
+                    },
+                )
+                .is_some()
+        };
+        let counted: Vec<_> = shapes.iter().filter(|shape| applies(shape)).collect();
+        Ok(Impact {
+            requests: counted.iter().map(|shape| shape.requests).sum(),
+            shapes: u64::try_from(counted.len()).unwrap_or(u64::MAX),
+            truncated,
+        })
+    }
+}
+
+/// The policies attached directly to a team, project or user: who may change them, what the license
+/// gate says, and what the audit holds (hashes only).
+pub struct PolicyBindings<R, L, G> {
+    repo: R,
+    gate: Gate<L, G>,
+    ids: G,
+}
+
+impl<R, L, G> PolicyBindings<R, L, G>
+where
+    R: PolicyBindingRepo,
+    L: LicenseRepo + 'static,
+    G: IdGen + 'static,
+{
+    pub fn new(repo: R, gate: Gate<L, G>, ids: G) -> PolicyBindings<R, L, G> {
+        PolicyBindings { repo, gate, ids }
+    }
+
+    fn resource(holder: PolicyHolder) -> AdminResource {
+        match holder {
+            PolicyHolder::Team(_) | PolicyHolder::Project(_) => AdminResource::Teams,
+            PolicyHolder::User(_) => AdminResource::Users,
+        }
+    }
+
+    fn target(
+        holder: PolicyHolder,
+        org: Option<OrgId>,
+        team: Option<litellm_domain::ids::TeamId>,
+    ) -> Target {
+        Target {
+            org,
+            team,
+            owner_user: match holder {
+                PolicyHolder::User(user) => Some(user),
+                PolicyHolder::Team(_) | PolicyHolder::Project(_) => None,
+            },
+            ..Target::default()
+        }
+    }
+
+    async fn load(
+        &self,
+        actor: &Actor,
+        holder: PolicyHolder,
+    ) -> Result<(litellm_ports::platform::HolderBinding, Target), PolicyError> {
+        let binding = self
+            .repo
+            .binding(holder)
+            .await?
+            .ok_or(PolicyError::NotFound)?;
+        let target = Self::target(holder, binding.org, binding.team);
+        let read = Action::Read(Self::resource(holder));
+        if !matches!(authorize(&actor.subject, &read, &target), Decision::Allow) {
+            return Err(PolicyError::NotFound);
+        }
+        Ok((binding, target))
+    }
+
+    pub async fn get(
+        &self,
+        actor: &Actor,
+        holder: PolicyHolder,
+    ) -> Result<Vec<String>, PolicyError> {
+        Ok(self.load(actor, holder).await?.0.policies)
+    }
+
+    /// Replaces the policies attached to `holder`. Attaching the first policies or listing more
+    /// than before needs the `scoped_policies` license; narrowing and clearing never do.
+    pub async fn set(
+        &self,
+        actor: &Actor,
+        holder: PolicyHolder,
+        names: Vec<String>,
+    ) -> Result<(), PolicyError> {
+        let (current, target) = self.load(actor, holder).await?;
+        let write = Action::Write(Self::resource(holder));
+        if !matches!(authorize(&actor.subject, &write, &target), Decision::Allow) {
+            return Err(PolicyError::Forbidden);
+        }
+        let mut names = names;
+        names.sort();
+        names.dedup();
+        if names.len() > MAX_BOUND_POLICIES || names.iter().any(|name| !valid_policy_name(name)) {
+            return Err(PolicyError::Invalid(
+                "a policy name is not valid, or too many are listed",
+            ));
+        }
+        let as_config = |list: &[String]| {
+            (!list.is_empty()).then(|| GatedConfig::Names(list.iter().cloned().collect()))
+        };
+        let (kind, id) = match holder {
+            PolicyHolder::Team(id) => ("team", id.to_string()),
+            PolicyHolder::Project(id) => ("project", id.to_string()),
+            PolicyHolder::User(id) => ("user", id.to_string()),
+        };
+        let object = GatedObject {
+            kind,
+            id,
+            org: current.org,
+        };
+        self.gate
+            .check_write(
+                actor,
+                FeatureId::ScopedPolicies,
+                as_config(&current.policies).as_ref(),
+                as_config(&names).as_ref(),
+                &object,
+            )
+            .await
+            .map_err(|error| match error {
+                LicenseError::LicenseRequired { feature } => {
+                    PolicyError::LicenseRequired { feature }
+                }
+                other => {
+                    tracing::error!(event = "policy_binding_gate_failed", detail = %other);
+                    PolicyError::Unavailable
+                }
+            })?;
+        let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
+        Ok(self
+            .repo
+            .set_binding(&audit, holder, &current.policies, &names)
+            .await?)
+    }
+}
+
+pub use litellm_ports::config::PolicyAttachmentRow;
+pub use litellm_ports::platform::{AttachmentRecord, DraftChange, PolicyHolder, PolicyRecord};
+
+/// What the HTTP edge of the policy engine calls, behind one trait so that a route group holds one
+/// service type.
+pub trait PolicyFlows: Send + Sync + 'static {
+    fn list(
+        &self,
+        actor: &Actor,
+    ) -> impl std::future::Future<Output = Result<Vec<PolicyRecord>, PolicyError>> + Send;
+
+    fn get(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+    ) -> impl std::future::Future<Output = Result<PolicyRecord, PolicyError>> + Send;
+
+    fn versions(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+    ) -> impl std::future::Future<Output = Result<Vec<PolicyRecord>, PolicyError>> + Send;
+
+    fn create(
+        &self,
+        actor: &Actor,
+        request: CreatePolicy,
+    ) -> impl std::future::Future<Output = Result<Saved, PolicyError>> + Send;
+
+    fn patch(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+        expected: u64,
+        change: DraftChange,
+    ) -> impl std::future::Future<Output = Result<Saved, PolicyError>> + Send;
+
+    fn set_status(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+        expected: u64,
+        to: PolicyStatus,
+    ) -> impl std::future::Future<Output = Result<PolicyRecord, PolicyError>> + Send;
+
+    fn delete(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+    ) -> impl std::future::Future<Output = Result<(), PolicyError>> + Send;
+
+    fn attachments(
+        &self,
+        actor: &Actor,
+    ) -> impl std::future::Future<Output = Result<Vec<AttachmentRecord>, PolicyError>> + Send;
+
+    fn attachment(
+        &self,
+        actor: &Actor,
+        id: PolicyAttachmentId,
+    ) -> impl std::future::Future<Output = Result<AttachmentRecord, PolicyError>> + Send;
+
+    fn create_attachment(
+        &self,
+        actor: &Actor,
+        row: PolicyAttachmentRow,
+    ) -> impl std::future::Future<Output = Result<AttachmentRecord, PolicyError>> + Send;
+
+    fn update_attachment(
+        &self,
+        actor: &Actor,
+        id: PolicyAttachmentId,
+        expected: u64,
+        row: PolicyAttachmentRow,
+    ) -> impl std::future::Future<Output = Result<AttachmentRecord, PolicyError>> + Send;
+
+    fn delete_attachment(
+        &self,
+        actor: &Actor,
+        id: PolicyAttachmentId,
+    ) -> impl std::future::Future<Output = Result<(), PolicyError>> + Send;
+
+    fn estimate_impact(
+        &self,
+        actor: &Actor,
+        row: &PolicyAttachmentRow,
+        days: u32,
+    ) -> impl std::future::Future<Output = Result<Impact, PolicyError>> + Send;
+}
+
+impl<R, G> PolicyFlows for PolicyAdmin<R, G>
+where
+    R: PolicyAdminRepo + 'static,
+    G: IdGen + Send + Sync + 'static,
+{
+    async fn list(&self, actor: &Actor) -> Result<Vec<PolicyRecord>, PolicyError> {
+        PolicyAdmin::list(self, actor).await
+    }
+
+    async fn get(&self, actor: &Actor, id: PolicyId) -> Result<PolicyRecord, PolicyError> {
+        PolicyAdmin::get(self, actor, id).await
+    }
+
+    async fn versions(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+    ) -> Result<Vec<PolicyRecord>, PolicyError> {
+        PolicyAdmin::versions(self, actor, id).await
+    }
+
+    async fn create(&self, actor: &Actor, request: CreatePolicy) -> Result<Saved, PolicyError> {
+        PolicyAdmin::create(self, actor, request).await
+    }
+
+    async fn patch(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+        expected: u64,
+        change: DraftChange,
+    ) -> Result<Saved, PolicyError> {
+        PolicyAdmin::patch(self, actor, id, expected, change).await
+    }
+
+    async fn set_status(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+        expected: u64,
+        to: PolicyStatus,
+    ) -> Result<PolicyRecord, PolicyError> {
+        PolicyAdmin::set_status(self, actor, id, expected, to).await
+    }
+
+    async fn delete(&self, actor: &Actor, id: PolicyId) -> Result<(), PolicyError> {
+        PolicyAdmin::delete(self, actor, id).await
+    }
+
+    async fn attachments(&self, actor: &Actor) -> Result<Vec<AttachmentRecord>, PolicyError> {
+        PolicyAdmin::attachments(self, actor).await
+    }
+
+    async fn attachment(
+        &self,
+        actor: &Actor,
+        id: PolicyAttachmentId,
+    ) -> Result<AttachmentRecord, PolicyError> {
+        PolicyAdmin::attachment(self, actor, id).await
+    }
+
+    async fn create_attachment(
+        &self,
+        actor: &Actor,
+        row: PolicyAttachmentRow,
+    ) -> Result<AttachmentRecord, PolicyError> {
+        PolicyAdmin::create_attachment(self, actor, row).await
+    }
+
+    async fn update_attachment(
+        &self,
+        actor: &Actor,
+        id: PolicyAttachmentId,
+        expected: u64,
+        row: PolicyAttachmentRow,
+    ) -> Result<AttachmentRecord, PolicyError> {
+        PolicyAdmin::update_attachment(self, actor, id, expected, row).await
+    }
+
+    async fn delete_attachment(
+        &self,
+        actor: &Actor,
+        id: PolicyAttachmentId,
+    ) -> Result<(), PolicyError> {
+        PolicyAdmin::delete_attachment(self, actor, id).await
+    }
+
+    async fn estimate_impact(
+        &self,
+        actor: &Actor,
+        row: &PolicyAttachmentRow,
+        days: u32,
+    ) -> Result<Impact, PolicyError> {
+        PolicyAdmin::estimate_impact(self, actor, row, days).await
+    }
+}
+
+/// The policies attached directly to a team, project or user, as the HTTP edge calls them.
+pub trait PolicyBindingFlows: Send + Sync + 'static {
+    fn get(
+        &self,
+        actor: &Actor,
+        holder: PolicyHolder,
+    ) -> impl std::future::Future<Output = Result<Vec<String>, PolicyError>> + Send;
+
+    fn set(
+        &self,
+        actor: &Actor,
+        holder: PolicyHolder,
+        names: Vec<String>,
+    ) -> impl std::future::Future<Output = Result<(), PolicyError>> + Send;
+}
+
+impl<R, L, G> PolicyBindingFlows for PolicyBindings<R, L, G>
+where
+    R: PolicyBindingRepo + 'static,
+    L: LicenseRepo + 'static,
+    G: IdGen + Send + Sync + 'static,
+{
+    async fn get(&self, actor: &Actor, holder: PolicyHolder) -> Result<Vec<String>, PolicyError> {
+        PolicyBindings::get(self, actor, holder).await
+    }
+
+    async fn set(
+        &self,
+        actor: &Actor,
+        holder: PolicyHolder,
+        names: Vec<String>,
+    ) -> Result<(), PolicyError> {
+        PolicyBindings::set(self, actor, holder, names).await
+    }
+}

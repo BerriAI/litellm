@@ -162,6 +162,7 @@ define_ulid_id!(
     PromptId,
     PromptVersionId,
     PolicyId,
+    PolicyAttachmentId,
     SkillId,
     BlobId,
     MemoryId,
