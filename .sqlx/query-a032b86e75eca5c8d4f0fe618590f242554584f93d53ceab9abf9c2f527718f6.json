@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,\n                  k.key_hash AS \"key_hash!\", k.state,\n                  k.block_reasons, k.scopes, k.allowed_models, k.allowed_prompts, k.allowed_tags, k.default_tags,\n                  k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,\n                  r.logging_policy,\n                  k.bound_role, k.owner_user_id, k.owner_service_account_id,\n                  k.allowed_cidrs::text[] AS \"allowed_cidrs?\", k.allowed_routes AS \"allowed_routes?\",\n                  (extract(epoch from k.expires_at) * 1000000)::bigint AS \"expires_us\",\n                  (extract(epoch from k.grace_until) * 1000000)::bigint AS \"grace_us\",\n                  (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)\n                      AS \"scope_live!\",\n                  t.blocked AS \"team_blocked!\",\n                  u.status AS \"user_status?\", u.platform_role AS \"user_role?\",\n                  sa.status AS \"sa_status?\"\n             FROM api_keys k\n             JOIN api_keys r ON r.id = k.lineage_root_id\n             JOIN organizations o ON o.id = k.org_id\n             JOIN teams t ON t.id = k.team_id\n             LEFT JOIN projects p ON p.id = k.project_id\n             LEFT JOIN users u ON u.id = k.owner_user_id AND u.deleted_at IS NULL\n             LEFT JOIN service_accounts sa\n                    ON sa.id = k.owner_service_account_id AND sa.deleted_at IS NULL\n            WHERE k.id = $1 AND k.key_hash IS NOT NULL AND k.deleted_at IS NULL",
+  "query": "SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,\n                  k.key_hash AS \"key_hash!\", k.state,\n                  k.block_reasons, k.scopes, k.allowed_models, k.allowed_prompts, k.policies,\n                  k.name AS \"key_name?\", k.allowed_tags, k.default_tags,\n                  k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,\n                  r.logging_policy,\n                  k.bound_role, k.owner_user_id, k.owner_service_account_id,\n                  k.allowed_cidrs::text[] AS \"allowed_cidrs?\", k.allowed_routes AS \"allowed_routes?\",\n                  (extract(epoch from k.expires_at) * 1000000)::bigint AS \"expires_us\",\n                  (extract(epoch from k.grace_until) * 1000000)::bigint AS \"grace_us\",\n                  (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)\n                      AS \"scope_live!\",\n                  t.blocked AS \"team_blocked!\",\n                  u.status AS \"user_status?\", u.platform_role AS \"user_role?\", u.policies AS \"user_policies?\",\n                  sa.status AS \"sa_status?\"\n             FROM api_keys k\n             JOIN api_keys r ON r.id = k.lineage_root_id\n             JOIN organizations o ON o.id = k.org_id\n             JOIN teams t ON t.id = k.team_id\n             LEFT JOIN projects p ON p.id = k.project_id\n             LEFT JOIN users u ON u.id = k.owner_user_id AND u.deleted_at IS NULL\n             LEFT JOIN service_accounts sa\n                    ON sa.id = k.owner_service_account_id AND sa.deleted_at IS NULL\n            WHERE k.id = $1 AND k.key_hash IS NOT NULL AND k.deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -60,96 +60,111 @@
       },
       {
         "ordinal": 11,
-        "name": "allowed_tags",
+        "name": "policies",
         "type_info": "TextArray"
       },
       {
         "ordinal": 12,
-        "name": "default_tags",
-        "type_info": "TextArray"
+        "name": "key_name?",
+        "type_info": "Text"
       },
       {
         "ordinal": 13,
-        "name": "end_user_sources",
+        "name": "allowed_tags",
         "type_info": "TextArray"
       },
       {
         "ordinal": 14,
+        "name": "default_tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 15,
+        "name": "end_user_sources",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 16,
         "name": "priority_class",
         "type_info": "Text"
       },
       {
-        "ordinal": 15,
+        "ordinal": 17,
         "name": "limit_policy",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 16,
+        "ordinal": 18,
         "name": "limit_version",
         "type_info": "Int8"
       },
       {
-        "ordinal": 17,
+        "ordinal": 19,
         "name": "logging_policy",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 18,
+        "ordinal": 20,
         "name": "bound_role",
         "type_info": "Text"
       },
       {
-        "ordinal": 19,
+        "ordinal": 21,
         "name": "owner_user_id",
         "type_info": "Uuid"
       },
       {
-        "ordinal": 20,
+        "ordinal": 22,
         "name": "owner_service_account_id",
         "type_info": "Uuid"
       },
       {
-        "ordinal": 21,
+        "ordinal": 23,
         "name": "allowed_cidrs?",
         "type_info": "TextArray"
       },
       {
-        "ordinal": 22,
+        "ordinal": 24,
         "name": "allowed_routes?",
         "type_info": "TextArray"
       },
       {
-        "ordinal": 23,
+        "ordinal": 25,
         "name": "expires_us",
         "type_info": "Int8"
       },
       {
-        "ordinal": 24,
+        "ordinal": 26,
         "name": "grace_us",
         "type_info": "Int8"
       },
       {
-        "ordinal": 25,
+        "ordinal": 27,
         "name": "scope_live!",
         "type_info": "Bool"
       },
       {
-        "ordinal": 26,
+        "ordinal": 28,
         "name": "team_blocked!",
         "type_info": "Bool"
       },
       {
-        "ordinal": 27,
+        "ordinal": 29,
         "name": "user_status?",
         "type_info": "Text"
       },
       {
-        "ordinal": 28,
+        "ordinal": 30,
         "name": "user_role?",
         "type_info": "Text"
       },
       {
-        "ordinal": 29,
+        "ordinal": 31,
+        "name": "user_policies?",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 32,
         "name": "sa_status?",
         "type_info": "Text"
       }
@@ -172,6 +187,8 @@
       false,
       false,
       false,
+      true,
+      false,
       false,
       true,
       true,
@@ -189,8 +206,9 @@
       false,
       false,
       true,
+      false,
       false
     ]
   },
-  "hash": "dcd53b13677375560d55f2da617056280c8a1b308915d2f85a9dcc197aec78ae"
+  "hash": "a032b86e75eca5c8d4f0fe618590f242554584f93d53ceab9abf9c2f527718f6"
 }

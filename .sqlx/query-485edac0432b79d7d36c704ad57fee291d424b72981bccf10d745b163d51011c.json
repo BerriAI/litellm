@@ -1,0 +1,83 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_org, name, version_no, status, inherit_policy_name, guardrails_add, guardrails_remove, condition, pipeline, version FROM policies WHERE status = 'production' AND deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "version_no",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "inherit_policy_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "guardrails_add",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 7,
+        "name": "guardrails_remove",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 8,
+        "name": "condition",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 9,
+        "name": "pipeline",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 10,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "485edac0432b79d7d36c704ad57fee291d424b72981bccf10d745b163d51011c"
+}
