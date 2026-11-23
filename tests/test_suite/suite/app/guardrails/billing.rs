@@ -74,6 +74,7 @@ struct Case {
     priced: bool,
     in_spend: bool,
     free_on_failure: bool,
+    provider: &'static str,
     row: &'static str,
     stream_policy: Option<&'static str>,
     params: Option<&'static str>,
@@ -89,6 +90,7 @@ impl Case {
             priced: true,
             in_spend: true,
             free_on_failure: false,
+            provider: "bedrock",
             row: PRICED_ROW,
             stream_policy: None,
             params: None,
@@ -132,7 +134,7 @@ impl GuardrailDriver for PaidDriver {
 
     fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
         self.case.priced.then(|| Metering {
-            provider: "bedrock".to_owned(),
+            provider: self.case.provider.to_owned(),
             model: self.case.row.to_owned(),
             units: vec![UnitRule {
                 unit: GuardrailUnitName::new(UNIT),
@@ -508,6 +510,34 @@ async fn a_guardrail_without_a_catalog_price_refuses_the_request() {
         );
         assert_eq!(ran.calls.load(Ordering::SeqCst), 0);
         assert!(ops(&ran.rig, ran.request).await.is_empty());
+        ran.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_paid_prompt_shield_without_a_catalog_price_refuses_the_request() {
+    bounded(async {
+        let ran = run(
+            "gr_bill_shield",
+            Case {
+                provider: "azure",
+                row: "prompt_shield",
+                in_spend: true,
+                ..Case::new(Answer::Units(1))
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                ran.outcome,
+                Err(AppError::Admission(AdmissionFailure::Unboundable(_)))
+            ),
+            "{:?}",
+            ran.outcome.as_ref().err()
+        );
+        assert_eq!(ran.calls.load(Ordering::SeqCst), 0);
         ran.rig.close().await;
     })
     .await;

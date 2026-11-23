@@ -19,8 +19,7 @@ use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::{Direction, TextRef};
 use litellm_domain::guardrails::verdict::{
-    BlockPresentation, BlockStatus, Blocked, Detection, DetectionLabel, GuardrailEdits, TextEdit,
-    Verdict,
+    Detection, DetectionLabel, GuardrailEdits, TextEdit, Verdict,
 };
 use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig, is_valid_region};
@@ -37,11 +36,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::common::{Piece, blocked, max_calls, pieces, within_bound};
+
 const SIGNING_SERVICE: &str = "bedrock";
 const ACCESS_KEY: &str = "access_key_id";
 const SECRET_KEY: &str = "secret_access_key";
 const SESSION_TOKEN: &str = "session_token";
-const BLOCK_REASON: &str = "the request was blocked by the cloud guardrail";
 const CATEGORY: &str = "bedrock_guardrail";
 const IDENTIFIER_MAX: usize = 2048;
 /// Characters sent in one `ApplyGuardrail` call. The reference gives no per-request limit, so
@@ -74,10 +74,12 @@ struct Config {
     region: String,
     api_base: Option<String>,
     max_chunk_chars: Option<usize>,
+    max_calls_per_request: Option<usize>,
 }
 
 struct Settings {
     max_chunk_chars: usize,
+    max_calls: usize,
     guardrail_id: String,
     guardrail_version: String,
     region: String,
@@ -154,6 +156,7 @@ fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
     }
     Ok(Settings {
         max_chunk_chars,
+        max_calls: max_calls(wire.max_calls_per_request)?,
         guardrail_id: wire.guardrail_id,
         guardrail_version: wire.guardrail_version,
         region: wire.region,
@@ -199,32 +202,6 @@ fn apply_body(source: &str, texts: &[&str]) -> Value {
         "source": source,
         "content": texts.iter().map(|t| json!({ "text": { "text": t } })).collect::<Vec<_>>(),
     })
-}
-
-/// A stretch of one input text, at most `max` characters long.
-struct Piece {
-    text: usize,
-    body: String,
-}
-
-fn pieces(texts: &[&TextRef], max: usize) -> Vec<Piece> {
-    let mut out = Vec::new();
-    for (index, text) in texts.iter().enumerate() {
-        let mut rest = text.text.as_str();
-        while !rest.is_empty() {
-            let end = rest
-                .char_indices()
-                .nth(max)
-                .map_or(rest.len(), |(at, _)| at);
-            let (head, tail) = rest.split_at(end);
-            out.push(Piece {
-                text: index,
-                body: head.to_owned(),
-            });
-            rest = tail;
-        }
-    }
-    out
 }
 
 /// Consecutive pieces packed into calls of at most `max` characters each.
@@ -294,23 +271,6 @@ fn report_usage(cx: &GuardrailCx<'_>, answer: &Value) {
         let count = usage.get(name).and_then(Value::as_u64).unwrap_or(0);
         cx.units.report(GuardrailUnitName::new(name), count);
     }
-}
-
-fn blocked(name: &str) -> Verdict {
-    let report = Detection {
-        categories: DetectionLabel::new(CATEGORY).into_iter().collect(),
-        score: None,
-        entities: Vec::new(),
-    };
-    Verdict::Block(Blocked {
-        guardrail: name.to_owned(),
-        reason: BLOCK_REASON.to_owned(),
-        categories: report.categories.clone(),
-        detection: Some(report),
-        presentation: BlockPresentation::Error {
-            status: BlockStatus::BadRequest,
-        },
-    })
 }
 
 #[derive(Debug, Default)]
@@ -428,7 +388,9 @@ impl GuardrailDriver for BedrockDriver {
                 .collect();
             let pieces = pieces(&texts, s.max_chunk_chars);
             let mut replaced: Vec<Option<String>> = vec![None; pieces.len()];
-            for call in calls(&pieces, s.max_chunk_chars) {
+            let planned = calls(&pieces, s.max_chunk_chars);
+            within_bound(planned.len(), s.max_calls)?;
+            for call in planned {
                 let bodies: Vec<&str> = pieces
                     .get(call.clone())
                     .ok_or(DriverFailure::Error)?
@@ -448,10 +410,10 @@ impl GuardrailDriver for BedrockDriver {
                                     *slot = Some(text);
                                 }
                             }
-                            _ => return Ok(blocked(self.name())),
+                            _ => return Ok(blocked(self.name(), CATEGORY)),
                         }
                     }
-                    Some("GUARDRAIL_INTERVENED") => return Ok(blocked(self.name())),
+                    Some("GUARDRAIL_INTERVENED") => return Ok(blocked(self.name(), CATEGORY)),
                     _ => return Err(DriverFailure::Error),
                 }
             }

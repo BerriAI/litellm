@@ -23,10 +23,12 @@ pub enum DriverKind {
     LitellmContentFilter,
     BannedKeywords,
     Bedrock,
+    AzureTextModerations,
+    AzurePromptShield,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 17] = [
+    pub const ALL: [DriverKind; 19] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -44,6 +46,8 @@ impl DriverKind {
         DriverKind::LitellmContentFilter,
         DriverKind::BannedKeywords,
         DriverKind::Bedrock,
+        DriverKind::AzureTextModerations,
+        DriverKind::AzurePromptShield,
     ];
 
     pub fn name(self) -> &'static str {
@@ -65,6 +69,8 @@ impl DriverKind {
             DriverKind::LitellmContentFilter => "litellm_content_filter",
             DriverKind::BannedKeywords => "banned_keywords",
             DriverKind::Bedrock => "bedrock",
+            DriverKind::AzureTextModerations => "azure/text_moderations",
+            DriverKind::AzurePromptShield => "azure/prompt_shield",
         }
     }
 
@@ -88,6 +94,9 @@ impl DriverKind {
             "litellm_content_filter" => Some(DriverKind::LitellmContentFilter),
             "banned_keywords" => Some(DriverKind::BannedKeywords),
             "bedrock" => Some(DriverKind::Bedrock),
+            "azure/text_moderations" => Some(DriverKind::AzureTextModerations),
+            "azure_content_safety" => Some(DriverKind::AzureTextModerations),
+            "azure/prompt_shield" => Some(DriverKind::AzurePromptShield),
             _ => None,
         }
     }
@@ -111,6 +120,8 @@ impl DriverKind {
             DriverKind::LitellmContentFilter => &[DataCategory::Content],
             DriverKind::BannedKeywords => &[DataCategory::Content],
             DriverKind::Bedrock => &[DataCategory::Content],
+            DriverKind::AzureTextModerations => &[DataCategory::Content],
+            DriverKind::AzurePromptShield => &[DataCategory::Content],
         }
     }
 
@@ -133,6 +144,8 @@ impl DriverKind {
             DriverKind::LitellmContentFilter => &[],
             DriverKind::BannedKeywords => &[],
             DriverKind::Bedrock => &[],
+            DriverKind::AzureTextModerations => &[],
+            DriverKind::AzurePromptShield => &[],
         }
     }
 
@@ -155,6 +168,8 @@ impl DriverKind {
             DriverKind::LitellmContentFilter => None,
             DriverKind::BannedKeywords => Some(FeatureId::EntGuardrailBannedKeywords),
             DriverKind::Bedrock => None,
+            DriverKind::AzureTextModerations => None,
+            DriverKind::AzurePromptShield => None,
         }
     }
 
@@ -177,6 +192,8 @@ impl DriverKind {
             DriverKind::LitellmContentFilter => None,
             DriverKind::BannedKeywords => None,
             DriverKind::Bedrock => None,
+            DriverKind::AzureTextModerations => None,
+            DriverKind::AzurePromptShield => None,
         }
     }
 }
