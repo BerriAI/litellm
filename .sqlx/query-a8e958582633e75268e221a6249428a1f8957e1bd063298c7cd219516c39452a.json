@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO alert_routes\n                   (id, alert_type, scope_type, scope_id, min_level, channel_id, filter_cel,\n                    digest_interval_s, enabled)\n                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "Int4",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a8e958582633e75268e221a6249428a1f8957e1bd063298c7cd219516c39452a"
+}

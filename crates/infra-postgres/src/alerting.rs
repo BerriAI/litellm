@@ -14,16 +14,19 @@ use litellm_domain::ids::{
     ChannelId, CredentialId, DeploymentId, OperationId, OrgId, RequestId, TeamId,
 };
 use litellm_ports::alerting::{
-    AlertDelivery, AlertRepo, AlertStateRow, ChannelKind, ChannelRow, ConsumerLag, CoreChannelRepo,
-    EmailEventSettings, EmailEventSettingsStore, HangingOperation, HangingRepo, RecipientRepo,
+    AlertAdminRepo, AlertDelivery, AlertRepo, AlertStateRow, ChannelKind, ChannelRow, ConsumerLag,
+    CoreChannelRepo, EmailEventSettings, EmailEventSettingsStore, HangingOperation, HangingRepo,
+    RecipientRepo, StoredRoute, StoredSilence,
 };
 use litellm_ports::integration::RepoError;
+use litellm_ports::tenancy::AuditEntry;
 use serde_json::Value;
 use sqlx::PgPool;
 
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::integrations::{Boxed, repo_db};
 use crate::pools::PgPools;
+use crate::tenancy::{Audited, write_audit};
 
 const ANY_TYPE: &str = "*";
 
@@ -445,6 +448,381 @@ impl ConsumerLag for PgAlerts {
             .await
             .map_err(repo_db)?;
             at.map(|at| ts_from_micros(at).map_err(repo_db)).transpose()
+        })
+    }
+}
+
+fn level_name(level: Level) -> &'static str {
+    match level {
+        Level::Low => "low",
+        Level::Medium => "medium",
+        Level::High => "high",
+    }
+}
+
+fn pattern_name(pattern: AlertPattern) -> &'static str {
+    match pattern {
+        AlertPattern::Any => ANY_TYPE,
+        AlertPattern::Type(t) => t.name(),
+    }
+}
+
+fn scope_columns(scope: &RouteScope) -> (&'static str, Option<uuid::Uuid>) {
+    match scope {
+        RouteScope::Global => ("global", None),
+        RouteScope::Org(org) => ("org", Some(to_uuid(org.ulid()))),
+        RouteScope::Team { team, .. } => ("team", Some(to_uuid(team.ulid()))),
+    }
+}
+
+fn scope_owner(scope: &RouteScope) -> (Option<OrgId>, Option<TeamId>) {
+    match scope {
+        RouteScope::Global => (None, None),
+        RouteScope::Org(org) => (Some(*org), None),
+        RouteScope::Team { org, team } => (Some(*org), Some(*team)),
+    }
+}
+
+fn matcher_of(silence: &Silence) -> Value {
+    let scope = match &silence.scope {
+        RouteScope::Global => serde_json::json!({ "type": "global" }),
+        RouteScope::Org(org) => serde_json::json!({ "type": "org", "org_id": org.to_string() }),
+        RouteScope::Team { org, team } => serde_json::json!({
+            "type": "team", "org_id": org.to_string(), "team_id": team.to_string()
+        }),
+    };
+    let mut matcher = serde_json::json!({
+        "alert_type": pattern_name(silence.pattern),
+        "scope": scope,
+    });
+    if let (Some(filter), Some(object)) = (&silence.filter, matcher.as_object_mut()) {
+        object.insert("filter".to_owned(), Value::String(filter.clone()));
+    }
+    matcher
+}
+
+impl AlertAdminRepo for PgAlerts {
+    fn create_channel<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        row: &'a ChannelRow,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(repo_db)?;
+            sqlx::query!(
+                "INSERT INTO alert_channels (id, kind, owner_org, config, credential_id)
+                 VALUES ($1, $2, $3, $4, $5)",
+                to_uuid(row.id.ulid()),
+                row.kind.name(),
+                row.owner_org.map(|org| to_uuid(org.ulid())),
+                row.config,
+                row.credential.map(|c| to_uuid(c.ulid()))
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(repo_db)?;
+            write_audit(
+                &mut tx,
+                audit,
+                Audited {
+                    action: "alert_channel.create",
+                    target_kind: "alert_channel",
+                    target_id: row.id.to_string(),
+                    org: row.owner_org,
+                    team: None,
+                },
+            )
+            .await
+            .map_err(repo_db)?;
+            tx.commit().await.map_err(repo_db)
+        })
+    }
+
+    fn channels(&self) -> Boxed<'_, Result<Vec<ChannelRow>, RepoError>> {
+        Box::pin(async move {
+            let rows = sqlx::query!(
+                "SELECT id, kind, owner_org, config, credential_id, status
+                   FROM alert_channels ORDER BY id"
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|row| {
+                    Some(ChannelRow {
+                        id: ChannelId::new(from_uuid(row.id)),
+                        kind: ChannelKind::resolve(&row.kind)?,
+                        owner_org: row.owner_org.map(|org| OrgId::new(from_uuid(org))),
+                        config: row.config,
+                        credential: row
+                            .credential_id
+                            .map(|credential| CredentialId::new(from_uuid(credential))),
+                        active: row.status == "active",
+                    })
+                })
+                .collect())
+        })
+    }
+
+    fn delete_channel<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        row: &'a ChannelRow,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(repo_db)?;
+            let removed = sqlx::query!(
+                "DELETE FROM alert_channels WHERE id = $1",
+                to_uuid(row.id.ulid())
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(repo_db)?
+            .rows_affected();
+            if removed == 0 {
+                return Err(RepoError::NotFound);
+            }
+            write_audit(
+                &mut tx,
+                audit,
+                Audited {
+                    action: "alert_channel.delete",
+                    target_kind: "alert_channel",
+                    target_id: row.id.to_string(),
+                    org: row.owner_org,
+                    team: None,
+                },
+            )
+            .await
+            .map_err(repo_db)?;
+            tx.commit().await.map_err(repo_db)
+        })
+    }
+
+    fn create_route<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        stored: &'a StoredRoute,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            let route = &stored.route;
+            let (scope_type, scope_id) = scope_columns(&route.scope);
+            let digest = route
+                .digest_interval
+                .map(|d| i32::try_from(d.as_secs()))
+                .transpose()
+                .map_err(repo_db)?;
+            let mut tx = self.pool.begin().await.map_err(repo_db)?;
+            sqlx::query!(
+                "INSERT INTO alert_routes
+                   (id, alert_type, scope_type, scope_id, min_level, channel_id, filter_cel,
+                    digest_interval_s, enabled)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                to_uuid(stored.id),
+                pattern_name(route.pattern),
+                scope_type,
+                scope_id,
+                level_name(route.min_level),
+                to_uuid(route.channel.ulid()),
+                route.filter,
+                digest,
+                route.enabled
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(repo_db)?;
+            let (org, team) = scope_owner(&route.scope);
+            write_audit(
+                &mut tx,
+                audit,
+                Audited {
+                    action: "alert_route.create",
+                    target_kind: "alert_route",
+                    target_id: stored.id.to_string(),
+                    org,
+                    team,
+                },
+            )
+            .await
+            .map_err(repo_db)?;
+            tx.commit().await.map_err(repo_db)
+        })
+    }
+
+    fn stored_routes(&self) -> Boxed<'_, Result<Vec<StoredRoute>, RepoError>> {
+        Box::pin(async move {
+            let rows = sqlx::query!(
+                r#"SELECT r.id, r.alert_type, r.scope_type, r.scope_id, t.org_id AS "team_org?",
+                          r.min_level, r.channel_id, r.filter_cel, r.digest_interval_s, r.enabled
+                     FROM alert_routes r
+                     LEFT JOIN teams t ON r.scope_type = 'team' AND t.id = r.scope_id
+                    ORDER BY r.id"#
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|row| {
+                    Some(StoredRoute {
+                        id: from_uuid(row.id),
+                        route: AlertRoute {
+                            pattern: pattern_of(&row.alert_type)?,
+                            scope: scope_of(&row.scope_type, row.scope_id, row.team_org)?,
+                            min_level: level_of(&row.min_level)?,
+                            channel: ChannelId::new(from_uuid(row.channel_id)),
+                            filter: row.filter_cel,
+                            enabled: row.enabled,
+                            digest_interval: row
+                                .digest_interval_s
+                                .and_then(|s| u64::try_from(s).ok())
+                                .map(Duration::from_secs),
+                        },
+                    })
+                })
+                .collect())
+        })
+    }
+
+    fn delete_route<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        stored: &'a StoredRoute,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(repo_db)?;
+            let removed =
+                sqlx::query!("DELETE FROM alert_routes WHERE id = $1", to_uuid(stored.id))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(repo_db)?
+                    .rows_affected();
+            if removed == 0 {
+                return Err(RepoError::NotFound);
+            }
+            let (org, team) = scope_owner(&stored.route.scope);
+            write_audit(
+                &mut tx,
+                audit,
+                Audited {
+                    action: "alert_route.delete",
+                    target_kind: "alert_route",
+                    target_id: stored.id.to_string(),
+                    org,
+                    team,
+                },
+            )
+            .await
+            .map_err(repo_db)?;
+            tx.commit().await.map_err(repo_db)
+        })
+    }
+
+    fn create_silence<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        stored: &'a StoredSilence,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(repo_db)?;
+            sqlx::query!(
+                "INSERT INTO alert_silences (id, matcher, starts_at, ends_at, created_by, reason)
+                 VALUES ($1, $2,
+                         timestamptz 'epoch' + $3::bigint * interval '1 microsecond',
+                         timestamptz 'epoch' + $4::bigint * interval '1 microsecond', $5, $6)",
+                to_uuid(stored.id),
+                matcher_of(&stored.silence),
+                ts_to_micros(stored.silence.starts_at),
+                ts_to_micros(stored.silence.ends_at),
+                stored.created_by,
+                stored.reason
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(repo_db)?;
+            let (org, team) = scope_owner(&stored.silence.scope);
+            write_audit(
+                &mut tx,
+                audit,
+                Audited {
+                    action: "alert_silence.create",
+                    target_kind: "alert_silence",
+                    target_id: stored.id.to_string(),
+                    org,
+                    team,
+                },
+            )
+            .await
+            .map_err(repo_db)?;
+            tx.commit().await.map_err(repo_db)
+        })
+    }
+
+    fn stored_silences(&self) -> Boxed<'_, Result<Vec<StoredSilence>, RepoError>> {
+        Box::pin(async move {
+            let rows = sqlx::query!(
+                r#"SELECT id, matcher, created_by, reason,
+                          (extract(epoch FROM starts_at) * 1000000)::bigint AS "starts!",
+                          (extract(epoch FROM ends_at) * 1000000)::bigint AS "ends!"
+                     FROM alert_silences ORDER BY id"#
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let (starts, ends) = (
+                    ts_from_micros(row.starts).map_err(repo_db)?,
+                    ts_from_micros(row.ends).map_err(repo_db)?,
+                );
+                match silence_of(&row.matcher, starts, ends) {
+                    Some(silence) => out.push(StoredSilence {
+                        id: from_uuid(row.id),
+                        silence,
+                        created_by: row.created_by,
+                        reason: row.reason,
+                    }),
+                    None => tracing::warn!("alert silence is unreadable and is skipped"),
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn delete_silence<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        stored: &'a StoredSilence,
+    ) -> Boxed<'a, Result<(), RepoError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(repo_db)?;
+            let removed = sqlx::query!(
+                "DELETE FROM alert_silences WHERE id = $1",
+                to_uuid(stored.id)
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(repo_db)?
+            .rows_affected();
+            if removed == 0 {
+                return Err(RepoError::NotFound);
+            }
+            let (org, team) = scope_owner(&stored.silence.scope);
+            write_audit(
+                &mut tx,
+                audit,
+                Audited {
+                    action: "alert_silence.delete",
+                    target_kind: "alert_silence",
+                    target_id: stored.id.to_string(),
+                    org,
+                    team,
+                },
+            )
+            .await
+            .map_err(repo_db)?;
+            tx.commit().await.map_err(repo_db)
         })
     }
 }
