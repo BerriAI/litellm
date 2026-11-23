@@ -6,14 +6,16 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use http::StatusCode;
 use litellm_app::policy::admin::{
-    AttachmentRecord, CreatePolicy, DraftChange, PolicyAttachmentRow, PolicyBindingFlows,
-    PolicyError, PolicyFlows, PolicyHolder, PolicyRecord, Saved,
+    AttachmentRecord, Comparison, CreatePolicy, DraftChange, Overview, PolicyAttachmentRow,
+    PolicyBindingFlows, PolicyError, PolicyFlows, PolicyHolder, PolicyRecord, ResolvedVersion,
+    Saved,
 };
+use litellm_app::policy::preview::{DryRun, PolicyPreviewFlows, Preview, PreviewRequest};
 use litellm_domain::ids::{OrgId, PolicyAttachmentId, PolicyId, ProjectId, TeamId, UserId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::platform::policy::state::PolicyStatus;
@@ -53,6 +55,19 @@ impl From<PolicyError> for AdminError {
                 "illegal_transition",
                 &reason.to_string(),
             ),
+            PolicyError::SeedManaged => AdminError::new(
+                StatusCode::CONFLICT,
+                "seed_managed",
+                "the policy is managed by the seed import",
+            ),
+            PolicyError::PolicyMissing => AdminError::new(
+                StatusCode::NOT_FOUND,
+                "policy_not_found",
+                "the policy has no production version, create and promote it first",
+            ),
+            PolicyError::NotComparable => {
+                AdminError::bad_request("the two versions are not versions of one policy")
+            }
             PolicyError::NotDraft => AdminError::new(
                 StatusCode::CONFLICT,
                 "not_draft",
@@ -187,6 +202,12 @@ where
                 .delete(remove::<Au, S>),
         )
         .route("/admin/v1/policies/{id}/versions", get(versions::<Au, S>))
+        .route("/admin/v1/policies/compare", get(compare::<Au, S>))
+        .route("/admin/v1/policies/usage/overview", get(overview::<Au, S>))
+        .route(
+            "/admin/v1/policies/{id}/resolved-guardrails",
+            get(resolved::<Au, S>),
+        )
         .route("/admin/v1/policies/{id}/status", put(status::<Au, S>))
         .route(
             "/admin/v1/policy-attachments",
@@ -599,4 +620,197 @@ where
         .set(&caller.actor, id.holder(), body.policies)
         .await?;
     Ok(no_content())
+}
+
+async fn compare<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let named = |key: &str| {
+        query
+            .as_deref()
+            .unwrap_or_default()
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+            .map(str::to_owned)
+            .ok_or_else(|| AdminError::bad_request("`a` and `b` name the two versions"))
+    };
+    let (a, b): (PolicyId, PolicyId) = (path_id(&named("a")?)?, path_id(&named("b")?)?);
+    let comparison = st.service.compare(&caller.actor, a, b).await?;
+    Ok(ok(&comparison_json(&comparison)))
+}
+
+fn comparison_json(comparison: &Comparison) -> Value {
+    json!({
+        "a": policy_json(&comparison.left),
+        "b": policy_json(&comparison.right),
+        "changed_fields": comparison.changed,
+    })
+}
+
+async fn resolved<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let id: PolicyId = path_id(&id)?;
+    let resolved = st.service.resolved_guardrails(&caller.actor, id).await?;
+    Ok(ok(&resolved_json(&resolved)))
+}
+
+fn resolved_json(resolved: &ResolvedVersion) -> Value {
+    json!({
+        "resolved_guardrails": resolved.guardrails,
+        "inheritance_chain": resolved.chain,
+    })
+}
+
+async fn overview<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let overview = st.service.overview(&caller.actor).await?;
+    Ok(ok(&overview_json(&overview)))
+}
+
+fn overview_json(overview: &Overview) -> Value {
+    json!({
+        "versions": {
+            "draft": overview.versions.draft,
+            "published": overview.versions.published,
+            "production": overview.versions.production,
+        },
+        "attachments": overview.attachments,
+        "global_attachments": overview.global_attachments,
+        "direct_attachments": {
+            "keys": overview.direct.keys,
+            "teams": overview.direct.teams,
+            "projects": overview.direct.projects,
+            "users": overview.direct.users,
+        },
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveBody {
+    #[serde(default)]
+    org_id: Option<OrgId>,
+    #[serde(default)]
+    team_alias: Option<String>,
+    #[serde(default)]
+    key_alias: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    metadata: serde_json::Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PipelineBody {
+    #[serde(default)]
+    org_id: Option<OrgId>,
+    pipeline: Value,
+    text: String,
+}
+
+/// `POST /admin/v1/policies/resolve` and `POST /admin/v1/policies/test-pipeline`: what a described
+/// request would get, and a dry run of a pipeline.
+pub fn preview_router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    S: PolicyPreviewFlows,
+{
+    Router::new()
+        .route("/admin/v1/policies/resolve", post(resolve::<Au, S>))
+        .route(
+            "/admin/v1/policies/test-pipeline",
+            post(test_pipeline::<Au, S>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+fn preview_json(preview: &Preview) -> Value {
+    json!({
+        "matching_policies": preview
+            .policies
+            .iter()
+            .map(|policy| json!({
+                "policy": policy.name,
+                "matched_via": policy.via,
+                "guardrails": policy.guardrails,
+            }))
+            .collect::<Vec<_>>(),
+        "resolved_guardrails": preview.guardrails,
+    })
+}
+
+async fn resolve<Au: AdminAuthority, S: PolicyPreviewFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: ResolveBody = json_body(&parts.headers, body).await?;
+    let preview = st
+        .service
+        .resolve(
+            &caller.actor,
+            PreviewRequest {
+                org: body.org_id,
+                team_alias: body.team_alias,
+                key_alias: body.key_alias,
+                model: body.model,
+                tags: body.tags,
+                metadata: body.metadata,
+            },
+        )
+        .await?;
+    Ok(ok(&preview_json(&preview)))
+}
+
+fn dry_run_json(run: &DryRun) -> Value {
+    json!({
+        "terminal_action": run.terminal,
+        "message": run.message,
+        "step_results": run
+            .steps
+            .iter()
+            .map(|step| json!({"step": step.step, "result": step.result.name()}))
+            .collect::<Vec<_>>(),
+    })
+}
+
+async fn test_pipeline<Au: AdminAuthority, S: PolicyPreviewFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: PipelineBody = json_body(&parts.headers, body).await?;
+    let run = st
+        .service
+        .test_pipeline(&caller.actor, body.org_id, &body.pipeline, &body.text)
+        .await?;
+    Ok(ok(&dry_run_json(&run)))
 }

@@ -27,7 +27,11 @@ impl<R: PolicyRepo> SnapshotPolicySource<R> {
 }
 
 /// The guardrail `name` the organization can see: its own, else a gateway-wide one.
-fn guardrail<'a>(snapshot: &'a Snapshot, org: OrgId, name: &str) -> Option<&'a GuardrailConfigRow> {
+pub(super) fn guardrail<'a>(
+    snapshot: &'a Snapshot,
+    org: OrgId,
+    name: &str,
+) -> Option<&'a GuardrailConfigRow> {
     let own = snapshot
         .orgs
         .get(&org)

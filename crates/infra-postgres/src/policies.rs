@@ -13,7 +13,7 @@ use litellm_ports::config::{
     ConfigScope, PolicyAttachmentRow, PolicyConfigs, PolicyRow, SnapshotError,
 };
 use litellm_ports::platform::{
-    AttachmentRecord, DraftChange, HolderBinding, NewAttachment, NewPolicyVersion,
+    AttachmentRecord, DirectCounts, DraftChange, HolderBinding, NewAttachment, NewPolicyVersion,
     PolicyAdminError, PolicyAdminRepo, PolicyBindingRepo, PolicyHolder,
     PolicyRecord as AdminPolicy, PolicyRepo, PolicyRepoError, RequestShape,
 };
@@ -236,6 +236,7 @@ struct DbPolicy {
     parent_version_id: Option<Uuid>,
     inherit_policy_name: Option<String>,
     description: Option<String>,
+    managed_by: Option<String>,
     guardrails_add: Vec<String>,
     guardrails_remove: Vec<String>,
     condition: Option<Value>,
@@ -250,6 +251,7 @@ fn record_of(r: DbPolicy) -> Result<AdminPolicy, PolicyAdminError> {
     let pipeline = present(r.pipeline.clone());
     let parent = r.parent_version_id.map(|id| PolicyId::new(from_uuid(id)));
     let (created, updated) = (r.created_us, r.updated_us);
+    let managed_by = r.managed_by.clone();
     let row = policy_row(PolicyRecord {
         id: r.id,
         owner_org: r.owner_org,
@@ -267,6 +269,7 @@ fn record_of(r: DbPolicy) -> Result<AdminPolicy, PolicyAdminError> {
     Ok(AdminPolicy {
         row,
         description: r.description,
+        managed_by_seed: managed_by.as_deref() == Some("seed"),
         parent_version: parent,
         condition,
         pipeline,
@@ -282,7 +285,7 @@ async fn fetch_record(
     let row = sqlx::query_as!(
         DbPolicy,
         r#"SELECT id, owner_org, name, version_no, status, parent_version_id, inherit_policy_name,
-                  description, guardrails_add, guardrails_remove, condition, pipeline, version,
+                  description, managed_by, guardrails_add, guardrails_remove, condition, pipeline, version,
                   (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
                   (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!"
              FROM policies WHERE id = $1 AND deleted_at IS NULL"#,
@@ -375,7 +378,7 @@ impl PolicyAdminRepo for PgPolicyRepo {
         let rows = sqlx::query_as!(
             DbPolicy,
             r#"SELECT id, owner_org, name, version_no, status, parent_version_id, inherit_policy_name,
-                      description, guardrails_add, guardrails_remove, condition, pipeline, version,
+                      description, managed_by, guardrails_add, guardrails_remove, condition, pipeline, version,
                       (extract(epoch from created_at) * 1000000)::bigint AS "created_us!",
                       (extract(epoch from updated_at) * 1000000)::bigint AS "updated_us!"
                  FROM policies
@@ -805,6 +808,61 @@ impl PolicyAdminRepo for PgPolicyRepo {
                 })
             })
             .collect()
+    }
+
+    async fn direct_counts(
+        &self,
+        orgs: Option<&[OrgId]>,
+    ) -> Result<DirectCounts, PolicyAdminError> {
+        let (all, ids) = in_org(orgs);
+        let count = |n: i64| u64::try_from(n).map_err(admin_db);
+        let keys = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM api_keys
+                WHERE deleted_at IS NULL AND cardinality(policies) > 0
+                  AND ($1::boolean OR org_id = ANY($2))"#,
+            all,
+            &ids
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(admin_db)?;
+        let teams = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM teams
+                WHERE deleted_at IS NULL AND cardinality(policies) > 0
+                  AND ($1::boolean OR org_id = ANY($2))"#,
+            all,
+            &ids
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(admin_db)?;
+        let projects = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM projects
+                WHERE deleted_at IS NULL AND cardinality(policies) > 0
+                  AND ($1::boolean OR org_id = ANY($2))"#,
+            all,
+            &ids
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(admin_db)?;
+        let users = if all {
+            sqlx::query_scalar!(
+                r#"SELECT count(*) AS "n!" FROM users
+                    WHERE deleted_at IS NULL AND cardinality(policies) > 0"#
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(admin_db)?
+        } else {
+            0
+        };
+        Ok(DirectCounts {
+            keys: count(keys)?,
+            teams: count(teams)?,
+            projects: count(projects)?,
+            users: count(users)?,
+        })
     }
 
     async fn guardrail_exists(
