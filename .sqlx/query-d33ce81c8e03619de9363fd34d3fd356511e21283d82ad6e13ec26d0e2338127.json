@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM projects\n                WHERE deleted_at IS NULL AND cardinality(policies) > 0\n                  AND ($1::boolean OR org_id = ANY($2))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d33ce81c8e03619de9363fd34d3fd356511e21283d82ad6e13ec26d0e2338127"
+}
