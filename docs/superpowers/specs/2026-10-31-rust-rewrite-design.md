@@ -5192,7 +5192,14 @@ pipeline 执行器：
 - 租户边界：不可读的行与不存在的行同为 404；读到但不可写为 403；全局行的写需要对 `None` 组织的写权限（平台管理员），平台只读角色可读附件；`estimate-impact` 在分析池（只读副本）上读过去 N 天（1 到 90）`origin = user` 的请求形状（按组织、team 别名、key 别名、请求模型名、tags 分组，最多 10000 组，超出标 `truncated`），在 Rust 里用同一个 `PolicyMatcher` 判定，只统计调用者可达组织，组织私有附件只统计本组织，全局附件只统计 `scope_orgs` 列出的组织。
 - 直接挂载写入：`PolicyBindings::set` 先按调用者对该实体的读权限（不可读 404）与写权限（403）裁决，再走 `Gate::check_write(ScopedPolicies)`：首次挂载或扩大需要 `scoped_policies`（403 `license_required`），收窄与清空不需要；project 的权限按 `Teams`，user 的权限按 `Users`（用户没有组织，所以组织管理员对用户的写为 404，平台管理员可写）。写入是一个事务：更新实体、递增版本、对 team 与 project 递增所属组织的配置 revision（user 递增全局 revision，使主体缓存失效）、写审计，审计 details 只含名称集合的 sha256 与个数，不含名称。
 - 审计：策略写入的 details 只含 `version_no`、状态、`add` 与 `remove` 名称集合的哈希与 `condition`、`pipeline` 的哈希；附件的 details 只含各模式列表的哈希、优先级与个数。
-- 未交付并登记：`compare`、`resolved-guardrails`、`resolve`、`test-pipeline`、`usage/overview` 五条路由；配置文件 seed 的 policy 修改 409（`policies` 表没有 `managed_by` 列，需要用户裁定是否加列）；附件写入时"策略必须有 production 版本"（旧系统 404）未强制，运行时对没有 production 版本的附件策略名不应用并告警；HTTP 层的路由级测试（`api_http::policies`）未写，路由与错误映射只由编译与 clippy 覆盖。
+- 补完（用户标准裁定"取推荐项"，原"未交付并登记"的五项均已交付）：
+  - `policies` 表新增 `managed_by text CHECK (managed_by IN ('seed'))`（`scripts/schema.sql` 先改，再改 Rust，再 sqlx-prepare），`PolicyRecord.managed_by_seed` 由该列映射；对 seed 策略的修改、状态变更、删除（`load_for_write`）以及给 seed 策略名新建版本（`create`）返回 409 `seed_managed`（`PolicyError::SeedManaged`）。seed 导入本身随 Task 54 装配，本任务只交付列与拒绝规则。
+  - 附件写入时其策略必须有 production 版本，否则 404（`PolicyError::PolicyMissing`），与旧系统一致；运行时对没有 production 版本的附件策略名仍不应用并告警（附件可在策略降级后残留）。
+  - 五条路由：`GET /admin/v1/policies/compare?a=&b=`（两个版本必须同名同组织，否则 `NotComparable` 为 400，返回字段级差异 `changed`）、`GET /admin/v1/policies/{id}/resolved-guardrails`（用 production 继承图加上本次记录叠加，经 `resolve_guardrails` 求值，求值失败为 503 而不是空结果）、`POST /admin/v1/policies/resolve`（`PolicyPreview::resolve`，调用与请求路径同一个 `PolicyResolver::collect`，同一份快照，所引用的 guardrail 在配置里不存在时 fail-closed 为 503）、`POST /admin/v1/policies/test-pipeline`（`PolicyPreview::test_pipeline`，先 `parse_pipeline` 与 `validate`，再要求每个步骤的 guardrail 对该组织存在，最后交给 `PipelineDryRun` 端口；权限为 `policy:test`，调用者不可达的组织返回 404）、`GET /admin/v1/policies/usage/overview`（各状态版本数、附件数、全局附件数与直接挂载数，只统计调用者可达组织）。
+  - HTTP 路由级测试 `http_identity::admin_policies`（12 个用例）覆盖路由、错误映射与跨组织 404；`tests/test_suite/suite/app/policy/admin.rs` 覆盖 seed 409 与附件的 production 前置检查。
+  - 变异：五条路由的变异批次中 compare 的同策略检查、seed 守卫、preview 的组织检查、`require_production` 全部被杀；resolved-guardrails 叠加行的变异首版（删行）在 `deny(warnings)` 下不可编译，改为 `entry().or_insert()`（保留 production 节点而不叠加当前记录）后首次存活，补上"对 production 同名的 draft 版本求值取该 draft 自己的 guardrail"的断言后被杀，五个变异全部被杀。
+  - 仍登记的债务：`PipelineDryRun` 没有生产实现（试跑一个 pipeline 需要以组织的 guardrail 实例驱动，随 Task 54 装配）；`PolicyDefinition` 的 AssistModel、DefinitionTester 同样随 Task 54；CEL 条件的生产 `CelRunner`（解析必须在独立线程上进行，panic 视为解析失败）与 `route` CEL 变量保持原登记。
+
 
 实现回写（P9 Task 13b，用户标准裁定"取推荐项"，偏离与补充已记录）：
 - 内置数据：`crates/domain/data/policy_templates.json` 是 `litellm/policy_templates_backup.json` 的拷贝（18 个模板，`include_str!`），列表与 id 查找读同一份 `builtin()`，没有远程刷新（计划里"可选远程刷新"未实现，登记）。

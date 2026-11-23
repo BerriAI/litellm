@@ -413,7 +413,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`policy_inheritance_cycle_is_422`、`add_unknown_guardrail_is_422_remove_unknown_is_warning`、`production_promotion_demotes_the_previous_production_in_one_transaction`（并发两次提升只有一个成功）、`draft_to_production_is_rejected`、`seed_policy_modification_is_409`、`org_admin_cannot_write_global_policy_or_global_attachment`、`estimate_impact_never_counts_other_orgs_requests`（跨租户）、`attachment_with_foreign_org_scope_is_422`、`unlicensed_direct_attachment_write_follows_the_gate_matrix`（扩大与新增 403，收窄与删除成功，P6 门控矩阵）、`test_pipeline_runs_without_billing_a_real_call`、`stale_if_match_is_rejected`、`policy_changes_bump_the_org_config_revision_in_the_same_transaction`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::policy::admin:: api_http::policies::`，`sqlx-prepare --check`。
 - [ ] **Step 5: 提交** `feat(policy): policy and attachment admin api with write-time validation`。
-- **实现回写（E-P9T13）**：并发提升被串行化而非"只有一个成功"，五条路由与 seed 409 与附件的 production 前置检查未交付，详见设计 §8.23.2 实现回写。
+- **实现回写（E-P9T13）**：并发提升被串行化而非"只有一个成功"；五条路由、seed 409（`policies.managed_by`）、附件的 production 前置检查与路由级测试已补完，`PipelineDryRun` 生产实现随 Task 54，详见设计 §8.23.2 实现回写。
 
 ### Task 13b: `policy-templates`：内置模板、enrich、suggest 与 test（§8.23.2 模板与辅助接口，E-7）
 
