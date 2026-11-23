@@ -431,9 +431,11 @@ async fn org_admin_cannot_write_global_policy_or_global_attachment() {
             svc.create_attachment(&org, row.clone()).await.unwrap_err(),
             PolicyError::Forbidden
         );
-        svc.create(&w.root, create(None, "global-p", &["g"]))
+        let global = svc
+            .create(&w.root, create(None, "global-p", &["g"]))
             .await
             .unwrap();
+        promote(&svc, &w.root, global.record.row.id).await.unwrap();
         svc.create_attachment(&w.root, row).await.unwrap();
         w.close().await;
     })
@@ -462,6 +464,9 @@ async fn another_orgs_policy_and_attachment_do_not_exist_for_an_org_admin() {
             is_default: false,
             scope_orgs: Vec::new(),
         };
+        promote(&svc, &org_admin(w.b.org), theirs.record.row.id)
+            .await
+            .unwrap();
         let attachment = svc
             .create_attachment(&org_admin(w.b.org), row)
             .await
@@ -815,6 +820,243 @@ async fn a_production_version_cannot_be_deleted_and_a_deleted_one_is_gone() {
         )
         .await
         .unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+fn plain_row(owner: Option<OrgId>, policy: &str) -> PolicyAttachmentRow {
+    PolicyAttachmentRow {
+        owner_org: owner,
+        policy: policy.to_owned(),
+        global: owner.is_none(),
+        teams: Vec::new(),
+        keys: Vec::new(),
+        models: Vec::new(),
+        tags: Vec::new(),
+        priority: None,
+        is_default: false,
+        scope_orgs: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn an_attachment_needs_a_production_policy_the_owner_can_see() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_admin_attach_production").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        guard(&w, "global-g", None).await;
+        let svc = admin(&w);
+        let actor = org_admin(w.a.org);
+        let draft = svc
+            .create(&actor, create(Some(w.a.org), "p", &["g"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.create_attachment(&actor, plain_row(Some(w.a.org), "p"))
+                .await
+                .unwrap_err(),
+            PolicyError::PolicyMissing
+        );
+        assert_eq!(
+            svc.create_attachment(&actor, plain_row(Some(w.a.org), "nobody"))
+                .await
+                .unwrap_err(),
+            PolicyError::PolicyMissing
+        );
+        promote(&svc, &actor, draft.record.row.id).await.unwrap();
+        let made = svc
+            .create_attachment(&actor, plain_row(Some(w.a.org), "p"))
+            .await
+            .unwrap();
+        let other = svc
+            .create(&actor, create(Some(w.a.org), "q", &["g"]))
+            .await
+            .unwrap();
+        promote(&svc, &actor, other.record.row.id).await.unwrap();
+        assert_eq!(
+            svc.update_attachment(&actor, made.id, made.version, plain_row(None, "missing"))
+                .await
+                .unwrap_err(),
+            PolicyError::PolicyMissing,
+            "a change is held to the same rule"
+        );
+
+        let global = svc
+            .create(&w.root, create(None, "gp", &["global-g"]))
+            .await
+            .unwrap();
+        promote(&svc, &w.root, global.record.row.id).await.unwrap();
+        svc.create_attachment(&actor, plain_row(Some(w.a.org), "gp"))
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.create_attachment(&w.root, plain_row(None, "p"))
+                .await
+                .unwrap_err(),
+            PolicyError::PolicyMissing,
+            "a global attachment cannot name an organization's policy"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_seed_policy_cannot_be_changed_promoted_deleted_or_versioned() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_admin_seed").await;
+        guard(&w, "g", Some(w.a.org)).await;
+        let svc = admin(&w);
+        let actor = org_admin(w.a.org);
+        let saved = svc
+            .create(&actor, create(Some(w.a.org), "p", &["g"]))
+            .await
+            .unwrap();
+        let id = saved.record.row.id;
+        sqlx::query!(
+            "UPDATE policies SET managed_by = 'seed' WHERE id = $1",
+            to_uuid(id.ulid())
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        let version = saved.record.row.version;
+        assert_eq!(
+            svc.set_status(&actor, id, version, PolicyStatus::Published)
+                .await
+                .unwrap_err(),
+            PolicyError::SeedManaged
+        );
+        let change = DraftChange {
+            inherit: None,
+            description: Some(None),
+            add: None,
+            remove: None,
+            condition: None,
+            pipeline: None,
+        };
+        assert_eq!(
+            svc.patch(&actor, id, version, change).await.unwrap_err(),
+            PolicyError::SeedManaged
+        );
+        assert_eq!(
+            svc.delete(&actor, id).await.unwrap_err(),
+            PolicyError::SeedManaged
+        );
+        assert_eq!(
+            svc.create(&actor, create(Some(w.a.org), "p", &["g"]))
+                .await
+                .unwrap_err(),
+            PolicyError::SeedManaged
+        );
+        svc.create(&actor, create(Some(w.a.org), "other", &["g"]))
+            .await
+            .unwrap();
+        assert!(svc.get(&actor, id).await.unwrap().managed_by_seed);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn compare_resolves_and_overview_stay_inside_the_callers_organizations() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_admin_reads").await;
+        for name in ["g1", "g2"] {
+            guard(&w, name, Some(w.a.org)).await;
+        }
+        let svc = admin(&w);
+        let actor = org_admin(w.a.org);
+        let base = svc
+            .create(&actor, create(Some(w.a.org), "base", &["g1"]))
+            .await
+            .unwrap();
+        promote(&svc, &actor, base.record.row.id).await.unwrap();
+        let child = svc
+            .create(
+                &actor,
+                CreatePolicy {
+                    inherit: Some("base".to_owned()),
+                    remove: strings(&["g1"]),
+                    ..create(Some(w.a.org), "child", &["g2"])
+                },
+            )
+            .await
+            .unwrap();
+        let resolved = svc
+            .resolved_guardrails(&actor, child.record.row.id)
+            .await
+            .unwrap();
+        assert_eq!(resolved.guardrails, strings(&["g2"]));
+        assert_eq!(resolved.chain, strings(&["base", "child"]));
+
+        let next = svc
+            .create(&actor, create(Some(w.a.org), "base", &["g1", "g2"]))
+            .await
+            .unwrap();
+        let comparison = svc
+            .compare(&actor, base.record.row.id, next.record.row.id)
+            .await
+            .unwrap();
+        assert_eq!(comparison.changed, ["guardrails_add"]);
+        assert_eq!(
+            svc.compare(&actor, base.record.row.id, child.record.row.id)
+                .await
+                .unwrap_err(),
+            PolicyError::NotComparable
+        );
+        let stranger = org_admin(w.b.org);
+        assert_eq!(
+            svc.compare(&stranger, base.record.row.id, next.record.row.id)
+                .await
+                .unwrap_err(),
+            PolicyError::NotFound
+        );
+        let mine = svc.overview(&actor).await.unwrap();
+        assert_eq!(
+            (
+                mine.versions.draft,
+                mine.versions.production,
+                mine.attachments
+            ),
+            (2, 1, 0)
+        );
+        assert_eq!(svc.overview(&stranger).await.unwrap().versions.draft, 0);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn overview_counts_the_entities_that_carry_policies_directly() {
+    bounded(async {
+        let w = GuardrailWorld::new("pol_admin_direct_counts").await;
+        let svc = admin(&w);
+        PolicyFixture::set_team(&w.pool, w.a.team.ulid(), &strings(&["p"]))
+            .await
+            .unwrap();
+        PolicyFixture::set_team(&w.pool, w.b.team.ulid(), &strings(&["p"]))
+            .await
+            .unwrap();
+        PolicyFixture::set_project(&w.pool, w.a.project.ulid(), &strings(&["p"]))
+            .await
+            .unwrap();
+        PolicyFixture::set_key(&w.pool, w.a.key.ulid(), &strings(&["p"]))
+            .await
+            .unwrap();
+        let mine = svc.overview(&org_admin(w.a.org)).await.unwrap();
+        assert_eq!(
+            (
+                mine.direct.teams,
+                mine.direct.projects,
+                mine.direct.keys,
+                mine.direct.users
+            ),
+            (1, 1, 1, 0)
+        );
+        let all = svc.overview(&w.root).await.unwrap();
+        assert_eq!((all.direct.teams, all.direct.users), (2, 0));
         w.close().await;
     })
     .await;
