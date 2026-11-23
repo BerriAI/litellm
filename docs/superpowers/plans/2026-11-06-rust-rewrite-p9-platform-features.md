@@ -441,6 +441,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**（golden 夹具逐分支取自参考源映射函数，夹具首行写参考源文件与行号，两个方向各一组）：`decisions::systemone_to_ir_golden_per_question_kind`、`decisions::ir_to_openai_golden_per_question_kind`、`openai_to_ir_to_systemone_roundtrip_preserves_caller_keys_and_order`、`question_count_bounds_1_to_128`、`extraction_accepts_only_data_url_images_and_at_most_4`、`extraction_unknown_top_level_key_is_error_unless_drop_params`、`refusal_maps_in_both_directions`、`box_question_geometry_is_preserved`、`bridge_never_invents_answers_for_unanswered_questions`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现，纯函数。** [ ] **Step 4: 过滤测试** `domain::decisions::`。
 - [ ] **Step 5: 提交** `feat(domain): decisions ir with systemone and openai bridges`。
+- **实现回写（E-P9T14）**：IR 只保留 `Predicate`（`Noul` 与 `Predicate` 同一题型），`IrRefusal` 为 `IrAnswer::Refusal`；`bridge` 内联在 `mod.rs`；SystemOne 形态问题顺序按名字排序（`Value` 的对象键序）；`call.py` 的运行时裁剪随 Task 15，详见设计 §8.23.3 实现回写。
 
 ### Task 15: Decisions 与 extraction 端点、provider 端口与透传路由（§8.23.3 新设计，A.2 Decisions 三条）
 
