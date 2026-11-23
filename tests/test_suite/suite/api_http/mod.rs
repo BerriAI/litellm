@@ -38,6 +38,7 @@ use ulid::Ulid;
 use crate::support::{LogBuf, bounded};
 
 mod admission_http;
+mod alerting;
 mod error;
 mod guardrail_errors;
 mod inference;

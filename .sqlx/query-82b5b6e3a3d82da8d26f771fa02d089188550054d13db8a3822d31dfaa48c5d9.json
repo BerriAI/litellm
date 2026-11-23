@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO alert_deliveries (id, alert_type, dedup_key, channel_id, template, result)\n                 VALUES (gen_random_uuid(), 'budget_alerts', $1, $2, 'budget', 'delivered')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "82b5b6e3a3d82da8d26f771fa02d089188550054d13db8a3822d31dfaa48c5d9"
+}

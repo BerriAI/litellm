@@ -556,6 +556,22 @@ impl AlertAdmin {
         Ok(row)
     }
 
+    /// One channel the caller may read; one it may not read is `NotFound`.
+    pub async fn channel(
+        &self,
+        actor: &Actor,
+        id: ChannelId,
+    ) -> Result<ChannelRow, AlertAdminError> {
+        let row = self
+            .alerts
+            .channel(id)
+            .await
+            .map_err(store_failure)?
+            .ok_or(AlertAdminError::NotFound)?;
+        readable(actor, row.owner_org)?;
+        Ok(row)
+    }
+
     pub async fn update_channel(
         &self,
         actor: &Actor,
