@@ -1,0 +1,602 @@
+//! `/admin/v1/policies`, `/admin/v1/policy-attachments` and the policies attached to a team,
+//! project or user (design §8.23.2; plan Task 13). A create answers `201`, a patch of a draft and a
+//! change of status carry `If-Match` with the row's version, and a validation failure is `422` with
+//! the finding in `code`. Conditions and pipelines are shown to those who may read the policy.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use axum::routing::{get, post, put};
+use http::StatusCode;
+use litellm_app::policy::admin::{
+    AttachmentRecord, CreatePolicy, DraftChange, PolicyAttachmentRow, PolicyBindingFlows,
+    PolicyError, PolicyFlows, PolicyHolder, PolicyRecord, Saved,
+};
+use litellm_domain::ids::{OrgId, PolicyAttachmentId, PolicyId, ProjectId, TeamId, UserId};
+use litellm_domain::license::feature::FeatureId;
+use litellm_domain::platform::policy::state::PolicyStatus;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+
+use super::error::AdminError;
+use super::extract::{AdminAuthority, AdminCaller, Group, IfMatch, Page, json_body};
+use super::{created, no_content, ok, path_id};
+use crate::session::PublicEdge;
+
+fn unprocessable(code: &'static str, message: &str) -> AdminError {
+    AdminError::new(StatusCode::UNPROCESSABLE_ENTITY, code, message)
+}
+
+impl From<PolicyError> for AdminError {
+    fn from(error: PolicyError) -> AdminError {
+        match error {
+            PolicyError::NotFound => AdminError::not_found(),
+            PolicyError::Forbidden => AdminError::forbidden(),
+            PolicyError::Invalid(reason) => AdminError::bad_request(reason),
+            PolicyError::UnknownGuardrail { name } => unprocessable(
+                "unknown_guardrail",
+                "a guardrail the policy names does not exist",
+            )
+            .with_details(json!({"guardrail": name})),
+            PolicyError::InheritanceCycle => unprocessable(
+                "inheritance_cycle",
+                "the policy inherits from itself through its parents",
+            ),
+            PolicyError::Condition(reason) => {
+                unprocessable("invalid_condition", &reason.to_string())
+            }
+            PolicyError::Pipeline(reason) => unprocessable("invalid_pipeline", &reason.to_string()),
+            PolicyError::Transition(reason) => AdminError::new(
+                StatusCode::CONFLICT,
+                "illegal_transition",
+                &reason.to_string(),
+            ),
+            PolicyError::NotDraft => AdminError::new(
+                StatusCode::CONFLICT,
+                "not_draft",
+                "only a draft version can be edited",
+            ),
+            PolicyError::ProductionDelete => AdminError::new(
+                StatusCode::CONFLICT,
+                "production_version",
+                "a production version cannot be deleted, move it to published first",
+            ),
+            PolicyError::VersionConflict => AdminError::version_conflict(),
+            PolicyError::LicenseRequired { feature } => license_required(feature),
+            PolicyError::Unavailable => AdminError::unavailable(),
+        }
+    }
+}
+
+fn license_required(feature: FeatureId) -> AdminError {
+    AdminError::license_required(feature)
+}
+
+fn policy_json(record: &PolicyRecord) -> Value {
+    let row = &record.row;
+    json!({
+        "id": row.id,
+        "owner_org_id": row.owner_org,
+        "name": row.name,
+        "version_no": row.version_no,
+        "status": row.status.as_str(),
+        "parent_version_id": record.parent_version,
+        "inherit": row.inherit,
+        "description": record.description,
+        "guardrails_add": row.add,
+        "guardrails_remove": row.remove,
+        "condition": record.condition,
+        "pipeline": record.pipeline,
+        "created_at": record.created_at.to_string(),
+        "updated_at": record.updated_at.to_string(),
+        "version": row.version,
+    })
+}
+
+fn saved_json(saved: &Saved) -> Value {
+    json!({"policy": policy_json(&saved.record), "warnings": saved.warnings})
+}
+
+fn attachment_json(record: &AttachmentRecord) -> Value {
+    let row = &record.row;
+    json!({
+        "id": record.id,
+        "owner_org_id": row.owner_org,
+        "policy": row.policy,
+        "scope": row.global.then_some("*"),
+        "teams": row.teams,
+        "keys": row.keys,
+        "models": row.models,
+        "tags": row.tags,
+        "priority": row.priority,
+        "is_default": row.is_default,
+        "scope_org_ids": row.scope_orgs,
+        "created_at": record.created_at.to_string(),
+        "updated_at": record.updated_at.to_string(),
+        "version": record.version,
+    })
+}
+
+fn double<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateBody {
+    #[serde(default)]
+    owner_org_id: Option<OrgId>,
+    name: String,
+    #[serde(default)]
+    inherit: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    guardrails_add: Vec<String>,
+    #[serde(default)]
+    guardrails_remove: Vec<String>,
+    #[serde(default)]
+    condition: Option<Value>,
+    #[serde(default)]
+    pipeline: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchBody {
+    #[serde(default, deserialize_with = "double")]
+    inherit: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double")]
+    description: Option<Option<String>>,
+    #[serde(default)]
+    guardrails_add: Option<Vec<String>>,
+    #[serde(default)]
+    guardrails_remove: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "double")]
+    condition: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "double")]
+    pipeline: Option<Option<Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusBody {
+    status: String,
+}
+
+pub fn router<Au, S>(auth: Au, service: Arc<S>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/policies",
+            get(list::<Au, S>).post(create::<Au, S>),
+        )
+        .route(
+            "/admin/v1/policies/{id}",
+            get(read::<Au, S>)
+                .patch(patch::<Au, S>)
+                .delete(remove::<Au, S>),
+        )
+        .route("/admin/v1/policies/{id}/versions", get(versions::<Au, S>))
+        .route("/admin/v1/policies/{id}/status", put(status::<Au, S>))
+        .route(
+            "/admin/v1/policy-attachments",
+            get(list_attachments::<Au, S>).post(create_attachment::<Au, S>),
+        )
+        .route(
+            "/admin/v1/policy-attachments/estimate-impact",
+            post(estimate::<Au, S>),
+        )
+        .route(
+            "/admin/v1/policy-attachments/{id}",
+            get(read_attachment::<Au, S>)
+                .put(update_attachment::<Au, S>)
+                .delete(remove_attachment::<Au, S>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+type St<Au, S> = Group<Au, S>;
+
+async fn list<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    page: Page,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let records = st.service.list(&caller.actor).await?;
+    Ok(page.reply(records, |record| record.row.id.to_string(), policy_json))
+}
+
+async fn create<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let (parts, body) = req.into_parts();
+    let body: CreateBody = json_body(&parts.headers, body).await?;
+    let saved = st
+        .service
+        .create(
+            &caller.actor,
+            CreatePolicy {
+                owner_org: body.owner_org_id,
+                name: body.name,
+                inherit: body.inherit,
+                description: body.description,
+                add: body.guardrails_add,
+                remove: body.guardrails_remove,
+                condition: body.condition,
+                pipeline: body.pipeline,
+            },
+        )
+        .await?;
+    Ok(created(&saved_json(&saved)))
+}
+
+async fn read<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let id: PolicyId = path_id(&id)?;
+    Ok(ok(&policy_json(&st.service.get(&caller.actor, id).await?)))
+}
+
+async fn versions<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    page: Page,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let id: PolicyId = path_id(&id)?;
+    let rows = st.service.versions(&caller.actor, id).await?;
+    Ok(page.reply(rows, |record| record.row.id.to_string(), policy_json))
+}
+
+async fn patch<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    if_match: IfMatch,
+    req: Request,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let id: PolicyId = path_id(&id)?;
+    let expected = if_match.require()?;
+    let (parts, body) = req.into_parts();
+    let body: PatchBody = json_body(&parts.headers, body).await?;
+    let saved = st
+        .service
+        .patch(
+            &caller.actor,
+            id,
+            expected,
+            DraftChange {
+                inherit: body.inherit,
+                description: body.description,
+                add: body.guardrails_add,
+                remove: body.guardrails_remove,
+                condition: body.condition,
+                pipeline: body.pipeline,
+            },
+        )
+        .await?;
+    Ok(ok(&saved_json(&saved)))
+}
+
+async fn status<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    if_match: IfMatch,
+    req: Request,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let id: PolicyId = path_id(&id)?;
+    let expected = if_match.require()?;
+    let (parts, body) = req.into_parts();
+    let body: StatusBody = json_body(&parts.headers, body).await?;
+    let to: PolicyStatus = body
+        .status
+        .parse()
+        .map_err(|_| AdminError::bad_request("`status` is not valid"))?;
+    let record = st
+        .service
+        .set_status(&caller.actor, id, expected, to)
+        .await?;
+    Ok(ok(&policy_json(&record)))
+}
+
+async fn remove<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let id: PolicyId = path_id(&id)?;
+    st.service.delete(&caller.actor, id).await?;
+    Ok(no_content())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentBody {
+    #[serde(default)]
+    owner_org_id: Option<OrgId>,
+    policy: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    teams: Vec<String>,
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    priority: Option<i32>,
+    #[serde(default)]
+    is_default: bool,
+    #[serde(default)]
+    scope_org_ids: Vec<OrgId>,
+    #[serde(default)]
+    days: Option<u32>,
+}
+
+fn attachment_row(body: &AttachmentBody) -> Result<PolicyAttachmentRow, AdminError> {
+    let global = match body.scope.as_deref() {
+        None => false,
+        Some("*") => true,
+        Some(_) => return Err(AdminError::bad_request("`scope` is `*` or absent")),
+    };
+    Ok(PolicyAttachmentRow {
+        owner_org: body.owner_org_id,
+        policy: body.policy.clone(),
+        global,
+        teams: body.teams.clone(),
+        keys: body.keys.clone(),
+        models: body.models.clone(),
+        tags: body.tags.clone(),
+        priority: body.priority,
+        is_default: body.is_default,
+        scope_orgs: body.scope_org_ids.clone(),
+    })
+}
+
+async fn list_attachments<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    page: Page,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let rows = st.service.attachments(&caller.actor).await?;
+    Ok(page.reply(rows, |record| record.id.to_string(), attachment_json))
+}
+
+async fn create_attachment<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let (parts, body) = req.into_parts();
+    let body: AttachmentBody = json_body(&parts.headers, body).await?;
+    let record = st
+        .service
+        .create_attachment(&caller.actor, attachment_row(&body)?)
+        .await?;
+    Ok(created(&attachment_json(&record)))
+}
+
+async fn read_attachment<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let id: PolicyAttachmentId = path_id(&id)?;
+    Ok(ok(&attachment_json(
+        &st.service.attachment(&caller.actor, id).await?,
+    )))
+}
+
+async fn update_attachment<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    if_match: IfMatch,
+    req: Request,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let id: PolicyAttachmentId = path_id(&id)?;
+    let expected = if_match.require()?;
+    let (parts, body) = req.into_parts();
+    let body: AttachmentBody = json_body(&parts.headers, body).await?;
+    let record = st
+        .service
+        .update_attachment(&caller.actor, id, expected, attachment_row(&body)?)
+        .await?;
+    Ok(ok(&attachment_json(&record)))
+}
+
+async fn remove_attachment<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let id: PolicyAttachmentId = path_id(&id)?;
+    st.service.delete_attachment(&caller.actor, id).await?;
+    Ok(no_content())
+}
+
+async fn estimate<Au, S>(
+    State(st): State<St<Au, S>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    S: PolicyFlows,
+{
+    let (parts, body) = req.into_parts();
+    let body: AttachmentBody = json_body(&parts.headers, body).await?;
+    let impact = st
+        .service
+        .estimate_impact(
+            &caller.actor,
+            &attachment_row(&body)?,
+            body.days.unwrap_or(7),
+        )
+        .await?;
+    Ok(ok(&json!({
+        "affected_requests": impact.requests,
+        "affected_shapes": impact.shapes,
+        "truncated": impact.truncated,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindingBody {
+    policies: Vec<String>,
+}
+
+/// The routes that attach policies directly to a team, a project or a user.
+pub fn bindings_router<Au, B>(auth: Au, service: Arc<B>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    B: PolicyBindingFlows,
+{
+    Router::new()
+        .route(
+            "/admin/v1/teams/{id}/policies",
+            get(read_binding::<Au, B, TeamId>).put(set_binding::<Au, B, TeamId>),
+        )
+        .route(
+            "/admin/v1/projects/{id}/policies",
+            get(read_binding::<Au, B, ProjectId>).put(set_binding::<Au, B, ProjectId>),
+        )
+        .route(
+            "/admin/v1/users/{id}/policies",
+            get(read_binding::<Au, B, UserId>).put(set_binding::<Au, B, UserId>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+trait HolderId: std::str::FromStr + Send + 'static {
+    fn holder(self) -> PolicyHolder;
+}
+
+impl HolderId for TeamId {
+    fn holder(self) -> PolicyHolder {
+        PolicyHolder::Team(self)
+    }
+}
+
+impl HolderId for ProjectId {
+    fn holder(self) -> PolicyHolder {
+        PolicyHolder::Project(self)
+    }
+}
+
+impl HolderId for UserId {
+    fn holder(self) -> PolicyHolder {
+        PolicyHolder::User(self)
+    }
+}
+
+type Bst<Au, B> = Group<Au, B>;
+
+async fn read_binding<Au, B, H>(
+    State(st): State<Bst<Au, B>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    B: PolicyBindingFlows,
+    H: HolderId,
+{
+    let id: H = path_id(&id)?;
+    let names = st.service.get(&caller.actor, id.holder()).await?;
+    Ok(ok(&json!({"policies": names})))
+}
+
+async fn set_binding<Au, B, H>(
+    State(st): State<Bst<Au, B>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError>
+where
+    Au: AdminAuthority,
+    B: PolicyBindingFlows,
+    H: HolderId,
+{
+    let id: H = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let body: BindingBody = json_body(&parts.headers, body).await?;
+    st.service
+        .set(&caller.actor, id.holder(), body.policies)
+        .await?;
+    Ok(no_content())
+}
