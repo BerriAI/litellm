@@ -1,0 +1,25 @@
+// ref: litellm/llms/openai/decisions/transformation.py:117-133 (_predicate_instructions, _openai_question predicate)
+{
+  "from": "systemone",
+  "input": {
+    "state": "ticket",
+    "questions": {
+      "urgent": {
+        "type": "noul",
+        "instructions": "Is it urgent?",
+        "criteria": {"true": "outage", "false": "typo"}
+      }
+    }
+  },
+  "expected": {
+    "model": "gpt-x",
+    "input": "ticket",
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "urgent",
+        "instructions": "Is it urgent?\n\nAnswer true when: outage\n\nAnswer false when: typo"
+      }
+    ]
+  }
+}

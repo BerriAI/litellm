@@ -1,0 +1,15 @@
+// ref: litellm/llms/base_llm/decisions/transformation.py:71-72 (decisions_text = json.dumps, default separators, ensure_ascii)
+{
+  "from": "systemone",
+  "input": {
+    "state": {"id": 7, "t": "\u00e9", "tags": ["a", "b"]},
+    "questions": {
+      "q": {"type": "noul", "instructions": "ok?"}
+    }
+  },
+  "expected": {
+    "model": "gpt-x",
+    "input": "{\"id\": 7, \"t\": \"\\u00e9\", \"tags\": [\"a\", \"b\"]}",
+    "questions": [{"type": "predicate", "name": "q", "instructions": "ok?"}]
+  }
+}

@@ -1,0 +1,26 @@
+// ref: litellm/llms/openai/decisions/transformation.py:135-144 (_openai_question choice)
+{
+  "from": "systemone",
+  "input": {
+    "state": "ticket",
+    "questions": {
+      "kind": {
+        "type": "choice",
+        "instructions": "Which?",
+        "criteria": {"bug": "a defect", "feature": null}
+      }
+    }
+  },
+  "expected": {
+    "model": "gpt-x",
+    "input": "ticket",
+    "questions": [
+      {
+        "type": "choice",
+        "name": "kind",
+        "instructions": "Which?",
+        "choices": [{"value": "bug", "description": "a defect"}, {"value": "feature"}]
+      }
+    ]
+  }
+}

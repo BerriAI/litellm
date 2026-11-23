@@ -11,6 +11,7 @@ mod catalog_doc;
 mod cel_cost;
 mod continuity;
 mod controls;
+mod decisions;
 mod cost_apply;
 mod cost_backfill;
 mod cost_lower;

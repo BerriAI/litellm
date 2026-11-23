@@ -5239,6 +5239,19 @@ pipeline 执行器：
 - 透传路由归入 §8.18 passthrough。
 - console 契约（P0-R R1-c 核实：console 是数据面端点的纯客户端，无专用后端；`ui/litellm-dashboard/src/app/(dashboard)/playground/components/systemOneUI/SystemOneUI.tsx:89-101`、`ui/litellm-dashboard/src/lib/decisionModels.ts:8-45`；路由 decorator 行为 `P/decisions_endpoints/endpoints.py:208,217,252,261,296,306`，上文行号为 def 行）：playground 的 System One 标签直接调用数据面 `POST /v1/systemone` 与 `POST /v1/decisions`；模型选择器要求模型组列表暴露 `mode`（`decisions` 与旧别名 `evaluation`）与 `supported_endpoints`（含 `/v1/decisions`、`/v1/systemone`）；guardrails 页的 decision_model 测试同样调用 `POST /v1/decisions`；guardrail UI 设置接口须返回 `decision_model_providers`（§8.22.6 `guardrail-drivers`）。
 
+实现回写（P9 Task 14，用户标准裁定"取推荐项"，偏离与补充已记录）：
+- 模块：`domain::decisions::{ir, systemone, openai, extraction}`，`bridge` 为 `mod.rs` 内的内联模块（文件树按计划，没有新增文件）。全部是纯函数，不依赖 I/O。
+- IR 取参考源 `DecisionsIR*` 的形状。**偏离**：计划写的 `IrQuestion::Noul` 与 `IrQuestion::Predicate` 是同一个题型（参考源只有一个 IR 谓词题，SystemOne 的 `noul` 与 OpenAI 的 `predicate` 都映射到它），IR 里只保留 `Predicate`；计划的 `IrRefusal` 是 `IrAnswer::Refusal`。
+- 每种格式的函数：`parse`（请求体，不含 `model`，未知键不是错误）、`to_ir`、`from_ir`（IR 转成发给 provider 的请求体，OpenAI 形态返回 `Result<_, UnsupportedRequest>`）、`parse_response`、`response_to_ir`、`response_from_ir`（IR 转成调用方响应，问题数与答案数不等为 `AnswerCount`），响应类型有 `to_json`。`bridge` 提供 `systemone_to_decisions`、`decisions_to_systemone`（请求）与 `decisions_answers_to_systemone`、`systemone_answers_to_decisions`（响应）四个函数。
+- 答案的键与顺序以调用方的问题为准：SystemOne 的键是问题名，名字不能恰好各指一个问题（重名或有的没有名字）时退回位置下标字符串；OpenAI 形态按问题顺序给列表。provider 没有回答的问题（缺键、位置上没有答案、答案类型与问题不符、显式 refusal）在 IR 里是 `Refusal`：SystemOne 响应里没有该键，OpenAI 响应里是该位置的 `{"type": "refusal", "name": ...}`，不编造任何答案，provider 多给的答案丢弃。choice 答案按问题的选项恢复值的类型（布尔选项的 `"true"` 还原为 `true`），不认识的标签保持字符串；score 答案的 legend 按位置键，缺项取问题里的标签，legend 以列表给出时按位置转成映射。
+- 提示文本 `text()`：字符串原样，其他按 Python `json.dumps` 的形态（分隔符为 `, ` 与 `: `，非 ASCII 转义为 `\uXXXX`），保证与旧系统发给 provider 的 prompt 逐字相同。
+- 校验按参考源的 pydantic 模型：题型、noul 至少有 instructions 或 criteria、choice 的 criteria 1 到 255 项、score 的 criteria 1 到 10 项、OpenAI 的 choices 2 到 255 项且值唯一（布尔与同名字符串冲突）、levels 2 到 10 项、问题数 1 到 128（SystemOne 形态只要求非空）、audio 至多 4 个、videos 至多 2 个、图片与音视频的 data URL 与 base64 对象形态、assets 的 format 与引用（非空白、至多 1024 字节）。发给 OpenAI provider 时 audio 与 video、只有一个选项或层级的 choice 与 score 返回 `UnsupportedRequest` 与参考源相同的原因文本。SystemOne 的图片发给 SystemOne provider 时规范化为 `data:<小写媒体类型>;base64,<负载>`。
+- **偏离（键序）**：`serde_json::Value` 的对象按键排序（工作区未开 `preserve_order`，开启会改变全库规范化 JSON 的哈希），所以 SystemOne 请求里问题的顺序与 choice criteria 的顺序按名字排序，旧系统是插入序。对外没有语义影响：SystemOne 的答案按名字对应，OpenAI 形态的顺序来自列表本身。noul 的 criteria 固定 true 在前、false 在后。
+- **偏离（数值严格度）**：数值字段只接受 JSON 数字，旧系统 pydantic 的宽松模式还接受数字字符串。
+- extraction：`parse(body, &DropPolicy)`，已知键为 `model`、`state`、`fields`、`images`、`reference_date`、`options`、`drop_params`、`additional_drop_params`；其余顶层键只要值不是 null 或 false，就返回 `UnknownKey`，除非 `drop_params` 为真或键名在 `additional_drop_params` 中（返回里列出被丢弃的键）。网关自己消费的控制键（`api_key`、`metadata` 等）由 Task 15 的端点在调用前剥掉。`state` 为空且没有图片不在 `parse` 里拒绝（与参考源一致，交给 provider）。字段名 `^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`，`list` 必须有 `items`，图片至多 4 张且只收 data URL 或 `{content_type, base64}` 对象，字段与对象里不认识的键原样保留。
+- 未交付并登记（随 Task 15）：`litellm/decisions/call.py` 的运行时部分，包括按 provider 能力裁剪（`drop_params` 下丢弃不支持的 images、audio、box 题）、远程图片内联、图片个数与字节上限、安全标识符的透传规则。
+- golden 夹具：`crates/domain/data/decisions_golden/` 共 10 个，首行写明参考源文件与行号，期望值由读参考源的映射代码手工推出（本仓库禁止运行 Python）。
+
 ---
 
 #### 8.23.4 Skills
