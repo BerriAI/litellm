@@ -78,6 +78,27 @@ async fn run(
     mode: Mode,
     texts: &[&str],
 ) -> Result<Verdict, DriverFailure> {
+    run_metered(
+        driver,
+        cfg,
+        egress,
+        direction,
+        mode,
+        texts,
+        &UnitMeter::default(),
+    )
+    .await
+}
+
+async fn run_metered(
+    driver: &dyn GuardrailDriver,
+    cfg: &ResolvedGuardrail,
+    egress: &dyn Egress,
+    direction: Direction,
+    mode: Mode,
+    texts: &[&str],
+    units: &UnitMeter,
+) -> Result<Verdict, DriverFailure> {
     let input = GuardrailInput {
         direction,
         texts: texts
@@ -105,7 +126,7 @@ async fn run(
         models: &NoModels,
         request: &RequestFacts::default(),
         now: jiff::Timestamp::now(),
-        units: &UnitMeter::default(),
+        units,
     };
     driver.check(&cx).await
 }
@@ -339,4 +360,274 @@ async fn bedrock_config_refuses_what_it_cannot_sign_for() {
     let mut with_token = static_keys();
     with_token.push(("session_token", "test-session-token"));
     assert!(!refused(good, with_token).await);
+}
+
+fn blocks(request: &litellm_test_suite::fake_guardrail_vendor::Received) -> Vec<String> {
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    body["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["text"]["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn usage(content: u64, sensitive: u64) -> Value {
+    json!({ "contentPolicyUnits": content, "sensitiveInformationPolicyUnits": sensitive })
+}
+
+#[tokio::test]
+async fn bedrock_large_content_is_chunked_and_units_are_summed() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    vendor.always(Behavior::Json(
+        json!({ "action": "NONE", "usage": usage(2, 1) }),
+    ));
+    let mut config = bedrock_config(&vendor);
+    config["max_chunk_chars"] = json!(100);
+    let cfg = guardrail(config, &static_keys());
+    let meter = UnitMeter::default();
+    let long = "a".repeat(250);
+    let short = ["b".repeat(40), "c".repeat(40), "d".repeat(40)];
+    let verdict = run_metered(
+        &BedrockDriver::new(),
+        &cfg,
+        loopback(&vendor).as_ref(),
+        Direction::Request,
+        Mode::PreCall,
+        &[
+            long.as_str(),
+            short[0].as_str(),
+            short[1].as_str(),
+            short[2].as_str(),
+        ],
+        &meter,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(verdict, Verdict::Allow));
+    let sent: Vec<Vec<String>> = vendor.requests().iter().map(blocks).collect();
+    assert!(
+        sent.iter()
+            .all(|call| call.iter().map(|b| b.chars().count()).sum::<usize>() <= 100),
+        "no call carries more than the bound: {sent:?}"
+    );
+    let flat: String = sent.iter().flatten().cloned().collect();
+    assert_eq!(
+        flat,
+        format!("{long}{}{}{}", short[0], short[1], short[2]),
+        "every character is sent once, in order"
+    );
+    assert!(sent.len() >= 4, "{sent:?}");
+    let units = meter.take();
+    let total = |name: &str| {
+        units
+            .iter()
+            .find(|(unit, _)| unit.as_str() == name)
+            .map(|(_, count)| *count)
+    };
+    let calls = u64::try_from(sent.len()).unwrap();
+    assert_eq!(total("contentPolicyUnits"), Some(2 * calls));
+    assert_eq!(total("sensitiveInformationPolicyUnits"), Some(calls));
+    assert_eq!(
+        total("wordPolicyUnits"),
+        Some(0),
+        "an unused unit is reported as zero"
+    );
+}
+
+#[tokio::test]
+async fn a_chunk_bound_outside_the_allowed_range_is_refused() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    for bad in [json!(0), json!(99), json!(1_000_001), json!("many")] {
+        let mut config = bedrock_config(&vendor);
+        config["max_chunk_chars"] = bad.clone();
+        let cfg = guardrail(config, &static_keys());
+        assert!(BedrockDriver::new().validate(&cfg).await.is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn the_units_the_driver_meters_are_all_priced_by_the_catalog_entry_it_names() {
+    let cfg = guardrail(json!({}), &static_keys());
+    let metering = BedrockDriver::new().metering(&cfg).unwrap();
+    let catalog: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            litellm_test_suite::workspace_root()
+                .join("crates/infra-catalog/data/model_prices_and_context_window.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let entry = &catalog[format!("{}/{}", metering.provider, metering.model)];
+    assert_eq!(entry["mode"], "guardrail");
+    let priced = entry["guardrail_cost_per_unit"].as_object().unwrap();
+    assert!(metering.in_spend);
+    assert_eq!(metering.units.len(), priced.len());
+    for rule in &metering.units {
+        assert!(
+            priced.contains_key(rule.unit.as_str()),
+            "{}",
+            rule.unit.as_str()
+        );
+    }
+}
+
+fn anonymized(output: &str) -> Value {
+    json!({
+        "action": "GUARDRAIL_INTERVENED",
+        "assessments": [{ "sensitiveInformationPolicy": {
+            "piiEntities": [{ "action": "ANONYMIZED", "detected": true, "type": "NAME", "match": "Bob" }],
+            "regexes": [] } }],
+        "outputs": [{ "text": output }],
+    })
+}
+
+async fn mode_run(
+    vendor: &FakeGuardrailVendor,
+    mode: Mode,
+    texts: &[&str],
+) -> Result<Verdict, DriverFailure> {
+    let cfg = guardrail(bedrock_config(vendor), &static_keys());
+    run(
+        &BedrockDriver::new(),
+        &cfg,
+        loopback(vendor).as_ref(),
+        Direction::Request,
+        mode,
+        texts,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn bedrock_anonymized_output_becomes_modify_within_positions() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    vendor.always(Behavior::Json(anonymized("hello {NAME}")));
+    let Ok(Verdict::Modify(edits)) = mode_run(&vendor, Mode::PreCall, &["hello Bob"]).await else {
+        panic!("an anonymizing intervention rewrites the text");
+    };
+    assert_eq!(edits.texts.len(), 1);
+    assert_eq!(edits.texts[0].path.as_str(), "/messages/0/content");
+    assert_eq!(edits.texts[0].replacement, "hello {NAME}");
+
+    let Ok(Verdict::Modify(edits)) = mode_run(&vendor, Mode::PostCall, &["hello Bob"]).await else {
+        panic!("the answer of the model is rewritten the same way");
+    };
+    assert_eq!(edits.texts[0].replacement, "hello {NAME}");
+}
+
+#[tokio::test]
+async fn an_anonymizing_intervention_is_only_flagged_where_nothing_can_be_edited() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    vendor.always(Behavior::Json(anonymized("hello {NAME}")));
+    assert!(matches!(
+        mode_run(&vendor, Mode::DuringCall, &["hello Bob"]).await,
+        Ok(Verdict::Flag(_))
+    ));
+}
+
+#[tokio::test]
+async fn whatever_is_not_plainly_anonymized_blocks() {
+    for (label, answer) in [
+        (
+            "a blocked entity beside an anonymized one",
+            json!({ "action": "GUARDRAIL_INTERVENED", "outputs": [{ "text": "x" }],
+                "assessments": [{ "sensitiveInformationPolicy": { "piiEntities": [
+                    { "action": "ANONYMIZED", "detected": true },
+                    { "action": "BLOCKED", "detected": true }] } }] }),
+        ),
+        (
+            "an action the reference does not list",
+            json!({ "action": "GUARDRAIL_INTERVENED", "outputs": [{ "text": "x" }],
+                "assessments": [{ "sensitiveInformationPolicy": { "piiEntities": [
+                    { "action": "REDACTED", "detected": true }] } }] }),
+        ),
+        (
+            "another policy that blocked",
+            json!({ "action": "GUARDRAIL_INTERVENED", "outputs": [{ "text": "x" }],
+                "assessments": [{ "sensitiveInformationPolicy": { "piiEntities": [
+                    { "action": "ANONYMIZED", "detected": true }] },
+                  "topicPolicy": { "topics": [{ "action": "BLOCKED", "detected": true }] } }] }),
+        ),
+        (
+            "no assessment at all",
+            json!({ "action": "GUARDRAIL_INTERVENED", "outputs": [{ "text": "x" }] }),
+        ),
+        (
+            "outputs that do not line up with the blocks sent",
+            json!({ "action": "GUARDRAIL_INTERVENED",
+                "assessments": [{ "sensitiveInformationPolicy": { "piiEntities": [
+                    { "action": "ANONYMIZED", "detected": true }] } }],
+                "outputs": [{ "text": "one" }, { "text": "two" }] }),
+        ),
+        (
+            "outputs that are not text",
+            json!({ "action": "GUARDRAIL_INTERVENED",
+                "assessments": [{ "sensitiveInformationPolicy": { "piiEntities": [
+                    { "action": "ANONYMIZED", "detected": true }] } }],
+                "outputs": [{ "image": "x" }] }),
+        ),
+    ] {
+        let vendor = FakeGuardrailVendor::start().await.unwrap();
+        vendor.always(Behavior::Json(answer));
+        assert!(
+            matches!(
+                mode_run(&vendor, Mode::PreCall, &["hello Bob"]).await,
+                Ok(Verdict::Block(_))
+            ),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_anonymized_long_text_is_rebuilt_from_its_chunks_and_a_block_stops_the_rest() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    vendor.then(Behavior::Json(anonymized("A")));
+    vendor.then(Behavior::Json(json!({ "action": "NONE" })));
+    vendor.then(Behavior::Json(anonymized("C")));
+    let mut config = bedrock_config(&vendor);
+    config["max_chunk_chars"] = json!(100);
+    let cfg = guardrail(config, &static_keys());
+    let text = "x".repeat(250);
+    let Ok(Verdict::Modify(edits)) = run(
+        &BedrockDriver::new(),
+        &cfg,
+        loopback(&vendor).as_ref(),
+        Direction::Request,
+        Mode::PreCall,
+        &[text.as_str()],
+    )
+    .await
+    else {
+        panic!("anonymized chunks rewrite the text");
+    };
+    assert_eq!(
+        edits.texts[0].replacement,
+        format!("A{}C", "x".repeat(100)),
+        "a chunk that was not touched keeps its text"
+    );
+
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    vendor.then(Behavior::Json(json!({ "action": "GUARDRAIL_INTERVENED",
+        "assessments": [{ "contentPolicy": { "filters": [{ "action": "BLOCKED" }] } }] })));
+    let mut config = bedrock_config(&vendor);
+    config["max_chunk_chars"] = json!(100);
+    let cfg = guardrail(config, &static_keys());
+    let verdict = run(
+        &BedrockDriver::new(),
+        &cfg,
+        loopback(&vendor).as_ref(),
+        Direction::Request,
+        Mode::PreCall,
+        &[text.as_str()],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(verdict, Verdict::Block(_)));
+    assert_eq!(
+        vendor.requests().len(),
+        1,
+        "after a block the other chunks are not sent"
+    );
 }

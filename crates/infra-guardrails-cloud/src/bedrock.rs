@@ -8,6 +8,7 @@
 //! marked unverified: the signing name and the default host of the runtime endpoint. Images are
 //! not sent: the reference does not say how their bytes are encoded.
 
+use std::num::NonZeroU64;
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -16,16 +17,19 @@ use http::Method;
 use http::header::CONTENT_TYPE;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
-use litellm_domain::guardrails::input::Direction;
+use litellm_domain::guardrails::input::{Direction, TextRef};
 use litellm_domain::guardrails::verdict::{
-    BlockPresentation, BlockStatus, Blocked, Detection, DetectionLabel, Verdict,
+    BlockPresentation, BlockStatus, Blocked, Detection, DetectionLabel, GuardrailEdits, TextEdit,
+    Verdict,
 };
+use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig, is_valid_region};
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_infra_guardrails_core::vendor_http::{MAX_RESPONSE_BYTES, classify_status, endpoint};
 use litellm_ports::egress::EgressError;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, GuardrailCx, GuardrailDriver, Metering, ModeSet, ResolvedGuardrail, UnitBasis,
+    UnitRule,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_util::secret::SecretValue;
@@ -40,6 +44,27 @@ const SESSION_TOKEN: &str = "session_token";
 const BLOCK_REASON: &str = "the request was blocked by the cloud guardrail";
 const CATEGORY: &str = "bedrock_guardrail";
 const IDENTIFIER_MAX: usize = 2048;
+/// Characters sent in one `ApplyGuardrail` call. The reference gives no per-request limit, so
+/// this is the gateway's own bound and unverified as a vendor fact; an instance can change it.
+const DEFAULT_CHUNK_CHARS: usize = 10_000;
+const CHUNK_RANGE: std::ops::RangeInclusive<usize> = 100..=1_000_000;
+/// Characters one billed text unit covers when the cost of a check is bounded before it runs.
+/// Taken from the vendor's pricing description, not from the API reference: unverified.
+const CHARS_PER_UNIT: u64 = 1000;
+const USAGE_UNITS: [&str; 8] = [
+    "contentPolicyUnits",
+    "contentPolicyImageUnits",
+    "topicPolicyUnits",
+    "sensitiveInformationPolicyUnits",
+    "sensitiveInformationPolicyFreeUnits",
+    "contextualGroundingPolicyUnits",
+    "automatedReasoningPolicyUnits",
+    "wordPolicyUnits",
+];
+const CATALOG_PROVIDER: &str = "bedrock";
+const CATALOG_MODEL: &str = "guardrails";
+const ANONYMIZED: &str = "ANONYMIZED";
+const NONE: &str = "NONE";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,9 +73,11 @@ struct Config {
     guardrail_version: String,
     region: String,
     api_base: Option<String>,
+    max_chunk_chars: Option<usize>,
 }
 
 struct Settings {
+    max_chunk_chars: usize,
     guardrail_id: String,
     guardrail_version: String,
     region: String,
@@ -121,7 +148,12 @@ fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
     if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
         return Err(invalid("api_base"));
     }
+    let max_chunk_chars = wire.max_chunk_chars.unwrap_or(DEFAULT_CHUNK_CHARS);
+    if !CHUNK_RANGE.contains(&max_chunk_chars) {
+        return Err(invalid("max_chunk_chars"));
+    }
     Ok(Settings {
+        max_chunk_chars,
         guardrail_id: wire.guardrail_id,
         guardrail_version: wire.guardrail_version,
         region: wire.region,
@@ -166,6 +198,118 @@ fn apply_body(source: &str, texts: &[&str]) -> Value {
     json!({
         "source": source,
         "content": texts.iter().map(|t| json!({ "text": { "text": t } })).collect::<Vec<_>>(),
+    })
+}
+
+/// A stretch of one input text, at most `max` characters long.
+struct Piece {
+    text: usize,
+    body: String,
+}
+
+fn pieces(texts: &[&TextRef], max: usize) -> Vec<Piece> {
+    let mut out = Vec::new();
+    for (index, text) in texts.iter().enumerate() {
+        let mut rest = text.text.as_str();
+        while !rest.is_empty() {
+            let end = rest
+                .char_indices()
+                .nth(max)
+                .map_or(rest.len(), |(at, _)| at);
+            let (head, tail) = rest.split_at(end);
+            out.push(Piece {
+                text: index,
+                body: head.to_owned(),
+            });
+            rest = tail;
+        }
+    }
+    out
+}
+
+/// Consecutive pieces packed into calls of at most `max` characters each.
+fn calls(pieces: &[Piece], max: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = 0;
+    for (at, piece) in pieces.iter().enumerate() {
+        let len = piece.body.chars().count();
+        if at > start && chars + len > max {
+            out.push(start..at);
+            start = at;
+            chars = 0;
+        }
+        chars += len;
+    }
+    if start < pieces.len() {
+        out.push(start..pieces.len());
+    }
+    out
+}
+
+/// Whether the intervention only anonymized what it found: every `action` the assessments name is
+/// `ANONYMIZED` or `NONE` and at least one is `ANONYMIZED`. An action the reference does not
+/// list counts as blocking.
+fn anonymized_only(answer: &Value) -> bool {
+    fn walk(node: &Value, seen: &mut (bool, bool)) {
+        match node {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    if key == "action" {
+                        match value.as_str() {
+                            Some(ANONYMIZED) => seen.0 = true,
+                            Some(NONE) => {}
+                            _ => seen.1 = true,
+                        }
+                    } else {
+                        walk(value, seen);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, seen)),
+            _ => {}
+        }
+    }
+    let mut seen = (false, false);
+    if let Some(assessments) = answer.get("assessments") {
+        walk(assessments, &mut seen);
+    }
+    seen.0 && !seen.1
+}
+
+fn outputs(answer: &Value) -> Option<Vec<String>> {
+    answer
+        .get("outputs")?
+        .as_array()?
+        .iter()
+        .map(|item| item.get("text")?.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn report_usage(cx: &GuardrailCx<'_>, answer: &Value) {
+    let Some(usage) = answer.get("usage").and_then(Value::as_object) else {
+        return;
+    };
+    for name in USAGE_UNITS {
+        let count = usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+        cx.units.report(GuardrailUnitName::new(name), count);
+    }
+}
+
+fn blocked(name: &str) -> Verdict {
+    let report = Detection {
+        categories: DetectionLabel::new(CATEGORY).into_iter().collect(),
+        score: None,
+        entities: Vec::new(),
+    };
+    Verdict::Block(Blocked {
+        guardrail: name.to_owned(),
+        reason: BLOCK_REASON.to_owned(),
+        categories: report.categories.clone(),
+        detection: Some(report),
+        presentation: BlockPresentation::Error {
+            status: BlockStatus::BadRequest,
+        },
     })
 }
 
@@ -243,8 +387,31 @@ impl GuardrailDriver for BedrockDriver {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             block: true,
+            modify: true,
+            flag: true,
             ..Capabilities::default()
         }
+    }
+
+    fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
+        let per_unit = NonZeroU64::new(CHARS_PER_UNIT)?;
+        Some(Metering {
+            provider: CATALOG_PROVIDER.to_owned(),
+            model: CATALOG_MODEL.to_owned(),
+            units: USAGE_UNITS
+                .iter()
+                .map(|name| UnitRule {
+                    unit: GuardrailUnitName::new(name),
+                    basis: if *name == "contentPolicyImageUnits" {
+                        UnitBasis::Images
+                    } else {
+                        UnitBasis::Chars { per_unit }
+                    },
+                })
+                .collect(),
+            in_spend: true,
+            free_on_failure: false,
+        })
     }
 
     fn check<'a>(
@@ -253,37 +420,75 @@ impl GuardrailDriver for BedrockDriver {
     ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
         Box::pin(async move {
             let s = settings(cx.cfg).map_err(|_| DriverFailure::Error)?;
-            let texts: Vec<&str> = cx
+            let texts: Vec<&TextRef> = cx
                 .input
                 .texts
                 .iter()
-                .map(|t| t.text.as_str())
-                .filter(|t| !t.is_empty())
+                .filter(|t| !t.text.is_empty())
                 .collect();
-            if texts.is_empty() {
+            let pieces = pieces(&texts, s.max_chunk_chars);
+            let mut replaced: Vec<Option<String>> = vec![None; pieces.len()];
+            for call in calls(&pieces, s.max_chunk_chars) {
+                let bodies: Vec<&str> = pieces
+                    .get(call.clone())
+                    .ok_or(DriverFailure::Error)?
+                    .iter()
+                    .map(|p| p.body.as_str())
+                    .collect();
+                let answer = self.apply(cx, &s, &bodies).await?;
+                report_usage(cx, &answer);
+                match answer.get("action").and_then(Value::as_str) {
+                    Some(NONE) => {}
+                    Some("GUARDRAIL_INTERVENED") if anonymized_only(&answer) => {
+                        match outputs(&answer) {
+                            Some(out) if out.len() == bodies.len() => {
+                                let slots =
+                                    replaced.get_mut(call.clone()).ok_or(DriverFailure::Error)?;
+                                for (slot, text) in slots.iter_mut().zip(out) {
+                                    *slot = Some(text);
+                                }
+                            }
+                            _ => return Ok(blocked(self.name())),
+                        }
+                    }
+                    Some("GUARDRAIL_INTERVENED") => return Ok(blocked(self.name())),
+                    _ => return Err(DriverFailure::Error),
+                }
+            }
+            if replaced.iter().all(Option::is_none) {
                 return Ok(Verdict::Allow);
             }
-            let answer = self.apply(cx, &s, &texts).await?;
-            match answer.get("action").and_then(Value::as_str) {
-                Some("NONE") => Ok(Verdict::Allow),
-                Some("GUARDRAIL_INTERVENED") => {
-                    let report = Detection {
-                        categories: DetectionLabel::new(CATEGORY).into_iter().collect(),
-                        score: None,
-                        entities: Vec::new(),
-                    };
-                    Ok(Verdict::Block(Blocked {
-                        guardrail: self.name().to_owned(),
-                        reason: BLOCK_REASON.to_owned(),
-                        categories: report.categories.clone(),
-                        detection: Some(report),
-                        presentation: BlockPresentation::Error {
-                            status: BlockStatus::BadRequest,
-                        },
-                    }))
-                }
-                _ => Err(DriverFailure::Error),
+            let report = Detection {
+                categories: DetectionLabel::new(CATEGORY).into_iter().collect(),
+                score: None,
+                entities: Vec::new(),
+            };
+            if !matches!(cx.mode, Mode::PreCall | Mode::PostCall) {
+                return Ok(Verdict::Flag(report));
             }
+            let edits = texts
+                .iter()
+                .enumerate()
+                .map(|(index, text)| TextEdit {
+                    path: text.path.clone(),
+                    span: None,
+                    replacement: pieces
+                        .iter()
+                        .zip(&replaced)
+                        .filter(|(piece, _)| piece.text == index)
+                        .map(|(piece, out)| out.as_deref().unwrap_or(&piece.body))
+                        .collect::<String>(),
+                })
+                .filter(|edit| {
+                    texts
+                        .iter()
+                        .any(|t| t.path == edit.path && t.text != edit.replacement)
+                })
+                .collect();
+            Ok(Verdict::Modify(GuardrailEdits {
+                texts: edits,
+                ..GuardrailEdits::default()
+            }))
         })
     }
 
