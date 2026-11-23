@@ -673,6 +673,7 @@ async fn policy_source_returns_empty_in_p8_and_p9_can_plug_in() {
                 policy: "baseline".to_owned(),
                 via: "scope:default".to_owned(),
                 mounts: vec![policy_mount(policy, -5), policy_mount(foreign, -9)],
+                pipeline: None,
             }],
             seen: Mutex::new(Vec::new()),
         });
