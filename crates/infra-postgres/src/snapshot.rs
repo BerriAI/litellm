@@ -47,6 +47,7 @@ use crate::guardrails::fetch_guardrails;
 use crate::ids::{from_uuid, to_uuid};
 use crate::kek::kek_state;
 use crate::listener::PgConfigSubscription;
+use crate::policies::fetch_policies;
 use crate::pools::PgPools;
 use crate::revision;
 
@@ -285,6 +286,7 @@ async fn load_entities(
     let mut grants = fetch_grants(conn, &uuids).await?;
     let mut mcp = crate::mcp::fetch_mcp(conn, want_global, org_ids).await?;
     let mut guardrails = fetch_guardrails(conn, want_global, &uuids).await?;
+    let mut policies = fetch_policies(conn, want_global, &uuids).await?;
     let (g_profiles, mut o_profiles) = partition(
         fetch_router_profiles(conn, want_global, &uuids).await?,
         |r| r.owner_org,
@@ -312,6 +314,7 @@ async fn load_entities(
             price_overrides,
             mcp: mcp.global,
             guardrails: guardrails.global,
+            policies: policies.global,
             router_profiles: g_profiles,
         })
     } else {
@@ -330,6 +333,7 @@ async fn load_entities(
             grants: grants.remove(id).unwrap_or_default(),
             mcp: mcp.orgs.remove(id).unwrap_or_default(),
             guardrails: guardrails.orgs.remove(id).unwrap_or_default(),
+            policies: policies.orgs.remove(id).unwrap_or_default(),
             router_profiles: o_profiles.remove(id).unwrap_or_default(),
         });
         out.insert(*id, config);
@@ -438,7 +442,7 @@ async fn fetch_teams(
     org_ids: &[Uuid],
 ) -> Result<BTreeMap<OrgId, Vec<TeamRow>>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, org_id, name, limit_policy, version, allowed_models, allowed_prompts, \
+        "SELECT id, org_id, name, limit_policy, version, allowed_models, allowed_prompts, policies, \
          model_aliases, blocked, allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, \
          store_policy, body_retention_days, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
@@ -457,6 +461,7 @@ async fn fetch_teams(
             version: version("teams", r.id, r.version)?,
             allowed_models: r.allowed_models,
             allowed_prompts: r.allowed_prompts,
+            policies: r.policies,
             model_aliases: team_aliases(r.id, r.model_aliases)?,
             blocked: r.blocked,
             allowed_tags: tag_names("teams", r.id, "allowed_tags", r.allowed_tags)?,
@@ -485,7 +490,7 @@ async fn fetch_projects(
     org_ids: &[Uuid],
 ) -> Result<BTreeMap<OrgId, Vec<ProjectRow>>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, org_id, team_id, name, limit_policy, allowed_models, allowed_prompts, \
+        "SELECT id, org_id, team_id, name, limit_policy, allowed_models, allowed_prompts, policies, \
          priority_class, version \
          FROM projects WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
@@ -502,6 +507,7 @@ async fn fetch_projects(
             limit_policy: policy("projects", r.id, "limit_policy", r.limit_policy)?,
             allowed_models: r.allowed_models,
             allowed_prompts: r.allowed_prompts,
+            policies: r.policies,
             priority_class: r.priority_class,
             version: version("projects", r.id, r.version)?,
         });

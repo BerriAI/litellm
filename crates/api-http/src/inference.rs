@@ -22,6 +22,7 @@ use futures_util::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use litellm_app::auth::{AuthError, Principal};
 use litellm_app::error::AppError;
+use litellm_app::guardrails::resolver::policy_header_values;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::inference::count_tokens::{CountTokens, Counted};
 use litellm_app::inference::models::ModelListing;
@@ -1168,6 +1169,10 @@ fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
             "x-litellm-dropped-params",
             &source.dropped_params.join(","),
         );
+    }
+    if let Some((applied, sources)) = policy_header_values(&source.policies) {
+        set(&mut headers, "x-litellm-applied-policies", &applied);
+        set(&mut headers, "x-litellm-policy-sources", &sources);
     }
     if let Some(cost) = &source.response_cost {
         set(

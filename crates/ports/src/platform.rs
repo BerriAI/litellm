@@ -669,3 +669,21 @@ pub struct SourcedPlacement<'a> {
     pub source_ref: &'a str,
     pub origin: litellm_domain::platform::prompt::template::VersionOrigin,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyRepoError {
+    #[error("a stored policy cannot be decoded")]
+    Corrupt,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Policy versions by id. The request path reads production versions from the configuration
+/// snapshot; this reads the draft and published versions a caller that may test policies names.
+pub trait PolicyRepo: Send + Sync {
+    /// One live version of a policy, whatever its status.
+    fn version(
+        &self,
+        id: litellm_domain::ids::PolicyId,
+    ) -> impl Future<Output = Result<Option<crate::config::PolicyRow>, PolicyRepoError>> + Send;
+}

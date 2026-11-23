@@ -385,6 +385,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`app::policy::org_private_attachment_never_matches_another_org`（跨租户）、`global_attachment_with_scope_orgs_applies_only_to_listed_orgs`、`request_uuid_policy_requires_policy_test_permission`（普通 key 带 `policy_<uuid>` 被拒，防止绕过 production 策略）、`deleted_guardrail_in_snapshot_fails_closed_503_with_alert`（改坏版本：静默跳过必须失败）、`org_policy_cannot_reference_another_orgs_guardrail`、`production_resolution_adds_no_pg_round_trip`、`draft_lru_miss_does_one_pg_read_then_hits`、`direct_attachment_unlicensed_is_403_license_required`、`applied_policy_headers_match_resolver_output`、`preview_equals_actual_for_equal_inputs`、`policy_snapshot_updates_on_config_revision_notify`、`key_policy_list_cannot_name_another_orgs_policy`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::policy:: infra_postgres::policies::`，P8 `guardrails::resolver::` 回归。
 - [ ] **Step 5: 提交** `feat(policy): policy repository, snapshot shard and real policy source`。
+- **实现回写（E-P9T11）**：`PolicySource::attachments` 改返回 `Result<_, PolicyFailure>`，`ResolveCtx` 增 `PolicyFacts`，`PolicyAttachment` 增 `via`，`PolicyResolver::collect` 取快照与 `ResolveCtx`，`Principal` 增 `policies` 与 `key_alias`，key 创建增 `policies` 与 `scoped_policies` 门控，team、project、user 的直接挂载写入与门控归 Task 13，CEL 运行器生产实现与 `route` 变量归 Task 54。详见设计 §8.23.2 实现回写。
 
 ### Task 12: `PipelineExecutor`：把 pipeline 步骤接到 guardrail 管道（§8.23.2 pipeline 执行器，§8.6，§8.20.2）
 

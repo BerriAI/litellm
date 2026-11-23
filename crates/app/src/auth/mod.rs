@@ -107,6 +107,10 @@ pub struct Principal {
     /// The prompts the principal may reference: a prompt must be listed by its key, its project and
     /// its team, and a layer that lists none allows none (§8.23.1).
     pub prompts: PromptAllowance,
+    /// The policies attached directly to the principal's key, project, team and user (§8.23.2).
+    pub policies: Vec<String>,
+    /// The key's alias, which a policy attachment may match (§8.23.2); none without a key.
+    pub key_alias: Option<String>,
     /// The configuration snapshot the facts were taken from.
     pub snapshot_generation: u64,
 }
@@ -633,6 +637,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
                         active: true,
                         platform_role: found.platform_role,
                         memberships: Vec::new(),
+                        policies: found.policies,
                     },
                 })
             }
@@ -1001,6 +1006,25 @@ fn owner_audit_id(owner: &OwnerRecord) -> String {
     }
 }
 
+/// The policy names attached to the owner user; a ServiceAccount has none.
+fn owner_policies(owner: &OwnerRecord) -> &[String] {
+    match owner {
+        OwnerRecord::User { policies, .. } => policies,
+        OwnerRecord::ServiceAccount { .. } => &[],
+    }
+}
+
+/// The policy names of every layer, each once, in the order of the layers.
+fn direct_policies<'a>(layers: impl IntoIterator<Item = &'a [String]>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    layers
+        .into_iter()
+        .flatten()
+        .filter(|name| seen.insert(name.as_str()))
+        .cloned()
+        .collect()
+}
+
 /// The principal of a usable `record`, with the limits of its organization, team and project
 /// from `snap`. An entity the database has but the snapshot does not yet is `NotReady`: the
 /// snapshot is behind (a reload is on its way).
@@ -1073,6 +1097,13 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
                 .chain(project.map(|p| p.allowed_prompts.clone()))
                 .chain(std::iter::once(team.allowed_prompts.clone())),
         ),
+        policies: direct_policies([
+            key.policies.as_slice(),
+            project.map_or(&[][..], |p| p.policies.as_slice()),
+            team.policies.as_slice(),
+            owner_policies(&record.owner),
+        ]),
+        key_alias: key.name.clone(),
         snapshot_generation: snap.generation,
     })
 }
@@ -1124,6 +1155,8 @@ fn assemble_keyless(
         facts,
         subject,
         prompts: PromptAllowance::from_layers([team.allowed_prompts.clone()]),
+        policies: direct_policies([team.policies.as_slice(), owner_policies(owner)]),
+        key_alias: None,
         snapshot_generation: snap.generation,
     })
 }
@@ -1170,6 +1203,8 @@ pub fn system_principal(snap: &Snapshot, org: Option<OrgId>) -> Result<Principal
         scopes: scopes.clone(),
         key_admission: KeyAdmission::default(),
         prompts: PromptAllowance::from_layers([team.allowed_prompts.clone()]),
+        policies: direct_policies([team.policies.as_slice()]),
+        key_alias: None,
         network: KeyNetwork::default(),
         facts,
         subject: Subject {
@@ -1214,6 +1249,7 @@ fn member_of(
             active: true,
             platform_role: found.platform_role,
             memberships,
+            policies: found.policies,
         },
     })
 }

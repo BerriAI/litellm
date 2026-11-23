@@ -5167,6 +5167,16 @@ pipeline 执行器：
 
 失败处理：策略引用的 guardrail 不存在时，写入阶段返回 422（对等旧系统的"add 中不存在报错，remove 中不存在只告警"）。运行时快照中的 guardrail 被删除时，该策略按 fail_closed 处理（请求 503 `policy_unresolvable`）并告警。**[设计方决定]** 不静默跳过。
 
+实现回写（P9 Task 11，用户标准裁定"取推荐项"，偏离与补充已记录）：
+- P8 契约改动：`PolicySource::attachments` 返回 `Result<Vec<PolicyAttachment>, PolicyFailure>`（原返回 `Vec`，无法表达 503 `policy_unresolvable`、400 `unknown_policy`、403 `policy_test_forbidden`）；`PolicyAttachment` 增 `via`；`ResolveCtx` 增 `policy: PolicyFacts`（key 别名、请求的模型名、`metadata`、key 与 project 与 team 与 user 的直接挂载名、请求体 `policies`、调用者是否具备 `policy:test`）。`GuardrailBindError::Policy(PolicyFailure)` 承载前三者，未授权的直接挂载复用 `LicenseRequired { ScopedPolicies }`（403 `license_required`）。
+- `PolicyResolver::collect` 取已加载的快照与 `ResolveCtx`（计划写作 `collect(&MatchCtx, &Principal, &[String])`），使预览与实际共用同一输入；`MatchCtx` 的 team 别名与 org 名取自快照，key 别名取自 `api_keys.name`（`Principal.key_alias`），`route` 暂为空（边缘尚未把路由带进管道，登记 Task 54）。返回 `ResolvedPolicies { policies: Vec<ResolvedPolicy { name, via, guardrails, pipeline }> }`，顺序为：匹配的附件（`order_attachments`）、直接挂载（key、project、team、user 的顺序，`via = direct`）、请求体（`via = request`）；同名策略只保留首次出现。
+- 直接挂载：`Principal.policies` 为 key、project、team、user 四层的 `policies[]` 去重（保序，ServiceAccount 没有 user 层）。运行时经 `Gate::runtime(ScopedPolicies)`：`Block` 为 403，`Skip` 忽略直接挂载。key 创建带 `policies` 时经 `Gate::check_write(ScopedPolicies)`（与 `allowed_prompts` 同一路径，轮换沿用前任），team、project、user 的写入与 `Gate::check_write` 归 Task 13。
+- 名称不可见（他组织私有、或没有 production 版本）的附件引用与直接挂载：不应用并告警，不 fail-closed（fail-closed 只用于已命中策略引用的 guardrail 缺失）；请求体里不可见或不存在的名字一律 400 `unknown_policy`，他组织的版本 id 与不存在的 id 同一错误，不泄露存在性。
+- 条件无法判定（CEL 运行器缺席、超限、结果非布尔）按 503 `policy_unresolvable` 处理，不当作 false。CEL 运行器的生产实现（时间与内存上限，线程内解析并把 panic 当解析失败）尚未编写，`SnapshotPolicySource` 经 `Arc<dyn CelRunner>` 注入，生产装配归 Task 54。
+- 同名策略：组织私有遮蔽全局；全局附件按 `scope_orgs` 限定；`policy_<uuid>` 的版本只在本次请求内覆盖其名下的 production 版本。draft 与 published 版本按 id 存实例内缓存，除容量外增加 TTL（draft 可被编辑，缓存不可无限信任），两者由 `DraftCache` 配置。
+- 请求体 `policies` 仍先过 P8 的 `allow_request_modification`（`may_modify`）；binder 目前对该团队标志硬编码 false，所以请求体 `policies` 在团队标志落地前会被 403 `guardrail_modification_forbidden` 拒绝，resolver 层的行为由直接调用 `resolve` 的测试覆盖。
+- 响应头 `x-litellm-applied-policies`（名字以逗号连接）与 `x-litellm-policy-sources`（`名字=来源`，以 "; " 连接），来源文本净化为可打印 ASCII；策略名限制为可打印 ASCII 无空格且不超过 128 字节，使其可作头值。头值由 `policy_header_values` 唯一生成。
+
 ---
 
 #### 8.23.3 decisions / extraction / systemone
