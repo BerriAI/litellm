@@ -12,12 +12,12 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::alerting::{
-    AlertEvent, AlertRoute, BucketState, DigestKey, DigestWindow, Silence, TokenBucket, alert_of,
-    dedup_window, matches, silenced, take,
+    Alert, AlertEvent, AlertRoute, BucketState, DigestKey, DigestWindow, Silence, TokenBucket,
+    alert_of, dedup_window, matches, silenced, take,
 };
 use litellm_domain::ids::ChannelId;
 use litellm_domain::integrations::{DeliveryError, EventKind, IntegrationEvent};
-use litellm_ports::alerting::{AlertRepo, RenderedAlert};
+use litellm_ports::alerting::{AlertFilter, AlertRepo, FilterRejection, RenderedAlert};
 use litellm_ports::clock::Clock;
 use litellm_ports::integration::RepoError;
 
@@ -55,6 +55,7 @@ pub struct AlertRouter {
     repo: Arc<dyn AlertRepo>,
     sender: Arc<ChannelSender>,
     clock: Arc<dyn Clock>,
+    filter: Arc<dyn AlertFilter>,
     bucket: TokenBucket,
     buckets: Mutex<HashMap<ChannelId, BucketState>>,
     digests: Mutex<HashMap<(ChannelId, DigestKey), Digest>>,
@@ -65,10 +66,18 @@ fn retry(error: RepoError) -> DeliveryError {
     DeliveryError::Retryable { retry_after: None }
 }
 
-/// A route whose CEL filter cannot be evaluated here does not match: the evaluator arrives with
-/// the alert admin API, and an alert is never sent on a condition nobody checked.
-fn filter_ok(_filter: &str) -> bool {
-    false
+/// The filter of a router that was given no evaluator: a route or silence with a CEL filter does
+/// not match, because an alert is never sent on a condition nobody checked.
+struct RejectFilters;
+
+impl AlertFilter for RejectFilters {
+    fn check(&self, _source: &str) -> Result<(), FilterRejection> {
+        Err(FilterRejection::Unsupported)
+    }
+
+    fn passes(&self, _source: &str, _alert: &Alert) -> bool {
+        false
+    }
 }
 
 fn scope_label(alert: &AlertEvent) -> String {
@@ -115,10 +124,16 @@ impl AlertRouter {
             repo,
             sender,
             clock,
+            filter: Arc::new(RejectFilters),
             bucket: DEFAULT_BUCKET,
             buckets: Mutex::new(HashMap::new()),
             digests: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_filter(mut self, filter: Arc<dyn AlertFilter>) -> AlertRouter {
+        self.filter = filter;
+        self
     }
 
     pub fn with_bucket(mut self, bucket: TokenBucket) -> AlertRouter {
@@ -209,14 +224,19 @@ impl AlertRouter {
             .repo
             .touch_state(alert.alert.alert_type, &alert.dedup_key, now, window)
             .await?;
-        if state.count > 1 || silenced(silences, &alert.alert, now, &filter_ok) {
+        if state.count > 1
+            || silenced(silences, &alert.alert, now, &|source, alert| {
+                self.filter.passes(source, alert)
+            })
+        {
             return Ok(());
         }
         let mut channels: Vec<(ChannelId, Option<Duration>)> = Vec::new();
-        for route in routes
-            .iter()
-            .filter(|route| matches(route, &alert.alert, &filter_ok))
-        {
+        for route in routes.iter().filter(|route| {
+            matches(route, &alert.alert, &|source, alert| {
+                self.filter.passes(source, alert)
+            })
+        }) {
             if !channels
                 .iter()
                 .any(|(channel, _)| *channel == route.channel)

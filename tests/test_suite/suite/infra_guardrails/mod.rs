@@ -1,3 +1,4 @@
+mod alert_filter;
 mod cel_rule;
 mod content_filter;
 mod envelope;

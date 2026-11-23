@@ -4674,6 +4674,8 @@ Redis 窗口计数键（新增，hash tag 按 deployment）：`al:{deployment}:e
 - 旧 `alert_to_webhook_url` → 每个类型一条 global 路由；`default_webhook_url` / env → 通配路由；`alerting: ["slack","email","webhook","ms_teams"]` → 启用的渠道集合；`alert_types` → 启用的类型集合（未列出的类型不生成路由）。
 - 新增组织级路由：组织管理员只能为本组织作用域的告警（本组织预算、本组织 key/team/user 变更、本组织私有 deployment 的宕机）配置渠道；平台级告警（全局 deployment 宕机、db_exceptions、ops_*）只能由 platform_admin 路由。
 - 告警事件携带 `scope`，`alert_router` 选择所有匹配路由；同一渠道多条路由命中只投递一次。
+- **路由与静默的 CEL 过滤器 [实现期回写，P8 Task 69 批 1]**：过滤器只能写一个小子集：变量 `alert_type`、`level`、`org`、`team`（字符串，`org`、`team` 缺省为空串），运算 `==`、`!=`、`&&`、`||`、`!`、与字符串字面量列表的 `in`，以及对字面量参数的 `startsWith`、`endsWith`、`contains`；源码不超过 512 字节、语法树不超过 64 个节点，保存时由 `AlertFilter::check` 校验，其余一律拒绝。求值时无法解析、含子集之外内容或结果不是布尔值的过滤器不通过（路由不匹配，静默不生效），所以不会按没人检查过的条件发送。没有注入求值器的路由器不匹配任何带过滤器的路由。
+- **已知风险：CEL 解析器会 panic [实现期回写]**：`antlr4rust` 0.3.0-rc2 在部分畸形输入上 panic（`entered unreachable code`，`tree.rs`），不返回错误。凡是解析不可信或管理员提供的 CEL 源码的入口（`cel_rule`、告警路由与静默过滤器，以及之后任何新入口）都必须在独立线程里解析并把 panic 当作解析失败，不得在请求路径或路由器线程里直接调用 `Parser::parse`。
 
 **去重、静默与摘要**：
 

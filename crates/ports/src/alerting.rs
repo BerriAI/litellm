@@ -468,10 +468,7 @@ pub struct SidecarAlert {
 /// `sidecar = true`, so they reach `event_log` and `alert_state` through the one sequencer
 /// (design §8.22.4). A repeated write of one alert is a no-op.
 pub trait SidecarLedger: Send + Sync {
-    fn record<'a>(
-        &'a self,
-        alert: &'a SidecarAlert,
-    ) -> BoxFuture<'a, Result<(), AlertWriteError>>;
+    fn record<'a>(&'a self, alert: &'a SidecarAlert) -> BoxFuture<'a, Result<(), AlertWriteError>>;
 }
 
 /// How far behind an internal consumer is: when the oldest event it has not consumed was
@@ -481,4 +478,27 @@ pub trait ConsumerLag: Send + Sync {
         &'a self,
         consumer: &'a str,
     ) -> BoxFuture<'a, Result<Option<Timestamp>, RepoError>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FilterRejection {
+    #[error("the filter is longer than {0} bytes")]
+    TooLong(usize),
+    #[error("the filter does not parse")]
+    Parse,
+    #[error("the filter has more than {0} nodes")]
+    TooLarge(usize),
+    #[error("the filter uses something outside the alert filter language")]
+    Unsupported,
+    #[error("the filter names a variable the alert does not have")]
+    UnknownVariable,
+}
+
+/// The CEL filter of a route or a silence (design §8.22): a boolean over the alert's type,
+/// level, organization and team. `passes` is false for a filter it cannot evaluate, so an alert
+/// is never routed on a condition nobody checked.
+pub trait AlertFilter: Send + Sync {
+    fn check(&self, source: &str) -> Result<(), FilterRejection>;
+
+    fn passes(&self, source: &str, alert: &litellm_domain::alerting::Alert) -> bool;
 }
