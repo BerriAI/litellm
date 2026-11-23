@@ -2,20 +2,26 @@
 //! who may write which channel, route and silence, what a route may point at, the audit record
 //! of every write and the license check of the controlled channel kinds.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use futures_util::future::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
 use litellm_app::UlidGen;
 use litellm_app::alerting::{
-    AlertAdmin, AlertAdminError, AlertInvalidReason, NewChannel, NewSilence,
+    AlertAdmin, AlertAdminError, AlertAdminParts, AlertInvalidReason, ChannelPatch, ChannelTester,
+    NewChannel, NewSilence, TestResult,
 };
 use litellm_app::license::{RuntimeDecision, RuntimeGate};
 use litellm_domain::alerting::{AlertPattern, AlertRoute, AlertType, Level, RouteScope};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{ChannelId, OrgId, UserId};
+use litellm_domain::integrations::DeliveryError;
 use litellm_domain::license::feature::FeatureId;
 use litellm_infra_guardrails_local::cel::CelAlertFilter;
-use litellm_ports::alerting::{AlertRepo, ChannelKind};
+use litellm_ports::alerting::{
+    AlertRepo, ChannelKind, ChannelRow, EmailEventSettings, RenderedAlert,
+};
 use litellm_ports::tenancy::Actor;
 use litellm_test_suite::tenant::TenantFixture;
 use serde_json::json;
@@ -52,14 +58,62 @@ fn org_admin(org: OrgId) -> Actor {
     actor(Role::OrgAdmin, RoleScope::Org(org))
 }
 
+/// Records what it was asked to send and answers as told; it stands for the delivery path.
+struct Probe {
+    sent: Mutex<Vec<(ChannelId, serde_json::Value, String)>>,
+    fail: AtomicBool,
+}
+
+impl Probe {
+    fn new() -> Arc<Probe> {
+        Arc::new(Probe {
+            sent: Mutex::new(Vec::new()),
+            fail: AtomicBool::new(false),
+        })
+    }
+
+    fn sent(&self) -> Vec<(ChannelId, serde_json::Value, String)> {
+        self.sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl ChannelTester for Probe {
+    fn send_test<'a>(
+        &'a self,
+        row: &'a ChannelRow,
+        msg: &'a RenderedAlert,
+    ) -> BoxFuture<'a, Result<(), DeliveryError>> {
+        Box::pin(async move {
+            self.sent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((row.id, row.config.clone(), msg.title.clone()));
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(DeliveryError::Retryable { retry_after: None });
+            }
+            Ok(())
+        })
+    }
+}
+
+fn service_with(w: &World, gate: RuntimeDecision, probe: Arc<Probe>) -> AlertAdmin {
+    AlertAdmin::new(AlertAdminParts {
+        repo: w.repo.clone(),
+        extra: w.repo.clone(),
+        alerts: w.repo.clone(),
+        filter: Arc::new(CelAlertFilter::new()),
+        gate: Arc::new(Licence(gate)),
+        tester: probe,
+        clock: w.clock.clone(),
+        ids: Arc::new(UlidGen),
+    })
+}
+
 fn service(w: &World, gate: RuntimeDecision) -> AlertAdmin {
-    AlertAdmin::new(
-        w.repo.clone(),
-        w.repo.clone(),
-        Arc::new(CelAlertFilter::new()),
-        Arc::new(Licence(gate)),
-        Arc::new(UlidGen),
-    )
+    service_with(w, gate, Probe::new())
 }
 
 async fn second_org(w: &World) -> OrgId {
@@ -516,6 +570,509 @@ async fn every_write_leaves_an_audit_record_without_secrets() {
         .await
         .unwrap();
         assert_eq!(outbox, 6, "each audit record is also an admin_audit event");
+        w.close().await;
+    })
+    .await;
+}
+
+async fn audit_details(w: &World, action: &str) -> Vec<serde_json::Value> {
+    sqlx::query_scalar!(
+        r#"SELECT details AS "details!" FROM audit_log WHERE action = $1 ORDER BY id"#,
+        action
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn channel_test_endpoint_is_redacted_and_rate_limited() {
+    bounded(async {
+        let w = World::open("alert_admin_channel_test").await;
+        let a = w.org();
+        let b = second_org(&w).await;
+        let probe = Probe::new();
+        let admin = service_with(&w, RuntimeDecision::Allowed, probe.clone());
+        let own = admin
+            .create_channel(&org_admin(a), slack(Some(a)))
+            .await
+            .unwrap();
+        let actor_a = org_admin(a);
+
+        assert_eq!(
+            admin.test_channel(&actor_a, own.id).await.unwrap(),
+            TestResult::Delivered
+        );
+        let sent = probe.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, own.id);
+        assert_eq!(
+            sent[0].1, own.config,
+            "the stored configuration is what is used"
+        );
+        assert!(
+            sent[0].2.starts_with("[TEST]"),
+            "the synthetic alert is marked as a test"
+        );
+
+        probe.fail.store(true, Ordering::SeqCst);
+        assert_eq!(
+            admin.test_channel(&actor_a, own.id).await.unwrap(),
+            TestResult::Failed,
+            "a refusal or failure shows as a fixed code, never the destination's words"
+        );
+        assert_eq!(
+            admin.test_channel(&actor_a, own.id).await.unwrap(),
+            TestResult::Failed
+        );
+        assert_eq!(
+            admin.test_channel(&actor_a, own.id).await.unwrap_err(),
+            AlertAdminError::RateLimited,
+            "failed attempts count against the limit"
+        );
+        assert_eq!(
+            probe.sent().len(),
+            3,
+            "a limited call never reaches the channel"
+        );
+        w.clock.advance(31);
+        probe.fail.store(false, Ordering::SeqCst);
+        assert_eq!(
+            admin.test_channel(&actor_a, own.id).await.unwrap(),
+            TestResult::Delivered
+        );
+
+        assert_eq!(
+            admin.test_channel(&org_admin(b), own.id).await.unwrap_err(),
+            AlertAdminError::NotFound,
+            "another tenant cannot test the channel nor learn that it exists"
+        );
+        assert_eq!(probe.sent().len(), 4);
+
+        let results: Vec<String> = audit_details(&w, "alert_channel.test")
+            .await
+            .iter()
+            .map(|d| d["result"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            results.len(),
+            5,
+            "every call is audited, the limited one too"
+        );
+        for expected in ["delivered", "failed", "rate_limited"] {
+            assert!(results.iter().any(|r| r == expected), "{expected}");
+        }
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_gated_channel_cannot_be_tested_without_its_license() {
+    bounded(async {
+        let w = World::open("alert_admin_test_license").await;
+        let a = w.org();
+        let probe = Probe::new();
+        let licensed = service_with(&w, RuntimeDecision::Allowed, probe.clone());
+        let pager = licensed
+            .create_channel(
+                &org_admin(a),
+                NewChannel {
+                    kind: ChannelKind::PagerDuty,
+                    ..slack(Some(a))
+                },
+            )
+            .await
+            .unwrap();
+        let unlicensed = service_with(&w, RuntimeDecision::Block, probe.clone());
+        assert_eq!(
+            unlicensed
+                .test_channel(&org_admin(a), pager.id)
+                .await
+                .unwrap_err(),
+            AlertAdminError::LicenseRequired(FeatureId::AlertPagerduty)
+        );
+        assert!(probe.sent().is_empty());
+        assert_eq!(audit_details(&w, "alert_channel.test").await.len(), 1);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn channel_patch_revalidates_and_is_audited() {
+    bounded(async {
+        let w = World::open("alert_admin_patch").await;
+        let a = w.org();
+        let b = second_org(&w).await;
+        let admin = service(&w, RuntimeDecision::Allowed);
+        let own = admin
+            .create_channel(&org_admin(a), slack(Some(a)))
+            .await
+            .unwrap();
+        let secret = ChannelPatch {
+            config: Some(json!({ "webhook": "https://example.test", "token": "sk-live-9" })),
+            ..ChannelPatch::default()
+        };
+        assert_eq!(
+            admin
+                .update_channel(&org_admin(a), own.id, secret)
+                .await
+                .unwrap_err(),
+            AlertAdminError::Invalid {
+                field: "config",
+                reason: AlertInvalidReason::InlineSecret
+            }
+        );
+        let off = ChannelPatch {
+            config: Some(json!({ "webhook": "other" })),
+            active: Some(false),
+            ..ChannelPatch::default()
+        };
+        let updated = admin
+            .update_channel(&org_admin(a), own.id, off.clone())
+            .await
+            .unwrap();
+        assert!(!updated.active);
+        let stored = w.repo.channel(own.id).await.unwrap().unwrap();
+        assert_eq!(stored.config, json!({ "webhook": "other" }));
+        assert!(!stored.active);
+        assert_eq!(
+            admin
+                .update_channel(&org_admin(b), own.id, off)
+                .await
+                .unwrap_err(),
+            AlertAdminError::NotFound
+        );
+        assert_eq!(
+            audit_actions(&w)
+                .await
+                .iter()
+                .filter(|a| *a == "alert_channel.update")
+                .count(),
+            1
+        );
+        assert!(
+            audit_details(&w, "alert_channel.update")
+                .await
+                .iter()
+                .all(|d| !d.to_string().contains("sk-live-9")),
+            "a refused secret leaves no trace"
+        );
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn alert_history_joins_state_and_deliveries_without_bodies() {
+    bounded(async {
+        let w = World::open("alert_admin_history").await;
+        let a = w.org();
+        let b = second_org(&w).await;
+        let admin = service(&w, RuntimeDecision::Allowed);
+        let own = admin.create_channel(&org_admin(a), slack(Some(a))).await.unwrap();
+        let theirs = admin.create_channel(&org_admin(b), slack(Some(b))).await.unwrap();
+        sqlx::query!(
+            "INSERT INTO alert_state (alert_type, dedup_key, first_sent_at, last_sent_at, count)
+             VALUES ('budget_alerts', 'k1', now(), now(), 7)"
+        )
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        for (channel, key, result) in [
+            (own.id, "k1", "delivered"),
+            (theirs.id, "k1", "failed"),
+            (own.id, "k2", "delivered"),
+        ] {
+            sqlx::query!(
+                "INSERT INTO alert_deliveries (id, alert_type, dedup_key, channel_id, template, result)
+                 VALUES (gen_random_uuid(), 'budget_alerts', $1, $2, 'budget', $3)",
+                key,
+                litellm_infra_postgres::ids::to_uuid(channel.ulid()),
+                result
+            )
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        }
+        let mine = admin.history(&org_admin(a), None).await.unwrap();
+        assert_eq!(mine.len(), 2);
+        assert!(mine.iter().all(|row| row.channel == own.id));
+        let with_state = mine.iter().find(|row| row.dedup_key == "k1").unwrap();
+        assert_eq!((with_state.count, with_state.result.as_str()), (7, "delivered"));
+        assert_eq!(mine.iter().find(|row| row.dedup_key == "k2").unwrap().count, 0);
+        assert_eq!(admin.history(&platform(), None).await.unwrap().len(), 3);
+        assert_eq!(admin.history(&platform(), Some(1)).await.unwrap().len(), 1);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn detector_patch_validates_ranges_and_scopes_org_budget_thresholds() {
+    bounded(async {
+        let w = World::open("alert_admin_detectors").await;
+        let a = w.org();
+        let b = second_org(&w).await;
+        let admin = service(&w, RuntimeDecision::Allowed);
+        let invalid = |reason| AlertAdminError::Invalid {
+            field: if matches!(reason, AlertInvalidReason::Detector) {
+                "detector"
+            } else {
+                "settings"
+            },
+            reason,
+        };
+        for (detector, settings, reason) in [
+            (
+                "outage",
+                json!({ "every_s": 1 }),
+                AlertInvalidReason::DetectorSetting,
+            ),
+            (
+                "outage",
+                json!({ "every_s": 15, "extra": 1 }),
+                AlertInvalidReason::DetectorSetting,
+            ),
+            (
+                "hanging",
+                json!({ "every_s": 30 }),
+                AlertInvalidReason::DetectorSetting,
+            ),
+            (
+                "hanging",
+                json!({ "every_s": 30, "after_s": 5 }),
+                AlertInvalidReason::DetectorSetting,
+            ),
+            (
+                "budget_alerts",
+                json!({ "thresholds_pct": [95, 85] }),
+                AlertInvalidReason::DetectorSetting,
+            ),
+            (
+                "budget_alerts",
+                json!({ "thresholds_pct": [0, 50] }),
+                AlertInvalidReason::DetectorSetting,
+            ),
+            ("nonsense", json!({}), AlertInvalidReason::Detector),
+        ] {
+            assert_eq!(
+                admin
+                    .set_detector_setting(&platform(), detector, None, settings)
+                    .await
+                    .unwrap_err(),
+                invalid(reason),
+                "{detector}"
+            );
+        }
+        admin
+            .set_detector_setting(&platform(), "outage", None, json!({ "every_s": 20 }))
+            .await
+            .unwrap();
+        admin
+            .set_detector_setting(
+                &org_admin(a),
+                "budget_alerts",
+                Some(a),
+                json!({ "thresholds_pct": [50, 90] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            admin
+                .set_detector_setting(&org_admin(a), "outage", None, json!({ "every_s": 20 }))
+                .await
+                .unwrap_err(),
+            AlertAdminError::Forbidden,
+            "an organization admin cannot change a platform detector"
+        );
+        assert_eq!(
+            admin
+                .set_detector_setting(&org_admin(a), "outage", Some(a), json!({ "every_s": 20 }))
+                .await
+                .unwrap_err(),
+            AlertAdminError::Forbidden,
+            "nor make a platform detector its own"
+        );
+        assert_eq!(
+            admin
+                .set_detector_setting(
+                    &org_admin(a),
+                    "budget_alerts",
+                    Some(b),
+                    json!({ "thresholds_pct": [50] })
+                )
+                .await
+                .unwrap_err(),
+            AlertAdminError::Forbidden
+        );
+        let mine = admin.detector_settings(&org_admin(a)).await.unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].org, Some(a));
+        assert_eq!(admin.detector_settings(&platform()).await.unwrap().len(), 2);
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn event_email_settings_reset_restores_defaults_and_branding_needs_its_license() {
+    bounded(async {
+        let w = World::open("alert_admin_email_events").await;
+        let a = w.org();
+        let b = second_org(&w).await;
+        let admin = service(&w, RuntimeDecision::Allowed);
+        admin
+            .set_email_event(&org_admin(a), Some(a), "key_created", false, None)
+            .await
+            .unwrap();
+        assert!(!w.repo.enabled(Some(a), "key_created").await.unwrap());
+        assert!(
+            w.repo.enabled(Some(b), "key_created").await.unwrap(),
+            "another organization is not affected"
+        );
+        let listed = admin
+            .email_event_settings(&org_admin(a), Some(a))
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].enabled);
+        admin
+            .reset_email_events(&org_admin(a), Some(a))
+            .await
+            .unwrap();
+        assert!(
+            w.repo.enabled(Some(a), "key_created").await.unwrap(),
+            "reset restores the default"
+        );
+        assert!(
+            admin
+                .email_event_settings(&org_admin(a), Some(a))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        assert_eq!(
+            admin
+                .set_email_event(&org_admin(a), Some(a), "nonsense", true, None)
+                .await
+                .unwrap_err(),
+            AlertAdminError::Invalid {
+                field: "event",
+                reason: AlertInvalidReason::EmailEvent
+            }
+        );
+        assert_eq!(
+            admin
+                .set_email_event(&org_admin(a), None, "key_created", false, None)
+                .await
+                .unwrap_err(),
+            AlertAdminError::Forbidden,
+            "the platform defaults are the platform admin's"
+        );
+        assert_eq!(
+            admin
+                .set_email_event(&org_admin(b), Some(a), "key_created", false, None)
+                .await
+                .unwrap_err(),
+            AlertAdminError::Forbidden
+        );
+        for bad in ["", "Has Space", "../x", "a/b", "UPPER", &"a".repeat(65)] {
+            assert_eq!(
+                admin
+                    .set_email_event(
+                        &org_admin(a),
+                        Some(a),
+                        "key_created",
+                        true,
+                        Some(bad.to_owned())
+                    )
+                    .await
+                    .unwrap_err(),
+                AlertAdminError::Invalid {
+                    field: "template",
+                    reason: AlertInvalidReason::Template
+                },
+                "{bad}"
+            );
+        }
+        admin
+            .set_email_event(
+                &org_admin(a),
+                Some(a),
+                "key_created",
+                true,
+                Some("branded".to_owned()),
+            )
+            .await
+            .unwrap();
+        let unlicensed = service(&w, RuntimeDecision::Block);
+        assert_eq!(
+            unlicensed
+                .set_email_event(
+                    &org_admin(a),
+                    Some(a),
+                    "key_created",
+                    true,
+                    Some("branded".to_owned())
+                )
+                .await
+                .unwrap_err(),
+            AlertAdminError::LicenseRequired(FeatureId::EmailBranding),
+            "a custom template is branding"
+        );
+        unlicensed
+            .set_email_event(&org_admin(a), Some(a), "key_created", false, None)
+            .await
+            .unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn secrets_never_appear_in_responses_or_audit_rows() {
+    bounded(async {
+        let w = World::open("alert_admin_no_secrets").await;
+        let a = w.org();
+        let admin = service(&w, RuntimeDecision::Allowed);
+        let refused = NewChannel {
+            config: json!({ "webhook": "https://example.test", "api_key": "sk-secret-value-1" }),
+            ..slack(Some(a))
+        };
+        admin
+            .create_channel(&org_admin(a), refused)
+            .await
+            .unwrap_err();
+        let kept = admin
+            .create_channel(&org_admin(a), slack(Some(a)))
+            .await
+            .unwrap();
+        admin.test_channel(&org_admin(a), kept.id).await.unwrap();
+        let all: String = sqlx::query_scalar!(
+            r#"SELECT COALESCE(string_agg(details::text || metadata::text, ' '), '') AS "all!"
+                 FROM audit_log a, event_outbox o
+                WHERE o.event_id = a.id"#
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert!(!all.contains("sk-secret-value-1"));
+        assert_eq!(
+            audit_actions(&w).await,
+            ["alert_channel.create", "alert_channel.test"]
+        );
+        let channels = admin.channels(&org_admin(a)).await.unwrap();
+        assert!(!format!("{channels:?}").contains("sk-secret-value-1"));
         w.close().await;
     })
     .await;

@@ -6,22 +6,28 @@
 //! record can hold a secret. A global route reaches platform channels only and an organization
 //! route reaches its own channels or the platform's, so no alert crosses to another tenant.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::alerting::{
-    AlertPattern, AlertRoute, Level, RouteActor, RouteScope, Silence, may_route,
+    AlertPattern, AlertRoute, AlertType, BucketState, Level, RouteActor, RouteScope, Silence,
+    TokenBucket, may_route, take,
 };
 use litellm_domain::authz::{
     Action, AdminResource, Decision, DenyReason, Role, RoleScope, Target, authorize,
 };
 use litellm_domain::ids::{ChannelId, CredentialId, EventId, OrgId};
+use litellm_domain::integrations::DeliveryError;
 use litellm_domain::integrations::binding::inline_secret_path;
 use litellm_domain::license::feature::FeatureId;
 use litellm_ports::alerting::{
-    AlertAdminRepo, AlertFilter, AlertRepo, ChannelKind, ChannelRow, StoredRoute, StoredSilence,
+    AlertAdminExtraRepo, AlertAdminRepo, AlertFilter, AlertRepo, ChannelKind, ChannelRow,
+    DetectorSetting, EmailEventRow, HistoryRow, RenderedAlert, StoredRoute, StoredSilence,
 };
+use litellm_ports::clock::Clock;
 use litellm_ports::clock::IdGen;
 use litellm_ports::integration::RepoError;
 use litellm_ports::tenancy::Actor;
@@ -46,6 +52,10 @@ pub enum InvalidReason {
     Digest,
     Window,
     Reason,
+    Detector,
+    DetectorSetting,
+    EmailEvent,
+    Template,
 }
 
 impl InvalidReason {
@@ -59,6 +69,10 @@ impl InvalidReason {
             InvalidReason::Digest => "invalid_digest_interval",
             InvalidReason::Window => "invalid_silence_window",
             InvalidReason::Reason => "invalid_reason",
+            InvalidReason::Detector => "unknown_detector",
+            InvalidReason::DetectorSetting => "invalid_detector_setting",
+            InvalidReason::EmailEvent => "unknown_email_event",
+            InvalidReason::Template => "invalid_template",
         }
     }
 }
@@ -76,6 +90,8 @@ pub enum AlertAdminError {
         field: &'static str,
         reason: InvalidReason,
     },
+    #[error("rate limited")]
+    RateLimited,
     #[error("unavailable")]
     Unavailable,
 }
@@ -112,12 +128,38 @@ pub struct NewSilence {
     pub reason: Option<String>,
 }
 
+/// Sends one synthetic alert to a stored channel through the same environment and driver as a
+/// real delivery: one attempt, no breaker, no delivery log.
+pub trait ChannelTester: Send + Sync {
+    fn send_test<'a>(
+        &'a self,
+        row: &'a ChannelRow,
+        msg: &'a RenderedAlert,
+    ) -> BoxFuture<'a, Result<(), DeliveryError>>;
+}
+
+/// What an `AlertAdmin` is built from.
+pub struct AlertAdminParts {
+    pub repo: Arc<dyn AlertAdminRepo>,
+    pub extra: Arc<dyn AlertAdminExtraRepo>,
+    pub alerts: Arc<dyn AlertRepo>,
+    pub filter: Arc<dyn AlertFilter>,
+    pub gate: Arc<dyn RuntimeGate>,
+    pub tester: Arc<dyn ChannelTester>,
+    pub clock: Arc<dyn Clock>,
+    pub ids: Arc<dyn IdGen>,
+}
+
 pub struct AlertAdmin {
     repo: Arc<dyn AlertAdminRepo>,
+    extra: Arc<dyn AlertAdminExtraRepo>,
     alerts: Arc<dyn AlertRepo>,
     filter: Arc<dyn AlertFilter>,
     gate: Arc<dyn RuntimeGate>,
+    tester: Arc<dyn ChannelTester>,
+    clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGen>,
+    test_buckets: Mutex<HashMap<ChannelId, BucketState>>,
 }
 
 fn org_target(org: Option<OrgId>) -> Target {
@@ -183,19 +225,17 @@ fn route_actor(actor: &Actor) -> Result<RouteActor, AlertAdminError> {
 }
 
 impl AlertAdmin {
-    pub fn new(
-        repo: Arc<dyn AlertAdminRepo>,
-        alerts: Arc<dyn AlertRepo>,
-        filter: Arc<dyn AlertFilter>,
-        gate: Arc<dyn RuntimeGate>,
-        ids: Arc<dyn IdGen>,
-    ) -> AlertAdmin {
+    pub fn new(parts: AlertAdminParts) -> AlertAdmin {
         AlertAdmin {
-            repo,
-            alerts,
-            filter,
-            gate,
-            ids,
+            repo: parts.repo,
+            extra: parts.extra,
+            alerts: parts.alerts,
+            filter: parts.filter,
+            gate: parts.gate,
+            tester: parts.tester,
+            clock: parts.clock,
+            ids: parts.ids,
+            test_buckets: Mutex::new(HashMap::new()),
         }
     }
 
@@ -222,20 +262,7 @@ impl AlertAdmin {
         if new.kind == ChannelKind::Smtp && new.owner_org.is_some() {
             return Err(invalid("kind", InvalidReason::SmtpNeedsPlatform));
         }
-        if !new.config.is_object() {
-            return Err(invalid("config", InvalidReason::Config));
-        }
-        if inline_secret_path(&new.config).is_some() {
-            return Err(invalid("config", InvalidReason::InlineSecret));
-        }
-        if let Some(feature) = channel_feature(new.kind) {
-            let scope = new
-                .owner_org
-                .map_or_else(|| "platform".to_owned(), |org| org.to_string());
-            if self.gate.runtime(feature, &scope) != RuntimeDecision::Allowed {
-                return Err(AlertAdminError::LicenseRequired(feature));
-            }
-        }
+        self.check_channel_config(new.kind, &new.config, new.owner_org)?;
         let row = ChannelRow {
             id: ChannelId::new(self.ids.ulid()),
             kind: new.kind,
@@ -413,6 +440,327 @@ impl AlertAdmin {
         manageable(actor, scope_org(&stored.silence.scope))?;
         self.repo
             .delete_silence(&self.audit(actor), &stored)
+            .await
+            .map_err(store_failure)
+    }
+}
+
+const TEST_BUCKET: TokenBucket = TokenBucket {
+    capacity: 3,
+    refill_per_s: 1.0 / 30.0,
+};
+const HISTORY_DEFAULT: u32 = 50;
+const HISTORY_MAX: u32 = 200;
+const TEMPLATE_MAX_CHARS: usize = 64;
+const EVENTS: [&str; 3] = [
+    super::email_events::USER_INVITED,
+    super::email_events::KEY_CREATED,
+    super::email_events::BUDGET_ALERTS,
+];
+
+/// How a channel test ended; the code is all a caller learns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestResult {
+    Delivered,
+    Failed,
+}
+
+impl TestResult {
+    pub fn code(self) -> &'static str {
+        match self {
+            TestResult::Delivered => "delivered",
+            TestResult::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChannelPatch {
+    pub config: Option<Value>,
+    pub credential: Option<Option<CredentialId>>,
+    pub active: Option<bool>,
+}
+
+fn seconds_in(value: &Value, key: &str, low: u64, high: u64) -> bool {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .is_some_and(|n| (low..=high).contains(&n))
+}
+
+fn thresholds_ok(value: &Value) -> bool {
+    let Some(list) = value.get("thresholds_pct").and_then(Value::as_array) else {
+        return false;
+    };
+    let pcts: Vec<u64> = list.iter().filter_map(Value::as_u64).collect();
+    pcts.len() == list.len()
+        && (1..=8).contains(&pcts.len())
+        && pcts.iter().all(|p| (1..=100).contains(p))
+        && pcts.windows(2).all(|w| matches!(w, [a, b] if a < b))
+}
+
+/// The detector names and what each accepts; `org_scoped` detectors may be set per organization.
+fn detector_valid(detector: &str, settings: &Value) -> Result<bool, AlertAdminError> {
+    let keys = settings.as_object().map_or(0, serde_json::Map::len);
+    let (ok, org_scoped, expected) = match detector {
+        "outage" | "slow" => (seconds_in(settings, "every_s", 5, 3600), false, 1),
+        "hanging" => (
+            seconds_in(settings, "every_s", 5, 3600) && seconds_in(settings, "after_s", 30, 86_400),
+            false,
+            2,
+        ),
+        "budget_alerts" => (thresholds_ok(settings), true, 1),
+        _ => return Err(invalid("detector", InvalidReason::Detector)),
+    };
+    if ok && keys == expected {
+        Ok(org_scoped)
+    } else {
+        Err(invalid("settings", InvalidReason::DetectorSetting))
+    }
+}
+
+impl AlertAdmin {
+    fn check_channel_config(
+        &self,
+        kind: ChannelKind,
+        config: &Value,
+        org: Option<OrgId>,
+    ) -> Result<(), AlertAdminError> {
+        if !config.is_object() {
+            return Err(invalid("config", InvalidReason::Config));
+        }
+        if inline_secret_path(config).is_some() {
+            return Err(invalid("config", InvalidReason::InlineSecret));
+        }
+        if let Some(feature) = channel_feature(kind) {
+            let scope = org.map_or_else(|| "platform".to_owned(), |org| org.to_string());
+            if self.gate.runtime(feature, &scope) != RuntimeDecision::Allowed {
+                return Err(AlertAdminError::LicenseRequired(feature));
+            }
+        }
+        Ok(())
+    }
+
+    async fn channel_of(
+        &self,
+        actor: &Actor,
+        id: ChannelId,
+    ) -> Result<ChannelRow, AlertAdminError> {
+        let row = self
+            .alerts
+            .channel(id)
+            .await
+            .map_err(store_failure)?
+            .ok_or(AlertAdminError::NotFound)?;
+        manageable(actor, row.owner_org)?;
+        Ok(row)
+    }
+
+    pub async fn update_channel(
+        &self,
+        actor: &Actor,
+        id: ChannelId,
+        patch: ChannelPatch,
+    ) -> Result<ChannelRow, AlertAdminError> {
+        let mut row = self.channel_of(actor, id).await?;
+        if let Some(config) = patch.config {
+            row.config = config;
+        }
+        if let Some(credential) = patch.credential {
+            row.credential = credential;
+        }
+        if let Some(active) = patch.active {
+            row.active = active;
+        }
+        self.check_channel_config(row.kind, &row.config, row.owner_org)?;
+        self.extra
+            .update_channel(&self.audit(actor), &row)
+            .await
+            .map_err(store_failure)?;
+        Ok(row)
+    }
+
+    fn take_test_token(&self, channel: ChannelId) -> bool {
+        let now = self.clock.now();
+        let mut buckets = self
+            .test_buckets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let state = buckets
+            .entry(channel)
+            .or_insert_with(|| BucketState::full(&TEST_BUCKET, now));
+        let (next, taken) = take(&TEST_BUCKET, *state, now);
+        *state = next;
+        taken
+    }
+
+    /// Sends one clearly marked synthetic alert to the stored channel. The channel is read from
+    /// the store, never from the request; the attempt is counted against the rate limit whether
+    /// it succeeds or not, and the call is audited with its result and nothing else.
+    pub async fn test_channel(
+        &self,
+        actor: &Actor,
+        id: ChannelId,
+    ) -> Result<TestResult, AlertAdminError> {
+        let row = self.channel_of(actor, id).await?;
+        let audit = self.audit(actor);
+        if !self.take_test_token(id) {
+            self.extra
+                .audit_channel_test(&audit, &row, "rate_limited")
+                .await
+                .map_err(store_failure)?;
+            return Err(AlertAdminError::RateLimited);
+        }
+        if let Some(feature) = channel_feature(row.kind) {
+            let scope = row
+                .owner_org
+                .map_or_else(|| "platform".to_owned(), |org| org.to_string());
+            if self.gate.runtime(feature, &scope) != RuntimeDecision::Allowed {
+                self.extra
+                    .audit_channel_test(&audit, &row, "license_required")
+                    .await
+                    .map_err(store_failure)?;
+                return Err(AlertAdminError::LicenseRequired(feature));
+            }
+        }
+        let msg = RenderedAlert {
+            alert_type: AlertType::OpsAlertChannelDown,
+            level: Level::Low,
+            title: "[TEST] alert channel test".to_owned(),
+            body: "This is a test alert sent by an administrator. No action is needed.".to_owned(),
+            dedup_key: format!("test:{}:{}", row.id, self.ids.ulid()),
+            count: 1,
+            resolved: false,
+            budget_scope: None,
+        };
+        let result = match self.tester.send_test(&row, &msg).await {
+            Ok(()) => TestResult::Delivered,
+            Err(_) => TestResult::Failed,
+        };
+        self.extra
+            .audit_channel_test(&audit, &row, result.code())
+            .await
+            .map_err(store_failure)?;
+        Ok(result)
+    }
+
+    /// The newest deliveries, never a body or a recipient. An organization admin sees only the
+    /// deliveries to its own channels.
+    pub async fn history(
+        &self,
+        actor: &Actor,
+        limit: Option<u32>,
+    ) -> Result<Vec<HistoryRow>, AlertAdminError> {
+        let owner = match route_actor(actor)? {
+            RouteActor::PlatformAdmin => None,
+            RouteActor::OrgAdmin(org) => Some(org),
+        };
+        readable(actor, owner)?;
+        self.extra
+            .history(
+                owner,
+                limit.unwrap_or(HISTORY_DEFAULT).clamp(1, HISTORY_MAX),
+            )
+            .await
+            .map_err(store_failure)
+    }
+
+    pub async fn detector_settings(
+        &self,
+        actor: &Actor,
+    ) -> Result<Vec<DetectorSetting>, AlertAdminError> {
+        Ok(self
+            .extra
+            .detector_settings()
+            .await
+            .map_err(store_failure)?
+            .into_iter()
+            .filter(|setting| readable(actor, setting.org).is_ok())
+            .collect())
+    }
+
+    /// Platform detectors are set by a platform admin; an organization admin may only set the
+    /// budget thresholds of its own organization.
+    pub async fn set_detector_setting(
+        &self,
+        actor: &Actor,
+        detector: &str,
+        org: Option<OrgId>,
+        settings: Value,
+    ) -> Result<DetectorSetting, AlertAdminError> {
+        writable(actor, org)?;
+        let org_scoped = detector_valid(detector, &settings)?;
+        if org.is_some() && !org_scoped {
+            return Err(AlertAdminError::Forbidden);
+        }
+        let setting = DetectorSetting {
+            detector: detector.to_owned(),
+            org,
+            settings,
+        };
+        self.extra
+            .set_detector_setting(&self.audit(actor), &setting)
+            .await
+            .map_err(store_failure)?;
+        Ok(setting)
+    }
+
+    pub async fn email_event_settings(
+        &self,
+        actor: &Actor,
+        org: Option<OrgId>,
+    ) -> Result<Vec<EmailEventRow>, AlertAdminError> {
+        readable(actor, org)?;
+        self.extra.email_events(org).await.map_err(store_failure)
+    }
+
+    /// Switches an event mail on or off. A custom template is branding and needs its license.
+    pub async fn set_email_event(
+        &self,
+        actor: &Actor,
+        org: Option<OrgId>,
+        event: &str,
+        enabled: bool,
+        template: Option<String>,
+    ) -> Result<EmailEventRow, AlertAdminError> {
+        writable(actor, org)?;
+        if !EVENTS.contains(&event) {
+            return Err(invalid("event", InvalidReason::EmailEvent));
+        }
+        if let Some(name) = &template {
+            let plain =
+                |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-';
+            if name.is_empty()
+                || name.chars().count() > TEMPLATE_MAX_CHARS
+                || !name.chars().all(plain)
+            {
+                return Err(invalid("template", InvalidReason::Template));
+            }
+            let scope = org.map_or_else(|| "platform".to_owned(), |org| org.to_string());
+            if self.gate.runtime(FeatureId::EmailBranding, &scope) != RuntimeDecision::Allowed {
+                return Err(AlertAdminError::LicenseRequired(FeatureId::EmailBranding));
+            }
+        }
+        let row = EmailEventRow {
+            event: event.to_owned(),
+            enabled,
+            template,
+        };
+        self.extra
+            .set_email_event(&self.audit(actor), org, &row)
+            .await
+            .map_err(store_failure)?;
+        Ok(row)
+    }
+
+    pub async fn reset_email_events(
+        &self,
+        actor: &Actor,
+        org: Option<OrgId>,
+    ) -> Result<(), AlertAdminError> {
+        writable(actor, org)?;
+        self.extra
+            .reset_email_events(&self.audit(actor), org)
             .await
             .map_err(store_failure)
     }

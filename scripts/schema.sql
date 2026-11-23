@@ -623,6 +623,12 @@ CREATE TABLE alert_deliveries (
 CREATE TABLE alert_detector_state (
   detector text PRIMARY KEY, high_water jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()
 );
+-- P8 Task 69：检测器的阈值设置，org_id 为空是平台默认；组织只能设置自己的预算类阈值（§8.22.6）
+CREATE TABLE alert_detector_settings (
+  detector text NOT NULL, org_id uuid REFERENCES organizations (id), settings jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX alert_detector_settings_key ON alert_detector_settings (detector, org_id) NULLS NOT DISTINCT;
 CREATE TABLE email_event_settings (
   org_id uuid REFERENCES organizations (id), event text NOT NULL, enabled boolean NOT NULL DEFAULT true, template text
 );
