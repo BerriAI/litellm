@@ -455,6 +455,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**（`StubDecisions` 类型化桩，E-LIVE-1 窄例外，用例给定 usage 只验证结算与控制流）：`app::platform::decisions::extraction_is_open_to_any_key_with_a_valid_key`、`stream_true_is_400_streaming_not_supported`、`systemone_request_is_bridged_when_the_target_speaks_decisions`、`answers_keep_caller_key_names_and_order_through_the_pipeline`、`remote_image_fetch_goes_through_url_policy_and_size_limit`（私网与重定向被拒，无网关内回环读取）、`billing_counts_llm_tokens_and_images`、`hard_budget_denies_before_any_upstream_call`、`model_listing_exposes_mode_decisions_and_alias_evaluation_with_supported_endpoints`、`three_systemone_passthrough_routes_are_registered_and_use_the_passthrough_header_policy`、`decision_body_content_is_not_logged_when_content_policy_is_none`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::platform::decisions:: api_http::decisions::`。
 - [ ] **Step 5: 提交** `feat(inference): decisions, systemone and extraction endpoints`。
+- **实现回写（E-P9T15）**：`Protocol` 为 `Decisions` 与 `Extraction` 两个变体（OpenAI 与 SystemOne 形态共用一个 provider 能力）；远程图片由边缘在认证之后经 `DocumentFetcher` 取回内联，客户端地址不发往上游；三条 systemone 透传路由顺延到 15c；详见设计 §8.23.3 实现回写。
 
 ### Task 15b: decisions provider 适配器 A（openai、azure、azure_ai、openrouter、fireworks_ai、perplexity、databricks、hosted_vllm、lm_studio、ollama，§8.23.3 provider 表）
 
@@ -477,7 +478,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 **Interfaces:**
 - Consumes: Task 15、15b 的测试支架；cloudflare 是唯一 extraction provider（设计 §8.23.3）。
 - Produces: 六个 decisions provider 与 cloudflare 的 `dec` 加 `extr` 能力；其余同 Task 15b。
-- [ ] **Step 1: 写失败测试**：同 Task 15b 三条逐 provider 用例，另加 `decisions_b::cloudflare_extraction_builds_the_declared_request_and_maps_fields_by_kind`、`decisions_b::non_cloudflare_provider_rejects_extraction_with_a_typed_capability_error`、`decisions_b::laya_bespoke_eu_jev_passthrough_and_adapter_share_one_credential_source`。
+- [ ] **Step 1: 写失败测试**：同 Task 15b 三条逐 provider 用例，另加 `decisions_b::cloudflare_extraction_builds_the_declared_request_and_maps_fields_by_kind`、`decisions_b::non_cloudflare_provider_rejects_extraction_with_a_typed_capability_error`、`decisions_b::laya_bespoke_eu_jev_passthrough_and_adapter_share_one_credential_source`、`decisions_b::three_systemone_passthrough_routes_are_registered_and_use_the_passthrough_header_policy`（自 Task 15 顺延，E-P9T15）。
 - [ ] **Step 2 至 Step 4**：同 Task 15b。
 - [ ] **Step 5: 提交** `feat(providers): decisions and extraction for native providers`。
 

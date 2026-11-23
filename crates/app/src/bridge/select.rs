@@ -39,6 +39,8 @@ fn preferences(source: Protocol) -> &'static [Protocol] {
         | Protocol::Moderations
         | Protocol::Rerank
         | Protocol::Ocr
+        | Protocol::Decisions
+        | Protocol::Extraction
         | Protocol::AssistantsRuns => &[],
     }
 }

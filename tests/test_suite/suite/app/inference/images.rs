@@ -31,10 +31,18 @@ use litellm_domain::billing::{PartialReason, SettlementBasis};
 use litellm_domain::cost::bound::ImageTierBound;
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::PriceVersion;
+use litellm_domain::decisions::extraction::ExtractionRequest as ExtractionInput;
+use litellm_domain::decisions::ir::{
+    BoxGeometry, ChoiceProbability, IrAnswer, IrQuestion, IrRequest, IrResponse, ScoreProbability,
+};
 use litellm_domain::money::{Money, Quantity};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{ImageQuality, ImageSize, ServiceUnit, Usage};
 use litellm_infra_http::multipart::MultipartUploadParser;
+use litellm_ports::decisions::{
+    DecisionsCall, DecisionsCaps, DecisionsProvider, ExtractionCall, ExtractionProvider,
+    ImageLimits,
+};
 use litellm_ports::media::{MediaBody, Staged, StagedFile, bound_inputs, input_pixels};
 use litellm_ports::provider::{
     AudioProvider, Call, CallResult, Capabilities, CostBoundProvider, DeploymentView, FamilyPorts,
@@ -113,6 +121,8 @@ pub(crate) struct Seen {
     pub(crate) moderations: Vec<moderations::Request>,
     pub(crate) reranks: Vec<rerank::Request>,
     pub(crate) ocrs: Vec<ocr::Request>,
+    pub(crate) decisions: Vec<IrRequest>,
+    pub(crate) extractions: Vec<ExtractionInput>,
 }
 
 /// A typed stub of the media provider ports: it answers a scripted stream per streaming call and
@@ -125,6 +135,8 @@ pub(crate) struct StubMedia {
     pub(crate) bound_units: Mutex<BTreeMap<Meter, Quantity>>,
     pub(crate) rerank_response: Mutex<Option<Value>>,
     pub(crate) ocr_response: Mutex<Option<Value>>,
+    pub(crate) extraction_response: Mutex<Option<Value>>,
+    pub(crate) decisions_caps: Mutex<DecisionsCaps>,
     pub(crate) image_scripts: Mutex<VecDeque<Vec<Step<ImageStreamEvent>>>>,
     pub(crate) transcript_scripts: Mutex<VecDeque<Vec<Step<TranscriptEvent>>>>,
     pub(crate) speech_scripts: Mutex<VecDeque<Vec<Step<Bytes>>>>,
@@ -140,6 +152,15 @@ impl Default for StubMedia {
             bound_units: Mutex::new(BTreeMap::new()),
             rerank_response: Mutex::new(None),
             ocr_response: Mutex::new(None),
+            extraction_response: Mutex::new(None),
+            decisions_caps: Mutex::new(DecisionsCaps {
+                images: Some(ImageLimits::default()),
+                assets: true,
+                box_questions: true,
+                audio: false,
+                video: false,
+                safety_identifier: true,
+            }),
             image_scripts: Mutex::new(VecDeque::new()),
             transcript_scripts: Mutex::new(VecDeque::new()),
             speech_scripts: Mutex::new(VecDeque::new()),
@@ -180,6 +201,8 @@ impl StubMedia {
                 moderations: Some(Arc::clone(self) as Arc<dyn ModerationsProvider>),
                 rerank: Some(Arc::clone(self) as Arc<dyn RerankProvider>),
                 ocr: Some(Arc::clone(self) as Arc<dyn OcrProvider>),
+                decisions: Some(Arc::clone(self) as Arc<dyn DecisionsProvider>),
+                extraction: Some(Arc::clone(self) as Arc<dyn ExtractionProvider>),
                 ..FamilyPorts::default()
             },
             bound: Arc::clone(self) as Arc<dyn CostBoundProvider>,
@@ -275,7 +298,9 @@ impl Provider for StubMedia {
                 .with(Protocol::Speech)
                 .with(Protocol::Moderations)
                 .with(Protocol::Rerank)
-                .with(Protocol::Ocr),
+                .with(Protocol::Ocr)
+                .with(Protocol::Decisions)
+                .with(Protocol::Extraction),
             params: ParamMatrix::default(),
             usage_source: BTreeMap::new(),
             max_batch: None,
@@ -436,6 +461,96 @@ impl OcrProvider for StubMedia {
             .unwrap_or_else(|| json!({ "pages": [{ "index": 0, "markdown": "text" }] }));
         let response = serde_json::from_value(body).expect("an ocr response");
         Box::pin(std::future::ready(Ok((response, self.usage()))))
+    }
+}
+
+fn stub_answer(question: &IrQuestion) -> IrAnswer {
+    let extra = serde_json::Map::new();
+    match question {
+        IrQuestion::Predicate { .. } => IrAnswer::Predicate {
+            probability: 0.75,
+            extra,
+        },
+        IrQuestion::Choice { choices, .. } => IrAnswer::Choice {
+            choice: choices[0].value.clone(),
+            confidence: 0.9,
+            probabilities: choices
+                .iter()
+                .map(|option| ChoiceProbability {
+                    value: option.value.clone(),
+                    probability: 0.5,
+                })
+                .collect(),
+            extra,
+        },
+        IrQuestion::Score { levels, .. } => IrAnswer::Score {
+            score: 0.0,
+            confidence: 0.8,
+            probabilities: levels
+                .iter()
+                .enumerate()
+                .map(|(index, level)| ScoreProbability {
+                    value: i64::try_from(index).unwrap(),
+                    label: level.label.clone(),
+                    probability: 0.5,
+                })
+                .collect(),
+            extra,
+        },
+        IrQuestion::Box { .. } => IrAnswer::Box {
+            geometry: BoxGeometry {
+                top: 0.25,
+                bottom: 0.75,
+                left: 0.125,
+                right: 0.875,
+                extra: serde_json::Map::new(),
+            },
+            confidence: Some(0.5),
+            extra,
+        },
+    }
+}
+
+impl DecisionsProvider for StubMedia {
+    fn caps(&self, _: &DeploymentView<'_>) -> DecisionsCaps {
+        locked(&self.decisions_caps).clone()
+    }
+
+    fn decide<'a>(&'a self, call: Call<'a, DecisionsCall>) -> UnaryResult<'a, IrResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let request = call.request.request;
+        let response = IrResponse {
+            model: Some("provider-model".to_owned()),
+            answers: request.questions.iter().map(stub_answer).collect(),
+            usage: None,
+            extra: serde_json::Map::new(),
+        };
+        locked(&self.seen).decisions.push(request);
+        Box::pin(std::future::ready(Ok((response, self.usage()))))
+    }
+}
+
+impl ExtractionProvider for StubMedia {
+    fn extract<'a>(
+        &'a self,
+        call: Call<'a, ExtractionCall>,
+    ) -> UnaryResult<'a, litellm_protocol::decisions::ExtractionResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        locked(&self.seen).extractions.push(call.request.request);
+        let body = locked(&self.extraction_response)
+            .clone()
+            .unwrap_or_else(|| {
+                json!({
+                    "model": "provider-model",
+                    "answers": { "total": { "type": "number", "value": 12.5 } },
+                    "truncated": false,
+                    "usage": { "input_tokens": 1, "output_tokens": 1 },
+                })
+            });
+        Box::pin(std::future::ready(Ok((
+            litellm_protocol::decisions::ExtractionResponse(body),
+            self.usage(),
+        ))))
     }
 }
 

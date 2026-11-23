@@ -95,6 +95,8 @@ impl Surface {
             | Protocol::Moderations
             | Protocol::Rerank
             | Protocol::Ocr
+            | Protocol::Decisions
+            | Protocol::Extraction
             | Protocol::AssistantsRuns => None,
         }
     }

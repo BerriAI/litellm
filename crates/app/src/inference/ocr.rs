@@ -40,7 +40,7 @@ pub const MAX_DOCUMENT_BYTES: u64 = 50 * 1024 * 1024;
 
 /// The document types the gateway takes and what their first bytes must look like.
 const PDF: &str = "application/pdf";
-const IMAGES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+pub(crate) const IMAGES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 fn invalid(reason: &str) -> AppError {
     AppError::InvalidRequest {
@@ -57,7 +57,7 @@ fn data_url(url: &str) -> Option<(String, Bytes)> {
     Some((media, Bytes::from(bytes)))
 }
 
-fn looks_like(media: &str, bytes: &[u8]) -> bool {
+pub(crate) fn looks_like(media: &str, bytes: &[u8]) -> bool {
     match media {
         PDF => bytes.starts_with(b"%PDF-"),
         "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),

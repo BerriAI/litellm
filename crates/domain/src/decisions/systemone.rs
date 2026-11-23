@@ -7,9 +7,8 @@ use serde_json::{Map, Value, json};
 
 use super::ir::{
     Asset, BoxGeometry, ChoiceOption, ChoiceProbability, ChoiceValue, Criteria, Input, IrAnswer,
-    IrQuestion, IrRequest, IrResponse, IrUsage, Json, Media, MediaKind, Message, MessageContent,
-    Part, ScoreLevel, ScoreProbability, check_asset_reference, image_media_type, systemone_keys,
-    text,
+    IrQuestion, IrRequest, IrResponse, IrUsage, Json, Media, MediaKind, ScoreLevel,
+    ScoreProbability, check_asset_reference, image_media_type, systemone_keys, text,
 };
 use super::{
     DecisionsError, as_array, as_f64, as_i64, as_object, as_str, extras, float_json,
@@ -295,50 +294,6 @@ pub fn to_ir(request: &SystemOneRequest) -> IrRequest {
     }
 }
 
-fn message_texts(message: &Message) -> Vec<&str> {
-    match &message.content {
-        MessageContent::Text(content) => vec![content.as_str()],
-        MessageContent::Parts(parts) => parts
-            .iter()
-            .filter_map(|part| match part {
-                Part::Text(content) => Some(content.as_str()),
-                Part::Image { .. } => None,
-            })
-            .collect(),
-    }
-}
-
-fn state_of(input: &Input) -> Json {
-    match input {
-        Input::State { state, .. } => state.clone(),
-        Input::Messages(messages) => Value::String(
-            messages
-                .iter()
-                .flat_map(message_texts)
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        ),
-    }
-}
-
-pub(super) fn input_images(input: &Input) -> Vec<Media> {
-    match input {
-        Input::State { images, .. } => images.clone(),
-        Input::Messages(messages) => messages
-            .iter()
-            .filter_map(|message| match &message.content {
-                MessageContent::Text(_) => None,
-                MessageContent::Parts(parts) => Some(parts),
-            })
-            .flatten()
-            .filter_map(|part| match part {
-                Part::Image { url, .. } => Some(Media::Url(url.clone())),
-                Part::Text(_) => None,
-            })
-            .collect(),
-    }
-}
-
 fn image_json(image: &Media) -> Value {
     let Some(media) = image_media_type(image) else {
         return image.clip_json();
@@ -463,7 +418,7 @@ fn question_json(question: &IrQuestion) -> Value {
 pub fn from_ir(model: &str, request: &IrRequest) -> Value {
     let mut body = Map::new();
     body.insert("model".to_owned(), Value::String(model.to_owned()));
-    body.insert("state".to_owned(), state_of(&request.input));
+    body.insert("state".to_owned(), request.input.state());
     for (key, clips) in [("audio", &request.audio), ("videos", &request.videos)] {
         if !clips.is_empty() {
             body.insert(
@@ -481,7 +436,7 @@ pub fn from_ir(model: &str, request: &IrRequest) -> Value {
                 .collect(),
         ),
     );
-    let images = input_images(&request.input);
+    let images = request.input.images();
     if !images.is_empty() {
         body.insert(
             "images".to_owned(),

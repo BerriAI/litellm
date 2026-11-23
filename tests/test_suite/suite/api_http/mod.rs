@@ -39,6 +39,7 @@ use crate::support::{LogBuf, bounded};
 
 mod admission_http;
 mod agents_list_routes;
+mod decisions;
 mod error;
 mod guardrail_errors;
 mod inference;

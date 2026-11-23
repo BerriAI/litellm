@@ -19,6 +19,8 @@ pub enum EndpointFamily {
     Moderations,
     Rerank,
     Ocr,
+    Decisions,
+    Extraction,
     Search,
     VectorStoreSearch,
     GenerateContent,

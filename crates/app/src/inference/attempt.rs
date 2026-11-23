@@ -84,6 +84,8 @@ fn gen_ai_operation(protocol: Protocol) -> &'static str {
         Protocol::Moderations => "moderations",
         Protocol::Rerank => "rerank",
         Protocol::Ocr => "ocr",
+        Protocol::Decisions => "decisions",
+        Protocol::Extraction => "extraction",
     }
 }
 

@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::config::{CredentialRow, DeploymentRow};
+use crate::decisions::{DecisionsProvider, ExtractionProvider};
 use crate::media::MediaBody;
 use crate::search::SearchProvider;
 use crate::session::RealtimeProvider;
@@ -55,11 +56,13 @@ pub enum Protocol {
     Moderations,
     Rerank,
     Ocr,
+    Decisions,
+    Extraction,
     AssistantsRuns,
 }
 
 impl Protocol {
-    pub const ALL: [Protocol; 18] = [
+    pub const ALL: [Protocol; 20] = [
         Protocol::Chat,
         Protocol::Messages,
         Protocol::Responses,
@@ -77,6 +80,8 @@ impl Protocol {
         Protocol::Moderations,
         Protocol::Rerank,
         Protocol::Ocr,
+        Protocol::Decisions,
+        Protocol::Extraction,
         Protocol::AssistantsRuns,
     ];
 
@@ -1271,6 +1276,8 @@ pub struct FamilyPorts {
     pub moderations: Option<Arc<dyn ModerationsProvider>>,
     pub rerank: Option<Arc<dyn RerankProvider>>,
     pub ocr: Option<Arc<dyn OcrProvider>>,
+    pub decisions: Option<Arc<dyn DecisionsProvider>>,
+    pub extraction: Option<Arc<dyn ExtractionProvider>>,
     pub video: Option<Arc<dyn VideoProvider>>,
     pub realtime: Option<Arc<dyn RealtimeProvider>>,
     pub files: Option<Arc<dyn FilesProvider>>,
@@ -1295,6 +1302,8 @@ impl FamilyPorts {
             self.moderations.as_ref().map(|p| p.id()),
             self.rerank.as_ref().map(|p| p.id()),
             self.ocr.as_ref().map(|p| p.id()),
+            self.decisions.as_ref().map(|p| p.id()),
+            self.extraction.as_ref().map(|p| p.id()),
             self.video.as_ref().map(|p| p.id()),
             self.realtime.as_ref().map(|p| p.id()),
             self.files.as_ref().map(|p| p.id()),
@@ -1432,6 +1441,8 @@ impl FamilyPorts {
             moderations: self.moderations.or(other.moderations),
             rerank: self.rerank.or(other.rerank),
             ocr: self.ocr.or(other.ocr),
+            decisions: self.decisions.or(other.decisions),
+            extraction: self.extraction.or(other.extraction),
             video: self.video.or(other.video),
             realtime: self.realtime.or(other.realtime),
             files: self.files.or(other.files),
