@@ -413,6 +413,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`policy_inheritance_cycle_is_422`、`add_unknown_guardrail_is_422_remove_unknown_is_warning`、`production_promotion_demotes_the_previous_production_in_one_transaction`（并发两次提升只有一个成功）、`draft_to_production_is_rejected`、`seed_policy_modification_is_409`、`org_admin_cannot_write_global_policy_or_global_attachment`、`estimate_impact_never_counts_other_orgs_requests`（跨租户）、`attachment_with_foreign_org_scope_is_422`、`unlicensed_direct_attachment_write_follows_the_gate_matrix`（扩大与新增 403，收窄与删除成功，P6 门控矩阵）、`test_pipeline_runs_without_billing_a_real_call`、`stale_if_match_is_rejected`、`policy_changes_bump_the_org_config_revision_in_the_same_transaction`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::policy::admin:: api_http::policies::`，`sqlx-prepare --check`。
 - [ ] **Step 5: 提交** `feat(policy): policy and attachment admin api with write-time validation`。
+- **实现回写（E-P9T13）**：并发提升被串行化而非"只有一个成功"，五条路由与 seed 409 与附件的 production 前置检查未交付，详见设计 §8.23.2 实现回写。
 
 ### Task 13b: `policy-templates`：内置模板、enrich、suggest 与 test（§8.23.2 模板与辅助接口，E-7）
 
@@ -426,6 +427,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`domain::policy_templates::builtin_set_has_18_templates_and_ids_are_unique`、`list_and_lookup_use_the_same_data`（旧系统不一致的缺陷，改坏版本：列表走远程必须失败）、`prompt_texts_equal_the_design_verbatim`（对设计原文做字节比较）、`app::policy::templates::llm_output_is_treated_as_data_capped_at_100_names_and_deduplicated_case_insensitively`、`suggest_drops_template_ids_the_model_invented`、`suggest_without_tools_capability_is_400`、`enrich_failure_returns_empty_with_warnings`、`enrich_budget_denial_surfaces_in_warnings_and_is_billed_to_nothing_extra`、`enrich_and_suggest_bill_the_callers_team_with_policy_template_assist_origin`、`remote_refresh_failure_falls_back_to_builtin_and_offline_never_fetches`、`remote_refresh_to_private_range_is_refused`、`test_endpoint_priority_blocked_over_masked_over_error_over_unsupported_over_passed`、`brand_name_cannot_break_out_of_the_discovery_prompt_into_other_instructions`（注入边界：品牌名只作为数据代入）。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试。**
 - [ ] **Step 5: 提交** `feat(policy): builtin policy templates with enrich, suggest and test`。
+- **实现回写（E-P9T13b）**：`AssistModel` 与 `DefinitionTester` 生产实现、SSE 形态、远程刷新未交付，详见设计 §8.23.2 实现回写。
 
 ### Task 14: `domain::decisions`：IR、SystemOne 与 Decisions 双向桥接与 golden（§7.5.4、§8.23.3，P4 OD-3，D6）
 
