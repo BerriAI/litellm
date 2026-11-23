@@ -694,6 +694,8 @@ pub trait PolicyRepo: Send + Sync {
 pub struct PolicyRecord {
     pub row: crate::config::PolicyRow,
     pub description: Option<String>,
+    /// Imported from the configuration file: the API does not change it.
+    pub managed_by_seed: bool,
     pub parent_version: Option<litellm_domain::ids::PolicyId>,
     pub condition: Option<serde_json::Value>,
     pub pipeline: Option<serde_json::Value>,
@@ -858,12 +860,28 @@ pub trait PolicyAdminRepo: Send + Sync {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<RequestShape>, PolicyAdminError>> + Send;
 
+    /// How many entities of `orgs` have policies attached directly (users count only when `orgs`
+    /// is `None`, since a user belongs to no organization).
+    fn direct_counts(
+        &self,
+        orgs: Option<&[OrgId]>,
+    ) -> impl Future<Output = Result<DirectCounts, PolicyAdminError>> + Send;
+
     /// Whether the organization and team have a live guardrail named `name` visible to them.
     fn guardrail_exists(
         &self,
         owner: Option<OrgId>,
         name: &str,
     ) -> impl Future<Output = Result<bool, PolicyAdminError>> + Send;
+}
+
+/// How many entities have policies attached directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirectCounts {
+    pub keys: u64,
+    pub teams: u64,
+    pub projects: u64,
+    pub users: u64,
 }
 
 /// What an entity a policy can be attached to is, with its organization.

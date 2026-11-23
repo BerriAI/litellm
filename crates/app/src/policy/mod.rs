@@ -3,6 +3,7 @@
 
 pub mod admin;
 pub mod pipeline;
+pub mod preview;
 pub mod resolver;
 pub mod source;
 pub mod templates;

@@ -11,8 +11,11 @@ use litellm_domain::ids::{EventId, OrgId, PolicyAttachmentId, PolicyId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::GatedConfig;
 use litellm_domain::platform::limits::MAX_BOUND_POLICIES;
+use litellm_domain::platform::policy::condition::NoCel;
 use litellm_domain::platform::policy::condition::{ConditionInvalid, validate_condition};
-use litellm_domain::platform::policy::inherit::{InheritanceGraph, PolicyNode, ensure_acyclic};
+use litellm_domain::platform::policy::inherit::{
+    InheritanceGraph, PolicyNode, ensure_acyclic, resolve_chain, resolve_guardrails,
+};
 use litellm_domain::platform::policy::matcher::{Attachment, MatchCtx, PolicyMatcher};
 use litellm_domain::platform::policy::pipeline::{PipelineInvalid, validate as validate_pipeline};
 use litellm_domain::platform::policy::state::{IllegalTransition, PolicyStatus};
@@ -20,7 +23,8 @@ use litellm_domain::platform::policy::wire::{parse_condition, parse_pipeline, va
 use litellm_ports::clock::IdGen;
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::platform::{
-    NewAttachment, NewPolicyVersion, PolicyAdminError, PolicyAdminRepo, PolicyBindingRepo,
+    DirectCounts, NewAttachment, NewPolicyVersion, PolicyAdminError, PolicyAdminRepo,
+    PolicyBindingRepo,
 };
 use litellm_ports::tenancy::Actor;
 use serde_json::Value;
@@ -50,6 +54,12 @@ pub enum PolicyError {
     Pipeline(PipelineInvalid),
     #[error("{0}")]
     Transition(IllegalTransition),
+    #[error("the policy is managed by the seed import")]
+    SeedManaged,
+    #[error("the policy has no production version")]
+    PolicyMissing,
+    #[error("the two versions are not versions of one policy")]
+    NotComparable,
     #[error("only a draft can be edited")]
     NotDraft,
     #[error("a production version cannot be deleted")]
@@ -137,6 +147,47 @@ fn reach(actor: &Actor, resource: AdminResource) -> Option<Vec<OrgId>> {
     }
 }
 
+fn node_of(record: &PolicyRecord) -> PolicyNode {
+    PolicyNode {
+        inherit: record.row.inherit.clone(),
+        add: record.row.add.clone(),
+        remove: record.row.remove.clone(),
+        condition: None,
+    }
+}
+
+/// Two versions of one policy and the fields in which they differ.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Comparison {
+    pub left: PolicyRecord,
+    pub right: PolicyRecord,
+    pub changed: Vec<&'static str>,
+}
+
+/// What a version resolves to by inheritance, conditions aside: its guardrails and the chain it
+/// inherits through, from the root down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedVersion {
+    pub guardrails: Vec<String>,
+    pub chain: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StatusCounts {
+    pub draft: u64,
+    pub published: u64,
+    pub production: u64,
+}
+
+/// How much of the policy engine is in use, for the callers it reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overview {
+    pub versions: StatusCounts,
+    pub attachments: u64,
+    pub global_attachments: u64,
+    pub direct: DirectCounts,
+}
+
 pub struct PolicyAdmin<R, G> {
     repo: R,
     ids: G,
@@ -185,6 +236,9 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
             Action::Write(AdminResource::Policies),
             record.row.owner_org,
         ) {
+            if record.managed_by_seed {
+                return Err(PolicyError::SeedManaged);
+            }
             Ok(record)
         } else {
             Err(PolicyError::Forbidden)
@@ -229,13 +283,7 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
             .iter()
             .filter(|record| record.row.status == PolicyStatus::Production)
         {
-            graph.insert(
-                record.row.name.clone(),
-                PolicyNode {
-                    inherit: record.row.inherit.clone(),
-                    ..PolicyNode::default()
-                },
-            );
+            graph.insert(record.row.name.clone(), node_of(record));
         }
         Ok(graph)
     }
@@ -313,6 +361,14 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
             request.owner_org,
         ) {
             return Err(PolicyError::Forbidden);
+        }
+        let existing = self.repo.list(Some(request.owner_org.as_slice())).await?;
+        if existing.iter().any(|other| {
+            other.row.owner_org == request.owner_org
+                && other.row.name == request.name
+                && other.managed_by_seed
+        }) {
+            return Err(PolicyError::SeedManaged);
         }
         let warnings = self
             .validate(Parts {
@@ -408,6 +464,89 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
         Ok(self.repo.delete(&audit, id).await?)
     }
 
+    /// How two versions of one policy differ.
+    pub async fn compare(
+        &self,
+        actor: &Actor,
+        left: PolicyId,
+        right: PolicyId,
+    ) -> Result<Comparison, PolicyError> {
+        let (left, right) = (
+            self.load(actor, left).await?,
+            self.load(actor, right).await?,
+        );
+        if left.row.owner_org != right.row.owner_org || left.row.name != right.row.name {
+            return Err(PolicyError::NotComparable);
+        }
+        let differs = [
+            ("inherit", left.row.inherit != right.row.inherit),
+            ("description", left.description != right.description),
+            ("guardrails_add", left.row.add != right.row.add),
+            ("guardrails_remove", left.row.remove != right.row.remove),
+            ("condition", left.condition != right.condition),
+            ("pipeline", left.pipeline != right.pipeline),
+        ];
+        let changed = differs
+            .into_iter()
+            .filter_map(|(field, differs)| differs.then_some(field))
+            .collect();
+        Ok(Comparison {
+            left,
+            right,
+            changed,
+        })
+    }
+
+    /// The guardrails `id` resolves to through its inheritance, with the production versions of
+    /// its parents.
+    pub async fn resolved_guardrails(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+    ) -> Result<ResolvedVersion, PolicyError> {
+        let record = self.load(actor, id).await?;
+        let mut graph = self.graph(record.row.owner_org).await?;
+        graph.insert(record.row.name.clone(), node_of(&record));
+        let chain = resolve_chain(&graph, &record.row.name);
+        let resolved = resolve_guardrails(&graph, &record.row.name, &MatchCtx::default(), &NoCel)
+            .map_err(|_| PolicyError::Unavailable)?;
+        Ok(ResolvedVersion {
+            guardrails: resolved.guardrails.into_iter().collect(),
+            chain,
+        })
+    }
+
+    /// Counts of versions, attachments and direct attachments in the organizations the caller
+    /// reaches.
+    pub async fn overview(&self, actor: &Actor) -> Result<Overview, PolicyError> {
+        let orgs = reach(actor, AdminResource::Policies);
+        let versions = self
+            .repo
+            .list(orgs.as_deref())
+            .await?
+            .into_iter()
+            .filter(|record| Self::readable(actor, record))
+            .fold(StatusCounts::default(), |mut counts, record| {
+                match record.row.status {
+                    PolicyStatus::Draft => counts.draft += 1,
+                    PolicyStatus::Published => counts.published += 1,
+                    PolicyStatus::Production => counts.production += 1,
+                }
+                counts
+            });
+        let attachments = self.attachments(actor).await?;
+        let direct = self.repo.direct_counts(orgs.as_deref()).await?;
+        Ok(Overview {
+            versions,
+            attachments: u64::try_from(attachments.len()).unwrap_or(u64::MAX),
+            global_attachments: u64::try_from(
+                attachments.iter().filter(|row| row.row.global).count(),
+            )
+            .unwrap_or(u64::MAX),
+            direct,
+        })
+    }
+
     pub async fn attachments(&self, actor: &Actor) -> Result<Vec<AttachmentRecord>, PolicyError> {
         let orgs = reach(actor, AdminResource::PolicyAttachments);
         let rows = self.repo.attachments(orgs.as_deref()).await?;
@@ -466,6 +605,22 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
         Ok(())
     }
 
+    /// The policy an attachment names must have a production version its owner can see: its own,
+    /// or a gateway-wide one (attachments resolve against production versions).
+    async fn require_production(&self, row: &PolicyAttachmentRow) -> Result<(), PolicyError> {
+        let visible = self.repo.list(Some(row.owner_org.as_slice())).await?;
+        let found = visible.iter().any(|record| {
+            record.row.status == PolicyStatus::Production
+                && record.row.name == row.policy
+                && (record.row.owner_org.is_none() || record.row.owner_org == row.owner_org)
+        });
+        if found {
+            Ok(())
+        } else {
+            Err(PolicyError::PolicyMissing)
+        }
+    }
+
     pub async fn create_attachment(
         &self,
         actor: &Actor,
@@ -479,6 +634,7 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
             return Err(PolicyError::Forbidden);
         }
         Self::check_attachment(&row)?;
+        self.require_production(&row).await?;
         let new = NewAttachment {
             id: PolicyAttachmentId::new(self.ids.ulid()),
             row,
@@ -502,6 +658,7 @@ impl<R: PolicyAdminRepo, G: IdGen> PolicyAdmin<R, G> {
             ..row
         };
         Self::check_attachment(&row)?;
+        self.require_production(&row).await?;
         let audit = audit_entry(actor, EventId::new(self.ids.ulid()));
         Ok(self
             .repo
@@ -798,6 +955,24 @@ pub trait PolicyFlows: Send + Sync + 'static {
         row: &PolicyAttachmentRow,
         days: u32,
     ) -> impl std::future::Future<Output = Result<Impact, PolicyError>> + Send;
+
+    fn compare(
+        &self,
+        actor: &Actor,
+        left: PolicyId,
+        right: PolicyId,
+    ) -> impl std::future::Future<Output = Result<Comparison, PolicyError>> + Send;
+
+    fn resolved_guardrails(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+    ) -> impl std::future::Future<Output = Result<ResolvedVersion, PolicyError>> + Send;
+
+    fn overview(
+        &self,
+        actor: &Actor,
+    ) -> impl std::future::Future<Output = Result<Overview, PolicyError>> + Send;
 }
 
 impl<R, G> PolicyFlows for PolicyAdmin<R, G>
@@ -894,6 +1069,27 @@ where
         days: u32,
     ) -> Result<Impact, PolicyError> {
         PolicyAdmin::estimate_impact(self, actor, row, days).await
+    }
+
+    async fn compare(
+        &self,
+        actor: &Actor,
+        left: PolicyId,
+        right: PolicyId,
+    ) -> Result<Comparison, PolicyError> {
+        PolicyAdmin::compare(self, actor, left, right).await
+    }
+
+    async fn resolved_guardrails(
+        &self,
+        actor: &Actor,
+        id: PolicyId,
+    ) -> Result<ResolvedVersion, PolicyError> {
+        PolicyAdmin::resolved_guardrails(self, actor, id).await
+    }
+
+    async fn overview(&self, actor: &Actor) -> Result<Overview, PolicyError> {
+        PolicyAdmin::overview(self, actor).await
     }
 }
 
