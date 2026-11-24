@@ -58,6 +58,7 @@ use litellm_domain::managed::ManagedId;
 use litellm_domain::money::Money;
 use litellm_domain::ratelimit::{InputTokens, RetryAfter, reserved_tokens};
 use litellm_domain::resource::ResourceRef;
+use litellm_ports::alerting::SettlementObserver;
 use litellm_ports::async_jobs::NewAsyncJob;
 use litellm_ports::billing::{
     AdmissionBatch, AdmitEffect, AdmitEffectResult, AdmitError, Admitted, AdmittedOp, BillingError,
@@ -997,6 +998,7 @@ pub struct AdmissionService<
     gate: Arc<dyn RuntimeGate>,
     cfg: AdmissionConfig,
     alarm: DegradedAlarm,
+    settlements: Option<Arc<dyn SettlementObserver>>,
 }
 
 impl<B, L, E, C, G> AdmissionService<B, L, E, C, G>
@@ -1021,7 +1023,14 @@ where
             gate: parts.gate,
             cfg,
             alarm: DegradedAlarm::default(),
+            settlements: None,
         }
+    }
+
+    /// Reports every settlement transaction's outcome to `observer`.
+    pub fn with_settlement_observer(mut self, observer: Arc<dyn SettlementObserver>) -> Self {
+        self.settlements = Some(observer);
+        self
     }
 
     /// The output cap of a call to `served` (appendix A.3.3.1 D-T3, domain `output_cap`): the
@@ -1426,6 +1435,13 @@ where
             }
             Err(error) => Err(error),
         };
+        if let Some(observer) = &self.settlements {
+            match &outcome {
+                Err(BillingError::Persistence(_)) => observer.failed(),
+                Ok(_) => observer.succeeded(),
+                Err(_) => {}
+            }
+        }
         match outcome {
             Err(error @ (BillingError::Persistence(_) | BillingError::Conflict)) => {
                 tracing::warn!(event = "settlement_retryable", token = %t.token, %error);

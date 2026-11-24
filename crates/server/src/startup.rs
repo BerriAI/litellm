@@ -26,6 +26,7 @@ use litellm_api_http::ops::{self, DrainState};
 use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
+use litellm_app::alerting::{AlertSidecar, DbFailure};
 use litellm_app::auth::Authenticator;
 use litellm_app::billing::{ExpiredOpHook, RecoveryLoop};
 use litellm_app::cache::{ResponseCache, RetentionNotRecorded};
@@ -35,7 +36,6 @@ use litellm_app::config::seed::{SeedError, SeedImporter};
 use litellm_app::config::{ConfigSnapshotSource, ReloadError, Reloader, SnapshotHandle};
 use litellm_app::end_users::EndUserCache;
 use litellm_app::guardrails::billing::GuardrailAttached;
-use litellm_app::guardrails::binder::NoGuardrails;
 use litellm_app::inference::models::Models;
 use litellm_app::inference::{
     BoundedCache, CredentialResolver, PipelineServices, PlatformCapabilities, Tokenizers,
@@ -83,6 +83,7 @@ use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
 use litellm_infra_postgres::end_users::PgEndUserRepo;
+use litellm_infra_postgres::error::PoolError;
 use litellm_infra_postgres::event_log::PgEventPayloads;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::instances::PgInstanceRegistry;
@@ -92,7 +93,7 @@ use litellm_infra_postgres::keys::PgKeyRepo;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
 use litellm_infra_postgres::platform_stats::PgPlatformStats;
-use litellm_infra_postgres::pools::PgPools;
+use litellm_infra_postgres::pools::{PgPools, failure_class};
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::responses::PgResponseRepo;
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
@@ -124,6 +125,7 @@ use litellm_infra_telemetry::otlp::{
 use litellm_infra_telemetry::sentry::{SentryClient, SentryConfig, install_panic_hook};
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_infra_tokenizer::{builtin_names, load_builtin};
+use litellm_ports::alerting::DbFailureClass;
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
 use litellm_ports::clock::Clock;
 use litellm_ports::clock::{IdGen, RandomDraw};
@@ -154,6 +156,7 @@ use crate::config::{
 use crate::hot_reload::ConfigWatcher;
 use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
+use crate::p8_wiring::{self, CoreParts, P8, P8Parts};
 use crate::providers::{self, NativeDeps, ProductionCredentials};
 use crate::signals::ShutdownSignals;
 
@@ -462,6 +465,14 @@ async fn start(
         )),
     ));
     let (license, license_writer) = LicenseHandle::new();
+    let p8_core = p8_wiring::core(CoreParts {
+        cfg,
+        http: &boot.http,
+        pools: &pools,
+        credentials: &credential_service,
+        resolver: &secrets.resolver,
+        snapshot: &snapshot,
+    });
     let identity = identity_wiring::build(
         IdentityParts {
             cfg,
@@ -478,6 +489,7 @@ async fn start(
             counters: Arc::new(GateCounters::default()),
         },
         license_writer,
+        p8_core.invitation_delivery(),
     )
     .await?;
     let end_users = Arc::new(EndUserCache::new(
@@ -535,6 +547,27 @@ async fn start(
     for job in identity.jobs(&pools)? {
         jobs.register(job);
     }
+    let auth_headers = identity.auth_headers();
+    let p8 = p8_wiring::build(
+        P8Parts {
+            cfg,
+            pools: &pools,
+            redis: &redis,
+            keys: &keys,
+            snapshot: &snapshot,
+            gate: identity.gate.clone(),
+            api: Arc::clone(&identity.api),
+            metrics: Arc::clone(&metrics),
+            instance,
+            identity_headers: auth_headers.identity(),
+            webhook_headers: auth_headers.webhook(),
+        },
+        p8_core,
+    )
+    .await?;
+    for job in p8.jobs() {
+        jobs.register(job);
+    }
     metrics.register_source(
         "jobs",
         Arc::new(jobs.metrics_source(Arc::new(PgJobRunStats::new(&pools)))),
@@ -576,6 +609,7 @@ async fn start(
                 live,
                 readiness: readiness.handle.clone(),
                 metrics: Arc::clone(&metrics),
+                p8: &p8,
             })?;
             life.inference = Some(inference.shutdown_handles());
             inference.surface.load_routes().await.map_err(fail(
@@ -596,10 +630,12 @@ async fn start(
         }
         None => None,
     };
+    p8.start(role, life.tasks()).await;
     let loops = Loops {
         heartbeat,
         snapshot,
         redis,
+        sidecar: p8.sidecar(),
         pg_health,
         metrics: Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
         log,
@@ -613,7 +649,7 @@ async fn start(
             role,
             readiness.handle.clone(),
             serving,
-            identity.surfaces(),
+            identity.surfaces().merge(p8.surfaces()),
         )
         .await?,
     );
@@ -692,6 +728,7 @@ struct InferenceParts<'a> {
     live: watch::Receiver<u32>,
     readiness: ReadinessHandle,
     metrics: Arc<MetricsRegistry>,
+    p8: &'a P8,
 }
 
 /// The sealer of team data keys over the PostgreSQL key store.
@@ -933,6 +970,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         live,
         readiness,
         metrics,
+        p8,
     } = parts;
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -942,7 +980,9 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let service_metrics: Arc<dyn ServiceMetrics> = Arc::clone(&metrics) as Arc<dyn ServiceMetrics>;
     let health = Arc::new(
         HealthView::new(store.clone(), Arc::clone(&clock))
-            .with_cooldown_metrics(snapshot.clone(), Arc::clone(&service_metrics)),
+            .with_cooldown_metrics(snapshot.clone(), Arc::clone(&service_metrics))
+            .with_cooldown_alerts(p8.ops())
+            .with_alert_windows(p8.windows(), snapshot.clone(), p8.slow_after()),
     );
     let ProviderServices {
         registry,
@@ -1007,7 +1047,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             fail_open: cfg.ratelimit.fail_open,
             per_scope_headers: cfg.ratelimit.per_scope_headers,
         },
-    );
+    )
+    .with_settlement_observer(p8.settlements());
     let sealer = KeyRingSealer::new(&secrets.keyring, active_kek).map_err(fail(
         SCHEDULER,
         Exit::Other,
@@ -1066,7 +1107,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         router,
         cache: Arc::new(cache),
         plugins: Arc::from(Vec::new()),
-        guardrails: Arc::new(NoGuardrails),
+        guardrails: p8.guardrails(),
         attached: Arc::new(GuardrailAttached::new(
             Arc::clone(&clock),
             cfg.guardrails.output_chars_per_token,
@@ -1094,6 +1135,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         tasks,
         sessions,
     });
+    p8.models().connect(&services);
     let drain = DrainState::new();
     let event_log: Arc<dyn EventLogGate> = Arc::new(EventLogThrottle::new(
         Arc::clone(&limiter),
@@ -1817,6 +1859,7 @@ struct Loops<'a> {
     heartbeat: InstanceHeartbeat,
     snapshot: SnapshotHandle,
     redis: RedisClient,
+    sidecar: Arc<AlertSidecar>,
     /// Where every PostgreSQL probe result also goes (billing recovery, R6).
     pg_health: PgHealthSender,
     metrics: Arc<dyn ServiceMetrics>,
@@ -1854,6 +1897,7 @@ fn spawn_tasks(
             pools: pools.clone(),
             required: cfg.postgres.durability,
             redis: loops.redis,
+            sidecar: loops.sidecar,
             interval: cfg.readiness.probe_interval,
             timeout: cfg.readiness.probe_timeout,
         },
@@ -1876,6 +1920,7 @@ struct Probes {
     pools: PgPools,
     required: Durability,
     redis: RedisClient,
+    sidecar: Arc<AlertSidecar>,
     interval: Duration,
     timeout: Duration,
 }
@@ -1890,6 +1935,7 @@ async fn probe_loop(probes: Probes, stop: CancellationToken) {
         pools,
         required,
         redis,
+        sidecar,
         interval,
         timeout,
     } = probes;
@@ -1901,7 +1947,15 @@ async fn probe_loop(probes: Probes, stop: CancellationToken) {
             _ = ticker.tick() => {}
         }
         let probed = Instant::now();
-        let postgres = probe_postgres(&pools, required, timeout).await;
+        let (postgres, failure) = probe_postgres(&pools, required, timeout).await;
+        if let (Some(class), PostgresHealth::ProbeFailed(message)) = (failure, &postgres) {
+            sidecar.observe(DbFailure {
+                operation: "readiness_probe",
+                class,
+                message: message.clone(),
+                at: SystemClock.now(),
+            });
+        }
         if postgres == PostgresHealth::Ok {
             metrics.dependency_latency("postgres", probed.elapsed());
         }
@@ -1919,22 +1973,43 @@ async fn probe_loop(probes: Probes, stop: CancellationToken) {
     }
 }
 
+/// The class a failed probe is reported to the sidecar under, `None` for one that says nothing
+/// about the database being unwell.
+fn pool_failure_class(error: &PoolError) -> Option<DbFailureClass> {
+    match error {
+        PoolError::ProbeTimeout => Some(DbFailureClass::Timeout),
+        PoolError::Connect(error) | PoolError::Acquire(error) | PoolError::Db(error) => {
+            failure_class(error)
+        }
+        PoolError::InvalidUrl | PoolError::Config(_) | PoolError::CloseTimeout { .. } => None,
+    }
+}
+
 async fn probe_postgres(
     pools: &PgPools,
     required: Durability,
     timeout: Duration,
-) -> PostgresHealth {
+) -> (PostgresHealth, Option<DbFailureClass>) {
     let pool = pools.admission();
     match tokio::time::timeout(timeout, durability::check(pool, required)).await {
-        Err(_) => PostgresHealth::ProbeFailed("durability check timed out".to_owned()),
-        Ok(Err(error)) => PostgresHealth::ProbeFailed(error.to_string()),
+        Err(_) => (
+            PostgresHealth::ProbeFailed("durability check timed out".to_owned()),
+            Some(DbFailureClass::Timeout),
+        ),
+        Ok(Err(error)) => (
+            PostgresHealth::ProbeFailed(error.to_string()),
+            pool_failure_class(&error),
+        ),
         Ok(Ok(DurabilityStatus::SyncReplicationUnavailable { reason })) => {
-            PostgresHealth::SyncReplicationUnavailable(reason)
+            (PostgresHealth::SyncReplicationUnavailable(reason), None)
         }
         Ok(Ok(DurabilityStatus::Ok | DurabilityStatus::SingleNodeDev)) => {
             match durability::persist_probe(pool, timeout).await {
-                Ok(_) => PostgresHealth::Ok,
-                Err(error) => PostgresHealth::ProbeFailed(error.to_string()),
+                Ok(_) => (PostgresHealth::Ok, None),
+                Err(error) => (
+                    PostgresHealth::ProbeFailed(error.to_string()),
+                    pool_failure_class(&error),
+                ),
             }
         }
     }

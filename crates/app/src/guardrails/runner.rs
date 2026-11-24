@@ -22,8 +22,10 @@ use litellm_domain::guardrails::mounts::{FrozenGuardrailSet, FrozenMember, order
 use litellm_domain::guardrails::verdict::{
     AppliedEdits, BlockPresentation, BlockStatus, Blocked, Detection, Verdict,
 };
-use litellm_domain::ids::{CredentialId, GuardrailId, ModelGroupId};
-use litellm_domain::integrations::IntegrationScope;
+use litellm_domain::ids::{CredentialId, GuardrailId, IntegrationId, ModelGroupId};
+use litellm_domain::integrations::binding::ENDPOINT_KEY;
+use litellm_domain::integrations::policy::ContentMode;
+use litellm_domain::integrations::{IntegrationKind, IntegrationScope};
 use litellm_domain::resilience::{
     Admit, BreakerSnapshot, BreakerState, GUARDRAIL_BREAKER, admit, begin_probe, record,
 };
@@ -36,10 +38,14 @@ use litellm_ports::egress::{
 use litellm_ports::guardrail::{
     GuardrailCx, GuardrailDriver, Metering, ModelCaller, ResolvedGuardrail, UnitMeter,
 };
+use litellm_ports::integration::IntegrationRecord;
 use litellm_ports::plugin::VendorCall;
 use litellm_ports::telemetry::ServiceMetrics;
+use litellm_util::secret::SecretValue;
 use tokio::time::Instant;
 use url::Url;
+
+use crate::integrations::{IntegrationSecrets, SecretOpenError};
 
 const ATTACHMENTS_REASON: &str = "the request carries attachments this guardrail cannot scan";
 
@@ -179,7 +185,57 @@ pub struct GuardrailRunner {
     ops: Arc<dyn OpsAlertWriter>,
     metrics: Arc<dyn ServiceMetrics>,
     clock: Arc<dyn Clock>,
+    secrets: Option<Arc<dyn InstanceSecrets>>,
     breakers: Mutex<BTreeMap<GuardrailId, BreakerSnapshot>>,
+}
+
+/// Opens the secrets of an instance's credential, bound to the instance's own scope and endpoint.
+pub trait InstanceSecrets: Send + Sync {
+    fn open<'a>(
+        &'a self,
+        instance: &'a GuardrailInstance,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, SecretValue>, SecretOpenError>>;
+}
+
+/// [`InstanceSecrets`] over the secrets of integrations: the credential must belong to the
+/// instance's scope and name the instance's endpoint as an allowed origin.
+pub struct BoundInstanceSecrets {
+    secrets: Arc<dyn IntegrationSecrets>,
+}
+
+impl BoundInstanceSecrets {
+    pub fn new(secrets: Arc<dyn IntegrationSecrets>) -> BoundInstanceSecrets {
+        BoundInstanceSecrets { secrets }
+    }
+}
+
+impl InstanceSecrets for BoundInstanceSecrets {
+    fn open<'a>(
+        &'a self,
+        instance: &'a GuardrailInstance,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, SecretValue>, SecretOpenError>> {
+        Box::pin(async move {
+            let config = match &instance.endpoint {
+                Some(endpoint) => serde_json::json!({ ENDPOINT_KEY: endpoint.as_str() }),
+                None => serde_json::Value::Null,
+            };
+            let record = IntegrationRecord {
+                id: IntegrationId::new(instance.cfg.id.ulid()),
+                kind: IntegrationKind::GenericApi,
+                scope: instance.scope,
+                name: String::new(),
+                enabled: true,
+                config,
+                credential_id: instance.credential,
+                event_kinds: Vec::new(),
+                suppress_inherited: false,
+                content: ContentMode::None,
+                version: 0,
+                created_by: String::new(),
+            };
+            self.secrets.open(&record).await
+        })
+    }
 }
 
 impl GuardrailRunner {
@@ -196,8 +252,15 @@ impl GuardrailRunner {
             ops,
             metrics,
             clock,
+            secrets: None,
             breakers: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Opens each instance's credential before its driver is called.
+    pub fn with_secrets(mut self, secrets: Arc<dyn InstanceSecrets>) -> GuardrailRunner {
+        self.secrets = Some(secrets);
+        self
     }
 
     /// Serial members run first in set order and each sees its predecessors' edits. Parallel
@@ -415,6 +478,7 @@ impl GuardrailRunner {
         let id = instance.cfg.id;
         let attempts = u32::from(instance.failure.num_retries()) + 1;
         let mut last = DriverFailure::Unreachable;
+        let opened = self.opened(instance).await.map_err(|f| (f, None))?;
         for _ in 0..attempts {
             if let Admit::No { retry_after } = self.admit(id) {
                 return Err((DriverFailure::Unreachable, Some(retry_after)));
@@ -423,7 +487,7 @@ impl GuardrailRunner {
                 .egress_for(instance)
                 .map_err(|e| (e.driver_failure(), None))?;
             let cx = GuardrailCx {
-                cfg: &instance.cfg,
+                cfg: &opened,
                 mode,
                 input,
                 request: &instance.request,
@@ -445,6 +509,28 @@ impl GuardrailRunner {
             }
         }
         Err((last, None))
+    }
+
+    /// The instance's configuration with its credential opened. An instance whose credential is not
+    /// its own, or not usable at its endpoint, is refused whatever its failure policy says.
+    async fn opened<'a>(
+        &self,
+        instance: &'a GuardrailInstance,
+    ) -> Result<Cow<'a, ResolvedGuardrail>, DriverFailure> {
+        let Some(secrets) = &self.secrets else {
+            return Ok(Cow::Borrowed(&instance.cfg));
+        };
+        match secrets.open(instance).await {
+            Ok(opened) => Ok(Cow::Owned(ResolvedGuardrail {
+                secrets: opened,
+                ..instance.cfg.clone()
+            })),
+            Err(SecretOpenError::Unavailable) => Err(DriverFailure::Unreachable),
+            Err(error) => {
+                tracing::error!(guardrail = %instance.cfg.id, %error, "guardrail credential refused");
+                Err(DriverFailure::ForcedClosed)
+            }
+        }
     }
 
     fn egress_for(&self, instance: &GuardrailInstance) -> Result<Arc<dyn Egress>, EgressError> {

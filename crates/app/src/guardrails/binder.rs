@@ -270,6 +270,7 @@ pub struct SnapshotGuardrailBinder {
     pin_ttl: Duration,
     models: Arc<dyn RequestModelsFactory>,
     stream_limits: StreamLimits,
+    default_timeout: Duration,
 }
 
 impl SnapshotGuardrailBinder {
@@ -288,7 +289,14 @@ impl SnapshotGuardrailBinder {
             pin_ttl,
             models,
             stream_limits,
+            default_timeout: FailurePolicy::default().timeout(),
         }
+    }
+
+    /// The bound on a vendor call of an instance that sets no `timeout_ms`.
+    pub fn with_default_timeout(mut self, timeout: Duration) -> SnapshotGuardrailBinder {
+        self.default_timeout = timeout;
+        self
     }
 
     async fn resolve(&self, ctx: &BindCtx<'_>) -> Result<ResolvedGuardrails, GuardrailBindError> {
@@ -343,14 +351,15 @@ fn params_of(row: &GuardrailConfigRow, overrides: Option<&Map<String, Value>>) -
     Value::Object(params)
 }
 
-fn failure_of(row: &GuardrailConfigRow) -> Result<FailurePolicy, GuardrailBindError> {
+fn failure_of(
+    row: &GuardrailConfigRow,
+    default_timeout: Duration,
+) -> Result<FailurePolicy, GuardrailBindError> {
     FailurePolicy::new(
         row.on_unreachable.unwrap_or(OnFail::Closed),
         row.on_error.unwrap_or(OnFail::Closed),
         row.timeout_ms
-            .map_or(FailurePolicy::default().timeout(), |ms| {
-                Duration::from_millis(u64::from(ms))
-            }),
+            .map_or(default_timeout, |ms| Duration::from_millis(u64::from(ms))),
         row.num_retries.unwrap_or(0),
     )
     .map_err(|_| GuardrailBindError::InvalidInstance { guardrail: row.id })
@@ -424,6 +433,7 @@ fn instance_of(
     row: &GuardrailConfigRow,
     params: Value,
     (models, request): (RequestModels, RequestFacts),
+    default_timeout: Duration,
 ) -> Result<GuardrailInstance, GuardrailBindError> {
     let invalid = |_| GuardrailBindError::InvalidInstance { guardrail: row.id };
     let scan = ScanScope::from_params(&params).map_err(invalid)?;
@@ -433,7 +443,7 @@ fn instance_of(
             .map_or(IntegrationScope::Global, IntegrationScope::Org),
         endpoint: endpoint_of(row, &params)?,
         credential: row.credential_id,
-        failure: failure_of(row)?,
+        failure: failure_of(row, default_timeout)?,
         scan,
         models,
         request,
@@ -477,7 +487,7 @@ impl SnapshotGuardrailBinder {
         let in_spend = params.get("in_spend").and_then(Value::as_bool);
         let open = resolved.disclosure.get(&id).copied().unwrap_or_default();
         let facts = facts_of(ctx.principal, (ctx.caller, &ctx.controls.tags), open);
-        let instance = instance_of(row, params, (models.clone(), facts))?;
+        let instance = instance_of(row, params, (models.clone(), facts), self.default_timeout)?;
         let metering = self.runner.metering(&instance).map(|metering| Metering {
             in_spend: in_spend.unwrap_or(metering.in_spend),
             ..metering
