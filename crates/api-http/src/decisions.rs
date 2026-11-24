@@ -94,10 +94,14 @@ async fn handle<A: ApiAuthentication + 'static>(
     };
     let headers = entry.forwarded_headers(&parts.headers);
     let resolved = match kind {
-        Kind::Decisions => bodies.resolve_decisions(DecisionsForm::OpenAi, &raw).await,
+        Kind::Decisions => {
+            bodies
+                .resolve_decisions(admitted.fetch_scope(), DecisionsForm::OpenAi, &raw)
+                .await
+        }
         Kind::SystemOne => {
             bodies
-                .resolve_decisions(DecisionsForm::SystemOne, &raw)
+                .resolve_decisions(admitted.fetch_scope(), DecisionsForm::SystemOne, &raw)
                 .await
         }
         Kind::Extraction => bodies.resolve_extraction(&headers, &raw),

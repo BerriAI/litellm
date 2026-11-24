@@ -13,6 +13,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use litellm_domain::cost::bound::{BoundInputs, ImageTierBound};
+use litellm_domain::ids::OrgId;
 use litellm_domain::usage::{ImageQuality, ImageSize, ServiceUnit};
 use litellm_protocol::{audio, images, moderations, ocr, rerank};
 use rust_decimal::Decimal;
@@ -344,13 +345,24 @@ pub enum FetchError {
     Failed,
 }
 
+/// Whose request a document is fetched for. The scope, not the caller of the fetcher, decides
+/// which addresses may be reached: an organization's request never reaches an internal address,
+/// whatever the platform allows itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchScope {
+    Org(OrgId),
+    Platform,
+}
+
 /// Fetches a document a request names by URL, so that the upstream, which carries the gateway's
 /// credentials, never sees the client's URL. An implementation applies the outbound URL policy
 /// to the address and to every address it resolves to, follows no redirect and stops reading at
-/// `max_bytes`.
+/// `max_bytes`. A `FetchScope::Org` fetch uses the public-only policy; only `FetchScope::Platform`
+/// may use the platform's configured allowance for internal networks.
 pub trait DocumentFetcher: Send + Sync {
     fn fetch<'a>(
         &'a self,
+        scope: FetchScope,
         url: &'a Url,
         max_bytes: u64,
     ) -> BoxFuture<'a, Result<FetchedDocument, FetchError>>;

@@ -89,6 +89,7 @@ pub use interactions::InteractionsEndpoint;
 pub use media::MediaUploads;
 pub use messages::MessagesEndpoint;
 pub use moderations::ModerationsEndpoint;
+pub use litellm_ports::media::FetchScope;
 pub use ocr::{OcrDocuments, OcrEndpoint};
 pub use pipeline::{CallPipeline, InternalCall};
 pub use prompt::{ExpandedPrompt, NoPrompts, PromptExpander};

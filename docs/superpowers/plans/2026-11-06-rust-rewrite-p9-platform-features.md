@@ -1147,6 +1147,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`unknown_p9_config_keys_exit_2_with_the_key_path_only`、`p9_jobs_register_only_on_admin_or_all_roles_and_run_on_the_leader`、`consumers_register_under_the_p8_mechanism_and_survive_leader_change`、`plugin_chain_order_is_fixed_as_specified`（改坏版本：交换 guardrail 与 compression 必须失败）、`data_plane_role_mounts_data_routes_and_not_admin_routes`、`readiness_does_not_depend_on_external_prompt_sources_runner_or_a2a_agents`、`runner_unavailable_returns_503_for_harness_and_code_exec_only`、`sigterm_interrupts_harness_turns_and_settles_partial_evidence_and_drains_a2a_streams`、`new_metrics_use_closed_label_sets_and_no_tenant_text`、`check_config_rejects_semantic_cache_without_threshold_milli`、`startup_order_is_unchanged_by_p9`（§8.12 顺序回归）。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: `cargo build --profile release-fast -p litellm-server` 一次，过滤测试** `server::p9_wiring::`。
 - [ ] **Step 5: 提交** `feat(server): wire platform features, jobs, consumers and plugin order`。
+- **装配须知（E-P9T15，取回范围）**：`DocumentFetcher` 的装配只做一件事，把平台放行名单交给 `HttpDocumentFetcher::new`；组织请求的取回由 `FetchScope::Org` 在取回端结构性地限定为 `UrlPolicy::public_only()`，装配无法放宽。OCR 路由、decisions 端点与以后所有取回调用方都必须传入 `FetchScope`（无默认值）。
 
 ### Task 55: 跨功能安全与成本口径回归（Review Focus 汇总，§8.23 通用约定、§8.24.8 子调用计费）
 
