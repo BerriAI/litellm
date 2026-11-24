@@ -3,6 +3,7 @@ import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
@@ -38,6 +39,12 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # 
 )
 from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.mcp_server.auth_profile_writes import (
+    PreparedProfileWrite,
+    ProfileEdit,
+    ProfileWriteRefusal,
+    prepare_profile_write,
+)
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshTokenPresented,
     credential_binding_matches,
@@ -89,6 +96,8 @@ class _UserEnvVarsTransactionClient(Protocol):
     def litellm_mcpservertable(self) -> "TableActions[prisma_db_models.LiteLLM_MCPServerTable]": ...
 
     async def execute_raw(self, query: str, *args: object) -> int: ...
+
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
 
 
 class _UserEnvVarsTransaction(Protocol):
@@ -659,6 +668,11 @@ def _db_transaction_manager(prisma_client: PrismaClient) -> _UserEnvVarsTransact
     return manager
 
 
+def _profile_transaction_manager(prisma_client: PrismaClient) -> _UserEnvVarsTransaction:
+    manager: Final[_UserEnvVarsTransaction] = prisma_client.db.tx(timeout=GRANT_LOCK_WAIT + GRANT_TX_MARGIN)
+    return manager
+
+
 def _identifier_where(value: str, exclude_server_id: str | None) -> "prisma_db_types.LiteLLM_MCPServerTableWhereInput":
     own_row_guard: Final = ({"NOT": [{"server_id": exclude_server_id}]},) if exclude_server_id is not None else ()
     where: Final[prisma_db_types.LiteLLM_MCPServerTableWhereInput] = {
@@ -746,6 +760,11 @@ def _mcp_identifier_lock_keys(*identifiers: str | None) -> tuple[int, ...]:
     )
 
 
+_PrepareProfiles: TypeAlias = Callable[
+    [_UserEnvVarsTransactionClient], Awaitable[PreparedProfileWrite | ProfileWriteRefusal | None]
+]
+
+
 async def _mcp_server_write_if_identifier_free(
     prisma_client: PrismaClient,
     *,
@@ -754,30 +773,50 @@ async def _mcp_server_write_if_identifier_free(
     exclude_server_id: str | None,
     write: "Callable[[TableActions[prisma_db_models.LiteLLM_MCPServerTable]], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | None]]",
     lock_server_id: str | None = None,
-) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | None":
+    prepare_profiles: _PrepareProfiles | None = None,
+) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | ProfileWriteRefusal | None":
     """Run ``write`` only when no other live row owns ``server_name``/``alias``.
 
     The conflict check and the write share a transaction guarded by per-identifier
     advisory locks, so two concurrent requests for the same name cannot both
-    pass the check and both insert.
+    pass the check and both insert. ``prepare_profiles`` checks and then stores the
+    row's auth profiles in that same transaction.
     """
     lock_keys: Final = _mcp_identifier_lock_keys(server_name, alias)
-    async with _db_transaction_manager(prisma_client) as tx:
-        for lock_key in lock_keys:
-            await tx.execute_raw("SELECT pg_advisory_xact_lock($1::bigint)", lock_key)
-        conflict: Final = await _find_mcp_server_identifier_conflict(
-            tx.litellm_mcpservertable,
-            server_name=server_name,
-            alias=alias,
-            exclude_server_id=exclude_server_id,
-        )
-        if conflict is not None:
-            return conflict
-        if lock_server_id is not None:
-            await tx.execute_raw(
-                'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', lock_server_id
+    manager: Final = (
+        _db_transaction_manager(prisma_client)
+        if prepare_profiles is None
+        else _profile_transaction_manager(prisma_client)
+    )
+    try:
+        async with manager as tx:
+            if prepare_profiles is not None:
+                await bounded_lock_wait(tx, GRANT_LOCK_WAIT)
+            for lock_key in lock_keys:
+                await tx.execute_raw("SELECT pg_advisory_xact_lock($1::bigint)", lock_key)
+            conflict: Final = await _find_mcp_server_identifier_conflict(
+                tx.litellm_mcpservertable,
+                server_name=server_name,
+                alias=alias,
+                exclude_server_id=exclude_server_id,
             )
-        return await write(tx.litellm_mcpservertable)
+            if conflict is not None:
+                return conflict
+            if lock_server_id is not None:
+                await tx.execute_raw(
+                    'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', lock_server_id
+                )
+            prepared: Final = await prepare_profiles(tx) if prepare_profiles is not None else None
+            if prepared is not None and not isinstance(prepared, PreparedProfileWrite):
+                return prepared
+            written: Final = await write(tx.litellm_mcpservertable)
+            if prepared is not None and written is not None:
+                await prepared.apply(tx)
+            return written
+    except Exception as error:
+        if prepare_profiles is not None and is_lock_contention(error):
+            return LockBusy()
+        raise
 
 
 async def _db_find_mcp_server_rows(
@@ -1398,7 +1437,8 @@ async def _update_mcp_server_row(
     server_id: str,
     data_dict: Mapping[str, object],
     expected_updated_at: datetime | None = None,
-) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | None":
+    prepare_profiles: _PrepareProfiles | None = None,
+) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | ProfileWriteRefusal | None":
     identifier_write: Final = any(field in data_dict for field in ("server_name", "alias"))
     protocol_write: Final = bool({"transport", "mcp_info"}.intersection(data_dict))
 
@@ -1420,7 +1460,7 @@ async def _update_mcp_server_row(
             data=data_dict,
         )
 
-    if not identifier_write and not protocol_write:
+    if not identifier_write and not protocol_write and prepare_profiles is None:
         return await _update(_mcp_server_table_actions(prisma_client))
     if "alias" in data_dict and not data_dict["alias"] and "server_name" not in data_dict:
         # Clearing the alias drops the prefix to the stored server_name, which
@@ -1435,6 +1475,7 @@ async def _update_mcp_server_row(
             exclude_server_id=server_id,
             write=_update,
             lock_server_id=server_id if protocol_write else None,
+            prepare_profiles=prepare_profiles,
         )
     return await _mcp_server_write_if_identifier_free(
         prisma_client,
@@ -1443,6 +1484,7 @@ async def _update_mcp_server_row(
         exclude_server_id=server_id,
         write=_update,
         lock_server_id=server_id if protocol_write else None,
+        prepare_profiles=prepare_profiles,
     )
 
 
@@ -1452,7 +1494,8 @@ async def update_mcp_server(
     touched_by: str,
     fields_set: set[str] | None = None,
     expected_updated_at: datetime | None = None,
-) -> LiteLLM_MCPServerTable | McpIdentifierConflict | None:
+    profile_edit: ProfileEdit | None = None,
+) -> LiteLLM_MCPServerTable | McpIdentifierConflict | ProfileWriteRefusal | None:
     """
     Update a new mcp server record in the db
 
@@ -1607,10 +1650,17 @@ async def update_mcp_server(
         server_id=data.server_id,
         data_dict=data_dict,
         expected_updated_at=expected_updated_at,
+        prepare_profiles=None
+        if profile_edit is None
+        else partial(
+            prepare_profile_write, server_id=data.server_id, edit=profile_edit, signing_key=get_salt_key() or ""
+        ),
     )
 
-    if isinstance(updated_mcp_server, McpIdentifierConflict):
+    if isinstance(updated_mcp_server, McpIdentifierConflict | ProfileWriteRefusal):
         return updated_mcp_server
+    if profile_edit is not None and updated_mcp_server is not None:
+        await publish_config_change_for_object_type("litellm_mcpservertable")
     _decrypt_env_vars_on_returned_row(updated_mcp_server)
     return LiteLLM_MCPServerTable.model_validate(updated_mcp_server.model_dump()) if updated_mcp_server else None
 

@@ -11,6 +11,7 @@ import os
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import EllipsisType, SimpleNamespace
@@ -68,7 +69,11 @@ from litellm.proxy._types import (
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server import discoverable_endpoints
-from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server
+from litellm.proxy.mcp_server.auth_profile_selection import (
+    MissingProfile,
+    resolve_effective_server,
+    resolve_usable_server,
+)
 from litellm.proxy.mcp_server.auth_profiles import parse_auth_profiles
 from litellm.proxy.mcp_server.exceptions import (
     MCPServerListError,
@@ -15758,6 +15763,30 @@ class TestConfigAuthProfiles:
         dump = next(m for m in caplog.messages if "Loaded MCP Servers" in m)
         assert "tickets-prod" in dump
         assert self._SECRET not in caplog.text and "bots" not in dump
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("granted", "refused"),
+        [
+            ({"tickets-prod": "bots"}, True),
+            ({}, False),
+        ],
+        ids=["grantee-refused", "caller-without-grant-keeps-default"],
+    )
+    async def test_a_grant_left_after_the_yaml_drops_every_profile_refuses_only_its_holder(
+        self, config_only_mcp_manager_factory, granted, refused
+    ):
+        manager = config_only_mcp_manager_factory()
+        await manager.load_servers_from_config(
+            self._config(additional_auth=None, auth_type="bearer_token", authentication_token="person")
+        )
+        server = manager.config_mcp_servers["tickets-prod"]
+        resolved = await resolve_effective_server(server, None, lambda _caller: _grants(granted))
+        assert "additional_auth" not in server.model_dump()
+        if refused:
+            assert resolved == MissingProfile("tickets-prod", "bots")
+        else:
+            assert resolved is server and server.authentication_token == "person"
 
 
 async def _grants(grants: Mapping[str, str]) -> tuple[Mapping[str, str], ...]:

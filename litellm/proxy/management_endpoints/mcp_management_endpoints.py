@@ -47,7 +47,7 @@ from fastapi import (
 )
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import ReadOnly, TypedDict, assert_never
 
 from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
 
@@ -209,6 +209,11 @@ if MCP_AVAILABLE:
         convert_connector_entries,
     )
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
+    from litellm.proxy.mcp_server.auth_profile_writes import (
+        ProfileEdit,
+        ProfileWriteRefusal,
+    )
+    from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -260,6 +265,7 @@ if MCP_AVAILABLE:
         authorize_mcp_server,
         resolve_mcp_server,
     )
+    from litellm.proxy.mcp_server.stored_auth_profiles import MissingSigningKey, ProfileEncryptionFailed
     from litellm.proxy.mcp_server.ui_session_utils import (
         admitted_user_context,
         build_effective_auth_contexts,
@@ -696,6 +702,27 @@ if MCP_AVAILABLE:
                     status_code=status.HTTP_409_CONFLICT,
                     detail={"error": "Another request is changing this MCP server. Retry in a few seconds."},
                 )
+
+    def _profile_refusal_error(refusal: ProfileWriteRefusal) -> HTTPException:
+        match refusal:
+            case InvalidAuthProfiles(message=message):
+                return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": message})
+            case MissingSigningKey():
+                return HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "error": "additional_auth needs LITELLM_SALT_KEY or a master key to encrypt its credentials."
+                    },
+                )
+            case ProfileEncryptionFailed():
+                return HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail={"error": "The credentials of additional_auth could not be encrypted."},
+                )
+            case StillGranted() | LockBusy():
+                return _removal_refused_error(refusal)
+            case _:
+                assert_never(refusal)
 
     def _redact_mcp_credentials(
         mcp_server: LiteLLM_MCPServerTable,
@@ -3336,10 +3363,13 @@ if MCP_AVAILABLE:
             payload,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
+            profile_edit=None if payload.additional_auth is None else ProfileEdit(payload.additional_auth),
         )
 
         if isinstance(mcp_server_record_updated, McpIdentifierConflict):
             raise_mcp_identifier_conflict(mcp_server_record_updated)
+        if isinstance(mcp_server_record_updated, ProfileWriteRefusal):
+            raise _profile_refusal_error(mcp_server_record_updated)
 
         if mcp_server_record_updated is None:
             raise HTTPException(

@@ -1,22 +1,20 @@
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence, Set
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 from uuid import uuid4
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
-from litellm.proxy.management_helpers.mcp_auth_profile_grants import GrantError, canonicalize_grants
+from litellm.proxy.management_helpers.mcp_auth_profile_grants import GrantError, UnreachableServer, canonicalize_grants
 from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_auth_profiles
 from litellm.types.mcp_server.auth_profile import MCPAuthProfile
 
 if TYPE_CHECKING:
-    from prisma import types as prisma_types
-
     from litellm.proxy.db.prisma_client import PrismaTransaction, PrismaTransactionManager
 
 OwnerKind: TypeAlias = Literal["key", "team", "agent"]
@@ -58,10 +56,11 @@ class NewOwner:
 
 @dataclass(frozen=True, slots=True)
 class PermissionGrantWrite:
-    permission: "prisma_types.LiteLLM_ObjectPermissionTableUpdateInput"
+    permission: Mapping[str, object]
     grants: Mapping[str, str]
     reachable: Set[str]
     config_profiles: Mapping[str, Sequence[MCPAuthProfile]]
+    keep_stored: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +80,10 @@ class OwnerMissing:
 
 
 GrantWriteResult: TypeAlias = GrantsWritten | GrantError | LockBusy | OwnerMissing
+
+
+class RawQueries(Protocol):
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
 
 
 class Transactions(Protocol):
@@ -130,6 +133,14 @@ async def _lock_servers(
     return {row.server_id: _stored_profiles(row) for row in rows if row.approval_status in _RUNTIME_STATUSES}
 
 
+async def _kept_grants(
+    tx: "PrismaTransaction", object_permission_id: str, reachable: Set[str]
+) -> Mapping[str, str] | UnreachableServer:
+    kept: Final = (await stored_grants(tx, (object_permission_id,))).get(object_permission_id, {})
+    unreachable: Final = sorted(server for server in kept if server not in reachable)
+    return UnreachableServer(unreachable[0]) if unreachable else kept
+
+
 async def write_grants_in(
     tx: "PrismaTransaction", intent: PermissionGrantWrite, owner: GrantOwner | NewOwner
 ) -> GrantsWritten | GrantError | OwnerMissing:
@@ -145,7 +156,11 @@ async def write_grants_in(
         **await _lock_servers(tx, frozenset(intent.grants), object_permission_id),
         **intent.config_profiles,
     }
-    grants: Final = canonicalize_grants(intent.grants, profiles, reachable=intent.reachable)
+    grants: Final = (
+        await _kept_grants(tx, object_permission_id, intent.reachable)
+        if intent.keep_stored
+        else canonicalize_grants(intent.grants, profiles, reachable=intent.reachable)
+    )
     if not isinstance(grants, Mapping):
         return grants
     await tx.litellm_objectpermissiontable.upsert(
@@ -155,7 +170,8 @@ async def write_grants_in(
             "update": permission,
         },
     )
-    await tx.execute_raw(_WRITE_GRANTS_SQL, json.dumps(dict(grants)) if grants else None, object_permission_id)
+    if not intent.keep_stored:
+        await tx.execute_raw(_WRITE_GRANTS_SQL, json.dumps(dict(grants)) if grants else None, object_permission_id)
     if linked is None and isinstance(owner, GrantOwner):
         table, column = _OWNER_TABLES[owner.kind]
         await tx.execute_raw(
@@ -166,7 +182,7 @@ async def write_grants_in(
     return GrantsWritten(object_permission_id, MappingProxyType(dict(grants)))
 
 
-async def bounded_lock_wait(tx: "PrismaTransaction", lock_wait: timedelta) -> None:
+async def bounded_lock_wait(tx: RawQueries, lock_wait: timedelta) -> None:
     await tx.query_raw("SELECT set_config('lock_timeout', $1, true)", f"{int(lock_wait.total_seconds() * 1000)}ms")
 
 
@@ -235,17 +251,50 @@ class StillGranted:
 _HOLDERS: Final = TypeAdapter(tuple[GrantHolder, ...])
 
 
-async def grant_holders(
-    tx: "PrismaTransaction", server_id: str, profile_ids: Set[str] | None = None
-) -> tuple[GrantHolder, ...]:
+async def grant_holders(tx: RawQueries, server_id: str, profile_ids: Set[str] | None = None) -> tuple[GrantHolder, ...]:
     lowered: Final = None if profile_ids is None else sorted(frozenset(p.lower() for p in profile_ids))
     return _HOLDERS.validate_python(await tx.query_raw(_HOLDERS_SQL, server_id, lowered))
 
 
 async def lock_server_unless_granted(
-    tx: "PrismaTransaction", server_id: str, profile_ids: Set[str] | None = None
+    tx: RawQueries, server_id: str, profile_ids: Set[str] | None = None
 ) -> StillGranted | None:
     if not await tx.query_raw(_LOCK_SERVER_SQL, server_id):
         return None
     holders: Final = await grant_holders(tx, server_id, profile_ids)
     return StillGranted(holders) if holders else None
+
+
+_STORED_GRANTS_SQL: Final = """
+SELECT object_permission_id, mcp_auth_profiles FROM "LiteLLM_ObjectPermissionTable"
+WHERE object_permission_id = ANY($1::text[])
+  AND jsonb_typeof(mcp_auth_profiles) = 'object' AND mcp_auth_profiles <> '{}'::jsonb
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredGrantRow:
+    object_permission_id: str
+    mcp_auth_profiles: JsonValue
+
+
+_STORED_GRANT_ROWS: Final = TypeAdapter(tuple[_StoredGrantRow, ...])
+_PROFILE_BY_SERVER: Final = TypeAdapter(Mapping[str, str])
+
+
+def _readable(raw: JsonValue) -> Mapping[str, str] | None:
+    try:
+        return _PROFILE_BY_SERVER.validate_python(raw, strict=True)
+    except ValidationError:
+        return None
+
+
+async def stored_grants(
+    database: RawQueries, object_permission_ids: Iterable[str | None]
+) -> Mapping[str, Mapping[str, str]]:
+    wanted: Final = sorted({permission_id for permission_id in object_permission_ids if permission_id})
+    if not wanted:
+        return MappingProxyType({})
+    rows: Final = _STORED_GRANT_ROWS.validate_python(await database.query_raw(_STORED_GRANTS_SQL, wanted))
+    readable: Final = ((row.object_permission_id, _readable(row.mcp_auth_profiles)) for row in rows)
+    return MappingProxyType({permission_id: grants for permission_id, grants in readable if grants})

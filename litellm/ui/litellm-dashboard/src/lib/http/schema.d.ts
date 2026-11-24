@@ -54264,6 +54264,13 @@ export interface components {
         };
         /** UpdateMCPServerRequest */
         UpdateMCPServerRequest: {
+            /**
+             * Additional Auth
+             * @description Named upstream credentials for this server. Leave out to keep the stored set, send [] to remove them all. A profile that already exists may omit the secrets it keeps.
+             */
+            additional_auth?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[] | null;
             /** Alias */
             alias?: string | null;
             /**

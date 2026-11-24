@@ -1,135 +1,32 @@
 import json
-import os
-import sys
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from datetime import timedelta
-from pathlib import Path
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Final
-from urllib.parse import urlsplit, urlunsplit
-from uuid import uuid4
 
 import psycopg
 import pytest
-import pytest_asyncio
 from fastapi import HTTPException
-from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout, run_prisma
-from psycopg import sql
 from pydantic import JsonValue
 
 from litellm.proxy import proxy_server
-from litellm.proxy._types import MCPEnvVar, NewMCPServerRequest
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy._types import MCPEnvVar
 from litellm.proxy.mcp_server.auth_profile_selection import ProfileUnavailable, resolve_usable_server
 from litellm.proxy.mcp_server.catalog import _configuration_identity  # pyright: ignore[reportPrivateUsage]
-from litellm.proxy.mcp_server.db import create_mcp_server
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServerManager
-from litellm.proxy.mcp_server.stored_auth_profiles import encrypt_auth_profiles
-from litellm.proxy.utils import PrismaClient, ProxyLogging
-from litellm.types.mcp import MCPAuth, MCPTransport
+from litellm.proxy.utils import PrismaClient
+from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.auth_profile import StaticAuthProfile
 from litellm.types.mcp_server.auth_profile_grants import ProfileGrants
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
-from tests.integration._support.database import scratch_database
-
-_SALT: Final = "hydration-real-io-salt"
-_PROFILES: Final = (
-    {"id": "bots", "auth_type": "bearer_token", "authentication_token": "bots-token"},
-    {
-        "id": "ops",
-        "auth_type": "oauth2",
-        "oauth2_flow": "client_credentials",
-        "client_id": "ops-client",
-        "client_secret": "ops-secret",
-        "token_url": "https://issuer.example/token",
-    },
+from tests.integration._support.mcp_profile_database import (
+    PROFILES,
+    create_servers,
+    drop_profile_column,
+    loaded,
+    profile_rows,
+    server_request,
+    store_profiles,
 )
-
-
-@pytest.fixture(scope="module")
-def migrated_database() -> Iterator[str]:
-    schema: Final = Path(__file__).resolve().parents[3] / "litellm/proxy-extras/litellm_proxy_extras/schema.prisma"
-    with scratch_database("hydration") as url:
-        run_prisma(
-            (sys.executable, "-I", "-m", "prisma", "migrate", "deploy", "--schema", str(schema)),
-            env={**os.environ, "DATABASE_URL": url},
-            timeout=prisma_migrate_deploy_timeout(),
-        )
-        yield url
-
-
-@pytest.fixture
-def database_url(migrated_database: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    monkeypatch.setenv("LITELLM_SALT_KEY", _SALT)
-    clone: Final = f"hydration_{uuid4().hex}"
-    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as admin:
-        admin.execute(
-            sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
-                sql.Identifier(clone), sql.Identifier(urlsplit(migrated_database).path.lstrip("/"))
-            )
-        )
-        try:
-            url: Final = urlunsplit(urlsplit(migrated_database)._replace(path=f"/{clone}"))
-            monkeypatch.setenv("DATABASE_URL", url)
-            yield url
-        finally:
-            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(clone)))
-
-
-@pytest_asyncio.fixture(loop_scope="function")
-async def prisma(database_url: str, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[PrismaClient]:
-    client: Final = PrismaClient(database_url=database_url, proxy_logging_obj=ProxyLogging(UserApiKeyCache()))
-    await client.connect()
-    monkeypatch.setattr(proxy_server, "prisma_client", client)
-    try:
-        yield client
-    finally:
-        await client.db.disconnect(timeout=timedelta(seconds=2))
-
-
-def _server_request(server_id: str, **fields: object) -> NewMCPServerRequest:  # kwargs-ok: test helper
-    return NewMCPServerRequest.model_validate(
-        {
-            "server_id": server_id,
-            "server_name": server_id,
-            "alias": server_id,
-            "transport": MCPTransport.http,
-            "url": f"http://127.0.0.1:9/{server_id}",
-            "auth_type": MCPAuth.bearer_token,
-            "credentials": {"auth_value": f"{server_id}-token"},
-            "allow_all_keys": True,
-            **fields,
-        }
-    )
-
-
-async def _create(prisma: PrismaClient, *requests: NewMCPServerRequest) -> None:
-    for request in requests:
-        await create_mcp_server(prisma, request, "admin")
-
-
-def _profile_rows(server_id: str, submitted: Sequence[Mapping[str, object]]) -> object:
-    rows: Final = encrypt_auth_profiles(server_id, tuple(submitted), None, signing_key=_SALT)
-    assert isinstance(rows, tuple), rows
-    return rows
-
-
-def _store(database_url: str, server_id: str, stored: JsonValue) -> None:
-    with psycopg.connect(database_url, autocommit=True) as db:
-        db.execute(
-            'UPDATE "LiteLLM_MCPServerTable" SET additional_auth = %s::jsonb WHERE server_id = %s',
-            (json.dumps(stored), server_id),
-        )
-
-
-def _drop_profile_column(database_url: str) -> None:
-    with psycopg.connect(database_url, autocommit=True) as db:
-        db.execute('ALTER TABLE "LiteLLM_MCPServerTable" DROP COLUMN additional_auth')
-
-
-async def _loaded(manager: MCPServerManager) -> Mapping[str, MCPServer]:
-    await manager.reload_servers_from_database()
-    return dict(manager.registry)
 
 
 def _granted(server_id: str, profile: str):  # noqa: ANN202  # the grant source protocol is a callable returning grants
@@ -151,12 +48,12 @@ _ORDINARY: Final = (
 
 @pytest.mark.asyncio
 async def test_a_database_without_the_profile_column_loads_every_server(
-    prisma: PrismaClient, database_url: str
+    profile_prisma: PrismaClient, profile_database_url: str
 ) -> None:
-    await _create(prisma, _server_request("plain-a", **_ORDINARY[0]), _server_request("plain-b"))
-    _drop_profile_column(database_url)
+    await create_servers(profile_prisma, server_request("plain-a", **_ORDINARY[0]), server_request("plain-b"))
+    drop_profile_column(profile_database_url)
 
-    registry: Final = await _loaded(MCPServerManager())
+    registry: Final = await loaded(MCPServerManager())
 
     assert sorted(registry) == ["plain-a", "plain-b"]
     assert all(not server.additional_auth and not server.auth_profiles_unreadable for server in registry.values())
@@ -164,19 +61,19 @@ async def test_a_database_without_the_profile_column_loads_every_server(
 
 @pytest.mark.asyncio
 async def test_servers_with_saved_headers_and_env_load_as_they_do_without_the_column(
-    prisma: PrismaClient, database_url: str
+    profile_prisma: PrismaClient, profile_database_url: str
 ) -> None:
-    await _create(
-        prisma,
-        _server_request("plain-a", **_ORDINARY[0]),
-        _server_request("plain-b", **_ORDINARY[1]),
-        _server_request("tickets"),
+    await create_servers(
+        profile_prisma,
+        server_request("plain-a", **_ORDINARY[0]),
+        server_request("plain-b", **_ORDINARY[1]),
+        server_request("tickets"),
     )
-    _store(database_url, "tickets", _profile_rows("tickets", _PROFILES))
+    store_profiles(profile_database_url, "tickets", profile_rows("tickets", PROFILES))
 
-    with_column: Final = await _loaded(MCPServerManager())
-    _drop_profile_column(database_url)
-    without_column: Final = await _loaded(MCPServerManager())
+    with_column: Final = await loaded(MCPServerManager())
+    drop_profile_column(profile_database_url)
+    without_column: Final = await loaded(MCPServerManager())
 
     assert with_column["plain-a"].static_headers == {"X-Team": "red"}
     assert with_column["plain-a"].env == {"TOKEN": "env-secret"}
@@ -188,13 +85,13 @@ async def test_servers_with_saved_headers_and_env_load_as_they_do_without_the_co
 
 @pytest.mark.asyncio
 async def test_stored_profiles_are_decrypted_into_the_registry_and_granted_by_id(
-    prisma: PrismaClient, database_url: str
+    profile_prisma: PrismaClient, profile_database_url: str
 ) -> None:
-    await _create(prisma, _server_request("tickets"))
-    stored: Final = _profile_rows("tickets", _PROFILES)
-    _store(database_url, "tickets", stored)
+    await create_servers(profile_prisma, server_request("tickets"))
+    stored: Final = profile_rows("tickets", PROFILES)
+    store_profiles(profile_database_url, "tickets", stored)
 
-    registry: Final = await _loaded(MCPServerManager())
+    registry: Final = await loaded(MCPServerManager())
 
     bots, ops = registry["tickets"].additional_auth or ()
     assert bots.id == "bots" and isinstance(bots, StaticAuthProfile)
@@ -218,13 +115,13 @@ async def test_stored_profiles_are_decrypted_into_the_registry_and_granted_by_id
     ids=["not-a-list", "duplicate-id", "unknown-auth-type", "json-string"],
 )
 async def test_one_unreadable_profile_set_marks_only_its_server(
-    prisma: PrismaClient, database_url: str, stored: JsonValue
+    profile_prisma: PrismaClient, profile_database_url: str, stored: JsonValue
 ) -> None:
-    await _create(prisma, _server_request("broken"), _server_request("tickets"), _server_request("plain-a"))
-    _store(database_url, "broken", stored)
-    _store(database_url, "tickets", _profile_rows("tickets", _PROFILES))
+    await create_servers(profile_prisma, server_request("broken"), server_request("tickets"), server_request("plain-a"))
+    store_profiles(profile_database_url, "broken", stored)
+    store_profiles(profile_database_url, "tickets", profile_rows("tickets", PROFILES))
 
-    registry: Final = await _loaded(MCPServerManager())
+    registry: Final = await loaded(MCPServerManager())
 
     assert sorted(registry) == ["broken", "plain-a", "tickets"]
     assert registry["broken"].auth_profiles_unreadable and not registry["broken"].additional_auth
@@ -241,13 +138,13 @@ async def test_one_unreadable_profile_set_marks_only_its_server(
 
 @pytest.mark.asyncio
 async def test_a_secret_that_cannot_be_decrypted_answers_its_grant_with_503(
-    prisma: PrismaClient, database_url: str, monkeypatch: pytest.MonkeyPatch
+    profile_prisma: PrismaClient, profile_database_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await _create(prisma, _server_request("tickets"))
-    _store(database_url, "tickets", _profile_rows("tickets", _PROFILES))
+    await create_servers(profile_prisma, server_request("tickets"))
+    store_profiles(profile_database_url, "tickets", profile_rows("tickets", PROFILES))
     monkeypatch.setenv("LITELLM_SALT_KEY", "a-different-salt-key")
 
-    registry: Final = await _loaded(MCPServerManager())
+    registry: Final = await loaded(MCPServerManager())
 
     assert registry["tickets"].auth_profiles_unreadable and not registry["tickets"].additional_auth
     for profile in ("bots", "ops"):
@@ -261,22 +158,22 @@ async def test_a_secret_that_cannot_be_decrypted_answers_its_grant_with_503(
 
 @pytest.mark.asyncio
 async def test_a_profile_rotation_on_one_worker_reaches_the_other_through_the_catalog_revision(
-    prisma: PrismaClient, database_url: str
+    profile_prisma: PrismaClient, profile_database_url: str
 ) -> None:
-    await _create(prisma, _server_request("tickets"))
-    _store(database_url, "tickets", _profile_rows("tickets", _PROFILES))
+    await create_servers(profile_prisma, server_request("tickets"))
+    store_profiles(profile_database_url, "tickets", profile_rows("tickets", PROFILES))
     editor: Final = MCPServerManager()
     reader: Final = MCPServerManager()
-    await _loaded(editor)
+    await loaded(editor)
     async with reader.catalog.operation() as before:
         original: Final = before.servers["tickets"]
     assert original.additional_auth is not None
 
     rotated: Final = (
-        {**_PROFILES[0], "authentication_token": "bots-token-rotated"},
-        _PROFILES[1],
+        {**PROFILES[0], "authentication_token": "bots-token-rotated"},
+        PROFILES[1],
     )
-    _store(database_url, "tickets", _profile_rows("tickets", rotated))
+    store_profiles(profile_database_url, "tickets", profile_rows("tickets", rotated))
 
     async with reader.catalog.operation() as after:
         refreshed: Final = after.servers["tickets"]
@@ -300,9 +197,9 @@ def _yaml_servers(secret: str) -> dict[str, MCPServerConfig]:
 
 @pytest.mark.asyncio
 async def test_a_config_reload_refreshes_the_warm_catalog_while_the_database_revision_is_unchanged(
-    prisma: PrismaClient,
+    profile_prisma: PrismaClient,
 ) -> None:
-    await _create(prisma, _server_request("plain-a"))
+    await create_servers(profile_prisma, server_request("plain-a"))
     manager: Final = MCPServerManager()
     async with manager.catalog.operation() as warm:
         assert sorted(warm.servers) == ["plain-a"]
@@ -338,10 +235,10 @@ class _EditedBetweenReads:
         return await getattr(self._writer, "query_raw")(query, *args)
 
 
-def _move_and_rotate(database_url: str, url: str, token: str) -> Callable[[], None]:
+def _move_and_rotate(profile_database_url: str, url: str, token: str) -> Callable[[], None]:
     def edit() -> None:
-        rotated: Final = _profile_rows("tickets", ({**_PROFILES[0], "authentication_token": token}, _PROFILES[1]))
-        with psycopg.connect(database_url, autocommit=True) as db:
+        rotated: Final = profile_rows("tickets", ({**PROFILES[0], "authentication_token": token}, PROFILES[1]))
+        with psycopg.connect(profile_database_url, autocommit=True) as db:
             db.execute(
                 'UPDATE "LiteLLM_MCPServerTable" SET url = %s, additional_auth = %s::jsonb, '
                 "updated_at = updated_at + interval '1 minute' WHERE server_id = %s",
@@ -360,15 +257,15 @@ def _url_and_token(server: MCPServer) -> tuple[str | None, str | None]:
 
 @pytest.mark.asyncio
 async def test_an_edit_between_the_row_and_profile_reads_is_read_again_instead_of_pairing_old_url_and_new_secret(
-    prisma: PrismaClient, database_url: str, monkeypatch: pytest.MonkeyPatch
+    profile_prisma: PrismaClient, profile_database_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await _create(prisma, _server_request("tickets", url="http://127.0.0.1:9/old"))
-    _store(database_url, "tickets", _profile_rows("tickets", _PROFILES))
-    edits: Final = iter((_move_and_rotate(database_url, "http://127.0.0.1:9/new", "bots-new"),))
+    await create_servers(profile_prisma, server_request("tickets", url="http://127.0.0.1:9/old"))
+    store_profiles(profile_database_url, "tickets", profile_rows("tickets", PROFILES))
+    edits: Final = iter((_move_and_rotate(profile_database_url, "http://127.0.0.1:9/new", "bots-new"),))
     monkeypatch.setattr(
         proxy_server,
         "prisma_client",
-        SimpleNamespace(db=prisma.db, writer_db=_EditedBetweenReads(prisma.writer_db, edits)),
+        SimpleNamespace(db=profile_prisma.db, writer_db=_EditedBetweenReads(profile_prisma.writer_db, edits)),
     )
 
     async with MCPServerManager().catalog.operation() as snapshot:
@@ -380,20 +277,20 @@ async def test_an_edit_between_the_row_and_profile_reads_is_read_again_instead_o
 
 @pytest.mark.asyncio
 async def test_a_server_still_edited_on_the_second_read_is_unusable_until_the_next_refresh(
-    prisma: PrismaClient, database_url: str, monkeypatch: pytest.MonkeyPatch
+    profile_prisma: PrismaClient, profile_database_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await _create(prisma, _server_request("tickets", url="http://127.0.0.1:9/old"))
-    _store(database_url, "tickets", _profile_rows("tickets", _PROFILES))
+    await create_servers(profile_prisma, server_request("tickets", url="http://127.0.0.1:9/old"))
+    store_profiles(profile_database_url, "tickets", profile_rows("tickets", PROFILES))
     edits: Final = iter(
         (
-            _move_and_rotate(database_url, "http://127.0.0.1:9/first", "bots-first"),
-            _move_and_rotate(database_url, "http://127.0.0.1:9/second", "bots-second"),
+            _move_and_rotate(profile_database_url, "http://127.0.0.1:9/first", "bots-first"),
+            _move_and_rotate(profile_database_url, "http://127.0.0.1:9/second", "bots-second"),
         )
     )
     monkeypatch.setattr(
         proxy_server,
         "prisma_client",
-        SimpleNamespace(db=prisma.db, writer_db=_EditedBetweenReads(prisma.writer_db, edits)),
+        SimpleNamespace(db=profile_prisma.db, writer_db=_EditedBetweenReads(profile_prisma.writer_db, edits)),
     )
     reader: Final = MCPServerManager()
 
