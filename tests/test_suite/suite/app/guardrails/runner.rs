@@ -1368,3 +1368,247 @@ async fn the_checks_of_tools_do_not_stop_at_a_text_length_cap() {
         );
     }
 }
+
+mod instance_credentials {
+    use litellm_app::guardrails::runner::BoundInstanceSecrets;
+    use litellm_app::integrations::{IntegrationSecrets, SecretOpenError};
+    use litellm_domain::ids::{CredentialId, OrgId};
+    use litellm_domain::integrations::binding::{
+        BindingError, CredentialFacts, check_binding, endpoint_of,
+    };
+    use litellm_ports::integration::IntegrationRecord;
+    use url::Url;
+
+    use super::*;
+
+    const HOST: &str = "https://vendor.example.test";
+
+    struct StoredCredential {
+        owner_org: Option<OrgId>,
+        allowed_origins: Vec<String>,
+        token: &'static str,
+    }
+
+    /// Opens a credential through the same binding rule the integration opener applies.
+    struct BoundStore {
+        credentials: BTreeMap<CredentialId, StoredCredential>,
+        unavailable: bool,
+    }
+
+    impl IntegrationSecrets for BoundStore {
+        fn authorize<'a>(
+            &'a self,
+            rec: &'a IntegrationRecord,
+        ) -> BoxFuture<'a, Result<(), SecretOpenError>> {
+            Box::pin(async move { self.open(rec).await.map(|_| ()) })
+        }
+
+        fn open<'a>(
+            &'a self,
+            rec: &'a IntegrationRecord,
+        ) -> BoxFuture<'a, Result<BTreeMap<String, SecretValue>, SecretOpenError>> {
+            Box::pin(async move {
+                if self.unavailable {
+                    return Err(SecretOpenError::Unavailable);
+                }
+                let Some(id) = rec.credential_id else {
+                    return Ok(BTreeMap::new());
+                };
+                let stored = self.credentials.get(&id).ok_or(SecretOpenError::NotFound)?;
+                check_binding(
+                    &rec.scope,
+                    endpoint_of(&rec.config).as_ref(),
+                    CredentialFacts {
+                        owner_org: stored.owner_org,
+                        owner_user: None,
+                        allowed_origins: &stored.allowed_origins,
+                    },
+                )
+                .map_err(|error| match error {
+                    BindingError::NotFound => SecretOpenError::NotFound,
+                    BindingError::OriginNotAllowed => SecretOpenError::OriginNotAllowed,
+                })?;
+                Ok(BTreeMap::from([(
+                    "token".to_owned(),
+                    SecretValue::new(stored.token),
+                )]))
+            })
+        }
+    }
+
+    /// Records the token it was handed.
+    struct TokenProbe(Log);
+
+    impl GuardrailDriver for TokenProbe {
+        fn name(&self) -> &'static str {
+            "token_probe"
+        }
+
+        fn supported_modes(&self) -> ModeSet {
+            ModeSet::of(&Mode::ALL)
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn check<'a>(
+            &'a self,
+            cx: &'a GuardrailCx<'a>,
+        ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
+            Box::pin(async move {
+                let token = cx
+                    .cfg
+                    .secrets
+                    .get("token")
+                    .map(|secret| secret.expose().to_owned())
+                    .unwrap_or_default();
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(format!("token={token}"));
+                Ok(Verdict::Allow)
+            })
+        }
+
+        fn validate<'a>(
+            &'a self,
+            _cfg: &'a ResolvedGuardrail,
+        ) -> BoxFuture<'a, Result<(), ConfigError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct World {
+        rig: Rig,
+        log: Log,
+        org_a: OrgId,
+        org_b: OrgId,
+        own: CredentialId,
+        other_org: CredentialId,
+        wrong_origin: CredentialId,
+    }
+
+    fn world(unavailable: bool) -> World {
+        let log: Log = Arc::default();
+        let org_a = OrgId::new(Ulid::new());
+        let org_b = OrgId::new(Ulid::new());
+        let (own, other_org, wrong_origin) = (
+            CredentialId::new(Ulid::new()),
+            CredentialId::new(Ulid::new()),
+            CredentialId::new(Ulid::new()),
+        );
+        let credential = |owner, origin: &str, token| StoredCredential {
+            owner_org: Some(owner),
+            allowed_origins: vec![origin.to_owned()],
+            token,
+        };
+        let credentials = BTreeMap::from([
+            (own, credential(org_a, HOST, "org-a-token")),
+            (other_org, credential(org_b, HOST, "org-b-token")),
+            (
+                wrong_origin,
+                credential(org_a, "https://elsewhere.example.test", "elsewhere-token"),
+            ),
+        ]);
+        let mut rig = rig(vec![Arc::new(TokenProbe(Arc::clone(&log)))]);
+        rig.runner = rig
+            .runner
+            .with_secrets(Arc::new(BoundInstanceSecrets::new(Arc::new(BoundStore {
+                credentials,
+                unavailable,
+            }))));
+        World {
+            rig,
+            log,
+            org_a,
+            org_b,
+            own,
+            other_org,
+            wrong_origin,
+        }
+    }
+
+    fn instance(org: OrgId, credential: CredentialId, failure: FailurePolicy) -> GuardrailInstance {
+        GuardrailInstance {
+            scope: IntegrationScope::Org(org),
+            endpoint: Some(Url::parse(HOST).unwrap()),
+            credential: Some(credential),
+            ..local_instance(gid(1), "token_probe", failure)
+        }
+    }
+
+    fn fail_open() -> FailurePolicy {
+        policy(OnFail::Open, OnFail::Open, Duration::from_secs(5), 0)
+    }
+
+    #[tokio::test]
+    async fn an_instance_gets_its_own_credential_opened_for_its_endpoint() {
+        let w = world(false);
+        let outcome = run_one(
+            &w.rig,
+            instance(w.org_a, w.own, closed()),
+            &input(&["hello"]),
+        )
+        .await;
+        assert!(outcome.verdict.is_ok());
+        assert_eq!(logged(&w.log), vec!["token=org-a-token"]);
+    }
+
+    #[tokio::test]
+    async fn a_credential_of_another_scope_is_refused_whatever_the_failure_policy_says() {
+        let w = world(false);
+        let outcome = run_one(
+            &w.rig,
+            instance(w.org_a, w.other_org, fail_open()),
+            &input(&["hello"]),
+        )
+        .await;
+        assert_eq!(refusal(&outcome).error.cause, DriverFailure::ForcedClosed);
+        assert!(logged(&w.log).is_empty(), "the driver never ran");
+        let outcome = run_one(
+            &w.rig,
+            instance(w.org_b, w.own, fail_open()),
+            &input(&["hello"]),
+        )
+        .await;
+        assert_eq!(refusal(&outcome).error.cause, DriverFailure::ForcedClosed);
+        assert!(logged(&w.log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_outside_the_credentials_origins_is_refused() {
+        let w = world(false);
+        let outcome = run_one(
+            &w.rig,
+            instance(w.org_a, w.wrong_origin, fail_open()),
+            &input(&["hello"]),
+        )
+        .await;
+        assert_eq!(refusal(&outcome).error.cause, DriverFailure::ForcedClosed);
+        assert!(logged(&w.log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_secret_backend_follows_the_on_unreachable_policy() {
+        let w = world(true);
+        let open = run_one(
+            &w.rig,
+            instance(w.org_a, w.own, fail_open()),
+            &input(&["hello"]),
+        )
+        .await;
+        assert!(open.verdict.is_ok(), "fail open lets the request through");
+        assert!(logged(&w.log).is_empty(), "without a driver call");
+        let closed_outcome = run_one(
+            &w.rig,
+            instance(w.org_a, w.own, closed()),
+            &input(&["hello"]),
+        )
+        .await;
+        assert_eq!(
+            refusal(&closed_outcome).error.cause,
+            DriverFailure::Unreachable
+        );
+    }
+}

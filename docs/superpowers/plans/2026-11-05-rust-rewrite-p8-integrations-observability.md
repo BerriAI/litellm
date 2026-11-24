@@ -1643,6 +1643,9 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite server::p8_wiring`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(server): wire p8 jobs, delivery loops, guardrail binder and invitation delivery`。
 
+- **E-T70-1（实现裁定，协调方 2026-11-24，按推荐）**：装配分两段，`p8_wiring::core` 在 identity 之前（凭证打开器、`EgressFactory`、`PgAlerts`、邀请邮件发送器），`p8_wiring::build` 在 identity 之后；`PipelineServices.guardrails` 用 `SnapshotGuardrailBinder`（计划原文的 `DbGuardrailBinder` 不存在，快照就是真源）。护栏凭证绑定补在 `GuardrailRunner`（`InstanceSecrets`），设计 §8.20.5 已回写。`SettlementObserver`（ports）接 `AdmissionService::settle`，连续 `Persistence` 失败交 `SettlementFailureCounter`，就绪探针失败按 `pool_failure_class` 分类喂 `AlertSidecar`。`ChannelSender` 同时是 `ChannelTester`。`alert_pipeline_watchdog` 作为选主任务（30 s）。检测器周期与阈值启动时读 `alert_detector_settings` 的平台行，改动在下次启动生效。
+- **E-T70-2（deferred，写依赖）**：`ExportRunner` 固定 503（依赖跨实例触发）；`notify_recovery = true` 被拒（依赖 `HealthView` 恢复通知）；`SpendCaptureCheck` 空 provider（依赖账单凭证配置段）；`guardrail_logging` 内置消费者不存在；护栏路由（`/v1/guardrails/{name}/apply`、`/admin/v1/guardrails`）依赖 Task 44，Task 44 完成后补挂载。流式缓冲上限 1 MiB 为自选默认值。
+
 ### Task 71: virtual key 明文的外部 secret manager 存储（§16.1 #7、A.3.3 key_management_event_hooks，OD-12）
 
 **Files:**

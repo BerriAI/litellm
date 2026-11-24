@@ -450,3 +450,28 @@ total_timeout = "1h"
 # (see infra-tokenizer HF_TOKENIZERS for the names and SHA-256 pins). A file that is missing or
 # does not match its pin is logged at ERROR and that tokenizer is not served.
 # dir = "/var/lib/litellm/tokenizers"
+
+[integrations]
+# Destinations one instance serves at once (1 to 1024).
+delivery_slots = 64
+# How long event log rows are kept, and how long and how much an unlicensed destination holds back.
+event_log_retention = "7d"
+deferred_retention = "7d"
+deferred_capacity = "1GiB"
+# The whole-request timeout of one send to a destination.
+request_timeout = "30s"
+
+# [integrations.allowed_hosts]
+# Hosts (exact, or ".suffix") a platform destination of a kind may name; a kind without an entry
+# is not restricted.
+# generic_api = ["logs.example.com", ".example.org"]
+
+[alerting]
+# Failures the sidecar holds while PostgreSQL is down (1 to 100000); the oldest is dropped first.
+sidecar_queue = 1000
+# The cooldown recovery notice is not implemented; true is refused.
+notify_recovery = false
+
+[guardrails]
+# The bound on one vendor call of a guardrail that sets no timeout of its own.
+default_timeout = "10s"

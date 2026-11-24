@@ -44,6 +44,7 @@ use litellm_domain::controls::rules::Capability;
 use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
 use litellm_domain::ids::OrgId;
+use litellm_domain::integrations::IntegrationKind;
 use litellm_domain::keys::RotationPolicy;
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_domain::session::limits::SessionLimits;
@@ -240,6 +241,10 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) logging: LoggingSettings,
     #[serde(default)]
+    pub(crate) integrations: IntegrationsSection,
+    #[serde(default)]
+    pub(crate) alerting: AlertingSection,
+    #[serde(default)]
     pub(crate) telemetry: TelemetrySection,
     #[serde(default)]
     pub(crate) session: SessionSection,
@@ -352,6 +357,9 @@ impl BootstrapConfig {
         }
         self.check_pre_dispatch()?;
         self.check_egress()?;
+        self.integrations.check()?;
+        self.alerting.check()?;
+        self.guardrails.check()?;
         self.telemetry.metrics.check(self.server.listen)?;
         self.telemetry
             .prometheus
@@ -1685,6 +1693,15 @@ impl HttpSection {
         self.proxy.is_some()
     }
 
+    /// The internal networks gateway-wide destinations may reach (`[http.egress]`).
+    pub(crate) fn allow_private_nets(&self) -> Vec<IpNet> {
+        self.egress
+            .allow_private_cidrs
+            .iter()
+            .map(|cidr| cidr.0)
+            .collect()
+    }
+
     /// The URL policy of gateway-wide deployments: public addresses plus the configured internal
     /// networks.
     pub(crate) fn global_url_policy(&self) -> UrlPolicy {
@@ -2019,6 +2036,9 @@ pub(crate) struct GuardrailsSection {
     pub(crate) output_chars_per_token: u64,
     #[serde(deserialize_with = "de_results_retention_days")]
     pub(crate) results_retention_days: u32,
+    /// The bound on one vendor call of an instance that sets no `timeout_ms` of its own.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) default_timeout: Duration,
 }
 
 impl Default for GuardrailsSection {
@@ -2026,7 +2046,163 @@ impl Default for GuardrailsSection {
         GuardrailsSection {
             output_chars_per_token: GUARDRAIL_OUTPUT_CHARS_PER_TOKEN,
             results_retention_days: 90,
+            default_timeout: Duration::from_secs(10),
         }
+    }
+}
+
+/// `[integrations]` (plan Task 70): the delivery workers, the event log retention, the bound on
+/// events an unlicensed destination holds back, and the hosts global destinations may name.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct IntegrationsSection {
+    pub(crate) delivery_slots: NonZeroU32,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) event_log_retention: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) deferred_retention: Duration,
+    #[serde(deserialize_with = "de_byte_size")]
+    pub(crate) deferred_capacity: u64,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) request_timeout: Duration,
+    pub(crate) allowed_hosts: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for IntegrationsSection {
+    fn default() -> Self {
+        IntegrationsSection {
+            delivery_slots: NonZeroU32::new(litellm_app::integrations::DEFAULT_SLOTS)
+                .unwrap_or(NonZeroU32::MIN),
+            event_log_retention: Duration::from_secs(7 * 86_400),
+            deferred_retention: Duration::from_secs(7 * 86_400),
+            deferred_capacity: 1 << 30,
+            request_timeout: Duration::from_secs(30),
+            allowed_hosts: BTreeMap::new(),
+        }
+    }
+}
+
+const MAX_DELIVERY_SLOTS: u32 = 1024;
+const MAX_INTEGRATION_RETENTION: Duration = Duration::from_secs(365 * 86_400);
+const MAX_INTEGRATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_DEFERRED_CAPACITY: u64 = 1 << 40;
+
+impl IntegrationsSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        if self.delivery_slots.get() > MAX_DELIVERY_SLOTS {
+            return Err(invalid(
+                "integrations.delivery_slots",
+                format!("must be at most {MAX_DELIVERY_SLOTS}"),
+            ));
+        }
+        for (key, value) in [
+            ("integrations.event_log_retention", self.event_log_retention),
+            ("integrations.deferred_retention", self.deferred_retention),
+        ] {
+            if value > MAX_INTEGRATION_RETENTION {
+                return Err(invalid(key, "must be at most 365 days"));
+            }
+        }
+        if self.request_timeout > MAX_INTEGRATION_REQUEST_TIMEOUT {
+            return Err(invalid(
+                "integrations.request_timeout",
+                "must be at most 10 minutes",
+            ));
+        }
+        if self.deferred_capacity > MAX_DEFERRED_CAPACITY {
+            return Err(invalid(
+                "integrations.deferred_capacity",
+                "must be at most 1TiB",
+            ));
+        }
+        self.kind_hosts().map(|_| ())
+    }
+
+    /// `allowed_hosts` by kind: a key that names no kind, or an empty host, is refused.
+    pub(crate) fn kind_hosts(&self) -> Result<BTreeMap<IntegrationKind, Vec<String>>, ConfigError> {
+        let key = "integrations.allowed_hosts";
+        let mut hosts = BTreeMap::new();
+        for (name, list) in &self.allowed_hosts {
+            let kind = IntegrationKind::resolve(name)
+                .ok_or_else(|| invalid(key, "names an integration kind that does not exist"))?;
+            if list.is_empty() || list.iter().any(|host| host.trim().is_empty()) {
+                return Err(invalid(key, "a kind needs at least one non-empty host"));
+            }
+            hosts.insert(kind, list.clone());
+        }
+        Ok(hosts)
+    }
+}
+
+/// `[alerting]` (plan Task 70): the sidecar queue, and the recovery notice the plan names but no
+/// code sends, so `true` is refused instead of silently doing nothing.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AlertingSection {
+    pub(crate) sidecar_queue: NonZeroUsize,
+    pub(crate) notify_recovery: bool,
+}
+
+impl Default for AlertingSection {
+    fn default() -> Self {
+        AlertingSection {
+            sidecar_queue: NonZeroUsize::new(litellm_app::alerting::SIDECAR_QUEUE)
+                .unwrap_or(NonZeroUsize::MIN),
+            notify_recovery: false,
+        }
+    }
+}
+
+const MAX_SIDECAR_QUEUE: usize = 100_000;
+
+impl AlertingSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        if self.sidecar_queue.get() > MAX_SIDECAR_QUEUE {
+            return Err(invalid(
+                "alerting.sidecar_queue",
+                format!("must be at most {MAX_SIDECAR_QUEUE}"),
+            ));
+        }
+        if self.notify_recovery {
+            return Err(invalid(
+                "alerting.notify_recovery",
+                "the cooldown recovery notice is not implemented",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A byte count as `"512MiB"`: whole number and one of `KiB`, `MiB`, `GiB`, `TiB`.
+fn de_byte_size<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let raw = String::deserialize(d)?;
+    let invalid = || de::Error::custom("invalid byte size (a form such as \"1GiB\")");
+    let text = raw.trim();
+    let (digits, shift) = [("KiB", 10u32), ("MiB", 20), ("GiB", 30), ("TiB", 40)]
+        .into_iter()
+        .find_map(|(unit, shift)| text.strip_suffix(unit).map(|digits| (digits, shift)))
+        .ok_or_else(invalid)?;
+    let count: u64 = digits.trim().parse().map_err(|_| invalid())?;
+    if count == 0 {
+        return Err(de::Error::custom("byte size must not be zero"));
+    }
+    count
+        .checked_shl(shift)
+        .filter(|bytes| bytes >> shift == count)
+        .ok_or_else(invalid)
+}
+
+const MAX_GUARDRAIL_TIMEOUT: Duration = Duration::from_secs(300);
+
+impl GuardrailsSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        if self.default_timeout > MAX_GUARDRAIL_TIMEOUT {
+            return Err(invalid(
+                "guardrails.default_timeout",
+                "must be at most 5 minutes",
+            ));
+        }
+        Ok(())
     }
 }
 

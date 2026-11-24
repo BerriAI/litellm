@@ -28,12 +28,12 @@ use super::config::check_config;
 use super::startup::startup_steps;
 use super::{Fixture, STARTUP, STARTUP_STEPS, instance_id, is_step, set, str_field};
 
-const MASTER: &str = "p6-wiring-master-key-0000000000001";
+pub(super) const MASTER: &str = "p6-wiring-master-key-0000000000001";
 const ADMIN_EMAIL: &str = "first-admin@example.test";
 const EPOCH: &str = "1970-01-01T00:00:00Z";
 const DAY: SignedDuration = SignedDuration::from_hours(24);
 
-fn with_master_key(fx: &Fixture) -> toml::Table {
+pub(super) fn with_master_key(fx: &Fixture) -> toml::Table {
     let mut config = fx.config();
     set(
         &mut config,
@@ -45,7 +45,7 @@ fn with_master_key(fx: &Fixture) -> toml::Table {
 }
 
 /// One HTTP/1.1 request on a fresh connection: status code and body.
-async fn http(
+pub(super) async fn http(
     server: &ServerProcess,
     method: &str,
     path: &str,
@@ -490,7 +490,7 @@ async fn admin_surfaces_absent_on_data_plane() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
-async fn invitation_creation_is_not_exposed_before_the_mail_channel() {
+async fn invitation_creation_is_mounted_now_that_a_mail_channel_delivers() {
     let fx = Fixture::new("server_p6_invitations");
     let server = fx.spawn("server_p6_invitations", &with_master_key(&fx), &[]);
     server.wait_ready(STARTUP).await.unwrap();
@@ -508,9 +508,9 @@ async fn invitation_creation_is_not_exposed_before_the_mail_channel() {
             .to_string(),
     )
     .await;
-    assert_eq!(
+    assert_ne!(
         status, 405,
-        "no route answers an invitation create, whatever the credentials: {body}"
+        "the invitation create route is mounted once the platform mail channel delivers: {body}"
     );
     let (status, _) = http(
         &server,

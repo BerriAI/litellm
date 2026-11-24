@@ -3708,3 +3708,95 @@ async fn refused_settlement_finishes_the_ticket_without_a_retry() {
     })
     .await;
 }
+
+#[derive(Default)]
+struct CountingObserver {
+    succeeded: std::sync::atomic::AtomicU32,
+    failed: std::sync::atomic::AtomicU32,
+}
+
+impl litellm_ports::alerting::SettlementObserver for CountingObserver {
+    fn succeeded(&self) {
+        self.succeeded
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn failed(&self) {
+        self.failed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The settlement observer sees an unconfirmed write as a failure and the retry that commits as a
+/// success, so the sidecar can count consecutive failures (design §8.22.2, D37).
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn settlement_observer_sees_failures_and_the_success_that_ends_them() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_settle_observer",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let quick = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(s.fx.h.db.url()),
+            read_replica_url: None,
+            sizes: test_pool_sizes(),
+            acquire_timeout: Duration::from_secs(1),
+            analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
+            application_name: s.app_name.clone(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let repo = PgBillingRepo::new(
+            &quick,
+            BillingConfig {
+                lease_ttl: Duration::from_secs(600),
+                accrual_lookback_days: 7,
+            },
+            Arc::new(UlidGen),
+        );
+        let observer = Arc::new(CountingObserver::default());
+        let service = service_over(
+            &repo,
+            &s.limiter,
+            &s.end_users,
+            &s.backlog,
+            &s.running,
+            &s.fx,
+            &s.gate,
+            s.cfg,
+        )
+        .with_settlement_observer(observer.clone());
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = service.admit(&p, AdmissionShape::CALL, plan).await.unwrap();
+        service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        let (closed, _) = s.fx.h.db.close_to_new_connections().await.unwrap();
+        let retry = match service.settle(t, vec![s.item(op, "0.01")], 700).await {
+            Err(SettleError::Retry(retry)) => retry,
+            other => panic!("{other:?}"),
+        };
+        closed.reopen().await.unwrap();
+        let counts = |o: &CountingObserver| {
+            (
+                o.failed.load(std::sync::atomic::Ordering::SeqCst),
+                o.succeeded.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        };
+        assert_eq!(counts(&observer), (1, 0));
+        let SettleRetry { ticket, items, .. } = *retry;
+        service.settle(ticket, items, 700).await.unwrap();
+        assert_eq!(counts(&observer), (1, 1));
+        quick.close().await.unwrap();
+        s.close().await;
+    })
+    .await;
+}

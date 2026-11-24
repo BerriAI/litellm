@@ -471,6 +471,14 @@ pub trait SidecarLedger: Send + Sync {
     fn record<'a>(&'a self, alert: &'a SidecarAlert) -> BoxFuture<'a, Result<(), AlertWriteError>>;
 }
 
+/// Told how each settlement transaction ended, so consecutive failures can raise
+/// `failed_tracking_spend` without going through PostgreSQL (design §8.22.2, D37).
+pub trait SettlementObserver: Send + Sync {
+    fn succeeded(&self);
+
+    fn failed(&self);
+}
+
 /// How far behind an internal consumer is: when the oldest event it has not consumed was
 /// sequenced, or `None` when it has consumed everything (design §8.22.2 watchdog).
 pub trait ConsumerLag: Send + Sync {
