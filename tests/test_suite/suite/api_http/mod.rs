@@ -57,6 +57,7 @@ mod passthrough_ws_routes;
 mod realtime_routes;
 mod resources_routes;
 mod responses_routes;
+mod workflows_routes;
 
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
 
