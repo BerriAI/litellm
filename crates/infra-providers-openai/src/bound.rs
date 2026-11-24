@@ -8,15 +8,13 @@ use litellm_domain::cost::bound::{
 };
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::usage::{ServiceUnit, Usage};
+use litellm_infra_providers_core::decisions::IMAGE_TOKENS_BOUND;
 use litellm_ports::media::{MediaBody, bound_inputs};
 use litellm_ports::provider::{
     CostBoundProvider, DeploymentView, FrozenBody, FrozenRequest, Provider, upstream_model_of,
 };
 
 use crate::families::OpenAiFamilies;
-
-/// The most input tokens one image is bounded at.
-const IMAGE_TOKENS_BOUND: u64 = 4096;
 
 const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
     Unboundable { unit, reason }

@@ -1,0 +1,53 @@
+# Cloudflare Workers AI (plan P9 Task 15c, design §8.23.3): decisions and extraction on the native run endpoint. Evidence: reference litellm/llms/cloudflare/decisions, litellm/llms/cloudflare/extraction and litellm/llms/cloudflare/common_utils.py (pre-rewrite gateway), no vendor documentation was read, so the cost bound is the catalog context window in and the questions or fields out.
+# The deployment base is the account URL (https://api.cloudflare.com/client/v4/accounts/{account_id}), the request goes to {base}/ai/run/{model} with a bare model name read as @cf/cloudflare/{name}, and the answer is read from the `result` envelope when the response carries no `answers` of its own. The chat endpoint of Workers AI only takes chat requests, so no chat is declared.
+schema_version = 1
+id = "cloudflare"
+display_name = "Cloudflare Workers AI"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+
+[endpoint.paths]
+decisions = "/ai/run"
+extraction = "/ai/run"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.decisions]
+units = "tokens"
+native = "cloudflare_decisions"
+
+[services.decisions.images]
+max_images = 4
+max_image_bytes = 4194304
+max_total_bytes = 8388608
+media_types = ["image/png", "image/jpeg", "image/jpg", "image/webp"]
+
+[services.extraction]
+units = "tokens"
+native = "cloudflare_extraction"

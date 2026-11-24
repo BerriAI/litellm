@@ -2,10 +2,10 @@
 //! provider is sent in the format it speaks, the answer read back into the format-neutral form,
 //! and the usage it reports. What a deployment accepts is the adapter's own `DecisionsCaps`.
 
-use litellm_domain::decisions::ir::{IrRequest, IrResponse, IrUsage};
+use litellm_domain::decisions::ir::{IrRequest, IrResponse, IrUsage, usage_of};
 use litellm_domain::decisions::{openai, systemone};
 use litellm_domain::router::UpstreamErrorClass;
-use litellm_domain::usage::{Usage, UsageSource};
+use litellm_domain::usage::Usage;
 use litellm_ports::provider::UpstreamError;
 use serde_json::Value;
 
@@ -47,31 +47,32 @@ pub fn answer(
     Ok((response, usage))
 }
 
-fn count(value: i64) -> u64 {
-    u64::try_from(value).unwrap_or(0)
+/// The most input tokens one image of a request is bounded at.
+pub const IMAGE_TOKENS_BOUND: u64 = 4096;
+
+fn tokens_of(usage: &Value, key: &str) -> Result<i64, UpstreamError> {
+    usage.get(key).and_then(Value::as_i64).ok_or_else(malformed)
 }
 
-/// The usage a response reports. Tokens read from the cache are not part of the uncached input,
-/// reasoning tokens are not part of the plain output; a response with no usage reports nothing
-/// and is settled on the endpoint's own estimate.
-pub fn usage_of(reported: Option<&IrUsage>) -> Usage {
-    let Some(reported) = reported else {
-        return Usage {
-            requests: 1,
-            usage_source: UsageSource::Estimated,
-            ..Usage::default()
-        };
+/// An extraction response and the usage it reports. A response that does not carry the model, the
+/// answers, the truncation flag and the token counts is not an extraction response.
+pub fn extraction_answer(body: &[u8]) -> Result<(Value, Usage), UpstreamError> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| malformed())?;
+    let complete = value.get("model").is_some_and(Value::is_string)
+        && value.get("answers").is_some_and(Value::is_object)
+        && value.get("truncated").is_some_and(Value::is_boolean);
+    let usage = value.get("usage").filter(|usage| usage.is_object());
+    let (true, Some(usage)) = (complete, usage) else {
+        return Err(malformed());
     };
-    let cached = count(reported.cached_tokens);
-    let reasoning = count(reported.reasoning_tokens);
-    Usage {
-        requests: 1,
-        input_uncached: count(reported.input_tokens).saturating_sub(cached),
-        cache_read: cached,
-        cache_write_5m: count(reported.cache_write_tokens),
-        output_text: count(reported.output_tokens).saturating_sub(reasoning),
-        output_reasoning: reasoning,
-        usage_source: UsageSource::Upstream,
-        ..Usage::default()
-    }
+    let reported = IrUsage {
+        input_tokens: tokens_of(usage, "input_tokens")?,
+        output_tokens: tokens_of(usage, "output_tokens")?,
+        cached_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
+        extra: serde_json::Map::new(),
+    };
+    let usage = usage_of(Some(&reported));
+    Ok((value, usage))
 }

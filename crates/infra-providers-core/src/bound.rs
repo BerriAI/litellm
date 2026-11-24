@@ -22,6 +22,7 @@ use litellm_protocol::{rerank, responses};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::decisions::IMAGE_TOKENS_BOUND;
 use crate::native_services::SERVICE_IMPLS;
 use crate::params::ParamTarget;
 use crate::services::{json_bytes, ocr_annotated};
@@ -192,7 +193,8 @@ impl SpecCostBound {
             SpecService::Rerank
             | SpecService::Moderations
             | SpecService::Ocr
-            | SpecService::Decisions => {
+            | SpecService::Decisions
+            | SpecService::Extraction => {
                 self.text_service_usage(service, declared, body, req, &entry)?
             }
             _ => media_service_usage(service, declared.units, body, prices)?,
@@ -251,11 +253,18 @@ impl SpecCostBound {
                 let MediaBody::Decisions(call) = body else {
                     return Err(fail(service.name(), "protocol_not_served"));
                 };
-                if !call.request.input.images().is_empty() {
-                    return Err(fail(service.name(), "images_not_bounded"));
-                }
                 usage.input_uncached =
                     self.input(&self.spec.spec().cost_bound, req, &entry.capabilities)?;
+                usage.image_in = image_tokens(call.request.input.images().len());
+                usage.output_text = call.request.output_token_bound();
+            }
+            (SpecService::Extraction, ServiceUnits::Tokens) => {
+                let MediaBody::Extraction(call) = body else {
+                    return Err(fail(service.name(), "protocol_not_served"));
+                };
+                usage.input_uncached =
+                    self.input(&self.spec.spec().cost_bound, req, &entry.capabilities)?;
+                usage.image_in = image_tokens(call.request.images.len());
                 usage.output_text = call.request.output_token_bound();
             }
             (SpecService::Ocr, ServiceUnits::Pages) => {
@@ -297,6 +306,12 @@ pub fn rerank_billed_documents(
             .checked_add(json_bytes(document).div_ceil(capacity).max(1))
             .ok_or(fail(UNIT, "overflow"))
     })
+}
+
+fn image_tokens(count: usize) -> u64 {
+    u64::try_from(count)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(IMAGE_TOKENS_BOUND)
 }
 
 fn add_bound(

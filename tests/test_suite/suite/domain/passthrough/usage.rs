@@ -104,6 +104,39 @@ fn fixtures() -> Vec<Fixture> {
             body_driven: true,
         },
         Fixture {
+            handler: Handler::Bespoke,
+            method: Post,
+            path: "/v1/systemone",
+            query: None,
+            headers: &[],
+            request: r#"{"model":"nimble-latest","state":"s","questions":{"q":{"type":"noul"}}}"#,
+            response: r#"{"model":"nimble-latest","answers":{"q":{"type":"noul","noul":0.5}},"usage":{"input_tokens":12,"output_tokens":3}}"#,
+            source: "litellm/llms/base_llm/decisions/transformation.py",
+            body_driven: true,
+        },
+        Fixture {
+            handler: Handler::EuJev,
+            method: Post,
+            path: "/v1/systemone",
+            query: None,
+            headers: &[],
+            request: r#"{"model":"any-model","state":"s","questions":{"q":{"type":"noul"}}}"#,
+            response: r#"{"model":"any-model","answers":{"q":{"type":"noul","noul":0.5}},"usage":{"input_tokens":12,"output_tokens":3}}"#,
+            source: "litellm/llms/base_llm/decisions/transformation.py",
+            body_driven: true,
+        },
+        Fixture {
+            handler: Handler::Laya,
+            method: Post,
+            path: "/v1/systemone",
+            query: None,
+            headers: &[],
+            request: r#"{"model":"english","state":"s","questions":{"q":{"type":"noul"}}}"#,
+            response: r#"{"model":"english","answers":{"q":{"type":"noul","noul":0.5}},"usage":{"input_tokens":12,"output_tokens":3}}"#,
+            source: "litellm/llms/base_llm/decisions/transformation.py",
+            body_driven: true,
+        },
+        Fixture {
             handler: Handler::Cohere,
             method: Post,
             path: "/v2/chat",
@@ -285,7 +318,7 @@ fn every_handler_has_a_documented_fixture_with_its_source() {
     assert_eq!(covered.len(), Handler::ALL.len());
     for fixture in fixtures() {
         assert!(
-            fixture.source.starts_with("https://"),
+            fixture.source.starts_with("https://") || fixture.source.starts_with("litellm/llms/"),
             "{}",
             fixture.handler.name()
         );
@@ -1465,4 +1498,84 @@ fn only_the_anthropic_messages_route_has_a_derived_bound() {
         parser(Handler::Vertex).request_limits(&post("/v1/messages", body, &sent)),
         None
     );
+}
+
+fn systemone_exchange<'a>(
+    sent: &'a [(String, String)],
+    request: &'a str,
+    status: u16,
+) -> Exchange<'a> {
+    Exchange {
+        method: Post,
+        path: "/v1/systemone",
+        query: None,
+        request_headers: sent,
+        request_body: request.as_bytes(),
+        request_truncated: false,
+        status,
+    }
+}
+
+#[test]
+fn a_systemone_response_is_billed_by_the_usage_it_reports_for_the_model_the_request_names() {
+    let request = r#"{"model":"nimble-latest","state":"s","questions":{}}"#;
+    let response = json!({
+        "model": "served-as",
+        "answers": {},
+        "usage": { "input_tokens": 100, "output_tokens": 40, "cached_tokens": 30, "cache_write_tokens": 5 },
+    })
+    .to_string();
+    let sent = headers(&[]);
+    for handler in [Handler::Bespoke, Handler::EuJev, Handler::Laya] {
+        let ex = systemone_exchange(&sent, request, 200);
+        let parser = parser(handler);
+        assert!(parser.applies(&ex), "{}", handler.name());
+        assert_eq!(parser.request_model(&ex).as_deref(), Some("nimble-latest"));
+        let ParseResult::Authoritative(facts) = parser.parse(&ex, response.as_bytes()) else {
+            panic!("{}: the reported usage is authoritative", handler.name());
+        };
+        assert_eq!(facts.model.as_deref(), Some("nimble-latest"));
+        assert_eq!(
+            (
+                facts.usage.input_uncached,
+                facts.usage.cache_read,
+                facts.usage.cache_write_5m,
+                facts.usage.output_text,
+                facts.usage.requests,
+            ),
+            (70, 30, 5, 40, 1)
+        );
+        assert_eq!(facts.usage.usage_source, UsageSource::Upstream);
+    }
+}
+
+#[test]
+fn a_systemone_response_without_usable_usage_is_never_billed_at_zero() {
+    let request = r#"{"model":"m","state":"s","questions":{}}"#;
+    let sent = headers(&[]);
+    let parser = parser(Handler::Laya);
+    let ok = systemone_exchange(&sent, request, 200);
+    let no_usage = json!({ "model": "m", "answers": {} }).to_string();
+    assert_eq!(
+        parser.parse(&ok, no_usage.as_bytes()),
+        ParseResult::Unparseable(Unparsed::UsageAbsent)
+    );
+    assert_eq!(
+        parser.parse(&ok, b"not json"),
+        ParseResult::Unparseable(Unparsed::NotJson)
+    );
+    assert_eq!(
+        parser.parse(&ok, br#"{"nope":1}"#),
+        ParseResult::Unparseable(Unparsed::UnknownShape)
+    );
+    let failed = systemone_exchange(&sent, request, 502);
+    assert_eq!(
+        parser.parse(&failed, no_usage.as_bytes()),
+        ParseResult::Unparseable(Unparsed::UpstreamFailed)
+    );
+    let elsewhere = Exchange {
+        path: "/v1/models",
+        ..ok
+    };
+    assert!(!parser.applies(&elsewhere));
 }

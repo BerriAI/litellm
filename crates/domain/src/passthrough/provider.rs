@@ -8,6 +8,7 @@ use super::usage::Handler;
 
 const ALL_METHODS: [HttpMethod; 5] = HttpMethod::DEFAULT;
 const GET_POST: [HttpMethod; 2] = [HttpMethod::Get, HttpMethod::Post];
+const POST: [HttpMethod; 1] = [HttpMethod::Post];
 
 /// The path prefixes a handler is served under; empty for a handler whose legacy routes are
 /// WebSocket only.
@@ -16,12 +17,15 @@ pub fn prefixes(handler: Handler) -> &'static [&'static str] {
         Handler::Anthropic => &["/anthropic"],
         Handler::Assembly => &["/assemblyai", "/eu.assemblyai"],
         Handler::AzureSpeech => &["/azure_speech"],
+        Handler::Bespoke => &["/bespoke"],
         Handler::Cohere => &["/cohere"],
         Handler::ComprehendMedical => &["/comprehendmedical"],
         Handler::Cursor => &["/cursor"],
         Handler::DeepgramListen | Handler::VertexAiLive => &[],
+        Handler::EuJev => &["/eu_jev"],
         Handler::FalAi => &["/fal_ai"],
         Handler::Gemini => &["/gemini"],
+        Handler::Laya => &["/laya"],
         Handler::Openai => &["/openai"],
         Handler::Tinyfish => &["/tinyfish"],
         Handler::Transcribe => &["/transcribe"],
@@ -29,8 +33,18 @@ pub fn prefixes(handler: Handler) -> &'static [&'static str] {
     }
 }
 
+/// The one path below its prefix a handler serves; `None` for a handler that serves everything
+/// below the prefix.
+pub fn exact_path(handler: Handler) -> Option<&'static str> {
+    match handler {
+        Handler::Bespoke | Handler::EuJev | Handler::Laya => Some("/v1/systemone"),
+        _ => None,
+    }
+}
+
 pub fn methods(handler: Handler) -> &'static [HttpMethod] {
     match handler {
+        Handler::Bespoke | Handler::EuJev | Handler::Laya => &POST,
         Handler::Tinyfish => &GET_POST,
         _ => &ALL_METHODS,
     }
@@ -50,10 +64,13 @@ pub fn headers(handler: Handler) -> ProviderHeaderDecl {
             ProviderHeaderDecl::new(&["x-amz-target"], &[])
         }
         Handler::Assembly
+        | Handler::Bespoke
         | Handler::Cohere
         | Handler::Cursor
         | Handler::DeepgramListen
+        | Handler::EuJev
         | Handler::FalAi
+        | Handler::Laya
         | Handler::Tinyfish
         | Handler::VertexAiLive
         | Handler::Vertex => ProviderHeaderDecl::default(),
@@ -67,7 +84,14 @@ pub fn routes() -> Result<Vec<PassthroughRoute>, RouteError> {
         .flat_map(|handler| {
             prefixes(handler)
                 .iter()
-                .map(move |prefix| PassthroughRoute::builtin(prefix, methods(handler), true))
+                .map(move |prefix| match exact_path(handler) {
+                    Some(exact) => PassthroughRoute::builtin(
+                        &format!("{prefix}{exact}"),
+                        methods(handler),
+                        false,
+                    ),
+                    None => PassthroughRoute::builtin(prefix, methods(handler), true),
+                })
         })
         .collect()
 }
@@ -80,7 +104,10 @@ pub fn route_of(path: &str) -> Option<(Handler, &'static str)> {
             .iter()
             .find(|prefix| {
                 path.strip_prefix(**prefix)
-                    .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+                    .is_some_and(|rest| match exact_path(handler) {
+                        Some(exact) => rest == exact,
+                        None => rest.len() > 1 && rest.starts_with('/'),
+                    })
             })
             .map(|prefix| (handler, *prefix))
     })

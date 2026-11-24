@@ -8,11 +8,15 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use http::Method;
+use litellm_domain::decisions::extraction;
 use litellm_domain::decisions::ir::IrResponse;
 use litellm_domain::money::Quantity;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
-use litellm_ports::decisions::{DecisionsCall, DecisionsCaps, DecisionsProvider};
+use litellm_ports::decisions::{
+    DecisionsCall, DecisionsCaps, DecisionsProvider, ExtractionCall, ExtractionProvider,
+    ImageLimits,
+};
 use litellm_ports::media::{image_unit, pixels_of};
 use litellm_ports::provider::{
     AudioProvider, BatchesProvider, Call, CallResult, CancelAck, Created, DeleteOutcome,
@@ -22,6 +26,7 @@ use litellm_ports::provider::{
     VideoRequest,
 };
 use litellm_ports::search::SearchProvider;
+use litellm_protocol::decisions::ExtractionResponse;
 use litellm_protocol::{audio, batches, files, images, moderations, ocr, rerank, search, video};
 use serde::Deserialize;
 use serde::Serialize;
@@ -33,7 +38,7 @@ use crate::adapter::{
     ANY_CONTENT, CompatAdapter, JSON, ResourcePath, ResourceRequest, ServiceBody,
 };
 use crate::deadline::{attempt_deadline, complete_by, stream_by};
-use crate::decisions::{Wire, answer, request_body};
+use crate::decisions::{Wire, answer, extraction_answer, request_body};
 use crate::events::{Parsed, sse_items};
 use crate::exchange::{after_send, malformed, parse_json, sent_failure};
 use crate::form::Form;
@@ -75,6 +80,16 @@ pub trait ServiceImpl: Send + Sync {
 
     fn submit_segments(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// The path segments below the service path that name `model`.
+    fn model_segments(&self, _model: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The model the request body names for the deployment's `model`.
+    fn request_model(&self, model: &str) -> String {
+        model.to_owned()
     }
 
     fn cancel_segments(&self, id: &str) -> Vec<String> {
@@ -436,7 +451,7 @@ impl CompatAdapter {
         refusal(UpstreamErrorClass::Server)
     }
 
-    fn native(
+    pub(crate) fn native(
         &self,
         service: SpecService,
     ) -> Result<Option<&'static dyn ServiceImpl>, UpstreamError> {
@@ -890,20 +905,78 @@ impl RerankProvider for CompatAdapter {
     }
 }
 
+impl CompatAdapter {
+    fn wire_model(&self, service: SpecService, model: &str) -> Result<String, UpstreamError> {
+        Ok(self
+            .native(service)?
+            .map_or_else(|| model.to_owned(), |native| native.request_model(model)))
+    }
+}
+
+impl CompatAdapter {
+    fn serves_decisions_model(&self, model: &str) -> Result<(), UpstreamError> {
+        let served = self
+            .spec()
+            .spec()
+            .services
+            .get(&SpecService::Decisions)
+            .is_none_or(|service| service.models.is_empty() || service.models.contains(model));
+        if served {
+            return Ok(());
+        }
+        Err(refusal(UpstreamErrorClass::BadRequest))
+    }
+}
+
 impl DecisionsProvider for CompatAdapter {
     fn caps(&self, _: &DeploymentView<'_>) -> DecisionsCaps {
-        DecisionsCaps::default()
+        let images = self
+            .spec()
+            .spec()
+            .services
+            .get(&SpecService::Decisions)
+            .and_then(|service| service.images.as_ref());
+        DecisionsCaps {
+            images: images.map(|spec| ImageLimits {
+                max_images: spec.max_images,
+                max_image_bytes: spec.max_image_bytes,
+                max_total_bytes: spec.max_total_bytes,
+                media_types: (!spec.media_types.is_empty()).then(|| spec.media_types.clone()),
+            }),
+            ..DecisionsCaps::default()
+        }
     }
 
     fn decide<'a>(&'a self, call: Call<'a, DecisionsCall>) -> UnaryResult<'a, IrResponse> {
         Box::pin(async move {
             let env = Env::of(&call);
             let request = call.request.request;
-            let body = request_body(Wire::SystemOne, &model_of(env.d), &request)?;
+            let model = model_of(env.d);
+            self.serves_decisions_model(&model)?;
+            let wire_model = self.wire_model(SpecService::Decisions, &model)?;
+            let body = request_body(Wire::SystemOne, &wire_model, &request)?;
             let bytes = self
                 .unary(&env, SpecService::Decisions, json_body(&body)?)
                 .await?;
             answer(Wire::SystemOne, &bytes, &request)
+        })
+    }
+}
+
+impl ExtractionProvider for CompatAdapter {
+    fn extract<'a>(
+        &'a self,
+        call: Call<'a, ExtractionCall>,
+    ) -> UnaryResult<'a, ExtractionResponse> {
+        Box::pin(async move {
+            let env = Env::of(&call);
+            let wire_model = self.wire_model(SpecService::Extraction, &model_of(env.d))?;
+            let body = extraction::to_json(&wire_model, &call.request.request);
+            let bytes = self
+                .unary(&env, SpecService::Extraction, json_body(&body)?)
+                .await?;
+            let (value, usage) = extraction_answer(&bytes)?;
+            Ok((ExtractionResponse(value), usage))
         })
     }
 }

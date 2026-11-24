@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value};
 
 use super::{
-    DecisionsError, as_array, as_bool, as_object, as_str, extras, invalid, join, opt_string,
-    optional, required,
+    DecisionsError, as_array, as_bool, as_object, as_str, extras, invalid, join, merged,
+    opt_string, optional, required,
 };
 
 pub const MAX_IMAGES: usize = 4;
@@ -327,4 +327,125 @@ pub fn parse(body: &Value, policy: &DropPolicy) -> Result<Parsed, DecisionsError
         },
         dropped: dropped.into_iter().cloned().collect(),
     })
+}
+
+fn present(pairs: Vec<(&'static str, Option<Value>)>) -> Vec<(&'static str, Value)> {
+    pairs
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key, value)))
+        .collect()
+}
+
+fn field_json(field: &ExtractionField) -> Value {
+    Value::Object(merged(
+        &field.extra,
+        present(vec![
+            ("type", Some(Value::String(field.kind.name().to_owned()))),
+            (
+                "instructions",
+                field.instructions.clone().map(Value::String),
+            ),
+            ("unit", field.unit.clone().map(Value::String)),
+            ("integer", field.integer.map(Value::Bool)),
+            ("decimals", field.decimals.clone()),
+            ("items", field.items.clone().map(Value::String)),
+            ("min", field.min.clone()),
+            ("max", field.max.clone()),
+            ("step", field.step.clone()),
+            ("scale", field.scale.clone().map(Value::String)),
+            ("null_threshold", field.null_threshold.clone()),
+            ("horizon", field.horizon.clone()),
+            ("interval", field.interval.clone().map(Value::String)),
+        ]),
+    ))
+}
+
+fn image_json(image: &ExtractionImage) -> Value {
+    match image {
+        ExtractionImage::DataUrl(url) => Value::String(url.clone()),
+        ExtractionImage::Base64 {
+            content_type,
+            base64,
+            extra,
+        } => Value::Object(merged(
+            extra,
+            vec![
+                ("content_type", Value::String(content_type.clone())),
+                ("base64", Value::String(base64.clone())),
+            ],
+        )),
+    }
+}
+
+fn options_json(options: &ExtractionOptions) -> Value {
+    Value::Object(merged(
+        &options.extra,
+        present(vec![
+            (
+                "include_quantiles",
+                options.include_quantiles.map(Value::Bool),
+            ),
+            (
+                "return_state_text",
+                options.return_state_text.map(Value::Bool),
+            ),
+        ]),
+    ))
+}
+
+/// The request as a provider is sent it, for `model`: only what the caller set, the fields in the
+/// caller's order of names.
+pub fn to_json(model: &str, request: &ExtractionRequest) -> Value {
+    Value::Object(merged(
+        &Map::new(),
+        present(vec![
+            ("model", Some(Value::String(model.to_owned()))),
+            (
+                "state",
+                Some(request.state.clone())
+                    .filter(|state| !state.is_empty())
+                    .map(Value::String),
+            ),
+            (
+                "fields",
+                Some(Value::Object(
+                    request
+                        .fields
+                        .iter()
+                        .map(|(name, field)| (name.clone(), field_json(field)))
+                        .collect(),
+                )),
+            ),
+            (
+                "images",
+                Some(request.images.iter().map(image_json).collect::<Vec<_>>())
+                    .filter(|images| !images.is_empty())
+                    .map(Value::Array),
+            ),
+            (
+                "reference_date",
+                request.reference_date.clone().map(Value::String),
+            ),
+            ("options", request.options.as_ref().map(options_json)),
+        ]),
+    ))
+}
+
+const SCALAR_FIELD_TOKENS: u64 = 64;
+const COMPOUND_FIELD_TOKENS: u64 = 1024;
+
+impl ExtractionRequest {
+    /// The most output tokens the answers can take: a scalar field is a few tokens, a list or an
+    /// estimate or a forecast is many.
+    pub fn output_token_bound(&self) -> u64 {
+        self.fields
+            .iter()
+            .map(|(_, field)| match field.kind {
+                FieldKind::List | FieldKind::Estimate | FieldKind::Forecast => {
+                    COMPOUND_FIELD_TOKENS
+                }
+                _ => SCALAR_FIELD_TOKENS,
+            })
+            .fold(0, u64::saturating_add)
+    }
 }

@@ -910,3 +910,54 @@ fn provider_responses_must_have_the_required_fields() {
     );
     assert_eq!(json["trace_id"], "t");
 }
+
+#[test]
+fn an_extraction_request_is_written_out_as_it_was_read() {
+    let body = extraction_body(json!({
+        "fields": {
+            "amount": { "type": "number", "unit": "USD", "decimals": 2, "integer": false, "min": 0, "vendor_key": 1 },
+            "kinds": { "type": "list", "items": "text", "instructions": "all kinds" },
+            "next": { "type": "forecast", "horizon": 3, "interval": "month", "scale": "log", "null_threshold": 0.5 },
+        },
+        "images": ["data:image/png;base64,AAAA", { "content_type": "image/png", "base64": "BBBB", "note": "x" }],
+        "reference_date": "2026-11-24",
+        "options": { "include_quantiles": true, "return_state_text": false, "vendor_option": 7 },
+    }));
+    let request = parse_extraction(&body).unwrap().request;
+    let written = extraction::to_json("served-as", &request);
+    assert_eq!(written["model"], "served-as");
+    for key in ["state", "fields", "images", "reference_date", "options"] {
+        assert_eq!(written[key], body[key], "{key}");
+    }
+    assert_eq!(
+        parse_extraction(&written).unwrap().request,
+        request,
+        "what is written reads back as the same request"
+    );
+}
+
+#[test]
+fn an_extraction_request_leaves_out_what_the_caller_did_not_set() {
+    let body = json!({ "fields": { "a": { "type": "text" } } });
+    let request = parse_extraction(&body).unwrap().request;
+    assert_eq!(
+        extraction::to_json("m", &request),
+        json!({ "model": "m", "fields": { "a": { "type": "text" } } })
+    );
+}
+
+#[test]
+fn the_extraction_output_bound_grows_with_the_fields_and_most_for_lists_and_forecasts() {
+    let bound = |fields: Value| {
+        parse_extraction(&json!({ "fields": fields }))
+            .unwrap()
+            .request
+            .output_token_bound()
+    };
+    let one = bound(json!({ "a": { "type": "text" } }));
+    let two = bound(json!({ "a": { "type": "text" }, "b": { "type": "number" } }));
+    let listed = bound(json!({ "a": { "type": "list", "items": "text" } }));
+    let forecast = bound(json!({ "a": { "type": "forecast" } }));
+    assert!(one > 0 && two == one * 2);
+    assert!(listed > two && forecast > two);
+}

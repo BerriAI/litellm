@@ -9,12 +9,13 @@
 use litellm_app::inference::{CallEndpoint, RerankEndpoint};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::meter::{InputUnit, Meter, TokenKind};
+use litellm_domain::decisions::extraction::{self, DropPolicy};
 use litellm_domain::decisions::ir::{IrAnswer, IrRequest};
 use litellm_domain::decisions::systemone;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_infra_providers_compat::adapter::CompatAdapter;
-use litellm_ports::decisions::{DecisionsCall, DecisionsProvider};
+use litellm_ports::decisions::{DecisionsCall, DecisionsProvider, ExtractionCall};
 use litellm_ports::media::{MediaBody, OcrCall};
 use litellm_ports::provider::Outcome;
 use litellm_ports::provider::{
@@ -37,12 +38,14 @@ const MODERATIONS: &str = "\n[services.moderations]\nunits = \"tokens\"\n";
 const OCR_PAGES: &str = "\n[services.ocr]\nunits = \"pages\"\n";
 const OCR_CREDITS: &str = "\n[services.ocr]\nunits = \"credits\"\n";
 const DECISIONS: &str = "\n[services.decisions]\nunits = \"tokens\"\n";
+const EXTRACTION: &str = "\n[services.extraction]\nunits = \"tokens\"\n";
+const NOVA: &str = "amazon.nova-2-pro-preview-20251202-v1:0";
 
 fn text(id: &str, services: &str) -> String {
     BASE.replace("id = \"mistral\"", &format!("id = \"{id}\""))
         .replace(
             "[endpoint.paths]",
-            "[endpoint.paths]\nmoderations = \"/moderations\"\nocr = \"/ocr\"\ndecisions = \"/systemone\"",
+            "[endpoint.paths]\nmoderations = \"/moderations\"\nocr = \"/ocr\"\ndecisions = \"/v1/systemone\"\nextraction = \"/v1/extraction\"",
         )
         .replace(
             "format = \"Bearer {key}\"",
@@ -727,10 +730,74 @@ async fn the_decisions_bound_counts_input_tokens_and_the_options_asked_about() {
     let many = json!({ "questions": { "q": { "type": "choice",
         "criteria": (0..200).map(|i| (format!("c{i}"), Value::Null)).collect::<serde_json::Map<_, _>>() } } });
     assert!(bound(decisions_request(many), 10).unwrap() > small);
+}
+
+#[tokio::test]
+async fn the_decisions_bound_counts_every_image_at_the_same_token_bound() {
+    let rig = Rig::new("bedrock_converse", NOVA, DECISIONS).await;
     let image = format!("data:image/png;base64,{}", "A".repeat(8));
-    let refused = bound(decisions_request(json!({ "images": [image] })), 10).unwrap_err();
-    assert_eq!(
-        (refused.unit, refused.reason),
-        ("decisions", "images_not_bounded")
+    let bound = |images: usize| {
+        rig.bound(FrozenRequest {
+            input_tokens: Some(10),
+            ..frozen(FrozenBody::Media(MediaBody::Decisions(DecisionsCall {
+                request: decisions_request(json!({ "images": vec![image.clone(); images] })),
+            })))
+        })
+        .map(|bound| bound.amount.amount())
+    };
+    let none = bound(0).unwrap();
+    let one = bound(1).unwrap() - none;
+    let two = bound(2).unwrap() - none;
+    assert!(
+        one > Decimal::ZERO,
+        "an image is bounded in tokens, never free"
     );
+    assert_eq!(two, one * Decimal::from(2));
+}
+
+fn extraction_input(fields: Value, images: usize) -> extraction::ExtractionRequest {
+    let image = format!("data:image/png;base64,{}", "A".repeat(8));
+    extraction::parse(
+        &json!({ "state": "invoice", "fields": fields, "images": vec![image; images] }),
+        &DropPolicy::default(),
+    )
+    .unwrap()
+    .request
+}
+
+#[tokio::test]
+async fn the_extraction_bound_counts_input_tokens_images_and_the_fields_asked_for() {
+    let rig = Rig::new("bedrock_converse", NOVA, EXTRACTION).await;
+    let bound = |fields: Value, images: usize, tokens: u64| {
+        rig.bound(FrozenRequest {
+            input_tokens: Some(tokens),
+            ..frozen(FrozenBody::Media(MediaBody::Extraction(ExtractionCall {
+                request: extraction_input(fields, images),
+            })))
+        })
+        .map(|bound| bound.amount.amount())
+        .unwrap()
+    };
+    let scalar = json!({ "a": { "type": "text" } });
+    let base = bound(scalar.clone(), 0, 10);
+    assert!(base > Decimal::ZERO);
+    assert!(
+        bound(scalar.clone(), 0, 1000) > base,
+        "input tokens raise the bound"
+    );
+    let two = bound(
+        json!({ "a": { "type": "text" }, "b": { "type": "number" } }),
+        0,
+        10,
+    );
+    assert!(two > base, "every field asked for is bounded");
+    let listed = bound(json!({ "a": { "type": "list", "items": "text" } }), 0, 10);
+    assert!(listed > two, "a list is bounded above two scalar fields");
+    let one_image = bound(scalar.clone(), 1, 10) - base;
+    let two_images = bound(scalar, 2, 10) - base;
+    assert!(
+        one_image > Decimal::ZERO,
+        "an image is bounded in tokens, never free"
+    );
+    assert_eq!(two_images, one_image * Decimal::from(2));
 }

@@ -18,7 +18,7 @@ text_completion = "/completions"
 embeddings = "/embeddings"
 responses = "/responses"
 rerank = "/rerank"
-decisions = "/systemone"
+decisions = "/v1/systemone"
 
 [auth]
 kind = "header"
