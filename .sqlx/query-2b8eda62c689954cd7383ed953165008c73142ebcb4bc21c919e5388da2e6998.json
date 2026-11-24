@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT value_ciphertext AS cipher, dek_team_id AS dek, user_id AS owner_user,\n                team_id AS owner_team, version\n           FROM memories WHERE org_id = $1 AND key = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cipher",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 1,
+        "name": "dek",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "owner_user",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "owner_team",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "2b8eda62c689954cd7383ed953165008c73142ebcb4bc21c919e5388da2e6998"
+}
