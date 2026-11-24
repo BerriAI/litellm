@@ -540,6 +540,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`concurrent_event_inserts_get_dense_monotonic_sequences_without_409`（64 并发）、`event_kinds_drive_status_as_mapped_and_completed_is_patch_only`、`event_insert_and_status_update_are_one_transaction`（故障注入在状态更新前，事件也不留）、`write_without_workflows_write_scope_is_403`、`reads_are_scoped_to_principal_then_team_admin_then_platform_viewer`、`foreign_run_is_404`、`key_rotation_keeps_run_access`、`limit_defaults_and_caps_are_enforced`、`oversized_event_body_is_rejected_by_the_inbound_limit`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试。**
 - [ ] **Step 5: 提交** `feat(workflows): run state store with dense event sequences`。
+- 实现期裁定（回写设计 §8.23.14）：序号从 1 起，事件序号取 `next_seq`，消息序号同锁下 `MAX+1`；写 = `workflows:write` scope 且主体为 platform_admin、org_admin 或 ServiceAccount；读限调用者组织内（所有者、TeamAdmin 的 team、org_admin、platform_viewer）；字段上限 256 字符、1 MiB，请求体上限 2 MiB；只审计 run 的创建与修改；新增 `domain::platform::workflow`（`RunStatus`、`event_status`）承载纯规则，路由文件为 `crates/api-http/src/workflows.rs`。
 
 ---
 

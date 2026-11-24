@@ -5716,6 +5716,13 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - 读：本人或本 ServiceAccount 的 run；team_admin 可读本 team 的全部 run；platform_viewer 可读全部 run。
   - 归属记录为 principal，不再是 key hash，因此 key 轮换后仍可访问。
 - 状态映射、limit、分页语义逐条对等。
+- **实现期裁定（P9 Task 19）**：
+  - 序号从 1 起（旧系统从 0 起，DDL 要求 `sequence_number >= 1`）。事件序号取 `next_seq`，在 run 行 `SELECT ... FOR UPDATE` 下分配；事件插入先于状态更新，二者同一事务。消息序号在同一把行锁下取 `MAX(sequence_number)+1`，所以事件与消息各自稠密。
+  - 写判据为 key 带 `workflows:write` scope，且主体是 platform_admin、org_admin 或 ServiceAccount，两者缺一拒绝（403）。对既有 run 的写还要求该 run 对调用者可见，否则 404。读不需要 scope。
+  - 读范围在调用者所在组织内：run 的所有者主体（`user:`、`service_account:`、`key:` 文本）、其 TeamAdmin 的 team、org_admin 与 platform_viewer 看本组织全部。任何调用都限定在调用者的组织，跨组织一律 404。org_admin 的读范围是为了让它能读到自己有权写的 run，设计原文未列。
+  - 限制：workflow_type、event_type、step_name、role 至多 256 字符且非空；input、output、metadata、event data 序列化后至多 1 MiB，message content 至多 1 MiB；入站请求体上限 2 MiB。设计未给数字，均为自选默认。input、output、metadata、data 必须是 JSON 对象，与旧 Mapping 类型一致。
+  - 只审计 run 的创建与修改。旧系统对 workflow 写入没有任何审计，§8.23.14 也未要求；事件与消息是编排器高频写入的运行日志，事件本身就是按序号保存的审计性记录（含 step.failed 等改变状态的事件，状态变化可由事件序列还原），逐条再写 audit_log 只会放大写入，所以明确不审计。`session_id` 由服务端生成（`wfs_` 加 ULID）。status 过滤接受逗号分隔的多个状态，未知状态不报错，只是匹配不到。
+  - 路由复用推理鉴权，因此 workflows key 需同时带 `inference` 与 `workflows:write`。
 
 ---
 
