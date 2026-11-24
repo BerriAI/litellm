@@ -24,7 +24,7 @@ use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::{Direction, TextRef};
-use litellm_domain::guardrails::verdict::{Detection, DetectionLabel, Verdict};
+use litellm_domain::guardrails::verdict::Verdict;
 use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_infra_guardrails_core::vendor_http::endpoint;
@@ -37,9 +37,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::common::{
-    bearer_header, blocked, checked_base, exactly_one, json_answer, max_calls, pieces, secret,
-    send_json, within_bound,
+use litellm_infra_guardrails_core::native::{
+    bearer_header, blocked, checked_base, exactly_one, flagged, json_answer, max_calls, pieces,
+    secret, send_json, within_bound,
 };
 
 const CATEGORY: &str = "microsoft_purview";
@@ -304,14 +304,6 @@ fn user_path(s: &Settings, operation: &str) -> String {
     )
 }
 
-fn flagged() -> Verdict {
-    Verdict::Flag(Detection {
-        categories: DetectionLabel::new(CATEGORY).into_iter().collect(),
-        score: None,
-        entities: Vec::new(),
-    })
-}
-
 impl GuardrailDriver for MicrosoftPurviewDriver {
     fn name(&self) -> &'static str {
         "microsoft_purview"
@@ -364,7 +356,7 @@ impl GuardrailDriver for MicrosoftPurviewDriver {
             Ok(match (seen.block, seen.warn) {
                 (true, _) if enforced => blocked(self.name(), CATEGORY),
                 (false, false) => Verdict::Allow,
-                _ => flagged(),
+                _ => flagged(CATEGORY),
             })
         })
     }

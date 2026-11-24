@@ -1,11 +1,12 @@
 #![deny(warnings)]
 #![forbid(unsafe_code)]
-//! Shared plumbing of guardrail drivers: the driver registry, the vendor HTTP helper and the
-//! JSON verdict envelope (design §8.20.4, §8.20.9). Vendor families depend on this crate and
-//! never on each other.
+//! Shared plumbing of guardrail drivers: the driver registry, the vendor HTTP helper, the JSON
+//! verdict envelope and what native drivers share (design §8.20.4, §8.20.9). Vendor families
+//! depend on this crate and never on each other.
 
 pub mod config;
 pub mod envelope;
+pub mod native;
 pub mod vendor_http;
 
 use std::collections::HashMap;

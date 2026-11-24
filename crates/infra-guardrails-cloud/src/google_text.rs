@@ -32,10 +32,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::common::{
+use crate::google::{authorization, check_account, check_credential};
+use litellm_infra_guardrails_core::native::{
     blocked, checked_base, json_answer, max_calls, pieces, send_json, within_bound,
 };
-use crate::google::{authorization, check_account, check_credential};
 
 const CATEGORY: &str = "google_text_moderation";
 const DEFAULT_THRESHOLD: f64 = 0.8;

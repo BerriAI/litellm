@@ -360,3 +360,71 @@ default_api_base = "https://graph.microsoft.com"
 secrets = ["client_secret", "bearer_token"]
 request_overridable = []
 data_categories = ["content"]
+
+[[driver]]
+id = "aporia"
+owner = "p8"
+aliases = []
+legacy_names = ["aporia_prompt_injection"]
+crate = "infra-guardrails-saas"
+driver = "aporia::AporiaDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "modify"]
+cost_units = []
+config_schema = "AporiaConfig"
+default_api_base = "https://gr-prd.aporia.com"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "dynamoai"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "dynamoai::DynamoAiDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "DynamoAiConfig"
+default_api_base = "https://api.dynamo.ai"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "lakera_v2"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "lakera_v2::LakeraV2Driver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "LakeraV2Config"
+default_api_base = "https://api.lakera.ai"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "grayswan"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "grayswan::GraySwanDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "GraySwanConfig"
+default_api_base = "https://api.grayswan.ai"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]

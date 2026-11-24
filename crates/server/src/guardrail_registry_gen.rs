@@ -93,5 +93,21 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["microsoft_purview"],
         Arc::new(litellm_infra_guardrails_cloud::purview::MicrosoftPurviewDriver::new()),
     )?;
+    let registry = registry.register(
+        &["aporia", "aporia_prompt_injection"],
+        Arc::new(litellm_infra_guardrails_saas::aporia::AporiaDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["dynamoai"],
+        Arc::new(litellm_infra_guardrails_saas::dynamoai::DynamoAiDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["lakera_v2"],
+        Arc::new(litellm_infra_guardrails_saas::lakera_v2::LakeraV2Driver::new()),
+    )?;
+    let registry = registry.register(
+        &["grayswan"],
+        Arc::new(litellm_infra_guardrails_saas::grayswan::GraySwanDriver::new()),
+    )?;
     Ok(registry)
 }

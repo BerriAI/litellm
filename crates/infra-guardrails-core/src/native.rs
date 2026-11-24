@@ -1,6 +1,8 @@
-//! What the cloud drivers share: how a long text is cut into the calls a vendor accepts and the
-//! verdict that refuses a request.
+//! What the native vendor drivers share: how a long text is cut into the calls a vendor accepts,
+//! the endpoint and credential rules every driver applies and the verdicts they return.
 
+use crate::config::invalid;
+use crate::vendor_http::{MAX_RESPONSE_BYTES, classify_status};
 use bytes::Bytes;
 use http::Method;
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
@@ -11,8 +13,6 @@ use litellm_domain::guardrails::verdict::{
     BlockPresentation, BlockStatus, Blocked, Detection, DetectionLabel, GuardrailEdits, TextEdit,
     Verdict,
 };
-use litellm_infra_guardrails_core::config::invalid;
-use litellm_infra_guardrails_core::vendor_http::{MAX_RESPONSE_BYTES, classify_status};
 use litellm_ports::egress::{Egress, EgressError, EgressResponse};
 use litellm_ports::guardrail::ResolvedGuardrail;
 use litellm_ports::integration::ConfigError;
@@ -20,15 +20,15 @@ use litellm_util::secret::SecretValue;
 use serde_json::Value;
 use url::Url;
 
-const BLOCK_REASON: &str = "the request was blocked by the cloud guardrail";
+const BLOCK_REASON: &str = "the request was blocked by the guardrail";
 
 /// A stretch of one input text, at most `max` characters long.
-pub(crate) struct Piece {
-    pub(crate) text: usize,
-    pub(crate) body: String,
+pub struct Piece {
+    pub text: usize,
+    pub body: String,
 }
 
-pub(crate) fn pieces(texts: &[&TextRef], max: usize) -> Vec<Piece> {
+pub fn pieces(texts: &[&TextRef], max: usize) -> Vec<Piece> {
     let mut out = Vec::new();
     for (index, text) in texts.iter().enumerate() {
         let mut rest = text.text.as_str();
@@ -48,7 +48,7 @@ pub(crate) fn pieces(texts: &[&TextRef], max: usize) -> Vec<Piece> {
     out
 }
 
-pub(crate) fn blocked(guardrail: &str, category: &str) -> Verdict {
+pub fn blocked(guardrail: &str, category: &str) -> Verdict {
     let report = Detection {
         categories: DetectionLabel::new(category).into_iter().collect(),
         score: None,
@@ -71,7 +71,7 @@ pub(crate) fn blocked(guardrail: &str, category: &str) -> Verdict {
 const DEFAULT_MAX_CALLS: usize = 32;
 const MAX_CALLS_RANGE: std::ops::RangeInclusive<usize> = 1..=1000;
 
-pub(crate) fn max_calls(configured: Option<usize>) -> Result<usize, ConfigError> {
+pub fn max_calls(configured: Option<usize>) -> Result<usize, ConfigError> {
     let max = configured.unwrap_or(DEFAULT_MAX_CALLS);
     if MAX_CALLS_RANGE.contains(&max) {
         Ok(max)
@@ -81,7 +81,7 @@ pub(crate) fn max_calls(configured: Option<usize>) -> Result<usize, ConfigError>
 }
 
 /// The calls a request needs against what it may make: more is a failure before the first call.
-pub(crate) fn within_bound(needed: usize, max: usize) -> Result<(), DriverFailure> {
+pub fn within_bound(needed: usize, max: usize) -> Result<(), DriverFailure> {
     if needed > max {
         return Err(DriverFailure::Error);
     }
@@ -92,7 +92,7 @@ pub(crate) fn within_bound(needed: usize, max: usize) -> Result<(), DriverFailur
 /// instance says so, for a vendor behind a trusted internal hop), name a host, and carry no
 /// userinfo, query or fragment, so a credential never rides along to an address the
 /// configuration did not plainly state.
-pub(crate) fn checked_base(raw: &str, allow_insecure_http: bool) -> Result<Url, ConfigError> {
+pub fn checked_base(raw: &str, allow_insecure_http: bool) -> Result<Url, ConfigError> {
     let url = Url::parse(raw).map_err(|_| invalid("api_base"))?;
     let scheme_ok = match url.scheme() {
         "https" => true,
@@ -111,16 +111,12 @@ pub(crate) fn checked_base(raw: &str, allow_insecure_http: bool) -> Result<Url, 
     }
 }
 
-pub(crate) fn secret<'a>(cfg: &'a ResolvedGuardrail, name: &str) -> Option<&'a SecretValue> {
+pub fn secret<'a>(cfg: &'a ResolvedGuardrail, name: &str) -> Option<&'a SecretValue> {
     cfg.secrets.get(name).filter(|s| !s.expose().is_empty())
 }
 
 /// Exactly one of the two secrets must be set, so which credential goes out is never a guess.
-pub(crate) fn exactly_one(
-    cfg: &ResolvedGuardrail,
-    first: &str,
-    second: &str,
-) -> Result<(), ConfigError> {
+pub fn exactly_one(cfg: &ResolvedGuardrail, first: &str, second: &str) -> Result<(), ConfigError> {
     match (secret(cfg, first), secret(cfg, second)) {
         (Some(_), None) | (None, Some(_)) => Ok(()),
         (None, None) => Err(invalid(&format!("secrets.{first}"))),
@@ -128,7 +124,7 @@ pub(crate) fn exactly_one(
     }
 }
 
-pub(crate) fn bearer_header(token: &SecretValue) -> Result<HeaderValue, DriverFailure> {
+pub fn bearer_header(token: &SecretValue) -> Result<HeaderValue, DriverFailure> {
     let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
         .map_err(|_| DriverFailure::Error)?;
     value.set_sensitive(true);
@@ -137,7 +133,7 @@ pub(crate) fn bearer_header(token: &SecretValue) -> Result<HeaderValue, DriverFa
 
 /// POSTs `body` as JSON with `headers` and returns the response as it came, so a driver
 /// that reads the status itself can. A transport failure is classified, nothing else is.
-pub(crate) async fn send_json(
+pub async fn send_json(
     egress: &dyn Egress,
     url: &Url,
     headers: Vec<(HeaderName, HeaderValue)>,
@@ -161,7 +157,7 @@ pub(crate) async fn send_json(
 
 /// The JSON of a successful answer. A non-2xx status, an oversized body and a body that is not
 /// JSON are failures.
-pub(crate) fn json_answer(response: &EgressResponse) -> Result<Value, DriverFailure> {
+pub fn json_answer(response: &EgressResponse) -> Result<Value, DriverFailure> {
     if let Some(failure) = classify_status(response.status) {
         return Err(failure);
     }
@@ -174,7 +170,7 @@ pub(crate) fn json_answer(response: &EgressResponse) -> Result<Value, DriverFail
 /// The verdict of a check whose vendor returned rewritten text for some pieces (`replaced`, one
 /// slot per piece). Only `pre_call` and `post_call` can change what is sent on, so any other
 /// mode reports the rewrite as a flag.
-pub(crate) fn rewritten(
+pub fn rewritten(
     mode: Mode,
     category: &str,
     texts: &[&TextRef],
@@ -211,5 +207,13 @@ pub(crate) fn rewritten(
     Verdict::Modify(GuardrailEdits {
         texts: edits,
         ..GuardrailEdits::default()
+    })
+}
+
+pub fn flagged(category: &str) -> Verdict {
+    Verdict::Flag(Detection {
+        categories: DetectionLabel::new(category).into_iter().collect(),
+        score: None,
+        entities: Vec::new(),
     })
 }
