@@ -165,5 +165,22 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["headroom"],
         Arc::new(litellm_infra_guardrails_saas::headroom::HeadroomDriver::new()),
     )?;
+    let registry = registry.register(
+        &["llm_as_a_judge"],
+        Arc::new(litellm_infra_guardrails_local::llm_judge::LlmAsAJudgeDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["llama_guard", "llamaguard_moderations"],
+        Arc::new(litellm_infra_guardrails_local::llama_guard::LlamaGuardDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["openai_moderation"],
+        Arc::new(litellm_infra_guardrails_saas::openai_moderation::OpenAiModerationDriver::new()),
+    )?;
+    let registry = registry.register(&["openai_moderations"], Arc::new(litellm_infra_guardrails_saas::openai_moderation::OpenAiModerationsEnterpriseDriver::new()))?;
+    let registry = registry.register(
+        &["conduct"],
+        Arc::new(litellm_infra_guardrails_saas::conduct::ConductDriver::new()),
+    )?;
     Ok(registry)
 }

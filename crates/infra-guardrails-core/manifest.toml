@@ -661,3 +661,89 @@ config_schema = "HeadroomConfig"
 secrets = ["bearer_token"]
 request_overridable = []
 data_categories = ["content"]
+
+[[driver]]
+id = "llm_as_a_judge"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-local"
+driver = "llm_judge::LlmAsAJudgeDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "LlmAsAJudgeConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "llama_guard"
+owner = "p8"
+aliases = []
+legacy_names = ["llamaguard_moderations"]
+crate = "infra-guardrails-local"
+driver = "llama_guard::LlamaGuardDriver"
+supported_modes = ["during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "LlamaGuardConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+license_feature = "ent_guardrail.llama_guard"
+
+[[driver]]
+id = "openai_moderation"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "openai_moderation::OpenAiModerationDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "OpenAiModerationConfig"
+default_api_base = "https://api.openai.com/v1"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "openai_moderations"
+owner = "p8"
+preset_of = "openai_moderation"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "openai_moderation::OpenAiModerationsEnterpriseDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "OpenAiModerationConfig"
+default_api_base = "https://api.openai.com/v1"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+license_feature = "ent_guardrail.openai_moderation"
+
+[[driver]]
+id = "conduct"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "conduct::ConductDriver"
+supported_modes = ["pre_call", "pre_mcp_call"]
+inspects = ["texts", "structured_messages", "mcp_args"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "ConductConfig"
+default_api_base = "https://gateway.conductai.ai"
+secrets = ["agent_token"]
+request_overridable = []
+data_categories = ["content"]
