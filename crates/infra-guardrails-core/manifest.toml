@@ -611,3 +611,53 @@ secrets = ["bearer_token"]
 request_overridable = []
 data_categories = ["content"]
 license_feature = "ent_guardrail.llm_guard"
+
+[[driver]]
+id = "compresr"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "compresr::CompresrDriver"
+supported_modes = ["pre_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["modify"]
+cost_units = []
+config_schema = "CompresrConfig"
+default_api_base = "https://api.compresr.ai"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "typesafe"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "typesafe::TypesafeDriver"
+supported_modes = ["pre_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["modify"]
+cost_units = []
+config_schema = "TypesafeConfig"
+default_api_base = "https://api.typesafe.ai"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "headroom"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "headroom::HeadroomDriver"
+supported_modes = ["pre_call"]
+inspects = ["texts"]
+capabilities = ["modify"]
+cost_units = []
+config_schema = "HeadroomConfig"
+secrets = ["bearer_token"]
+request_overridable = []
+data_categories = ["content"]

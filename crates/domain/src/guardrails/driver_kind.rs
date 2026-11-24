@@ -43,10 +43,13 @@ pub enum DriverKind {
     GuardrailsAi,
     IbmGuardrails,
     LlmGuard,
+    Compresr,
+    Typesafe,
+    Headroom,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 37] = [
+    pub const ALL: [DriverKind; 40] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -84,6 +87,9 @@ impl DriverKind {
         DriverKind::GuardrailsAi,
         DriverKind::IbmGuardrails,
         DriverKind::LlmGuard,
+        DriverKind::Compresr,
+        DriverKind::Typesafe,
+        DriverKind::Headroom,
     ];
 
     pub fn name(self) -> &'static str {
@@ -125,6 +131,9 @@ impl DriverKind {
             DriverKind::GuardrailsAi => "guardrails_ai",
             DriverKind::IbmGuardrails => "ibm_guardrails",
             DriverKind::LlmGuard => "llm_guard",
+            DriverKind::Compresr => "compresr",
+            DriverKind::Typesafe => "typesafe",
+            DriverKind::Headroom => "headroom",
         }
     }
 
@@ -171,6 +180,9 @@ impl DriverKind {
             "ibm_guardrails" => Some(DriverKind::IbmGuardrails),
             "llm_guard" => Some(DriverKind::LlmGuard),
             "llmguard_moderations" => Some(DriverKind::LlmGuard),
+            "compresr" => Some(DriverKind::Compresr),
+            "typesafe" => Some(DriverKind::Typesafe),
+            "headroom" => Some(DriverKind::Headroom),
             _ => None,
         }
     }
@@ -214,6 +226,9 @@ impl DriverKind {
             DriverKind::GuardrailsAi => &[DataCategory::Content],
             DriverKind::IbmGuardrails => &[DataCategory::Content],
             DriverKind::LlmGuard => &[DataCategory::Content],
+            DriverKind::Compresr => &[DataCategory::Content],
+            DriverKind::Typesafe => &[DataCategory::Content],
+            DriverKind::Headroom => &[DataCategory::Content],
         }
     }
 
@@ -256,6 +271,9 @@ impl DriverKind {
             DriverKind::GuardrailsAi => &[],
             DriverKind::IbmGuardrails => &[],
             DriverKind::LlmGuard => &[],
+            DriverKind::Compresr => &[],
+            DriverKind::Typesafe => &[],
+            DriverKind::Headroom => &[],
         }
     }
 
@@ -298,6 +316,9 @@ impl DriverKind {
             DriverKind::GuardrailsAi => None,
             DriverKind::IbmGuardrails => None,
             DriverKind::LlmGuard => Some(FeatureId::EntGuardrailLlmGuard),
+            DriverKind::Compresr => None,
+            DriverKind::Typesafe => None,
+            DriverKind::Headroom => None,
         }
     }
 
@@ -344,6 +365,9 @@ impl DriverKind {
             DriverKind::GuardrailsAi => None,
             DriverKind::IbmGuardrails => None,
             DriverKind::LlmGuard => None,
+            DriverKind::Compresr => Some("https://api.compresr.ai"),
+            DriverKind::Typesafe => Some("https://api.typesafe.ai"),
+            DriverKind::Headroom => None,
         }
     }
 }
