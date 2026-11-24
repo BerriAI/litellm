@@ -6590,7 +6590,7 @@ def _chat_params_at_api_base(
 
 
 def _chat_provider_config(model: str, custom_llm_provider: str | None, base_model: str | None) -> BaseConfig | None:
-    if custom_llm_provider is None or custom_llm_provider not in [provider.value for provider in LlmProviders]:
+    if custom_llm_provider is None or custom_llm_provider not in LlmProvidersSet:
         return None
     return ProviderConfigManager.get_provider_chat_config(
         model=model,
