@@ -11,9 +11,10 @@ use litellm_domain::decisions::extraction::{
     self, DropPolicy, ExtractionRequest as ExtractionInput,
 };
 use litellm_domain::decisions::ir::{IrAnswer, IrRequest};
-use litellm_domain::decisions::systemone;
+use litellm_domain::decisions::{openai, systemone};
 use litellm_domain::passthrough::usage::Handler;
 use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::router::policy::DeploymentParams;
 use litellm_infra_providers_compat::adapter::CompatAdapter;
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_ports::decisions::{
@@ -353,4 +354,118 @@ fn laya_bespoke_eu_jev_passthrough_and_adapter_share_one_credential_source() {
         );
         assert_eq!(provider(id).spec().spec().id, id);
     }
+}
+
+fn messages_request(images: &[&str]) -> IrRequest {
+    let mut content = vec![json!({ "type": "input_text", "text": "look at this" })];
+    content.extend(
+        images
+            .iter()
+            .map(|url| json!({ "type": "input_image", "image_url": url })),
+    );
+    openai::to_ir(
+        &openai::parse(&json!({
+            "input": [{ "role": "user", "type": "message", "content": content }],
+            "questions": [{ "type": "predicate", "name": "urgent", "instructions": "Urgent?" }],
+        }))
+        .unwrap(),
+    )
+}
+
+fn typesafe_params(pairs: &[(&str, &str)]) -> DeploymentParams {
+    DeploymentParams {
+        provider: pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect(),
+        ..DeploymentParams::default()
+    }
+}
+
+#[tokio::test]
+async fn typesafe_takes_images_only_when_the_deployment_opts_in_and_never_by_a_caller_header() {
+    let closed = Target::owned(
+        "typesafe",
+        "http://127.0.0.1:1",
+        "m",
+        None,
+        typesafe_params(&[("box_questions", "true")]),
+    );
+    let adapter = provider("typesafe");
+    let caps = adapter.caps(&closed.view());
+    assert!(caps.images.is_none() && !caps.assets);
+    assert!(
+        !caps.box_questions,
+        "box questions need the images opt-in too"
+    );
+    let open = Target::owned(
+        "typesafe",
+        "http://127.0.0.1:1",
+        "m",
+        None,
+        typesafe_params(&[("danger_zone_images", "true"), ("box_questions", "true")]),
+    );
+    let caps = adapter.caps(&open.view());
+    let images = caps.images.unwrap();
+    assert!(caps.assets && caps.box_questions);
+    assert_eq!(
+        images.media_types.unwrap().into_iter().collect::<Vec<_>>(),
+        ["image/jpeg", "image/jpg", "image/png"]
+    );
+    let off = Target::owned(
+        "typesafe",
+        "http://127.0.0.1:1",
+        "m",
+        None,
+        typesafe_params(&[("danger_zone_images", "yes")]),
+    );
+    assert!(
+        adapter.caps(&off.view()).images.is_none(),
+        "only true opens it"
+    );
+    let open_without_box = Target::owned(
+        "typesafe",
+        "http://127.0.0.1:1",
+        "m",
+        None,
+        typesafe_params(&[("danger_zone_images", "true")]),
+    );
+    assert!(!adapter.caps(&open_without_box.view()).box_questions);
+}
+
+#[tokio::test]
+async fn typesafe_sends_png_and_jpeg_images_as_assets_named_in_the_state() {
+    let rig = Rig::new("typesafe", "m", "").await;
+    rig.server.queue(answered());
+    let png = "data:image/png;base64,iVBO-_AA";
+    let webp = "data:image/webp;base64,UklG";
+    let view = rig.target.view();
+    let span = tracing::Span::none();
+    rig.adapter
+        .decide(call(
+            DecisionsCall {
+                request: messages_request(&[png, webp]),
+            },
+            &view,
+            &rig.credentials(),
+            &span,
+        ))
+        .await
+        .unwrap();
+    let body = rig.server.requests()[0].json();
+    let assets = body["assets"].as_object().unwrap();
+    assert_eq!(assets.len(), 1, "only the png moves into assets");
+    let (reference, asset) = assets.iter().next().unwrap();
+    assert!(reference.starts_with("image-") && reference.len() == "image-".len() + 32);
+    assert_eq!(
+        asset,
+        &json!({ "type": "image", "format": "png", "data_base64": "iVBO+/AA" }),
+        "url-safe base64 is written in the standard alphabet"
+    );
+    assert_eq!(
+        body["state"],
+        format!("look at this\n\n{reference}\n\n{webp}"),
+        "the state names the asset, and an image that is not moved stays as its URL"
+    );
+    assert!(body.get("images").is_none());
 }

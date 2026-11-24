@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use http::Method;
 use litellm_domain::decisions::extraction;
-use litellm_domain::decisions::ir::IrResponse;
+use litellm_domain::decisions::ir::{IrRequest, IrResponse};
 use litellm_domain::money::Quantity;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
@@ -85,6 +85,11 @@ pub trait ServiceImpl: Send + Sync {
     /// The path segments below the service path that name `model`.
     fn model_segments(&self, _model: &str) -> Vec<String> {
         Vec::new()
+    }
+
+    /// The decisions request as the upstream takes it.
+    fn decisions_request(&self, request: IrRequest) -> IrRequest {
+        request
     }
 
     /// The model the request body names for the deployment's `model`.
@@ -929,14 +934,20 @@ impl CompatAdapter {
 }
 
 impl DecisionsProvider for CompatAdapter {
-    fn caps(&self, _: &DeploymentView<'_>) -> DecisionsCaps {
-        let images = self
+    fn caps(&self, d: &DeploymentView<'_>) -> DecisionsCaps {
+        let flag = |name: &str| d.provider_params.get(name).map(String::as_str) == Some("true");
+        let declared = self
             .spec()
             .spec()
             .services
             .get(&SpecService::Decisions)
             .and_then(|service| service.images.as_ref());
+        let images = declared.filter(|spec| spec.requires_param.as_deref().is_none_or(flag));
+        let box_allowed =
+            declared.is_none_or(|spec| spec.requires_param.is_none() || images.is_some());
         DecisionsCaps {
+            assets: images.is_some_and(|spec| spec.assets),
+            box_questions: flag("box_questions") && box_allowed,
             images: images.map(|spec| ImageLimits {
                 max_images: spec.max_images,
                 max_image_bytes: spec.max_image_bytes,
@@ -950,7 +961,10 @@ impl DecisionsProvider for CompatAdapter {
     fn decide<'a>(&'a self, call: Call<'a, DecisionsCall>) -> UnaryResult<'a, IrResponse> {
         Box::pin(async move {
             let env = Env::of(&call);
-            let request = call.request.request;
+            let request = match self.native(SpecService::Decisions)? {
+                Some(native) => native.decisions_request(call.request.request),
+                None => call.request.request,
+            };
             let model = model_of(env.d);
             self.serves_decisions_model(&model)?;
             let wire_model = self.wire_model(SpecService::Decisions, &model)?;

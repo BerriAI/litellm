@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 
 use litellm_domain::decisions::bridge;
 use litellm_domain::decisions::extraction::{self, DropPolicy, ExtractionImage, FieldKind};
-use litellm_domain::decisions::ir::{Input, IrQuestion, IrRequest, Media, systemone_keys, text};
+use litellm_domain::decisions::ir::{
+    Asset, Input, IrQuestion, IrRequest, Media, images_as_assets, systemone_keys, text,
+};
 use litellm_domain::decisions::{DecisionsError, openai, systemone};
 use serde_json::{Value, json};
 
@@ -960,4 +962,71 @@ fn the_extraction_output_bound_grows_with_the_fields_and_most_for_lists_and_fore
     let forecast = bound(json!({ "a": { "type": "forecast" } }));
     assert!(one > 0 && two == one * 2);
     assert!(listed > two && forecast > two);
+}
+
+fn messages_ir(content: Value) -> IrRequest {
+    openai::to_ir(
+        &openai::parse(&json!({
+            "input": [{ "role": "user", "type": "message", "content": content }],
+            "questions": [{ "type": "predicate", "instructions": "Urgent?" }],
+        }))
+        .unwrap(),
+    )
+}
+
+#[test]
+fn images_as_assets_leaves_a_state_input_alone_and_names_equal_images_by_one_reference() {
+    let state = systemone::to_ir(
+        &systemone::parse(
+            &json!({ "state": "s", "questions": { "q": { "type": "noul", "instructions": "x" } } }),
+        )
+        .unwrap(),
+    );
+    assert_eq!(images_as_assets(state.clone()), state);
+    let png = "data:image/png;base64,AAAA";
+    let moved = images_as_assets(messages_ir(json!([
+        { "type": "input_image", "image_url": png },
+        { "type": "input_image", "image_url": png },
+        { "type": "input_text", "text": "t" },
+    ])));
+    assert_eq!(moved.assets.len(), 1, "the same image is one asset");
+    let reference = moved.assets.keys().next().unwrap();
+    assert_eq!(
+        moved.input.state(),
+        json!(format!("{reference}\n\n{reference}\n\nt"))
+    );
+    assert!(moved.input.images().is_empty());
+}
+
+#[test]
+fn images_as_assets_keeps_existing_assets_and_other_media_types_as_text() {
+    let mut request = messages_ir(json!([
+        { "type": "input_image", "image_url": "https://example.com/a.jpg" },
+        { "type": "input_image", "image_url": "data:image/jpeg;base64,/9j_" },
+    ]));
+    request.assets.insert(
+        "mine".to_owned(),
+        Asset {
+            typed: false,
+            format: "png".to_owned(),
+            data_base64: "AAAA".to_owned(),
+        },
+    );
+    let moved = images_as_assets(request);
+    assert!(moved.assets.contains_key("mine"));
+    assert_eq!(moved.assets.len(), 2);
+    let jpeg = moved
+        .assets
+        .values()
+        .find(|asset| asset.format == "jpg")
+        .unwrap();
+    assert_eq!(jpeg.data_base64, "/9j/");
+    assert!(
+        moved
+            .input
+            .state()
+            .as_str()
+            .unwrap()
+            .starts_with("https://example.com/a.jpg\n\n")
+    );
 }
