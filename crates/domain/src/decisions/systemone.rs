@@ -493,6 +493,19 @@ pub struct SystemOneUsage {
     pub extra: Map<String, Value>,
 }
 
+impl From<&SystemOneUsage> for IrUsage {
+    fn from(usage: &SystemOneUsage) -> IrUsage {
+        IrUsage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cached_tokens: usage.cached_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            reasoning_tokens: 0,
+            extra: usage.extra.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemOneResponse {
     pub model: Option<String>,
@@ -746,14 +759,7 @@ pub fn response_to_ir(response: &SystemOneResponse, request: &IrRequest) -> IrRe
             .zip(&request.questions)
             .map(|(key, question)| answer_to_ir(question, response.answers.get(key)))
             .collect(),
-        usage: response.usage.as_ref().map(|usage| IrUsage {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cached_tokens: usage.cached_tokens,
-            cache_write_tokens: usage.cache_write_tokens,
-            reasoning_tokens: 0,
-            extra: usage.extra.clone(),
-        }),
+        usage: response.usage.as_ref().map(IrUsage::from),
         extra: response.extra.clone(),
     }
 }

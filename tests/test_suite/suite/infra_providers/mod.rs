@@ -6,6 +6,7 @@ mod compat;
 mod compat_response;
 mod core;
 mod decisions_a;
+mod decisions_b;
 mod google;
 mod media_gate;
 mod ollama;

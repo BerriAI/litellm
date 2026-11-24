@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use litellm_domain::admission::models::Resolution;
 use litellm_domain::ids::{OrgId, PassthroughEndpointId};
-use litellm_domain::passthrough::provider::{headers, methods, route_of};
+use litellm_domain::passthrough::provider::{exact_path, headers, methods, route_of};
 use litellm_domain::passthrough::route::PassthroughRoute;
 use litellm_domain::passthrough::usage::{Exchange, Handler, parser};
 use litellm_domain::router::policy::Endpoint;
@@ -128,8 +128,15 @@ impl PassthroughService {
         Ok(PassthroughTarget {
             id: PassthroughEndpointId::new(deployment.id.ulid()),
             org: deployment.owner_org,
-            route: PassthroughRoute::configured(prefix, methods(handler), true)
-                .map_err(|_| AppError::Internal("the provider route is not valid"))?,
+            route: match exact_path(handler) {
+                Some(exact) => PassthroughRoute::configured(
+                    &format!("{prefix}{exact}"),
+                    methods(handler),
+                    false,
+                ),
+                None => PassthroughRoute::configured(prefix, methods(handler), true),
+            }
+            .map_err(|_| AppError::Internal("the provider route is not valid"))?,
             base: rebased(base, suffix),
             credential: Some(credential),
             auth: super::EndpointAuth::Required,

@@ -30,7 +30,7 @@ use litellm_domain::usage::normalize::{
 use litellm_domain::usage::{ServiceTier, Usage, UsageSource};
 use litellm_infra_http::{HttpClients, OutboundResponse, UploadBody, UploadSource, UrlPolicy};
 use litellm_ports::clock::{Clock, IdGen};
-use litellm_ports::decisions::DecisionsProvider;
+use litellm_ports::decisions::{DecisionsProvider, ExtractionProvider};
 use litellm_ports::provider::{
     AudioProvider, BatchesProvider, Call, CallResult, Capabilities, ChatProvider,
     CompletionProvider, CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider,
@@ -225,6 +225,8 @@ impl CompatAdapter {
                     .then(|| Arc::clone(&adapter) as Arc<dyn SearchProvider>),
                 decisions: serving(&[Protocol::Decisions])
                     .then(|| Arc::clone(&adapter) as Arc<dyn DecisionsProvider>),
+                extraction: serving(&[Protocol::Extraction])
+                    .then(|| Arc::clone(&adapter) as Arc<dyn ExtractionProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,
@@ -319,9 +321,14 @@ impl CompatAdapter {
             (false, SpecService::AudioSpeech) => ANY_CONTENT,
             (false, _) => JSON,
         };
+        let model = model_of(d);
+        let segments = self
+            .native(service)?
+            .map_or_else(Vec::new, |native| native.model_segments(&model));
+        let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
         let target = ResourceRequest {
             method: Method::POST,
-            path: ResourcePath::Under(&[]),
+            path: ResourcePath::Under(&segments),
             query: &[],
             accept,
             streaming,
@@ -357,6 +364,7 @@ impl CompatAdapter {
             tracing::error!(deployment = %d.row.id, spec = %spec.spec().id, "compat_base_url_override_refused");
             refused(UpstreamErrorClass::Server)
         })?;
+        let base = &server_root(service, base);
         let (below_service, segments) = target.path.resolve(declared.content_path.as_deref())?;
         let mut url = self
             .upstream
@@ -1882,4 +1890,13 @@ pub(crate) struct ResourceRequest<'a> {
     pub(crate) query: &'a [(&'a str, &'a str)],
     pub(crate) accept: &'static str,
     pub(crate) streaming: bool,
+}
+
+fn server_root(service: SpecService, base: &Url) -> Url {
+    let mut root = base.clone();
+    if service == SpecService::Decisions {
+        let path = base.path().trim_end_matches('/');
+        root.set_path(path.strip_suffix("/v1").unwrap_or(path));
+    }
+    root
 }

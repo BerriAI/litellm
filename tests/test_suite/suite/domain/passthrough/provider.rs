@@ -48,14 +48,17 @@ fn prefixes_map_to_exactly_one_handler_and_cover_the_legacy_routes() {
         ("/assemblyai/v2/transcript", Handler::Assembly),
         ("/eu.assemblyai/v2/transcript", Handler::Assembly),
         ("/azure_speech/cognitiveservices/v1", Handler::AzureSpeech),
+        ("/bespoke/v1/systemone", Handler::Bespoke),
         ("/cohere/v2/chat", Handler::Cohere),
         (
             "/comprehendmedical/DetectEntitiesV2",
             Handler::ComprehendMedical,
         ),
         ("/cursor/v0/agents", Handler::Cursor),
+        ("/eu_jev/v1/systemone", Handler::EuJev),
         ("/fal_ai/fal-ai/flux", Handler::FalAi),
         ("/gemini/v1beta/models/m:generateContent", Handler::Gemini),
+        ("/laya/v1/systemone", Handler::Laya),
         ("/openai/v1/models", Handler::Openai),
         ("/tinyfish/v1/run", Handler::Tinyfish),
         ("/transcribe/StartTranscriptionJob", Handler::Transcribe),
@@ -117,7 +120,13 @@ fn provider_routes_are_built_in_wildcards_with_the_handlers_methods() {
         Handler::ALL.into_iter().flat_map(prefixes).count()
     );
     for route in &all {
-        assert!(route.builtin && route.include_subpath, "{}", route.path);
+        assert!(route.builtin, "{}", route.path);
+        assert_eq!(
+            route.include_subpath,
+            !route.path.ends_with("/v1/systemone"),
+            "{}",
+            route.path
+        );
     }
     let tinyfish = all.iter().find(|r| r.path == "/tinyfish").unwrap();
     assert_eq!(
@@ -322,6 +331,45 @@ fn an_unreadable_or_empty_model_is_no_model() {
             named(HttpMethod::Post, path, body, &none).map(|(_, model)| model),
             Some(None),
             "{path}"
+        );
+    }
+}
+
+#[test]
+fn three_systemone_passthrough_routes_are_registered_and_use_the_passthrough_header_policy() {
+    let sent = [
+        ("authorization", "Bearer client"),
+        ("x-api-key", "client"),
+        ("anthropic-version", "2023-06-01"),
+        ("openai-beta", "assistants=v2"),
+    ];
+    let table = routes().unwrap();
+    for (prefix, handler) in [
+        ("/bespoke", Handler::Bespoke),
+        ("/eu_jev", Handler::EuJev),
+        ("/laya", Handler::Laya),
+    ] {
+        let path = format!("{prefix}/v1/systemone");
+        let route = table.iter().find(|route| route.path == path).unwrap();
+        assert!(route.builtin && !route.include_subpath, "{path}");
+        assert!(route.matches(HttpMethod::Post, &path));
+        for method in [HttpMethod::Get, HttpMethod::Put, HttpMethod::Delete] {
+            assert!(!route.matches(method, &path), "{path} {method:?}");
+        }
+        assert_eq!(route_of(&path), Some((handler, prefix)));
+        for other in [
+            format!("{path}/extra"),
+            format!("{prefix}/v1/decisions"),
+            format!("{prefix}/v1/models"),
+            format!("{prefix}/"),
+        ] {
+            assert_eq!(route_of(&other), None, "{other}");
+        }
+        assert_eq!(methods(handler), [HttpMethod::Post]);
+        assert_eq!(
+            forwarded(handler, &sent),
+            Vec::<String>::new(),
+            "{path}: only the headers the provider's own protocol declares cross, and these declare none"
         );
     }
 }

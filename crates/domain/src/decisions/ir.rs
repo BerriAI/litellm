@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 
 use super::{DecisionsError, invalid};
+use crate::usage::{Usage, UsageSource};
 
 pub type Json = Value;
 
@@ -589,5 +590,34 @@ impl IrRequest {
                 .saturating_add(OUTPUT_TOKENS_PER_QUESTION)
                 .saturating_add(options.saturating_mul(OUTPUT_TOKENS_PER_OPTION))
         })
+    }
+}
+
+fn count(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+/// The usage a response reports. Tokens read from the cache are not part of the uncached input,
+/// reasoning tokens are not part of the plain output; a response with no usage reports nothing
+/// and is settled on the endpoint's own estimate.
+pub fn usage_of(reported: Option<&IrUsage>) -> Usage {
+    let Some(reported) = reported else {
+        return Usage {
+            requests: 1,
+            usage_source: UsageSource::Estimated,
+            ..Usage::default()
+        };
+    };
+    let cached = count(reported.cached_tokens);
+    let reasoning = count(reported.reasoning_tokens);
+    Usage {
+        requests: 1,
+        input_uncached: count(reported.input_tokens).saturating_sub(cached),
+        cache_read: cached,
+        cache_write_5m: count(reported.cache_write_tokens),
+        output_text: count(reported.output_tokens).saturating_sub(reasoning),
+        output_reasoning: reasoning,
+        usage_source: UsageSource::Upstream,
+        ..Usage::default()
     }
 }

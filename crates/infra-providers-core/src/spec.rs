@@ -154,6 +154,8 @@ pub struct EndpointPaths {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decisions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count_tokens: Option<String>,
@@ -192,6 +194,7 @@ impl EndpointPaths {
             ("batches", &self.batches),
             ("search", &self.search),
             ("decisions", &self.decisions),
+            ("extraction", &self.extraction),
             ("models", &self.models),
             ("count_tokens", &self.count_tokens),
         ]
@@ -217,10 +220,11 @@ pub enum SpecService {
     Batches,
     Search,
     Decisions,
+    Extraction,
 }
 
 impl SpecService {
-    pub const ALL: [SpecService; 13] = [
+    pub const ALL: [SpecService; 14] = [
         SpecService::ImagesGenerate,
         SpecService::ImagesEdit,
         SpecService::ImagesVariation,
@@ -234,6 +238,7 @@ impl SpecService {
         SpecService::Batches,
         SpecService::Search,
         SpecService::Decisions,
+        SpecService::Extraction,
     ];
 
     pub fn name(self) -> &'static str {
@@ -251,6 +256,7 @@ impl SpecService {
             SpecService::Batches => "batches",
             SpecService::Search => "search",
             SpecService::Decisions => "decisions",
+            SpecService::Extraction => "extraction",
         }
     }
 
@@ -268,6 +274,7 @@ impl SpecService {
             SpecService::Batches => EndpointFamily::Batches,
             SpecService::Search => EndpointFamily::Search,
             SpecService::Decisions => EndpointFamily::Decisions,
+            SpecService::Extraction => EndpointFamily::Extraction,
         }
     }
 
@@ -282,6 +289,7 @@ impl SpecService {
             SpecService::Moderations => Protocol::Moderations,
             SpecService::Ocr => Protocol::Ocr,
             SpecService::Decisions => Protocol::Decisions,
+            SpecService::Extraction => Protocol::Extraction,
             SpecService::Files
             | SpecService::VideoCreate
             | SpecService::Batches
@@ -313,7 +321,9 @@ impl SpecService {
                 ServiceUnits::Queries,
                 ServiceUnits::Tokens,
             ],
-            SpecService::Moderations | SpecService::Decisions => &[ServiceUnits::Tokens],
+            SpecService::Moderations | SpecService::Decisions | SpecService::Extraction => {
+                &[ServiceUnits::Tokens]
+            }
             SpecService::Ocr => &[ServiceUnits::Pages, ServiceUnits::Credits],
             SpecService::Files | SpecService::Batches => &[ServiceUnits::Count],
             SpecService::VideoCreate => &[ServiceUnits::Seconds],
@@ -348,6 +358,7 @@ impl SpecService {
             SpecService::Batches => &paths.batches,
             SpecService::Search => &paths.search,
             SpecService::Decisions => &paths.decisions,
+            SpecService::Extraction => &paths.extraction,
         };
         declared.as_deref()
     }
@@ -391,6 +402,24 @@ pub struct ServiceSpec {
     pub status_map: BTreeMap<String, JobEnd>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_path: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub models: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<ImageSpec>,
+}
+
+/// What a decisions service takes of the images of a request; a service without it takes none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_images: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_image_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub media_types: BTreeSet<String>,
 }
 
 /// How a status literal of an upstream job ends it; a literal the map does not name keeps the job
