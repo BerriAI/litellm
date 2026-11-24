@@ -428,3 +428,54 @@ default_api_base = "https://api.grayswan.ai"
 secrets = ["api_key"]
 request_overridable = []
 data_categories = ["content"]
+
+[[driver]]
+id = "promptguard"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "promptguard::PromptGuardDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "PromptGuardConfig"
+default_api_base = "https://api.promptguard.co"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "qualifire"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "qualifire::QualifireDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "QualifireConfig"
+default_api_base = "https://api.qualifire.ai/api"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "enkryptai"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "enkryptai::EnkryptAiDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block"]
+cost_units = []
+config_schema = "EnkryptAiConfig"
+default_api_base = "https://api.enkryptai.com"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]

@@ -9,4 +9,5 @@ mod generic_api;
 mod local_a;
 mod local_b;
 mod saas_s1;
+mod saas_s2;
 mod vendor_http;

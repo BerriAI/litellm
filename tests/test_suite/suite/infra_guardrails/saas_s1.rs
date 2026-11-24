@@ -44,21 +44,21 @@ impl ModelCaller for NoModels {
     }
 }
 
-fn message(role: Role, text: &str) -> Message {
+pub(super) fn message(role: Role, text: &str) -> Message {
     Message {
         role,
         text: text.to_owned(),
     }
 }
 
-fn with_extra(mut config: Value, extra: &Value) -> Value {
+pub(super) fn with_extra(mut config: Value, extra: &Value) -> Value {
     for (key, value) in extra.as_object().unwrap() {
         config[key] = value.clone();
     }
     config
 }
 
-fn base(vendor: &FakeGuardrailVendor, extra: &Value) -> Value {
+pub(super) fn base(vendor: &FakeGuardrailVendor, extra: &Value) -> Value {
     with_extra(
         json!({
             "api_base": vendor.base().unwrap().to_string(),
@@ -68,7 +68,7 @@ fn base(vendor: &FakeGuardrailVendor, extra: &Value) -> Value {
     )
 }
 
-fn instance(config: Value, secret: Option<(&str, &str)>) -> ResolvedGuardrail {
+pub(super) fn instance(config: Value, secret: Option<(&str, &str)>) -> ResolvedGuardrail {
     ResolvedGuardrail {
         id: GuardrailId::new(Ulid::from_parts(1, 1)),
         driver: "test".to_owned(),
@@ -80,11 +80,11 @@ fn instance(config: Value, secret: Option<(&str, &str)>) -> ResolvedGuardrail {
     }
 }
 
-fn keyed(config: Value) -> ResolvedGuardrail {
+pub(super) fn keyed(config: Value) -> ResolvedGuardrail {
     instance(config, Some(("api_key", KEY)))
 }
 
-async fn run_with(
+pub(super) async fn run_with(
     driver: &dyn GuardrailDriver,
     vendor: &FakeGuardrailVendor,
     cfg: &ResolvedGuardrail,
@@ -126,7 +126,7 @@ async fn run_with(
     driver.check(&cx).await
 }
 
-async fn run(
+pub(super) async fn run(
     driver: &dyn GuardrailDriver,
     vendor: &FakeGuardrailVendor,
     cfg: &ResolvedGuardrail,
@@ -145,14 +145,14 @@ async fn run(
 }
 
 /// The path a request to `rest` has on the fake vendor, whose base carries a path of its own.
-fn at(vendor: &FakeGuardrailVendor, rest: &str) -> String {
+pub(super) fn at(vendor: &FakeGuardrailVendor, rest: &str) -> String {
     format!(
         "{}/{rest}",
         vendor.base().unwrap().path().trim_end_matches('/')
     )
 }
 
-fn body(request: &Received) -> Value {
+pub(super) fn body(request: &Received) -> Value {
     serde_json::from_slice(&request.body).unwrap()
 }
 

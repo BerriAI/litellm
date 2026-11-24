@@ -109,5 +109,17 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["grayswan"],
         Arc::new(litellm_infra_guardrails_saas::grayswan::GraySwanDriver::new()),
     )?;
+    let registry = registry.register(
+        &["promptguard"],
+        Arc::new(litellm_infra_guardrails_saas::promptguard::PromptGuardDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["qualifire"],
+        Arc::new(litellm_infra_guardrails_saas::qualifire::QualifireDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["enkryptai"],
+        Arc::new(litellm_infra_guardrails_saas::enkryptai::EnkryptAiDriver::new()),
+    )?;
     Ok(registry)
 }

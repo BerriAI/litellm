@@ -1297,6 +1297,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::saas_s2`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): zscaler, javelin, enkrypt, promptguard, xecguard, prompt security, qualifire and ovalix drivers`。
 
+- **E-T53-1（实现期裁定，已回写设计 §8.20.5 末尾）**：只实现 `promptguard`、`qualifire`、`enkryptai`（有可用公开文档）。`zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix` 不实现，进入下方推迟表，对应的 `prompt_security_file_and_image_inputs_are_sent_only_with_the_images_category`、`xecguard_grounding_documents_are_inspected_positions_only`、`javelin_checks_only_the_last_user_message`、`ovalix_checkpoint_ids_are_required_config` 随之不做；`qualifire_monitor_mode_never_blocks` 已做，tool 选择检查不做（见设计）。enkryptai 用 `guardrail/detect`（`X-Enkrypt-Mode`），不用已 deprecated 的 `policy/detect`。测试文件用 `saas_s2.rs`。
+
 ### Task 54: HTTP 厂商批 S3（onyx、akto、vigil_guard、repelloai、singulr、straiker、alice、airia）
 
 **Files:**
@@ -1892,7 +1894,7 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 
 ## 推迟项与研究更正（用户裁定 2026-11-16「按照推荐处理」，依据 research/p8 的 2026-11-15 调研）
 
-**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`、Task 52 的 `lakera`、`lasso`、`pillar`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。
+**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`、Task 52 的 `lakera`、`lasso`、`pillar`，Task 53 的 `zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。
 
 | 驱动 | 推迟原因 | 来源 | 调研日期 |
 |---|---|---|---|
@@ -1900,6 +1902,11 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 | `pangea` | 与 CrowdStrike AIDR 同一服务（同在 2026-11-30 终止支持）；参考实现的 `/v1beta/guard` 不在文档页，文档是 `POST /v1/guard` 与 `/v1/text/guard` | https://pangea.cloud/docs/api/ai-guard | 2026-11-15 |
 | `alice` | 找不到厂商 API 文档，线格式只有参考实现一份（`POST {api_base}/v2/evaluate/litellm`，鉴权头名未读），合入状态未知 | 无（厂商文档未获取，UNVERIFIED） | 2026-11-15 |
 | `agent_365` | 厂商公开文档只有 Entra OBO 与 Defender 说明，没有评估端点、scope、请求与应答 JSON（参考实现的 `agent365.svc.cloud.microsoft/agents/tool-evaluation/evaluate` 在厂商页面里搜不到），OBO 需要调用方入站 token 而驱动输入没有 | https://learn.microsoft.com/en-us/azure/ai-gateway/policy-tool-threat | 2026-11-21 |
+| `zscaler_ai_guard` | 响应 schema（`action`、`statusCode`、`detectorResponses`）与鉴权头名都不在厂商页面，官方 OpenAPI 找不到 | https://zscaler-sdk-python.readthedocs.io/en/latest/zs/aiguard/policy_detection.html | 2026-11-21 |
+| `javelin` | 厂商已改名 Highflame，文档页 404，没有任何厂商文档 | https://www.highflame.com/docs | 2026-11-21 |
+| `xecguard` | 没有厂商文档，主机在调研机上无法解析，线格式只有参考实现一份 | 无 | 2026-11-21 |
+| `prompt_security` | 文档在登录墙后，没有公开线格式，两个集成对响应形状的描述还不一致（`result.prompt.action` 与 `is_blocked`） | https://docs.nvidia.com/nemo/guardrails/configure-guardrails/guardrail-catalog/third-party/prompt-security.md | 2026-11-21 |
+| `ovalix` | 没有厂商文档，参考实现与现行 LiteLLM 文档在端点（`custom_application/checkpoint` 对 `beta/checkpoint`）与鉴权头（Bearer 对 `x-api-key`）上互相矛盾 | 无 | 2026-11-21 |
 | `lakera` | 旧 `/v1/prompt_injection` 的厂商文档页全部 404，厂商标记 deprecated 并要求迁移到 `/v2/guard`，线格式只有参考实现与搜索摘要 | https://docs.lakera.ai/docs/api | 2026-11-21 |
 | `lasso` | 厂商文档在访问码登录墙后，没有公开线格式（只有第三方目录列出路径） | https://docs.lasso.security/ | 2026-11-21 |
 | `pillar` | 厂商文档在访问码登录墙后，没有 `/api/v1/protect` 的公开页 | https://docs.pillar.security/ | 2026-11-21 |
