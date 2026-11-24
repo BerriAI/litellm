@@ -81,13 +81,14 @@ def canonicalize_grants(
     requested: Mapping[str, str],
     profiles_by_server: Mapping[str, Sequence[MCPAuthProfile]],
     *,
-    reachable: Set[str],
+    reachable: Set[str] | None,
 ) -> Mapping[str, str] | GrantError:
     if len(requested) > _MAX_GRANTS:
         return TooManyGrants(len(requested))
-    for server in requested:
-        if server not in reachable:
-            return UnreachableServer(server)
+    if reachable is not None:
+        for server in requested:
+            if server not in reachable:
+                return UnreachableServer(server)
     resolved: Final = {
         server: _canonical_profile(server, profile_id, profiles_by_server.get(server))
         for server, profile_id in requested.items()
