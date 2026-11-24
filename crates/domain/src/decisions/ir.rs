@@ -570,3 +570,24 @@ pub fn check_asset_reference(reference: &str, path: &str) -> Result<(), Decision
     }
     Ok(())
 }
+
+const OUTPUT_TOKENS_PER_QUESTION: u64 = 64;
+const OUTPUT_TOKENS_PER_OPTION: u64 = 16;
+
+impl IrRequest {
+    /// The most tokens the answers can take, for a cost bound: a fixed share of every question and
+    /// a share of every choice or level it lists (each carries a probability).
+    pub fn output_token_bound(&self) -> u64 {
+        self.questions.iter().fold(0u64, |total, question| {
+            let options = match question {
+                IrQuestion::Choice { choices, .. } => choices.len(),
+                IrQuestion::Score { levels, .. } => levels.len(),
+                IrQuestion::Predicate { .. } | IrQuestion::Box { .. } => 0,
+            };
+            let options = u64::try_from(options).unwrap_or(u64::MAX);
+            total
+                .saturating_add(OUTPUT_TOKENS_PER_QUESTION)
+                .saturating_add(options.saturating_mul(OUTPUT_TOKENS_PER_OPTION))
+        })
+    }
+}

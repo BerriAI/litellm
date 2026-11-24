@@ -5,6 +5,7 @@ mod cohere;
 mod compat;
 mod compat_response;
 mod core;
+mod decisions_a;
 mod google;
 mod media_gate;
 mod ollama;

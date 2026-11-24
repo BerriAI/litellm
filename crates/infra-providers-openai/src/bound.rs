@@ -15,6 +15,9 @@ use litellm_ports::provider::{
 
 use crate::families::OpenAiFamilies;
 
+/// The most input tokens one image is bounded at.
+const IMAGE_TOKENS_BOUND: u64 = 4096;
+
 const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
     Unboundable { unit, reason }
 }
@@ -64,10 +67,22 @@ impl CostBoundProvider for OpenAiFamilies {
                     &self.pricing(price),
                 );
             }
-            MediaBody::Rerank(_)
-            | MediaBody::Ocr(_)
-            | MediaBody::Decisions(_)
-            | MediaBody::Extraction(_) => {
+            MediaBody::Decisions(call) => {
+                usage.input_uncached = req
+                    .input_tokens
+                    .ok_or(fail("input_tokens", "missing_input"))?;
+                usage.image_in = u64::try_from(call.request.input.images().len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(IMAGE_TOKENS_BOUND);
+                usage.output_text = call.request.output_token_bound();
+                return price_upper_bound(
+                    prices,
+                    &entry.lowered.adjustments,
+                    &usage,
+                    &self.pricing(price),
+                );
+            }
+            MediaBody::Rerank(_) | MediaBody::Ocr(_) | MediaBody::Extraction(_) => {
                 return Err(fail("cost", "protocol_not_served"));
             }
         };

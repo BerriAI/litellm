@@ -469,6 +469,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：每个 provider 一组 `providers::decisions_a::<provider>::{request_is_built_in_the_declared_wire_form, usage_is_taken_from_upstream_report_or_flagged_estimated, auth_header_comes_from_the_declared_credential_only}`，由 `FakeDecisionsUpstream` 回放参考源示例形态的响应（只验证本仓请求构造与错误分类），另有 `decisions_a::unsupported_response_shape_is_a_typed_error_not_a_panic`、`decisions_a::provider_error_status_is_classified_for_retry_and_fallback`。live：`live::decisions_a::<provider>`，缺凭证 skip 并登记。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `providers::decisions_a::`。
 - [ ] **Step 5: 提交** `feat(providers): decisions capability for openai-family providers`。
+- **实现回写（E-P9T15b）**：本批交付共享线形与 OpenAI、Azure 适配器；azure_ai、openrouter、perplexity、databricks、hosted_vllm、lm_studio、fireworks_ai、ollama 顺延（缺 Rust 适配器面或 spec 引擎未支持 decisions 段），详见设计 §8.23.3 实现回写。
 
 ### Task 15c: decisions provider 适配器 B 与 extraction（typesafe、nace、strands_decider、laya、bespoke、eu_jev、cloudflare 的 decisions 与 extraction，§8.23.3）
 

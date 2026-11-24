@@ -12,6 +12,7 @@ mod audio;
 mod batches;
 mod bound;
 mod containers;
+mod decisions;
 mod evals;
 mod families;
 mod files;
