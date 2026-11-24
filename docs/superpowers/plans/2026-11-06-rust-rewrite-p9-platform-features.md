@@ -526,6 +526,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`same_key_in_two_orgs_neither_conflicts_nor_leaks_existence_via_409`、`value_is_ciphertext_at_rest`（直接读行，字节中不含明文）、`user_row_decrypts_with_the_recorded_dek_team_even_after_the_keys_team_changed`、`member_reads_own_rows_and_own_team_rows_only`、`team_admin_reads_team_and_org_admin_reads_org`、`cannot_create_a_row_for_another_user_or_a_foreign_team_403`、`key_prefix_with_like_metacharacters_is_matched_literally`、`search_matches_key_and_id_never_the_value`、`page_size_above_500_is_rejected_or_clamped_per_the_admin_convention`、`put_is_upsert_and_bumps_version`、`delete_of_a_foreign_row_is_404`、`memory_values_never_reach_logs_or_audit_details`、`memory_endpoints_add_no_hook_to_the_inference_pipeline`（源码扫描：`app::inference` 不引用 memory）。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试。**
 - [ ] **Step 5: 提交** `feat(memory): tenant scoped encrypted key value memory`。
+- **实现回写（Task 18）**：设计 §8.23.5 末尾已写入与代码一致的实现回写。实际落点：`crates/api-http/src/memory.rs`（路由放在 crate 根，不在 `inference/` 下）、`crates/app/src/platform/memory/{mod.rs, service.rs}`、`crates/infra-postgres/src/memories.rs`、`crates/ports/src/platform.rs`（`MemoryRepo`）；`principal_id` 与 `holds_role` 上移到 `app::platform`，skills 与 memory 共用。测试在 `suite/app/platform/memory.rs` 与 `suite/api_http/memory_routes.rs`，仓储行为（LIKE 转义、唯一约束、排序、分页）都经服务测试覆盖，没有单独的 `suite/infra_postgres/memories.rs`。偏差：响应无 `updated_by`，value 与 metadata 与 key 有上限，`page_size` 越界返回 400。
 
 ### Task 19: Workflows（§8.23.14 新设计）
 

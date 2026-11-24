@@ -5346,6 +5346,14 @@ pipeline 执行器：
   - 创建时不能指定他人的 `user_id`，或自己不属于的 `team_id`（403）。
 - 不参与推理请求，与旧系统一致。
 
+**实现回写（P9 Task 18，与代码一致）**
+- 路由由 `api-http::memory` 提供（`MemoryApi` 加 `MemoryFlows`），以推理鉴权认证（virtual key），回复带 `Cache-Control: no-store`，路径只有 `/v1/memory*`。
+- 值用 team DEK 加密，AAD 为固定标签加 `org_id` 加 `memory_id`，防止密文在行之间被调换。`dek_team_id` 取行的 `team_id`，行没有 team 时取创建者 key 的 team，读取只用记录下来的 `dek_team_id`。打不开的行使读与列表以 503 失败，不隐藏。
+- 可见性：非管理员可见 `user_id` 为本人或 `team_id` 属于本人所属 team 的行，所属 team 取 key 的 team 加上 Member、Viewer、TeamAdmin 授权所在的 team。org_admin 与平台管理员可见调用者所在组织的全部行（平台管理员不跨组织）。team_admin 的可见范围与成员相同，但可写本团队的纯团队行。
+- 写权限：管理员任意行，行的用户本人，纯团队行（无 `user_id`）的 team_admin。可见但不可写返回 403，不可见返回 404，PUT 一个存在但不可见的 key 返回 409。服务账号 key 创建的行只有 team，只能由 team_admin 或 org_admin 修改。
+- 创建：`user_id` 与 `team_id` 缺省为调用者的 user 与 key 的 team。非管理员指定他人 `user_id` 或不属于自己的 `team_id` 返回 403。管理员可指定本组织内的 user（有成员关系或 `home_org_id` 为本组织）与 team，否则 400 `invalid_scope`。
+- 偏差：响应没有 `updated_by`（DDL 只由 Task 1 至 3 修改，表里没有该列）。`metadata` 省略时存 JSON null 并读回 null，PUT 带 `metadata: null` 清空，省略则保持。key 最长 1024 字符且不含控制字符，value 最大 1 MiB，metadata 最大 64 KiB（设计未给数值），超限 413 `memory_too_large`，非法 key 400。`page_size` 不在 1 到 500、`page` 小于 1 或偏移溢出返回 400（旧系统为 422）。错误体不回显 key、value 与 metadata，重复 key 为 409 `memory_key_taken`。
+
 ---
 
 #### 8.23.6 Harness 与 sandbox-runner 服务
