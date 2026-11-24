@@ -38481,6 +38481,13 @@ export interface components {
          * @description Represents a LiteLLM_MCPServerTable record
          */
         LiteLLM_MCPServerTable: {
+            /**
+             * Additional Auth
+             * @description Named upstream credentials of this server, without their secrets.
+             */
+            additional_auth?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[] | null;
             /** Alias */
             alias?: string | null;
             /**
@@ -38500,6 +38507,12 @@ export interface components {
             args?: string[];
             /** Audience */
             audience?: string | null;
+            /**
+             * Auth Profiles Unreadable
+             * @description True when the stored auth profiles of this server cannot be read, so none of them is usable.
+             * @default false
+             */
+            auth_profiles_unreadable: boolean;
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
             /** Authorization Url */

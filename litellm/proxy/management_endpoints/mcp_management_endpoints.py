@@ -213,7 +213,7 @@ if MCP_AVAILABLE:
         ProfileEdit,
         ProfileWriteRefusal,
     )
-    from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles
+    from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, profile_views
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -739,13 +739,22 @@ if MCP_AVAILABLE:
             setattr(redacted_server, "credentials", _preserved_admin_config_credentials(redacted_server.credentials))
 
         is_public: Final = global_mcp_server_manager.is_mcp_server_public(redacted_server.server_id)
+        registered: Final = global_mcp_server_manager.get_registry().get(redacted_server.server_id)
         return redacted_server.model_copy(
             update={
                 "mcp_info": {
                     **(redacted_server.mcp_info or {}),
                     "is_public": is_public,
                     "is_public_explicit": is_public and redacted_server.server_id in (litellm.public_mcp_servers or ()),
-                }
+                },
+                **(
+                    {}
+                    if registered is None
+                    else {
+                        "additional_auth": profile_views(registered.additional_auth),
+                        "auth_profiles_unreadable": registered.auth_profiles_unreadable,
+                    }
+                ),
             }
         )
 
@@ -853,6 +862,8 @@ if MCP_AVAILABLE:
         ``[]``/``{}`` for required list/dict fields).
         """
         sanitized: Final = _redact_mcp_credentials(mcp_server)
+        sanitized.additional_auth = None
+        sanitized.auth_profiles_unreadable = False
         sanitized.credentials = None
         sanitized.pinned_tools = None
         # URL is the highest-impact vector: many MCP integrations embed
@@ -898,6 +909,8 @@ if MCP_AVAILABLE:
         """
 
         sanitized: Final = _redact_mcp_credentials(mcp_server)
+        sanitized.additional_auth = None
+        sanitized.auth_profiles_unreadable = False
         sanitized.credentials = None
         sanitized.pinned_tools = None
 

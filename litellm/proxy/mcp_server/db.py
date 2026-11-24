@@ -946,12 +946,16 @@ def decrypt_credentials(
     return credentials
 
 
+def _validate_mcp_server_row(row: "prisma_db_models.LiteLLM_MCPServerTable") -> LiteLLM_MCPServerTable:
+    return LiteLLM_MCPServerTable.model_validate(row.model_dump(exclude={"additional_auth"}))
+
+
 def _readable_mcp_servers(
     rows: Iterable["prisma_db_models.LiteLLM_MCPServerTable"],
 ) -> Iterable[LiteLLM_MCPServerTable]:
     for row in rows:
         try:
-            table = LiteLLM_MCPServerTable.model_validate(row.model_dump())
+            table = _validate_mcp_server_row(row)
         except SecretMapDecodeError:
             verbose_proxy_logger.warning("Skipping MCP server %s: cannot decrypt secret map", row.server_id)
             continue
@@ -1064,7 +1068,7 @@ async def get_mcp_server(prisma_client: PrismaClient, server_id: str) -> LiteLLM
     mcp_server: Final = await _db_find_mcp_server_row(prisma_client, server_id)
     if mcp_server is None:
         return None
-    table: Final = LiteLLM_MCPServerTable.model_validate(mcp_server.model_dump())
+    table: Final = _validate_mcp_server_row(mcp_server)
     decrypt_global_env_var_values(table.env_vars)
     return table
 
@@ -1281,7 +1285,7 @@ async def create_mcp_server(
     new_mcp_server: Final = await MCPServerRepository(prisma_client).table.create(data=data_dict)
 
     _decrypt_env_vars_on_returned_row(new_mcp_server)
-    return LiteLLM_MCPServerTable.model_validate(new_mcp_server.model_dump())
+    return _validate_mcp_server_row(new_mcp_server)
 
 
 async def create_mcp_server_if_identifier_free(
@@ -1318,7 +1322,7 @@ async def create_mcp_server_if_identifier_free(
         raise RuntimeError("inserted MCP server row missing")
 
     _decrypt_env_vars_on_returned_row(written)
-    return LiteLLM_MCPServerTable.model_validate(written.model_dump())
+    return _validate_mcp_server_row(written)
 
 
 async def create_draft_mcp_server(
@@ -1348,7 +1352,7 @@ async def create_draft_mcp_server(
         # Already usable by every worker, whether it is a live draft for this same session or a
         # real server the edit form is re-authorizing. Either way there is nothing to write, and
         # not writing is what keeps concurrent callers for one server_id from racing each other.
-        return LiteLLM_MCPServerTable.model_validate(existing.model_dump())
+        return _validate_mcp_server_row(existing)
 
     draft_payload: Final = data.model_copy(update={"server_id": draft_id, "approval_status": MCPApprovalStatus.draft})
     try:
@@ -1360,7 +1364,7 @@ async def create_draft_mcp_server(
         raced: Final = await _db_find_mcp_server_row(prisma_client, draft_id)
         if raced is None or raced.approval_status != MCPApprovalStatus.draft:
             raise
-        return LiteLLM_MCPServerTable.model_validate(raced.model_dump())
+        return _validate_mcp_server_row(raced)
 
 
 async def _prune_expired_draft_mcp_servers(prisma_client: PrismaClient, ttl_seconds: int) -> None:
@@ -1406,7 +1410,7 @@ async def get_draft_mcp_server(
     if not draft_rows:
         return None
 
-    table: Final = LiteLLM_MCPServerTable.model_validate(draft_rows[0].model_dump())
+    table: Final = _validate_mcp_server_row(draft_rows[0])
     decrypt_global_env_var_values(table.env_vars)
     return table
 
@@ -1712,7 +1716,7 @@ async def update_mcp_server(
     if profile_write is not None and updated_mcp_server is not None:
         await publish_config_change_for_object_type("litellm_mcpservertable")
     _decrypt_env_vars_on_returned_row(updated_mcp_server)
-    return LiteLLM_MCPServerTable.model_validate(updated_mcp_server.model_dump()) if updated_mcp_server else None
+    return _validate_mcp_server_row(updated_mcp_server) if updated_mcp_server else None
 
 
 async def get_mcp_server_oauth_client_credentials(prisma_client: PrismaClient, server_id: str) -> object | None:
@@ -2699,7 +2703,7 @@ async def approve_mcp_server(
             "updated_by": touched_by,
         },
     )
-    table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
+    table: Final = _validate_mcp_server_row(updated)
     decrypt_global_env_var_values(table.env_vars)
     return table
 
@@ -2721,7 +2725,7 @@ async def set_mcp_server_pinned_tools(
         server_id,
         {"pinned_tools": safe_dumps(snapshot), "updated_by": touched_by},
     )
-    table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
+    table: Final = _validate_mcp_server_row(updated)
     decrypt_global_env_var_values(table.env_vars)
     return table
 
@@ -2748,7 +2752,7 @@ async def reject_mcp_server(
         return updated
     if updated is None:
         raise ValueError(f"MCP server not found, passed server_id={server_id}")
-    table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
+    table: Final = _validate_mcp_server_row(updated)
     decrypt_global_env_var_values(table.env_vars)
     return table
 

@@ -6603,6 +6603,98 @@ def test_sanitize_virtual_key_drops_all_env_vars():
     assert server.env_vars[0].value == "super-secret"
 
 
+def _server_with_registered_profiles(registered: bool):
+    from litellm.proxy.mcp_server.auth_profiles import parse_auth_profiles
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    table = generate_mock_mcp_server_db_record()
+    profiles = parse_auth_profiles(
+        table.server_id,
+        [
+            {"id": "bots", "auth_type": "bearer_token", "authentication_token": "bots-secret"},
+            {
+                "id": "ops",
+                "auth_type": "oauth2",
+                "oauth2_flow": "client_credentials",
+                "client_id": "ops-client",
+                "client_secret": "ops-secret",
+                "token_url": "https://issuer.example/token",
+            },
+        ],
+    )
+    assert isinstance(profiles, tuple)
+    manager = MCPServerManager()
+    manager.registry[table.server_id] = MCPServer(
+        server_id=table.server_id,
+        name=table.server_id,
+        transport=MCPTransport.http,
+        url="https://upstream.example/mcp",
+        additional_auth=profiles if registered else None,
+    )
+    return table, manager
+
+
+def test_admin_view_returns_registered_profiles_without_their_secrets():
+    import litellm.proxy.management_endpoints.mcp_management_endpoints as mgmt
+
+    server, manager = _server_with_registered_profiles(registered=True)
+
+    with patch.object(mgmt, "global_mcp_server_manager", manager):
+        view = mgmt._redact_mcp_credentials(server).model_dump(mode="json")
+
+    assert [profile["id"] for profile in view["additional_auth"]] == ["bots", "ops"]
+    assert view["additional_auth"][1]["token_url"] == "https://issuer.example/token"
+    for secret in ("bots-secret", "ops-client", "ops-secret"):
+        assert secret not in json.dumps(view)
+
+
+def test_admin_view_marks_a_server_whose_stored_profiles_cannot_be_read():
+    import litellm.proxy.management_endpoints.mcp_management_endpoints as mgmt
+
+    server, manager = _server_with_registered_profiles(registered=False)
+    manager.registry[server.server_id] = manager.registry[server.server_id].model_copy(
+        update={"auth_profiles_unreadable": True}
+    )
+
+    with patch.object(mgmt, "global_mcp_server_manager", manager):
+        view = mgmt._redact_mcp_credentials(server).model_dump(mode="json")
+
+    assert view["auth_profiles_unreadable"] is True
+    assert "additional_auth" not in view
+
+
+@pytest.mark.parametrize("unreadable", [False, True], ids=["readable", "unreadable"])
+@pytest.mark.parametrize("sanitize", ["_sanitize_mcp_server_for_non_admin", "_sanitize_mcp_server_for_virtual_key"])
+def test_views_for_callers_who_do_not_manage_servers_drop_the_profiles(sanitize: str, unreadable: bool):
+    import litellm.proxy.management_endpoints.mcp_management_endpoints as mgmt
+
+    server, manager = _server_with_registered_profiles(registered=True)
+    manager.registry[server.server_id] = manager.registry[server.server_id].model_copy(
+        update={"auth_profiles_unreadable": unreadable}
+    )
+
+    with patch.object(mgmt, "global_mcp_server_manager", manager):
+        view = getattr(mgmt, sanitize)(server).model_dump(mode="json")
+
+    assert "additional_auth" not in view
+    assert "auth_profiles_unreadable" not in view
+
+
+def test_a_server_without_profiles_serializes_exactly_as_before():
+    import litellm.proxy.management_endpoints.mcp_management_endpoints as mgmt
+
+    server, manager = _server_with_registered_profiles(registered=True)
+    manager.registry[server.server_id] = manager.registry[server.server_id].model_copy(update={"additional_auth": None})
+
+    with patch.object(mgmt, "global_mcp_server_manager", manager):
+        view = mgmt._redact_mcp_credentials(server)
+
+    for field in ("additional_auth", "auth_profiles_unreadable"):
+        assert field not in view.model_dump(mode="json")
+        assert field not in json.loads(view.model_dump_json())
+
+
 def test_sanitize_virtual_key_clears_token_exchange_endpoint_and_audience():
     """Virtual-key callers must not receive the token-exchange IdP endpoint or audience,
     matching how token_url is scrubbed for the same view."""

@@ -12,7 +12,7 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Literal
 
-from pydantic import Field, ValidationInfo, field_validator
+from pydantic import Field, JsonValue, ValidationInfo, field_validator
 
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
 from litellm.types.mcp import MCPAuthType, MCPCredentials, MCPTransportType
@@ -50,6 +50,10 @@ class MCPEnvVar(LiteLLMPydanticObjectBase):
     value: str = ""
     scope: MCPEnvVarScope = MCPEnvVarScope.global_
     description: str | None = None
+
+
+def _is_empty(value: object) -> bool:
+    return not value
 
 
 class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
@@ -119,6 +123,16 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     max_concurrent_requests: int | None = None
     rpm: int | None = None
     events: MCPServerEventsConfig | None = None
+    additional_auth: tuple[Mapping[str, JsonValue], ...] | None = Field(
+        default=None,
+        exclude_if=_is_empty,
+        description="Named upstream credentials of this server, without their secrets.",
+    )
+    auth_profiles_unreadable: bool = Field(
+        default=False,
+        exclude_if=_is_empty,
+        description="True when the stored auth profiles of this server cannot be read, so none of them is usable.",
+    )
     approval_status: str | None = Field(
         default="active",
         description="Approval status: 'pending_review', 'active', 'rejected'",

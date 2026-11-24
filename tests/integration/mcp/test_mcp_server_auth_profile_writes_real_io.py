@@ -94,6 +94,22 @@ async def test_a_submitted_set_is_stored_encrypted_and_read_back_without_secrets
 
 
 @pytest.mark.asyncio
+async def test_the_response_to_an_edit_lists_the_profiles_and_none_when_the_set_is_removed(
+    profile_prisma: PrismaClient,
+) -> None:
+    await create_servers(profile_prisma, server_request("tickets"))
+
+    stored: Final = (await _edit(additional_auth=list(PROFILES))).model_dump(mode="json")
+    removed: Final = (await _edit(additional_auth=[])).model_dump(mode="json")
+
+    assert [profile["id"] for profile in stored["additional_auth"]] == ["bots", "ops"]
+    assert stored["additional_auth"][1]["token_url"] == "https://issuer.example/token"
+    for secret in ("bots-token", "ops-client", "ops-secret"):
+        assert secret not in json.dumps(stored)
+    assert "additional_auth" not in removed
+
+
+@pytest.mark.asyncio
 async def test_an_edit_that_names_a_profile_without_its_secrets_keeps_the_stored_ciphertext(
     profile_prisma: PrismaClient, profile_database_url: str
 ) -> None:

@@ -40500,9 +40500,28 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Named upstream credentials of this server, without their secrets.",
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -40556,6 +40575,12 @@
                 }
               ],
               "title": "Audience"
+            },
+            "auth_profiles_unreadable": {
+              "default": false,
+              "description": "True when the stored auth profiles of this server cannot be read, so none of them is usable.",
+              "title": "Auth Profiles Unreadable",
+              "type": "boolean"
             },
             "auth_type": {
               "anyOf": [
@@ -43762,6 +43787,24 @@
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Named upstream credentials of this server, without their secrets.",
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -43815,6 +43858,12 @@
                 }
               ],
               "title": "Audience"
+            },
+            "auth_profiles_unreadable": {
+              "default": false,
+              "description": "True when the stored auth profiles of this server cannot be read, so none of them is usable.",
+              "title": "Auth Profiles Unreadable",
+              "type": "boolean"
             },
             "auth_type": {
               "anyOf": [

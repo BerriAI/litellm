@@ -4,7 +4,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final
 
-from pydantic import SecretStr, TypeAdapter, ValidationError
+from pydantic import JsonValue, SecretStr, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm.types.mcp import MCPTransport
@@ -51,6 +51,14 @@ def parse_auth_profiles(server: str, raw: object) -> tuple[MCPAuthProfile, ...] 
                 f" (first '{profiles[first].id}' at additional_auth[{first}])"
             )
     return profiles
+
+
+_PROFILE_VIEWS: Final = TypeAdapter(tuple[Mapping[str, JsonValue], ...])
+
+
+def profile_views(profiles: Iterable[MCPAuthProfile] | None) -> tuple[Mapping[str, JsonValue], ...] | None:
+    """What an admin may read back: every field of each profile except its secrets."""
+    return _PROFILE_VIEWS.validate_python(tuple(profile.model_dump(mode="json") for profile in profiles or ())) or None
 
 
 def takes_profiles(*, transport: object, is_byok: bool, spec_path: object) -> bool:
