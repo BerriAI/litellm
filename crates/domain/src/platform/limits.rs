@@ -43,3 +43,10 @@ pub const MAX_REQUEST_POLICIES: usize = 32;
 pub const MAX_MEMORY_KEY_CHARS: usize = 1_024;
 pub const MAX_MEMORY_VALUE_BYTES: usize = 1024 * 1024;
 pub const MAX_MEMORY_METADATA_BYTES: usize = 64 * 1024;
+
+/// Longest workflow type, event type, step name and message role in characters, and largest
+/// workflow input, output, metadata and event data (as serialized JSON) and message content in
+/// bytes (§8.23.14); the design gives no numbers.
+pub const MAX_WORKFLOW_NAME_CHARS: usize = 256;
+pub const MAX_WORKFLOW_JSON_BYTES: usize = 1024 * 1024;
+pub const MAX_WORKFLOW_MESSAGE_BYTES: usize = 1024 * 1024;

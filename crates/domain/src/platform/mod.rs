@@ -4,3 +4,4 @@ pub mod policy;
 pub mod prompt;
 pub mod scope;
 pub mod similarity;
+pub mod workflow;
