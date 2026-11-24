@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use litellm_domain::ids::{AgentId, GrantId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::ids::{AgentId, GrantId, MemoryId, OrgId, ProjectId, TeamId, UserId};
 use litellm_domain::platform::agent::record::{Agent, AgentSpec};
 use litellm_util::secret::SecretValue;
 use url::Url;
@@ -330,6 +330,135 @@ pub trait SkillRepo: Send + Sync {
         &self,
         id: litellm_domain::ids::SkillId,
     ) -> impl Future<Output = Result<Option<Skill>, SkillRepoError>> + Send;
+}
+
+/// A stored memory (§8.23.5). The value is ciphertext under the data key of `dek_team`, bound to
+/// the row's organization and id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMemory {
+    pub id: MemoryId,
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+    pub user: Option<UserId>,
+    pub key: String,
+    pub value_ciphertext: Vec<u8>,
+    pub dek_team: TeamId,
+    pub metadata: serde_json::Value,
+    pub created_by: Option<UserId>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewMemory {
+    pub id: MemoryId,
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+    pub user: Option<UserId>,
+    pub key: String,
+    pub value_ciphertext: Vec<u8>,
+    pub dek_team: TeamId,
+    pub metadata: serde_json::Value,
+    pub created_by: Option<UserId>,
+}
+
+/// Which rows of an organization a caller may see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryReach {
+    Org,
+    Own {
+        user: Option<UserId>,
+        teams: Vec<TeamId>,
+    },
+}
+
+/// How a listing narrows by key. `Search` matches a key prefix or an exact memory id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryKeyFilter {
+    Exact(String),
+    Prefix(String),
+    Search(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryQuery {
+    pub reach: MemoryReach,
+    pub key: Option<MemoryKeyFilter>,
+    pub limit: u64,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryPage {
+    pub rows: Vec<StoredMemory>,
+    pub total: u64,
+}
+
+/// What an update changes: `None` leaves the column as it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemoryChange<'a> {
+    pub value_ciphertext: Option<&'a [u8]>,
+    pub metadata: Option<&'a serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MemoryRepoError {
+    #[error("the organization already has a memory with this key")]
+    DuplicateKey,
+    #[error("the team or user does not exist")]
+    UnknownScope,
+    #[error("not found")]
+    NotFound,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Memory persistence. Each write is one transaction with its audit entry.
+pub trait MemoryRepo: Send + Sync {
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        new: &NewMemory,
+    ) -> impl Future<Output = Result<StoredMemory, MemoryRepoError>> + Send;
+
+    /// The row of `org` with `key`, only when `reach` covers it.
+    fn find(
+        &self,
+        org: OrgId,
+        key: &str,
+        reach: &MemoryReach,
+    ) -> impl Future<Output = Result<Option<StoredMemory>, MemoryRepoError>> + Send;
+
+    fn list(
+        &self,
+        org: OrgId,
+        query: &MemoryQuery,
+    ) -> impl Future<Output = Result<MemoryPage, MemoryRepoError>> + Send;
+
+    fn update(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+        id: MemoryId,
+        change: &MemoryChange<'_>,
+    ) -> impl Future<Output = Result<StoredMemory, MemoryRepoError>> + Send;
+
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+        id: MemoryId,
+    ) -> impl Future<Output = Result<(), MemoryRepoError>> + Send;
+
+    /// Whether the user (a member of the organization or homed in it) and the team (one of the
+    /// organization's) the caller names, when it names them, belong to `org`.
+    fn scope_in_org(
+        &self,
+        org: OrgId,
+        user: Option<UserId>,
+        team: Option<TeamId>,
+    ) -> impl Future<Output = Result<bool, MemoryRepoError>> + Send;
 }
 
 /// Why a prompt template did not compile or render. No variant carries template or variable text.
