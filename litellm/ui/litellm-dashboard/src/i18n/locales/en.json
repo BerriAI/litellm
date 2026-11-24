@@ -13109,6 +13109,17 @@
     "additionalAuth": {
       "kinds": {
         "clientCredentials": "OAuth client credentials"
+      },
+      "problems": {
+        "idFormat": "Use 1 to 64 letters, digits, hyphens or underscores.",
+        "idReserved": "\"default\" is reserved for the server's default credential.",
+        "idDuplicate": "Profile IDs must be unique, ignoring case.",
+        "missingField": "Fill in every required field for this profile.",
+        "secretRequired": "Enter the credentials again: changing the profile type or token URL replaces the stored ones."
+      },
+      "errors": {
+        "invalidProfile": "Fix auth profile \"{{id}}\" before saving.",
+        "missingProfileId": "Give every auth profile an ID before saving."
       }
     },
     "duplicateServerCheck": {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { TFunction } from "i18next";
 import type { AdditionalAuthProfile } from "@/components/mcp_tools/types";
 import {
   PROFILE_KIND,
@@ -6,7 +7,11 @@ import {
   draftFromProfile,
   draftToProfile,
   draftsWithoutSecrets,
+  invalidAdditionalAuth,
+  invalidProfileMessage,
   newProfileDraft,
+  profileProblem,
+  requiredFields,
   profilesAllowedFor,
   sameProfileDrafts,
   type AdditionalAuthDraft,
@@ -41,7 +46,6 @@ const savedOauth: AdditionalAuthProfile = {
 };
 
 const savedToken: AdditionalAuthProfile = { id: "wiki-bots", auth_type: "bearer_token" };
-
 
 describe("draftToProfile", () => {
   it("sends a client-credentials profile as oauth2 with the client_credentials flow", () => {
@@ -97,7 +101,6 @@ describe("draftToProfile", () => {
   });
 });
 
-
 describe("draftFromProfile", () => {
   it("never carries a secret from a loaded profile into the draft", () => {
     const loaded = { ...savedOauth, client_id: "leaked", client_secret: "leaked" } as AdditionalAuthProfile;
@@ -130,7 +133,6 @@ describe("draftFromProfile", () => {
   });
 });
 
-
 describe("a stored profile keeps its secrets unless the admin types one", () => {
   const stored = draftFromProfile(savedOauth);
 
@@ -144,7 +146,6 @@ describe("a stored profile keeps its secrets unless the admin types one", () => 
     absent.forEach((field) => expect(Object.keys(profile)).not.toContain(field));
   });
 });
-
 
 describe("sameProfileDrafts", () => {
   const loaded = [draftFromProfile(savedOauth), draftFromProfile(savedToken)];
@@ -172,7 +173,6 @@ describe("sameProfileDrafts", () => {
   });
 });
 
-
 describe("draftsWithoutSecrets", () => {
   it("blanks every secret field and keeps the rest, so a restored form never holds credentials", () => {
     const [redacted] = draftsWithoutSecrets([clientCredentials({ authentication_token: "t" })]);
@@ -180,7 +180,6 @@ describe("draftsWithoutSecrets", () => {
     expect(redacted).toMatchObject({ id: "tickets-bots", token_url: TOKEN_URL });
   });
 });
-
 
 describe("additionalAuthEntry", () => {
   it.each([
@@ -201,7 +200,6 @@ describe("additionalAuthEntry", () => {
   });
 });
 
-
 describe("profilesAllowedFor", () => {
   it.each([
     ["an http server", "http", false, true],
@@ -212,5 +210,141 @@ describe("profilesAllowedFor", () => {
     ["a server with no transport yet", undefined, false, false],
   ])("for %s the answer is %s", (_name, transport, isByok, expected) => {
     expect(profilesAllowedFor(transport, isByok)).toBe(expected);
+  });
+});
+
+describe("profileProblem", () => {
+  it.each([
+    ["bad characters", "atl bots", "id_format"],
+    ["non-ASCII letters", "café", "id_format"],
+    ["an empty id", "", "id_format"],
+    ["over 64 characters", "a".repeat(65), "id_format"],
+    ["the reserved id in any case", "Default", "id_reserved"],
+  ])("rejects %s", (_name, id, expected) => {
+    expect(profileProblem(clientCredentials({ id }), [clientCredentials({ id })])).toBe(expected);
+  });
+
+  it("accepts the 64-character boundary", () => {
+    const draft = clientCredentials({ id: "a".repeat(64) });
+    expect(profileProblem(draft, [draft])).toBeNull();
+  });
+
+  it("treats ids that differ only by case as duplicates", () => {
+    const drafts = [clientCredentials({ id: "TICKETS-Bots" }), staticToken({ id: "tickets-bots" })];
+    expect(profileProblem(drafts[0], drafts)).toBe("id_duplicate");
+    expect(invalidAdditionalAuth(drafts)).toEqual({ kind: "invalid_additional_auth", profileId: "TICKETS-Bots" });
+  });
+
+  it.each([
+    ["a new OAuth profile without its secret", clientCredentials({ client_secret: "" }), "missing_field"],
+    ["a new OAuth profile without its client id", clientCredentials({ client_id: " " }), "missing_field"],
+    ["a new OAuth profile without its token URL", clientCredentials({ token_url: "" }), "missing_field"],
+    ["a new static profile without its token", staticToken({ authentication_token: " " }), "missing_field"],
+    ["a complete new profile", clientCredentials(), null],
+    ["a stored OAuth profile left alone", draftFromProfile(savedOauth), null],
+    ["a stored static profile left alone", draftFromProfile(savedToken), null],
+    [
+      "a stored profile whose token URL was emptied",
+      { ...draftFromProfile(savedOauth), token_url: "" },
+      "secret_required",
+    ],
+  ] as const)("judges %s", (_name, draft, expected) => {
+    expect(profileProblem(draft, [draft])).toBe(expected);
+  });
+
+  describe("when the stored credential can no longer be reused", () => {
+    const moved = { ...draftFromProfile(savedOauth), token_url: "https://other.example.com/token" };
+
+    it.each([
+      ["a changed token URL with no secrets", moved, "secret_required"],
+      ["a changed token URL with only the secret", { ...moved, client_secret: "x" }, "secret_required"],
+      ["a changed token URL with both secrets", { ...moved, client_id: "a", client_secret: "x" }, null],
+      [
+        "a token URL restated with different spacing",
+        { ...draftFromProfile(savedOauth), token_url: ` ${TOKEN_URL} ` },
+        null,
+      ],
+      [
+        "a stored token changed to OAuth without secrets",
+        { ...draftFromProfile(savedToken), kind: PROFILE_KIND.CLIENT_CREDENTIALS, token_url: TOKEN_URL },
+        "missing_field",
+      ],
+      [
+        "a stored OAuth changed to a token without one",
+        { ...draftFromProfile(savedOauth), kind: PROFILE_KIND.BASIC },
+        "missing_field",
+      ],
+      [
+        "a stored OAuth changed to a token with one",
+        { ...draftFromProfile(savedOauth), kind: PROFILE_KIND.BASIC, authentication_token: "t" },
+        null,
+      ],
+      [
+        "a stored token changed to another token type without one",
+        { ...draftFromProfile(savedToken), kind: PROFILE_KIND.API_KEY },
+        "missing_field",
+      ],
+    ] as const)("judges %s", (_name, draft, expected) => {
+      expect(profileProblem(draft, [draft])).toBe(expected);
+    });
+
+    it("sends the new secrets with the new token URL", () => {
+      expect(draftToProfile({ ...moved, client_id: "a", client_secret: "x" })).toMatchObject({
+        token_url: "https://other.example.com/token",
+        client_id: "a",
+        client_secret: "x",
+      });
+    });
+
+    it("sends no stale optional settings when the type changed, as the profile is built from scratch", () => {
+      const retyped = { client_id: "a", client_secret: "b", token_url: TOKEN_URL };
+      const profile = draftToProfile({
+        ...draftFromProfile(savedToken),
+        kind: PROFILE_KIND.CLIENT_CREDENTIALS,
+        ...retyped,
+      });
+      expect(Object.keys(profile)).not.toContain("scopes");
+      expect(Object.keys(profile)).not.toContain("token_endpoint_auth_method");
+    });
+  });
+});
+
+describe("invalidAdditionalAuth", () => {
+  it.each([
+    ["no drafts", undefined, null],
+    ["valid drafts", [clientCredentials()], null],
+    ["a missing id", [clientCredentials({ id: "" })], { kind: "invalid_additional_auth", profileId: "" }],
+  ])("reports %s", (_name, drafts, expected) => {
+    expect(invalidAdditionalAuth(drafts)).toEqual(expected);
+  });
+});
+
+describe("requiredFields", () => {
+  it.each([
+    ["a new OAuth profile", clientCredentials(), ["client_id", "client_secret", "token_url"]],
+    ["a new static profile", staticToken(), ["authentication_token"]],
+    ["a stored OAuth profile left alone", draftFromProfile(savedOauth), ["token_url"]],
+    [
+      "a stored OAuth profile with a new token URL",
+      { ...draftFromProfile(savedOauth), token_url: "https://other.example.com/token" },
+      ["client_id", "client_secret", "token_url"],
+    ],
+    ["a stored static profile left alone", draftFromProfile(savedToken), []],
+  ] as const)("asks for the fields of %s", (_name, draft, expected) => {
+    expect(requiredFields(draft)).toEqual(expected);
+  });
+});
+
+describe("invalidProfileMessage", () => {
+  const t = ((key: string, options?: { id: string }) => `${key}:${options?.id}`) as unknown as TFunction;
+
+  it("names the profile that needs fixing", () => {
+    expect(invalidProfileMessage("tickets-bots", t)).toBe(
+      "mcpServers.additionalAuth.errors.invalidProfile:tickets-bots",
+    );
+  });
+
+  it("asks for an ID when the profile has none", () => {
+    expect(invalidProfileMessage("", t)).toBe("mcpServers.additionalAuth.errors.missingProfileId:undefined");
   });
 });

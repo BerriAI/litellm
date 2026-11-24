@@ -1,4 +1,4 @@
-import type { ParseKeys } from "i18next";
+import type { ParseKeys, TFunction } from "i18next";
 import { v4 as uuidv4 } from "uuid";
 import {
   MCP_OAUTH2_FLOW_M2M,
@@ -6,6 +6,9 @@ import {
   type AdditionalAuthProfile,
   type TokenEndpointAuthMethod,
 } from "@/components/mcp_tools/types";
+
+const DEFAULT_PROFILE_ID = "default";
+const PROFILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
 export const PROFILE_KIND = {
   CLIENT_CREDENTIALS: "client_credentials",
@@ -46,6 +49,8 @@ export interface AdditionalAuthDraft {
 }
 
 type DraftField = keyof AdditionalAuthDraft;
+
+export type ProfileProblem = "id_format" | "id_reserved" | "id_duplicate" | "missing_field" | "secret_required";
 
 export const newProfileDraft = (): AdditionalAuthDraft => ({
   rowKey: uuidv4(),
@@ -151,6 +156,43 @@ export const draftToProfile = (draft: AdditionalAuthDraft): AdditionalAuthProfil
 /** Compares what would be sent, so a typed-then-erased secret does not count as an edit. */
 export const sameProfileDrafts = (a: readonly AdditionalAuthDraft[], b: readonly AdditionalAuthDraft[]): boolean =>
   JSON.stringify(a.map(draftToProfile)) === JSON.stringify(b.map(draftToProfile));
+
+/** Fields the admin must fill in, which the server cannot take from the stored credential. */
+export const requiredFields = (draft: AdditionalAuthDraft): readonly DraftField[] => {
+  if (isFresh(draft)) return KIND_SPECS[draft.kind].required;
+  if (draft.kind !== PROFILE_KIND.CLIENT_CREDENTIALS) return [];
+  const tokenUrlChanged = draft.token_url.trim() !== draft.saved?.token_url;
+  return tokenUrlChanged ? ["client_id", "client_secret", "token_url"] : ["token_url"];
+};
+
+export const profileProblem = (
+  draft: AdditionalAuthDraft,
+  drafts: readonly AdditionalAuthDraft[],
+): ProfileProblem | null => {
+  if (!PROFILE_ID_PATTERN.test(draft.id)) return "id_format";
+  if (draft.id.toLowerCase() === DEFAULT_PROFILE_ID) return "id_reserved";
+  if (drafts.filter((other) => other.id.toLowerCase() === draft.id.toLowerCase()).length > 1) return "id_duplicate";
+  const missing = requiredFields(draft).some((field) => String(draft[field]).trim() === "");
+  if (!missing) return null;
+  return isFresh(draft) ? "missing_field" : "secret_required";
+};
+
+export interface InvalidAdditionalAuth {
+  readonly kind: "invalid_additional_auth";
+  readonly profileId: string;
+}
+
+export const invalidAdditionalAuth = (
+  drafts: readonly AdditionalAuthDraft[] | null | undefined,
+): InvalidAdditionalAuth | null => {
+  const invalid = (drafts ?? []).find((draft) => profileProblem(draft, drafts ?? []) !== null);
+  return invalid === undefined ? null : { kind: "invalid_additional_auth", profileId: invalid.id };
+};
+
+export const invalidProfileMessage = (profileId: string, t: TFunction): string =>
+  profileId === ""
+    ? t("mcpServers.additionalAuth.errors.missingProfileId")
+    : t("mcpServers.additionalAuth.errors.invalidProfile", { id: profileId });
 
 /** null or undefined leaves the server's profiles alone; an empty list removes them all. */
 export const additionalAuthEntry = (
