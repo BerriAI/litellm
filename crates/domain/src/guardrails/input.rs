@@ -344,12 +344,32 @@ pub fn apply_oversize(mut input: GuardrailInput, scope: &ScanScope) -> OversizeO
         OnOversize::Skip => OversizeOutcome::Skipped { unscanned_chars },
         OnOversize::EvaluatePrefix => {
             input.texts = truncate_texts(std::mem::take(&mut input.texts), max);
+            input.structured_messages = input
+                .structured_messages
+                .take()
+                .map(|messages| truncate_messages(messages, max));
             OversizeOutcome::Prefix {
                 input,
                 unscanned_chars,
             }
         }
     }
+}
+
+fn truncate_messages(messages: Vec<Message>, mut budget: usize) -> Vec<Message> {
+    let mut kept = Vec::with_capacity(messages.len());
+    for mut message in messages {
+        if budget == 0 {
+            break;
+        }
+        let chars = message.text.chars().count();
+        if chars > budget {
+            message.text = message.text.chars().take(budget).collect();
+        }
+        budget = budget.saturating_sub(chars);
+        kept.push(message);
+    }
+    kept
 }
 
 fn truncate_texts(texts: Vec<TextRef>, mut budget: usize) -> Vec<TextRef> {
