@@ -1948,3 +1948,13 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 - `presidio`：analyzer 的 `text` 接受字符串或字符串数组（批量时返回数组的数组），`language` 必填；分块常量（500000 字节、4096 字符重叠、并发 8）只属于参考实现。
 - `conduct`：SDK 对空信封文本判 allow，计划刻意加固：缺 `result.content`、空 content 数组、非 JSON 都不是 allow，按 `on_unreachable` 处理（默认 503）；夹具按计划写，不照搬 SDK，并在 SOURCE.toml 写明偏离。
 - 参考实现默认 fail open 的驱动（pillar `fallback_on_error` 默认 allow、javelin、aporia 一类、`file_sanitization_fail_open` 默认 true、vendor middleware 的 401/403 与不可达默认放行）必须在 manifest 配置里显式写 `on_error`，默认 fail_closed，不继承参考默认。
+
+## P8 守卫延期项（deferred，协调方 2026-11-24 裁定：按推荐处理，不绕过准入与预算，不改 P4 契约）
+
+| 项 | 状态 | 依赖 | 影响 |
+|---|---|---|---|
+| `decision_model`、`semantic_guard` 驱动 | deferred | `ModelCaller` 扩展（decisions 调用、embedding 调用），调用必须走准入与预算 | 两个驱动不在 manifest，列在 `not_implemented.toml` |
+| retrieve 工具注入（headroom `ccr` 与 `/v1/retrieve`、compresr `compresr_retrieve`） | deferred | `GuardrailEdits` 的受限 tool-append、manifest 的 `adds_tools` 声明、冻结前改写阶段与 `rebound` | Task 57 的压缩有损且不可取回，作为已知限制记录 |
+| `GuardrailTranscriptionCheck` | deferred | P4 会话引擎契约变更（`TranscriptionCheck` 要带转写文本，引擎在转写完成后才发 `response.create`）；不改 P4 契约 | realtime 转写检查未接入，`AllowAll` 仍是默认 |
+| `GuardrailMcpHooks` | deferred | P7 的 `McpCallHooks` 合入本线 | MCP 三模式的端到端验收保持"实现中" |
+| presidio 可逆脱敏（`output_parse_pii`） | deferred | reversible 能力在 stage 与流式的接线 | presidio 只做 BLOCK 与 MASK |
