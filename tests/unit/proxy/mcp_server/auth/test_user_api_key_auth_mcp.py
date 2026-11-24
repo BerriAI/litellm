@@ -28,15 +28,19 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.management_helpers.mcp_auth_profile_grants import UnreachableServer, canonicalize_grants
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     MCPRequestHandler,
     UnloadableEntitlementError,
     _agent_capped_servers,
+    grant_reachable_servers,
     is_mcp_admitted_user_subject,
 )
 from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentCaller
+from litellm.types.mcp import MCPAuth
+from litellm.types.mcp_server.auth_profile import StaticAuthProfile
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 
@@ -10534,7 +10538,6 @@ class TestGetUserObjectPermission:
         return prisma_client
 
     async def test_resolves_through_the_shared_permission_cache(self, rust_auth_stores: RustAuthStores):
-        from litellm.caching.dual_cache import DualCache
 
         user_row = MagicMock()
         user_row.object_permission_id = "perm-1"
@@ -10606,7 +10609,6 @@ class TestGetUserObjectPermission:
             assert await MCPRequestHandler._get_user_object_permission(auth) is None
 
     async def test_unreadable_user_row_places_no_ceiling(self, rust_auth_stores: RustAuthStores):
-        from litellm.caching.dual_cache import DualCache
 
         prisma_client = MagicMock()
         rust_auth_stores.user.error = Exception("db down")
@@ -10965,7 +10967,6 @@ class TestScopedSessionAdmission:
 async def test_fresh_mcp_user_permission_link_ignores_cached_and_replica_grants(
     monkeypatch, rust_auth_stores: RustAuthStores, failure
 ):
-    from litellm.caching.dual_cache import DualCache
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_UserTable
 
@@ -12974,3 +12975,179 @@ async def test_admin_dashboard_session_keeps_the_whole_mcp_registry(
     assert set(await global_mcp_server_manager.get_allowed_mcp_servers(dashboard_session)) == set(
         global_mcp_server_manager.get_registry()
     )
+
+
+_NO_SERVERS: Final = SpecialMCPServerNames.no_mcp_servers.value
+
+
+@pytest.mark.parametrize(
+    ("key", "team", "groups", "org", "require_key_access", "expected"),
+    [
+        pytest.param(set(), {"tickets"}, set(), None, False, {"tickets": "Reader"}, id="inherited-from-team"),
+        pytest.param({"wiki"}, {"wiki"}, {"tickets"}, None, False, {"tickets": "Reader"}, id="via-access-group"),
+        pytest.param({"tickets"}, {"wiki"}, set(), None, False, UnreachableServer("tickets"), id="key-outside-team"),
+        pytest.param(set(), {"tickets"}, set(), None, True, UnreachableServer("tickets"), id="key-must-declare"),
+        pytest.param(set(), set(), set(), ("tickets",), False, {"tickets": "Reader"}, id="org-list-is-the-ceiling"),
+        pytest.param({"wiki"}, set(), set(), ("wiki", "tickets"), False, UnreachableServer("tickets"), id="org-caps"),
+        pytest.param({_NO_SERVERS}, {"tickets"}, set(), None, False, UnreachableServer("tickets"), id="empty-group"),
+    ],
+)
+def test_a_grant_is_accepted_only_on_a_server_admission_lets_the_key_reach(
+    key: set[str],
+    team: set[str],
+    groups: set[str],
+    org: tuple[str, ...] | None,
+    require_key_access: bool,
+    expected: object,
+) -> None:
+    reachable: Final = grant_reachable_servers(
+        key_servers=key,
+        team_servers=team,
+        group_servers=groups,
+        org_servers=org,
+        require_key_access=require_key_access,
+    )
+    profiles: Final = {"tickets": (StaticAuthProfile(id="Reader", auth_type=MCPAuth.bearer_token),)}
+    assert canonicalize_grants({"tickets": "reader"}, profiles, reachable=reachable) == expected
+
+
+@pytest.mark.asyncio
+async def test_grant_reach_fails_closed_when_org_ceiling_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    failing_prisma: Final = MagicMock()
+    failing_prisma.db.litellm_organizationtable.find_unique = AsyncMock(side_effect=RuntimeError("org db down"))
+    monkeypatch.setattr(proxy_server, "prisma_client", failing_prisma)
+    perm: Final = LiteLLM_ObjectPermissionTable(object_permission_id="op-1", mcp_servers=["tickets"])
+    reach: Final = await MCPRequestHandler.grant_reach(perm, {"tickets"}, org_id="org-1")
+    assert reach == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_grant_reach_fails_closed_when_team_org_lookup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    failing_prisma: Final = MagicMock()
+    failing_prisma.db.litellm_teamtable.find_unique = AsyncMock(side_effect=RuntimeError("team db down"))
+    monkeypatch.setattr(proxy_server, "prisma_client", failing_prisma)
+    perm: Final = LiteLLM_ObjectPermissionTable(object_permission_id="op-1", mcp_servers=["tickets"])
+    reach: Final = await MCPRequestHandler.grant_reach(perm, {"tickets"}, team_id="team-1")
+    assert reach == frozenset()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("own", "toolsets", "expected"),
+    [
+        pytest.param(["tickets", "wiki"], None, frozenset({"tickets"}), id="intersects-own-and-group"),
+        pytest.param([], None, frozenset({"tickets"}), id="group-ceiling-when-own-empty"),
+        pytest.param([], ["ts-1"], frozenset(), id="empty-toolset-fails-closed"),
+    ],
+)
+async def test_grant_reach_intersects_agent_access_groups(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    own: list[str],
+    toolsets: list[str] | None,
+    expected: frozenset[str],
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.types.access_group import AccessGroupResponse
+
+    rust_auth_stores.access_group.reader["ag-1"] = AccessGroupResponse.model_construct(
+        access_group_id="ag-1",
+        access_group_name="ag-1",
+        access_mcp_server_ids=["tickets"],
+    )
+    fake_prisma: Final = MagicMock()
+    fake_prisma.db.litellm_mcptoolsettable.find_many = AsyncMock(return_value=[])
+    monkeypatch.setattr(proxy_server, "prisma_client", fake_prisma)
+    perm: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="op-agent",
+        mcp_servers=own or None,
+        mcp_toolsets=toolsets,
+    )
+    reach: Final = await MCPRequestHandler.grant_reach(perm, {"tickets"}, agent_access_group_ids=("ag-1",))
+    assert reach == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("respects_scope", "expected"),
+    [
+        pytest.param(False, frozenset({"tickets", "open-srv"}), id="includes-allow-all-keys"),
+        pytest.param(True, frozenset({"tickets"}), id="excludes-allow-all-keys-when-scoped"),
+    ],
+)
+async def test_grant_reach_handles_allow_all_keys_open_servers(
+    monkeypatch: pytest.MonkeyPatch,
+    respects_scope: bool,
+    expected: frozenset[str],
+) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.proxy_server import general_settings
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    open_server: Final = MCPServer(
+        server_id="open-srv",
+        name="open-srv",
+        url="https://open.example/mcp",
+        transport=MCPTransport.http,
+        allow_all_keys=True,
+    )
+    monkeypatch.setitem(global_mcp_server_manager.registry, "open-srv", open_server)
+    monkeypatch.setitem(general_settings, "mcp_allow_all_keys_respects_mcp_scope", respects_scope)
+    perm: Final = LiteLLM_ObjectPermissionTable(object_permission_id="op-1", mcp_servers=["tickets"])
+    reach: Final = await MCPRequestHandler.grant_reach(perm, {"tickets"})
+    assert reach == expected
+
+
+@pytest.mark.asyncio
+async def test_grant_reach_applies_org_limit_with_agent_access_groups(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    from litellm.types.access_group import AccessGroupResponse
+
+    rust_auth_stores.access_group.reader["ag-1"] = AccessGroupResponse.model_construct(
+        access_group_id="ag-1",
+        access_group_name="ag-1",
+        access_mcp_server_ids=["tickets"],
+    )
+    rust_auth_stores.organization.error = RuntimeError("org db down")
+    perm: Final = LiteLLM_ObjectPermissionTable(object_permission_id="op-agent", mcp_servers=["tickets"])
+    reach: Final = await MCPRequestHandler.grant_reach(
+        perm, {"tickets"}, org_id="org-1", agent_access_group_ids=("ag-1",)
+    )
+    assert reach == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_grant_reach_limits_unscoped_key_to_open_servers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.proxy_server import general_settings
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    open_server: Final = MCPServer(
+        server_id="open-srv",
+        name="open-srv",
+        url="https://open.example/mcp",
+        transport=MCPTransport.http,
+        allow_all_keys=True,
+    )
+    monkeypatch.setitem(global_mcp_server_manager.registry, "open-srv", open_server)
+    unscoped: Final = LiteLLM_ObjectPermissionTable(object_permission_id="op-unscoped", mcp_servers=None)
+    for respects_scope in (False, True):
+        monkeypatch.setitem(general_settings, "mcp_allow_all_keys_respects_mcp_scope", respects_scope)
+        reach = await MCPRequestHandler.grant_reach(unscoped, {"tickets", "open-srv"})
+        assert reach == frozenset({"open-srv"})
+    scoped_empty: Final = LiteLLM_ObjectPermissionTable(object_permission_id="op-empty", mcp_servers=[])
+    monkeypatch.setitem(general_settings, "mcp_allow_all_keys_respects_mcp_scope", True)
+    assert await MCPRequestHandler.grant_reach(scoped_empty, {"tickets", "open-srv"}) == frozenset()
