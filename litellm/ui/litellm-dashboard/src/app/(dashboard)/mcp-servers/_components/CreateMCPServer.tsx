@@ -53,6 +53,9 @@ import { StdioDisabledBanner, TransportSelectItems } from "./StdioAvailability";
 import MCPPermissionManagement from "./MCPPermissionManagement";
 import OpenAPIFormSection, { OpenAPIKeyTool } from "./OpenAPIFormSection";
 import MCPLogoSelector from "./MCPLogoSelector";
+import AdditionalAuthProfilesSection from "./AdditionalAuthProfilesSection";
+import DefaultCredentialHeader from "./DefaultCredentialHeader";
+import { profilesAllowedFor, type AdditionalAuthDraft } from "./additionalAuthProfiles";
 import EnvVarsSection from "./EnvVarsSection";
 import { isAdminRole } from "@/utils/roles";
 import { validateMCPServerUrl, validateMCPServerName } from "./utils";
@@ -120,10 +123,12 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
   } | null>(null);
   const [aliasManuallyEdited, setAliasManuallyEdited] = useState(false);
   const [allowedTools, setAllowedTools] = useState<string[]>([]);
+  const [additionalAuth, setAdditionalAuth] = useState<readonly AdditionalAuthDraft[]>([]);
   const [hasToolAllowlistInteraction, setHasToolAllowlistInteraction] = useState(false);
   const [toolNameToDisplayName, setToolNameToDisplayName] = useState<Record<string, string>>({});
   const [toolNameToDescription, setToolNameToDescription] = useState<Record<string, string>>({});
   const [transportType, setTransportType] = useState<string>("");
+  const profilesAllowed = profilesAllowedFor(transportType);
   const [keyTools, setKeyTools] = useState<OpenAPIKeyTool[]>([]);
   const [oauthAccessToken, setOauthAccessToken] = useState<string | null>(null);
   const [logoUrl, setLogoUrl] = useState<string | undefined>(undefined);
@@ -179,6 +184,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
       aliasManuallyEdited,
       logoUrl,
       authorizedIdentity,
+      additionalAuth,
     });
   };
 
@@ -340,6 +346,9 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     if (restored.logoUrl) {
       setLogoUrl(restored.logoUrl);
     }
+    if (restored.additionalAuth) {
+      setAdditionalAuth(restored.additionalAuth);
+    }
   }, [form, setModalVisible]);
 
   React.useEffect(() => {
@@ -429,6 +438,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
       toolNameToDescription,
       logoUrl,
       dcrClient: dcrClientRef.current,
+      additionalAuth: profilesAllowed ? additionalAuth : [],
     });
     if (built.kind !== "ok") {
       toast.fromError(createPayloadErrorMessage(built, t));
@@ -483,6 +493,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
         setCostConfig({});
         clearTools();
         setAllowedTools([]);
+        setAdditionalAuth([]);
         setHasToolAllowlistInteraction(false);
         setAliasManuallyEdited(false);
         setLogoUrl(undefined);
@@ -507,6 +518,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     setCostConfig({});
     clearTools();
     setAllowedTools([]);
+    setAdditionalAuth([]);
     setHasToolAllowlistInteraction(false);
     setAliasManuallyEdited(false);
     setLogoUrl(undefined);
@@ -566,6 +578,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
       setFormValues({});
       setOauthAccessToken(null);
       clearTools();
+      setAdditionalAuth([]);
       resetOAuthFlow();
       setAuthorizedIdentity(undefined);
       dcrClientRef.current = null;
@@ -855,11 +868,12 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                     <Collapsible defaultOpen className="mb-4">
                       <CollapsibleTrigger className="group flex w-full items-center justify-between gap-4 py-2 text-left">
                         <span className="text-sm font-semibold text-foreground">
-                          {t("mcpServers.createMcpServer.auth.sectionTitle")}
+                          {t("mcpServers.additionalAuth.title")}
                         </span>
                         <ChevronDown className="size-4 text-muted-foreground transition-transform group-data-[panel-open]:rotate-180" />
                       </CollapsibleTrigger>
                       <CollapsibleContent keepMounted className="space-y-6 pt-2">
+                        <DefaultCredentialHeader />
                         <MountedFormField
                           label={t("mcpServers.createMcpServer.auth.typeLabel")}
                           name="auth_type"
@@ -942,11 +956,15 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                         {isTokenExchangeAuthType && <TokenExchangeFormFields />}
 
                         {isIdJagAuthType && <IdJagFormFields />}
+
+                        {isAwsSigV4AuthType && <AwsSigV4Fields />}
+
+                        {isAdmin && profilesAllowed && (
+                          <AdditionalAuthProfilesSection value={additionalAuth} onChange={setAdditionalAuth} />
+                        )}
                       </CollapsibleContent>
                     </Collapsible>
                   )}
-
-                  {transportType !== "stdio" && transportType !== "" && isAwsSigV4AuthType && <AwsSigV4Fields />}
 
                   {/* Stdio Configuration - only show for stdio transport */}
                   {transportType === "stdio" && !stdioEnabled && <StdioDisabledBanner />}

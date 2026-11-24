@@ -4735,22 +4735,10 @@ export const approveMCPServer = async (accessToken: string, serverId: string) =>
 
 export const rejectMCPServer = async (accessToken: string, serverId: string, reviewNotes?: string) => {
   try {
-    const url = (proxyBaseUrl ? `${proxyBaseUrl}` : "") + `/v1/mcp/server/${encodeURIComponent(serverId)}/reject`;
-    const response = await fetch(url, {
-      method: HTTP_REQUEST.PUT,
-      headers: {
-        [globalLitellmHeaderName]: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ review_notes: reviewNotes ?? null }),
+    return await apiClient.put(`/v1/mcp/server/${encodeURIComponent(serverId)}/reject`, {
+      accessToken,
+      body: { review_notes: reviewNotes ?? null },
     });
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      const errorMessage = deriveErrorMessage(errorData);
-      handleError(errorMessage);
-      throw new Error(errorMessage);
-    }
-    return response.json();
   } catch (error) {
     console.error("Failed to reject MCP server:", error);
     throw error;

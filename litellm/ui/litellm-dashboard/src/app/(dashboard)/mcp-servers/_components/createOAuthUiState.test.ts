@@ -2,6 +2,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { setSecureItem } from "@/utils/secureStorage";
+import { newProfileDraft } from "./additionalAuthProfiles";
 import { CreateUiSnapshot, readCreateUiSnapshot, writeCreateUiSnapshot } from "./createOAuthUiState";
 
 const STORAGE_KEY = "litellm-mcp-oauth-create-state";
@@ -16,6 +17,7 @@ const fullSnapshot: CreateUiSnapshot = {
   aliasManuallyEdited: true,
   logoUrl: "https://cdn/logo.png",
   authorizedIdentity: "identity-abc",
+  additionalAuth: [],
 };
 
 const seedRaw = (value: unknown) => setSecureItem(STORAGE_KEY, JSON.stringify(value));
@@ -39,6 +41,21 @@ describe("createOAuthUiState", () => {
     writeCreateUiSnapshot(fullSnapshot);
     // secureStorage base64-encodes; a readable url in the raw value would mean the encoding was lost.
     expect(window.sessionStorage.getItem(STORAGE_KEY)).not.toContain("https://example.com/mcp");
+  });
+
+  it("keeps the auth profile drafts across the redirect but not their secrets", () => {
+    const draft = {
+      ...newProfileDraft(),
+      id: "bots",
+      client_id: "app",
+      client_secret: "s3cret",
+      authentication_token: "tok",
+    };
+    writeCreateUiSnapshot({ ...fullSnapshot, additionalAuth: [draft] });
+
+    const restored = readCreateUiSnapshot()?.additionalAuth;
+
+    expect(restored).toEqual([{ ...draft, client_id: "", client_secret: "", authentication_token: "" }]);
   });
 
   it("consumes the snapshot so a second mount cannot replay it", () => {

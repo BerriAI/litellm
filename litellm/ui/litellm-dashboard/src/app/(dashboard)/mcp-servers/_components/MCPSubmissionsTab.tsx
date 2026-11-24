@@ -31,6 +31,7 @@ import { rejectionSchema } from "./ConfirmDialog/schema";
 import { FIELD_GROUPS, MCP_REQUIRED_FIELD_DEFS, SETTINGS_KEY } from "./MCPStandardsSettings";
 import { toSubmissionRulesValues, toggleRequiredField } from "./SubmissionRulesPanel/mapper";
 import { submissionRulesSchema } from "./SubmissionRulesPanel/schema";
+import { submitFailureReason } from "./additionalAuthProfiles";
 
 const DEFAULT_TRANSPORT = "sse";
 
@@ -643,8 +644,8 @@ export function MCPSubmissionsTab({ accessToken }: MCPSubmissionsTabProps) {
       await rejectMCPServer(accessToken, serverId, reviewNotes);
       await fetchData();
       toast.success(t("mcpServers.submissionsTab.toasts.rejected", { serverName }));
-    } catch {
-      toast.fromError(t("mcpServers.submissionsTab.toasts.rejectFailed"));
+    } catch (error) {
+      toast.fromError(t("mcpServers.submissionsTab.toasts.rejectFailed", { reason: submitFailureReason(error, t) }));
     } finally {
       setConfirmAction(null);
     }

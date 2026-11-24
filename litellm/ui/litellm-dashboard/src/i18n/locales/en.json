@@ -13136,7 +13136,11 @@
       },
       "errors": {
         "invalidProfile": "Fix auth profile \"{{id}}\" before saving.",
-        "missingProfileId": "Give every auth profile an ID before saving."
+        "missingProfileId": "Give every auth profile an ID before saving.",
+        "heldBy": "Held by {{holders}}."
+      },
+      "view": {
+        "title": "Additional profiles"
       }
     },
     "duplicateServerCheck": {
@@ -13852,7 +13856,8 @@
         }
       },
       "toasts": {
-        "deleted": "Deleted MCP Server successfully"
+        "deleted": "Deleted MCP Server successfully",
+        "deleteFailed": "Failed to delete MCP Server: {{reason}}"
       },
       "missingAuth": "Missing required authentication parameters.",
       "header": {
@@ -13937,7 +13942,7 @@
         "approved": "MCP server \"{{serverName}}\" approved",
         "approveFailed": "Failed to approve MCP server",
         "rejected": "MCP server \"{{serverName}}\" rejected",
-        "rejectFailed": "Failed to reject MCP server"
+        "rejectFailed": "Failed to reject MCP server: {{reason}}"
       },
       "stats": {
         "total": "Total Submitted"

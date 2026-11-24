@@ -802,6 +802,33 @@ describe("fetchMCPServerHealth", () => {
   );
 });
 
+describe("rejectMCPServer", () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  it("puts the review notes to the reject route", async () => {
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response("{}", { status: 200 }));
+    global.fetch = mockFetch;
+
+    await Networking.rejectMCPServer("test-token", "srv 1", "not ready");
+
+    const [url, init] = mockFetch.mock.calls[0];
+    expect(String(url)).toMatch(/\/v1\/mcp\/server\/srv%201\/reject$/);
+    expect(init?.method).toBe("PUT");
+    expect(init?.body).toBe(JSON.stringify({ review_notes: "not ready" }));
+  });
+
+  it("fails with the response's status and body, so a conflict can name who holds the server", async () => {
+    const body = { detail: { error: "Still granted.", grants: [{ kind: "key", name: "nightly-bot" }] } };
+    global.fetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify(body), { status: 409 }));
+
+    await expect(Networking.rejectMCPServer("test-token", "srv")).rejects.toMatchObject({ status: 409, body });
+  });
+});
+
 describe("getAutoRouterClassifierDefaultPromptCall", () => {
   const originalFetch = global.fetch;
 

@@ -1,11 +1,14 @@
 import type { ParseKeys, TFunction } from "i18next";
 import { v4 as uuidv4 } from "uuid";
+import { z } from "zod";
 import {
   MCP_OAUTH2_FLOW_M2M,
   TRANSPORT,
   type AdditionalAuthProfile,
   type TokenEndpointAuthMethod,
 } from "@/components/mcp_tools/types";
+import { ApiError } from "@/lib/http/client";
+import { mcpSubmitErrorReason } from "./duplicateServerCheck";
 
 const DEFAULT_PROFILE_ID = "default";
 const PROFILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -199,3 +202,16 @@ export const additionalAuthEntry = (
   drafts: readonly AdditionalAuthDraft[] | null | undefined,
 ): { readonly additional_auth?: readonly AdditionalAuthProfile[] } =>
   drafts === null || drafts === undefined ? {} : { additional_auth: drafts.map(draftToProfile) };
+
+const grantConflictBody = z.object({
+  detail: z.object({ grants: z.array(z.object({ kind: z.string(), name: z.string() })) }),
+});
+
+/** Why a save or delete failed. A 409 over a profile or server that keys or teams still use also names them. */
+export const submitFailureReason = (error: unknown, t: TFunction): string => {
+  const reason = mcpSubmitErrorReason(error);
+  const conflict = error instanceof ApiError && error.status === 409 ? grantConflictBody.safeParse(error.body) : null;
+  if (!conflict?.success) return reason;
+  const holders = conflict.data.detail.grants.map(({ kind, name }) => `${kind} ${name}`).join(", ");
+  return reason.includes(holders) ? reason : `${reason} ${t("mcpServers.additionalAuth.errors.heldBy", { holders })}`;
+};

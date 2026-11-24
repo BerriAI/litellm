@@ -2,6 +2,8 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as networking from "@/components/networking";
+import { toast } from "@/lib/toast";
+import { getSecureItem } from "@/utils/secureStorage";
 import { setToken } from "@/utils/mcpTokenStore";
 import CreateMCPServer from "./CreateMCPServer";
 import { selectOption } from "./testUtils";
@@ -35,6 +37,7 @@ const oauthHook = vi.hoisted(() => ({
     | null,
   getCredentials: null as (() => Record<string, unknown> | undefined) | null,
   getTemporaryPayload: null as (() => Record<string, unknown> | null) | null,
+  onBeforeRedirect: null as (() => void) | null,
 }));
 vi.mock("@/hooks/useMcpOAuthFlow", () => ({
   useMcpOAuthFlow: (opts: {
@@ -44,7 +47,9 @@ vi.mock("@/hooks/useMcpOAuthFlow", () => ({
     ) => void;
     getCredentials?: () => Record<string, unknown> | undefined;
     getTemporaryPayload?: () => Record<string, unknown> | null;
+    onBeforeRedirect?: () => void;
   }) => {
+    oauthHook.onBeforeRedirect = opts.onBeforeRedirect ?? null;
     oauthHook.onTokenReceived = opts.onTokenReceived;
     oauthHook.getCredentials = opts.getCredentials ?? null;
     oauthHook.getTemporaryPayload = opts.getTemporaryPayload ?? null;
@@ -2343,5 +2348,189 @@ describe("CreateMCPServer dcr_bridge toggle", () => {
 
     const payload = await submitCreate();
     expect(payload.dcr_bridge).toBe(true);
+  });
+});
+
+describe("CreateMCPServer additional auth profiles", () => {
+  const createdServer = {
+    server_id: "new-server-profiles",
+    server_name: "Profiles_Server",
+    url: "https://example.com/mcp",
+    transport: "http",
+    auth_type: "none",
+    created_at: "2024-01-01T00:00:00Z",
+    created_by: "user-1",
+    updated_at: "2024-01-01T00:00:00Z",
+    updated_by: "user-1",
+  };
+  const TOKEN_URL = "https://auth.example.com/token";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(networking.createMCPServer).mockResolvedValue(createdServer);
+  });
+
+  async function fillServerFields() {
+    await selectOption("Transport Type", "Streamable HTTP");
+    await screen.findByPlaceholderText("https://your-mcp-server.com");
+    await act(async () => {
+      fireEvent.change(getServerNameInput(), { target: { value: "Profiles_Server" } });
+      fireEvent.change(screen.getByPlaceholderText("https://your-mcp-server.com"), {
+        target: { value: "https://example.com/mcp" },
+      });
+    });
+    await selectOption("Authentication", "None");
+  }
+
+  const change = (label: string, value: string) =>
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+  const addOauthProfile = (id: string) => {
+    fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
+    if (id !== "") change("Profile ID", id);
+    change("Client ID", "bot-app");
+    change("Client secret", "s3cret");
+    change("Token URL", TOKEN_URL);
+  };
+
+  async function submit() {
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Add MCP Server" }));
+    });
+    await waitFor(() => expect(networking.createMCPServer).toHaveBeenCalledTimes(1));
+    return vi.mocked(networking.createMCPServer).mock.calls[0][1] as Record<string, unknown>;
+  }
+
+  it("sends the profile an admin adds in the additional_auth key", async () => {
+    render(<CreateMCPServer {...defaultProps} />);
+    await fillServerFields();
+    addOauthProfile("tickets-bots");
+
+    expect((await submit()).additional_auth).toEqual([
+      {
+        id: "tickets-bots",
+        auth_type: "oauth2",
+        oauth2_flow: "client_credentials",
+        client_id: "bot-app",
+        client_secret: "s3cret",
+        token_url: TOKEN_URL,
+      },
+    ]);
+  });
+
+  it("lists the default credential first, removes only named rows, and saves each where it belongs", async () => {
+    render(<CreateMCPServer {...defaultProps} />);
+    await fillServerFields();
+    await selectOption("Authentication", "Bearer Token");
+    fireEvent.change(await screen.findByPlaceholderText("Enter token or secret"), {
+      target: { value: "default-token" },
+    });
+    addOauthProfile("tickets-bots");
+    fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
+
+    expect(screen.getByText("default")).toBeInTheDocument();
+    expect(screen.getByText("Used when a key, team or agent hasn't picked one")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /^Remove auth profile/ })).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Remove auth profile 2" }));
+    expect(screen.getAllByRole("button", { name: /^Remove auth profile/ })).toHaveLength(1);
+
+    const payload = await submit();
+    expect(payload.auth_type).toBe("bearer_token");
+    expect(payload.credentials).toEqual({ auth_value: "default-token" });
+    expect(payload.additional_auth).toEqual([
+      {
+        id: "tickets-bots",
+        auth_type: "oauth2",
+        oauth2_flow: "client_credentials",
+        client_id: "bot-app",
+        client_secret: "s3cret",
+        token_url: TOKEN_URL,
+      },
+    ]);
+  });
+
+  it("keeps the default credential on an OpenAPI server but offers no named rows", async () => {
+    render(<CreateMCPServer {...defaultProps} />);
+    await selectOption("Transport Type", "OpenAPI Spec");
+
+    expect(await screen.findByText("default")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add credential" })).not.toBeInTheDocument();
+  });
+
+  it("sends no additional_auth key when the admin adds no profile", async () => {
+    render(<CreateMCPServer {...defaultProps} />);
+    await fillServerFields();
+
+    expect(Object.keys(await submit())).not.toContain("additional_auth");
+  });
+
+  it("asks for a missing profile id instead of quoting an empty one", async () => {
+    render(<CreateMCPServer {...defaultProps} />);
+    await fillServerFields();
+    addOauthProfile("");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Add MCP Server" }));
+    });
+
+    expect(toast.fromError).toHaveBeenCalledWith("Give every auth profile an ID before saving.");
+    expect(networking.createMCPServer).not.toHaveBeenCalled();
+  });
+
+  it("restores profile drafts after the OAuth redirect without storing their secrets", async () => {
+    const beforeRedirect = render(<CreateMCPServer {...defaultProps} />);
+    await fillServerFields();
+    addOauthProfile("tickets-bots");
+    act(() => oauthHook.onBeforeRedirect?.());
+    expect(getSecureItem("litellm-mcp-oauth-create-state")).not.toContain("s3cret");
+    beforeRedirect.unmount();
+
+    render(<CreateMCPServer {...defaultProps} />);
+
+    expect(await screen.findByLabelText("Profile ID")).toHaveValue("tickets-bots");
+    expect(screen.getByLabelText("Token URL")).toHaveValue(TOKEN_URL);
+    expect(screen.getByLabelText("Client ID")).toHaveValue("");
+    expect(screen.getByLabelText("Client secret")).toHaveValue("");
+  });
+
+  it("does not send the profiles of a dismissed create on the next one", async () => {
+    const { rerender } = render(<CreateMCPServer {...defaultProps} />);
+    await fillServerFields();
+    addOauthProfile("tickets-bots");
+    rerender(<CreateMCPServer {...defaultProps} isModalVisible={false} />);
+    rerender(<CreateMCPServer {...defaultProps} isModalVisible={true} />);
+    await fillServerFields();
+
+    expect(Object.keys(await submit())).not.toContain("additional_auth");
+  });
+
+  it("drops profile drafts when the transport changes to OpenAPI", async () => {
+    render(<CreateMCPServer {...defaultProps} />);
+    await fillServerFields();
+    addOauthProfile("tickets-bots");
+    await selectOption("Transport Type", "OpenAPI Spec");
+    const specInput = await screen.findByPlaceholderText("https://petstore3.swagger.io/api/v3/openapi.json");
+    await act(async () => {
+      fireEvent.change(specInput, { target: { value: "https://example.com/openapi.json" } });
+    });
+
+    expect(Object.keys(await submit())).not.toContain("additional_auth");
+  });
+
+  it.each(["Standard Input/Output", "OpenAPI Spec"])(
+    "does not offer profiles when the transport is %s",
+    async (transport) => {
+      render(<CreateMCPServer {...defaultProps} />);
+      await selectOption("Transport Type", transport);
+
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Add credential" })).not.toBeInTheDocument());
+    },
+  );
+
+  it("does not offer profiles to a non-admin submitting for review", async () => {
+    render(<CreateMCPServer {...defaultProps} userRole="Internal User" />);
+    await selectOption("Transport Type", "Streamable HTTP");
+    await screen.findByPlaceholderText("https://your-mcp-server.com");
+
+    expect(screen.queryByRole("button", { name: "Add credential" })).not.toBeInTheDocument();
   });
 });

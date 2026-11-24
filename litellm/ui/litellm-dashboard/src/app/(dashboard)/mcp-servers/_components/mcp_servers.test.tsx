@@ -9,6 +9,8 @@ import MCPServers, { compareServers } from "./mcp_servers";
 import type { McpServerSortKey } from "./useMcpServersUrlState";
 import type { MCPServer } from "@/components/mcp_tools/types";
 import * as networking from "@/components/networking";
+import { ApiError } from "@/lib/http/client";
+import { toast } from "@/lib/toast";
 
 // Mock the networking module
 vi.mock("@/components/networking", () => ({
@@ -294,6 +296,38 @@ describe("MCPServers", () => {
       await act(async () => finishDelete());
     }
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+  });
+
+  it("names the keys and teams that still use a profile of the server the admin tried to delete", async () => {
+    const server = {
+      created_at: "",
+      updated_at: "",
+      server_id: "granted",
+      server_name: "Granted",
+      created_by: "u",
+      updated_by: "u",
+    };
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([server]);
+    vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
+    const body = {
+      detail: { error: "MCP auth profiles are still granted.", grants: [{ kind: "key", name: "nightly-bot" }] },
+    };
+    vi.mocked(networking.deleteMCPServer).mockRejectedValue(new ApiError("conflict", 409, body));
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <MCPServers {...defaultProps} />
+      </QueryClientProvider>,
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Server actions" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Delete MCP Server?" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+
+    await waitFor(() =>
+      expect(toast.fromError).toHaveBeenCalledWith(
+        "Failed to delete MCP Server: MCP auth profiles are still granted. Held by key nightly-bot.",
+      ),
+    );
   });
 
   it("filters servers by access group", async () => {

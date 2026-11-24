@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
 import type { TFunction } from "i18next";
+import { describe, expect, it } from "vitest";
 import type { AdditionalAuthProfile } from "@/components/mcp_tools/types";
+import { ApiError } from "@/lib/http/client";
 import {
   PROFILE_KIND,
   additionalAuthEntry,
@@ -13,6 +14,7 @@ import {
   profileProblem,
   requiredFields,
   profilesAllowedFor,
+  submitFailureReason,
   sameProfileDrafts,
   type AdditionalAuthDraft,
 } from "./additionalAuthProfiles";
@@ -346,5 +348,36 @@ describe("invalidProfileMessage", () => {
 
   it("asks for an ID when the profile has none", () => {
     expect(invalidProfileMessage("", t)).toBe("mcpServers.additionalAuth.errors.missingProfileId:undefined");
+  });
+});
+
+describe("submitFailureReason", () => {
+  const t = ((key: string, options?: { holders: string }) => `${key}:${options?.holders}`) as unknown as TFunction;
+  const grants = [
+    { kind: "key", name: "nightly-bot" },
+    { kind: "team", name: "platform" },
+  ];
+  const conflict = (detail: unknown, status = 409) => new ApiError("conflict", status, { detail });
+
+  it.each([
+    [
+      "a 409 that lists its holders",
+      conflict({ error: "Still granted.", grants }),
+      "Still granted. mcpServers.additionalAuth.errors.heldBy:key nightly-bot, team platform",
+    ],
+    [
+      "a 409 whose message already names them",
+      conflict({ error: "Held by key nightly-bot, team platform", grants }),
+      "Held by key nightly-bot, team platform",
+    ],
+    ["a 409 with a plain message", conflict("Still granted to key nightly-bot"), "Still granted to key nightly-bot"],
+    ["a 409 with an empty holder list", conflict({ error: "Still granted.", grants: [] }), "Still granted."],
+    ["a 400 that carries holders", conflict({ error: "Bad profile", grants }, 400), "Bad profile"],
+  ])("explains %s", (_name, error, expected) => {
+    expect(submitFailureReason(error, t)).toBe(expected);
+  });
+
+  it("falls back to the error's own message for anything that is not an API error", () => {
+    expect(submitFailureReason(new Error("network down"), t)).toBe("network down");
   });
 });

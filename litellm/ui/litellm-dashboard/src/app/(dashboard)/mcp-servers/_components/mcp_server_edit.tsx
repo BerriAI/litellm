@@ -50,11 +50,21 @@ import TokenExchangeFormFields from "./TokenExchangeFormFields";
 import IdJagFormFields from "./IdJagFormFields";
 import OAuthFormFields from "./OAuthFormFields";
 import MCPLogoSelector from "./MCPLogoSelector";
+import AdditionalAuthProfilesSection from "./AdditionalAuthProfilesSection";
+import {
+  draftFromProfile,
+  draftsWithoutSecrets,
+  profilesAllowedFor,
+  sameProfileDrafts,
+  submitFailureReason,
+  type AdditionalAuthDraft,
+} from "./additionalAuthProfiles";
 import EnvVarsSection from "./EnvVarsSection";
+import DefaultCredentialHeader from "./DefaultCredentialHeader";
 import { validateMCPServerUrl, validateMCPServerName, normalizeToolOverrideMap } from "./utils";
 import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
 import { EditServerFormValues, buildEditServerPayload, editPayloadErrorMessage } from "./editServerPayload";
-import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
+import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer } from "./duplicateServerCheck";
 import { toast } from "@/lib/toast";
 import { getEditToolPreview } from "./editToolPreview";
 import { useMcpOAuthFlow, type McpDcrCredentials } from "@/hooks/useMcpOAuthFlow";
@@ -178,6 +188,11 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
   const [toolsError, setToolsError] = useState<string | null>(null);
   const [aliasManuallyEdited, setAliasManuallyEdited] = useState(false);
   const [removeStoredApp, setRemoveStoredApp] = useState(false);
+  const [editedAuthProfiles, setEditedAuthProfiles] = useState<readonly AdditionalAuthDraft[] | null>(null);
+  const loadedAuthProfiles = React.useMemo(
+    () => (mcpServer.additional_auth ?? []).map(draftFromProfile),
+    [mcpServer.additional_auth],
+  );
   // Set when the upstream identity (url/endpoints) changed while a declared app is present, so the
   // section warns that the saved app may not match the new upstream (the app is kept, not wiped).
   const [appMayNotMatchUpstream, setAppMayNotMatchUpstream] = useState(false);
@@ -191,6 +206,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
   const transportType = mountedValues.transport as string | undefined;
   const isStdioTransport = transportType === "stdio";
   const isOpenAPITransport = transportType === TRANSPORT.OPENAPI;
+  const profilesAllowed = profilesAllowedFor(transportType, Boolean(mountedValues.is_byok ?? mcpServer.is_byok));
   const isMCPTransport = !isStdioTransport && !isOpenAPITransport;
   const shouldShowAuthValueField = authType ? AUTH_TYPES_REQUIRING_AUTH_VALUE.includes(authType) : false;
   const isOAuthAuthType = authType === AUTH_TYPE.OAUTH2;
@@ -238,6 +254,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
           allowedTools,
           hasToolAllowlistInteraction,
           aliasManuallyEdited,
+          additionalAuth: editedAuthProfiles === null ? undefined : draftsWithoutSecrets(editedAuthProfiles),
         }),
       );
     } catch (err) {
@@ -361,6 +378,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
     // stored app, and a stale warning would show on a server whose upstream did not change.
     setAppMayNotMatchUpstream(false);
     setRemoveStoredApp(false);
+    setEditedAuthProfiles(null);
   }, [mcpServer.server_id, initialValues, form]);
 
   // Initialize cost config from existing server data
@@ -430,6 +448,9 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       }
       if (typeof parsed.aliasManuallyEdited === "boolean") {
         setAliasManuallyEdited(parsed.aliasManuallyEdited);
+      }
+      if (Array.isArray(parsed.additionalAuth)) {
+        setEditedAuthProfiles(parsed.additionalAuth);
       }
     } catch (err) {
       console.error("Failed to restore MCP edit state", err);
@@ -757,6 +778,11 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       toast.fromError(t(DUPLICATE_IDENTIFIER_MESSAGE_KEY));
       return;
     }
+    const profilesClearedByHost = loadedAuthProfiles.length > 0 ? [] : null;
+    const changedAuthProfiles =
+      editedAuthProfiles === null || sameProfileDrafts(editedAuthProfiles, loadedAuthProfiles)
+        ? null
+        : editedAuthProfiles;
     try {
       const uiState = {
         dcrClient: dcrClientRef.current,
@@ -769,6 +795,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         toolNameToDisplayName,
         toolNameToDescription,
         removeStoredApp,
+        additionalAuth: profilesAllowed ? changedAuthProfiles : profilesClearedByHost,
       };
       const built = buildEditServerPayload(values, uiState);
       if (built.kind !== "ok") {
@@ -820,9 +847,10 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
 
       toast.success(t("mcpServers.serverEdit.toasts.updated"));
       setAppMayNotMatchUpstream(false);
+      setEditedAuthProfiles(null);
       onSuccess(updated);
     } catch (error: any) {
-      const reason = mcpSubmitErrorReason(error);
+      const reason = submitFailureReason(error, t);
       toast.fromError(
         reason
           ? t("mcpServers.serverEdit.toasts.updateFailedWithReason", { reason })
@@ -1007,6 +1035,8 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                 {/* Authentication - for HTTP, SSE, and OpenAPI */}
                 {!isStdioTransport && (
                   <>
+                    <h3 className="text-sm font-semibold">{t("mcpServers.additionalAuth.title")}</h3>
+                    <DefaultCredentialHeader />
                     <MountedFormField
                       label={t("mcpServers.serverEdit.fields.authType")}
                       name="auth_type"
@@ -1304,6 +1334,15 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                       )}
                     </MountedFormField>
                   </>
+                )}
+
+                {profilesAllowed && (
+                  <div className="mt-6">
+                    <AdditionalAuthProfilesSection
+                      value={editedAuthProfiles ?? loadedAuthProfiles}
+                      onChange={setEditedAuthProfiles}
+                    />
+                  </div>
                 )}
 
                 {/* Environment Variables Section */}
