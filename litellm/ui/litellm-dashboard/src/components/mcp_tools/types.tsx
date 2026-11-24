@@ -508,6 +508,8 @@ export interface MCPServer {
 
   /** Named upstream credentials besides the default one; reads never carry their secrets. */
   additional_auth?: AdditionalAuthProfile[] | null;
+  /** The stored profiles could not be read, so `additional_auth` is empty. */
+  auth_profiles_unreadable?: boolean;
 }
 
 export type StaticProfileAuthType = "api_key" | "bearer_token" | "basic" | "token" | "authorization";

@@ -51,6 +51,7 @@ import IdJagFormFields from "./IdJagFormFields";
 import OAuthFormFields from "./OAuthFormFields";
 import MCPLogoSelector from "./MCPLogoSelector";
 import AdditionalAuthProfilesSection from "./AdditionalAuthProfilesSection";
+import UnreadableAuthProfilesAlert from "./UnreadableAuthProfilesAlert";
 import {
   draftFromProfile,
   draftsWithoutSecrets,
@@ -783,6 +784,9 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       editedAuthProfiles === null || sameProfileDrafts(editedAuthProfiles, loadedAuthProfiles)
         ? null
         : editedAuthProfiles;
+    const authProfilesIfReadable = profilesAllowed ? changedAuthProfiles : profilesClearedByHost;
+    // An unreadable stored set is never replaced, even by a host change; the server decides.
+    const sentAuthProfiles = mcpServer.auth_profiles_unreadable ? null : authProfilesIfReadable;
     try {
       const uiState = {
         dcrClient: dcrClientRef.current,
@@ -795,7 +799,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         toolNameToDisplayName,
         toolNameToDescription,
         removeStoredApp,
-        additionalAuth: profilesAllowed ? changedAuthProfiles : profilesClearedByHost,
+        additionalAuth: sentAuthProfiles,
       };
       const built = buildEditServerPayload(values, uiState);
       if (built.kind !== "ok") {
@@ -1336,7 +1340,12 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                   </>
                 )}
 
-                {profilesAllowed && (
+                {mcpServer.auth_profiles_unreadable && (
+                  <div className="mt-6">
+                    <UnreadableAuthProfilesAlert />
+                  </div>
+                )}
+                {profilesAllowed && !mcpServer.auth_profiles_unreadable && (
                   <div className="mt-6">
                     <AdditionalAuthProfilesSection
                       value={editedAuthProfiles ?? loadedAuthProfiles}

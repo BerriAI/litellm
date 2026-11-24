@@ -121,16 +121,29 @@ describe("MCPServerView", () => {
       ],
     });
 
-    expect(screen.getByText("tickets-bots")).toBeInTheDocument();
-    expect(screen.getByText("OAuth client credentials")).toBeInTheDocument();
-    expect(screen.getByText("wiki-bots")).toBeInTheDocument();
-    expect(screen.getByText("Bearer Token")).toBeInTheDocument();
+    const rows = within(screen.getByRole("list", { name: "Credentials" })).getAllByRole("listitem");
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringMatching(/^default/),
+      "tickets-botsOAuth client credentials",
+      "wiki-botsBearer Token",
+    ]);
   });
 
-  it("shows no profile list for a server without additional profiles", () => {
-    renderView();
+  it("lists only the default credential for a server without additional profiles", () => {
+    renderView({ auth_type: "bearer_token" });
 
-    expect(screen.queryByText("Additional profiles")).not.toBeInTheDocument();
+    const rows = within(screen.getByRole("list", { name: "Credentials" })).getAllByRole("listitem");
+    expect(rows.map((row) => row.textContent)).toEqual(["defaultbearer_token"]);
+  });
+
+  it.each([
+    ["flagged unreadable", { auth_profiles_unreadable: true }, true],
+    ["flagged readable", { auth_profiles_unreadable: false }, false],
+    ["without the flag", {}, false],
+  ])("warns about stored auth profiles only when the server is %s", (_name, overrides, warned) => {
+    renderView(overrides);
+
+    expect(screen.queryByText("Auth profiles cannot be read") !== null).toBe(warned);
   });
 
   it("falls back to a placeholder name when the server has neither name nor alias", () => {

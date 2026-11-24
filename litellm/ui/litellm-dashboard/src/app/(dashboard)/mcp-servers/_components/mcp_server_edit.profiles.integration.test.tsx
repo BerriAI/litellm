@@ -308,4 +308,49 @@ describe("MCP server edit auth profiles", () => {
     expect(screen.getByLabelText("Client ID")).toHaveValue("");
     expect(screen.getByLabelText("Client secret")).toHaveValue("");
   });
+
+  describe("when the stored profiles cannot be read", () => {
+    const UNREADABLE: MCPServer = { ...BASE, auth_profiles_unreadable: true };
+
+    it("warns instead of offering the profile editor, keeping the default credential editable", () => {
+      renderEdit({ ...UNREADABLE, auth_type: "bearer_token" });
+
+      expect(screen.getByText("Auth profiles cannot be read")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Add credential" })).not.toBeInTheDocument();
+      expect(screen.getByText("default")).toBeInTheDocument();
+      expect(screen.getByPlaceholderText(/Enter token or secret/)).toBeEnabled();
+    });
+
+    it.each([
+      ["an unrelated edit", async () => change("Description", "renamed")],
+      [
+        "a switch to OpenAPI",
+        async () => {
+          await selectOption("Transport Type", "OpenAPI Spec");
+          const spec = await screen.findByPlaceholderText("https://petstore3.swagger.io/api/v3/openapi.json");
+          fireEvent.change(spec, { target: { value: "https://example.com/openapi.json" } });
+        },
+      ],
+    ])("sends no additional_auth after %s", async (_name, edit) => {
+      renderEdit(UNREADABLE);
+      await edit();
+      await save();
+
+      expect(Object.keys(await savedPayload())).not.toContain("additional_auth");
+    });
+
+    it("drops profiles restored from an earlier OAuth redirect", async () => {
+      const oauthServer = { ...BASE, auth_type: "oauth2", token_url: null, authorization_url: null };
+      const beforeRedirect = renderEdit(oauthServer as MCPServer);
+      fireEvent.click(screen.getByRole("button", { name: "Add credential" }));
+      fillNewOauthProfile();
+      act(() => oauthFlow.onBeforeRedirect?.());
+      beforeRedirect.unmount();
+
+      renderEdit({ ...oauthServer, auth_profiles_unreadable: true } as MCPServer);
+      await save();
+
+      expect(Object.keys(await savedPayload())).not.toContain("additional_auth");
+    });
+  });
 });

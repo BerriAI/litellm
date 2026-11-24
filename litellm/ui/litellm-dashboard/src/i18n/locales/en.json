@@ -13143,8 +13143,9 @@
         "missingProfileId": "Give every auth profile an ID before saving.",
         "heldBy": "Held by {{holders}}."
       },
-      "view": {
-        "title": "Additional profiles"
+      "unreadable": {
+        "title": "Auth profiles cannot be read",
+        "description": "This server has stored auth profiles that cannot be decrypted or parsed. They are hidden here and kept as they are when you save other changes."
       }
     },
     "duplicateServerCheck": {
