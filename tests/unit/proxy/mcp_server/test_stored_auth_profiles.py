@@ -11,6 +11,7 @@ from litellm.proxy.mcp_server.stored_auth_profiles import (
     ProfileEncryptionFailed,
     decrypt_auth_profiles,
     encrypt_auth_profiles,
+    hydrated_profile_fields,
 )
 
 _OAUTH: Final = {
@@ -291,3 +292,34 @@ def test_a_malformed_stored_set_refuses_the_read() -> None:
     assert decrypt_auth_profiles("tickets", False, signing_key=_KEY) == InvalidAuthProfiles(
         "additional_auth of MCP server 'tickets' must be a list"
     )
+
+
+def test_a_stored_set_fills_the_server_fields_and_an_unreadable_one_marks_only_that_server() -> None:
+    stored: Final = _stored(_OAUTH, _STATIC)
+
+    readable: Final = hydrated_profile_fields("tickets", list(stored), signing_key=_KEY)
+    assert readable == {
+        "additional_auth": parse_auth_profiles("tickets", [_OAUTH, _STATIC]),
+        "auth_profiles_unreadable": False,
+    }
+    for unreadable in ({"id": "Build"}, [_STATIC, {**_STATIC, "id": "READ"}], "[]"):
+        assert hydrated_profile_fields("tickets", unreadable, signing_key=_KEY) == {
+            "additional_auth": None,
+            "auth_profiles_unreadable": True,
+        }
+
+
+def test_a_set_stored_under_another_key_marks_the_server() -> None:
+    stored: Final = _stored(_OAUTH, _STATIC)
+
+    assert hydrated_profile_fields("tickets", list(stored), signing_key="another-key") == {
+        "additional_auth": None,
+        "auth_profiles_unreadable": True,
+    }
+
+
+def test_an_empty_stored_set_leaves_the_server_without_profiles() -> None:
+    assert hydrated_profile_fields("tickets", [], signing_key=_KEY) == {
+        "additional_auth": None,
+        "auth_profiles_unreadable": False,
+    }

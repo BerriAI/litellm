@@ -11818,6 +11818,9 @@ class _EmptyTables:
         setattr(self, table, empty)
         return empty
 
+    async def query_raw(self, _query: str, *_args: object) -> list[object]:
+        return []
+
 
 def _session_credential_storage(stores: RustAuthStores, live_user: LiteLLM_UserTable) -> SimpleNamespace:
     stores.user.rows[live_user.user_id] = live_user.model_dump()

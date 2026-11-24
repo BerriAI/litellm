@@ -1,5 +1,6 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final
 
 from nacl.exceptions import CryptoError
@@ -144,3 +145,22 @@ def decrypt_auth_profiles(
             for profile in profiles
         ),
     )
+
+
+UNREADABLE_PROFILE_FIELDS: Final[Mapping[str, object]] = MappingProxyType(
+    {"additional_auth": None, "auth_profiles_unreadable": True}
+)
+
+
+def hydrated_profile_fields(server: str, stored: object, *, signing_key: str) -> Mapping[str, object]:
+    """The server fields a stored profile set fills. A set that cannot be read marks only this server."""
+    restored: Final = decrypt_auth_profiles(server, stored, signing_key=signing_key)
+    refused: Final = (
+        restored if isinstance(restored, InvalidAuthProfiles) else profile_credentials_error(server, restored)
+    )
+    if refused is not None:
+        verbose_proxy_logger.warning(
+            "MCP server %s has unreadable auth profiles: %s", single_log_line(server), single_log_line(refused.message)
+        )
+        return UNREADABLE_PROFILE_FIELDS
+    return {"additional_auth": restored or None, "auth_profiles_unreadable": False}

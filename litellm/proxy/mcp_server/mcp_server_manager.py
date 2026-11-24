@@ -3750,6 +3750,8 @@ class MCPServerManager:
                     new_server=new_server,
                     previous_server=self.registry[mcp_server.server_id],
                 )
+                new_server.additional_auth = self.registry[mcp_server.server_id].additional_auth
+                new_server.auth_profiles_unreadable = self.registry[mcp_server.server_id].auth_profiles_unreadable
                 self.assign_unique_short_prefix(new_server)
                 self.invalidate_server_definition_caches(mcp_server.server_id)
                 self.registry[mcp_server.server_id] = new_server

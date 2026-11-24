@@ -3,11 +3,11 @@ import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from types import TracebackType
+from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
 from fastapi import HTTPException
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -37,6 +37,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # 
     get_salt_key,
 )
 from litellm.proxy.common_utils.fips import fips_mode_active
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshTokenPresented,
     credential_binding_matches,
@@ -946,6 +947,74 @@ async def get_runtime_mcp_server_rows(
         "OR": [{"approval_status": None}, {"approval_status": {"in": ["active", "approved"]}}]
     }
     return await MCPServerRepository(prisma_client, use_writer=True).table.find_many(where=where)
+
+
+_STORED_PROFILES_SQL: Final = (
+    'SELECT server_id, additional_auth, updated_at FROM "LiteLLM_MCPServerTable" WHERE additional_auth IS NOT NULL'
+)
+_UNDEFINED_COLUMN_SQLSTATE: Final = "42703"
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredProfilesRow:
+    server_id: str
+    additional_auth: JsonValue
+    updated_at: datetime
+
+
+_STORED_PROFILES_ROWS: Final = TypeAdapter(tuple[_StoredProfilesRow, ...])
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeServerRows:
+    """``torn`` names the servers whose profile set was read at another version than their row."""
+
+    rows: Sequence["prisma_db_models.LiteLLM_MCPServerTable"]
+    profiles: Mapping[str, JsonValue]
+    torn: frozenset[str]
+
+
+async def _stored_profile_rows(prisma_client: PrismaClient) -> tuple[_StoredProfilesRow, ...]:
+    """The Prisma client does not map ``additional_auth``, and a database that predates it has no profiles."""
+    try:
+        return _STORED_PROFILES_ROWS.validate_python(await prisma_client.writer_db.query_raw(_STORED_PROFILES_SQL))
+    except Exception as error:
+        if PrismaDBExceptionHandler.postgres_sqlstate(error) == _UNDEFINED_COLUMN_SQLSTATE:
+            return ()
+        raise
+
+
+def _torn_profile_sets(
+    rows: Sequence["prisma_db_models.LiteLLM_MCPServerTable"], stored: Sequence[_StoredProfilesRow]
+) -> frozenset[str]:
+    versions: Final = MappingProxyType({row.server_id: row.updated_at for row in rows})
+    return frozenset(
+        entry.server_id for entry in stored if versions.get(entry.server_id, entry.updated_at) != entry.updated_at
+    )
+
+
+async def _read_runtime_server_rows(prisma_client: PrismaClient) -> RuntimeServerRows:
+    rows: Final = await get_runtime_mcp_server_rows(prisma_client)
+    stored: Final = await _stored_profile_rows(prisma_client)
+    return RuntimeServerRows(
+        rows,
+        MappingProxyType({entry.server_id: entry.additional_auth for entry in stored}),
+        _torn_profile_sets(rows, stored),
+    )
+
+
+async def get_runtime_mcp_server_rows_with_profiles(prisma_client: PrismaClient) -> RuntimeServerRows:
+    """The rows and profile sets come from two statements, so an edit between them is read once more."""
+    first: Final = await _read_runtime_server_rows(prisma_client)
+    if not first.torn:
+        return first
+    second: Final = await _read_runtime_server_rows(prisma_client)
+    if second.torn:
+        verbose_proxy_logger.warning(
+            "MCP servers %s changed while their auth profiles were read; they stay unusable until the next refresh",
+            sorted(second.torn),
+        )
+    return second
 
 
 async def get_mcp_server(prisma_client: PrismaClient, server_id: str) -> LiteLLM_MCPServerTable | None:

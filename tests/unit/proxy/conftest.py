@@ -584,3 +584,4 @@ def _forget_email_in_use_checks() -> Iterator[None]:
     auth_checks.email_in_use_checked_at.clear()
     yield
     auth_checks.email_in_use_checked_at.clear()
+

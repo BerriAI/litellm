@@ -661,11 +661,12 @@ async def test_bulk_reads_isolate_corrupt_secret_maps(reader, field, map_algorit
     ]
     snapshot = [row.model_dump() for row in rows]
     table = SimpleNamespace(find_many=AsyncMock(return_value=rows))
-    prisma = SimpleNamespace(
-        db=SimpleNamespace(
-            litellm_mcpservertable=table, litellm_config=SimpleNamespace(find_unique=AsyncMock(return_value=None))
-        )
+    database = SimpleNamespace(
+        litellm_mcpservertable=table,
+        litellm_config=SimpleNamespace(find_unique=AsyncMock(return_value=None)),
+        query_raw=AsyncMock(return_value=[]),
     )
+    prisma = SimpleNamespace(db=database, writer_db=database)
     result = await reader(prisma, ["broken", "healthy"]) if reader is get_mcp_servers else await reader(prisma)
     items = result.items if reader is get_mcp_submissions else result
     assert [row.server_id for row in items] == ["healthy"]

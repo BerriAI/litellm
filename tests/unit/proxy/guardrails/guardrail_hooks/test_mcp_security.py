@@ -206,6 +206,7 @@ async def test_guardrail_observes_saved_server_creation_and_deletion_on_another_
         url="https://upstream.example/mcp")
     prisma = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(side_effect=([row], []))
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     prisma.db.litellm_mcptoolsettable.find_first = AsyncMock(return_value=None)
@@ -235,6 +236,7 @@ async def test_allows_saved_toolset_by_name_and_blocks_unknown_name(guardrail, c
 
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     prisma.db.litellm_mcptoolsettable.find_first = AsyncMock(side_effect=find_toolset)
@@ -259,6 +261,7 @@ async def test_allows_saved_toolset_by_name_and_blocks_unknown_name(guardrail, c
 def _prisma_whose_toolset_read_fails() -> MagicMock:
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     prisma.db.litellm_mcptoolsettable.find_first = AsyncMock(side_effect=RuntimeError("toolset table unavailable"))
@@ -378,6 +381,7 @@ def _proxy_logging_running(guardrail: MCPSecurityGuardrail) -> MagicMock:
 def _prisma_without_toolsets() -> MagicMock:
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     prisma.db.litellm_mcptoolsettable.find_first = AsyncMock(return_value=None)

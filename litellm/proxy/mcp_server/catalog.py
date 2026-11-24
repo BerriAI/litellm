@@ -26,6 +26,7 @@ from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
+from litellm.proxy.mcp_server.stored_auth_profiles import UNREADABLE_PROFILE_FIELDS, hydrated_profile_fields
 
 if TYPE_CHECKING:
     from mcp.types import ListToolsResult, PaginatedRequestParams, PaginatedResult
@@ -92,6 +93,19 @@ def configuration_identity(server: MCPServer) -> str:
             **_auth_profile_secrets_digest(server),
         },
         sort_keys=True,
+    )
+
+
+_NO_PROFILES: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _with_profiles(server: MCPServer, fields: Mapping[str, object]) -> MCPServer:
+    return server.model_copy(update=fields) if fields else server
+
+
+def _hydrated_profiles_match(server: MCPServer, fields: Mapping[str, object]) -> bool:
+    return server.additional_auth == fields.get("additional_auth") and server.auth_profiles_unreadable == fields.get(
+        "auth_profiles_unreadable", False
     )
 
 
@@ -431,8 +445,14 @@ class CatalogSnapshots:
             self._staged_routing.reset(routing_token)
 
     async def _stage_servers(
-        self, rows: Sequence[BaseModel], *, reuse_unchanged: bool
+        self,
+        rows: Sequence[BaseModel],
+        stored_profiles: Mapping[str, JsonValue],
+        torn_profiles: frozenset[str],
+        *,
+        reuse_unchanged: bool,
     ) -> dict[str, MCPServer]:  # mutable-ok: assign_unique_short_prefix requires a dict registry
+        from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
         from litellm.proxy.mcp_server.db import LiteLLM_MCPServerTable
         from litellm.proxy.mcp_server.mcp_server_manager import (
             carry_forward_resolved_oauth_endpoints,
@@ -442,6 +462,18 @@ class CatalogSnapshots:
 
         previous_registry: Final = self.manager.registry
         new_registry: Final[dict[str, MCPServer]] = {}
+        signing_key: Final = get_salt_key() or ""
+        loaded_ids: Final = frozenset(getattr(row, "server_id", None) for row in rows)
+        profile_fields: Final = MappingProxyType(
+            {
+                **{
+                    server_id: hydrated_profile_fields(server_id, stored, signing_key=signing_key)
+                    for server_id, stored in stored_profiles.items()
+                    if server_id in loaded_ids
+                },
+                **dict.fromkeys(torn_profiles, UNREADABLE_PROFILE_FIELDS),
+            }
+        )
 
         # Stage one: build every server.  Stage two assigns short prefixes
         # against the *full* set so dedup is deterministic regardless of
@@ -450,9 +482,9 @@ class CatalogSnapshots:
             try:
                 server = LiteLLM_MCPServerTable.model_validate(row.model_dump())
                 existing_server = previous_registry.get(server.server_id)
-
                 if (
                     existing_server is not None
+                    and _hydrated_profiles_match(existing_server, profile_fields.get(server.server_id, _NO_PROFILES))
                     and (reuse_unchanged or not existing_server.spec_path)
                     and existing_server.updated_at is not None
                     and server.updated_at is not None
@@ -478,8 +510,11 @@ class CatalogSnapshots:
                 # values (like credentials) are still encrypted here, unlike the
                 # already-decrypted records add_server/update_server are handed.
                 # Decrypt them while building the registry entry.
-                new_server = await self.manager.build_mcp_server_from_table(
-                    server, env_vars_are_encrypted=True, register_oauth_discovery=False
+                new_server = _with_profiles(
+                    await self.manager.build_mcp_server_from_table(
+                        server, env_vars_are_encrypted=True, register_oauth_discovery=False
+                    ),
+                    profile_fields.get(server.server_id, _NO_PROFILES),
                 )
                 # Carry the cached short_prefix from the previous registry entry
                 # (if any) so the prefix is stable across reloads.
@@ -511,18 +546,25 @@ class CatalogSnapshots:
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
         # Load only "active", legacy "approved", and NULL (no approval workflow) rows.
         # Pending/rejected servers are excluded at the DB level so we never load them.
-        from litellm.proxy.mcp_server.db import get_runtime_mcp_server_rows
+        from litellm.proxy.mcp_server.db import get_runtime_mcp_server_rows_with_profiles
 
-        raw_rows: Final[Sequence[BaseModel]] = await get_runtime_mcp_server_rows(prisma_client)
+        runtime: Final = await get_runtime_mcp_server_rows_with_profiles(prisma_client)
+        raw_rows: Final[Sequence[BaseModel]] = runtime.rows
         database_identity: Final = hashlib.sha256(
             json.dumps(
-                tuple(sorted(json.dumps(row.model_dump(mode="json"), sort_keys=True, default=str) for row in raw_rows))
+                (
+                    *sorted(json.dumps(row.model_dump(mode="json"), sort_keys=True, default=str) for row in raw_rows),
+                    *((json.dumps(dict(runtime.profiles), sort_keys=True),) if runtime.profiles else ()),
+                    *((sorted(runtime.torn),) if runtime.torn else ()),
+                )
             ).encode()
         ).hexdigest()
         verbose_logger.info("Found %s MCP servers in database", len(raw_rows))
 
         previous_registry: Final = self.manager.registry
-        new_registry: Final = await self._stage_servers(raw_rows, reuse_unchanged=reuse_unchanged)
+        new_registry: Final = await self._stage_servers(
+            raw_rows, runtime.profiles, runtime.torn, reuse_unchanged=reuse_unchanged
+        )
 
         # Assign short prefixes against the full candidate set without
         # publishing the staged registry to concurrent callers.

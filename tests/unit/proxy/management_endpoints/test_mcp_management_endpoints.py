@@ -3159,6 +3159,7 @@ class TestTemporaryMCPSessionEndpoints:
         manager: Final = MCPServerManager()
         prisma: Final = MagicMock()
         prisma.writer_db = prisma.db
+        prisma.db.query_raw = AsyncMock(return_value=[])
 
         async def persisted_rows(*, where: Mapping[str, object]) -> list[LiteLLM_MCPServerTable]:
             return [] if where.get("approval_status") == "draft" else [row]
@@ -5350,7 +5351,7 @@ class TestMCPApprovalWorkflow:
         with (
             patch(
                 "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
-                return_value=MagicMock(),
+                return_value=MagicMock(**{"writer_db.query_raw": AsyncMock(return_value=[])}),
             ),
             patch(
                 "litellm.proxy.management_endpoints.mcp_management_endpoints.validate_and_normalize_mcp_server_payload",
@@ -8736,6 +8737,7 @@ async def test_saved_server_authorize_denial_does_not_dispatch_upstream():
     )
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[row])
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     user: Final = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.INTERNAL_USER)
@@ -9278,6 +9280,7 @@ def _mock_mcp_resolution_prisma_client(
 ) -> MagicMock:
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     prisma.db.litellm_verificationtoken.find_unique = AsyncMock(
         return_value=SimpleNamespace(object_permission=key_permission)

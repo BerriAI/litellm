@@ -1305,6 +1305,7 @@ async def test_gateway_served_names_leaves_out_a_name_whose_toolset_read_fails()
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
     prisma.db.litellm_mcptoolsettable.find_first = AsyncMock(side_effect=RuntimeError("toolset table unavailable"))
+    prisma.writer_db.query_raw = AsyncMock(return_value=[])
     with (
         patch("litellm.proxy.proxy_server.prisma_client", prisma),
         patch("litellm.proxy.proxy_server.general_settings", {}),
