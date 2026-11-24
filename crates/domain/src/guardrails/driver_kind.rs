@@ -32,10 +32,13 @@ pub enum DriverKind {
     Dynamoai,
     LakeraV2,
     Grayswan,
+    Promptguard,
+    Qualifire,
+    Enkryptai,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 26] = [
+    pub const ALL: [DriverKind; 29] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -62,6 +65,9 @@ impl DriverKind {
         DriverKind::Dynamoai,
         DriverKind::LakeraV2,
         DriverKind::Grayswan,
+        DriverKind::Promptguard,
+        DriverKind::Qualifire,
+        DriverKind::Enkryptai,
     ];
 
     pub fn name(self) -> &'static str {
@@ -92,6 +98,9 @@ impl DriverKind {
             DriverKind::Dynamoai => "dynamoai",
             DriverKind::LakeraV2 => "lakera_v2",
             DriverKind::Grayswan => "grayswan",
+            DriverKind::Promptguard => "promptguard",
+            DriverKind::Qualifire => "qualifire",
+            DriverKind::Enkryptai => "enkryptai",
         }
     }
 
@@ -126,6 +135,9 @@ impl DriverKind {
             "dynamoai" => Some(DriverKind::Dynamoai),
             "lakera_v2" => Some(DriverKind::LakeraV2),
             "grayswan" => Some(DriverKind::Grayswan),
+            "promptguard" => Some(DriverKind::Promptguard),
+            "qualifire" => Some(DriverKind::Qualifire),
+            "enkryptai" => Some(DriverKind::Enkryptai),
             _ => None,
         }
     }
@@ -158,6 +170,9 @@ impl DriverKind {
             DriverKind::Dynamoai => &[DataCategory::Content],
             DriverKind::LakeraV2 => &[DataCategory::Content],
             DriverKind::Grayswan => &[DataCategory::Content],
+            DriverKind::Promptguard => &[DataCategory::Content],
+            DriverKind::Qualifire => &[DataCategory::Content],
+            DriverKind::Enkryptai => &[DataCategory::Content],
         }
     }
 
@@ -189,6 +204,9 @@ impl DriverKind {
             DriverKind::Dynamoai => &[],
             DriverKind::LakeraV2 => &[],
             DriverKind::Grayswan => &[],
+            DriverKind::Promptguard => &[],
+            DriverKind::Qualifire => &[],
+            DriverKind::Enkryptai => &[],
         }
     }
 
@@ -220,6 +238,9 @@ impl DriverKind {
             DriverKind::Dynamoai => None,
             DriverKind::LakeraV2 => None,
             DriverKind::Grayswan => None,
+            DriverKind::Promptguard => None,
+            DriverKind::Qualifire => None,
+            DriverKind::Enkryptai => None,
         }
     }
 
@@ -251,6 +272,9 @@ impl DriverKind {
             DriverKind::Dynamoai => Some("https://api.dynamo.ai"),
             DriverKind::LakeraV2 => Some("https://api.lakera.ai"),
             DriverKind::Grayswan => Some("https://api.grayswan.ai"),
+            DriverKind::Promptguard => Some("https://api.promptguard.co"),
+            DriverKind::Qualifire => Some("https://api.qualifire.ai/api"),
+            DriverKind::Enkryptai => Some("https://api.enkryptai.com"),
         }
     }
 }
