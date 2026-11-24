@@ -6,15 +6,20 @@ import sys
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 import psycopg
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout, run_prisma
 
+from litellm.proxy import proxy_server
+from litellm.proxy._types import LitellmUserRoles, RejectMCPServerRequest, UserAPIKeyAuth
 from litellm.proxy.management_helpers.mcp_auth_profile_grants import UnknownProfile, UnknownServer, UnreachableServer
 from litellm.repositories.mcp_auth_profile_grant_repository import (
+    GrantHolder,
     GrantOwner,
     GrantsWritten,
     LockBusy,
@@ -22,6 +27,7 @@ from litellm.repositories.mcp_auth_profile_grant_repository import (
     OwnerKind,
     OwnerMissing,
     PermissionGrantWrite,
+    grant_holders,
     write_grants_in,
     write_permission_with_grants,
 )
@@ -371,3 +377,173 @@ async def test_an_aborted_caller_transaction_keeps_no_owner_and_no_grants(
         await _insert_and_abort(prisma, grants)
     assert _stored(database_url, owner_id="new-key") is None
     assert _scalars(database_url, 'SELECT count(*) FROM "LiteLLM_ObjectPermissionTable"') == (0,)
+
+
+def _seed_holders(url: str) -> None:
+    with psycopg.connect(url, autocommit=True) as db:
+        for permission_id, grants in (
+            ("key-grants", {"tickets": "Reader"}),
+            ("team-grants", {"tickets": "Writer"}),
+            ("agent-grants", {"other": "Reader"}),
+            ("bare-key-grants", {"tickets": "default"}),
+        ):
+            db.execute(
+                'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_auth_profiles) '
+                "VALUES (%s, %s::jsonb)",
+                (permission_id, json.dumps(grants)),
+            )
+        db.execute(
+            'UPDATE "LiteLLM_VerificationToken" SET object_permission_id = %s, key_alias = %s',
+            ("key-grants", "billing"),
+        )
+        db.execute(
+            'INSERT INTO "LiteLLM_VerificationToken" (token, object_permission_id) VALUES (%s, %s)',
+            ("h2", "bare-key-grants"),
+        )
+        db.execute('UPDATE "LiteLLM_TeamTable" SET object_permission_id = %s', ("team-grants",))
+        db.execute('UPDATE "LiteLLM_AgentsTable" SET object_permission_id = %s', ("agent-grants",))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("server_id", "profile_ids", "holders"),
+    [
+        ("tickets", None, (("key", "billing"), ("key", "key without alias"), ("team", "team-1"))),
+        ("tickets", {"READER"}, (("key", "billing"),)),
+        ("tickets", {"writer", "Deploy"}, (("team", "team-1"),)),
+        ("tickets", {"Deploy"}, ()),
+        ("tickets", set(), ()),
+        ("other", None, (("agent", "agent"),)),
+        ("unheld", None, ()),
+    ],
+)
+async def test_grant_holders_name_each_carrier_of_a_server_or_profile(
+    prisma: "Prisma",
+    database_url: str,
+    server_id: str,
+    profile_ids: set[str] | None,
+    holders: tuple[tuple[OwnerKind, str], ...],
+) -> None:
+    _seed_holders(database_url)
+    async with prisma.tx() as tx:
+        found: Final = await grant_holders(tx, server_id, profile_ids)
+    assert found == tuple(GrantHolder(kind, name) for kind, name in holders)
+
+
+_ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+
+
+@pytest.fixture
+def proxy_database(prisma: "Prisma", monkeypatch: pytest.MonkeyPatch) -> "Prisma":
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=prisma, writer_db=prisma))
+    return prisma
+
+
+def _server_status(url: str) -> tuple[object, ...] | None:
+    with psycopg.connect(url) as db:
+        return db.execute(
+            'SELECT approval_status FROM "LiteLLM_MCPServerTable" WHERE server_id = %s', ("tickets",)
+        ).fetchone()
+
+
+Removal: TypeAlias = Literal["delete", "reject"]
+
+
+async def _remove(removal: Removal, server_id: str) -> object:
+    from litellm.proxy.management_endpoints.mcp_management_endpoints import (
+        reject_mcp_server_submission,
+        remove_mcp_server,
+    )
+
+    if removal == "delete":
+        return await remove_mcp_server(server_id=server_id, user_api_key_dict=_ADMIN, litellm_changed_by=None)
+    return await reject_mcp_server_submission(
+        server_id=server_id, payload=RejectMCPServerRequest(), user_api_key_dict=_ADMIN
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removal", ["delete", "reject"])
+async def test_removing_a_granted_server_is_refused_with_its_holders(
+    proxy_database: "Prisma", database_url: str, removal: Removal
+) -> None:
+    _seed_holders(database_url)
+    with pytest.raises(HTTPException) as refused:
+        await _remove(removal, "tickets")
+    assert refused.value.status_code == 409
+    assert refused.value.detail["grants"] == [
+        {"kind": "key", "name": "billing"},
+        {"kind": "key", "name": "key without alias"},
+        {"kind": "team", "name": "team-1"},
+    ]
+    assert _server_status(database_url) == ("active",)
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_ungranted_server_is_unchanged(proxy_database: "Prisma", database_url: str) -> None:
+    from litellm.proxy.management_endpoints.mcp_management_endpoints import remove_mcp_server
+
+    response: Final = await remove_mcp_server(server_id="tickets", user_api_key_dict=_ADMIN, litellm_changed_by=None)
+    assert (response.status_code, response.body) == (202, b"")
+    assert _server_status(database_url) is None
+
+
+@pytest.mark.asyncio
+async def test_a_delete_waiting_on_an_uncommitted_grant_is_refused_once_the_grant_commits(
+    proxy_database: "Prisma", database_url: str
+) -> None:
+    with psycopg.connect(database_url, autocommit=True) as db:
+        db.execute('INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id) VALUES (%s)', ("p1",))
+        db.execute(
+            'UPDATE "LiteLLM_VerificationToken" SET object_permission_id = %s, key_alias = %s', ("p1", "billing")
+        )
+    with psycopg.connect(database_url) as grant:
+        grant.execute('SELECT 1 FROM "LiteLLM_MCPServerTable" WHERE server_id = %s FOR UPDATE', ("tickets",))
+        grant.execute(
+            'UPDATE "LiteLLM_ObjectPermissionTable" SET mcp_auth_profiles = %s::jsonb WHERE object_permission_id = %s',
+            (json.dumps({"tickets": "Reader"}), "p1"),
+        )
+        removal: Final = asyncio.create_task(_remove("delete", "tickets"))
+        await asyncio.to_thread(eventually, lambda: _lock_waiters(database_url), lambda waiting: waiting == 1)
+    with pytest.raises(HTTPException) as refused:
+        await removal
+    assert (refused.value.status_code, refused.value.detail["grants"]) == (409, [{"kind": "key", "name": "billing"}])
+    assert _server_status(database_url) == ("active",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removal", ["delete", "reject"])
+async def test_removing_a_server_another_transaction_holds_answers_busy_and_changes_nothing(
+    proxy_database: "Prisma", database_url: str, removal: Removal
+) -> None:
+    with psycopg.connect(database_url) as holder:
+        holder.execute('SELECT 1 FROM "LiteLLM_MCPServerTable" WHERE server_id = %s FOR UPDATE', ("tickets",))
+        with pytest.raises(HTTPException) as busy:
+            await _remove(removal, "tickets")
+    assert (busy.value.status_code, busy.value.detail) == (
+        409,
+        {"error": "Another request is changing this MCP server. Retry in a few seconds."},
+    )
+    assert _server_status(database_url) == ("active",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("removal", "detail"),
+    [
+        ("delete", {"error": "MCP Server not found, passed server_id=ghost"}),
+        ("reject", {"error": "MCP server 'ghost' not found."}),
+    ],
+)
+async def test_removing_a_missing_server_that_a_stale_grant_names_is_not_found(
+    proxy_database: "Prisma", database_url: str, removal: Removal, detail: dict[str, str]
+) -> None:
+    with psycopg.connect(database_url, autocommit=True) as db:
+        db.execute(
+            'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_auth_profiles) VALUES (%s, %s::jsonb)',
+            ("p1", json.dumps({"ghost": "Reader"})),
+        )
+        db.execute('UPDATE "LiteLLM_VerificationToken" SET object_permission_id = %s', ("p1",))
+    with pytest.raises(HTTPException) as missing:
+        await _remove(removal, "ghost")
+    assert (missing.value.status_code, missing.value.detail) == (404, detail)

@@ -204,3 +204,48 @@ async def write_permission_with_grants(
     if isinstance(result, GrantsWritten):
         await _after_commit(on_commit, result)
     return result
+
+
+_LOCK_SERVER_SQL: Final = 'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id = $1 FOR UPDATE'
+_HOLDERS_SQL: Final = """
+WITH held AS (
+    SELECT object_permission_id FROM "LiteLLM_ObjectPermissionTable"
+    WHERE jsonb_typeof(mcp_auth_profiles) = 'object' AND jsonb_exists(mcp_auth_profiles, $1)
+      AND ($2::text[] IS NULL OR lower(mcp_auth_profiles ->> $1) = ANY($2::text[]))
+)
+SELECT 'key' AS kind, COALESCE(key_alias, 'key without alias') AS name
+FROM "LiteLLM_VerificationToken" JOIN held USING (object_permission_id)
+UNION ALL SELECT 'team', COALESCE(team_alias, team_id) FROM "LiteLLM_TeamTable" JOIN held USING (object_permission_id)
+UNION ALL SELECT 'agent', agent_name FROM "LiteLLM_AgentsTable" JOIN held USING (object_permission_id)
+ORDER BY kind, name
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class GrantHolder:
+    kind: OwnerKind
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class StillGranted:
+    holders: tuple[GrantHolder, ...]
+
+
+_HOLDERS: Final = TypeAdapter(tuple[GrantHolder, ...])
+
+
+async def grant_holders(
+    tx: "PrismaTransaction", server_id: str, profile_ids: Set[str] | None = None
+) -> tuple[GrantHolder, ...]:
+    lowered: Final = None if profile_ids is None else sorted(frozenset(p.lower() for p in profile_ids))
+    return _HOLDERS.validate_python(await tx.query_raw(_HOLDERS_SQL, server_id, lowered))
+
+
+async def lock_server_unless_granted(
+    tx: "PrismaTransaction", server_id: str, profile_ids: Set[str] | None = None
+) -> StillGranted | None:
+    if not await tx.query_raw(_LOCK_SERVER_SQL, server_id):
+        return None
+    holders: Final = await grant_holders(tx, server_id, profile_ids)
+    return StillGranted(holders) if holders else None

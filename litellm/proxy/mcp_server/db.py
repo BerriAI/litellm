@@ -25,6 +25,7 @@ from litellm.proxy._types import (
     NewMCPServerRequest,
     UpdateMCPServerRequest,
 )
+from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # legacy module exports
     SecretMapDecodeError,
     _get_salt_key,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -47,6 +48,15 @@ from litellm.proxy.mcp_server.oauth_utils import (
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigRepository
+from litellm.repositories.mcp_auth_profile_grant_repository import (
+    GRANT_LOCK_WAIT,
+    GRANT_TX_MARGIN,
+    LockBusy,
+    StillGranted,
+    bounded_lock_wait,
+    is_lock_contention,
+    lock_server_unless_granted,
+)
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
@@ -1056,11 +1066,30 @@ async def delete_mcp_server_from_virtualkey():
     """
 
 
+async def _write_server_unless_granted(
+    prisma_client: PrismaClient,
+    server_id: str,
+    write: "Callable[[TableActions[prisma_db_models.LiteLLM_MCPServerTable]], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | None]]",
+) -> "prisma_db_models.LiteLLM_MCPServerTable | StillGranted | LockBusy | None":
+    try:
+        async with prisma_client.db.tx(timeout=GRANT_LOCK_WAIT + GRANT_TX_MARGIN) as tx:
+            await bounded_lock_wait(tx, GRANT_LOCK_WAIT)
+            refusal: Final = await lock_server_unless_granted(tx, server_id)
+            written: Final = refusal if refusal is not None else await write(tx.litellm_mcpservertable)
+    except Exception as error:
+        if is_lock_contention(error):
+            return LockBusy()
+        raise
+    if written is not None and not isinstance(written, StillGranted):
+        await publish_config_change_for_object_type("litellm_mcpservertable")
+    return written
+
+
 async def delete_mcp_server(
     prisma_client: PrismaClient,
     server_id: str,
     invalidate_token_cache: Callable[[str, str], Awaitable[None]] | None = None,
-) -> LiteLLM_MCPServerTable | None:
+) -> LiteLLM_MCPServerTable | StillGranted | LockBusy | None:
     """
     Delete the mcp server from the db by server_id
 
@@ -1079,11 +1108,11 @@ async def delete_mcp_server(
 
     Returns the deleted mcp server record if it exists, otherwise None
     """
-    deleted_server: Final = await MCPServerRepository(prisma_client).table.delete(
-        where={
-            "server_id": server_id,
-        },
+    deleted_server: Final = await _write_server_unless_granted(
+        prisma_client, server_id, lambda table: table.delete(where={"server_id": server_id})
     )
+    if isinstance(deleted_server, StillGranted | LockBusy):
+        return deleted_server
     if deleted_server is not None:
         credential_user_ids: list[str] = []
         try:
@@ -2533,7 +2562,7 @@ async def reject_mcp_server(
     server_id: str,
     touched_by: str,
     review_notes: str | None = None,
-) -> LiteLLM_MCPServerTable:
+) -> LiteLLM_MCPServerTable | StillGranted | LockBusy:
     """Set approval_status=rejected, record reviewed_at and review_notes."""
     now: Final = datetime.now(timezone.utc)
     data: Final[prisma_db_types.LiteLLM_MCPServerTableUpdateInput] = {
@@ -2543,7 +2572,13 @@ async def reject_mcp_server(
     }
     if review_notes is not None:
         data["review_notes"] = review_notes
-    updated: Final = await _db_update_mcp_server_row(prisma_client, server_id, data)
+    updated: Final = await _write_server_unless_granted(
+        prisma_client, server_id, lambda table: table.update(where={"server_id": server_id}, data=data)
+    )
+    if isinstance(updated, StillGranted | LockBusy):
+        return updated
+    if updated is None:
+        raise ValueError(f"MCP server not found, passed server_id={server_id}")
     table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
     decrypt_global_env_var_values(table.env_vars)
     return table

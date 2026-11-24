@@ -266,6 +266,7 @@ if MCP_AVAILABLE:
         granted_toolset_ids,
         is_ui_session_credential,
     )
+    from litellm.repositories.mcp_auth_profile_grant_repository import LockBusy, StillGranted
     from litellm.types.mcp import (
         MCP_ADMIN_CONFIG_CREDENTIAL_KEYS,
         MCPAuth,
@@ -679,6 +680,22 @@ if MCP_AVAILABLE:
         # Intentionally avoid repopulating local cache from Redis to prevent
         # extending effective lifetime beyond the remaining Redis TTL.
         return redis_server
+
+    def _removal_refused_error(refusal: StillGranted | LockBusy) -> HTTPException:
+        match refusal:
+            case StillGranted(holders=holders):
+                return HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "error": "Keys, teams or agents still use auth profiles of this MCP server. Remove those grants first.",
+                        "grants": [{"kind": holder.kind, "name": holder.name} for holder in holders],
+                    },
+                )
+            case LockBusy():
+                return HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"error": "Another request is changing this MCP server. Retry in a few seconds."},
+                )
 
     def _redact_mcp_credentials(
         mcp_server: LiteLLM_MCPServerTable,
@@ -1923,6 +1940,8 @@ if MCP_AVAILABLE:
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             review_notes=payload.review_notes,
         )
+        if isinstance(rejected, StillGranted | LockBusy):
+            raise _removal_refused_error(rejected)
         # Only evict from the runtime registry if the server was previously active
         if was_active:
             await global_mcp_server_manager.reload_servers_from_database()
@@ -2633,7 +2652,8 @@ if MCP_AVAILABLE:
 
         # try to delete the mcp server
         mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
-
+        if isinstance(mcp_server_record_deleted, StillGranted | LockBusy):
+            raise _removal_refused_error(mcp_server_record_deleted)
         if mcp_server_record_deleted is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

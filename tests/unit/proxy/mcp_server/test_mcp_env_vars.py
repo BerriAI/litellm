@@ -866,6 +866,7 @@ def env_vars_salt_key(monkeypatch):
 
 def _mock_env_vars_prisma(row=None):
     """Build a MagicMock prisma_client whose env-vars table returns ``row``."""
+    from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
     prisma = MagicMock()
@@ -874,6 +875,9 @@ def _mock_env_vars_prisma(row=None):
     prisma.db.litellm_mcpuserenvvars.upsert = AsyncMock()
     prisma.db.litellm_mcpuserenvvars.delete_many = AsyncMock()
     prisma.db.litellm_mcpusercredentials.delete_many = AsyncMock()
+    prisma.db.tx.return_value.__aenter__.return_value = SimpleNamespace(
+        query_raw=AsyncMock(return_value=[]), litellm_mcpservertable=prisma.db.litellm_mcpservertable
+    )
     return prisma
 
 

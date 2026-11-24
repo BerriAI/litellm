@@ -396,6 +396,13 @@ async def test_purge_user_oauth_credentials_for_server_logs_raced_rows(monkeypat
     warning.assert_called_once()
 
 
+def _with_server_row_tx(prisma: MagicMock) -> MagicMock:
+    prisma.db.tx.return_value.__aenter__.return_value = SimpleNamespace(
+        query_raw=AsyncMock(return_value=[]), litellm_mcpservertable=prisma.db.litellm_mcpservertable
+    )
+    return prisma
+
+
 @pytest.mark.asyncio
 async def test_delete_mcp_server_invalidates_cached_tokens_for_enumerated_users():
     """Deleting a server must invalidate each enumerated user's cached per-user token: the caches are
@@ -403,7 +410,7 @@ async def test_delete_mcp_server_invalidates_cached_tokens_for_enumerated_users(
     serve tokens minted for the deleted server until TTL."""
     from litellm.proxy.mcp_server.db import delete_mcp_server
 
-    prisma = MagicMock()
+    prisma = _with_server_row_tx(MagicMock())
     prisma.db.litellm_mcpservertable.delete = AsyncMock(return_value=MagicMock(server_id="srv-1"))
     prisma.db.litellm_mcpusercredentials.find_many = AsyncMock(return_value=[_oauth_row("alice"), _byok_row("bob")])
     prisma.db.litellm_mcpusercredentials.delete_many = AsyncMock(return_value=2)
@@ -424,7 +431,7 @@ async def test_delete_mcp_server_invalidates_cached_tokens_for_enumerated_users(
 async def test_delete_mcp_server_returns_none_without_cleanup_when_server_missing():
     from litellm.proxy.mcp_server.db import delete_mcp_server
 
-    prisma = MagicMock()
+    prisma = _with_server_row_tx(MagicMock())
     prisma.db.litellm_mcpservertable.delete = AsyncMock(return_value=None)
     prisma.db.litellm_mcpusercredentials.find_many = AsyncMock()
 
@@ -1788,7 +1795,7 @@ async def test_delete_mcp_server_cleans_oauth_client_store():
     deleted server's OAuth client."""
     from litellm.proxy.mcp_server.db import delete_mcp_server
 
-    prisma = MagicMock()
+    prisma = _with_server_row_tx(MagicMock())
     prisma.db.litellm_mcpservertable.delete = AsyncMock(return_value=SimpleNamespace(server_id="s1"))
     prisma.db.litellm_mcpusercredentials.find_many = AsyncMock(return_value=[])
     prisma.db.litellm_mcpusercredentials.delete_many = AsyncMock()
