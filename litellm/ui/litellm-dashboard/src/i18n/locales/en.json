@@ -13107,6 +13107,23 @@
   },
   "mcpServers": {
     "additionalAuth": {
+      "title": "Credentials",
+      "defaultHint": "Used when a key, team or agent hasn't picked one",
+      "add": "Add credential",
+      "removeNamed": "Remove auth profile {{position}} ({{id}})",
+      "removeNew": "Remove auth profile {{position}}",
+      "id": "Profile ID",
+      "kind": "Profile type",
+      "clientId": "Client ID",
+      "clientSecret": "Client secret",
+      "tokenUrl": "Token URL",
+      "scopes": "Scopes",
+      "scopesPlaceholder": "Space-separated, e.g. read write",
+      "tokenEndpointAuthMethod": "Token endpoint auth method",
+      "tokenEndpointAuthMethodUnset": "Not set",
+      "token": "Token",
+      "secretPlaceholder": "Enter secret",
+      "secretPlaceholderEditing": "Leave blank to keep existing",
       "kinds": {
         "clientCredentials": "OAuth client credentials"
       },
