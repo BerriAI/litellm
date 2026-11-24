@@ -175,6 +175,7 @@ impl Env {
             envelope: self.material.ring(&[k1(), k2()]),
             ttl: TTL,
             batch,
+            blocked_alerts: None,
         }
     }
 
@@ -1455,6 +1456,61 @@ async fn rewrap_job_edge_paths() {
         e.job(500).run_once(&lease).await.unwrap();
         assert_eq!(e.store.state().await.unwrap(), idle_at(&k2()));
         assert!(e.kek_ids().await.iter().all(|id| *id == k2().0));
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[derive(Default)]
+struct BlockedAlerts(std::sync::Mutex<Vec<litellm_ports::alerting::OpsAlert>>);
+
+impl litellm_ports::alerting::OpsAlertWriter for BlockedAlerts {
+    fn emit<'a>(
+        &'a self,
+        alert: &'a litellm_ports::alerting::OpsAlert,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), litellm_ports::alerting::AlertWriteError>>
+    {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(alert.clone());
+            Ok(())
+        })
+    }
+}
+
+/// A rotation that waits for an instance without the target raises `kek_rotation_blocked`; once
+/// every instance holds it the rotation proceeds and nothing more is raised.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn kek_rotation_blocked_emits_on_refusal() {
+    bounded(async {
+        let e = env("kek_rotation_blocked_alert").await;
+        e.seed().await;
+        e.heartbeat(&[k1(), k2()], true, Duration::ZERO).await;
+        let lagging = e.heartbeat(&[k1()], true, Duration::ZERO).await;
+        e.store.request_rotation(&k2()).await.unwrap();
+        let lease = e.lease().await;
+        let alerts = Arc::new(BlockedAlerts::default());
+        let job = KekRewrapJob {
+            blocked_alerts: Some(alerts.clone()),
+            ..e.job(500)
+        };
+
+        job.run_once(&lease).await.unwrap();
+        let raised = alerts.0.lock().unwrap().clone();
+        assert_eq!(raised.len(), 1);
+        assert_eq!(
+            raised[0].alert_type,
+            litellm_domain::alerting::AlertType::KekRotationBlocked
+        );
+        assert!(raised[0].summary.contains("k2"), "{}", raised[0].summary);
+
+        e.beat(lagging, &[k1(), k2()], true).await;
+        job.run_once(&lease).await.unwrap();
+        assert_eq!(alerts.0.lock().unwrap().len(), 1, "no alert once unblocked");
         e.lock.release(&lease).await.unwrap();
         e.close().await;
     })

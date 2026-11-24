@@ -9,6 +9,7 @@ mod detectors_spend;
 mod email_events;
 mod env;
 mod invitation;
+mod ops_emitters;
 mod router;
 mod sidecar;
 
@@ -44,4 +45,8 @@ pub use sidecar::{
     AlertPipelineWatchdog, AlertSidecar, DbFailure, ROUTER_STALL_AFTER, SETTLE_FAIL_ALERT_AFTER,
     SETTLE_FAIL_ALERT_EVERY, SIDECAR_QUEUE, SIDECAR_WINDOW_SECONDS, SettlementFailureCounter,
     SidecarTargets,
+};
+pub use ops_emitters::{
+    EXTERNAL_WRITERS, JOB_FAILED_AFTER, JOB_FAILURE_JOB, JobFailureWatch, STATE_SWEEP_JOB,
+    StateAlertSweeper, WRITTEN_HERE,
 };

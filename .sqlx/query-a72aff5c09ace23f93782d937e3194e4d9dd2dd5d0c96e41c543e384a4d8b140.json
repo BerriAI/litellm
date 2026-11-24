@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO job_runs (job_name, consecutive_failures) VALUES ('failing', 5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "a72aff5c09ace23f93782d937e3194e4d9dd2dd5d0c96e41c543e384a4d8b140"
+}
