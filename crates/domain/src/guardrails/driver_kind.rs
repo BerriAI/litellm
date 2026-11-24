@@ -39,10 +39,14 @@ pub enum DriverKind {
     Repelloai,
     CiscoAiDefense,
     PanwPrismaAirs,
+    Presidio,
+    GuardrailsAi,
+    IbmGuardrails,
+    LlmGuard,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 33] = [
+    pub const ALL: [DriverKind; 37] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -76,6 +80,10 @@ impl DriverKind {
         DriverKind::Repelloai,
         DriverKind::CiscoAiDefense,
         DriverKind::PanwPrismaAirs,
+        DriverKind::Presidio,
+        DriverKind::GuardrailsAi,
+        DriverKind::IbmGuardrails,
+        DriverKind::LlmGuard,
     ];
 
     pub fn name(self) -> &'static str {
@@ -113,6 +121,10 @@ impl DriverKind {
             DriverKind::Repelloai => "repelloai",
             DriverKind::CiscoAiDefense => "cisco_ai_defense",
             DriverKind::PanwPrismaAirs => "panw_prisma_airs",
+            DriverKind::Presidio => "presidio",
+            DriverKind::GuardrailsAi => "guardrails_ai",
+            DriverKind::IbmGuardrails => "ibm_guardrails",
+            DriverKind::LlmGuard => "llm_guard",
         }
     }
 
@@ -154,6 +166,11 @@ impl DriverKind {
             "repelloai" => Some(DriverKind::Repelloai),
             "cisco_ai_defense" => Some(DriverKind::CiscoAiDefense),
             "panw_prisma_airs" => Some(DriverKind::PanwPrismaAirs),
+            "presidio" => Some(DriverKind::Presidio),
+            "guardrails_ai" => Some(DriverKind::GuardrailsAi),
+            "ibm_guardrails" => Some(DriverKind::IbmGuardrails),
+            "llm_guard" => Some(DriverKind::LlmGuard),
+            "llmguard_moderations" => Some(DriverKind::LlmGuard),
             _ => None,
         }
     }
@@ -193,6 +210,10 @@ impl DriverKind {
             DriverKind::Repelloai => &[DataCategory::Content],
             DriverKind::CiscoAiDefense => &[DataCategory::Content],
             DriverKind::PanwPrismaAirs => &[DataCategory::Content],
+            DriverKind::Presidio => &[DataCategory::Content],
+            DriverKind::GuardrailsAi => &[DataCategory::Content],
+            DriverKind::IbmGuardrails => &[DataCategory::Content],
+            DriverKind::LlmGuard => &[DataCategory::Content],
         }
     }
 
@@ -231,6 +252,10 @@ impl DriverKind {
             DriverKind::Repelloai => &[],
             DriverKind::CiscoAiDefense => &[],
             DriverKind::PanwPrismaAirs => &[],
+            DriverKind::Presidio => &[],
+            DriverKind::GuardrailsAi => &[],
+            DriverKind::IbmGuardrails => &[],
+            DriverKind::LlmGuard => &[],
         }
     }
 
@@ -269,6 +294,10 @@ impl DriverKind {
             DriverKind::Repelloai => None,
             DriverKind::CiscoAiDefense => None,
             DriverKind::PanwPrismaAirs => None,
+            DriverKind::Presidio => None,
+            DriverKind::GuardrailsAi => None,
+            DriverKind::IbmGuardrails => None,
+            DriverKind::LlmGuard => Some(FeatureId::EntGuardrailLlmGuard),
         }
     }
 
@@ -311,6 +340,10 @@ impl DriverKind {
             DriverKind::PanwPrismaAirs => {
                 Some("https://service.api.aisecurity.paloaltonetworks.com")
             }
+            DriverKind::Presidio => None,
+            DriverKind::GuardrailsAi => None,
+            DriverKind::IbmGuardrails => None,
+            DriverKind::LlmGuard => None,
         }
     }
 }

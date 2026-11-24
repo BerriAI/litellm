@@ -137,5 +137,21 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["panw_prisma_airs"],
         Arc::new(litellm_infra_guardrails_saas::panw::PanwPrismaAirsDriver::new()),
     )?;
+    let registry = registry.register(
+        &["presidio"],
+        Arc::new(litellm_infra_guardrails_saas::presidio::PresidioDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["guardrails_ai"],
+        Arc::new(litellm_infra_guardrails_saas::guardrails_ai::GuardrailsAiDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["ibm_guardrails"],
+        Arc::new(litellm_infra_guardrails_saas::ibm::IbmGuardrailsDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["llm_guard", "llmguard_moderations"],
+        Arc::new(litellm_infra_guardrails_saas::llm_guard::LlmGuardDriver::new()),
+    )?;
     Ok(registry)
 }

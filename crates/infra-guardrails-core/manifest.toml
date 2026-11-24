@@ -546,3 +546,68 @@ default_api_base = "https://service.api.aisecurity.paloaltonetworks.com"
 secrets = ["api_key"]
 request_overridable = []
 data_categories = ["content"]
+
+[[driver]]
+id = "presidio"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "presidio::PresidioDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block", "mask", "modify", "flag"]
+cost_units = []
+config_schema = "PresidioConfig"
+secrets = []
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "guardrails_ai"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "guardrails_ai::GuardrailsAiDriver"
+supported_modes = ["pre_call", "post_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "GuardrailsAiConfig"
+secrets = ["bearer_token"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "ibm_guardrails"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "ibm::IbmGuardrailsDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "IbmGuardrailsConfig"
+secrets = ["bearer_token"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "llm_guard"
+owner = "p8"
+aliases = []
+legacy_names = ["llmguard_moderations"]
+crate = "infra-guardrails-saas"
+driver = "llm_guard::LlmGuardDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block", "modify", "flag"]
+cost_units = []
+config_schema = "LlmGuardConfig"
+secrets = ["bearer_token"]
+request_overridable = []
+data_categories = ["content"]
+license_feature = "ent_guardrail.llm_guard"
