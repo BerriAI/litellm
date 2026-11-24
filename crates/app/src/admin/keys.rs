@@ -12,6 +12,7 @@
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ipnet::IpNet;
@@ -33,7 +34,8 @@ use litellm_domain::state::api_key::BlockReason;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo, principal_id};
 use litellm_ports::keys::{
-    Issued, IssuedSecret, KeyError, KeyNetworkUse, KeyOwner, KeyRepo, KeyWrite, NewKey, StoredKey,
+    Issued, IssuedSecret, KeyError, KeyIssue, KeyIssuedHook, KeyNetworkUse, KeyOwner, KeyRepo,
+    KeyWrite, NewKey, StoredKey,
 };
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::tenancy::{Actor, LimitTarget, TenancyError, TenancyRepo};
@@ -100,6 +102,7 @@ pub struct Keys<R, I, T, S, C, G, L> {
     ids: G,
     policy: RotationPolicy,
     gate: Gate<L, G>,
+    issued_hook: Option<Arc<dyn KeyIssuedHook>>,
 }
 
 impl<R, I, T, S, C, G, L> Keys<R, I, T, S, C, G, L>
@@ -134,7 +137,15 @@ where
             ids,
             policy,
             gate,
+            issued_hook: None,
         }
+    }
+
+    /// Runs `hook` with the plaintext of every key issued, rotated or claimed once its
+    /// transaction has committed.
+    pub fn with_issued_hook(mut self, hook: Arc<dyn KeyIssuedHook>) -> Self {
+        self.issued_hook = Some(hook);
+        self
     }
 
     /// Issues a key (`keys:write` at its team or project; a member only for themselves).
@@ -233,6 +244,7 @@ where
             .create(&self.write(actor, now), &k, &s, &idem)
             .await?;
         tracing::info!(event = "key_issued", key = %id, prefix = %s.prefix);
+        self.notify_issued(target.org, Some(req.team), id, &secret).await;
         Ok(Issued { key: id, secret })
     }
 
@@ -268,6 +280,8 @@ where
             )
             .await?;
         tracing::info!(event = "key_rotated", key = %id, %predecessor, prefix = %s.prefix);
+        self.notify_issued(stored.target.org, stored.target.team, id, &secret)
+            .await;
         Ok(Issued { key: id, secret })
     }
 
@@ -300,6 +314,8 @@ where
             .claim(&self.write(actor, now), pending, &s, grace_until, &idem)
             .await?;
         tracing::info!(event = "key_claimed", key = %pending, prefix = %s.prefix);
+        self.notify_issued(stored.target.org, stored.target.team, pending, &secret)
+            .await;
         Ok(Issued {
             key: pending,
             secret,
@@ -562,6 +578,25 @@ where
         Err(KeyError::Persistence(
             KeyFormatError::NotEnoughEntropy.to_string(),
         ))
+    }
+
+    async fn notify_issued(
+        &self,
+        org: Option<OrgId>,
+        team: Option<TeamId>,
+        key: ApiKeyId,
+        secret: &SecretValue,
+    ) {
+        let (Some(hook), Some(org), Some(team)) = (&self.issued_hook, org, team) else {
+            return;
+        };
+        hook.issued(&KeyIssue {
+            org,
+            team,
+            key,
+            secret,
+        })
+        .await;
     }
 
     fn write(&self, actor: &Actor, now: Timestamp) -> KeyWrite {

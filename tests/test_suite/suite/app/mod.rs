@@ -18,6 +18,7 @@ mod integrations;
 mod jobs_p2;
 mod jobs_p3;
 mod kek_rotation;
+mod key_storage;
 mod keys;
 mod license;
 mod models;

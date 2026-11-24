@@ -42,6 +42,7 @@ pub mod identity;
 pub mod ids;
 pub mod integrations;
 pub mod jobs;
+pub mod key_storage;
 pub mod keys;
 pub mod license;
 pub mod limits;

@@ -24,6 +24,7 @@ mod integrations_admin;
 pub mod invitations;
 pub mod jobs;
 pub mod kek;
+pub mod key_storage;
 pub mod keys;
 pub mod license;
 pub mod listener;

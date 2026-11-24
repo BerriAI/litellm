@@ -25,6 +25,7 @@ tokio.workspace = true
 tracing.workspace = true
 ipnet.workspace = true
 sha2.workspace = true
+url.workspace = true
 litellm-domain.workspace = true
 litellm-ports.workspace = true
 litellm-util.workspace = true

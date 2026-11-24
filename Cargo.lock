@@ -4025,6 +4025,7 @@ dependencies = [
  "tokio",
  "tracing",
  "ulid",
+ "url",
  "uuid",
 ]
 
@@ -4228,6 +4229,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "crc32c",
+ "futures-util",
  "hkdf 0.12.4",
  "http",
  "jiff",
@@ -4419,6 +4421,7 @@ dependencies = [
  "bergshamra-keys",
  "bytes",
  "clap",
+ "crc32c",
  "ed25519-dalek 2.2.0",
  "flate2",
  "futures-util",

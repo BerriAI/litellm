@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO key_storage_targets (id, name, backend, settings, endpoint, credential_id, path_template)\n         VALUES ($1, 'h', 'vault', '{\"backend\": \"vault\"}', 'http://vault.example.test/', $2, 'keys/{key_id}')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9db0f14859cf6ef862f5ac7d076eb130ef9822c0f8cc308c8e93db248f167e92"
+}

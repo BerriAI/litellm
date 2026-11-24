@@ -106,6 +106,7 @@ argon2.workspace = true
 litellm-license-signer.workspace = true
 ed25519-dalek.workspace = true
 base64.workspace = true
+crc32c.workspace = true
 aes-gcm.workspace = true
 hex.workspace = true
 http.workspace = true

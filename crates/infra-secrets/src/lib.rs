@@ -9,6 +9,7 @@ mod envelope;
 mod keyring;
 pub mod provenance;
 mod resolver;
+pub mod writers;
 
 pub use cache::ReadCache;
 pub use keyring::{KekConfig, KeyRing, KeyRingSubkeys, SubkeyPurpose};

@@ -297,3 +297,17 @@ pub trait KeyRepo: Send + Sync {
         now: Timestamp,
     ) -> impl Future<Output = Result<bool, KeyError>> + Send;
 }
+
+/// A key whose plaintext was just handed to its caller, after the issuing transaction committed.
+pub struct KeyIssue<'a> {
+    pub org: OrgId,
+    pub team: TeamId,
+    pub key: ApiKeyId,
+    pub secret: &'a SecretValue,
+}
+
+/// Runs after a key is issued, rotated or claimed. It cannot fail the issue: whatever goes wrong
+/// is the hook's to record.
+pub trait KeyIssuedHook: Send + Sync {
+    fn issued<'a>(&'a self, issue: &'a KeyIssue<'a>) -> futures_util::future::BoxFuture<'a, ()>;
+}
