@@ -199,6 +199,10 @@ class CatalogSnapshots:
         except Exception as exc:
             raise HTTPException(status_code=503, detail="MCP server configuration could not be refreshed") from exc
 
+    def republish_config_servers(self) -> None:
+        if self._shared_snapshot is not None:
+            self._shared_snapshot = _snapshot(self.manager, self._database_identity)
+
     async def list(self) -> Mapping[str, MCPServer]:
         async with self.operation() as snapshot:
             return snapshot.servers

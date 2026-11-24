@@ -15643,6 +15643,127 @@ class TestConfigServerIdPinning:
         assert any("capture_y" in m and "name or alias of a database-backed" in m for m in caplog.messages)
 
 
+class TestConfigAuthProfiles:
+    """config.yaml servers may declare ``additional_auth``; every server is checked before any is published."""
+
+    _SECRET = "yaml-bots-secret"
+
+    @classmethod
+    def _profile(cls, **overrides: object) -> dict[str, object]:
+        return {"id": "bots", "auth_type": "bearer_token", "authentication_token": cls._SECRET, **overrides}
+
+    @classmethod
+    def _config(cls, **overrides: object) -> dict[str, dict[str, object]]:
+        return {
+            "tickets": {
+                "server_id": "tickets-prod",
+                "url": "https://tickets.example.com/mcp",
+                "transport": MCPTransport.http,
+                "additional_auth": [cls._profile()],
+                **overrides,
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_declared_profiles_are_loaded_with_their_secrets_for_selection(self, config_only_mcp_manager_factory):
+        manager = config_only_mcp_manager_factory()
+
+        await manager.load_servers_from_config(self._config())
+
+        server = manager.config_mcp_servers["tickets-prod"]
+        (bots,) = server.additional_auth or ()
+        assert bots.id == "bots" and bots.authentication_token.get_secret_value() == self._SECRET
+        selected = await resolve_usable_server(server, None, lambda _caller: _grants({"tickets-prod": "BOTS"}))
+        assert selected.authentication_token == self._SECRET
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("overrides", "complaint"),
+        [
+            ({"additional_auth": {"id": "bots"}}, "must be a list"),
+            ({"additional_auth": [{"id": "bots", "auth_type": "bearer_token"}]}, "requires authentication_token"),
+            ({"additional_auth": [{"id": "default", "auth_type": "bearer_token", "auth_value": "x"}]}, "default"),
+            (
+                {
+                    "additional_auth": [
+                        {"id": "bots", "auth_type": "bearer_token", "authentication_token": "x"},
+                        {"id": "BOTS", "auth_type": "bearer_token", "authentication_token": "x"},
+                    ]
+                },
+                "repeats",
+            ),
+            ({"server_id": None}, "pinned server_id"),
+            ({"transport": MCPTransport.stdio, "command": "run"}, "stdio, BYOK or OpenAPI"),
+            ({"spec_path": "/spec.json"}, "stdio, BYOK or OpenAPI"),
+        ],
+        ids=["not-a-list", "no-credential", "reserved-id", "repeated-id", "unpinned", "stdio", "openapi"],
+    )
+    async def test_an_invalid_declaration_is_refused_without_the_secret(
+        self, config_only_mcp_manager_factory, overrides, complaint
+    ):
+        manager = config_only_mcp_manager_factory()
+        config = self._config(**overrides)
+        if overrides.get("server_id", 1) is None:
+            del config["tickets"]["server_id"]
+
+        with pytest.raises(ValueError, match="tickets") as refused:
+            await manager.load_servers_from_config(config)
+
+        assert complaint in str(refused.value)
+        assert self._SECRET not in str(refused.value)
+
+    @pytest.mark.asyncio
+    async def test_a_bad_server_after_a_good_one_publishes_nothing(self, config_only_mcp_manager_factory):
+        manager = config_only_mcp_manager_factory()
+        config = {
+            "plain": {"url": "https://plain.example.com/mcp", "transport": MCPTransport.http},
+            "broken": {**self._config()["tickets"], "additional_auth": [{"id": "bots"}]},
+        }
+
+        with pytest.raises(ValueError, match="broken"):
+            await manager.load_servers_from_config(config)
+
+        assert manager.config_mcp_servers == {}
+        assert manager.tool_name_to_mcp_server_name_mapping == {}
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_reload_keeps_the_previous_servers_and_an_accepted_one_replaces_them(
+        self, config_only_mcp_manager_factory
+    ):
+        manager = config_only_mcp_manager_factory()
+        await manager.load_servers_from_config(self._config())
+        before = manager.config_mcp_servers["tickets-prod"]
+        manager._upstream_initialize_instructions_by_server_id["tickets-prod"] = "kept"
+
+        with pytest.raises(ValueError, match="tickets"):
+            await manager.load_servers_from_config(self._config(additional_auth=[{"id": "bots"}]))
+
+        assert manager.config_mcp_servers["tickets-prod"] is before
+        assert manager._upstream_initialize_instructions_by_server_id == {"tickets-prod": "kept"}
+
+        await manager.load_servers_from_config(
+            self._config(additional_auth=[self._profile(authentication_token="new")])
+        )
+
+        (bots,) = manager.config_mcp_servers["tickets-prod"].additional_auth or ()
+        assert bots.authentication_token.get_secret_value() == "new"
+
+    @pytest.mark.asyncio
+    async def test_profiles_are_never_logged(self, config_only_mcp_manager_factory, caplog):
+        manager = config_only_mcp_manager_factory()
+
+        with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
+            await manager.load_servers_from_config(self._config())
+
+        dump = next(m for m in caplog.messages if "Loaded MCP Servers" in m)
+        assert "tickets-prod" in dump
+        assert self._SECRET not in caplog.text and "bots" not in dump
+
+
+async def _grants(grants: Mapping[str, str]) -> tuple[Mapping[str, str], ...]:
+    return (grants,)
+
+
 class TestLitellmAdmissionKeyIsNeverTheSubjectToken:
     """The bearer that admitted the request as a LiteLLM key must not be sent to the IdP as the
     RFC 8693 subject_token (or ID-JAG assertion). Only ``x-litellm-api-key`` disambiguates: with it

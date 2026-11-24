@@ -23,7 +23,7 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.auth_profile_selection import ProfileUnavailable, resolve_usable_server
 from litellm.proxy.mcp_server.catalog import _configuration_identity  # pyright: ignore[reportPrivateUsage]
 from litellm.proxy.mcp_server.db import create_mcp_server
-from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServerManager
 from litellm.proxy.mcp_server.stored_auth_profiles import encrypt_auth_profiles
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.types.mcp import MCPAuth, MCPTransport
@@ -285,6 +285,40 @@ async def test_a_profile_rotation_on_one_worker_reaches_the_other_through_the_ca
     assert bots.authentication_token.get_secret_value() == "bots-token-rotated"
     assert _configuration_identity(refreshed) != _configuration_identity(original)
     assert after.identity != before.identity
+
+
+def _yaml_servers(secret: str) -> dict[str, MCPServerConfig]:
+    return {
+        "tickets": {
+            "server_id": "tickets-prod",
+            "url": "http://127.0.0.1:9/tickets",
+            "transport": MCPTransport.http,
+            "additional_auth": [{"id": "bots", "auth_type": "bearer_token", "authentication_token": secret}],
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_config_reload_refreshes_the_warm_catalog_while_the_database_revision_is_unchanged(
+    prisma: PrismaClient,
+) -> None:
+    await _create(prisma, _server_request("plain-a"))
+    manager: Final = MCPServerManager()
+    async with manager.catalog.operation() as warm:
+        assert sorted(warm.servers) == ["plain-a"]
+
+    await manager.load_servers_from_config(_yaml_servers("first"))
+    async with manager.catalog.operation() as declared:
+        first: Final = (declared.servers["tickets-prod"].additional_auth or ())[0]
+
+    await manager.load_servers_from_config(_yaml_servers("second"))
+    async with manager.catalog.operation() as rotated:
+        second: Final = (rotated.servers["tickets-prod"].additional_auth or ())[0]
+
+    assert isinstance(first, StaticAuthProfile) and isinstance(second, StaticAuthProfile)
+    assert first.authentication_token is not None and first.authentication_token.get_secret_value() == "first"
+    assert second.authentication_token is not None and second.authentication_token.get_secret_value() == "second"
+    assert sorted(rotated.servers) == ["plain-a", "tickets-prod"]
 
 
 class _EditedBetweenReads:

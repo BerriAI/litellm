@@ -7,6 +7,7 @@ from typing import Final
 from pydantic import SecretStr, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
+from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.auth_profile import (
     ClientCredentialsAuthProfile,
     MCPAuthProfile,
@@ -50,6 +51,20 @@ def parse_auth_profiles(server: str, raw: object) -> tuple[MCPAuthProfile, ...] 
                 f" (first '{profiles[first].id}' at additional_auth[{first}])"
             )
     return profiles
+
+
+def takes_profiles(*, transport: object, is_byok: bool, spec_path: object) -> bool:
+    return transport != MCPTransport.stdio and not is_byok and not spec_path
+
+
+def profile_host_error(
+    server: str, *, transport: object, is_byok: bool, spec_path: object
+) -> InvalidAuthProfiles | None:
+    if takes_profiles(transport=transport, is_byok=is_byok, spec_path=spec_path):
+        return None
+    return InvalidAuthProfiles(
+        f"MCP server '{server}' cannot have additional_auth because it is stdio, BYOK or OpenAPI"
+    )
 
 
 def _missing_credentials(profile: MCPAuthProfile) -> tuple[str, ...]:
