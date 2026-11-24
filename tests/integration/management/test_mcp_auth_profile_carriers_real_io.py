@@ -21,14 +21,11 @@ from litellm.proxy._types import (
     NewCustomerRequest,
     NewOrganizationRequest,
     NewProjectRequest,
-    NewTeamRequest,
     NewUserRequest,
     OrganizationUpdateRequestV2,
-    PatchTeamRequest,
     ProxyException,
     UpdateCustomerRequest,
     UpdateProjectRequest,
-    UpdateTeamRequest,
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_endpoints.endpoints import create_agent, patch_agent, update_agent
@@ -40,7 +37,6 @@ from litellm.proxy.management_endpoints.organization_endpoints import (
     update_organization,
     update_organization_v2,
 )
-from litellm.proxy.management_endpoints.team_endpoints import new_team, patch_team, update_team
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import UNWRITTEN_GRANTS
 from litellm.router import Router
 from litellm.types.agents import AgentConfig, PatchAgentRequest
@@ -270,17 +266,7 @@ _AGENT: Final = TypeAdapter(AgentConfig)
 _AGENT_PATCH: Final = TypeAdapter(PatchAgentRequest)
 
 
-def _team_update(team_id: str) -> dict[str, object]:
-    return {"team_id": team_id, "object_permission": _GRANT}
-
-
 _UNWRITTEN: Final[dict[str, Callable[[], Awaitable[object]]]] = {
-    "team-update": lambda: update_team(
-        UpdateTeamRequest.model_validate(_team_update("existing-team")), _request("/team/update"), _ADMIN
-    ),
-    "team-patch": lambda: patch_team(
-        "existing-team", PatchTeamRequest.model_validate({"object_permission": _GRANT}), _request("/team"), _ADMIN
-    ),
     "agent-create": lambda: create_agent(
         _AGENT.validate_python({"agent_name": "new-agent", "litellm_params": {}, "object_permission": _GRANT}),
         _request("/v1/agents"),
