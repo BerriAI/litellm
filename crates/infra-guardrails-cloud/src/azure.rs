@@ -3,20 +3,16 @@
 //! (the `Ocp-Apim-Subscription-Key` header or an OAuth2 bearer token). The instance's own
 //! secrets are the only credentials ever used.
 
-use bytes::Bytes;
-use http::Method;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use http::header::{HeaderName, HeaderValue};
 use litellm_domain::guardrails::failure::DriverFailure;
-use litellm_infra_guardrails_core::config::invalid;
-use litellm_infra_guardrails_core::vendor_http::{
-    MAX_RESPONSE_BYTES, classify_status, endpoint, secret_header_value,
-};
-use litellm_ports::egress::{Egress, EgressError};
+use litellm_infra_guardrails_core::vendor_http::{endpoint, secret_header_value};
+use litellm_ports::egress::Egress;
 use litellm_ports::guardrail::ResolvedGuardrail;
 use litellm_ports::integration::ConfigError;
-use litellm_util::secret::SecretValue;
 use serde_json::Value;
 use url::Url;
+
+use crate::common::{bearer_header, exactly_one, json_answer, secret, send_json};
 
 pub const API_VERSION: &str = "2024-09-01";
 /// Characters sent in one call when the reference states no limit. This is the gateway's own
@@ -26,18 +22,10 @@ const KEY_HEADER: &str = "ocp-apim-subscription-key";
 const API_KEY: &str = "api_key";
 const BEARER_TOKEN: &str = "bearer_token";
 
-fn secret<'a>(cfg: &'a ResolvedGuardrail, name: &str) -> Option<&'a SecretValue> {
-    cfg.secrets.get(name).filter(|s| !s.expose().is_empty())
-}
-
 /// Exactly one of `api_key` and `bearer_token` must be set, so which credential goes out is
 /// never a guess.
 pub(crate) fn check_credential(cfg: &ResolvedGuardrail) -> Result<(), ConfigError> {
-    match (secret(cfg, API_KEY), secret(cfg, BEARER_TOKEN)) {
-        (Some(_), None) | (None, Some(_)) => Ok(()),
-        (None, None) => Err(invalid("secrets.api_key")),
-        (Some(_), Some(_)) => Err(invalid("secrets.bearer_token")),
-    }
+    exactly_one(cfg, API_KEY, BEARER_TOKEN)
 }
 
 fn credential_header(cfg: &ResolvedGuardrail) -> Result<(HeaderName, HeaderValue), DriverFailure> {
@@ -48,10 +36,7 @@ fn credential_header(cfg: &ResolvedGuardrail) -> Result<(HeaderName, HeaderValue
         ));
     }
     let token = secret(cfg, BEARER_TOKEN).ok_or(DriverFailure::Error)?;
-    let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
-        .map_err(|_| DriverFailure::Error)?;
-    value.set_sensitive(true);
-    Ok((AUTHORIZATION, value))
+    Ok((http::header::AUTHORIZATION, bearer_header(token)?))
 }
 
 /// POSTs `body` to `{base}/contentsafety/{operation}?api-version=...` and returns the JSON
@@ -66,25 +51,6 @@ pub(crate) async fn post(
     let mut url = endpoint(base, &format!("/contentsafety/{operation}"))?;
     url.query_pairs_mut()
         .append_pair("api-version", API_VERSION);
-    let payload = serde_json::to_vec(body).map_err(|_| DriverFailure::Error)?;
-    let mut request = http::Request::builder()
-        .method(Method::POST)
-        .uri(url.as_str())
-        .header(CONTENT_TYPE, "application/json")
-        .body(Bytes::from(payload))
-        .map_err(|_| DriverFailure::Error)?;
-    let (name, value) = credential_header(cfg)?;
-    let headers: &mut HeaderMap = request.headers_mut();
-    headers.insert(name, value);
-    let response = egress
-        .send(request)
-        .await
-        .map_err(EgressError::driver_failure)?;
-    if let Some(failure) = classify_status(response.status) {
-        return Err(failure);
-    }
-    if response.body.len() > MAX_RESPONSE_BYTES {
-        return Err(DriverFailure::Error);
-    }
-    serde_json::from_slice(&response.body).map_err(|_| DriverFailure::Error)
+    let response = send_json(egress, &url, vec![credential_header(cfg)?], body).await?;
+    json_answer(&response)
 }

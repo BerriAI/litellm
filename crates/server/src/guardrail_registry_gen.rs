@@ -81,5 +81,17 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
             litellm_infra_guardrails_cloud::azure_prompt_shield::AzurePromptShieldDriver::new(),
         ),
     )?;
+    let registry = registry.register(
+        &["model_armor"],
+        Arc::new(litellm_infra_guardrails_cloud::model_armor::ModelArmorDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["google_text_moderation"],
+        Arc::new(litellm_infra_guardrails_cloud::google_text::GoogleTextModerationDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["microsoft_purview"],
+        Arc::new(litellm_infra_guardrails_cloud::purview::MicrosoftPurviewDriver::new()),
+    )?;
     Ok(registry)
 }

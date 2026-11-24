@@ -25,10 +25,13 @@ pub enum DriverKind {
     Bedrock,
     AzureTextModerations,
     AzurePromptShield,
+    ModelArmor,
+    GoogleTextModeration,
+    MicrosoftPurview,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 19] = [
+    pub const ALL: [DriverKind; 22] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -48,6 +51,9 @@ impl DriverKind {
         DriverKind::Bedrock,
         DriverKind::AzureTextModerations,
         DriverKind::AzurePromptShield,
+        DriverKind::ModelArmor,
+        DriverKind::GoogleTextModeration,
+        DriverKind::MicrosoftPurview,
     ];
 
     pub fn name(self) -> &'static str {
@@ -71,6 +77,9 @@ impl DriverKind {
             DriverKind::Bedrock => "bedrock",
             DriverKind::AzureTextModerations => "azure/text_moderations",
             DriverKind::AzurePromptShield => "azure/prompt_shield",
+            DriverKind::ModelArmor => "model_armor",
+            DriverKind::GoogleTextModeration => "google_text_moderation",
+            DriverKind::MicrosoftPurview => "microsoft_purview",
         }
     }
 
@@ -97,6 +106,9 @@ impl DriverKind {
             "azure/text_moderations" => Some(DriverKind::AzureTextModerations),
             "azure_content_safety" => Some(DriverKind::AzureTextModerations),
             "azure/prompt_shield" => Some(DriverKind::AzurePromptShield),
+            "model_armor" => Some(DriverKind::ModelArmor),
+            "google_text_moderation" => Some(DriverKind::GoogleTextModeration),
+            "microsoft_purview" => Some(DriverKind::MicrosoftPurview),
             _ => None,
         }
     }
@@ -122,6 +134,9 @@ impl DriverKind {
             DriverKind::Bedrock => &[DataCategory::Content],
             DriverKind::AzureTextModerations => &[DataCategory::Content],
             DriverKind::AzurePromptShield => &[DataCategory::Content],
+            DriverKind::ModelArmor => &[DataCategory::Content],
+            DriverKind::GoogleTextModeration => &[DataCategory::Content],
+            DriverKind::MicrosoftPurview => &[DataCategory::Content],
         }
     }
 
@@ -146,6 +161,9 @@ impl DriverKind {
             DriverKind::Bedrock => &[],
             DriverKind::AzureTextModerations => &[],
             DriverKind::AzurePromptShield => &[],
+            DriverKind::ModelArmor => &[],
+            DriverKind::GoogleTextModeration => &[],
+            DriverKind::MicrosoftPurview => &[],
         }
     }
 
@@ -170,6 +188,9 @@ impl DriverKind {
             DriverKind::Bedrock => None,
             DriverKind::AzureTextModerations => None,
             DriverKind::AzurePromptShield => None,
+            DriverKind::ModelArmor => None,
+            DriverKind::GoogleTextModeration => Some(FeatureId::EntGuardrailGoogleTextModeration),
+            DriverKind::MicrosoftPurview => None,
         }
     }
 
@@ -194,6 +215,9 @@ impl DriverKind {
             DriverKind::Bedrock => None,
             DriverKind::AzureTextModerations => None,
             DriverKind::AzurePromptShield => None,
+            DriverKind::ModelArmor => None,
+            DriverKind::GoogleTextModeration => Some("https://language.googleapis.com"),
+            DriverKind::MicrosoftPurview => Some("https://graph.microsoft.com"),
         }
     }
 }

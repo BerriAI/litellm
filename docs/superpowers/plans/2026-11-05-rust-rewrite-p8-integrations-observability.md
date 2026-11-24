@@ -1252,7 +1252,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 
 **Files:**
 - Create: `crates/infra-guardrails-cloud/src/{model_armor.rs, google_text.rs, purview.rs, agent365.rs}`；Modify: guardrail manifest
-- Test: `tests/test_suite/suite/infra_guardrails/cloud_b.rs`
+- Test: `tests/test_suite/suite/infra_guardrails/cloud_c.rs`
 
 **Interfaces:**
 - Produces：`ModelArmorDriver`（`sanitizeUserPrompt` 与 `sanitizeModelResponse`，template_id、project_id、location，pre、dur、post、preM、durM、log，+S，Block 或以 `sanitizedText` 替换，**实现 `fail_on_error` 语义映射到 `on_error`**）、`GoogleTextModerationDriver`（during，Cloud Natural Language `moderateText`，每类别置信度阈值默认 0.8，任一超过即 Block，门控 `ent_guardrail.google_text_moderation`，跳过非对话类调用）、`MicrosoftPurviewDriver`（pre、post、log，+S，Graph `processContent` 与 `protectionScopes/compute`，Entra token，DLP Block 或仅审计）、`Agent365Driver`（preM，Entra OBO token，待执行的 MCP 工具调用 Block）。
@@ -1262,6 +1262,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::cloud_b`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): model armor, google moderation, purview and agent 365 drivers`。
+
+- **E-T51-1（实现期裁定，已回写设计 §8.20.5 末尾）**：`agent_365` 不实现（厂商公开文档没有评估端点、scope 与请求应答 JSON，只有参考实现一份，OBO 还需要调用方入站 token），其测试 `agent365_obo_token_comes_from_cloud_auth_and_is_never_logged` 随之不做，条目留在下方推迟表。`model_armor` 的替换文本来自 `sdpFilterResult.deidentifyResult.data.text`（厂商没有 `sanitizedText`），`fail_on_error` 不是驱动的键（框架 `on_error`），`log` 模式随 `logging_only` 保留项不声明。Purview 评估配置里的一个 Entra 用户（`user_object_id`）。测试文件用 `cloud_c.rs`（`cloud_b.rs` 已被 Task 50 占用）。
 
 ### Task 52: HTTP 厂商批 S1（aporia、dynamoai、lakera、lakera_v2、pangea、lasso、pillar、grayswan）
 
@@ -1888,13 +1890,14 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 
 ## 推迟项与研究更正（用户裁定 2026-11-16「按照推荐处理」，依据 research/p8 的 2026-11-15 调研）
 
-**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`。对应的清单条目、驱动名与测试名保留在上文，这三个驱动在 P8 不实现，也不进入 manifest。
+**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。
 
 | 驱动 | 推迟原因 | 来源 | 调研日期 |
 |---|---|---|---|
 | `crowdstrike_aidr` | 厂商文档页宣布 AIDR 于 2026-11-30 终止支持；参考实现读 `result.blocked`，文档是 `result.guard_output.blocked`，两者不一致 | https://aidr-docs.crowdstrike.com/docs/api/aidr | 2026-11-15 |
 | `pangea` | 与 CrowdStrike AIDR 同一服务（同在 2026-11-30 终止支持）；参考实现的 `/v1beta/guard` 不在文档页，文档是 `POST /v1/guard` 与 `/v1/text/guard` | https://pangea.cloud/docs/api/ai-guard | 2026-11-15 |
 | `alice` | 找不到厂商 API 文档，线格式只有参考实现一份（`POST {api_base}/v2/evaluate/litellm`，鉴权头名未读），合入状态未知 | 无（厂商文档未获取，UNVERIFIED） | 2026-11-15 |
+| `agent_365` | 厂商公开文档只有 Entra OBO 与 Defender 说明，没有评估端点、scope、请求与应答 JSON（参考实现的 `agent365.svc.cloud.microsoft/agents/tool-evaluation/evaluate` 在厂商页面里搜不到），OBO 需要调用方入站 token 而驱动输入没有 | https://learn.microsoft.com/en-us/azure/ai-gateway/policy-tool-threat | 2026-11-21 |
 
 **实现这些驱动时必须遵守的研究更正**（出处同 `scratchpad/research/p8/*.SOURCE.toml`，2026-11-15）：
 - `enkryptai`：参考实现用的 `POST /guardrails/policy/detect` 已被厂商归档并标 deprecated，以 Detect with Guardrail 端点（`X-Enkrypt-Mode: input|output`）为准，实现前读取该端点文档再写夹具。
