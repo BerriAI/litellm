@@ -8,4 +8,5 @@ mod envelope;
 mod generic_api;
 mod local_a;
 mod local_b;
+mod saas_s1;
 mod vendor_http;

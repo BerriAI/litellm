@@ -35,7 +35,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::common::{Piece, blocked, checked_base, max_calls, pieces, rewritten, within_bound};
+use litellm_infra_guardrails_core::native::{
+    Piece, blocked, checked_base, max_calls, pieces, rewritten, within_bound,
+};
 
 const SIGNING_SERVICE: &str = "bedrock";
 const ACCESS_KEY: &str = "access_key_id";

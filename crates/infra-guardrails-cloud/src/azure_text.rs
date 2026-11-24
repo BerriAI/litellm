@@ -21,7 +21,9 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::azure::{DEFAULT_CHUNK_CHARS, check_credential, post};
-use crate::common::{blocked, checked_base, max_calls, pieces, within_bound};
+use litellm_infra_guardrails_core::native::{
+    blocked, checked_base, max_calls, pieces, within_bound,
+};
 
 const CATEGORY: &str = "azure_text_moderation";
 const CATEGORIES: [&str; 4] = ["Hate", "SelfHarm", "Sexual", "Violence"];

@@ -12,7 +12,9 @@ use litellm_ports::integration::ConfigError;
 use serde_json::Value;
 use url::Url;
 
-use crate::common::{bearer_header, exactly_one, json_answer, secret, send_json};
+use litellm_infra_guardrails_core::native::{
+    bearer_header, exactly_one, json_answer, secret, send_json,
+};
 
 pub const API_VERSION: &str = "2024-09-01";
 /// Characters sent in one call when the reference states no limit. This is the gateway's own

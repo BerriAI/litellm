@@ -11,7 +11,6 @@ pub mod azure;
 pub mod azure_prompt_shield;
 pub mod azure_text;
 pub mod bedrock;
-mod common;
 mod google;
 pub mod google_text;
 pub mod model_armor;

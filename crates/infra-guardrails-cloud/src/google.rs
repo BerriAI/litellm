@@ -10,7 +10,7 @@ use litellm_infra_guardrails_core::config::invalid;
 use litellm_ports::guardrail::ResolvedGuardrail;
 use litellm_ports::integration::ConfigError;
 
-use crate::common::{bearer_header, exactly_one, secret};
+use litellm_infra_guardrails_core::native::{bearer_header, exactly_one, secret};
 
 const BEARER_TOKEN: &str = "bearer_token";
 const SERVICE_ACCOUNT_JSON: &str = "service_account_json";

@@ -28,10 +28,14 @@ pub enum DriverKind {
     ModelArmor,
     GoogleTextModeration,
     MicrosoftPurview,
+    Aporia,
+    Dynamoai,
+    LakeraV2,
+    Grayswan,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 22] = [
+    pub const ALL: [DriverKind; 26] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -54,6 +58,10 @@ impl DriverKind {
         DriverKind::ModelArmor,
         DriverKind::GoogleTextModeration,
         DriverKind::MicrosoftPurview,
+        DriverKind::Aporia,
+        DriverKind::Dynamoai,
+        DriverKind::LakeraV2,
+        DriverKind::Grayswan,
     ];
 
     pub fn name(self) -> &'static str {
@@ -80,6 +88,10 @@ impl DriverKind {
             DriverKind::ModelArmor => "model_armor",
             DriverKind::GoogleTextModeration => "google_text_moderation",
             DriverKind::MicrosoftPurview => "microsoft_purview",
+            DriverKind::Aporia => "aporia",
+            DriverKind::Dynamoai => "dynamoai",
+            DriverKind::LakeraV2 => "lakera_v2",
+            DriverKind::Grayswan => "grayswan",
         }
     }
 
@@ -109,6 +121,11 @@ impl DriverKind {
             "model_armor" => Some(DriverKind::ModelArmor),
             "google_text_moderation" => Some(DriverKind::GoogleTextModeration),
             "microsoft_purview" => Some(DriverKind::MicrosoftPurview),
+            "aporia" => Some(DriverKind::Aporia),
+            "aporia_prompt_injection" => Some(DriverKind::Aporia),
+            "dynamoai" => Some(DriverKind::Dynamoai),
+            "lakera_v2" => Some(DriverKind::LakeraV2),
+            "grayswan" => Some(DriverKind::Grayswan),
             _ => None,
         }
     }
@@ -137,6 +154,10 @@ impl DriverKind {
             DriverKind::ModelArmor => &[DataCategory::Content],
             DriverKind::GoogleTextModeration => &[DataCategory::Content],
             DriverKind::MicrosoftPurview => &[DataCategory::Content],
+            DriverKind::Aporia => &[DataCategory::Content],
+            DriverKind::Dynamoai => &[DataCategory::Content],
+            DriverKind::LakeraV2 => &[DataCategory::Content],
+            DriverKind::Grayswan => &[DataCategory::Content],
         }
     }
 
@@ -164,6 +185,10 @@ impl DriverKind {
             DriverKind::ModelArmor => &[],
             DriverKind::GoogleTextModeration => &[],
             DriverKind::MicrosoftPurview => &[],
+            DriverKind::Aporia => &[],
+            DriverKind::Dynamoai => &[],
+            DriverKind::LakeraV2 => &[],
+            DriverKind::Grayswan => &[],
         }
     }
 
@@ -191,6 +216,10 @@ impl DriverKind {
             DriverKind::ModelArmor => None,
             DriverKind::GoogleTextModeration => Some(FeatureId::EntGuardrailGoogleTextModeration),
             DriverKind::MicrosoftPurview => None,
+            DriverKind::Aporia => None,
+            DriverKind::Dynamoai => None,
+            DriverKind::LakeraV2 => None,
+            DriverKind::Grayswan => None,
         }
     }
 
@@ -218,6 +247,10 @@ impl DriverKind {
             DriverKind::ModelArmor => None,
             DriverKind::GoogleTextModeration => Some("https://language.googleapis.com"),
             DriverKind::MicrosoftPurview => Some("https://graph.microsoft.com"),
+            DriverKind::Aporia => Some("https://gr-prd.aporia.com"),
+            DriverKind::Dynamoai => Some("https://api.dynamo.ai"),
+            DriverKind::LakeraV2 => Some("https://api.lakera.ai"),
+            DriverKind::Grayswan => Some("https://api.grayswan.ai"),
         }
     }
 }
