@@ -38266,6 +38266,7 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "MCPCredentials": {
           "properties": {
             "audience": {
@@ -38685,6 +38686,24 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Named upstream credentials for this server, each with an id and its own secrets.",
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -41605,6 +41624,24 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Named upstream credentials for this server, each with an id and its own secrets.",
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -45732,6 +45769,24 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Named upstream credentials for this server, each with an id and its own secrets.",
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -48860,6 +48915,7 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "MCPCredentials": {
           "properties": {
             "audience": {
@@ -49279,6 +49335,24 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Named upstream credentials for this server, each with an id and its own secrets.",
+              "title": "Additional Auth"
+            },
             "alias": {
               "anyOf": [
                 {

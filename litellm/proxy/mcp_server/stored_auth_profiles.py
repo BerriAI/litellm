@@ -14,6 +14,7 @@ from litellm.proxy.mcp_server.auth_profiles import (
     parse_auth_profiles,
     profile_credentials_error,
     profile_secrets,
+    profile_views,
 )
 from litellm.types.mcp_server.auth_profile import ClientCredentialsAuthProfile, MCPAuthProfile, profile_id_key
 
@@ -164,3 +165,11 @@ def hydrated_profile_fields(server: str, stored: object, *, signing_key: str) ->
         )
         return UNREADABLE_PROFILE_FIELDS
     return {"additional_auth": restored or None, "auth_profiles_unreadable": False}
+
+
+def stored_profile_views(server: str, stored: object) -> Mapping[str, object]:
+    """What an admin may read of a stored set that is not loaded, such as a submission's."""
+    profiles: Final = parse_auth_profiles(server, stored)
+    if isinstance(profiles, InvalidAuthProfiles):
+        return UNREADABLE_PROFILE_FIELDS
+    return {"additional_auth": profile_views(profiles)}

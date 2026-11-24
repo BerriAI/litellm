@@ -43065,6 +43065,13 @@ export interface components {
         };
         /** NewMCPServerRequest */
         NewMCPServerRequest: {
+            /**
+             * Additional Auth
+             * @description Named upstream credentials for this server, each with an id and its own secrets.
+             */
+            additional_auth?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            }[] | null;
             /** Alias */
             alias?: string | null;
             /**

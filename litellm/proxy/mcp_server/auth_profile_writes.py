@@ -69,6 +69,17 @@ def _ids(profiles: Sequence[Mapping[str, JsonValue]]) -> frozenset[str]:
     return frozenset(profile_id_key(str(profile.get("id", ""))) for profile in profiles)
 
 
+def prepare_profile_create(
+    server_id: str, submitted: object, *, transport: object, is_byok: bool, spec_path: object, signing_key: str
+) -> PreparedProfileWrite | ProfileWriteRefusal:
+    stored: Final = encrypt_auth_profiles(server_id, submitted, None, signing_key=signing_key)
+    if not isinstance(stored, tuple):
+        return stored
+    return profile_host_error(
+        server_id, transport=transport, is_byok=is_byok, spec_path=spec_path
+    ) or PreparedProfileWrite(server_id, stored)
+
+
 async def prepare_profile_write(
     tx: ProfileTransaction, server_id: str, edit: ProfileEdit, changes: Mapping[str, object], *, signing_key: str
 ) -> PreparedProfileWrite | ProfileWriteRefusal | None:

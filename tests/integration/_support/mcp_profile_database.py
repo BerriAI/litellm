@@ -18,8 +18,9 @@ from pydantic import JsonValue
 from litellm.proxy import proxy_server
 from litellm.proxy._types import NewMCPServerRequest
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.mcp_server.catalog import CatalogSnapshots
 from litellm.proxy.mcp_server.db import create_mcp_server
-from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager, global_mcp_server_manager
 from litellm.proxy.mcp_server.stored_auth_profiles import encrypt_auth_profiles
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.types.mcp import MCPAuth, MCPTransport
@@ -75,6 +76,8 @@ async def profile_prisma(profile_database_url: str, monkeypatch: pytest.MonkeyPa
     client: Final = PrismaClient(database_url=profile_database_url, proxy_logging_obj=ProxyLogging(UserApiKeyCache()))
     await client.connect()
     monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setattr(global_mcp_server_manager, "registry", {})
+    monkeypatch.setattr(global_mcp_server_manager, "catalog", CatalogSnapshots(global_mcp_server_manager))
     try:
         yield client
     finally:

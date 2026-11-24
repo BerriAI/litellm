@@ -1516,6 +1516,11 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
+    additional_auth: tuple[Mapping[str, JsonValue], ...] | None = Field(
+        default=None,
+        exclude=True,
+        description="Named upstream credentials for this server, each with an id and its own secrets.",
+    )
     # BYOM submission fields — set by the endpoint, not by the caller.
     # Any caller-provided values are silently overridden before persistence.
     approval_status: str | None = Field(

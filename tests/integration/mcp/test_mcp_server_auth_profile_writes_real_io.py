@@ -11,9 +11,16 @@ from redis import Redis
 
 from litellm.caching.redis_cache import RedisCache
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LitellmUserRoles, UpdateMCPServerRequest, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, RejectMCPServerRequest, UpdateMCPServerRequest, UserAPIKeyAuth
 from litellm.proxy.common_utils.config_sync_pubsub import config_sync_channel, parse_config_change
-from litellm.proxy.management_endpoints.mcp_management_endpoints import edit_mcp_server
+from litellm.proxy.management_endpoints.mcp_management_endpoints import (
+    add_mcp_server,
+    approve_mcp_server_submission,
+    edit_mcp_server,
+    get_mcp_server_submissions,
+    register_mcp_server,
+    reject_mcp_server_submission,
+)
 from litellm.proxy.mcp_server.db import McpIdentifierConflict, update_mcp_server
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.utils import PrismaClient
@@ -23,6 +30,8 @@ from tests.integration._support.client import eventually
 from tests.integration._support.mcp_profile_database import (
     PROFILES,
     create_servers,
+    drop_profile_column,
+    loaded,
     profile_rows,
     server_request,
     store_profiles,
@@ -418,3 +427,149 @@ async def test_renaming_a_granted_profile_by_case_only_is_not_a_removal(
     await _edit(additional_auth=[{**PROFILES[0], "id": "BOTS"}])
 
     assert [profile["id"] for profile in _stored(profile_database_url)] == kept_ids
+
+
+_TEAM_MEMBER: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="alice", team_id="team-1")
+
+
+def _count(database_url: str, server_id: str = "tickets") -> int:
+    with psycopg.connect(database_url) as db:
+        row = db.execute('SELECT count(*) FROM "LiteLLM_MCPServerTable" WHERE server_id = %s', (server_id,)).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+async def _create(**fields: object) -> object:  # kwargs-ok: test helper
+    return await add_mcp_server(payload=server_request("tickets", **fields), user_api_key_dict=_ADMIN)
+
+
+async def _refused_create(**fields: object) -> HTTPException:  # kwargs-ok: test helper
+    with pytest.raises(HTTPException) as refused:
+        await _create(**fields)
+    return refused.value
+
+
+@pytest.mark.asyncio
+async def test_a_new_server_and_its_profiles_are_stored_together_and_loaded(
+    profile_prisma: PrismaClient, profile_database_url: str
+) -> None:
+    other: Final = MCPServerManager()
+
+    response: Final = (await _create(additional_auth=list(PROFILES))).model_dump(mode="json")
+
+    stored: Final = _stored(profile_database_url)
+    assert [profile["id"] for profile in stored] == ["bots", "ops"]
+    for secret in ("bots-token", "ops-client", "ops-secret"):
+        assert secret not in json.dumps(stored)
+        assert secret not in json.dumps(response)
+    assert [profile["id"] for profile in response["additional_auth"]] == ["bots", "ops"]
+    async with other.catalog.operation() as snapshot:
+        (bots, _) = snapshot.servers["tickets"].additional_auth or ()
+    assert isinstance(bots, StaticAuthProfile) and bots.authentication_token is not None
+    assert bots.authentication_token.get_secret_value() == "bots-token"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "complaint"),
+    [
+        ({"additional_auth": [{"id": "bots", "auth_type": "bearer_token"}]}, "requires authentication_token"),
+        ({"additional_auth": [{"id": "default", "auth_type": "bearer_token", "auth_value": "x"}]}, "default"),
+        ({"additional_auth": list(PROFILES), "is_byok": True}, "stdio, BYOK or OpenAPI"),
+        ({"additional_auth": list(PROFILES), "spec_path": "/spec.json"}, "stdio, BYOK or OpenAPI"),
+    ],
+    ids=["no-credential", "reserved-id", "byok", "openapi"],
+)
+async def test_a_refused_profile_leaves_no_server_row(
+    profile_prisma: PrismaClient, profile_database_url: str, fields: Mapping[str, object], complaint: str
+) -> None:
+    refused: Final = await _refused_create(**fields)
+
+    assert refused.status_code == 400 and complaint in refused.detail["error"]
+    assert _count(profile_database_url) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_profile_write_that_fails_after_the_row_insert_rolls_the_row_back(
+    profile_prisma: PrismaClient, profile_database_url: str
+) -> None:
+    drop_profile_column(profile_database_url)
+
+    failed: Final = await _refused_create(additional_auth=list(PROFILES))
+
+    assert failed.status_code == 500
+    assert _count(profile_database_url) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_name_conflict_refuses_the_new_server_and_keeps_the_stored_profiles_of_the_owner(
+    profile_prisma: PrismaClient, profile_database_url: str
+) -> None:
+    await create_servers(profile_prisma, server_request("tickets"))
+    store_profiles(profile_database_url, "tickets", profile_rows("tickets", PROFILES))
+    before: Final = _stored(profile_database_url)
+
+    with pytest.raises(HTTPException) as refused:
+        await add_mcp_server(
+            payload=server_request("copy", alias="tickets", additional_auth=list(PROFILES[:1])),
+            user_api_key_dict=_ADMIN,
+        )
+
+    assert refused.value.status_code == 400
+    assert _count(profile_database_url, "copy") == 0 and _stored(profile_database_url) == before
+
+
+@pytest.mark.asyncio
+async def test_a_submission_keeps_its_profiles_while_pending_and_through_approval_and_rejection(
+    profile_prisma: PrismaClient, profile_database_url: str
+) -> None:
+    submitted: Final = await register_mcp_server(
+        payload=server_request("tickets", additional_auth=list(PROFILES)), user_api_key_dict=_TEAM_MEMBER
+    )
+    pending: Final = _stored(profile_database_url)
+    assert submitted.approval_status == "pending_review" and [profile["id"] for profile in pending] == ["bots", "ops"]
+    assert "tickets" not in await loaded(MCPServerManager())
+
+    approved: Final = await approve_mcp_server_submission(server_id="tickets", user_api_key_dict=_ADMIN)
+
+    assert approved.approval_status == "active" and _stored(profile_database_url) == pending
+    registry: Final = await loaded(MCPServerManager())
+    assert [profile.id for profile in registry["tickets"].additional_auth or ()] == ["bots", "ops"]
+
+    await register_mcp_server(
+        payload=server_request("second", additional_auth=list(PROFILES[:1])), user_api_key_dict=_TEAM_MEMBER
+    )
+    second: Final = _stored(profile_database_url, "second")
+    await reject_mcp_server_submission(server_id="second", payload=RejectMCPServerRequest(), user_api_key_dict=_ADMIN)
+    assert _stored(profile_database_url, "second") == second
+
+
+@pytest.mark.asyncio
+async def test_a_reviewer_sees_the_profile_ids_and_types_of_a_submission_without_its_secrets(
+    profile_prisma: PrismaClient, profile_database_url: str
+) -> None:
+    submitted: Final = await register_mcp_server(
+        payload=server_request("tickets", additional_auth=list(PROFILES)), user_api_key_dict=_TEAM_MEMBER
+    )
+    await register_mcp_server(payload=server_request("broken"), user_api_key_dict=_TEAM_MEMBER)
+    store_profiles(profile_database_url, "broken", [{"id": "bots", "auth_type": "no-such-type"}])
+    await register_mcp_server(payload=server_request("plain"), user_api_key_dict=_TEAM_MEMBER)
+
+    queue: Final = (await get_mcp_server_submissions(user_api_key_dict=_ADMIN)).model_dump(mode="json")
+
+    views: Final = [
+        {"id": "bots", "auth_type": "bearer_token"},
+        {
+            "id": "ops",
+            "auth_type": "oauth2",
+            "oauth2_flow": "client_credentials",
+            "token_url": "https://issuer.example/token",
+        },
+    ]
+    items: Final = {item["server_id"]: item for item in queue["items"]}
+    assert submitted.model_dump(mode="json")["additional_auth"] == views
+    assert items["tickets"]["additional_auth"] == views
+    assert items["broken"]["auth_profiles_unreadable"] is True and "additional_auth" not in items["broken"]
+    assert {"additional_auth", "auth_profiles_unreadable"}.isdisjoint(items["plain"])
+    for secret in ("bots-token", "ops-client", "ops-secret"):
+        assert secret not in json.dumps(queue) and secret not in submitted.model_dump_json()

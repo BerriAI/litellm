@@ -244,6 +244,7 @@ if MCP_AVAILABLE:
         store_user_credential,
         store_user_oauth_credential,
         update_mcp_server,
+        with_stored_profile_views,
     )
     from litellm.proxy.mcp_server.discoverable_endpoints import (  # noqa: F401  # legacy module exports
         _raise_if_not_oauth2,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -1718,8 +1719,11 @@ if MCP_AVAILABLE:
             )
         if isinstance(new_mcp_server, McpIdentifierConflict):
             raise_mcp_identifier_conflict(new_mcp_server)
+        if isinstance(new_mcp_server, ProfileWriteRefusal):
+            raise _profile_refusal_error(new_mcp_server)
         # Do NOT add to runtime registry — pending servers are not active
-        return _redact_mcp_credentials(new_mcp_server)
+        (submitted,) = await with_stored_profile_views(prisma_client, (new_mcp_server,))
+        return _redact_mcp_credentials(submitted)
 
     @router.get(
         "/sessions",
@@ -2158,6 +2162,8 @@ if MCP_AVAILABLE:
             )
         if isinstance(new_mcp_server, McpIdentifierConflict):
             raise_mcp_identifier_conflict(new_mcp_server)
+        if isinstance(new_mcp_server, ProfileWriteRefusal):
+            raise _profile_refusal_error(new_mcp_server)
 
         warn_if_id_jag_server_outruns_sso(new_mcp_server.server_id, new_mcp_server.auth_type)
 
@@ -2251,6 +2257,8 @@ if MCP_AVAILABLE:
                 return MCPConnectorImportFailure(name=conversion.name, error=str(e))
             if isinstance(created, McpIdentifierConflict):
                 return MCPConnectorImportSkipped(name=conversion.name, reason=mcp_identifier_conflict_message(created))
+            if isinstance(created, ProfileWriteRefusal):
+                return MCPConnectorImportFailure(name=conversion.name, error="The server could not be imported.")
             try:
                 await global_mcp_server_manager.add_server(created)
             except Exception as e:  # noqa: BLE001  # the row is committed; the reload after the loop retries registration

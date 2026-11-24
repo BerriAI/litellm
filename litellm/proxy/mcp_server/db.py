@@ -43,6 +43,7 @@ from litellm.proxy.mcp_server.auth_profile_writes import (
     PreparedProfileWrite,
     ProfileEdit,
     ProfileWriteRefusal,
+    prepare_profile_create,
     prepare_profile_write,
 )
 from litellm.proxy.mcp_server.auth_profiles import profile_host_error
@@ -54,6 +55,7 @@ from litellm.proxy.mcp_server.oauth_identity_binding import (
 from litellm.proxy.mcp_server.oauth_utils import (
     build_upstream_oauth2_token_request,
 )
+from litellm.proxy.mcp_server.stored_auth_profiles import stored_profile_views
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigRepository
@@ -1018,10 +1020,12 @@ class RuntimeServerRows:
     torn: frozenset[str]
 
 
-async def _stored_profile_rows(prisma_client: PrismaClient) -> tuple[_StoredProfilesRow, ...]:
+async def _stored_profile_rows(
+    prisma_client: PrismaClient, query: str, *args: object
+) -> tuple[_StoredProfilesRow, ...]:
     """The Prisma client does not map ``additional_auth``, and a database that predates it has no profiles."""
     try:
-        return _STORED_PROFILES_ROWS.validate_python(await prisma_client.writer_db.query_raw(_STORED_PROFILES_SQL))
+        return _STORED_PROFILES_ROWS.validate_python(await prisma_client.writer_db.query_raw(query, *args))
     except Exception as error:
         if PrismaDBExceptionHandler.postgres_sqlstate(error) == _UNDEFINED_COLUMN_SQLSTATE:
             return ()
@@ -1039,7 +1043,7 @@ def _torn_profile_sets(
 
 async def _read_runtime_server_rows(prisma_client: PrismaClient) -> RuntimeServerRows:
     rows: Final = await get_runtime_mcp_server_rows(prisma_client)
-    stored: Final = await _stored_profile_rows(prisma_client)
+    stored: Final = await _stored_profile_rows(prisma_client, _STORED_PROFILES_SQL)
     return RuntimeServerRows(
         rows,
         MappingProxyType({entry.server_id: entry.additional_auth for entry in stored}),
@@ -1059,6 +1063,32 @@ async def get_runtime_mcp_server_rows_with_profiles(prisma_client: PrismaClient)
             sorted(second.torn),
         )
     return second
+
+
+_SERVERS_STORED_PROFILES_SQL: Final = (
+    'SELECT server_id, additional_auth, updated_at FROM "LiteLLM_MCPServerTable" '
+    "WHERE server_id = ANY($1) AND additional_auth IS NOT NULL"
+)
+
+
+async def with_stored_profile_views(
+    prisma_client: PrismaClient, servers: Sequence[LiteLLM_MCPServerTable]
+) -> tuple[LiteLLM_MCPServerTable, ...]:
+    """Servers the registry does not hold, such as submissions, with their stored profiles read as admin views."""
+    stored: Final = MappingProxyType(
+        {
+            entry.server_id: entry.additional_auth
+            for entry in await _stored_profile_rows(
+                prisma_client, _SERVERS_STORED_PROFILES_SQL, [server.server_id for server in servers]
+            )
+        }
+    )
+    return tuple(
+        server.model_copy(update=stored_profile_views(server.server_id, stored[server.server_id]))
+        if server.server_id in stored
+        else server
+        for server in servers
+    )
 
 
 async def get_mcp_server(prisma_client: PrismaClient, server_id: str) -> LiteLLM_MCPServerTable | None:
@@ -1290,12 +1320,14 @@ async def create_mcp_server(
 
 async def create_mcp_server_if_identifier_free(
     prisma_client: PrismaClient, data: NewMCPServerRequest, touched_by: str
-) -> LiteLLM_MCPServerTable | McpIdentifierConflict:
+) -> LiteLLM_MCPServerTable | McpIdentifierConflict | ProfileWriteRefusal:
     """Create the row only when no other live server owns ``server_name``/``alias``.
 
     Returns the McpIdentifierConflict instead of inserting when the collision
     check finds an existing row; the advisory-lock transaction keeps two
-    concurrent creates of the same identifier from both passing.
+    concurrent creates of the same identifier from both passing. Submitted auth
+    profiles are checked first and stored by the same transaction as the row, so a
+    refused profile leaves no server behind.
     """
     if data.server_id is None:
         data.server_id = str(uuid.uuid4())
@@ -1303,11 +1335,28 @@ async def create_mcp_server_if_identifier_free(
     data_dict: Final = _prepare_mcp_server_data(data)
     data_dict["created_by"] = touched_by
     data_dict["updated_by"] = touched_by
+    prepared: Final = (
+        prepare_profile_create(
+            data.server_id,
+            data.additional_auth,
+            transport=data.transport,
+            is_byok=data.is_byok,
+            spec_path=data.spec_path,
+            signing_key=get_salt_key() or "",
+        )
+        if data.additional_auth
+        else None
+    )
+    if isinstance(prepared, ProfileWriteRefusal):
+        return prepared
 
     async def _create(
         table: "TableActions[prisma_db_models.LiteLLM_MCPServerTable]",
     ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
         return await table.create(data=data_dict)
+
+    async def _prepared(_tx: _UserEnvVarsTransactionClient) -> PreparedProfileWrite | None:
+        return prepared
 
     written: Final = await _mcp_server_write_if_identifier_free(
         prisma_client,
@@ -1315,8 +1364,9 @@ async def create_mcp_server_if_identifier_free(
         alias=_identifier_field(data_dict, "alias"),
         exclude_server_id=None,
         write=_create,
+        prepare_profiles=None if prepared is None else _prepared,
     )
-    if isinstance(written, McpIdentifierConflict):
+    if isinstance(written, McpIdentifierConflict | ProfileWriteRefusal):
         return written
     if written is None:
         raise RuntimeError("inserted MCP server row missing")
@@ -2772,7 +2822,7 @@ async def get_mcp_submissions(
         order={"submitted_at": "desc"},
         take=500,  # safety cap; paginate if needed in a future iteration
     )
-    items: Final = list(_readable_mcp_servers(rows))
+    items: Final = list(await with_stored_profile_views(prisma_client, tuple(_readable_mcp_servers(rows))))
 
     pending: Final = sum(1 for i in items if i.approval_status == MCPApprovalStatus.pending_review)
     active: Final = sum(1 for i in items if i.approval_status == MCPApprovalStatus.active)
