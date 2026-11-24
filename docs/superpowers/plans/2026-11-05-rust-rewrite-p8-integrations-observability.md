@@ -1366,6 +1366,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::selfhosted`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): presidio with reversible masking, guardrails ai, ibm, llm guard and rubrik drivers`。
 
+- **E-T56-1（实现期裁定，已回写设计 §8.20.5 末尾）**：实现 `presidio`、`guardrails_ai`、`ibm_guardrails`、`llm_guard`（有厂商 OpenAPI 或服务端源码）。`rubrik` 不实现（没有厂商文档，拦截靠对比应答差异推断），`rubrik_guardrail_and_log_preset_do_not_share_state` 随之不做，进入下方推迟表。presidio 不做可逆脱敏与流式（`output_parse_pii`、`presidio_reversible_tokens_roundtrip_across_request_and_stream_response`、`presidio_output_masking_only_when_apply_to_output` 不做：输出遮蔽由 post_call 挂载表达，可逆脱敏留给后续），`presidio_chunks_large_inputs_with_bounded_concurrency` 改为按 `max_chunk_chars` 切块、`max_calls_per_request` 约束的顺序调用（`a_failed_presidio_check_is_forced_closed_only_when_an_entity_blocks` 覆盖强制关闭）；`llm_guard_three_modes_map_to_mounts` 由驱动声明的 pre、post、during 三个模式承担。测试文件用 `saas_s5.rs`。
+
 ### Task 57: 改写与压缩驱动（headroom、compresr、typesafe、llm_shield_proxy）
 
 **Files:**
@@ -1898,7 +1900,7 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 
 ## 推迟项与研究更正（用户裁定 2026-11-16「按照推荐处理」，依据 research/p8 的 2026-11-15 调研）
 
-**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`、Task 52 的 `lakera`、`lasso`、`pillar`，Task 53 的 `zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix`，Task 54 的 `onyx`、`vigil_guard`、`singulr`、`straiker`、`airia`，Task 55 的 `noma`、`noma_v2`、`hiddenlayer`，Task 55b 的 `aim`、`cato_networks`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。
+**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`、Task 52 的 `lakera`、`lasso`、`pillar`，Task 53 的 `zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix`，Task 54 的 `onyx`、`vigil_guard`、`singulr`、`straiker`、`airia`，Task 55 的 `noma`、`noma_v2`、`hiddenlayer`，Task 55b 的 `aim`、`cato_networks`，Task 56 的 `rubrik`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。
 
 | 驱动 | 推迟原因 | 来源 | 调研日期 |
 |---|---|---|---|
@@ -1921,6 +1923,7 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 | `hiddenlayer` | v2 内联端点的判定只在响应头 `hl-runtime-action`，只有 BLOCK 一个取值有文档，完整 schema 在要登录的开发者门户里，v1 路径不在公开文档里 | https://docs.hiddenlayer.ai/docs/products/runtime/agentic/evaluation_endpoints.md | 2026-11-21 |
 | `aim`（Task 55b） | 厂商没有 `/fw/v1/analyze` 与 WebSocket `/fw/v1/analyze/stream` 的公开文档，只有第三方页面与参考实现 | https://docs.litellm.ai/docs/proxy/guardrails/aim_security（第三方） | 2026-11-21 |
 | `cato_networks`（Task 55b） | 同 aim，WebSocket 没有任何文档 | https://www.truefoundry.com/docs/ai-gateway/cato-networks（第三方） | 2026-11-21 |
+| `rubrik` | 没有厂商文档，只有 LiteLLM 页与参考实现，拦截与否靠对比应答与请求的差异推断 | https://docs.litellm.ai/docs/proxy/guardrails/rubrik（第三方） | 2026-11-21 |
 | `lakera` | 旧 `/v1/prompt_injection` 的厂商文档页全部 404，厂商标记 deprecated 并要求迁移到 `/v2/guard`，线格式只有参考实现与搜索摘要 | https://docs.lakera.ai/docs/api | 2026-11-21 |
 | `lasso` | 厂商文档在访问码登录墙后，没有公开线格式（只有第三方目录列出路径） | https://docs.lasso.security/ | 2026-11-21 |
 | `pillar` | 厂商文档在访问码登录墙后，没有 `/api/v1/protect` 的公开页 | https://docs.pillar.security/ | 2026-11-21 |
