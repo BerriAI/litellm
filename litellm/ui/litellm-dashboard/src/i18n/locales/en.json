@@ -13106,6 +13106,11 @@
     }
   },
   "mcpServers": {
+    "additionalAuth": {
+      "kinds": {
+        "clientCredentials": "OAuth client credentials"
+      }
+    },
     "duplicateServerCheck": {
       "duplicateIdentifier": "An MCP server with this name/alias already exists."
     },
