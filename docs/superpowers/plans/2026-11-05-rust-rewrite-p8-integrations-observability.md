@@ -1453,6 +1453,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `cargo test --profile release-fast --test test_suite app::guardrails::realtime app::guardrails::mcp xtask::guardrail_manifest`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): realtime transcription check, mcp guardrail runner and p7 ownership entries`。
 
+- **E-T61-1（实现期裁定，已回写设计 §8.20.5 末尾）**：本任务只交付名称对账（`not_implemented.toml` 与 `guardrail_manifest.rs` 的三个测试，`all_sixty_four_registered_names_are_accounted_for` 的实际名称是 `every_legacy_guardrail_name_is_accounted_for`）。`GuardrailTranscriptionCheck` 需要改 P4 的 `TranscriptionCheck` 契约与会话引擎的时序（trait 现在不带转写文本，引擎在 audio committed 时就调用它），`GuardrailMcpHooks` 需要 P7 的 `McpCallHooks`（本分支没有），两者列为保留项；`realtime::*`、`mcp::*` 的八个测试随之不做。
+
 ---
 
 ## Part F：告警（§8.22）
