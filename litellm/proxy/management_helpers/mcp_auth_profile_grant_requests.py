@@ -10,7 +10,6 @@ from litellm.types.proxy.management_endpoints.request_base import LiteLLM_Object
 GRANTS_FIELD: Final = "mcp_auth_profiles"
 GrantRefuser: TypeAlias = Literal["user", "organization", "customer", "project"]
 _NAMED: Final = {"user": "a user", "organization": "an organization", "customer": "a customer", "project": "a project"}
-UNWRITTEN_GRANTS: Final = "mcp_auth_profiles cannot be set on this route yet."
 
 
 def sent_grants(object_permission: object) -> object | None:
@@ -26,12 +25,6 @@ def refuse_auth_profile_grants(carrier: GrantRefuser, object_permission: object)
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"error": f"mcp_auth_profiles can be set on keys, teams and agents, not on {_NAMED[carrier]}."},
         )
-
-
-def refuse_unwritten_grants(object_permission: object) -> None:
-    """A grant carrier whose route does not write grants yet refuses them instead of dropping them."""
-    if sent_grants(object_permission) is not None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": UNWRITTEN_GRANTS})
 
 
 def without_auth_profile_grants(permission: Mapping[str, object]) -> Mapping[str, object]:

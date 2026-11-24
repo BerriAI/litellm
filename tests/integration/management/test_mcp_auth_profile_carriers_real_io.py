@@ -11,7 +11,6 @@ import pytest_asyncio
 from fastapi import HTTPException, Request
 from litellm_enterprise.proxy.management_endpoints.project_endpoints import new_project, update_project
 from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout, run_prisma
-from pydantic import TypeAdapter
 
 import litellm
 from litellm.proxy import proxy_server
@@ -28,7 +27,6 @@ from litellm.proxy._types import (
     UpdateProjectRequest,
     UserAPIKeyAuth,
 )
-from litellm.proxy.agent_endpoints.endpoints import create_agent, patch_agent, update_agent
 from litellm.proxy.management_endpoints.customer_endpoints import new_end_user, update_end_user
 from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update, new_user, user_update
 from litellm.proxy.management_endpoints.key_management_endpoints import generate_key_fn
@@ -37,9 +35,7 @@ from litellm.proxy.management_endpoints.organization_endpoints import (
     update_organization,
     update_organization_v2,
 )
-from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import UNWRITTEN_GRANTS
 from litellm.router import Router
-from litellm.types.agents import AgentConfig, PatchAgentRequest
 from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
 from litellm.types.proxy.management_endpoints.user_requests import UpdateUserRequest
 from tests.integration._support.database import scratch_database
@@ -75,12 +71,6 @@ def carrier_database() -> Iterator[str]:
             db.execute(
                 'INSERT INTO "LiteLLM_UserTable" (user_id, user_role) VALUES (%s, %s)',
                 ("existing-user", "internal_user"),
-            )
-            db.execute('INSERT INTO "LiteLLM_TeamTable" (team_id) VALUES (%s)', ("existing-team",))
-            db.execute(
-                'INSERT INTO "LiteLLM_AgentsTable" (agent_id, agent_name, litellm_params, agent_card_params, '
-                "created_by, updated_by) VALUES (%s, %s, '{}'::jsonb, '{}'::jsonb, %s, %s)",
-                ("existing-agent", "existing-agent", "admin", "admin"),
             )
         yield url
 
@@ -260,40 +250,3 @@ async def test_a_config_default_key_permission_cannot_store_a_grant(
             (created.token_id,),
         ).fetchone()
     assert stored == (["tickets"], None)
-
-
-_AGENT: Final = TypeAdapter(AgentConfig)
-_AGENT_PATCH: Final = TypeAdapter(PatchAgentRequest)
-
-
-_UNWRITTEN: Final[dict[str, Callable[[], Awaitable[object]]]] = {
-    "agent-create": lambda: create_agent(
-        _AGENT.validate_python({"agent_name": "new-agent", "litellm_params": {}, "object_permission": _GRANT}),
-        _request("/v1/agents"),
-        _ADMIN,
-    ),
-    "agent-update": lambda: update_agent(
-        "existing-agent",
-        _AGENT.validate_python({"agent_name": "existing-agent", "litellm_params": {}, "object_permission": _GRANT}),
-        _request("/v1/agents"),
-        _ADMIN,
-    ),
-    "agent-patch": lambda: patch_agent(
-        "existing-agent", _AGENT_PATCH.validate_python({"object_permission": _GRANT}), _request("/v1/agents"), _ADMIN
-    ),
-}
-
-
-@pytest.mark.asyncio(loop_scope="module")
-@pytest.mark.parametrize("route", sorted(_UNWRITTEN))
-async def test_a_carrier_route_that_does_not_write_grants_yet_refuses_them_and_writes_nothing(
-    proxy: str, route: str
-) -> None:
-    before: Final = _counts(proxy)
-    with pytest.raises((HTTPException, ProxyException)) as refused:
-        await _UNWRITTEN[route]()
-    assert _status(refused.value) == 400
-    assert UNWRITTEN_GRANTS in str(
-        refused.value.detail if isinstance(refused.value, HTTPException) else refused.value.message
-    )
-    assert _counts(proxy) == before

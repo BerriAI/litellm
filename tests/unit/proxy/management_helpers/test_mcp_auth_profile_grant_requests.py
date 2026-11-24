@@ -4,10 +4,8 @@ import pytest
 from fastapi import HTTPException
 
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import (
-    UNWRITTEN_GRANTS,
     GrantRefuser,
     refuse_auth_profile_grants,
-    refuse_unwritten_grants,
     requested_grants,
     sent_grants,
     without_auth_profile_grants,
@@ -63,14 +61,6 @@ def test_each_refusal_names_its_carrier_with_the_right_article(carrier: GrantRef
         refuse_auth_profile_grants(carrier, {"mcp_auth_profiles": {}})
 
     assert refused.value.detail == {"error": f"mcp_auth_profiles can be set on keys, teams and agents, not on {named}."}
-
-
-def test_a_carrier_that_does_not_write_grants_yet_refuses_any_sent_map() -> None:
-    with pytest.raises(HTTPException) as refused:
-        refuse_unwritten_grants({"mcp_auth_profiles": {}})
-
-    assert (refused.value.status_code, refused.value.detail) == (400, {"error": UNWRITTEN_GRANTS})
-    assert refuse_unwritten_grants({"models": []}) is None
 
 
 @pytest.mark.parametrize("permission", [None, LiteLLM_ObjectPermissionBase(mcp_servers=["tickets"]), {"models": []}])
