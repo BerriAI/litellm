@@ -987,7 +987,7 @@ CREATE UNIQUE INDEX passthrough_endpoints_path_live ON passthrough_endpoints (or
 CREATE TABLE key_storage_targets (
   id uuid PRIMARY KEY, name text NOT NULL CHECK (name <> ''),
   backend text NOT NULL CHECK (backend IN ('vault','aws_sm','azure_kv','gcp_sm')),
-  settings jsonb NOT NULL, endpoint text NOT NULL CHECK (endpoint ~ '^https?://[^\s]+$'),
+  settings jsonb NOT NULL, endpoint text NOT NULL CHECK (endpoint ~ '^https://[^\s]+$'),
   credential_id uuid NOT NULL REFERENCES credentials (id), path_template text NOT NULL CHECK (path_template <> ''),
   enabled boolean NOT NULL DEFAULT true,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
