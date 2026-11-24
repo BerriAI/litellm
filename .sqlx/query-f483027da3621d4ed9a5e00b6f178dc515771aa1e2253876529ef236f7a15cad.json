@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO key_storage_orgs (org_id, target_id, enabled_by) VALUES ($1, $2, 'root')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f483027da3621d4ed9a5e00b6f178dc515771aa1e2253876529ef236f7a15cad"
+}

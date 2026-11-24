@@ -26,6 +26,7 @@ mod license;
 mod limits;
 mod logging_policy;
 mod jobs;
+mod key_storage;
 mod managed;
 mod models;
 mod money;

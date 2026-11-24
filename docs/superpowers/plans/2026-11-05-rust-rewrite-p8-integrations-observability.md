@@ -1662,6 +1662,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite infra_secrets::writers app::key_storage`，并复跑 P2 `app::keys`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(keys): optional write of issued virtual keys to an external secret manager`。
 
+- **E-T71-1（实现裁定，协调方 2026-11-25，按推荐，设计 §16.1 #7 已回写）**：目标凭证是平台所属的 `integration_secret` 凭证（经 `IntegrationSecrets` 按全局范围与 endpoint 绑定），写入侧凭据只属于目标自身；Vault 只 token，AWS 静态密钥，Azure 客户端密钥，GCP service-account JSON；endpoint 只允许 https（DDL CHECK）。钩子在 create、rotate、claim 三处调用（`KeyIssuedHook`，`Keys::with_issued_hook`）。失败告警复用 `integration_misconfigured`。授权：平台级 `credentials:write` 配置目标，组织级 `credentials:write` 开启。补充文件：`crates/domain/src/key_storage.rs`、`crates/ports/src/key_storage.rs`、`crates/infra-postgres/src/key_storage.rs`。`xtask p8-guards` 规则 R2 禁止认证路径（`crates/app/src/auth/`、`crates/infra-postgres/src/auth.rs`）出现 SecretWriter、SecretResolver、StorageTarget、KeyStorage、key_storage（D32）。
+
 ### Task 72: 阶段收尾验证（§11 P8 行、adr_007 G6、附录 A.3.1、A.3.2、A.3.8、设计与路线图回写，不新增功能）
 
 **Files:**

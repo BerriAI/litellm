@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO key_storage_targets\n               (id, name, backend, settings, endpoint, credential_id, path_template, enabled)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n             ON CONFLICT (id) DO UPDATE SET\n               name = EXCLUDED.name, backend = EXCLUDED.backend, settings = EXCLUDED.settings,\n               endpoint = EXCLUDED.endpoint, credential_id = EXCLUDED.credential_id,\n               path_template = EXCLUDED.path_template, enabled = EXCLUDED.enabled,\n               updated_at = now(), version = key_storage_targets.version + 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Uuid",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c7566238078ec1fad0dc926f8692712edc93e2d59ca455999b5809fa691b060a"
+}

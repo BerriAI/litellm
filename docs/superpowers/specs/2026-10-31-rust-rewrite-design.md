@@ -6983,6 +6983,7 @@ P6 已写入的正式 ADR（实现期回写（P6），计划 Task 32）：`adr_0
 5. 控制台是否需要自建 trace 浏览器，还是只跳转到用户自己的 OTel 后端（§8.25.2 的 lens 页）。 → 已决定：内置基础 trace 浏览，深度分析跳转用户自有 OTel 后端。
 6. Homebrew 是否额外提供 `lite` 命令别名（§8.27.4）。 → 已决定：提供 `lite` 别名。
 7. 是否以安全设计为由取消"把 virtual key 明文写入外部 secret manager"（附录 A.3.3 的 key_management_event_hooks）。 → 已决定：按对等保留为显式开启的能力（platform_admin 配置、组织开启、不读回）。
+   **[实现期回写，P8 Task 71，协调方 2026-11-25 按推荐裁定]**：可写后端只有 vault、aws_sm、azure_kv、gcp_sm 四个（`env`、两个 KMS、cyberark 在配置时按名拒绝）。目标（`key_storage_targets`）的凭证是平台所属的 `integration_secret` 凭证，绑定按全局范围并要求其 `allowed_origins` 覆盖目标 endpoint（https only），写入侧凭据只属于目标自身，绝不回落宿主身份：Vault 只用 token，AWS 只用静态密钥（access_key_id、secret_access_key、可选 session_token），Azure 用客户端密钥（tenant_id、client_id 在 settings），GCP 用 service-account JSON。路径模板变量只有 `{org}`、`{team}`、`{key_id}`（裸 ULID），必须含 `{key_id}`，并按后端校验字符集。platform_admin（平台级 `credentials:write`）配置目标，组织管理员（该组织的 `credentials:write`）逐个开启（`key_storage_orgs`，一个组织至多一个目标）。签发、轮换、认领三处在事务提交后同一请求内写入（认领同样交出明文）。失败不影响签发，审计只记目标与失败类别，告警复用 `integration_misconfigured`（detail `kind = key_storage`）。
 8. `litellm-client` 是否承诺 semver 稳定（§2.2）。 → 已决定：semver，主版本与 HTTP API 主版本绑定。
 9. `conversation` 请求参数在旧系统中是否被透传给 provider、是否作为对等能力（§8.18.4.6；默认 400 `conversation_not_supported`）。 → 已决定：已核实旧系统透传，按对等支持（`provider_conversations`，§8.18.4.6）。
 

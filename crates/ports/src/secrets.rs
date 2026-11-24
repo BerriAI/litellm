@@ -7,6 +7,7 @@ use std::{fmt, future::Future};
 
 use litellm_domain::UnknownVariant;
 use litellm_domain::ids::{CredentialId, TeamId};
+use litellm_domain::key_storage::BackendSettings;
 use litellm_domain::secret_ref::SecretRef;
 use litellm_util::secret::SecretValue;
 
@@ -556,4 +557,48 @@ pub trait DekShredRepo: Send + Sync {
         lease: &LeaderLease,
         team: TeamId,
     ) -> impl Future<Output = Result<ShredOutcome, DekRepoError>> + Send;
+}
+
+/// A resolved destination of issued keys: its non-secret settings, the origin it is reached at
+/// and its own credentials, by name. Nothing here comes from the gateway host's identity.
+#[derive(Debug, Clone)]
+pub struct StorageTarget {
+    pub settings: BackendSettings,
+    pub endpoint: url::Url,
+    pub credentials: std::collections::BTreeMap<String, SecretValue>,
+}
+
+/// Why a write to a storage target failed; only the class is ever recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SecretWriteError {
+    #[error("the target refused the credentials")]
+    Denied,
+    #[error("the target configuration or credentials are not usable")]
+    InvalidTarget,
+    #[error("the target could not be reached")]
+    Unavailable,
+    #[error("the target did not accept the write")]
+    Rejected,
+}
+
+impl SecretWriteError {
+    pub fn class(&self) -> &'static str {
+        match self {
+            Self::Denied => "denied",
+            Self::InvalidTarget => "invalid_target",
+            Self::Unavailable => "unavailable",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// Writes one value to an external secret manager. Only the four backends of
+/// [`BackendSettings`] have an implementation, and the gateway never reads a stored value back.
+pub trait SecretWriter: Send + Sync {
+    fn write<'a>(
+        &'a self,
+        target: &'a StorageTarget,
+        path: &'a str,
+        value: &'a SecretValue,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), SecretWriteError>>;
 }

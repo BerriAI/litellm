@@ -22,6 +22,7 @@ pub mod idempotency;
 pub mod integration;
 pub mod identity;
 pub mod jobs;
+pub mod key_storage;
 pub mod keys;
 pub mod license;
 pub mod limits;

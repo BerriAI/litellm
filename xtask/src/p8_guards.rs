@@ -27,11 +27,27 @@ pub struct Rule {
     pub check: fn(&[SourceFile]) -> Vec<Violation>,
 }
 
-pub const RULES: [Rule; 1] = [Rule {
-    id: "R1",
-    summary: "a generated registry holds no implicit registration (inventory, linkme)",
-    check: no_implicit_registration,
-}];
+pub const RULES: [Rule; 2] = [
+    Rule {
+        id: "R1",
+        summary: "a generated registry holds no implicit registration (inventory, linkme)",
+        check: no_implicit_registration,
+    },
+    Rule {
+        id: "R2",
+        summary: "key authentication never reads or writes the external key store",
+        check: auth_ignores_key_store,
+    },
+];
+
+const AUTH_PATHS: [&str; 2] = ["crates/app/src/auth/", "crates/infra-postgres/src/auth.rs"];
+const KEY_STORE_NAMES: [&str; 5] = [
+    "SecretWriter",
+    "SecretResolver",
+    "StorageTarget",
+    "KeyStorage",
+    "key_storage",
+];
 
 const FORBIDDEN_CRATES: [&str; 2] = ["inventory", "linkme"];
 const DEPENDENCY_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
@@ -100,6 +116,29 @@ fn no_implicit_registration(files: &[SourceFile]) -> Vec<Violation> {
         }
     }
     violations
+}
+
+fn auth_ignores_key_store(files: &[SourceFile]) -> Vec<Violation> {
+    files
+        .iter()
+        .filter(|file| {
+            AUTH_PATHS
+                .iter()
+                .any(|prefix| file.path.starts_with(prefix))
+        })
+        .filter_map(|file| {
+            let name = KEY_STORE_NAMES.iter().copied().find(|name| {
+                file.content
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|word| word == *name)
+            })?;
+            Some(Violation {
+                rule: "R2",
+                path: file.path.clone(),
+                message: format!("authentication must not name `{name}`"),
+            })
+        })
+        .collect()
 }
 
 /// Every violation of every rule, rule by rule.
