@@ -4,6 +4,7 @@ from typing import Final, Literal, TypeAlias
 from fastapi import HTTPException, status
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.proxy.management_helpers.mcp_auth_profile_grants import describe_grant_error, parse_grants
 from litellm.types.proxy.management_endpoints.request_base import LiteLLM_ObjectPermissionBase
 
 GRANTS_FIELD: Final = "mcp_auth_profiles"
@@ -35,3 +36,19 @@ def refuse_unwritten_grants(object_permission: object) -> None:
 
 def without_auth_profile_grants(permission: Mapping[str, object]) -> Mapping[str, object]:
     return {field: value for field, value in permission.items() if field != GRANTS_FIELD}
+
+
+ADMIN_ONLY_GRANTS: Final = "Only a proxy admin can set mcp_auth_profiles."
+
+
+def requested_grants(object_permission: object, *, is_proxy_admin: bool) -> Mapping[str, str] | None:
+    """The grant map a request sends, ``None`` when it sends none. A non-admin is refused before any lookup."""
+    sent: Final = sent_grants(object_permission)
+    if sent is None:
+        return None
+    if not is_proxy_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={"error": ADMIN_ONLY_GRANTS})
+    parsed: Final = parse_grants(sent)
+    if isinstance(parsed, Mapping):
+        return parsed
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": describe_grant_error(parsed)})

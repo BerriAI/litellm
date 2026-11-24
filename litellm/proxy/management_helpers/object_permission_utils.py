@@ -231,6 +231,31 @@ async def invalidate_cached_object_permissions(
     await evict_and_broadcast(cache_keys, user_api_key_cache)
 
 
+async def validated_permission_fields(
+    permission_data: Mapping[str, object], prisma_client: DatabaseClient | None, can_grant_apps: bool
+) -> Mapping[str, object]:
+    """The fields of a new permission row: unset ones dropped and the sent grants checked, nothing written."""
+    clean_data: Final = {
+        k: v
+        for k, v in without_auth_profile_grants(permission_data).items()
+        if v is not None and k != "object_permission_id"
+    }
+    reject_app_grant_change(clean_data.get("apps"), None, can_grant_apps)
+    await reject_ambiguous_mcp_tool_permission_keys(
+        new_mcp_tool_permissions=clean_data.get("mcp_tool_permissions"),
+        existing_mcp_tool_permissions=None,
+        prisma_client=prisma_client,
+    )
+    return clean_data
+
+
+def serialized_permission_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    """``mcp_tool_permissions`` goes in as a JSON string to avoid GraphQL parsing issues."""
+    if "mcp_tool_permissions" not in fields:
+        return fields
+    return {**fields, "mcp_tool_permissions": safe_dumps(fields["mcp_tool_permissions"])}
+
+
 async def set_object_permission(
     data_json: dict[str, object],
     prisma_client: DatabaseClient | None,
@@ -243,30 +268,16 @@ async def set_object_permission(
     if prisma_client is None or "object_permission" not in data_json:
         return data_json
 
-    permission_data: Final = data_json["object_permission"]
-    if not isinstance(permission_data, dict):
+    permission_data: Final = as_str_mapping(data_json["object_permission"])
+    if permission_data is None:
         data_json.pop("object_permission")
         return data_json
 
-    # Clean data: exclude None values and object_permission_id
-    clean_data: Final[dict[str, object]] = {
-        k: v
-        for k, v in without_auth_profile_grants(permission_data).items()
-        if v is not None and k != "object_permission_id"
-    }
+    clean_data: Final = await validated_permission_fields(permission_data, prisma_client, can_grant_apps)
 
-    reject_app_grant_change(clean_data.get("apps"), None, can_grant_apps)
-    await reject_ambiguous_mcp_tool_permission_keys(
-        new_mcp_tool_permissions=clean_data.get("mcp_tool_permissions"),
-        existing_mcp_tool_permissions=None,
-        prisma_client=prisma_client,
+    created_permission: Final = await ObjectPermissionRepository(prisma_client).table.create(
+        data=serialized_permission_fields(clean_data)
     )
-
-    # Serialize mcp_tool_permissions to JSON string for GraphQL compatibility
-    if "mcp_tool_permissions" in clean_data:
-        clean_data["mcp_tool_permissions"] = safe_dumps(clean_data["mcp_tool_permissions"])
-
-    created_permission: Final = await ObjectPermissionRepository(prisma_client).table.create(data=clean_data)
 
     data_json["object_permission_id"] = created_permission.object_permission_id
     data_json.pop("object_permission")

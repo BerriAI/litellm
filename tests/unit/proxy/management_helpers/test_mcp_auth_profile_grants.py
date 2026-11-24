@@ -5,12 +5,14 @@ import pytest
 
 from litellm.proxy.management_helpers.mcp_auth_profile_grants import (
     AmbiguousProfile,
+    GrantError,
     MalformedGrants,
     TooManyGrants,
     UnknownProfile,
     UnknownServer,
     UnreachableServer,
     canonicalize_grants,
+    describe_grant_error,
     parse_grants,
 )
 from litellm.types.mcp_server.auth_profile import StaticAuthProfile
@@ -100,3 +102,43 @@ def test_profile_refusals_follow_request_order() -> None:
     assert canonicalize_grants(
         {"wiki": "Deploy", "tickets": "default"}, {"wiki": [profile]}, reachable={"wiki", "tickets"}
     ) == UnknownProfile("wiki", "Deploy")
+
+
+@pytest.mark.parametrize("error", [MalformedGrants(), TooManyGrants(300)])
+def test_a_malformed_or_oversized_grant_map_gets_a_fixed_message(error: GrantError | MalformedGrants) -> None:
+    message: Final = describe_grant_error(error)
+
+    assert message.startswith("mcp_auth_profiles")
+    assert "300" not in message
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (
+            UnreachableServer("srv-1"),
+            "mcp_auth_profiles names an MCP server this key, team or agent cannot reach: 'srv-1'.",
+        ),
+        (UnknownServer("srv-1"), "mcp_auth_profiles names an MCP server that does not exist: 'srv-1'."),
+        (
+            UnknownProfile("srv-1", "Deploy"),
+            "mcp_auth_profiles names an auth profile the MCP server does not define: 'Deploy' on 'srv-1'.",
+        ),
+        (
+            AmbiguousProfile("srv-1", "deploy"),
+            "mcp_auth_profiles names an auth profile id that matches more than one profile of the MCP server: "
+            "'deploy' on 'srv-1'.",
+        ),
+    ],
+)
+def test_a_refused_server_or_profile_is_named_in_the_message(error: GrantError, message: str) -> None:
+    assert describe_grant_error(error) == message
+
+
+def test_a_named_id_is_quoted_and_cut_to_a_bounded_length() -> None:
+    message: Final = describe_grant_error(UnknownProfile("s" * 500, "p'\n"))
+
+    assert repr("p'\n") in message
+    assert "\n" not in message
+    assert repr("s" * 64) + "..." in message
+    assert "s" * 65 not in message

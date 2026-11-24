@@ -8,6 +8,7 @@ from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import (
     GrantRefuser,
     refuse_auth_profile_grants,
     refuse_unwritten_grants,
+    requested_grants,
     sent_grants,
     without_auth_profile_grants,
 )
@@ -82,3 +83,39 @@ def test_stripping_grants_keeps_every_other_permission_field() -> None:
 
     assert without_auth_profile_grants(permission) == {"mcp_servers": ["tickets"], "models": ["m"]}
     assert "mcp_auth_profiles" in permission
+
+
+@pytest.mark.parametrize(
+    ("permission", "expected"),
+    [
+        (None, None),
+        (LiteLLM_ObjectPermissionBase(mcp_servers=["tickets"]), None),
+        (LiteLLM_ObjectPermissionBase(mcp_auth_profiles={}), {}),
+        (LiteLLM_ObjectPermissionBase(mcp_auth_profiles=_GRANTS), _GRANTS),
+    ],
+)
+def test_an_admin_request_reads_omitted_cleared_and_set_grants(permission: object, expected: object) -> None:
+    assert requested_grants(permission, is_proxy_admin=True) == expected
+
+
+def test_a_non_admin_that_sends_grants_is_refused_and_one_that_does_not_is_not() -> None:
+    assert requested_grants(LiteLLM_ObjectPermissionBase(mcp_servers=["tickets"]), is_proxy_admin=False) is None
+    with pytest.raises(HTTPException) as refused:
+        requested_grants(LiteLLM_ObjectPermissionBase(mcp_auth_profiles={}), is_proxy_admin=False)
+
+    assert refused.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [
+        {"mcp_auth_profiles": ["tickets"]},
+        {"mcp_auth_profiles": {"tickets": 7}},
+        {"mcp_auth_profiles": {"n": "p"} | {str(i): "p" for i in range(300)}},
+    ],
+)
+def test_malformed_or_oversized_grants_from_an_untyped_payload_are_a_400(sent: dict[str, object]) -> None:
+    with pytest.raises(HTTPException) as refused:
+        requested_grants(sent, is_proxy_admin=True)
+
+    assert refused.value.status_code == 400
