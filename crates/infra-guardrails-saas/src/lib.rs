@@ -9,12 +9,14 @@
 pub mod akto;
 pub mod aporia;
 mod chat;
+pub mod cisco;
 pub mod deepkeep;
 pub mod dynamoai;
 pub mod enkryptai;
 pub mod generic_api;
 pub mod grayswan;
 pub mod lakera_v2;
+pub mod panw;
 pub mod promptguard;
 pub mod qualifire;
 pub mod qostodian;

@@ -129,5 +129,13 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["repelloai"],
         Arc::new(litellm_infra_guardrails_saas::repello::RepelloDriver::new()),
     )?;
+    let registry = registry.register(
+        &["cisco_ai_defense"],
+        Arc::new(litellm_infra_guardrails_saas::cisco::CiscoAiDefenseDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["panw_prisma_airs"],
+        Arc::new(litellm_infra_guardrails_saas::panw::PanwPrismaAirsDriver::new()),
+    )?;
     Ok(registry)
 }
