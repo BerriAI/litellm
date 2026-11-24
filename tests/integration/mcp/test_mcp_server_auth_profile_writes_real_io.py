@@ -14,8 +14,10 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UpdateMCPServerRequest, UserAPIKeyAuth
 from litellm.proxy.common_utils.config_sync_pubsub import config_sync_channel, parse_config_change
 from litellm.proxy.management_endpoints.mcp_management_endpoints import edit_mcp_server
+from litellm.proxy.mcp_server.db import McpIdentifierConflict, update_mcp_server
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories.mcp_auth_profile_grant_repository import GRANT_LOCK_WAIT
 from litellm.types.mcp_server.auth_profile import StaticAuthProfile
 from tests.integration._support.client import eventually
 from tests.integration._support.mcp_profile_database import (
@@ -154,6 +156,36 @@ async def test_an_invalid_set_answers_400_without_its_secrets_and_changes_nothin
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host",
+    [
+        {"transport": "stdio", "command": "python3", "args": ["-m", "server"]},
+        {"spec_path": "/spec.json"},
+        {"is_byok": True},
+    ],
+    ids=["stdio", "openapi", "byok"],
+)
+async def test_a_host_that_takes_no_profiles_is_refused_for_new_and_for_stored_sets(
+    profile_prisma: PrismaClient, profile_database_url: str, host: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    await create_servers(profile_prisma, server_request("tickets"), server_request("plain"))
+
+    assert (await _refused(additional_auth=list(PROFILES), **host)).status_code == 400
+    assert _stored(profile_database_url) is None
+
+    store_profiles(profile_database_url, "tickets", profile_rows("tickets", PROFILES))
+    moved: Final = await _refused(**host)
+    assert moved.status_code == 400 and "stdio, BYOK or OpenAPI" in moved.detail["error"]
+    assert _row(profile_database_url, "transport") == "http" and _row(profile_database_url, "is_byok") is False
+
+    moved_plain: Final = await update_mcp_server(
+        profile_prisma, UpdateMCPServerRequest.model_validate({"server_id": "plain", **host}), touched_by="admin"
+    )
+    assert moved_plain is not None and not isinstance(moved_plain, McpIdentifierConflict)
+
+
+@pytest.mark.asyncio
 async def test_removing_a_granted_profile_is_refused_and_removing_an_ungranted_one_is_not(
     profile_prisma: PrismaClient, profile_database_url: str
 ) -> None:
@@ -266,6 +298,77 @@ def config_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
         published()
         yield published
         subscription.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", [{"is_byok": True}, {"spec_path": "/spec.json"}], ids=["byok", "openapi"])
+async def test_a_host_edit_waiting_on_the_row_is_refused_by_a_set_stored_meanwhile(
+    profile_prisma: PrismaClient, profile_database_url: str, host: Mapping[str, object]
+) -> None:
+    await create_servers(profile_prisma, server_request("tickets"))
+
+    with psycopg.connect(profile_database_url) as writer:
+        writer.execute('SELECT 1 FROM "LiteLLM_MCPServerTable" WHERE server_id = %s FOR UPDATE', ("tickets",))
+        edit: Final = asyncio.create_task(_refused(**host))
+        await asyncio.to_thread(eventually, lambda: _lock_waiters(profile_database_url), lambda waiting: waiting == 1)
+        writer.execute(
+            'UPDATE "LiteLLM_MCPServerTable" SET additional_auth = %s::jsonb WHERE server_id = %s',
+            (json.dumps(profile_rows("tickets", PROFILES)), "tickets"),
+        )
+        writer.commit()
+
+    refused: Final = await edit
+    assert refused.status_code == 400 and "stdio, BYOK or OpenAPI" in refused.detail["error"]
+    assert (_row(profile_database_url, "is_byok"), _row(profile_database_url, "spec_path")) == (False, None)
+    assert [profile["id"] for profile in _stored(profile_database_url)] == ["bots", "ops"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host", [{"is_byok": True}, {"is_byok": False}, {"spec_path": "/spec.json"}], ids=["byok", "not-byok", "openapi"]
+)
+async def test_a_host_edit_of_a_server_without_profiles_waits_out_a_held_row_and_publishes_once(
+    profile_prisma: PrismaClient,
+    profile_database_url: str,
+    config_changes: Callable[[], tuple[str, ...]],
+    host: Mapping[str, object],
+) -> None:
+    """The server is already of the host kind the edit resends, as the dashboard resends it on every edit."""
+    await create_servers(profile_prisma, server_request("tickets"))
+    ((field, value),) = host.items()
+    with psycopg.connect(profile_database_url, autocommit=True) as db:
+        db.execute(f'UPDATE "LiteLLM_MCPServerTable" SET {field} = %s WHERE server_id = %s', (value, "tickets"))
+    config_changes()
+
+    with psycopg.connect(profile_database_url) as holder:
+        holder.execute('SELECT 1 FROM "LiteLLM_MCPServerTable" WHERE server_id = %s FOR UPDATE', ("tickets",))
+        edit: Final = asyncio.create_task(
+            update_mcp_server(
+                profile_prisma, UpdateMCPServerRequest.model_validate({"server_id": "tickets", **host}), "admin"
+            )
+        )
+        await asyncio.sleep(GRANT_LOCK_WAIT.total_seconds() + 1)
+        assert not edit.done()
+
+    written: Final = await edit
+    assert getattr(written, field) == value and _row(profile_database_url, field) == value
+    assert config_changes() == ("litellm_mcpservertable",)
+
+
+@pytest.mark.asyncio
+async def test_a_host_edit_that_takes_the_profile_transaction_publishes_one_config_change(
+    profile_prisma: PrismaClient, profile_database_url: str, config_changes: Callable[[], tuple[str, ...]]
+) -> None:
+    await create_servers(profile_prisma, server_request("tickets"))
+    store_profiles(profile_database_url, "tickets", {"not": "a list"})
+    config_changes()
+
+    written: Final = await update_mcp_server(
+        profile_prisma, UpdateMCPServerRequest.model_validate({"server_id": "tickets", "is_byok": True}), "admin"
+    )
+
+    assert getattr(written, "is_byok") is True and _row(profile_database_url, "is_byok") is True
+    assert config_changes() == ("litellm_mcpservertable",)
 
 
 @pytest.mark.asyncio
