@@ -121,5 +121,13 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["enkryptai"],
         Arc::new(litellm_infra_guardrails_saas::enkryptai::EnkryptAiDriver::new()),
     )?;
+    let registry = registry.register(
+        &["akto"],
+        Arc::new(litellm_infra_guardrails_saas::akto::AktoDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["repelloai"],
+        Arc::new(litellm_infra_guardrails_saas::repello::RepelloDriver::new()),
+    )?;
     Ok(registry)
 }

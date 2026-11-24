@@ -35,10 +35,12 @@ pub enum DriverKind {
     Promptguard,
     Qualifire,
     Enkryptai,
+    Akto,
+    Repelloai,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 29] = [
+    pub const ALL: [DriverKind; 31] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -68,6 +70,8 @@ impl DriverKind {
         DriverKind::Promptguard,
         DriverKind::Qualifire,
         DriverKind::Enkryptai,
+        DriverKind::Akto,
+        DriverKind::Repelloai,
     ];
 
     pub fn name(self) -> &'static str {
@@ -101,6 +105,8 @@ impl DriverKind {
             DriverKind::Promptguard => "promptguard",
             DriverKind::Qualifire => "qualifire",
             DriverKind::Enkryptai => "enkryptai",
+            DriverKind::Akto => "akto",
+            DriverKind::Repelloai => "repelloai",
         }
     }
 
@@ -138,6 +144,8 @@ impl DriverKind {
             "promptguard" => Some(DriverKind::Promptguard),
             "qualifire" => Some(DriverKind::Qualifire),
             "enkryptai" => Some(DriverKind::Enkryptai),
+            "akto" => Some(DriverKind::Akto),
+            "repelloai" => Some(DriverKind::Repelloai),
             _ => None,
         }
     }
@@ -173,6 +181,8 @@ impl DriverKind {
             DriverKind::Promptguard => &[DataCategory::Content],
             DriverKind::Qualifire => &[DataCategory::Content],
             DriverKind::Enkryptai => &[DataCategory::Content],
+            DriverKind::Akto => &[DataCategory::Content],
+            DriverKind::Repelloai => &[DataCategory::Content],
         }
     }
 
@@ -207,6 +217,8 @@ impl DriverKind {
             DriverKind::Promptguard => &[],
             DriverKind::Qualifire => &[],
             DriverKind::Enkryptai => &[],
+            DriverKind::Akto => &[],
+            DriverKind::Repelloai => &[],
         }
     }
 
@@ -241,6 +253,8 @@ impl DriverKind {
             DriverKind::Promptguard => None,
             DriverKind::Qualifire => None,
             DriverKind::Enkryptai => None,
+            DriverKind::Akto => None,
+            DriverKind::Repelloai => None,
         }
     }
 
@@ -275,6 +289,8 @@ impl DriverKind {
             DriverKind::Promptguard => Some("https://api.promptguard.co"),
             DriverKind::Qualifire => Some("https://api.qualifire.ai/api"),
             DriverKind::Enkryptai => Some("https://api.enkryptai.com"),
+            DriverKind::Akto => None,
+            DriverKind::Repelloai => Some("https://argusapi.repello.ai"),
         }
     }
 }

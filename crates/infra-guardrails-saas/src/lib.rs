@@ -6,6 +6,7 @@
 //! only rewrite what was inspected. Some vendor drivers are presets over it, the others speak
 //! their vendor's own protocol with the shared rules of `litellm_infra_guardrails_core::native`.
 
+pub mod akto;
 pub mod aporia;
 mod chat;
 pub mod deepkeep;
@@ -18,4 +19,5 @@ pub mod promptguard;
 pub mod qualifire;
 pub mod qostodian;
 pub mod reco;
+pub mod repello;
 pub mod wingback;
