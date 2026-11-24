@@ -8,9 +8,11 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use http::Method;
+use litellm_domain::decisions::ir::IrResponse;
 use litellm_domain::money::Quantity;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
+use litellm_ports::decisions::{DecisionsCall, DecisionsCaps, DecisionsProvider};
 use litellm_ports::media::{image_unit, pixels_of};
 use litellm_ports::provider::{
     AudioProvider, BatchesProvider, Call, CallResult, CancelAck, Created, DeleteOutcome,
@@ -31,6 +33,7 @@ use crate::adapter::{
     ANY_CONTENT, CompatAdapter, JSON, ResourcePath, ResourceRequest, ServiceBody,
 };
 use crate::deadline::{attempt_deadline, complete_by, stream_by};
+use crate::decisions::{Wire, answer, request_body};
 use crate::events::{Parsed, sse_items};
 use crate::exchange::{after_send, malformed, parse_json, sent_failure};
 use crate::form::Form;
@@ -883,6 +886,24 @@ impl RerankProvider for CompatAdapter {
             let units = self.units(service).unwrap_or(ServiceUnits::SearchUnits);
             let usage = rerank_usage(units, &response);
             Ok((response, usage))
+        })
+    }
+}
+
+impl DecisionsProvider for CompatAdapter {
+    fn caps(&self, _: &DeploymentView<'_>) -> DecisionsCaps {
+        DecisionsCaps::default()
+    }
+
+    fn decide<'a>(&'a self, call: Call<'a, DecisionsCall>) -> UnaryResult<'a, IrResponse> {
+        Box::pin(async move {
+            let env = Env::of(&call);
+            let request = call.request.request;
+            let body = request_body(Wire::SystemOne, &model_of(env.d), &request)?;
+            let bytes = self
+                .unary(&env, SpecService::Decisions, json_body(&body)?)
+                .await?;
+            answer(Wire::SystemOne, &bytes, &request)
         })
     }
 }

@@ -18,6 +18,7 @@ text_completion = "/completions"
 embeddings = "/embeddings"
 responses = "/responses"
 rerank = "/rerank"
+decisions = "/systemone"
 
 [auth]
 kind = "header"
@@ -100,6 +101,9 @@ file_input = "unbounded"
 [services.rerank]
 units = "tokens"
 native = "fireworks_ai_rerank"
+
+[services.decisions]
+units = "tokens"
 
 [capabilities]
 tools = true

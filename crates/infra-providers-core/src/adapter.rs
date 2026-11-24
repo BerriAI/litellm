@@ -30,6 +30,7 @@ use litellm_domain::usage::normalize::{
 use litellm_domain::usage::{ServiceTier, Usage, UsageSource};
 use litellm_infra_http::{HttpClients, OutboundResponse, UploadBody, UploadSource, UrlPolicy};
 use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::decisions::DecisionsProvider;
 use litellm_ports::provider::{
     AudioProvider, BatchesProvider, Call, CallResult, Capabilities, ChatProvider,
     CompletionProvider, CostBoundProvider, CountTokensProvider, DeploymentView, EmbeddingsProvider,
@@ -222,6 +223,8 @@ impl CompatAdapter {
                     .then(|| Arc::clone(&adapter) as Arc<dyn BatchesProvider>),
                 search: declares(SpecService::Search)
                     .then(|| Arc::clone(&adapter) as Arc<dyn SearchProvider>),
+                decisions: serving(&[Protocol::Decisions])
+                    .then(|| Arc::clone(&adapter) as Arc<dyn DecisionsProvider>),
                 ..FamilyPorts::default()
             },
             bound: adapter,

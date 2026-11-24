@@ -189,7 +189,10 @@ impl SpecCostBound {
             .ok_or(fail("cost", "price_missing"))?;
         let prices = &entry.lowered.prices;
         let usage = match service {
-            SpecService::Rerank | SpecService::Moderations | SpecService::Ocr => {
+            SpecService::Rerank
+            | SpecService::Moderations
+            | SpecService::Ocr
+            | SpecService::Decisions => {
                 self.text_service_usage(service, declared, body, req, &entry)?
             }
             _ => media_service_usage(service, declared.units, body, prices)?,
@@ -243,6 +246,17 @@ impl SpecCostBound {
                     ServiceUnit::RerankQueries,
                     BoundUnit::RerankQueries,
                 )?;
+            }
+            (SpecService::Decisions, ServiceUnits::Tokens) => {
+                let MediaBody::Decisions(call) = body else {
+                    return Err(fail(service.name(), "protocol_not_served"));
+                };
+                if !call.request.input.images().is_empty() {
+                    return Err(fail(service.name(), "images_not_bounded"));
+                }
+                usage.input_uncached =
+                    self.input(&self.spec.spec().cost_bound, req, &entry.capabilities)?;
+                usage.output_text = call.request.output_token_bound();
             }
             (SpecService::Ocr, ServiceUnits::Pages) => {
                 add_bound(
