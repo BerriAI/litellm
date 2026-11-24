@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM memories\n                WHERE org_id = $1\n                  AND ($2::bool OR user_id = $3 OR team_id = ANY($4::uuid[]))\n                  AND ($5::text IS NULL OR key = $5)\n                  AND (($6::text IS NULL AND $7::uuid IS NULL)\n                       OR ($6::text IS NOT NULL AND key LIKE $6 ESCAPE '\\')\n                       OR ($7::uuid IS NOT NULL AND id = $7))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Uuid",
+        "UuidArray",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3eb0b20d5696b953ea700e084c2530da2986578f682c4a4352b304117dbd9799"
+}

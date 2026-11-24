@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT action || ' ' || target_kind || ' ' || target_id || ' ' || details::text AS \"line!\"\n                 FROM audit_log WHERE target_kind = 'memory' ORDER BY at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "line!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "81d257e14aee77d34ac7aaedbfa13303e5765918621ac8d8407cb4e80a4f20cc"
+}
