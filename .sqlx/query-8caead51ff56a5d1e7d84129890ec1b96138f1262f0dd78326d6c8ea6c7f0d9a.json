@@ -1,0 +1,62 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO workflow_messages (id, run_id, role, content, sequence_number, session_id)\n               SELECT $1::uuid, $2::uuid, $3::text, $4::text, COALESCE(max(sequence_number), 0) + 1, $5::text\n                 FROM workflow_messages WHERE run_id = $2\n               RETURNING id, run_id, role, content, sequence_number, session_id,\n                         (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "run_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "role",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "content",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "sequence_number",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "session_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "created_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "8caead51ff56a5d1e7d84129890ec1b96138f1262f0dd78326d6c8ea6c7f0d9a"
+}

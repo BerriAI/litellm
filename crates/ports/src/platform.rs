@@ -5,8 +5,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use litellm_domain::ids::{AgentId, GrantId, MemoryId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::ids::{
+    AgentId, EventId, GrantId, MemoryId, OrgId, ProjectId, TeamId, UserId, WorkflowRunId,
+};
 use litellm_domain::platform::agent::record::{Agent, AgentSpec};
+use litellm_domain::platform::workflow::RunStatus;
 use litellm_util::secret::SecretValue;
 use url::Url;
 
@@ -1043,4 +1046,173 @@ pub trait PolicyBindingRepo: Send + Sync {
         before: &[String],
         after: &[String],
     ) -> impl Future<Output = Result<(), PolicyAdminError>> + Send;
+}
+
+/// Which runs of an organization a caller may see: all of them, or the runs it owns and those of
+/// the teams it administers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowReach {
+    Org,
+    Own { owner: String, teams: Vec<TeamId> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredWorkflowRun {
+    pub id: WorkflowRunId,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub owner_principal: String,
+    pub session_id: String,
+    pub workflow_type: String,
+    pub status: String,
+    pub input: Option<serde_json::Value>,
+    pub output: Option<serde_json::Value>,
+    pub metadata: Option<serde_json::Value>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewWorkflowRun {
+    pub id: WorkflowRunId,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub owner_principal: String,
+    pub session_id: String,
+    pub workflow_type: String,
+    pub input: Option<serde_json::Value>,
+    pub metadata: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowRunQuery {
+    pub reach: WorkflowReach,
+    pub workflow_type: Option<String>,
+    pub statuses: Vec<String>,
+    pub limit: u64,
+}
+
+/// What a patch of a run changes: `None` leaves the column as it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkflowRunChange<'a> {
+    pub status: Option<RunStatus>,
+    pub output: Option<&'a serde_json::Value>,
+    pub metadata: Option<&'a serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredWorkflowEvent {
+    pub id: EventId,
+    pub run: WorkflowRunId,
+    pub event_type: String,
+    pub step_name: String,
+    pub sequence: u64,
+    pub data: Option<serde_json::Value>,
+    pub created_at: jiff::Timestamp,
+}
+
+/// An event to append, with the status it sets on its run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewWorkflowEvent<'a> {
+    pub id: EventId,
+    pub event_type: &'a str,
+    pub step_name: &'a str,
+    pub data: Option<&'a serde_json::Value>,
+    pub status: Option<RunStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredWorkflowMessage {
+    pub id: EventId,
+    pub run: WorkflowRunId,
+    pub role: String,
+    pub content: String,
+    pub sequence: u64,
+    pub session_id: Option<String>,
+    pub created_at: jiff::Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewWorkflowMessage<'a> {
+    pub id: EventId,
+    pub role: &'a str,
+    pub content: &'a str,
+    pub session_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WorkflowRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("the team does not exist")]
+    UnknownScope,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Workflow run persistence. Creating and patching a run is one transaction with its audit entry.
+/// Appending an event or a message takes the run's row lock, so sequence numbers are dense and
+/// increase by one, and an event and the status it sets on its run commit together.
+pub trait WorkflowRepo: Send + Sync {
+    fn create_run(
+        &self,
+        audit: &AuditEntry,
+        new: &NewWorkflowRun,
+    ) -> impl Future<Output = Result<StoredWorkflowRun, WorkflowRepoError>> + Send;
+
+    /// The run of `org`, only when `reach` covers it.
+    fn find_run(
+        &self,
+        org: OrgId,
+        id: WorkflowRunId,
+        reach: &WorkflowReach,
+    ) -> impl Future<Output = Result<Option<StoredWorkflowRun>, WorkflowRepoError>> + Send;
+
+    /// The newest runs first.
+    fn list_runs(
+        &self,
+        org: OrgId,
+        query: &WorkflowRunQuery,
+    ) -> impl Future<Output = Result<Vec<StoredWorkflowRun>, WorkflowRepoError>> + Send;
+
+    fn update_run(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+        id: WorkflowRunId,
+        change: &WorkflowRunChange<'_>,
+    ) -> impl Future<Output = Result<StoredWorkflowRun, WorkflowRepoError>> + Send;
+
+    fn append_event(
+        &self,
+        org: OrgId,
+        run: WorkflowRunId,
+        new: &NewWorkflowEvent<'_>,
+    ) -> impl Future<Output = Result<StoredWorkflowEvent, WorkflowRepoError>> + Send;
+
+    /// The oldest events first.
+    fn list_events(
+        &self,
+        run: WorkflowRunId,
+        limit: u64,
+    ) -> impl Future<Output = Result<Vec<StoredWorkflowEvent>, WorkflowRepoError>> + Send;
+
+    fn latest_event(
+        &self,
+        run: WorkflowRunId,
+    ) -> impl Future<Output = Result<Option<StoredWorkflowEvent>, WorkflowRepoError>> + Send;
+
+    fn append_message(
+        &self,
+        org: OrgId,
+        run: WorkflowRunId,
+        new: &NewWorkflowMessage<'_>,
+    ) -> impl Future<Output = Result<StoredWorkflowMessage, WorkflowRepoError>> + Send;
+
+    /// The oldest messages first.
+    fn list_messages(
+        &self,
+        run: WorkflowRunId,
+        limit: u64,
+    ) -> impl Future<Output = Result<Vec<StoredWorkflowMessage>, WorkflowRepoError>> + Send;
 }

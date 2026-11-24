@@ -1,0 +1,94 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id, team_id, owner_principal, session_id, workflow_type, status,\n                      input, output, metadata,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\"\n                 FROM workflow_runs\n                WHERE org_id = $1\n                  AND ($2::bool OR owner_principal = $3 OR team_id = ANY($4::uuid[]))\n                  AND ($5::text IS NULL OR workflow_type = $5)\n                  AND (cardinality($6::text[]) = 0 OR status = ANY($6::text[]))\n                ORDER BY created_at DESC, id DESC\n                LIMIT $7",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "owner_principal",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "session_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "workflow_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "input",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 8,
+        "name": "output",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 9,
+        "name": "metadata",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 10,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 11,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Text",
+        "UuidArray",
+        "Text",
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "330a858587c74af307a56e5e3a6d113d1e4ee81c5edcca2d52108a3540b71c04"
+}

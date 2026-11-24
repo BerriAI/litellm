@@ -28,3 +28,4 @@ mod responses;
 pub mod scim;
 pub mod session;
 pub mod skills_local;
+pub mod workflows;

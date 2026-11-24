@@ -56,3 +56,4 @@ pub mod snapshot;
 pub mod spec_attestations;
 pub mod team_deks;
 pub mod tenancy;
+pub mod workflows;
