@@ -28,15 +28,19 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.management_helpers.mcp_auth_profile_grants import UnreachableServer, canonicalize_grants
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     MCPRequestHandler,
     UnloadableEntitlementError,
     _agent_capped_servers,
+    grant_reachable_servers,
     is_mcp_admitted_user_subject,
 )
 from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentCaller
+from litellm.types.mcp import MCPAuth
+from litellm.types.mcp_server.auth_profile import StaticAuthProfile
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 
@@ -12975,3 +12979,37 @@ async def test_admin_dashboard_session_keeps_the_whole_mcp_registry(
     assert set(await global_mcp_server_manager.get_allowed_mcp_servers(dashboard_session)) == set(
         global_mcp_server_manager.get_registry()
     )
+
+
+_NO_SERVERS: Final = SpecialMCPServerNames.no_mcp_servers.value
+
+
+@pytest.mark.parametrize(
+    ("key", "team", "groups", "org", "require_key_access", "expected"),
+    [
+        pytest.param(set(), {"tickets"}, set(), None, False, {"tickets": "Reader"}, id="inherited-from-team"),
+        pytest.param({"wiki"}, {"wiki"}, {"tickets"}, None, False, {"tickets": "Reader"}, id="via-access-group"),
+        pytest.param({"tickets"}, {"wiki"}, set(), None, False, UnreachableServer("tickets"), id="key-outside-team"),
+        pytest.param(set(), {"tickets"}, set(), None, True, UnreachableServer("tickets"), id="key-must-declare"),
+        pytest.param(set(), set(), set(), ("tickets",), False, {"tickets": "Reader"}, id="org-list-is-the-ceiling"),
+        pytest.param({"wiki"}, set(), set(), ("wiki", "tickets"), False, UnreachableServer("tickets"), id="org-caps"),
+        pytest.param({_NO_SERVERS}, {"tickets"}, set(), None, False, UnreachableServer("tickets"), id="empty-group"),
+    ],
+)
+def test_a_grant_is_accepted_only_on_a_server_admission_lets_the_key_reach(
+    key: set[str],
+    team: set[str],
+    groups: set[str],
+    org: tuple[str, ...] | None,
+    require_key_access: bool,
+    expected: object,
+) -> None:
+    reachable: Final = grant_reachable_servers(
+        key_servers=key,
+        team_servers=team,
+        group_servers=groups,
+        org_servers=org,
+        require_key_access=require_key_access,
+    )
+    profiles: Final = {"tickets": (StaticAuthProfile(id="Reader", auth_type=MCPAuth.bearer_token),)}
+    assert canonicalize_grants({"tickets": "reader"}, profiles, reachable=reachable) == expected

@@ -418,6 +418,49 @@ def _agent_capped_servers(
     )
 
 
+def key_team_server_ceiling(
+    key_servers: AbstractSet[str],
+    team_servers: AbstractSet[str],
+    group_servers: AbstractSet[str],
+    *,
+    require_key_access: bool,
+) -> AbstractSet[str]:
+    """An empty level does not restrict. A key with no servers of its own inherits the team's,
+    unless ``require_key_access`` makes the team a ceiling rather than a default. The key's
+    access-group servers are added on top of that ceiling."""
+    if not team_servers:
+        return key_servers | group_servers
+    if not key_servers:
+        return group_servers if require_key_access else team_servers | group_servers
+    return (key_servers & team_servers) | group_servers
+
+
+def org_capped_servers(servers: Sequence[str], org_servers: Sequence[str], *, intersect_only: bool) -> list[str]:
+    """An org list intersects lower-level restrictions, and without any it becomes the ceiling."""
+    if intersect_only:
+        return [s for s in servers if s in org_servers]
+    return list(org_servers)
+
+
+def grant_reachable_servers(
+    *,
+    key_servers: AbstractSet[str],
+    team_servers: AbstractSet[str],
+    group_servers: AbstractSet[str],
+    org_servers: Sequence[str] | None,
+    require_key_access: bool,
+) -> frozenset[str]:
+    """The servers a key with these expanded server sets is admitted to, for checking its grants."""
+    ceiling: Final = key_team_server_ceiling(
+        key_servers, team_servers, group_servers, require_key_access=require_key_access
+    )
+    restricts: Final = bool(key_servers or team_servers or group_servers)
+    capped: Final = (
+        org_capped_servers(tuple(ceiling), org_servers, intersect_only=restricts) if org_servers else ceiling
+    )
+    return frozenset(capped)
+
+
 def _intersect_tool_ceiling(own: Sequence[str] | None, ceiling: Sequence[str] | None) -> Sequence[str] | None:
     """The agent's own tool grants capped by its access-group ceiling, ``None`` only when neither bounds."""
     if ceiling is None:
@@ -2130,33 +2173,16 @@ class MCPRequestHandler:
                 await MCPRequestHandler._key_or_team_declares_toolsets(user_api_key_auth)
             )
 
-            # 1. Key/team ceiling. An empty set means "this level does not restrict".
-            if not team_set:
-                base = key_set  # no team restriction
-            elif not key_set:
-                # A key that grants no MCP servers of its own inherits the
-                # team's by default. With require_key_mcp_access_defined the
-                # team is a ceiling rather than a default, so the key must
-                # grant servers explicitly (or via an access group) to reach
-                # any — it inherits none. That ceiling is for VIRTUAL KEYS that
-                # can declare their own access; a keyless gateway/bridge-admitted
-                # user has no key to declare access on — team membership IS their
-                # only access path — so the flag must not zero their team grants.
-                # A keyless admitted subject returned above and never reaches this virtual-key ceiling,
-                # so require_key_mcp_access_defined can only ever zero a real key's inherited team grants.
-                # ``keyless_source`` marks one grant source of an admitted subject, which has no key
-                # to declare access on, so the flag must not zero its team grants.
-                require_key_access: Final = (
-                    general_settings.get("require_key_mcp_access_defined", False) and not keyless_source
-                )
-                base = team_set if not require_key_access else set()
-            else:
-                base = key_set & team_set  # both restrict → intersect
-
-            # 2. Add the key's access-group grants on top. These are additive:
-            # attaching a group to the key grants its servers regardless of the
-            # team ceiling.
-            allowed_mcp_servers: list[str] = list(base | grants_set)
+            # require_key_mcp_access_defined is for VIRTUAL KEYS that can declare their own access.
+            # A keyless admitted subject returned above and never reaches this virtual-key ceiling,
+            # and ``keyless_source`` marks one grant source of an admitted subject, which has no key
+            # to declare access on, so the flag must not zero its team grants.
+            require_key_access: Final[bool] = (
+                general_settings.get("require_key_mcp_access_defined", False) and not keyless_source
+            )
+            allowed_mcp_servers: list[str] = list(
+                key_team_server_ceiling(key_set, team_set, grants_set, require_key_access=require_key_access)
+            )
 
             #########################################################
             # Check end_user permissions if end_user_id is set
@@ -2282,13 +2308,13 @@ class MCPRequestHandler:
             return ([] if keyless_source else allowed_mcp_servers), False
         if len(allowed_mcp_servers_for_org) == 0:
             return allowed_mcp_servers, False
-        if has_lower_level_mcp_restrictions or keyless_source:
-            # Org can only cap lower-level restrictions. A keyless admitted source ALWAYS takes this
-            # arm: its model unions GRANTS, so an org list may only narrow a source, never become one.
-            capped = [s for s in allowed_mcp_servers if s in allowed_mcp_servers_for_org]
-        else:
-            # No lower-level restrictions → org list becomes the ceiling.
-            capped = allowed_mcp_servers_for_org
+        # A keyless admitted source always intersects: its model unions GRANTS, so an org list may
+        # only narrow a source, never become one.
+        capped: Final = org_capped_servers(
+            allowed_mcp_servers,
+            allowed_mcp_servers_for_org,
+            intersect_only=has_lower_level_mcp_restrictions or keyless_source,
+        )
         verbose_logger.debug("Applied org ceiling filter. Final allowed servers: %s", capped)
         return capped, True
 
