@@ -239,6 +239,20 @@ async fn a_run_records_its_owner_team_and_payload() {
             let refused = env.svc.create_run(&caller, run_request(kind)).await;
             assert_eq!(refused, Err(WorkflowError::InvalidName));
         }
+        let exact = json!({"b": "x".repeat(1024 * 1024 - 8)});
+        assert_eq!(serde_json::to_vec(&exact).unwrap().len(), 1024 * 1024);
+        let accepted = env
+            .svc
+            .create_run(
+                &caller,
+                NewRunRequest {
+                    workflow_type: "t".to_owned(),
+                    input: Some(exact),
+                    metadata: None,
+                },
+            )
+            .await;
+        assert!(accepted.is_ok());
         let big = json!({"blob": "x".repeat(1024 * 1024)});
         for (input, metadata) in [(Some(big.clone()), None), (None, Some(big))] {
             let refused = env
