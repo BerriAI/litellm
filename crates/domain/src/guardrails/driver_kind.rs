@@ -46,10 +46,15 @@ pub enum DriverKind {
     Compresr,
     Typesafe,
     Headroom,
+    LlmAsAJudge,
+    LlamaGuard,
+    OpenaiModeration,
+    OpenaiModerations,
+    Conduct,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 40] = [
+    pub const ALL: [DriverKind; 45] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -90,6 +95,11 @@ impl DriverKind {
         DriverKind::Compresr,
         DriverKind::Typesafe,
         DriverKind::Headroom,
+        DriverKind::LlmAsAJudge,
+        DriverKind::LlamaGuard,
+        DriverKind::OpenaiModeration,
+        DriverKind::OpenaiModerations,
+        DriverKind::Conduct,
     ];
 
     pub fn name(self) -> &'static str {
@@ -134,6 +144,11 @@ impl DriverKind {
             DriverKind::Compresr => "compresr",
             DriverKind::Typesafe => "typesafe",
             DriverKind::Headroom => "headroom",
+            DriverKind::LlmAsAJudge => "llm_as_a_judge",
+            DriverKind::LlamaGuard => "llama_guard",
+            DriverKind::OpenaiModeration => "openai_moderation",
+            DriverKind::OpenaiModerations => "openai_moderations",
+            DriverKind::Conduct => "conduct",
         }
     }
 
@@ -183,6 +198,12 @@ impl DriverKind {
             "compresr" => Some(DriverKind::Compresr),
             "typesafe" => Some(DriverKind::Typesafe),
             "headroom" => Some(DriverKind::Headroom),
+            "llm_as_a_judge" => Some(DriverKind::LlmAsAJudge),
+            "llama_guard" => Some(DriverKind::LlamaGuard),
+            "llamaguard_moderations" => Some(DriverKind::LlamaGuard),
+            "openai_moderation" => Some(DriverKind::OpenaiModeration),
+            "openai_moderations" => Some(DriverKind::OpenaiModerations),
+            "conduct" => Some(DriverKind::Conduct),
             _ => None,
         }
     }
@@ -229,6 +250,11 @@ impl DriverKind {
             DriverKind::Compresr => &[DataCategory::Content],
             DriverKind::Typesafe => &[DataCategory::Content],
             DriverKind::Headroom => &[DataCategory::Content],
+            DriverKind::LlmAsAJudge => &[DataCategory::Content],
+            DriverKind::LlamaGuard => &[DataCategory::Content],
+            DriverKind::OpenaiModeration => &[DataCategory::Content],
+            DriverKind::OpenaiModerations => &[DataCategory::Content],
+            DriverKind::Conduct => &[DataCategory::Content],
         }
     }
 
@@ -274,6 +300,11 @@ impl DriverKind {
             DriverKind::Compresr => &[],
             DriverKind::Typesafe => &[],
             DriverKind::Headroom => &[],
+            DriverKind::LlmAsAJudge => &[],
+            DriverKind::LlamaGuard => &[],
+            DriverKind::OpenaiModeration => &[],
+            DriverKind::OpenaiModerations => &[],
+            DriverKind::Conduct => &[],
         }
     }
 
@@ -319,6 +350,11 @@ impl DriverKind {
             DriverKind::Compresr => None,
             DriverKind::Typesafe => None,
             DriverKind::Headroom => None,
+            DriverKind::LlmAsAJudge => None,
+            DriverKind::LlamaGuard => Some(FeatureId::EntGuardrailLlamaGuard),
+            DriverKind::OpenaiModeration => None,
+            DriverKind::OpenaiModerations => Some(FeatureId::EntGuardrailOpenaiModeration),
+            DriverKind::Conduct => None,
         }
     }
 
@@ -368,6 +404,11 @@ impl DriverKind {
             DriverKind::Compresr => Some("https://api.compresr.ai"),
             DriverKind::Typesafe => Some("https://api.typesafe.ai"),
             DriverKind::Headroom => None,
+            DriverKind::LlmAsAJudge => None,
+            DriverKind::LlamaGuard => None,
+            DriverKind::OpenaiModeration => Some("https://api.openai.com/v1"),
+            DriverKind::OpenaiModerations => Some("https://api.openai.com/v1"),
+            DriverKind::Conduct => Some("https://gateway.conductai.ai"),
         }
     }
 }

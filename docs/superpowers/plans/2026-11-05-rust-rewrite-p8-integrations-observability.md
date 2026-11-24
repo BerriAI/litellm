@@ -1401,6 +1401,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::llm_a`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): llm judge, decision model and llama guard drivers on attached operations`。
 
+- **E-T58-1（实现期裁定，已回写设计 §8.20.5 末尾，Task 58 至 60 共用）**：Task 58 实现 `llm_as_a_judge` 与 `llama_guard`，放在 `infra-guardrails-local`（不建 `infra-guardrails-llm`）。`decision_model` 不实现（要经 Router `adecisions`，`ModelCaller` 只有对话调用），其 `decision_model_checks_apply_per_threshold_and_action` 不做，进入推迟表，列为待用户裁定的保留项（是否给 `ModelCaller` 增加 decisions 调用）；`fallback_between_deployments_does_not_repeat_the_judge_call`（D9）由 Task 43 的附属 operation 机制覆盖，驱动测试不重复；`judge_call_is_an_attached_operation_under_the_original_scope`、`judge_call_respects_hard_budget_and_returns_402_not_a_silent_pass` 属于 app 层，驱动层只断言 `Rejected` 是 `Error`、`metering` 无单位且 `in_spend`。测试文件用 `llm_a.rs`。
+
 ### Task 59: LLM 型驱动 B（semantic_guard、openai_moderation）
 
 **Files:**
@@ -1416,6 +1418,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::llm_b`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): semantic guard and openai moderation drivers`。
 
+- **E-T59-1（实现期裁定）**：Task 59 只实现 `openai_moderation` 与企业预设 `openai_moderations`（`preset_of`，403，门控 `ent_guardrail.openai_moderation`），放在 `infra-guardrails-saas`。`semantic_guard` 不实现（要经 `ModelCaller` 调 embedding，该调用不存在），其 `semantic_*` 测试不做，进入推迟表，保留项（是否给 `ModelCaller` 增加 embedding 调用）；`moderation_call_via_deployment_goes_through_admission` 不做（引用网关 deployment 不实现）。测试文件用 `saas_s7.rs`（与 Task 60 共用）。
+
 ### Task 60: conduct 驱动与契约测试（§8.20.10 conduct 行，路线图 conduct 契约退出条目，OD-8）
 
 **Files:**
@@ -1430,6 +1434,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::conduct`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): conduct json-rpc driver with envelope failure contract tests`。
+
+- **E-T60-1（实现期裁定）**：`ConductDriver` 已实现（pre_call、pre_mcp_call）；夹具是 `tests/test_suite/fixtures/guardrails/conduct/SOURCE.toml`（只记来源、版本、读取日期与偏离，行号待 live 捕获时钉死），用 `FakeGuardrailVendor` 脚本化 JSON-RPC 应答，不另建 `FakeConductGateway` 与 `envelopes.toml`（判定词表在测试里表驱动），`live::conduct::capture_against_real_sdk` 需要真实凭证不做；`conduct::mcp_action_check_uses_guard_check` 与 `fail_open_configuration_logs_failed_open_and_counts` 分别由 `conduct_checks_mcp_actions_with_guard_check_and_skips_responses_and_results` 与框架层的 `on_unreachable` 用例覆盖。测试文件用 `saas_s7.rs`。
 
 ### Task 61: Realtime 转写挂点、MCP 三模式交接与 P7 归属登记（§8.20.2 realtime 与 MCP 列）
 
@@ -1902,7 +1908,7 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 
 ## 推迟项与研究更正（用户裁定 2026-11-16「按照推荐处理」，依据 research/p8 的 2026-11-15 调研）
 
-**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`、Task 52 的 `lakera`、`lasso`、`pillar`，Task 53 的 `zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix`，Task 54 的 `onyx`、`vigil_guard`、`singulr`、`straiker`、`airia`，Task 55 的 `noma`、`noma_v2`、`hiddenlayer`，Task 55b 的 `aim`、`cato_networks`，Task 56 的 `rubrik`，Task 57 的 `llm_shield_proxy`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。
+**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`、Task 52 的 `lakera`、`lasso`、`pillar`，Task 53 的 `zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix`，Task 54 的 `onyx`、`vigil_guard`、`singulr`、`straiker`、`airia`，Task 55 的 `noma`、`noma_v2`、`hiddenlayer`，Task 55b 的 `aim`、`cato_networks`，Task 56 的 `rubrik`，Task 57 的 `llm_shield_proxy`，Task 58 的 `decision_model`，Task 59 的 `semantic_guard`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。
 
 | 驱动 | 推迟原因 | 来源 | 调研日期 |
 |---|---|---|---|
@@ -1927,6 +1933,8 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 | `cato_networks`（Task 55b） | 同 aim，WebSocket 没有任何文档 | https://www.truefoundry.com/docs/ai-gateway/cato-networks（第三方） | 2026-11-21 |
 | `rubrik` | 没有厂商文档，只有 LiteLLM 页与参考实现，拦截与否靠对比应答与请求的差异推断 | https://docs.litellm.ai/docs/proxy/guardrails/rubrik（第三方） | 2026-11-21 |
 | `llm_shield_proxy` | 没有厂商线格式文档，请求体、头与响应形状只有参考实现与一个仓库 README 提到端点名，没有任何形状 | https://github.com/ninadphalak/LLM-Shield-Proxy（仓库 README，非线格式文档） | 2026-11-21 |
+| `decision_model` | 要经 Router `adecisions`（OpenAI /v1/decisions），`ModelCaller` 只有对话调用，直接调厂商端点会绕开准入与预算；保留项，需要用户裁定是否给 `ModelCaller` 增加 decisions 调用 | https://developers.openai.com/api/reference/resources/decisions/methods/create.md | 2026-11-21 |
+| `semantic_guard` | 要经 `ModelCaller` 调 embedding，该调用不存在；保留项，需要用户裁定是否给 `ModelCaller` 增加 embedding 调用 | https://developers.openai.com/api/reference/resources/embeddings/methods/create.md | 2026-11-21 |
 | `lakera` | 旧 `/v1/prompt_injection` 的厂商文档页全部 404，厂商标记 deprecated 并要求迁移到 `/v2/guard`，线格式只有参考实现与搜索摘要 | https://docs.lakera.ai/docs/api | 2026-11-21 |
 | `lasso` | 厂商文档在访问码登录墙后，没有公开线格式（只有第三方目录列出路径） | https://docs.lasso.security/ | 2026-11-21 |
 | `pillar` | 厂商文档在访问码登录墙后，没有 `/api/v1/protect` 的公开页 | https://docs.pillar.security/ | 2026-11-21 |
