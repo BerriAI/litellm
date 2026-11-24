@@ -485,6 +485,7 @@ impl SandboxProfileRepo for PgSandboxProfileRepo {
         profile: &SandboxProfile,
     ) -> Result<u64, SandboxRepoError> {
         let cols = columns(profile)?;
+        let cols_image = cols.image.clone();
         let mut tx = self.pool.begin().await.map_err(db)?;
         let current = lock_profile(&mut tx, id, true).await?;
         if current.version != expected_version {
@@ -495,7 +496,11 @@ impl SandboxProfileRepo for PgSandboxProfileRepo {
             check_derived(&locked.profile, profile).map_err(SandboxRepoError::NotTightening)?;
         }
         for child in fetch_children(&mut tx, id).await? {
-            check_derived(profile, &child.profile).map_err(SandboxRepoError::NotTightening)?;
+            let followed = SandboxProfile {
+                image: profile.image.clone(),
+                ..child.profile
+            };
+            check_derived(profile, &followed).map_err(SandboxRepoError::NotTightening)?;
         }
         if current.profile.backend != profile.backend && tools_use(&mut tx, id).await? {
             return Err(SandboxRepoError::InUse);
@@ -527,6 +532,11 @@ impl SandboxProfileRepo for PgSandboxProfileRepo {
         .map_err(db)?;
         if profile.price != current.profile.price {
             publish_price(&mut tx, id, Some(&profile.price)).await?;
+        }
+        if profile.image != current.profile.image {
+            for owner in propagate_image(&mut tx, id, cols_image.as_deref()).await? {
+                bump_scope(&mut tx, owner).await?;
+            }
         }
         bump_scope(&mut tx, current.owner_org).await?;
         audit(
@@ -994,4 +1004,37 @@ async fn tool_conflict_or_missing(
     } else {
         SandboxRepoError::NotFound
     })
+}
+
+/// A new image of a profile reaches every profile derived from it, directly or not, so a derived
+/// profile never runs an image its parent has left. Returns the owners whose configuration
+/// changed.
+async fn propagate_image(
+    conn: &mut PgConnection,
+    parent: SandboxProfileId,
+    image: Option<&str>,
+) -> Result<Vec<Option<OrgId>>, SandboxRepoError> {
+    let rows = sqlx::query_scalar!(
+        r#"WITH RECURSIVE descendants AS (
+               SELECT id FROM sandbox_profiles
+                WHERE parent_profile_id = $1 AND deleted_at IS NULL
+               UNION
+               SELECT p.id FROM sandbox_profiles p JOIN descendants d ON p.parent_profile_id = d.id
+                WHERE p.deleted_at IS NULL)
+           UPDATE sandbox_profiles SET image = $2, version = version + 1, updated_at = now()
+            WHERE id IN (SELECT id FROM descendants)
+        RETURNING owner_org AS "owner_org?""#,
+        to_uuid(parent.ulid()),
+        image
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(db)?;
+    let mut owners: Vec<Option<OrgId>> = rows
+        .into_iter()
+        .map(|org| org.map(|org| OrgId::new(from_uuid(org))))
+        .collect();
+    owners.sort_by_key(|owner| owner.map(|org| org.to_string()));
+    owners.dedup();
+    Ok(owners)
 }
