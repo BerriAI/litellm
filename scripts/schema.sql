@@ -982,4 +982,24 @@ CREATE TABLE passthrough_endpoints (
 );
 CREATE UNIQUE INDEX passthrough_endpoints_path_live ON passthrough_endpoints (org_id, path) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 
+-- virtual key 明文的外部 secret manager 存储（P8 Task 71，§16.1 #7）。目标由 platform_admin 配置，凭证是 integration_secret 凭证（只属平台）；
+-- settings 只经 domain BackendSettings 读写，path_template 只经 domain PathTemplate 读写；网关不读回
+CREATE TABLE key_storage_targets (
+  id uuid PRIMARY KEY, name text NOT NULL CHECK (name <> ''),
+  backend text NOT NULL CHECK (backend IN ('vault','aws_sm','azure_kv','gcp_sm')),
+  settings jsonb NOT NULL, endpoint text NOT NULL CHECK (endpoint ~ '^https?://[^\s]+$'),
+  credential_id uuid NOT NULL REFERENCES credentials (id), path_template text NOT NULL CHECK (path_template <> ''),
+  enabled boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  CHECK (settings ->> 'backend' = backend)
+);
+CREATE UNIQUE INDEX key_storage_targets_name ON key_storage_targets (name);
+-- 组织逐个开启：一个组织至多一个目标，没有行就是没有开启
+CREATE TABLE key_storage_orgs (
+  org_id uuid PRIMARY KEY REFERENCES organizations (id), target_id uuid NOT NULL REFERENCES key_storage_targets (id),
+  enabled_by text NOT NULL, enabled_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX key_storage_orgs_target ON key_storage_orgs (target_id);
+
 INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
