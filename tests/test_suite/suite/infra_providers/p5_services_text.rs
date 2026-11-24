@@ -9,9 +9,12 @@
 use litellm_app::inference::{CallEndpoint, RerankEndpoint};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::meter::{InputUnit, Meter, TokenKind};
+use litellm_domain::decisions::ir::{IrAnswer, IrRequest};
+use litellm_domain::decisions::systemone;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_infra_providers_compat::adapter::CompatAdapter;
+use litellm_ports::decisions::{DecisionsCall, DecisionsProvider};
 use litellm_ports::media::{MediaBody, OcrCall};
 use litellm_ports::provider::Outcome;
 use litellm_ports::provider::{
@@ -33,12 +36,13 @@ const RERANK_TOKENS: &str = "\n[services.rerank]\nunits = \"tokens\"\n";
 const MODERATIONS: &str = "\n[services.moderations]\nunits = \"tokens\"\n";
 const OCR_PAGES: &str = "\n[services.ocr]\nunits = \"pages\"\n";
 const OCR_CREDITS: &str = "\n[services.ocr]\nunits = \"credits\"\n";
+const DECISIONS: &str = "\n[services.decisions]\nunits = \"tokens\"\n";
 
 fn text(id: &str, services: &str) -> String {
     BASE.replace("id = \"mistral\"", &format!("id = \"{id}\""))
         .replace(
             "[endpoint.paths]",
-            "[endpoint.paths]\nmoderations = \"/moderations\"\nocr = \"/ocr\"",
+            "[endpoint.paths]\nmoderations = \"/moderations\"\nocr = \"/ocr\"\ndecisions = \"/systemone\"",
         )
         .replace(
             "format = \"Bearer {key}\"",
@@ -607,4 +611,126 @@ async fn a_search_unit_rerank_keeps_its_estimate_when_the_bound_has_no_tokens() 
         Some(Decimal::ONE)
     );
     assert_eq!(usage.usage_source, UsageSource::Estimated);
+}
+
+fn decisions_request(extra: Value) -> IrRequest {
+    let mut body = json!({
+        "state": "the ticket",
+        "questions": {
+            "urgent": { "type": "noul", "instructions": "Is it urgent?" },
+            "kind": { "type": "choice", "instructions": "Which?",
+                      "criteria": { "bug": "a defect", "feature": null } },
+        },
+    });
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    systemone::to_ir(&systemone::parse(&body).unwrap())
+}
+
+fn decisions_reply() -> Reply {
+    Reply::json(
+        200,
+        &json!({
+            "model": "codestral-latest",
+            "answers": {
+                "urgent": { "type": "noul", "noul": 0.25 },
+                "kind": { "type": "choice", "choice": "bug", "confidence": 0.9,
+                          "probabilities": { "bug": 0.9, "feature": 0.1 } },
+            },
+            "usage": { "input_tokens": 100, "output_tokens": 40, "cached_tokens": 30 },
+        }),
+    )
+}
+
+#[tokio::test]
+async fn decisions_are_sent_in_the_systemone_wire_to_the_declared_path() {
+    let rig = Rig::new("mistral", "codestral-latest", DECISIONS).await;
+    rig.server.queue(decisions_reply());
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let request = DecisionsCall {
+        request: decisions_request(json!({})),
+    };
+    let (response, usage) = rig
+        .adapter
+        .decide(call(request, &view, &rig.creds, &span))
+        .await
+        .unwrap();
+    let sent = &rig.server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/v1/systemone")
+    );
+    assert_eq!(
+        sent.header("authorization"),
+        Some(&*format!("Bearer {SECRET}"))
+    );
+    let body = sent.json();
+    assert_eq!(body["model"], "codestral-latest");
+    assert_eq!(body["state"], "the ticket");
+    assert_eq!(
+        body["questions"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["kind", "urgent"]
+    );
+    assert!(matches!(response.answers[0], IrAnswer::Choice { .. }));
+    assert!(matches!(response.answers[1], IrAnswer::Predicate { .. }));
+    assert_eq!(
+        (
+            usage.input_uncached,
+            usage.cache_read,
+            usage.output_text,
+            usage.requests
+        ),
+        (70, 30, 40, 1)
+    );
+    assert_eq!(usage.usage_source, UsageSource::Upstream);
+}
+
+#[test]
+fn a_spec_without_a_decisions_service_serves_no_decisions_port() {
+    assert!(
+        adapter(&text("mistral", MODERATIONS))
+            .ports()
+            .families
+            .decisions
+            .is_none()
+    );
+    assert!(
+        adapter(&text("mistral", DECISIONS))
+            .ports()
+            .families
+            .decisions
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn the_decisions_bound_counts_input_tokens_and_the_options_asked_about() {
+    let rig = Rig::new("mistral", "codestral-latest", DECISIONS).await;
+    let bound = |request: IrRequest, tokens: u64| {
+        rig.bound(FrozenRequest {
+            input_tokens: Some(tokens),
+            ..frozen(FrozenBody::Media(MediaBody::Decisions(DecisionsCall {
+                request,
+            })))
+        })
+        .map(|bound| bound.amount.amount())
+    };
+    let small = bound(decisions_request(json!({})), 10).unwrap();
+    assert!(small > Decimal::ZERO);
+    assert!(bound(decisions_request(json!({})), 1000).unwrap() > small);
+    let many = json!({ "questions": { "q": { "type": "choice",
+        "criteria": (0..200).map(|i| (format!("c{i}"), Value::Null)).collect::<serde_json::Map<_, _>>() } } });
+    assert!(bound(decisions_request(many), 10).unwrap() > small);
+    let image = format!("data:image/png;base64,{}", "A".repeat(8));
+    let refused = bound(decisions_request(json!({ "images": [image] })), 10).unwrap_err();
+    assert_eq!(
+        (refused.unit, refused.reason),
+        ("decisions", "images_not_bounded")
+    );
 }

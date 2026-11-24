@@ -152,6 +152,8 @@ pub struct EndpointPaths {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count_tokens: Option<String>,
@@ -189,6 +191,7 @@ impl EndpointPaths {
             ("videos", &self.videos),
             ("batches", &self.batches),
             ("search", &self.search),
+            ("decisions", &self.decisions),
             ("models", &self.models),
             ("count_tokens", &self.count_tokens),
         ]
@@ -213,10 +216,11 @@ pub enum SpecService {
     VideoCreate,
     Batches,
     Search,
+    Decisions,
 }
 
 impl SpecService {
-    pub const ALL: [SpecService; 12] = [
+    pub const ALL: [SpecService; 13] = [
         SpecService::ImagesGenerate,
         SpecService::ImagesEdit,
         SpecService::ImagesVariation,
@@ -229,6 +233,7 @@ impl SpecService {
         SpecService::VideoCreate,
         SpecService::Batches,
         SpecService::Search,
+        SpecService::Decisions,
     ];
 
     pub fn name(self) -> &'static str {
@@ -245,6 +250,7 @@ impl SpecService {
             SpecService::VideoCreate => "video_create",
             SpecService::Batches => "batches",
             SpecService::Search => "search",
+            SpecService::Decisions => "decisions",
         }
     }
 
@@ -261,6 +267,7 @@ impl SpecService {
             SpecService::VideoCreate => EndpointFamily::Video,
             SpecService::Batches => EndpointFamily::Batches,
             SpecService::Search => EndpointFamily::Search,
+            SpecService::Decisions => EndpointFamily::Decisions,
         }
     }
 
@@ -274,6 +281,7 @@ impl SpecService {
             SpecService::Rerank => Protocol::Rerank,
             SpecService::Moderations => Protocol::Moderations,
             SpecService::Ocr => Protocol::Ocr,
+            SpecService::Decisions => Protocol::Decisions,
             SpecService::Files
             | SpecService::VideoCreate
             | SpecService::Batches
@@ -305,7 +313,7 @@ impl SpecService {
                 ServiceUnits::Queries,
                 ServiceUnits::Tokens,
             ],
-            SpecService::Moderations => &[ServiceUnits::Tokens],
+            SpecService::Moderations | SpecService::Decisions => &[ServiceUnits::Tokens],
             SpecService::Ocr => &[ServiceUnits::Pages, ServiceUnits::Credits],
             SpecService::Files | SpecService::Batches => &[ServiceUnits::Count],
             SpecService::VideoCreate => &[ServiceUnits::Seconds],
@@ -339,6 +347,7 @@ impl SpecService {
             SpecService::VideoCreate => &paths.videos,
             SpecService::Batches => &paths.batches,
             SpecService::Search => &paths.search,
+            SpecService::Decisions => &paths.decisions,
         };
         declared.as_deref()
     }
