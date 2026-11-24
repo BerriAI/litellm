@@ -151,12 +151,12 @@ date = "2026-11-21"
 
 [[not_implemented]]
 id = "decision_model"
-reason = "needs a decisions call through the router (OpenAI /v1/decisions) which ModelCaller does not have; calling the vendor directly would bypass admission and budgets. Held for a user ruling"
+reason = "needs a decisions call through the router (OpenAI /v1/decisions) which ModelCaller does not have; calling the vendor directly would bypass admission and budgets. Status deferred, depends on a ModelCaller extension"
 source = "https://developers.openai.com/api/reference/resources/decisions/methods/create.md"
 date = "2026-11-21"
 
 [[not_implemented]]
 id = "semantic_guard"
-reason = "needs an embedding call through ModelCaller which does not exist. Held for a user ruling"
+reason = "needs an embedding call through ModelCaller which does not exist. Status deferred, depends on a ModelCaller extension"
 source = "https://developers.openai.com/api/reference/resources/embeddings/methods/create.md"
 date = "2026-11-21"

@@ -1383,7 +1383,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::rewrite`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): headroom, compresr, typesafe and llm shield rewrite drivers`。
 
-- **E-T57-1（实现期裁定，已回写设计 §8.20.5 末尾）**：实现 `compresr`、`typesafe`、`headroom` 的压缩与置空（有公开厂商文档），放在 `infra-guardrails-saas`（不另建 `infra-guardrails-rewrite`）。改写只缩短不增长，所以 pre_call 阶段执行即可，冻结前执行、rebound、402 三个测试不做；向请求追加 retrieve 工具定义（headroom ccr 与 `/v1/retrieve`、`compresr_retrieve`）需要 `GuardrailEdits` 的受限追加入口、`adds_tools` 声明与冻结前改写阶段，现有管线都没有，列为**待用户裁定的保留项**，`only_declared_drivers_may_add_tool_definitions`、`retrieve_tool_call_roundtrips_through_the_vendor` 随之不做。`llm_shield_proxy` 不实现（没有厂商线格式文档），`llm_shield_rehydrates_stream_tokens_across_chunks` 随之不做，进入下方推迟表。测试文件用 `saas_s6.rs`。
+- **E-T57-1（实现期裁定，已回写设计 §8.20.5 末尾）**：实现 `compresr`、`typesafe`、`headroom` 的压缩与置空（有公开厂商文档），放在 `infra-guardrails-saas`（不另建 `infra-guardrails-rewrite`）。改写只缩短不增长，所以 pre_call 阶段执行即可，冻结前执行、rebound、402 三个测试不做；向请求追加 retrieve 工具定义（headroom ccr 与 `/v1/retrieve`、`compresr_retrieve`）需要 `GuardrailEdits` 的受限追加入口、`adds_tools` 声明与冻结前改写阶段，现有管线都没有，列为 **deferred**，`only_declared_drivers_may_add_tool_definitions`、`retrieve_tool_call_roundtrips_through_the_vendor` 随之不做。`llm_shield_proxy` 不实现（没有厂商线格式文档），`llm_shield_rehydrates_stream_tokens_across_chunks` 随之不做，进入下方推迟表。测试文件用 `saas_s6.rs`。
 
 ### Task 58: LLM 型驱动 A（llm_as_a_judge、decision_model、llama_guard）
 
@@ -1401,7 +1401,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::llm_a`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): llm judge, decision model and llama guard drivers on attached operations`。
 
-- **E-T58-1（实现期裁定，已回写设计 §8.20.5 末尾，Task 58 至 60 共用）**：Task 58 实现 `llm_as_a_judge` 与 `llama_guard`，放在 `infra-guardrails-local`（不建 `infra-guardrails-llm`）。`decision_model` 不实现（要经 Router `adecisions`，`ModelCaller` 只有对话调用），其 `decision_model_checks_apply_per_threshold_and_action` 不做，进入推迟表，列为待用户裁定的保留项（是否给 `ModelCaller` 增加 decisions 调用）；`fallback_between_deployments_does_not_repeat_the_judge_call`（D9）由 Task 43 的附属 operation 机制覆盖，驱动测试不重复；`judge_call_is_an_attached_operation_under_the_original_scope`、`judge_call_respects_hard_budget_and_returns_402_not_a_silent_pass` 属于 app 层，驱动层只断言 `Rejected` 是 `Error`、`metering` 无单位且 `in_spend`。测试文件用 `llm_a.rs`。
+- **E-T58-1（实现期裁定，已回写设计 §8.20.5 末尾，Task 58 至 60 共用）**：Task 58 实现 `llm_as_a_judge` 与 `llama_guard`，放在 `infra-guardrails-local`（不建 `infra-guardrails-llm`）。`decision_model` 不实现（要经 Router `adecisions`，`ModelCaller` 只有对话调用），其 `decision_model_checks_apply_per_threshold_and_action` 不做，进入推迟表，列为deferred（是否给 `ModelCaller` 增加 decisions 调用）；`fallback_between_deployments_does_not_repeat_the_judge_call`（D9）由 Task 43 的附属 operation 机制覆盖，驱动测试不重复；`judge_call_is_an_attached_operation_under_the_original_scope`、`judge_call_respects_hard_budget_and_returns_402_not_a_silent_pass` 属于 app 层，驱动层只断言 `Rejected` 是 `Error`、`metering` 无单位且 `in_spend`。测试文件用 `llm_a.rs`。
 
 ### Task 59: LLM 型驱动 B（semantic_guard、openai_moderation）
 
@@ -1453,7 +1453,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `cargo test --profile release-fast --test test_suite app::guardrails::realtime app::guardrails::mcp xtask::guardrail_manifest`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): realtime transcription check, mcp guardrail runner and p7 ownership entries`。
 
-- **E-T61-1（实现期裁定，已回写设计 §8.20.5 末尾）**：本任务只交付名称对账（`not_implemented.toml` 与 `guardrail_manifest.rs` 的三个测试，`all_sixty_four_registered_names_are_accounted_for` 的实际名称是 `every_legacy_guardrail_name_is_accounted_for`）。`GuardrailTranscriptionCheck` 需要改 P4 的 `TranscriptionCheck` 契约与会话引擎的时序（trait 现在不带转写文本，引擎在 audio committed 时就调用它），`GuardrailMcpHooks` 需要 P7 的 `McpCallHooks`（本分支没有），两者列为保留项；`realtime::*`、`mcp::*` 的八个测试随之不做。
+- **E-T61-1（实现期裁定，已回写设计 §8.20.5 末尾）**：本任务只交付名称对账（`not_implemented.toml` 与 `guardrail_manifest.rs` 的三个测试，`all_sixty_four_registered_names_are_accounted_for` 的实际名称是 `every_legacy_guardrail_name_is_accounted_for`）。`GuardrailTranscriptionCheck` 需要改 P4 的 `TranscriptionCheck` 契约与会话引擎的时序（trait 现在不带转写文本，引擎在 audio committed 时就调用它），`GuardrailMcpHooks` 需要 P7 的 `McpCallHooks`（本分支没有），两者列为 deferred；`realtime::*`、`mcp::*` 的八个测试随之不做。
 
 ---
 
@@ -1935,8 +1935,8 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 | `cato_networks`（Task 55b） | 同 aim，WebSocket 没有任何文档 | https://www.truefoundry.com/docs/ai-gateway/cato-networks（第三方） | 2026-11-21 |
 | `rubrik` | 没有厂商文档，只有 LiteLLM 页与参考实现，拦截与否靠对比应答与请求的差异推断 | https://docs.litellm.ai/docs/proxy/guardrails/rubrik（第三方） | 2026-11-21 |
 | `llm_shield_proxy` | 没有厂商线格式文档，请求体、头与响应形状只有参考实现与一个仓库 README 提到端点名，没有任何形状 | https://github.com/ninadphalak/LLM-Shield-Proxy（仓库 README，非线格式文档） | 2026-11-21 |
-| `decision_model` | 要经 Router `adecisions`（OpenAI /v1/decisions），`ModelCaller` 只有对话调用，直接调厂商端点会绕开准入与预算；保留项，需要用户裁定是否给 `ModelCaller` 增加 decisions 调用 | https://developers.openai.com/api/reference/resources/decisions/methods/create.md | 2026-11-21 |
-| `semantic_guard` | 要经 `ModelCaller` 调 embedding，该调用不存在；保留项，需要用户裁定是否给 `ModelCaller` 增加 embedding 调用 | https://developers.openai.com/api/reference/resources/embeddings/methods/create.md | 2026-11-21 |
+| `decision_model` | 要经 Router `adecisions`（OpenAI /v1/decisions），`ModelCaller` 只有对话调用，直接调厂商端点会绕开准入与预算；状态 deferred，依赖 ModelCaller 扩展（decisions 调用） | https://developers.openai.com/api/reference/resources/decisions/methods/create.md | 2026-11-21 |
+| `semantic_guard` | 要经 `ModelCaller` 调 embedding，该调用不存在；状态 deferred，依赖 ModelCaller 扩展（embedding 调用） | https://developers.openai.com/api/reference/resources/embeddings/methods/create.md | 2026-11-21 |
 | `lakera` | 旧 `/v1/prompt_injection` 的厂商文档页全部 404，厂商标记 deprecated 并要求迁移到 `/v2/guard`，线格式只有参考实现与搜索摘要 | https://docs.lakera.ai/docs/api | 2026-11-21 |
 | `lasso` | 厂商文档在访问码登录墙后，没有公开线格式（只有第三方目录列出路径） | https://docs.lasso.security/ | 2026-11-21 |
 | `pillar` | 厂商文档在访问码登录墙后，没有 `/api/v1/protect` 的公开页 | https://docs.pillar.security/ | 2026-11-21 |
