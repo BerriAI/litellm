@@ -1,0 +1,162 @@
+# The legacy guardrail names that have no P8 driver, with the reason, the public source that was
+# looked at and the date (design §8.20.10, plan "推迟项与研究更正"). A name listed here is not
+# registered: an instance naming it is refused at save time, and `xtask p8-guards` and the test
+# `guardrail_manifest::every_legacy_guardrail_name_is_accounted_for` keep this file, the manifest
+# and the legacy list in step. A vendor is implemented only when it has usable public vendor
+# documentation; a name moves out of this file when its driver is added to the manifest.
+
+[[not_implemented]]
+id = "pangea"
+reason = "same service as CrowdStrike AIDR, end of support 2026-11-30; the reference path /v1beta/guard is not on the documentation page"
+source = "https://pangea.cloud/docs/api/ai-guard"
+date = "2026-11-15"
+
+[[not_implemented]]
+id = "crowdstrike_aidr"
+reason = "AIDR reaches end of support 2026-11-30; the reference reads result.blocked, the documentation says result.guard_output.blocked"
+source = "https://aidr-docs.crowdstrike.com/docs/api/aidr"
+date = "2026-11-15"
+
+[[not_implemented]]
+id = "alice"
+reason = "no vendor API documentation was found, the wire exists only in the reference implementation"
+source = "none"
+date = "2026-11-15"
+
+[[not_implemented]]
+id = "agent_365"
+reason = "the evaluation endpoint, scope and request and answer JSON are in no public vendor page, and the OBO exchange needs the caller's inbound token which a driver does not get"
+source = "https://learn.microsoft.com/en-us/azure/ai-gateway/policy-tool-threat"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "lakera"
+reason = "the legacy /v1/prompt_injection documentation pages are gone and the vendor marks it deprecated in favour of /v2/guard (lakera_v2 is implemented)"
+source = "https://docs.lakera.ai/docs/api"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "lasso"
+reason = "the documentation is behind an access-code login, no public wire"
+source = "https://docs.lasso.security/"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "pillar"
+reason = "the documentation is behind an access-code login, no public /api/v1/protect page"
+source = "https://docs.pillar.security/"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "zscaler_ai_guard"
+reason = "the response schema and the authentication header name are on no vendor page, no official OpenAPI document"
+source = "https://zscaler-sdk-python.readthedocs.io/en/latest/zs/aiguard/policy_detection.html"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "javelin"
+reason = "the vendor was renamed, its documentation pages return 404, no vendor documentation exists"
+source = "https://www.highflame.com/docs"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "xecguard"
+reason = "no vendor documentation, the host does not resolve from the research host, the wire exists only in the reference implementation"
+source = "none"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "prompt_security"
+reason = "the documentation is behind a login, no public wire, two integrations disagree on the answer shape"
+source = "https://docs.nvidia.com/nemo/guardrails/configure-guardrails/guardrail-catalog/third-party/prompt-security.md"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "ovalix"
+reason = "no vendor documentation, the reference implementation and the current LiteLLM page disagree on the endpoint and the authentication header"
+source = "none"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "onyx"
+reason = "only a partner page exists and its request and answer shapes differ from the reference implementation; the key sits in the URL path, so a driver must redact it from every log, error and span"
+source = "https://www.truefoundry.com/docs/ai-gateway/onyx-security"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "vigil_guard"
+reason = "the documentation returns 404, only a PyPI SDK page exists, with no HTTP path or authentication header and a field casing that contradicts the reference"
+source = "https://pypi.org/project/vigil-guard/"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "singulr"
+reason = "no public documentation"
+source = "none"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "straiker"
+reason = "the documentation is behind an access-code login"
+source = "https://docs.straiker.ai"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "airia"
+reason = "only a LiteLLM page exists, with no path, schema or authentication header"
+source = "https://docs.litellm.ai/docs/proxy/guardrails/airia"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "noma"
+reason = "the documentation is behind a login, and the reference implementation is deprecated since 2026-03-31"
+source = "https://docs.noma.security"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "noma_v2"
+reason = "the documentation is behind a login"
+source = "https://docs.noma.security"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "hiddenlayer"
+reason = "the v2 verdict is only the hl-runtime-action response header with one documented value, the full schema is in a login-gated portal, the v1 path is not in the public documentation"
+source = "https://docs.hiddenlayer.ai/docs/products/runtime/agentic/evaluation_endpoints.md"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "aim"
+reason = "no vendor documentation for the analyze endpoint or the WebSocket stream, only a third-party page and the reference implementation"
+source = "https://docs.litellm.ai/docs/proxy/guardrails/aim_security"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "cato_networks"
+reason = "no vendor documentation for the WebSocket stream, the analyze endpoint is described only by a third-party page"
+source = "https://www.truefoundry.com/docs/ai-gateway/cato-networks"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "rubrik"
+reason = "no vendor documentation, the verdict is inferred by diffing the answer against the request"
+source = "https://docs.litellm.ai/docs/proxy/guardrails/rubrik"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "llm_shield_proxy"
+reason = "no vendor wire documentation, only a repository README that names the endpoints"
+source = "https://github.com/ninadphalak/LLM-Shield-Proxy"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "decision_model"
+reason = "needs a decisions call through the router (OpenAI /v1/decisions) which ModelCaller does not have; calling the vendor directly would bypass admission and budgets. Held for a user ruling"
+source = "https://developers.openai.com/api/reference/resources/decisions/methods/create.md"
+date = "2026-11-21"
+
+[[not_implemented]]
+id = "semantic_guard"
+reason = "needs an embedding call through ModelCaller which does not exist. Held for a user ruling"
+source = "https://developers.openai.com/api/reference/resources/embeddings/methods/create.md"
+date = "2026-11-21"
