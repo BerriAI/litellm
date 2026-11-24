@@ -1383,6 +1383,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::rewrite`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): headroom, compresr, typesafe and llm shield rewrite drivers`。
 
+- **E-T57-1（实现期裁定，已回写设计 §8.20.5 末尾）**：实现 `compresr`、`typesafe`、`headroom` 的压缩与置空（有公开厂商文档），放在 `infra-guardrails-saas`（不另建 `infra-guardrails-rewrite`）。改写只缩短不增长，所以 pre_call 阶段执行即可，冻结前执行、rebound、402 三个测试不做；向请求追加 retrieve 工具定义（headroom ccr 与 `/v1/retrieve`、`compresr_retrieve`）需要 `GuardrailEdits` 的受限追加入口、`adds_tools` 声明与冻结前改写阶段，现有管线都没有，列为**待用户裁定的保留项**，`only_declared_drivers_may_add_tool_definitions`、`retrieve_tool_call_roundtrips_through_the_vendor` 随之不做。`llm_shield_proxy` 不实现（没有厂商线格式文档），`llm_shield_rehydrates_stream_tokens_across_chunks` 随之不做，进入下方推迟表。测试文件用 `saas_s6.rs`。
+
 ### Task 58: LLM 型驱动 A（llm_as_a_judge、decision_model、llama_guard）
 
 **Files:**
@@ -1900,7 +1902,7 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 
 ## 推迟项与研究更正（用户裁定 2026-11-16「按照推荐处理」，依据 research/p8 的 2026-11-15 调研）
 
-**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`、Task 52 的 `lakera`、`lasso`、`pillar`，Task 53 的 `zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix`，Task 54 的 `onyx`、`vigil_guard`、`singulr`、`straiker`、`airia`，Task 55 的 `noma`、`noma_v2`、`hiddenlayer`，Task 55b 的 `aim`、`cato_networks`，Task 56 的 `rubrik`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。
+**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`、Task 52 的 `lakera`、`lasso`、`pillar`，Task 53 的 `zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix`，Task 54 的 `onyx`、`vigil_guard`、`singulr`、`straiker`、`airia`，Task 55 的 `noma`、`noma_v2`、`hiddenlayer`，Task 55b 的 `aim`、`cato_networks`，Task 56 的 `rubrik`，Task 57 的 `llm_shield_proxy`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。
 
 | 驱动 | 推迟原因 | 来源 | 调研日期 |
 |---|---|---|---|
@@ -1924,6 +1926,7 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 | `aim`（Task 55b） | 厂商没有 `/fw/v1/analyze` 与 WebSocket `/fw/v1/analyze/stream` 的公开文档，只有第三方页面与参考实现 | https://docs.litellm.ai/docs/proxy/guardrails/aim_security（第三方） | 2026-11-21 |
 | `cato_networks`（Task 55b） | 同 aim，WebSocket 没有任何文档 | https://www.truefoundry.com/docs/ai-gateway/cato-networks（第三方） | 2026-11-21 |
 | `rubrik` | 没有厂商文档，只有 LiteLLM 页与参考实现，拦截与否靠对比应答与请求的差异推断 | https://docs.litellm.ai/docs/proxy/guardrails/rubrik（第三方） | 2026-11-21 |
+| `llm_shield_proxy` | 没有厂商线格式文档，请求体、头与响应形状只有参考实现与一个仓库 README 提到端点名，没有任何形状 | https://github.com/ninadphalak/LLM-Shield-Proxy（仓库 README，非线格式文档） | 2026-11-21 |
 | `lakera` | 旧 `/v1/prompt_injection` 的厂商文档页全部 404，厂商标记 deprecated 并要求迁移到 `/v2/guard`，线格式只有参考实现与搜索摘要 | https://docs.lakera.ai/docs/api | 2026-11-21 |
 | `lasso` | 厂商文档在访问码登录墙后，没有公开线格式（只有第三方目录列出路径） | https://docs.lasso.security/ | 2026-11-21 |
 | `pillar` | 厂商文档在访问码登录墙后，没有 `/api/v1/protect` 的公开页 | https://docs.pillar.security/ | 2026-11-21 |

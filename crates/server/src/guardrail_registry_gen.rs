@@ -153,5 +153,17 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["llm_guard", "llmguard_moderations"],
         Arc::new(litellm_infra_guardrails_saas::llm_guard::LlmGuardDriver::new()),
     )?;
+    let registry = registry.register(
+        &["compresr"],
+        Arc::new(litellm_infra_guardrails_saas::compresr::CompresrDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["typesafe"],
+        Arc::new(litellm_infra_guardrails_saas::typesafe::TypesafeDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["headroom"],
+        Arc::new(litellm_infra_guardrails_saas::headroom::HeadroomDriver::new()),
+    )?;
     Ok(registry)
 }

@@ -13,4 +13,5 @@ mod saas_s2;
 mod saas_s3;
 mod saas_s4;
 mod saas_s5;
+mod saas_s6;
 mod vendor_http;
