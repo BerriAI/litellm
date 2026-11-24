@@ -275,9 +275,6 @@ def _team_update(team_id: str) -> dict[str, object]:
 
 
 _UNWRITTEN: Final[dict[str, Callable[[], Awaitable[object]]]] = {
-    "team-new": lambda: new_team(
-        NewTeamRequest.model_validate({"object_permission": _GRANT}), _request("/team/new"), _ADMIN
-    ),
     "team-update": lambda: update_team(
         UpdateTeamRequest.model_validate(_team_update("existing-team")), _request("/team/update"), _ADMIN
     ),

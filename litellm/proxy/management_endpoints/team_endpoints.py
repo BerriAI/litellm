@@ -226,7 +226,9 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_readback import permission_with_stored_grants
-from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_unwritten_grants
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_unwritten_grants, requested_grants
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_writes import grant_transaction_timeout
+from litellm.proxy.management_helpers.mcp_auth_profile_team_grants import new_team_grant_intent, write_new_team_grants
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     enforce_all_proxy_mcp_servers_grant_is_admin_only,
@@ -1908,7 +1910,9 @@ async def new_team(
             user_api_key_cache,
         )
 
-        refuse_unwritten_grants(data.object_permission)
+        grants: Final = requested_grants(
+            data.object_permission, is_proxy_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+        )
         if prisma_client is None:
             raise HTTPException(status_code=500, detail={"error": "No db connected"})
 
@@ -2138,7 +2142,20 @@ async def new_team(
             prisma_client=prisma_client,
         )
 
-        async with prisma_client.db.tx() as tx:
+        new_team_grants: Final = (
+            await new_team_grant_intent(
+                prisma_client,
+                grants,
+                data.object_permission.model_dump(exclude_none=True) if data.object_permission is not None else {},
+                data.organization_id,
+            )
+            if grants is not None
+            else None
+        )
+
+        async with (
+            prisma_client.db.tx(timeout=grant_transaction_timeout()) if grants is not None else prisma_client.db.tx()
+        ) as tx:
             edit: Final = TransactionDatabase(tx)
 
             ## ADD TO MODEL TABLE
@@ -2161,6 +2178,18 @@ async def new_team(
                 prisma_client=edit,
                 can_grant_apps=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             )
+
+            if new_team_grants is not None:
+                written_permission_id: Final = data_json.get("object_permission_id")
+                granted: Final = await write_new_team_grants(
+                    tx,
+                    new_team_grants,
+                    written_permission_id if isinstance(written_permission_id, str) else None,
+                )
+                data_json = {  # rebind-ok: the team row links the permission the grant write wrote
+                    **data_json,
+                    "object_permission_id": granted.object_permission_id,
+                }
 
             created_member_budget: Final = TeamMemberBudgetHandler.should_create_budget(
                 team_member_budget=data.team_member_budget,

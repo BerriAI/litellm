@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from typing import TYPE_CHECKING, Final
 
 from fastapi import HTTPException, status
@@ -34,13 +35,21 @@ class LockContended(Exception):
     """The cause a busy-lock 409 carries, so the engine's lock-timeout error under it does not read as an outage."""
 
 
+def grant_transaction_timeout() -> timedelta:
+    """Longer than a grant's lock wait, so a held lock answers 409 before the transaction itself expires."""
+    return GRANT_LOCK_WAIT + GRANT_TX_MARGIN
+
+
 @asynccontextmanager
 async def grant_transaction(prisma_client: "PrismaClient") -> AsyncGenerator["PrismaTransaction", None]:
     """One transaction whose lock waits are bounded, so a held server lock answers 409 instead of hanging."""
     try:
-        async with prisma_client.writer_db.tx(timeout=GRANT_LOCK_WAIT + GRANT_TX_MARGIN) as tx:
-            await bounded_lock_wait(tx, GRANT_LOCK_WAIT)
-            yield tx
+        async with prisma_client.tx(timeout=grant_transaction_timeout()) as tx:
+            await bounded_lock_wait(
+                tx,  # pyright: ignore[reportArgumentType]  # prisma_client.tx() yields PrismaTransaction at runtime
+                GRANT_LOCK_WAIT,
+            )
+            yield tx  # pyright: ignore[reportReturnType]  # prisma_client.tx() yields PrismaTransaction at runtime
     except Exception as error:
         if not is_lock_contention(error):
             raise
@@ -59,6 +68,23 @@ async def write_grants_or_refuse(
     if isinstance(result, OwnerMissing):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"error": "The grant holder was not found."})
     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": describe_grant_error(result)})
+
+
+async def write_grants_bounded(
+    tx: "PrismaTransaction", intent: PermissionGrantWrite, owner: GrantOwner | NewOwner
+) -> GrantsWritten:
+    """The grant write inside a transaction the route already opened: lock waits bounded, a busy lock a 409."""
+    try:
+        await bounded_lock_wait(tx, GRANT_LOCK_WAIT)
+        return await write_grants_or_refuse(tx, intent, owner)
+    except HTTPException:
+        raise
+    except Exception as error:
+        if not is_lock_contention(error):
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail={"error": GRANT_LOCK_BUSY}
+        ) from LockContended()
 
 
 def config_profiles() -> Mapping[str, Sequence[MCPAuthProfile]]:
