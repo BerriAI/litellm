@@ -21,7 +21,7 @@ use litellm_api_http::decisions::attach;
 use litellm_app::platform::decisions::{DecisionBodies, ImageFetchLimits};
 use litellm_domain::decisions::ir::Media;
 use litellm_infra_http::{HttpClients, HttpConfig, HttpDocumentFetcher, UrlPolicy};
-use litellm_ports::media::{DocumentFetcher, FetchError, FetchedDocument};
+use litellm_ports::media::{DocumentFetcher, FetchError, FetchScope, FetchedDocument};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -34,6 +34,27 @@ use crate::support::bounded;
 const DECISIONS_MODEL: &str = "perplexity/pplx-decider-v1.2";
 const EXTRACTION_MODEL: &str = "cloudflare/clairic";
 
+/// Answers every fetch with a PNG and keeps the scope it was asked for.
+#[derive(Default)]
+pub(super) struct ScopeFetcher {
+    pub(super) scopes: std::sync::Mutex<Vec<FetchScope>>,
+}
+
+impl DocumentFetcher for ScopeFetcher {
+    fn fetch<'a>(
+        &'a self,
+        scope: FetchScope,
+        _: &'a Url,
+        _: u64,
+    ) -> BoxFuture<'a, Result<FetchedDocument, FetchError>> {
+        self.scopes.lock().unwrap().push(scope);
+        Box::pin(std::future::ready(Ok(FetchedDocument {
+            content_type: Some("image/png".to_owned()),
+            data: Bytes::from(png(8, 8)),
+        })))
+    }
+}
+
 struct CountingFetcher {
     calls: AtomicUsize,
 }
@@ -41,6 +62,7 @@ struct CountingFetcher {
 impl DocumentFetcher for CountingFetcher {
     fn fetch<'a>(
         &'a self,
+        _: FetchScope,
         _: &'a Url,
         _: u64,
     ) -> BoxFuture<'a, Result<FetchedDocument, FetchError>> {
@@ -320,15 +342,12 @@ async fn serve_image() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn a_remote_image_is_fetched_by_the_gateway_and_sent_inline() {
+async fn a_remote_image_is_fetched_by_the_gateway_for_the_callers_org_and_sent_inline() {
     bounded(async {
-        let (addr, server) = serve_image().await;
-        let url = format!("http://{addr}/a.png");
-        let clients = Arc::new(HttpClients::new(HttpConfig::default()).unwrap());
-        let loopback = UrlPolicy::with_allowed(vec!["127.0.0.0/8".parse().unwrap()]);
+        let fetcher = Arc::new(ScopeFetcher::default());
         let (site, app) = decisions_site(
             "dec_http_fetch",
-            Arc::new(HttpDocumentFetcher::new(clients, loopback)),
+            Arc::clone(&fetcher) as Arc<dyn DocumentFetcher>,
         )
         .await;
         let key = site.key().to_owned();
@@ -337,7 +356,7 @@ async fn a_remote_image_is_fetched_by_the_gateway_and_sent_inline() {
             json_post(
                 "/v1/systemone",
                 Some(&key),
-                &systemone(json!({ "images": [url] })),
+                &systemone(json!({ "images": ["https://example.com/a.png"] })),
             ),
         )
         .await;
@@ -356,6 +375,42 @@ async fn a_remote_image_is_fetched_by_the_gateway_and_sent_inline() {
             [Media::Url(expected)],
             "the upstream got the image, not the client's address"
         );
+        assert_eq!(
+            *fetcher.scopes.lock().unwrap(),
+            [FetchScope::Org(site.rig.org())],
+            "the fetch is made for the organization of the authenticated caller"
+        );
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_platform_allowlist_does_not_open_internal_addresses_to_a_callers_images() {
+    bounded(async {
+        let (addr, server) = serve_image().await;
+        let clients = Arc::new(HttpClients::new(HttpConfig::default()).unwrap());
+        let loopback = UrlPolicy::with_allowed(vec!["127.0.0.0/8".parse().unwrap()]);
+        let (site, app) = decisions_site(
+            "dec_http_allowlist",
+            Arc::new(HttpDocumentFetcher::new(clients, loopback)),
+        )
+        .await;
+        let key = site.key().to_owned();
+        let url = format!("http://{addr}/a.png");
+        let (status, _, bytes) = send(
+            &app,
+            json_post(
+                "/v1/systemone",
+                Some(&key),
+                &systemone(json!({ "images": [url] })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message(&bytes).contains("may not be fetched"));
+        assert_eq!(site.rig.stub_media.calls(), 0);
         site.close().await;
         server.abort();
     })

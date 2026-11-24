@@ -22,7 +22,7 @@ use litellm_domain::decisions::extraction::{self, DropPolicy, ExtractionImage, E
 use litellm_domain::decisions::ir::{Input, IrQuestion, IrRequest, Media, image_media_type, text};
 use litellm_domain::decisions::{DecisionsError, openai, systemone};
 use litellm_ports::decisions::{DecisionsCaps, ImageLimits};
-use litellm_ports::media::{DocumentFetcher, FetchError};
+use litellm_ports::media::{DocumentFetcher, FetchError, FetchScope};
 use litellm_protocol::Extra;
 use serde_json::{Map, Value};
 use url::Url;
@@ -386,6 +386,7 @@ impl DecisionBodies {
     /// first that fails is fetched.
     pub async fn resolve_decisions(
         &self,
+        scope: FetchScope,
         form: DecisionsForm,
         body: &[u8],
     ) -> Result<Bytes, AppError> {
@@ -413,7 +414,7 @@ impl DecisionBodies {
                 self.limits.max_images
             )));
         }
-        let inlined = self.inline(&urls).await?;
+        let inlined = self.inline(scope, &urls).await?;
         for slot in image_slots(form, &mut map) {
             let replacement = slot
                 .as_str()
@@ -426,23 +427,26 @@ impl DecisionBodies {
         serialized(map)
     }
 
-    async fn inline(&self, urls: &[String]) -> Result<BTreeMap<String, String>, AppError> {
+    async fn inline(
+        &self,
+        scope: FetchScope,
+        urls: &[String],
+    ) -> Result<BTreeMap<String, String>, AppError> {
         let mut remaining = self.limits.max_total_bytes;
         let mut inlined = BTreeMap::new();
         for url in urls {
             let address = Url::parse(url).map_err(|_| invalid("an image address is not a URL"))?;
             let allowed = self.limits.max_image_bytes.min(remaining);
             let fetched =
-                self.fetcher
-                    .fetch(&address, allowed)
-                    .await
-                    .map_err(|error| match error {
+                self.fetcher.fetch(scope, &address, allowed).await.map_err(
+                    |error| match error {
                         FetchError::TooLarge => AppError::PayloadTooLarge {
                             limit_bytes: usize::try_from(allowed).unwrap_or(usize::MAX),
                         },
                         FetchError::Refused => invalid("an image address may not be fetched"),
                         FetchError::Failed => invalid("an image could not be fetched"),
-                    })?;
+                    },
+                )?;
             let size = u64::try_from(fetched.data.len()).unwrap_or(u64::MAX);
             remaining = remaining.saturating_sub(size);
             let media = fetched_media(fetched.content_type.as_deref(), &fetched.data)?;

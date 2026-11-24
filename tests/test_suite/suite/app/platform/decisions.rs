@@ -35,7 +35,9 @@ use litellm_domain::usage::{Usage, UsageSource};
 use litellm_infra_http::{HttpClients, HttpConfig, HttpDocumentFetcher, UrlPolicy};
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_ports::decisions::{DecisionsCaps, ImageLimits};
-use litellm_ports::media::{DocumentFetcher, FetchError, FetchedDocument, MediaBody, bound_inputs};
+use litellm_ports::media::{
+    DocumentFetcher, FetchError, FetchScope, FetchedDocument, MediaBody, bound_inputs,
+};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -172,13 +174,17 @@ async fn stream_true_is_400_streaming_not_supported() {
         let raw = with(decisions(), streaming.clone())
             .to_string()
             .into_bytes();
-        streaming_refused(bodies.resolve_decisions(DecisionsForm::OpenAi, &raw).await);
+        streaming_refused(
+            bodies
+                .resolve_decisions(FetchScope::Platform, DecisionsForm::OpenAi, &raw)
+                .await,
+        );
         let raw = with(systemone(), streaming.clone())
             .to_string()
             .into_bytes();
         streaming_refused(
             bodies
-                .resolve_decisions(DecisionsForm::SystemOne, &raw)
+                .resolve_decisions(FetchScope::Platform, DecisionsForm::SystemOne, &raw)
                 .await,
         );
         let raw = with(extraction(), streaming).to_string().into_bytes();
@@ -378,7 +384,11 @@ async fn remote_image_fetch_goes_through_url_policy_and_size_limit() {
         remote_refusal(
             refusal(
                 public
-                    .resolve_decisions(DecisionsForm::SystemOne, &systemone_with(&[&url]))
+                    .resolve_decisions(
+                        FetchScope::Platform,
+                        DecisionsForm::SystemOne,
+                        &systemone_with(&[&url]),
+                    )
                     .await,
             ),
             "may not be fetched",
@@ -387,7 +397,11 @@ async fn remote_image_fetch_goes_through_url_policy_and_size_limit() {
         remote_refusal(
             refusal(
                 public
-                    .resolve_decisions(DecisionsForm::OpenAi, &openai_with(&[&url]))
+                    .resolve_decisions(
+                        FetchScope::Platform,
+                        DecisionsForm::OpenAi,
+                        &openai_with(&[&url]),
+                    )
                     .await,
             ),
             "may not be fetched",
@@ -399,6 +413,7 @@ async fn remote_image_fetch_goes_through_url_policy_and_size_limit() {
     let expected = image_url(8);
     let resolved = allowed
         .resolve_decisions(
+            FetchScope::Platform,
             DecisionsForm::SystemOne,
             &systemone_with(&[&server.url("/a.png")]),
         )
@@ -416,6 +431,7 @@ async fn remote_image_fetch_goes_through_url_policy_and_size_limit() {
     );
     let resolved = allowed
         .resolve_decisions(
+            FetchScope::Platform,
             DecisionsForm::OpenAi,
             &openai_with(&[&server.url("/a.png"), &expected]),
         )
@@ -439,6 +455,7 @@ async fn remote_image_fetch_goes_through_url_policy_and_size_limit() {
             refusal(
                 allowed
                     .resolve_decisions(
+                        FetchScope::Platform,
                         DecisionsForm::SystemOne,
                         &systemone_with(&[&server.url(path)]),
                     )
@@ -458,6 +475,7 @@ async fn remote_image_fetch_goes_through_url_policy_and_size_limit() {
     );
     let too_big = small
         .resolve_decisions(
+            FetchScope::Platform,
             DecisionsForm::SystemOne,
             &systemone_with(&[&server.url("/big.png")]),
         )
@@ -494,6 +512,7 @@ impl StubFetcher {
 impl DocumentFetcher for StubFetcher {
     fn fetch<'a>(
         &'a self,
+        _: FetchScope,
         url: &'a Url,
         max_bytes: u64,
     ) -> BoxFuture<'a, Result<FetchedDocument, FetchError>> {
@@ -542,7 +561,11 @@ async fn remote_image_limits_are_enforced_before_the_next_fetch() {
     remote_refusal(
         refusal(
             bodies
-                .resolve_decisions(DecisionsForm::SystemOne, &systemone_with(&refs))
+                .resolve_decisions(
+                    FetchScope::Platform,
+                    DecisionsForm::SystemOne,
+                    &systemone_with(&refs),
+                )
                 .await,
         ),
         "at most 8 remote images",
@@ -557,7 +580,11 @@ async fn remote_image_limits_are_enforced_before_the_next_fetch() {
     );
     let bodies = self::bodies(&fetcher, limits);
     let error = bodies
-        .resolve_decisions(DecisionsForm::SystemOne, &systemone_with(&refs[..3]))
+        .resolve_decisions(
+            FetchScope::Platform,
+            DecisionsForm::SystemOne,
+            &systemone_with(&refs[..3]),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -581,7 +608,11 @@ async fn remote_image_limits_are_enforced_before_the_next_fetch() {
     remote_refusal(
         refusal(
             bodies
-                .resolve_decisions(DecisionsForm::SystemOne, &systemone_with(&refs[..3]))
+                .resolve_decisions(
+                    FetchScope::Platform,
+                    DecisionsForm::SystemOne,
+                    &systemone_with(&refs[..3]),
+                )
                 .await,
         ),
         "may not be fetched",
@@ -597,7 +628,11 @@ async fn remote_image_limits_are_enforced_before_the_next_fetch() {
     let bodies = self::bodies(&fetcher, limits);
     let twice = [refs[0], refs[0]];
     let resolved = bodies
-        .resolve_decisions(DecisionsForm::SystemOne, &systemone_with(&twice))
+        .resolve_decisions(
+            FetchScope::Platform,
+            DecisionsForm::SystemOne,
+            &systemone_with(&twice),
+        )
         .await
         .unwrap();
     let body: Value = serde_json::from_slice(&resolved).unwrap();
@@ -612,7 +647,7 @@ async fn remote_image_limits_are_enforced_before_the_next_fetch() {
     let calls = fetcher.calls.load(Ordering::SeqCst);
     assert_eq!(
         &bodies
-            .resolve_decisions(DecisionsForm::SystemOne, &inline)
+            .resolve_decisions(FetchScope::Platform, DecisionsForm::SystemOne, &inline)
             .await
             .unwrap()[..],
         &inline[..],
@@ -627,7 +662,7 @@ async fn remote_image_limits_are_enforced_before_the_next_fetch() {
     ] {
         assert!(matches!(
             bodies
-                .resolve_decisions(DecisionsForm::SystemOne, &raw)
+                .resolve_decisions(FetchScope::Platform, DecisionsForm::SystemOne, &raw)
                 .await,
             Err(AppError::InvalidRequest { .. })
         ));
@@ -1242,4 +1277,40 @@ async fn model_listing_exposes_mode_decisions_and_alias_evaluation_with_supporte
         rig.close().await;
     })
     .await;
+}
+
+#[tokio::test]
+async fn an_organizations_images_never_reach_an_address_the_platform_allows() {
+    let server = serve().await;
+    let allowed = fetching(loopback(), ImageFetchLimits::default());
+    let org = FetchScope::Org(litellm_domain::ids::OrgId::new(ulid::Ulid::new()));
+    let local = server.url("/a.png");
+    for (form, raw) in [
+        (DecisionsForm::SystemOne, systemone_with(&[&local])),
+        (DecisionsForm::OpenAi, openai_with(&[&local])),
+        (
+            DecisionsForm::SystemOne,
+            systemone_with(&["http://169.254.169.254/latest/meta-data"]),
+        ),
+    ] {
+        remote_refusal(
+            refusal(allowed.resolve_decisions(org, form, &raw).await),
+            "may not be fetched",
+            "organization scope",
+        );
+    }
+    let resolved = allowed
+        .resolve_decisions(
+            FetchScope::Platform,
+            DecisionsForm::SystemOne,
+            &systemone_with(&[&local]),
+        )
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&resolved).unwrap();
+    assert_eq!(
+        body["images"],
+        json!([image_url(8)]),
+        "the platform scope uses its allowlist"
+    );
 }
