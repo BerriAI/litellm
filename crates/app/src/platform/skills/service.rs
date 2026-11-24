@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
-use litellm_domain::authz::{Role, RoleScope, Subject};
+use litellm_domain::authz::{Role, RoleScope};
 use litellm_domain::billing::UsageOrigin;
 use litellm_domain::ids::{EventId, OrgId, SkillId};
 use litellm_domain::platform::limits::{
@@ -29,6 +29,7 @@ use crate::admin::tenancy::audit_entry;
 use crate::admission::AdmissionFailure;
 use crate::auth::Principal;
 use crate::config::SnapshotHandle;
+use crate::platform::{holds_role, principal_id};
 use crate::router::smart::Embedder;
 use crate::subcall::{SubCallError, SubCallParent};
 
@@ -115,25 +116,6 @@ pub struct SkillService<R, B, I, E, M, G> {
     ids: G,
     snapshot: SnapshotHandle,
     embed_timeout: Duration,
-}
-
-pub(crate) fn principal_id(principal: &Principal) -> Option<String> {
-    principal
-        .user
-        .map(|user| format!("user:{user}"))
-        .or_else(|| {
-            principal
-                .service_account
-                .map(|account| format!("service_account:{account}"))
-        })
-        .or_else(|| principal.key.map(|key| format!("key:{key}")))
-}
-
-fn holds_role(subject: &Subject, role: Role, scope: RoleScope) -> bool {
-    subject
-        .grants
-        .iter()
-        .any(|grant| grant.role == role && grant.scope == scope)
 }
 
 fn can_see(caller: &Principal, skill: &Skill) -> bool {

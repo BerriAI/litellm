@@ -37,3 +37,9 @@ pub const MAX_BOUND_POLICIES: usize = 1_000;
 
 /// Entries of the `policies` a request body may name; the design gives no number.
 pub const MAX_REQUEST_POLICIES: usize = 32;
+
+/// Longest memory key in characters, largest memory value and largest memory metadata (as
+/// serialized JSON) in bytes (§8.23.5); the design gives no numbers.
+pub const MAX_MEMORY_KEY_CHARS: usize = 1_024;
+pub const MAX_MEMORY_VALUE_BYTES: usize = 1024 * 1024;
+pub const MAX_MEMORY_METADATA_BYTES: usize = 64 * 1024;

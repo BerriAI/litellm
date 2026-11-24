@@ -19,6 +19,7 @@ pub mod ops;
 mod session_summary;
 pub mod jobs;
 pub mod media;
+pub mod memory;
 pub mod onboarding;
 pub mod passthrough;
 pub mod realtime;
