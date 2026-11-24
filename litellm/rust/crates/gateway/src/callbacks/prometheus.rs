@@ -190,7 +190,11 @@ impl Metrics {
     /// logs of it, and of the deployment and its group what the request's params hold. A failed
     /// call also counts against its deployment, as `set_llm_deployment_failure_metrics` counts it.
     fn attempt_ended(&self, input: &HookInput, configured: &Configured) -> HookOutput {
-        let Some(payload) = input.fields.raw(Field::StandardLoggingPayload)?.cloned() else {
+        let Some(payload) = input
+            .fields
+            .raw(Field::StandardLoggingPayload)?
+            .map(std::borrow::Cow::into_owned)
+        else {
             return Ok(None);
         };
         let mut fields = input.fields.clone();
@@ -356,7 +360,7 @@ impl Metrics {
         let requested = input
             .fields
             .raw(Field::Model)?
-            .cloned()
+            .map(std::borrow::Cow::into_owned)
             .unwrap_or_else(|| Value::from(""));
         let values = json!({
             "end_user": metadata["user_api_key_end_user_id"],

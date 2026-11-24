@@ -3,6 +3,8 @@
 //! a callback reads them from the one record the logging payload is built from. Each reads the
 //! payload's wire JSON as the Python derivation reads the payload dict.
 
+use std::borrow::Cow;
+
 use litellm_callbacks::{Field, FieldValues};
 use litellm_python_compat::truthy::json_truthy;
 use serde_json::{Map, Value, json};
@@ -274,7 +276,11 @@ fn rate_limit_state(payload: &Value) -> Value {
 /// of them, and the logged usage and overhead, which join it. `custom_prometheus_metadata_labels`
 /// is a setting admit leaves to Python, so no metadata label is read.
 pub fn derive(payload: &Value, fields: &mut FieldValues) {
-    let recorded = fields.raw(Field::LoggedKeyIdentity).ok().flatten().cloned();
+    let recorded = fields
+        .raw(Field::LoggedKeyIdentity)
+        .ok()
+        .flatten()
+        .map(Cow::into_owned);
     fields.insert(
         Field::LoggedKeyIdentity,
         logged_key_identity(payload, recorded.as_ref()),
@@ -296,16 +302,18 @@ pub fn derive(payload: &Value, fields: &mut FieldValues) {
         .raw(Field::Usage)
         .ok()
         .flatten()
-        .and_then(Value::as_object)
-        .cloned()
+        .and_then(|usage| usage.as_object().cloned())
         .unwrap_or_default();
     usage.insert("logged".to_owned(), logged_usage(payload));
     fields.insert(Field::Usage, Value::Object(usage));
     let overhead = get(get(payload, "hidden_params"), "litellm_overhead_time_ms");
     if !overhead.is_null()
-        && let Some(Value::Object(timing)) = fields.raw(Field::AttemptTiming).ok().flatten()
+        && let Some(Value::Object(mut timing)) = fields
+            .raw(Field::AttemptTiming)
+            .ok()
+            .flatten()
+            .map(Cow::into_owned)
     {
-        let mut timing = timing.clone();
         timing.insert("overhead_ms".to_owned(), overhead.clone());
         fields.insert(Field::AttemptTiming, Value::Object(timing));
     }
@@ -371,7 +379,10 @@ mod tests {
     }
 
     fn raw(fields: &FieldValues, field: Field) -> Value {
-        fields.raw(field).unwrap().cloned().unwrap_or(Value::Null)
+        fields
+            .raw(field)
+            .unwrap()
+            .map_or(Value::Null, Cow::into_owned)
     }
 
     #[rstest]
