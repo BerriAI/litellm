@@ -39,7 +39,6 @@ from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user
 from litellm.proxy.management_endpoints.key_management_endpoints import (
     bulk_update_keys,
     generate_key_fn,
-    generate_service_account_key_fn,
     regenerate_key_fn,
     update_key_fn,
 )
@@ -284,10 +283,6 @@ def _team_update(team_id: str) -> dict[str, object]:
 
 
 _UNWRITTEN: Final[dict[str, Callable[[], Awaitable[object]]]] = {
-    "key-generate": lambda: generate_key_fn(GenerateKeyRequest.model_validate({"object_permission": _GRANT}), _ADMIN),
-    "key-service-account": lambda: generate_service_account_key_fn(
-        GenerateKeyRequest.model_validate({"team_id": "existing-team", "object_permission": _GRANT}), _ADMIN
-    ),
     "key-update": lambda: update_key_fn(
         _request("/key/update"), UpdateKeyRequest.model_validate({"key": "sk-any", "object_permission": _GRANT}), _ADMIN
     ),
