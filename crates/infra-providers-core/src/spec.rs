@@ -420,6 +420,12 @@ pub struct ImageSpec {
     pub max_total_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub media_types: BTreeSet<String>,
+    /// The deployment parameter that must be `"true"` for the service to take images at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_param: Option<String>,
+    /// Whether the images are sent as assets, which the service then takes by reference.
+    #[serde(default)]
+    pub assets: bool,
 }
 
 /// How a status literal of an upstream job ends it; a literal the map does not name keeps the job

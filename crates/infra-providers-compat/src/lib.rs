@@ -91,6 +91,7 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("laya", include_str!("../specs/laya.toml")),
     ("bespoke", include_str!("../specs/bespoke.toml")),
     ("cloudflare", include_str!("../specs/cloudflare.toml")),
+    ("typesafe", include_str!("../specs/typesafe.toml")),
     ("sarvam", include_str!("../specs/sarvam.toml")),
     (
         "openai",

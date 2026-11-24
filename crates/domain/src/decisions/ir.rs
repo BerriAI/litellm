@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
+use sha2::Digest;
+
 use super::{DecisionsError, invalid};
 use crate::usage::{Usage, UsageSource};
 
@@ -619,5 +621,80 @@ pub fn usage_of(reported: Option<&IrUsage>) -> Usage {
         output_reasoning: reasoning,
         usage_source: UsageSource::Upstream,
         ..Usage::default()
+    }
+}
+
+const ASSET_FORMATS: [(&str, &str); 3] = [
+    ("image/png", "png"),
+    ("image/jpeg", "jpg"),
+    ("image/jpg", "jpg"),
+];
+
+fn image_reference(url: &str) -> String {
+    let digest = hex::encode(sha2::Sha256::digest(url.as_bytes()));
+    format!("image-{}", &digest[..32])
+}
+
+fn image_asset(url: &str) -> Option<Asset> {
+    let media = image_media_type(&Media::Url(url.to_owned()))?;
+    let format = ASSET_FORMATS
+        .iter()
+        .find_map(|(kind, format)| (*kind == media).then_some(*format))?;
+    let data = url.split_once(',')?.1;
+    Some(Asset {
+        typed: true,
+        format: format.to_owned(),
+        data_base64: data.replace('-', "+").replace('_', "/"),
+    })
+}
+
+fn message_texts(message: &Message) -> Vec<String> {
+    match &message.content {
+        MessageContent::Text(text) => vec![text.clone()],
+        MessageContent::Parts(parts) => parts
+            .iter()
+            .map(|part| match part {
+                Part::Text(text) => text.clone(),
+                Part::Image { url, .. } => match image_asset(url) {
+                    Some(_) => image_reference(url),
+                    None => url.clone(),
+                },
+            })
+            .collect(),
+    }
+}
+
+/// A messages input as a state with its png and jpeg images moved into assets: the state names
+/// each image by a reference (a hash of its URL) where the message held the image. Any other
+/// image stays in the text as its URL. A state input is left as it is.
+pub fn images_as_assets(request: IrRequest) -> IrRequest {
+    let Input::Messages(messages) = &request.input else {
+        return request;
+    };
+    let state = messages
+        .iter()
+        .flat_map(message_texts)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let moved = messages
+        .iter()
+        .filter_map(|message| match &message.content {
+            MessageContent::Parts(parts) => Some(parts),
+            MessageContent::Text(_) => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            Part::Image { url, .. } => Some((image_reference(url), image_asset(url)?)),
+            Part::Text(_) => None,
+        });
+    let mut assets = request.assets.clone();
+    assets.extend(moved);
+    IrRequest {
+        input: Input::State {
+            state: Value::String(state),
+            images: Vec::new(),
+        },
+        assets,
+        ..request
     }
 }
