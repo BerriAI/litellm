@@ -32,6 +32,7 @@ from ..common_utils import (
     get_all_bedrock_regions,
     strip_bedrock_runtime_route_suffix,
 )
+from .converse_transformation import converse_tool_name_mapping
 from .invoke_handler import AWSEventStreamDecoder, make_call
 
 if TYPE_CHECKING:
@@ -53,6 +54,7 @@ def make_sync_call(
     stream_chunk_size: int | None = None,
     timeout: float | httpx.Timeout | None = None,
     optional_params: Mapping[str, object] | None = None,
+    tool_name_mapping: Mapping[str, str] | None = None,
 ) -> tuple[base_model_iterator.MockResponseIterator | Iterator[object], httpx.Headers]:
     if client is None:
         client = get_httpx_client()  # Create a new client if none provided
@@ -82,6 +84,9 @@ def make_sync_call(
             response=response,
         )
 
+    resolved_tool_name_mapping: Final = (
+        tool_name_mapping if tool_name_mapping is not None else converse_tool_name_mapping(optional_params, messages)
+    )
     if fake_stream:
         model_response: Final[ModelResponse] = litellm.AmazonConverseConfig()._transform_response(
             model=model,
@@ -95,12 +100,17 @@ def make_sync_call(
             messages=messages,
             encoding=litellm.encoding,
             json_mode=json_mode,
+            tool_name_mapping=resolved_tool_name_mapping,
         )
         completion_stream: base_model_iterator.MockResponseIterator | Iterator[object] = (
             base_model_iterator.MockResponseIterator(model_response=model_response)
         )
     else:
-        decoder: Final = AWSEventStreamDecoder(model=model, json_mode=json_mode)
+        decoder: Final = AWSEventStreamDecoder(
+            model=model,
+            json_mode=json_mode,
+            tool_name_mapping=resolved_tool_name_mapping,
+        )
         completion_stream = decoder.iter_bytes(
             response.iter_bytes(chunk_size=stream_chunk_size), response_headers=response.headers
         )
@@ -172,6 +182,7 @@ class BedrockConverseLLM(BaseAWSLLM):
             },
         )
 
+        tool_name_mapping: Final = converse_tool_name_mapping(optional_params, messages)
         completion_stream, response_headers = await make_call(
             client=client,
             api_base=api_base,
@@ -185,6 +196,7 @@ class BedrockConverseLLM(BaseAWSLLM):
             stream_chunk_size=stream_chunk_size,
             timeout=timeout,
             optional_params=optional_params,
+            tool_name_mapping=tool_name_mapping,
         )
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
@@ -279,6 +291,7 @@ class BedrockConverseLLM(BaseAWSLLM):
         except httpx.TimeoutException:
             raise BedrockError(status_code=408, message="Timeout error occurred.")
 
+        tool_name_mapping: Final = converse_tool_name_mapping(optional_params, messages)
         transformed_response: Final = litellm.AmazonConverseConfig()._transform_response(
             model=model,
             response=response,
@@ -290,6 +303,7 @@ class BedrockConverseLLM(BaseAWSLLM):
             messages=messages,
             optional_params=optional_params,
             encoding=encoding,
+            tool_name_mapping=tool_name_mapping,
         )
         transformed_response.set_provider_response_headers(response.headers)
         return transformed_response
@@ -303,7 +317,7 @@ class BedrockConverseLLM(BaseAWSLLM):
         model_response: ModelResponse,
         encoding: object,
         logging_obj: LiteLLMLoggingObject,
-        optional_params: dict,
+        optional_params: dict[str, object],
         acompletion: bool,
         timeout: float | httpx.Timeout | None,
         litellm_params: dict[str, object],
@@ -315,7 +329,8 @@ class BedrockConverseLLM(BaseAWSLLM):
         ## SETUP ##
         stream: Final = optional_params.pop("stream", None) is True
         stream_chunk_size: Final = stored_control_options(litellm_params).stream_chunk_size if stream else None
-        unencoded_model_id: Final = optional_params.pop("model_id", None)
+        raw_model_id: Final = optional_params.pop("model_id", None)
+        unencoded_model_id: Final = raw_model_id if isinstance(raw_model_id, str) else None
         requested_fake_stream: Final = optional_params.pop("fake_stream", False) is True
         json_mode: Final = optional_params.get("json_mode") is True
         if unencoded_model_id is not None:
@@ -360,7 +375,8 @@ class BedrockConverseLLM(BaseAWSLLM):
         )
 
         auth_params: Final = pop_aws_auth_params(optional_params)
-        aws_bedrock_runtime_endpoint: Final = optional_params.pop("aws_bedrock_runtime_endpoint", None)
+        raw_runtime_endpoint: Final = optional_params.pop("aws_bedrock_runtime_endpoint", None)
+        aws_bedrock_runtime_endpoint: Final = raw_runtime_endpoint if isinstance(raw_runtime_endpoint, str) else None
         optional_params.pop("aws_region_name", None)
 
         litellm_params["aws_region_name"] = aws_region_name  # [DO NOT DELETE] important for async calls
@@ -485,6 +501,7 @@ class BedrockConverseLLM(BaseAWSLLM):
         else:
             client = client
 
+        tool_name_mapping: Final = converse_tool_name_mapping(optional_params, messages)
         if stream:
             completion_stream, response_headers = make_sync_call(
                 client=(client if client is not None and isinstance(client, HTTPHandler) else None),
@@ -499,6 +516,7 @@ class BedrockConverseLLM(BaseAWSLLM):
                 stream_chunk_size=stream_chunk_size,
                 timeout=timeout,
                 optional_params=optional_params,
+                tool_name_mapping=tool_name_mapping,
             )
             streaming_response: Final = CustomStreamWrapper(
                 completion_stream=completion_stream,
@@ -542,6 +560,7 @@ class BedrockConverseLLM(BaseAWSLLM):
             messages=messages,
             optional_params=optional_params,
             encoding=encoding,
+            tool_name_mapping=tool_name_mapping,
         )
         sync_transformed_response.set_provider_response_headers(response.headers)
         return sync_transformed_response
