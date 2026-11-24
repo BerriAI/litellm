@@ -27,25 +27,31 @@ if TYPE_CHECKING:
 CUSTOM_KEY_WRITER_GRANTS: Final = (
     "mcp_auth_profiles cannot be set on a key this deployment writes with its own key writer."
 )
-GRANTS_WITH_BUDGET_OR_PROJECT: Final = (
-    "mcp_auth_profiles cannot be set in the same update as soft_budget or project_id yet."
-)
 
 
 @dataclass(frozen=True, slots=True)
 class GrantedKeyWriter:
-    """Writes a new key and its grants in one transaction, so a refused grant leaves no key row."""
+    """Writes a new key, its grants, and any soft budget in one transaction, so a refusal leaves no orphan rows."""
 
     prisma_client: "PrismaClient"
     intent: PermissionGrantWrite
     object_permission_id: str
+    budget_data: Mapping[str, object] | None = None
 
     async def __call__(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_VerificationToken":
         async with grant_transaction(self.prisma_client) as tx:
             await write_grants_or_refuse(tx, self.intent, NewOwner(self.object_permission_id))
+            budget_id: Final = (
+                (await tx.litellm_budgettable.create(data=dict(self.budget_data))).budget_id
+                if self.budget_data is not None
+                else None
+            )
+            key_data: Final[Mapping[str, object]] = (
+                {**data, "budget_id": budget_id} if budget_id is not None else dict(data)
+            )
             return await tx.litellm_verificationtoken.upsert(
-                where={"token": str(data["token"])},
-                data={"create": dict(data), "update": {}},
+                where={"token": str(key_data["token"])},
+                data={"create": key_data, "update": {}},
                 include={"litellm_budget_table": True},
             )
 
@@ -57,7 +63,10 @@ async def granted_key_writer(
     *,
     team_id: str | None,
     org_id: str | None,
+    user_id: str | None = None,
+    agent_id: str | None = None,
     access_group_ids: Sequence[str] | None,
+    budget_data: Mapping[str, object] | None = None,
 ) -> GrantedKeyWriter:
     fields: Final = await validated_permission_fields(sent_permission, prisma_client, can_grant_apps=False)
     intent: Final = await grant_write_intent(
@@ -66,9 +75,11 @@ async def granted_key_writer(
         await effective_permission(prisma_client, None, fields),
         team_id=team_id,
         org_id=org_id,
+        user_id=user_id,
+        agent_id=agent_id,
         access_group_ids=access_group_ids or (),
     )
-    return GrantedKeyWriter(prisma_client, intent, str(uuid4()))
+    return GrantedKeyWriter(prisma_client, intent, str(uuid4()), budget_data=budget_data)
 
 
 _OBJECT_MAPPING: Final = TypeAdapter(dict[str, object])
@@ -91,6 +102,8 @@ async def key_update_grant_intent(
     permission_record: Mapping[str, object] | None,
     team_id: str | None,
     org_id: str | None,
+    user_id: str | None = None,
+    agent_id: str | None = None,
     access_group_ids: Sequence[str] | None,
     keep_stored: bool = False,
 ) -> PermissionGrantWrite:
@@ -105,6 +118,8 @@ async def key_update_grant_intent(
         await effective_permission(prisma_client, existing_object_permission_id, _as_mapping(requested_permission)),
         team_id=team_id,
         org_id=org_id,
+        user_id=user_id,
+        agent_id=agent_id,
         access_group_ids=access_group_ids or (),
     )
     return replace(intent, keep_stored=keep_stored)

@@ -24,6 +24,8 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.management_endpoints.key_management_endpoints import (
+    _get_and_validate_existing_key,
+    _update_key_row_assigning_project,
     bulk_update_keys,
     generate_key_fn,
     generate_service_account_key_fn,
@@ -31,10 +33,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     update_key_fn,
 )
 from litellm.proxy.management_helpers import mcp_auth_profile_grant_writes
-from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import (
-    CUSTOM_KEY_WRITER_GRANTS,
-    GRANTS_WITH_BUDGET_OR_PROJECT,
-)
+from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import CUSTOM_KEY_WRITER_GRANTS
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.mcp_auth_profile_grant_repository import GrantOwner, NewOwner, PermissionGrantWrite
@@ -148,7 +147,7 @@ async def test_a_key_is_created_with_its_canonical_grants_in_one_write(proxy: st
         ),
         (
             {"mcp_servers": ["ghost"], "mcp_auth_profiles": {"ghost": "Reader"}},
-            "mcp_auth_profiles names an MCP server that does not exist: 'ghost'.",
+            "mcp_auth_profiles names an MCP server this key, team or agent cannot reach: 'ghost'.",
         ),
     ],
 )
@@ -161,6 +160,34 @@ async def test_a_refused_grant_creates_neither_the_key_nor_its_permission(
     assert refused.value.code == "400"
     assert message in refused.value.message
     assert _counts(proxy) == (0, 0)
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_refused_grant_with_soft_budget_leaves_no_budget_row(proxy: str) -> None:
+    with pytest.raises(ProxyException) as refused:
+        await generate_key_fn(
+            _request({"mcp_servers": ["tickets"], "mcp_auth_profiles": {"tickets": "Admin"}}, soft_budget=10.0),
+            _ADMIN,
+            None,
+        )
+
+    assert refused.value.code == "400"
+    assert _counts(proxy) == (0, 0)
+    assert _count(proxy, "LiteLLM_BudgetTable") == 0
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_granted_key_with_soft_budget_creates_budget_permission_and_key_together(proxy: str) -> None:
+    created: Final = await generate_key_fn(
+        _request({"mcp_servers": ["tickets"], "mcp_auth_profiles": {"tickets": "READER"}}, soft_budget=10.0),
+        _ADMIN,
+        None,
+    )
+
+    assert _counts(proxy) == (1, 1)
+    assert _count(proxy, "LiteLLM_BudgetTable") == 1
+    assert _stored(proxy, created.token_id) == ({"tickets": "Reader"}, ["tickets"])
+    assert created.budget_id is not None
 
 
 @pytest.mark.asyncio(loop_scope=_LOOP)
@@ -207,6 +234,7 @@ async def test_a_key_without_grants_stores_none_and_is_written_as_before(
 
 @pytest.mark.asyncio(loop_scope=_LOOP)
 async def test_a_grants_only_permission_creates_a_row_that_holds_just_the_grants(proxy: str) -> None:
+    _team_reaches(proxy, "tickets")
     created: Final = await generate_key_fn(
         _request({"mcp_auth_profiles": {"tickets": "writer"}}, team_id="team-a"), _ADMIN, None
     )
@@ -511,6 +539,46 @@ async def test_a_regenerated_key_keeps_its_grants_and_refuses_new_ones(
     assert _stored(proxy, regenerated.token_id) == ({"tickets": "Reader"}, ["tickets"])
 
 
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_project_assignment_locks_the_key_before_it_writes_the_permission(proxy: str) -> None:
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"})
+    with psycopg.connect(proxy, autocommit=True) as db:
+        db.execute(
+            'INSERT INTO "LiteLLM_ProjectTable" (project_id, created_by, updated_by) VALUES (%s, %s, %s)',
+            ("project-a", "admin", "admin"),
+        )
+        permission_id = db.execute(
+            'SELECT object_permission_id FROM "LiteLLM_VerificationToken" WHERE token = %s', (token,)
+        ).fetchone()
+    assert permission_id is not None
+    existing: Final = await _get_and_validate_existing_key(
+        token=token, prisma_client=proxy_server.prisma_client, key_alias=None
+    )
+
+    with psycopg.connect(proxy) as key_holder:
+        key_holder.execute('SELECT 1 FROM "LiteLLM_VerificationToken" WHERE token = %s FOR UPDATE', (token,))
+        assignment = asyncio.create_task(
+            _update_key_row_assigning_project(
+                proxy_server.prisma_client,
+                token,
+                {"project_id": "project-a", "object_permission": {"mcp_servers": ["tickets", "wiki"]}},
+                existing,
+            )
+        )
+        await asyncio.to_thread(eventually, lambda: _lock_waiters(proxy), lambda waiting: waiting == 1)
+        with psycopg.connect(proxy) as probe:
+            probe.execute("SET lock_timeout = '1s'")
+            probe.execute(
+                'SELECT 1 FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = %s FOR UPDATE NOWAIT',
+                (permission_id[0],),
+            )
+            probe.rollback()
+        key_holder.rollback()
+    await assignment
+
+    assert _stored(proxy, token) == ({"tickets": "Reader"}, ["tickets", "wiki"])
+
+
 def _team_key(url: str, token_hash: str, team_servers: list[str], key_servers: list[str]) -> None:
     """A key in a fresh team, written straight to the database so no route narrows the key's own servers."""
     with psycopg.connect(url, autocommit=True) as db:
@@ -574,22 +642,125 @@ async def test_an_update_evicts_the_cached_permission_its_grant_write_linked(pro
     assert await proxy_server.user_api_key_cache.async_get_cache(cache_key) is None
 
 
+def _budget_id(url: str, token_hash: str) -> str:
+    with psycopg.connect(url) as db:
+        row = db.execute('SELECT budget_id FROM "LiteLLM_VerificationToken" WHERE token = %s', (token_hash,)).fetchone()
+    assert row is not None and isinstance(row[0], str)
+    return row[0]
+
+
 @pytest.mark.asyncio(loop_scope=_LOOP)
-@pytest.mark.parametrize("fields", [{"soft_budget": 2.0}, {"project_id": "project-a"}])
-async def test_grants_sent_with_a_soft_budget_or_a_project_are_refused_and_change_nothing(
-    proxy: str, fields: dict[str, object]
-) -> None:
-    token: Final = await _granted_key(proxy, {"tickets": "Reader"}, key_alias="before")
+async def test_a_soft_budget_update_with_grants_takes_the_budget_lock_before_the_key_lock(proxy: str) -> None:
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"})
+    await _update(token, soft_budget=1)
+    budget_id: Final = _budget_id(proxy, token)
 
-    with pytest.raises(ProxyException) as refused:
-        await _update(
-            token, key_alias="after", object_permission={"mcp_auth_profiles": {"tickets": "Writer"}}, **fields
+    with psycopg.connect(proxy) as budget_holder:
+        budget_holder.execute('SELECT 1 FROM "LiteLLM_BudgetTable" WHERE budget_id = %s FOR UPDATE', (budget_id,))
+        update = asyncio.create_task(
+            _update(token, soft_budget=2, object_permission={"mcp_auth_profiles": {"tickets": "Writer"}})
         )
+        await asyncio.to_thread(eventually, lambda: _lock_waiters(proxy), lambda waiting: waiting == 1)
+        with psycopg.connect(proxy) as probe:
+            probe.execute('SELECT 1 FROM "LiteLLM_VerificationToken" WHERE token = %s FOR UPDATE NOWAIT', (token,))
+            probe.rollback()
+        budget_holder.rollback()
+    await update
 
-    assert refused.value.code == "400"
-    assert GRANTS_WITH_BUDGET_OR_PROJECT in refused.value.message
-    assert _stored(proxy, token) == ({"tickets": "Reader"}, ["tickets"])
-    assert _alias(proxy, token) == "before"
+    assert _stored(proxy, token) == ({"tickets": "Writer"}, ["tickets"])
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_concurrent_soft_budget_updates_with_and_without_grants_both_commit(proxy: str) -> None:
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"})
+    await _update(token, soft_budget=1)
+
+    results: Final = await asyncio.gather(
+        *(
+            _update(token, soft_budget=float(round_), object_permission={"mcp_auth_profiles": {"tickets": "Writer"}})
+            if round_ % 2
+            else _update(token, soft_budget=float(round_), key_alias=f"round-{round_}")
+            for round_ in range(6)
+        ),
+        return_exceptions=True,
+    )
+
+    assert [result for result in results if isinstance(result, BaseException)] == []
+    assert _stored(proxy, token) == ({"tickets": "Writer"}, ["tickets"])
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_project_assignment_writes_grants_in_the_same_transaction(proxy: str) -> None:
+    with psycopg.connect(proxy, autocommit=True) as db:
+        db.execute(
+            'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers) VALUES (%s, %s)',
+            ("project-team-permission", ["tickets"]),
+        )
+        db.execute(
+            'INSERT INTO "LiteLLM_TeamTable" (team_id, object_permission_id) VALUES (%s, %s)',
+            ("project-team", "project-team-permission"),
+        )
+        db.execute(
+            'INSERT INTO "LiteLLM_ProjectTable" (project_id, team_id, created_by, updated_by) VALUES (%s, %s, %s, %s) '
+            "ON CONFLICT (project_id) DO UPDATE SET team_id = EXCLUDED.team_id",
+            ("project-b", "project-team", "admin", "admin"),
+        )
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"}, team_id="project-team")
+
+    response: Final = await _update(
+        token, project_id="project-b", object_permission={"mcp_auth_profiles": {"tickets": "Writer"}}
+    )
+
+    assert _stored(proxy, token) == ({"tickets": "Writer"}, ["tickets"])
+    assert isinstance(response, dict)
+    assert response["project_id"] == "project-b"
+    assert response["object_permission"]["mcp_auth_profiles"] == {"tickets": "Writer"}
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_grant_only_update_preserves_a_concurrent_permission_edit(proxy: str) -> None:
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"})
+    with psycopg.connect(proxy) as db:
+        row: Final = db.execute(
+            'SELECT object_permission_id FROM "LiteLLM_VerificationToken" WHERE token = %s', (token,)
+        ).fetchone()
+    assert row is not None and isinstance(row[0], str)
+    permission_id: Final = row[0]
+
+    with psycopg.connect(proxy, autocommit=False) as holder:
+        holder.execute(
+            'SELECT 1 FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = %s FOR UPDATE',
+            (permission_id,),
+        )
+        pending: Final = asyncio.create_task(
+            _update(token, object_permission={"mcp_auth_profiles": {"tickets": "Writer"}})
+        )
+        with psycopg.connect(proxy, autocommit=True) as probe:
+            deadline: Final = asyncio.get_running_loop().time() + 10.0
+            while asyncio.get_running_loop().time() < deadline:
+                waiting = probe.execute(
+                    "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                    "AND query LIKE '%LiteLLM_ObjectPermissionTable%' AND query LIKE '%FOR UPDATE%'"
+                ).fetchone()
+                if waiting is not None:
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                pytest.fail("grant-only update did not block on the object permission row lock")
+        holder.execute(
+            'UPDATE "LiteLLM_ObjectPermissionTable" SET vector_stores = %s WHERE object_permission_id = %s',
+            (["docs"], permission_id),
+        )
+        holder.commit()
+        await pending
+
+    with psycopg.connect(proxy) as db:
+        saved: Final = db.execute(
+            'SELECT mcp_auth_profiles, vector_stores FROM "LiteLLM_ObjectPermissionTable" '
+            "WHERE object_permission_id = %s",
+            (permission_id,),
+        ).fetchone()
+    assert saved == ({"tickets": "Writer"}, ["docs"])
 
 
 @pytest.mark.asyncio(loop_scope=_LOOP)
@@ -599,7 +770,7 @@ async def test_narrowing_a_key_permission_without_sending_grants_refuses_an_unre
     token: Final = await _granted_key(proxy, {"tickets": "Reader"})
 
     with pytest.raises(ProxyException) as refused:
-        await _update(token, object_permission={"mcp_servers": []})
+        await _update(token, object_permission={"mcp_servers": ["wiki"]})
 
     assert refused.value.code == "400"
     assert "cannot reach: 'tickets'" in refused.value.message
