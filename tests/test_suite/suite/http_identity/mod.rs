@@ -9,6 +9,7 @@ mod admin_invitations;
 pub(crate) mod admin_license;
 mod admin_policies;
 mod admin_prompts;
+mod admin_sandbox;
 mod admin_scim;
 mod auth_v1;
 mod extract;

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO sandbox_profiles\n                 (id, owner_org, parent_profile_id, name, backend, image, cpu, memory_mib, disk_mib,\n                  pids, max_session_seconds, max_turn_seconds, egress_policy, allowed_harnesses,\n                  price_per_second, price_per_session)\n               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Numeric",
+        "Int8",
+        "Int8",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Jsonb",
+        "TextArray",
+        "Numeric",
+        "Numeric"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "afa16b9162e68ace3c5233d0acf0e556178926368958781d651142db3fc67b77"
+}

@@ -15,6 +15,7 @@ litellm-domain.workspace = true
 litellm-protocol.workspace = true
 litellm-util.workspace = true
 jiff.workspace = true
+rust_decimal.workspace = true
 ulid.workspace = true
 axum.workspace = true
 tower.workspace = true

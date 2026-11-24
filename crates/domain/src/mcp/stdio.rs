@@ -326,7 +326,7 @@ fn check_runtime(runtime: &Runtime) -> Result<(), SpecInvalid> {
     Ok(())
 }
 
-fn egress_allowed(target: &EgressTarget) -> bool {
+pub(crate) fn egress_allowed(target: &EgressTarget) -> bool {
     if target.port == 0 {
         return false;
     }

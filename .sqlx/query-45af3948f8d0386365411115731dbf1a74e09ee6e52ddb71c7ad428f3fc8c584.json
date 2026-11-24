@@ -1,0 +1,130 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_org, parent_profile_id, name, backend, image, cpu, memory_mib, disk_mib,\n                  pids, max_session_seconds, max_turn_seconds, egress_policy, allowed_harnesses,\n                  price_per_second, price_per_session,\n                  (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                  (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\",\n                  version\n             FROM sandbox_profiles WHERE id = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "parent_profile_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "backend",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "image",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "cpu",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 7,
+        "name": "memory_mib",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "disk_mib",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 9,
+        "name": "pids",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 10,
+        "name": "max_session_seconds",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 11,
+        "name": "max_turn_seconds",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 12,
+        "name": "egress_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 13,
+        "name": "allowed_harnesses",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 14,
+        "name": "price_per_second",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 15,
+        "name": "price_per_session",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 16,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 17,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 18,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "45af3948f8d0386365411115731dbf1a74e09ee6e52ddb71c7ad428f3fc8c584"
+}

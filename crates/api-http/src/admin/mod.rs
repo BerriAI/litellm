@@ -21,6 +21,7 @@ pub mod me;
 pub mod policies;
 pub mod policy_templates;
 pub mod prompts;
+pub mod sandbox;
 
 use std::str::FromStr;
 use std::sync::Arc;

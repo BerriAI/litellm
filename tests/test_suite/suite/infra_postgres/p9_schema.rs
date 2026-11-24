@@ -751,7 +751,10 @@ async fn harness_session_status_accepts_lost_and_rejects_unknown() {
     let pool = db.pool().await.unwrap();
     let ids = tenant(&pool).await;
     let profile = sandbox_profile(&pool, None).await.unwrap();
-    for status in ["creating", "ready", "running", "closed", "failed", "lost"] {
+    for status in litellm_domain::sandbox::session::HarnessSessionState::ALL
+        .iter()
+        .map(|state| state.name())
+    {
         sqlx::query!(
             "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at)
              VALUES ($1, $2, $3, 'principal', 'claude_code', $4, $5, now() + interval '1 hour')",

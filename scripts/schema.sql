@@ -298,7 +298,7 @@ CREATE TABLE harness_sessions (
   id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), team_id uuid NOT NULL, owner_principal text NOT NULL,
   parent_key_id uuid REFERENCES api_keys (id), session_key_id uuid REFERENCES api_keys (id), harness text NOT NULL CHECK (harness <> ''),
   profile_id uuid NOT NULL REFERENCES sandbox_profiles (id), model_group_id uuid REFERENCES model_groups (id),
-  status text NOT NULL CHECK (status IN ('creating','ready','running','closed','failed','lost')),
+  status text NOT NULL CHECK (status IN ('creating','ready','running','idle','terminated','lost','expired')),
   native_session_id text, runner_id text, workspace_ref text,
   created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, last_turn_at timestamptz,
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id)
@@ -575,13 +575,14 @@ CREATE TABLE grants (
   mcp_server_id uuid REFERENCES mcp_servers (id), mcp_toolset_id uuid REFERENCES mcp_toolsets (id), access_group_id uuid REFERENCES access_groups (id),
   search_tool_id uuid REFERENCES search_tools (id), claude_code_plugin_id uuid REFERENCES claude_code_plugins (id),
   prompt_id uuid REFERENCES prompts (id), skill_id uuid REFERENCES skills (id), agent_id uuid REFERENCES agents (id),
+  sandbox_profile_id uuid REFERENCES sandbox_profiles (id),
   org_id uuid REFERENCES organizations (id), team_id uuid REFERENCES teams (id), project_id uuid REFERENCES projects (id),
   created_by_user_id uuid NOT NULL REFERENCES users (id), created_at timestamptz NOT NULL DEFAULT now(),
   CHECK (num_nonnulls(model_group_id, mcp_server_id, mcp_toolset_id, access_group_id, search_tool_id, claude_code_plugin_id, prompt_id, skill_id,
-    agent_id) = 1),
+    agent_id, sandbox_profile_id) = 1),
   CHECK (num_nonnulls(org_id, team_id, project_id) = 1),
   UNIQUE NULLS NOT DISTINCT (model_group_id, mcp_server_id, mcp_toolset_id, access_group_id, search_tool_id, claude_code_plugin_id, prompt_id, skill_id,
-    agent_id, org_id, team_id, project_id)
+    agent_id, sandbox_profile_id, org_id, team_id, project_id)
 );
 CREATE TABLE audit_log (
   id uuid PRIMARY KEY, at timestamptz NOT NULL DEFAULT clock_timestamp(), actor_kind text NOT NULL CHECK (actor_kind IN ('user','key','master_key','system')),

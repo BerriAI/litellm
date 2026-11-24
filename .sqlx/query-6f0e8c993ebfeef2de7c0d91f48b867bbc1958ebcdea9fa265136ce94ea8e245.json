@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM harness_sessions\n                           WHERE profile_id = $1\n                             AND status IN ('creating', 'ready', 'running', 'idle')) AS \"used!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "used!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6f0e8c993ebfeef2de7c0d91f48b867bbc1958ebcdea9fa265136ce94ea8e245"
+}
