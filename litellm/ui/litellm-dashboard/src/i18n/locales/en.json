@@ -14918,6 +14918,15 @@
     "loading": "Loading..."
   },
   "mcpServerManagement": {
+    "authProfilePicker": {
+      "title": "Auth profile per server",
+      "description": "Pick the credential this caller uses on each server. A profile never grants access to a server.",
+      "defaultProfile": "Default profile",
+      "teamOrDefaultProfile": "None (team or default)",
+      "unavailable": "{{id}} (no longer available)",
+      "unresolved": "This server's saved profile no longer exists. Choose another one before saving.",
+      "unreadable": "The saved auth profile choices could not be read. Saving leaves them as they are."
+    },
     "toolPermissions": {
       "inherited": {
         "accessGroup": "Via access group: {{name}}",
