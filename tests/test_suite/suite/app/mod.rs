@@ -26,6 +26,7 @@ mod mcp;
 mod models;
 mod p4_ports;
 mod retention;
+mod sandbox;
 mod subcall;
 mod p8_ports;
 pub(crate) mod passthrough;

@@ -31,6 +31,7 @@ pub mod providers;
 pub mod resources;
 pub mod responses;
 pub mod router;
+pub mod sandbox;
 pub mod secrets;
 pub mod session_summary;
 pub mod session;

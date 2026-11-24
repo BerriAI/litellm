@@ -6,7 +6,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_domain::ids::{
-    AgentId, EventId, GrantId, MemoryId, OrgId, ProjectId, TeamId, UserId, WorkflowRunId,
+    AgentId, EventId, GrantId, MemoryId, OrgId, ProjectId, SandboxProfileId, SandboxToolId, TeamId,
+    UserId, WorkflowRunId,
 };
 use litellm_domain::platform::agent::record::{Agent, AgentSpec};
 use litellm_domain::platform::workflow::RunStatus;
@@ -1215,4 +1216,206 @@ pub trait WorkflowRepo: Send + Sync {
         run: WorkflowRunId,
         limit: u64,
     ) -> impl Future<Output = Result<Vec<StoredWorkflowMessage>, WorkflowRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SandboxRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("a sandbox resource of this owner already uses the name")]
+    DuplicateName,
+    #[error("the resource changed since it was read")]
+    VersionConflict,
+    #[error("a referenced row does not exist")]
+    DanglingReference,
+    #[error("the profile is derived from, or used by, another resource")]
+    InUse,
+    #[error("a derived profile would no longer tighten its parent: {0}")]
+    NotTightening(litellm_domain::sandbox::profile::DeriveError),
+    #[error("a tool runs on the backend of its profile")]
+    BackendMismatch,
+    #[error("a stored price override is not readable")]
+    PriceOverride,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSandboxProfile {
+    pub id: SandboxProfileId,
+    pub owner_org: Option<OrgId>,
+    pub parent: Option<SandboxProfileId>,
+    pub name: String,
+    pub profile: litellm_domain::sandbox::profile::SandboxProfile,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSandboxProfile {
+    pub id: SandboxProfileId,
+    pub owner_org: Option<OrgId>,
+    pub parent: Option<SandboxProfileId>,
+    pub name: String,
+    pub profile: litellm_domain::sandbox::profile::SandboxProfile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxProfileGrant {
+    pub id: GrantId,
+    pub grantee: Grantee,
+    pub org: OrgId,
+}
+
+/// The price a session is admitted with: the revision of the price overrides in force at
+/// admission and the profile's price in it. Later price changes publish later revisions and leave
+/// this one readable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmittedSandboxPrice {
+    pub revision: u64,
+    pub price: litellm_domain::sandbox::profile::SandboxPrice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSandboxTool {
+    pub id: SandboxToolId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub backend: litellm_domain::sandbox::profile::Backend,
+    pub profile: SandboxProfileId,
+    pub config: serde_json::Map<String, serde_json::Value>,
+    pub enabled: bool,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSandboxTool {
+    pub id: SandboxToolId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub backend: litellm_domain::sandbox::profile::Backend,
+    pub profile: SandboxProfileId,
+    pub config: serde_json::Map<String, serde_json::Value>,
+    pub enabled: bool,
+}
+
+/// Sandbox profiles, their grants and the `code_interpreter` tools. A write is one transaction
+/// that writes the row, bumps the configuration revision of its scope, records the audit entry
+/// with its outbox event and, when a price changes, publishes the next price override revision.
+pub trait SandboxProfileRepo: Send + Sync {
+    /// Under the parent's row lock, so a derived profile is checked against the parent it is
+    /// written under.
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        new: &NewSandboxProfile,
+    ) -> impl Future<Output = Result<StoredSandboxProfile, SandboxRepoError>> + Send;
+
+    fn get(
+        &self,
+        id: SandboxProfileId,
+    ) -> impl Future<Output = Result<Option<StoredSandboxProfile>, SandboxRepoError>> + Send;
+
+    fn list_all(
+        &self,
+    ) -> impl Future<Output = Result<Vec<StoredSandboxProfile>, SandboxRepoError>> + Send;
+
+    /// The organization's own profiles and the global ones granted to its organization, team or
+    /// project.
+    fn list_visible(
+        &self,
+        scope: AgentScope,
+    ) -> impl Future<Output = Result<Vec<StoredSandboxProfile>, SandboxRepoError>> + Send;
+
+    /// Replaces the settings of `id` at `expected_version`. Every live derived profile is checked
+    /// against the new settings under the same lock, and the update is refused when one would no
+    /// longer tighten them.
+    fn update(
+        &self,
+        audit: &AuditEntry,
+        id: SandboxProfileId,
+        expected_version: u64,
+        profile: &litellm_domain::sandbox::profile::SandboxProfile,
+    ) -> impl Future<Output = Result<u64, SandboxRepoError>> + Send;
+
+    /// Soft-deletes `id` with its grants. A profile with live derived profiles or tools is
+    /// `InUse`.
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: SandboxProfileId,
+    ) -> impl Future<Output = Result<(), SandboxRepoError>> + Send;
+
+    fn grant(
+        &self,
+        audit: &AuditEntry,
+        id: GrantId,
+        profile: SandboxProfileId,
+        grantee: Grantee,
+        created_by: UserId,
+    ) -> impl Future<Output = Result<(), SandboxRepoError>> + Send;
+
+    fn revoke_grant(
+        &self,
+        audit: &AuditEntry,
+        profile: SandboxProfileId,
+        id: GrantId,
+    ) -> impl Future<Output = Result<(), SandboxRepoError>> + Send;
+
+    fn grants(
+        &self,
+        profile: SandboxProfileId,
+    ) -> impl Future<Output = Result<Vec<SandboxProfileGrant>, SandboxRepoError>> + Send;
+
+    /// The profile's price in the newest price override revision.
+    fn admitted_price(
+        &self,
+        profile: SandboxProfileId,
+    ) -> impl Future<Output = Result<AdmittedSandboxPrice, SandboxRepoError>> + Send;
+
+    /// The profile's price in `revision`, as the price a session admitted under it keeps.
+    fn price_at(
+        &self,
+        revision: u64,
+        profile: SandboxProfileId,
+    ) -> impl Future<Output = Result<AdmittedSandboxPrice, SandboxRepoError>> + Send;
+
+    fn create_tool(
+        &self,
+        audit: &AuditEntry,
+        new: &NewSandboxTool,
+    ) -> impl Future<Output = Result<StoredSandboxTool, SandboxRepoError>> + Send;
+
+    fn get_tool(
+        &self,
+        id: SandboxToolId,
+    ) -> impl Future<Output = Result<Option<StoredSandboxTool>, SandboxRepoError>> + Send;
+
+    fn list_tools_all(
+        &self,
+    ) -> impl Future<Output = Result<Vec<StoredSandboxTool>, SandboxRepoError>> + Send;
+
+    /// The organization's own tools and the global ones whose profile is granted to it.
+    fn list_tools_visible(
+        &self,
+        scope: AgentScope,
+    ) -> impl Future<Output = Result<Vec<StoredSandboxTool>, SandboxRepoError>> + Send;
+
+    fn update_tool(
+        &self,
+        audit: &AuditEntry,
+        id: SandboxToolId,
+        expected_version: u64,
+        config: &serde_json::Map<String, serde_json::Value>,
+        enabled: bool,
+    ) -> impl Future<Output = Result<u64, SandboxRepoError>> + Send;
+
+    fn delete_tool(
+        &self,
+        audit: &AuditEntry,
+        id: SandboxToolId,
+    ) -> impl Future<Output = Result<(), SandboxRepoError>> + Send;
 }

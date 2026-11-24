@@ -51,6 +51,7 @@ mod resilience;
 mod resource;
 mod responses;
 mod sandbox;
+mod sandbox_profile;
 pub(crate) mod router;
 mod session;
 mod smart_routing_profile;

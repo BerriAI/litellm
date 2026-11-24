@@ -170,6 +170,7 @@ define_ulid_id!(
     RouterProfileId,
     WorkflowRunId,
     ShadowEvalJobId,
+    SandboxToolId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).

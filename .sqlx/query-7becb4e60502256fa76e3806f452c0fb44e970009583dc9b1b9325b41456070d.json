@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g.id, g.org_id, g.team_id, g.project_id,\n                      COALESCE(g.org_id, t.org_id, p.org_id) AS \"grantee_org!\"\n                 FROM grants g\n                 LEFT JOIN teams t ON t.id = g.team_id\n                 LEFT JOIN projects p ON p.id = g.project_id\n                WHERE g.sandbox_profile_id = $1 ORDER BY g.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "project_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "grantee_org!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "7becb4e60502256fa76e3806f452c0fb44e970009583dc9b1b9325b41456070d"
+}

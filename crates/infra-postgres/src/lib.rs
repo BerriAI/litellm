@@ -46,6 +46,7 @@ pub mod prompts;
 pub mod resources;
 pub mod responses;
 pub mod revision;
+pub mod sandbox_profiles;
 pub mod sandbox_view;
 pub mod schema;
 pub mod scrape_stats;
