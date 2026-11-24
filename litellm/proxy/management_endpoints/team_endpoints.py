@@ -225,6 +225,7 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_readback import permission_with_stored_grants
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_unwritten_grants
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -5718,6 +5719,15 @@ async def _resolve_team_access_group_resources(
     )
 
 
+async def _team_info_with_grants(
+    prisma_client: PrismaClient, team_info: TeamInfoResponseObjectTeamTable
+) -> TeamInfoResponseObjectTeamTable:
+    granted: Final = await permission_with_stored_grants(prisma_client, team_info.object_permission)
+    if granted is team_info.object_permission:
+        return team_info
+    return team_info.model_copy(update={"object_permission": granted})
+
+
 @router.get("/team/info", tags=["team management"], dependencies=[Depends(user_api_key_auth)])
 @management_endpoint_wrapper
 async def team_info(
@@ -5821,6 +5831,7 @@ async def team_info(
             _team_info = TeamInfoResponseObjectTeamTable.model_validate(team_info.model_dump())
         else:
             _team_info = TeamInfoResponseObjectTeamTable()
+        _team_info = await _team_info_with_grants(prisma_client, _team_info)
 
         ## GET TEAM BUDGET (if exists) ##
         team_member_budget_id: Final = _team_default_budget_id(_team_info)

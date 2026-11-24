@@ -70,6 +70,7 @@ from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failur
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_readback import with_stored_grants
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_unwritten_grants
 from litellm.proxy.utils import PrismaClient, get_custom_url
 from litellm.repositories.chunked_in import find_many_in
@@ -797,7 +798,7 @@ async def get_agent_by_id(
                         agent_dict["object_permission"] = agent_row.object_permission.model_dump()
                     except Exception:
                         agent_dict["object_permission"] = agent_row.object_permission.dict()
-                agent = AgentResponse(**agent_dict)
+                agent = AgentResponse.model_validate(await with_stored_grants(prisma_client, agent_dict))
         else:
             # Agent found in memory — refresh spend from DB
             db_row: Final = await agents_table(prisma_client).find_unique(where={"agent_id": agent_id})

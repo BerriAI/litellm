@@ -184,6 +184,11 @@ from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import budget_limit_windows, build_budget_limits_usage
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.management_helpers.managed_resource_owner_sync import repoint_key_owned_managed_resources
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_readback import (
+    row_with_stored_grants,
+    stored_grants_by_permission,
+    with_stored_grants,
+)
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_unwritten_grants
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     ObjectPermissionUpsert,
@@ -5632,7 +5637,12 @@ async def info_key_fn(
         if budget_limits_usage is not None:
             key_info_dict["budget_limits_usage"] = budget_limits_usage
 
-        return {"key": key, "info": await attach_object_permission_to_dict(key_info_dict, prisma_client)}
+        return {
+            "key": key,
+            "info": await with_stored_grants(
+                prisma_client, await attach_object_permission_to_dict(key_info_dict, prisma_client)
+            ),
+        }
     except (ProxyException, HTTPException) as e:
         raise handle_exception_on_proxy(e)
     except Exception as e:
@@ -8408,6 +8418,11 @@ async def list_key_helper(
 
     # Prepare response
     key_list: Final[list[str | UserAPIKeyAuth | LiteLLM_DeletedVerificationToken]] = []
+    page_grants: Final = (
+        await stored_grants_by_permission(prisma_client, (key.object_permission_id for key in keys))
+        if not use_deleted_table and (return_full_object is True or (expand and "user" in expand))
+        else MappingProxyType({})
+    )
     for key in keys:
         # Convert Prisma model to dict (supports both Pydantic v1 and v2)
         try:
@@ -8417,7 +8432,9 @@ async def list_key_helper(
             key_dict = key.dict()  # pyright: ignore[reportDeprecated]  # deliberate pydantic v1 fallback
         # Attach object_permission if object_permission_id is set (only for non-deleted keys)
         if not use_deleted_table:
-            key_dict = await attach_object_permission_to_dict(key_dict, prisma_client)
+            key_dict = dict(
+                row_with_stored_grants(await attach_object_permission_to_dict(key_dict, prisma_client), page_grants)
+            )
 
         # Include user information if expand includes "user"
         if expand and "user" in expand:

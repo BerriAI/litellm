@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.proxy.agent_endpoints.kill_switch import restore_kill_switch
 from litellm.proxy.agent_endpoints.managed_identity import managed_write_fields, raise_identity_failure
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_readback import rows_with_stored_grants
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
@@ -914,7 +915,7 @@ class AgentRegistry:
                         agent_dict["object_permission"] = agent.object_permission.dict()
                 agents.append(agent_dict)
 
-            return agents
+            return [dict(row) for row in await rows_with_stored_grants(prisma_client, agents)]
         except Exception as e:
             raise Exception(f"Error getting agents from DB: {e}")
 

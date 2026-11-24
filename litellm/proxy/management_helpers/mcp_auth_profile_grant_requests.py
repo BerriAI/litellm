@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 from fastapi import HTTPException, status
 
@@ -7,7 +7,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.proxy.management_endpoints.request_base import LiteLLM_ObjectPermissionBase
 
 GRANTS_FIELD: Final = "mcp_auth_profiles"
-GrantRefuser = Literal["user", "organization", "customer", "project"]
+GrantRefuser: TypeAlias = Literal["user", "organization", "customer", "project"]
 _NAMED: Final = {"user": "a user", "organization": "an organization", "customer": "a customer", "project": "a project"}
 UNWRITTEN_GRANTS: Final = "mcp_auth_profiles cannot be set on this route yet."
 
@@ -33,5 +33,5 @@ def refuse_unwritten_grants(object_permission: object) -> None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": UNWRITTEN_GRANTS})
 
 
-def without_auth_profile_grants(permission: Mapping[str, object]) -> dict[str, object]:
+def without_auth_profile_grants(permission: Mapping[str, object]) -> Mapping[str, object]:
     return {field: value for field, value in permission.items() if field != GRANTS_FIELD}
