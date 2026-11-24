@@ -268,6 +268,43 @@ async def test_insert_data_user_organization_fk_raises_400(
 
 
 @pytest.mark.asyncio
+async def test_a_user_insert_refused_with_a_400_runs_once_and_alerts_once(
+    prisma_client: PrismaClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upsert: Final = AsyncMock(
+        side_effect=RuntimeError(
+            "Foreign key constraint failed on the field: `LiteLLM_UserTable_organization_id_fkey (index)`"
+        )
+    )
+    prisma_client.db.litellm_usertable.upsert = upsert
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+
+    with pytest.raises(HTTPException) as refused:
+        await prisma_client.insert_data(data={"user_id": "u1", "organization_id": "org-missing"}, table_name="user")
+
+    assert refused.value.status_code == 400
+    assert upsert.await_count == 1
+    assert prisma_client.proxy_logging_obj.failure_handler.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_user_insert_refused_with_a_403_runs_once_and_alerts_once(
+    prisma_client: PrismaClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    users: Final = _SSOAdmissionUsers(5)
+    prisma_client.db.litellm_usertable = users
+    prisma_client.db.tx.return_value = _SSOAdmissionTransaction(users)
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+
+    with free_sso_user_creation("new-user", enabled=True), pytest.raises(HTTPException) as refused:
+        await prisma_client.insert_data(data={"user_id": "new-user"}, table_name="user")
+
+    assert refused.value.status_code == 403
+    assert prisma_client.db.tx.call_count == 1
+    assert prisma_client.proxy_logging_obj.failure_handler.call_count == 1
+
+
+@pytest.mark.asyncio
 async def test_insert_data_debug_log_hashes_token(
     prisma_client: PrismaClient, caplog: pytest.LogCaptureFixture
 ) -> None:
