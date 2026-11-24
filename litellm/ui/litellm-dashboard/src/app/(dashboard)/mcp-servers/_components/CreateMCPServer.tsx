@@ -1,4 +1,3 @@
-import type { TFunction } from "i18next";
 import React, { useState } from "react";
 import { FormProvider, useForm, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
@@ -33,8 +32,8 @@ import {
 } from "@/components/mcp_tools/types";
 import {
   AUTH_TYPES_REQUIRING_AUTH_VALUE,
-  BuildCreatePayloadResult,
   buildCreateServerPayload,
+  createPayloadErrorMessage,
   reduceStaticHeaders,
 } from "./createServerPayload";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
@@ -87,17 +86,6 @@ interface CreateMCPServerProps {
   onBackToDiscovery?: () => void;
   stdioEnabled?: boolean;
 }
-
-const payloadErrorMessage = (result: Exclude<BuildCreatePayloadResult, { kind: "ok" }>, t: TFunction): string => {
-  switch (result.kind) {
-    case "invalid_tool_display_name":
-      return t("mcpServers.createMcpServer.payloadErrors.invalidToolDisplayName", { displayName: result.displayName });
-    case "invalid_stdio_json":
-      return t("mcpServers.createMcpServer.payloadErrors.invalidStdioJson");
-    case "invalid_token_validation_json":
-      return t("mcpServers.createMcpServer.payloadErrors.invalidTokenValidationJson");
-  }
-};
 
 const CREATE_DEFAULTS: MountedFormValues = {
   allow_all_keys: false,
@@ -443,7 +431,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
       dcrClient: dcrClientRef.current,
     });
     if (built.kind !== "ok") {
-      toast.fromError(payloadErrorMessage(built, t));
+      toast.fromError(createPayloadErrorMessage(built, t));
       return;
     }
     const payload = built.payload;

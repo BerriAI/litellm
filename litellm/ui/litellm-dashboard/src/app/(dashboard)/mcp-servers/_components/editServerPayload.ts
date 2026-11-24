@@ -2,6 +2,7 @@ import type { TFunction } from "i18next";
 import type { McpDcrCredentials } from "@/hooks/useMcpOAuthFlow";
 import {
   ADMIN_CONFIG_CREDENTIAL_KEYS,
+  type AdditionalAuthProfile,
   AUTH_TYPE,
   MCPEnvVar,
   MCPInfo,
@@ -14,6 +15,13 @@ import {
   isClientForwardedTokenMode,
   preservedAdminCredentials,
 } from "@/components/mcp_tools/types";
+import {
+  type AdditionalAuthDraft,
+  additionalAuthEntry,
+  type InvalidAdditionalAuth,
+  invalidAdditionalAuth,
+  invalidProfileMessage,
+} from "./additionalAuthProfiles";
 import { AUTH_TYPES_REQUIRING_CREDENTIALS, reduceStaticHeaders } from "./createServerPayload";
 import { TOOL_DISPLAY_NAME_PATTERN, normalizeEnvVars } from "./utils";
 
@@ -71,6 +79,7 @@ export interface EditServerPayload {
   readonly oauth2_flow?: string;
   readonly token_validation?: unknown;
   readonly credentials?: Readonly<Record<string, unknown>>;
+  readonly additional_auth?: readonly AdditionalAuthProfile[];
   readonly [key: string]: unknown;
 }
 
@@ -85,6 +94,8 @@ export interface EditServerUiState {
   readonly toolNameToDisplayName: Readonly<Record<string, string>>;
   readonly toolNameToDescription: Readonly<Record<string, string>>;
   readonly removeStoredApp: boolean;
+  /** null or absent keeps the server's profiles; a list replaces them (secrets only where typed). */
+  readonly additionalAuth?: readonly AdditionalAuthDraft[] | null;
 }
 
 export type BuildEditPayloadResult =
@@ -94,7 +105,8 @@ export type BuildEditPayloadResult =
   | { readonly kind: "invalid_stdio_json" }
   | { readonly kind: "invalid_stdio_env_json" }
   | { readonly kind: "stdio_command_required" }
-  | { readonly kind: "invalid_token_validation_json" };
+  | { readonly kind: "invalid_token_validation_json" }
+  | InvalidAdditionalAuth;
 
 interface StdioFields {
   readonly command: string;
@@ -132,6 +144,8 @@ export const editPayloadErrorMessage = (
       return t("mcpServers.editServerPayload.errors.stdioCommandRequired");
     case "invalid_token_validation_json":
       return t("mcpServers.editServerPayload.errors.invalidTokenValidationJson");
+    case "invalid_additional_auth":
+      return invalidProfileMessage(result.profileId, t);
     default:
       return assertNever(result);
   }
@@ -286,6 +300,9 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     return { kind: "invalid_tool_display_name", displayName: String(invalidDisplayName[1]) };
   }
 
+  const invalidProfiles = invalidAdditionalAuth(ui.additionalAuth);
+  if (invalidProfiles !== null) return invalidProfiles;
+
   const {
     static_headers: staticHeadersList,
     env_vars: envVarsList,
@@ -429,6 +446,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
       ? { token_validation: tokenValidation.value }
       : {}),
     ...credentialsEntry,
+    ...additionalAuthEntry(ui.additionalAuth),
   };
 
   return { kind: "ok", payload };
