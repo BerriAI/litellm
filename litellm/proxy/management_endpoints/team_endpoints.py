@@ -225,6 +225,7 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_unwritten_grants
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     enforce_all_proxy_mcp_servers_grant_is_admin_only,
@@ -1906,6 +1907,7 @@ async def new_team(
             user_api_key_cache,
         )
 
+        refuse_unwritten_grants(data.object_permission)
         if prisma_client is None:
             raise HTTPException(status_code=500, detail={"error": "No db connected"})
 
@@ -2737,6 +2739,7 @@ async def update_team(
             user_api_key_cache,
         )
 
+        refuse_unwritten_grants(data.object_permission)
         if prisma_client is None:
             raise HTTPException(
                 status_code=500,
@@ -3272,6 +3275,7 @@ async def patch_team(
                 detail={"error": f"team_id in body ({data.team_id}) does not match team_id in path ({team_id})"},
             )
 
+        refuse_unwritten_grants(data.object_permission)
         patch_fields: Final = data.model_dump(exclude_unset=True, exclude={"team_id"})
 
         if "metadata" in patch_fields:

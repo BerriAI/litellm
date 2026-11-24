@@ -184,6 +184,7 @@ from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import budget_limit_windows, build_budget_limits_usage
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.management_helpers.managed_resource_owner_sync import repoint_key_owned_managed_resources
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_unwritten_grants
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     ObjectPermissionUpsert,
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -2748,6 +2749,7 @@ async def generate_key_fn(
             )
 
         verbose_proxy_logger.debug("entered /key/generate")
+        refuse_unwritten_grants(data.object_permission)
 
         await check_org_admin_can_generate_keys(user_api_key_dict=user_api_key_dict)
 
@@ -2933,6 +2935,7 @@ async def generate_service_account_key_fn(
     - user_id: (str) Unique user id - used for tracking spend across multiple keys for same user id.
 
     """
+    refuse_unwritten_grants(data.object_permission)
     from litellm.proxy import proxy_server
     from litellm.proxy._types import CommonProxyErrors
     from litellm.proxy.proxy_server import (
@@ -4597,6 +4600,7 @@ async def update_key_fn(
     )
 
     try:
+        refuse_unwritten_grants(data.object_permission)
         # Validate budget values are not negative and are finite numbers
         if data.max_budget is not None and (not math.isfinite(data.max_budget) or data.max_budget < 0):
             raise HTTPException(
@@ -4886,6 +4890,7 @@ async def bulk_update_keys(
 
     for key_update_item in data.keys:
         try:
+            refuse_unwritten_grants(key_update_item.object_permission)
             updated_key_info = await _process_single_key_update(
                 update_key_request=UpdateKeyRequest.model_validate(key_update_item.model_dump(exclude_unset=True)),
                 user_api_key_dict=user_api_key_dict,
@@ -7060,6 +7065,7 @@ async def regenerate_key_fn(
     Note: This is an Enterprise feature. It requires a premium license to use.
     """
     try:
+        refuse_unwritten_grants(None if data is None else data.object_permission)
         from litellm.proxy.proxy_server import (
             hash_token,
             llm_router,

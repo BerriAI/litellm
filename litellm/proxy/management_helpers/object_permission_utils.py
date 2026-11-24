@@ -24,6 +24,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import without_auth_profile_grants
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
@@ -108,17 +109,18 @@ async def prepare_object_permission_upsert(
     update cannot leave permission changes live.
     """
     object_permission_id: Final = existing_object_permission_id or str(uuid.uuid4())
+    sent: Final = without_auth_profile_grants(new_object_permission)
     existing_object_permission: Final = await ObjectPermissionRepository(prisma_client).table.find_unique(
         where={"object_permission_id": object_permission_id},
     )
     existing_fields: Final[dict[str, object]] = (
-        existing_object_permission.model_dump(exclude_unset=True, exclude_none=True)
+        dict(without_auth_profile_grants(existing_object_permission.model_dump(exclude_unset=True, exclude_none=True)))
         if existing_object_permission is not None
         else {}
     )
-    reject_app_grant_change(new_object_permission.get("apps"), existing_fields.get("apps"), can_grant_apps)
+    reject_app_grant_change(sent.get("apps"), existing_fields.get("apps"), can_grant_apps)
     await reject_ambiguous_mcp_tool_permission_keys(
-        new_mcp_tool_permissions=new_object_permission.get("mcp_tool_permissions"),
+        new_mcp_tool_permissions=sent.get("mcp_tool_permissions"),
         existing_mcp_tool_permissions=existing_fields.get("mcp_tool_permissions"),
         prisma_client=prisma_client,
     )
@@ -126,7 +128,7 @@ async def prepare_object_permission_upsert(
         key: value
         for key, value in (
             *existing_fields.items(),
-            *new_object_permission.items(),
+            *sent.items(),
             ("object_permission_id", object_permission_id),
         )
         if can_grant_apps or key != "apps"
@@ -248,7 +250,9 @@ async def set_object_permission(
 
     # Clean data: exclude None values and object_permission_id
     clean_data: Final[dict[str, object]] = {
-        k: v for k, v in permission_data.items() if v is not None and k != "object_permission_id"
+        k: v
+        for k, v in without_auth_profile_grants(permission_data).items()
+        if v is not None and k != "object_permission_id"
     }
 
     reject_app_grant_change(clean_data.get("apps"), None, can_grant_apps)

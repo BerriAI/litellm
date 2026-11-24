@@ -70,6 +70,7 @@ from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failur
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_unwritten_grants
 from litellm.proxy.utils import PrismaClient, get_custom_url
 from litellm.repositories.chunked_in import find_many_in
 from litellm.types.agents import (
@@ -676,6 +677,7 @@ async def create_agent(
     try:
         # Get the user ID from the API key auth
         created_by: Final = user_api_key_dict.user_id or "unknown"
+        refuse_unwritten_grants(request.get("object_permission"))
 
         _validate_managed_identity_request(request)
         reject_legacy_identity(request.get("litellm_params"))
@@ -891,6 +893,7 @@ async def update_agent(
         _validate_managed_identity_request(request, AgentResponse.model_validate(existing_agent))
         reject_legacy_identity(request.get("litellm_params"))
 
+        refuse_unwritten_grants(request.get("object_permission"))
         # Get the user ID from the API key auth
         updated_by: Final = user_api_key_dict.user_id or "unknown"
 
@@ -1002,6 +1005,7 @@ async def patch_agent(
         _validate_managed_identity_request(request, AgentResponse.model_validate(existing_agent))
         reject_legacy_identity(request.get("litellm_params"))
 
+        refuse_unwritten_grants(request.get("object_permission"))
         # Get the user ID from the API key auth
         updated_by: Final = user_api_key_dict.user_id or "unknown"
 

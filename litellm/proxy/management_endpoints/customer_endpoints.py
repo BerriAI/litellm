@@ -32,6 +32,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
 from litellm.proxy.management_endpoints.common_utils import validate_budget_duration
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_auth_profile_grants
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     handle_update_object_permission_common,
@@ -429,6 +430,7 @@ async def new_end_user(
         )
     try:
         ## VALIDATION ##
+        refuse_auth_profile_grants("customer", data.object_permission)
         if data.default_model is not None:
             if llm_router is None:
                 raise HTTPException(
@@ -677,6 +679,7 @@ async def update_end_user(
     from litellm.proxy.proxy_server import litellm_proxy_admin_name, prisma_client
 
     try:
+        refuse_auth_profile_grants("customer", data.object_permission)
         data_json: Final = _STR_OBJECT_DICT.validate_python(data.json())
         # get the row from db
         if prisma_client is None:

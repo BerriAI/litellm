@@ -3357,6 +3357,20 @@
               ],
               "title": "Mcp Access Groups"
             },
+            "mcp_auth_profiles": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Mcp Auth Profiles"
+            },
             "mcp_servers": {
               "anyOf": [
                 {
