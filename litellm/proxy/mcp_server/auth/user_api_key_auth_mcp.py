@@ -3519,6 +3519,78 @@ class MCPRequestHandler:
         return False
 
     @staticmethod
+    async def _grant_reach_org_id(org_id: str | None, team_id: str | None) -> str | None:
+        if org_id is not None or team_id is None:
+            return org_id
+        from litellm.proxy.auth.auth_checks import get_team_object
+        from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+        team_obj: Final = await get_team_object(
+            team_id=team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            check_db_only=True,
+        )
+        return team_obj.organization_id
+
+    @staticmethod
+    async def grant_reach(
+        permission: LiteLLM_ObjectPermissionTable,
+        requested: AbstractSet[str],
+        *,
+        team_id: str | None = None,
+        org_id: str | None = None,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+        access_group_ids: Sequence[str] = (),
+        agent_access_group_ids: Sequence[str] = (),
+    ) -> frozenset[str] | None:
+        """Servers this holder reaches under the same runtime admission rules as ``get_mcp_server_access``,
+        plus open ``allow_all_keys`` servers when permitted. Returns ``None`` when nothing restricts the holder."""
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+        from litellm.proxy.proxy_server import general_settings
+
+        if SpecialMCPServerNames.no_mcp_servers.value in (permission.mcp_servers or ()):
+            return frozenset()
+        try:
+            effective_org_id: Final = await MCPRequestHandler._grant_reach_org_id(org_id, team_id)
+        except Exception:  # noqa: BLE001  # fail closed if the team's organization ceiling cannot be read
+            return frozenset()
+        carrier: Final = UserAPIKeyAuth(
+            api_key="grant-reach" if (user_id is not None and team_id is None and not agent_access_group_ids) else None,
+            object_permission=permission,
+            team_id=team_id,
+            org_id=effective_org_id,
+            user_id=user_id,
+            agent_id=agent_id,
+            access_group_ids=list(access_group_ids),
+            requires_fresh_policy=True,
+        )
+        if agent_access_group_ids:
+            own: Final = frozenset(await MCPRequestHandler._get_allowed_mcp_servers_for_key(carrier))
+            if bool(permission.mcp_toolsets) and not own:
+                return frozenset()
+            agent_carrier: Final = UserAPIKeyAuth(
+                access_group_ids=list(agent_access_group_ids),
+                requires_fresh_policy=True,
+            )
+            agent_group_ceiling: Final = frozenset(
+                await MCPRequestHandler._get_key_access_group_mcp_server_extras(agent_carrier)
+            )
+            return (own & agent_group_ceiling) if own else agent_group_ceiling
+        access: Final = await MCPRequestHandler.get_mcp_server_access(carrier, require_readable_team_policy=True)
+        if access.scope == "unresolved":
+            return frozenset()
+        if access.scope == "unscoped":
+            return None
+        open_servers: Final = (
+            frozenset()
+            if general_settings.get("mcp_allow_all_keys_respects_mcp_scope", False)
+            else frozenset(global_mcp_server_manager.get_allow_all_keys_server_ids())
+        )
+        return frozenset(access.server_ids) | open_servers
+
+    @staticmethod
     async def _get_key_access_group_mcp_server_extras(
         user_api_key_auth: UserAPIKeyAuth | None = None,
     ) -> list[str]:
