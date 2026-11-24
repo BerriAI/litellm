@@ -30,6 +30,10 @@ GRANT_LOCK_BUSY: Final = "Another request is changing this MCP server or these g
 _PLACEHOLDER_ID: Final = "pending"
 
 
+class LockContended(Exception):
+    """The cause a busy-lock 409 carries, so the engine's lock-timeout error under it does not read as an outage."""
+
+
 @asynccontextmanager
 async def grant_transaction(prisma_client: "PrismaClient") -> AsyncGenerator["PrismaTransaction", None]:
     """One transaction whose lock waits are bounded, so a held server lock answers 409 instead of hanging."""
@@ -38,9 +42,11 @@ async def grant_transaction(prisma_client: "PrismaClient") -> AsyncGenerator["Pr
             await bounded_lock_wait(tx, GRANT_LOCK_WAIT)
             yield tx
     except Exception as error:
-        if is_lock_contention(error):
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": GRANT_LOCK_BUSY}) from error
-        raise
+        if not is_lock_contention(error):
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail={"error": GRANT_LOCK_BUSY}
+        ) from LockContended()
 
 
 async def write_grants_or_refuse(

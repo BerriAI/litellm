@@ -26,9 +26,7 @@ from litellm.proxy._types import (
     OrganizationUpdateRequestV2,
     PatchTeamRequest,
     ProxyException,
-    RegenerateKeyRequest,
     UpdateCustomerRequest,
-    UpdateKeyRequest,
     UpdateProjectRequest,
     UpdateTeamRequest,
     UserAPIKeyAuth,
@@ -36,12 +34,7 @@ from litellm.proxy._types import (
 from litellm.proxy.agent_endpoints.endpoints import create_agent, patch_agent, update_agent
 from litellm.proxy.management_endpoints.customer_endpoints import new_end_user, update_end_user
 from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update, new_user, user_update
-from litellm.proxy.management_endpoints.key_management_endpoints import (
-    bulk_update_keys,
-    generate_key_fn,
-    regenerate_key_fn,
-    update_key_fn,
-)
+from litellm.proxy.management_endpoints.key_management_endpoints import generate_key_fn
 from litellm.proxy.management_endpoints.organization_endpoints import (
     new_organization,
     update_organization,
@@ -52,7 +45,6 @@ from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import UNW
 from litellm.router import Router
 from litellm.types.agents import AgentConfig, PatchAgentRequest
 from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
-from litellm.types.proxy.management_endpoints.key_management_endpoints import BulkUpdateKeyRequest
 from litellm.types.proxy.management_endpoints.user_requests import UpdateUserRequest
 from tests.integration._support.database import scratch_database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
@@ -283,12 +275,6 @@ def _team_update(team_id: str) -> dict[str, object]:
 
 
 _UNWRITTEN: Final[dict[str, Callable[[], Awaitable[object]]]] = {
-    "key-update": lambda: update_key_fn(
-        _request("/key/update"), UpdateKeyRequest.model_validate({"key": "sk-any", "object_permission": _GRANT}), _ADMIN
-    ),
-    "key-regenerate": lambda: regenerate_key_fn(
-        key="sk-any", data=RegenerateKeyRequest.model_validate({"object_permission": _GRANT}), user_api_key_dict=_ADMIN
-    ),
     "team-new": lambda: new_team(
         NewTeamRequest.model_validate({"object_permission": _GRANT}), _request("/team/new"), _ADMIN
     ),
@@ -327,16 +313,4 @@ async def test_a_carrier_route_that_does_not_write_grants_yet_refuses_them_and_w
     assert UNWRITTEN_GRANTS in str(
         refused.value.detail if isinstance(refused.value, HTTPException) else refused.value.message
     )
-    assert _counts(proxy) == before
-
-
-@pytest.mark.asyncio(loop_scope="module")
-async def test_a_bulk_key_update_refuses_grants_per_key_and_writes_nothing(proxy: str) -> None:
-    before: Final = _counts(proxy)
-
-    result: Final = await bulk_update_keys(
-        BulkUpdateKeyRequest.model_validate({"keys": [{"key": "sk-any", "object_permission": _GRANT}]}), _ADMIN
-    )
-
-    assert [failed.failed_reason for failed in result.failed_updates] == [UNWRITTEN_GRANTS]
     assert _counts(proxy) == before

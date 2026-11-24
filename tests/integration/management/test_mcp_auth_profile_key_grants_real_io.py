@@ -1,28 +1,47 @@
+import asyncio
 import json
 import os
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Iterator
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 import psycopg
 import pytest
 import pytest_asyncio
+from fastapi import Request
 from litellm_enterprise.proxy.management_endpoints import key_management_endpoints as enterprise_key_management
 from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout, run_prisma
 
 from litellm.proxy import proxy_server
-from litellm.proxy._types import GenerateKeyRequest, LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    GenerateKeyRequest,
+    LitellmUserRoles,
+    ProxyException,
+    RegenerateKeyRequest,
+    UpdateKeyRequest,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.management_endpoints.key_management_endpoints import (
+    bulk_update_keys,
     generate_key_fn,
     generate_service_account_key_fn,
+    regenerate_key_fn,
+    update_key_fn,
 )
 from litellm.proxy.management_helpers import mcp_auth_profile_grant_writes
-from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import CUSTOM_KEY_WRITER_GRANTS
+from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import (
+    CUSTOM_KEY_WRITER_GRANTS,
+    GRANTS_WITH_BUDGET_OR_PROJECT,
+)
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.mcp_auth_profile_grant_repository import GrantOwner, NewOwner, PermissionGrantWrite
 from litellm.types.mcp_server.auth_profile import StaticAuthProfile
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.proxy.management_endpoints.key_management_endpoints import BulkUpdateKeyRequest
+from tests.integration._support.client import eventually
 from tests.integration._support.database import scratch_database
 from tests.integration._support.prisma_clients import connected_proxy_database
 
@@ -161,8 +180,6 @@ async def test_a_non_admin_is_refused_before_any_lookup(proxy: str) -> None:
 async def test_a_server_lock_held_elsewhere_answers_409_and_creates_nothing(
     proxy: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from datetime import timedelta
-
     monkeypatch.setattr(mcp_auth_profile_grant_writes, "GRANT_LOCK_WAIT", timedelta(milliseconds=300))
     with psycopg.connect(proxy) as holder:
         holder.execute('SELECT 1 FROM "LiteLLM_MCPServerTable" WHERE server_id = %s FOR UPDATE', ("tickets",))
@@ -327,3 +344,263 @@ async def test_grants_with_a_custom_key_writer_are_refused_before_anything_is_wr
     assert CUSTOM_KEY_WRITER_GRANTS in refused.value.message
     assert written == []
     assert _counts(proxy) == (0, 0)
+
+
+async def _granted_key(url: str, grants: dict[str, str] | None = None, **fields: object) -> str:
+    permission: Final = {"mcp_servers": ["tickets"], **({} if grants is None else {"mcp_auth_profiles": grants})}
+    created: Final = await generate_key_fn(_request(permission, **fields), _ADMIN, None)
+    assert created.token_id is not None
+    return created.token_id
+
+
+def _lock_waiters(url: str) -> int:
+    with psycopg.connect(url) as db:
+        row = db.execute(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
+        ).fetchone()
+    return 0 if row is None else int(row[0])
+
+
+def _alias(url: str, token_hash: str) -> object:
+    with psycopg.connect(url) as db:
+        row = db.execute('SELECT key_alias FROM "LiteLLM_VerificationToken" WHERE token = %s', (token_hash,)).fetchone()
+    return None if row is None else row[0]
+
+
+def _update(token_hash: str, caller: UserAPIKeyAuth = _ADMIN, **fields: object) -> Awaitable[object]:
+    return update_key_fn(
+        Request({"type": "http", "method": "POST", "path": "/key/update", "headers": []}),
+        UpdateKeyRequest.model_validate({"key": token_hash, **fields}),
+        caller,
+        None,
+    )
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_an_update_writes_new_grants_and_the_keys_other_fields_together(proxy: str) -> None:
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"})
+
+    response: Final = await _update(
+        token, key_alias="renamed", object_permission={"mcp_auth_profiles": {"tickets": "WRITER"}}
+    )
+
+    assert _stored(proxy, token) == ({"tickets": "Writer"}, ["tickets"])
+    assert _alias(proxy, token) == "renamed"
+    assert isinstance(response, dict)
+    assert response["object_permission"]["mcp_auth_profiles"] == {"tickets": "Writer"}
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_an_empty_map_clears_the_grants_and_leaves_the_permissions_alone(proxy: str) -> None:
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"})
+
+    response: Final = await _update(token, object_permission={"mcp_auth_profiles": {}})
+
+    assert _stored(proxy, token) == (None, ["tickets"])
+    assert isinstance(response, dict)
+    assert "mcp_auth_profiles" not in response["object_permission"]
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_an_update_that_omits_the_grants_keeps_them_and_shows_them(proxy: str) -> None:
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"})
+
+    response: Final = await _update(token, key_alias="renamed", object_permission={"mcp_servers": ["tickets", "wiki"]})
+
+    assert _stored(proxy, token) == ({"tickets": "Reader"}, ["tickets", "wiki"])
+    assert isinstance(response, dict)
+    assert response["object_permission"]["mcp_auth_profiles"] == {"tickets": "Reader"}
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_key_without_a_permission_gets_one_linked_with_its_grants(proxy: str) -> None:
+    created: Final = await generate_key_fn(GenerateKeyRequest(key_alias="bare"), _ADMIN, None)
+    assert created.token_id is not None
+
+    await _update(
+        created.token_id, object_permission={"mcp_servers": ["tickets"], "mcp_auth_profiles": {"tickets": "reader"}}
+    )
+
+    assert _stored(proxy, created.token_id) == ({"tickets": "Reader"}, ["tickets"])
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_refused_update_changes_neither_the_grants_nor_the_keys_other_fields(proxy: str) -> None:
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"}, key_alias="before")
+
+    with pytest.raises(ProxyException) as refused:
+        await _update(token, key_alias="after", object_permission={"mcp_auth_profiles": {"wiki": "Reader"}})
+
+    assert refused.value.code == "400"
+    assert _stored(proxy, token) == ({"tickets": "Reader"}, ["tickets"])
+    assert _alias(proxy, token) == "before"
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_non_admin_update_that_sends_grants_is_refused_before_any_lookup(proxy: str) -> None:
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"})
+
+    with pytest.raises(ProxyException) as refused:
+        await _update("no-such-key", _MEMBER, object_permission={"mcp_auth_profiles": {}})
+
+    assert refused.value.code == "403"
+    assert _stored(proxy, token) == ({"tickets": "Reader"}, ["tickets"])
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_an_update_waiting_on_a_held_server_answers_409_and_changes_nothing(
+    proxy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"}, key_alias="before")
+    monkeypatch.setattr(mcp_auth_profile_grant_writes, "GRANT_LOCK_WAIT", timedelta(milliseconds=300))
+
+    with psycopg.connect(proxy) as holder:
+        holder.execute('SELECT 1 FROM "LiteLLM_MCPServerTable" WHERE server_id = %s FOR UPDATE', ("tickets",))
+        with pytest.raises(ProxyException) as busy:
+            await _update(token, key_alias="after", object_permission={"mcp_auth_profiles": {"tickets": "Writer"}})
+
+    assert busy.value.code == "409"
+    assert _stored(proxy, token) == ({"tickets": "Reader"}, ["tickets"])
+    assert _alias(proxy, token) == "before"
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_bulk_update_writes_grants_per_key(proxy: str) -> None:
+    first: Final = await _granted_key(proxy)
+    second: Final = await _granted_key(proxy, {"tickets": "Reader"})
+
+    result: Final = await bulk_update_keys(
+        BulkUpdateKeyRequest.model_validate(
+            {
+                "keys": [
+                    {"key": first, "object_permission": {"mcp_auth_profiles": {"tickets": "writer"}}},
+                    {"key": second, "object_permission": {"mcp_auth_profiles": {}}},
+                ]
+            }
+        ),
+        _ADMIN,
+        None,
+    )
+
+    assert _stored(proxy, first) == ({"tickets": "Writer"}, ["tickets"])
+    assert _stored(proxy, second) == (None, ["tickets"])
+    shown: Final = [update.key_info["object_permission"] for update in result.successful_updates]
+    assert [permission.get("mcp_auth_profiles") for permission in shown if isinstance(permission, dict)] == [
+        {"tickets": "Writer"},
+        None,
+    ]
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_regenerated_key_keeps_its_grants_and_refuses_new_ones(
+    proxy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"})
+
+    with pytest.raises(ProxyException) as refused:
+        await regenerate_key_fn(
+            key=token,
+            data=RegenerateKeyRequest.model_validate({"object_permission": {"mcp_auth_profiles": {}}}),
+            user_api_key_dict=_ADMIN,
+        )
+    regenerated: Final = await regenerate_key_fn(key=token, data=None, user_api_key_dict=_ADMIN)
+
+    assert refused.value.code == "400"
+    assert regenerated.token_id is not None and regenerated.token_id != token
+    assert _stored(proxy, regenerated.token_id) == ({"tickets": "Reader"}, ["tickets"])
+
+
+def _team_key(url: str, token_hash: str, team_servers: list[str], key_servers: list[str]) -> None:
+    """A key in a fresh team, written straight to the database so no route narrows the key's own servers."""
+    with psycopg.connect(url, autocommit=True) as db:
+        for permission_id, servers in (
+            ("update-team-permission", team_servers),
+            ("update-key-permission", key_servers),
+        ):
+            db.execute(
+                'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers) VALUES (%s, %s)',
+                (permission_id, servers),
+            )
+        db.execute(
+            'INSERT INTO "LiteLLM_TeamTable" (team_id, object_permission_id) VALUES (%s, %s)',
+            ("update-team", "update-team-permission"),
+        )
+        db.execute(
+            'INSERT INTO "LiteLLM_VerificationToken" (token, team_id, object_permission_id) VALUES (%s, %s, %s)',
+            (token_hash, "update-team", "update-key-permission"),
+        )
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_an_update_that_does_not_resend_the_team_is_still_capped_by_the_keys_team(proxy: str) -> None:
+    token: Final = "a" * 64
+    _team_key(proxy, token, ["wiki"], ["tickets"])
+
+    with pytest.raises(ProxyException) as refused:
+        await _update(token, object_permission={"mcp_auth_profiles": {"tickets": "Reader"}})
+
+    assert refused.value.code == "400"
+    assert "cannot reach: 'tickets'" in refused.value.message
+    assert _stored(proxy, token) == (None, ["tickets"])
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_an_update_evicts_the_cached_permission_its_grant_write_linked(proxy: str) -> None:
+    created: Final = await generate_key_fn(GenerateKeyRequest(key_alias="bare"), _ADMIN, None)
+    token: Final = created.token_id
+    assert token is not None
+    cache_key: Final = AuthObject.object_permission("linked-elsewhere")
+    await proxy_server.user_api_key_cache.async_set_cache(cache_key, {"mcp_servers": ["stale"]})
+
+    with psycopg.connect(proxy) as linker:
+        linker.execute('SELECT 1 FROM "LiteLLM_VerificationToken" WHERE token = %s FOR UPDATE', (token,))
+        update = asyncio.create_task(
+            _update(token, object_permission={"mcp_servers": ["tickets"], "mcp_auth_profiles": {"tickets": "Reader"}})
+        )
+        await asyncio.to_thread(eventually, lambda: _lock_waiters(proxy), lambda waiting: waiting == 1)
+        linker.execute(
+            'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers) VALUES (%s, %s)',
+            ("linked-elsewhere", ["tickets"]),
+        )
+        linker.execute(
+            'UPDATE "LiteLLM_VerificationToken" SET object_permission_id = %s WHERE token = %s',
+            ("linked-elsewhere", token),
+        )
+        linker.commit()
+    await update
+
+    assert _stored(proxy, token) == ({"tickets": "Reader"}, ["tickets"])
+    assert await proxy_server.user_api_key_cache.async_get_cache(cache_key) is None
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.parametrize("fields", [{"soft_budget": 2.0}, {"project_id": "project-a"}])
+async def test_grants_sent_with_a_soft_budget_or_a_project_are_refused_and_change_nothing(
+    proxy: str, fields: dict[str, object]
+) -> None:
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"}, key_alias="before")
+
+    with pytest.raises(ProxyException) as refused:
+        await _update(
+            token, key_alias="after", object_permission={"mcp_auth_profiles": {"tickets": "Writer"}}, **fields
+        )
+
+    assert refused.value.code == "400"
+    assert GRANTS_WITH_BUDGET_OR_PROJECT in refused.value.message
+    assert _stored(proxy, token) == ({"tickets": "Reader"}, ["tickets"])
+    assert _alias(proxy, token) == "before"
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_narrowing_a_key_permission_without_sending_grants_refuses_an_unreachable_stored_grant(
+    proxy: str,
+) -> None:
+    token: Final = await _granted_key(proxy, {"tickets": "Reader"})
+
+    with pytest.raises(ProxyException) as refused:
+        await _update(token, object_permission={"mcp_servers": []})
+
+    assert refused.value.code == "400"
+    assert "cannot reach: 'tickets'" in refused.value.message
+    assert _stored(proxy, token) == ({"tickets": "Reader"}, ["tickets"])

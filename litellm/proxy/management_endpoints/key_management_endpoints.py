@@ -189,11 +189,14 @@ from litellm.proxy.management_helpers.mcp_auth_profile_grant_readback import (
     stored_grants_by_permission,
     with_stored_grants,
 )
-from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_unwritten_grants, requested_grants
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import requested_grants
+from litellm.proxy.management_helpers.mcp_auth_profile_grant_writes import grant_transaction, write_grants_or_refuse
 from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import (
     CUSTOM_KEY_WRITER_GRANTS,
+    GRANTS_WITH_BUDGET_OR_PROJECT,
     GrantedKeyWriter,
     granted_key_writer,
+    key_update_grant_intent,
 )
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     ObjectPermissionUpsert,
@@ -248,6 +251,7 @@ from litellm.repositories.budget_limits_repository import (
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.config_repository import ConfigParam, ConfigRepository
 from litellm.repositories.credentials_repository import CredentialsRepository
+from litellm.repositories.mcp_auth_profile_grant_repository import GrantOwner, PermissionGrantWrite
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -3384,7 +3388,10 @@ async def _update_key_row(
     key: str,
     update_values: Mapping[str, object],
     existing_key_row: LiteLLM_VerificationToken,
+    grants: PermissionGrantWrite | None = None,
 ) -> _KeyUpdateResult | None:
+    if grants is not None:
+        return await _update_key_row_with_grants(prisma_client, key, update_values, existing_key_row, grants)
     if "budget_limits" in update_values or "budget_duration" in update_values:
         hashed_token: Final = hash_token_if_needed(key)
         updated: Final = await _write_key_update(
@@ -3400,6 +3407,86 @@ async def _update_key_row(
     if response is None:
         return None
     return cast("_KeyUpdateResult", response)  # cast-ok: key update_data returns token and data
+
+
+def _refuse_grants_on_regeneration(data: RegenerateKeyRequest | None, caller: UserAPIKeyAuth) -> None:
+    grants: Final = requested_grants(
+        None if data is None else data.object_permission,
+        is_proxy_admin=caller.user_role == LitellmUserRoles.PROXY_ADMIN.value,
+    )
+    if grants is not None:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "mcp_auth_profiles cannot change while a key is regenerated. Send it to /key/update."},
+        )
+
+
+def _written_permission_id(response: Mapping[str, object] | None) -> object:
+    data: Final = None if response is None else response.get("data")
+    return data.get("object_permission_id") if isinstance(data, Mapping) else None
+
+
+async def _key_grant_intent(
+    grants: Mapping[str, str],
+    data: UpdateKeyRequest,
+    existing_key_row: LiteLLM_VerificationToken,
+    update_fields: Mapping[str, object],
+    upsert: ObjectPermissionUpsert | None,
+    prisma_client: PrismaClient,
+    *,
+    keep_stored: bool = False,
+) -> PermissionGrantWrite:
+    return await key_update_grant_intent(
+        prisma_client,
+        grants,
+        existing_object_permission_id=existing_key_row.object_permission_id,
+        requested_permission=update_fields.get("object_permission"),
+        permission_record=None if upsert is None else upsert.updates,
+        team_id=data.team_id or existing_key_row.team_id,
+        org_id=data.organization_id or existing_key_row.organization_id,
+        access_group_ids=data.access_group_ids
+        if data.access_group_ids is not None
+        else existing_key_row.access_group_ids,
+        keep_stored=keep_stored,
+    )
+
+
+async def _update_key_row_with_grants(
+    prisma_client: PrismaClient,
+    key: str,
+    update_values: Mapping[str, object],
+    existing_key_row: LiteLLM_VerificationToken,
+    grants: PermissionGrantWrite,
+) -> _KeyUpdateResult:
+    """Write the grants first, so the key's row lock is taken before the permission row's, then the key's own fields
+    in the same transaction."""
+    hashed_token: Final = hash_token_if_needed(key)
+    async with grant_transaction(prisma_client) as tx_ctx:
+        tx: Final[_KeyUpdateTx] = cast(  # cast-ok: the transaction object exposes the same table actions
+            "_KeyUpdateTx", tx_ctx
+        )
+        written: Final = await write_grants_or_refuse(tx_ctx, grants, GrantOwner("key", existing_key_row.token))
+        payload: Final = with_settings_updated_at(
+            prisma_client.jsonify_object(
+                {
+                    **update_values,
+                    **({"object_permission_id": written.object_permission_id} if written.object_permission_id else {}),
+                    "token": hashed_token,
+                }
+            )
+        )
+        updated: Final = await tx.litellm_verificationtoken.update(
+            where={"token": hashed_token},
+            data=await rebase_budget_limits_update(
+                tx, "LiteLLM_VerificationToken", hashed_token, existing_key_row.budget_limits, payload
+            ),
+            include={"object_permission": True},
+        )
+    row: Final = {} if updated is None else updated.model_dump()
+    return {
+        "token": hashed_token,
+        "data": row,
+    }
 
 
 async def _check_customer_header_team_change(
@@ -3780,6 +3867,7 @@ async def _process_single_key_update(
     user_custom_key_update: Callable[..., Awaitable[Mapping[str, object]]] | None = None,
     existing_key_row: LiteLLM_VerificationToken | None = None,
     user_custom_key_policy: Callable[..., Awaitable[Mapping[str, object]]] | None = None,
+    grants: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     """
     Process a single key update with all validations and checks.
@@ -3959,16 +4047,28 @@ async def _process_single_key_update(
         existing_key_row=existing_key_row,
         prisma_client=prisma_client,
     )
-    update_values: Final = await _write_prepared_key_update_object_permission(
-        data_json=key_update_values,
-        upsert=object_permission_upsert,
-        prisma_client=prisma_client,
+    grant_write: Final = (
+        await _key_grant_intent(
+            grants, key_request, existing_key_row, non_default_values, object_permission_upsert, prisma_client
+        )
+        if grants is not None
+        else None
+    )
+    update_values: Final = (
+        key_update_values
+        if grant_write is not None
+        else await _write_prepared_key_update_object_permission(
+            data_json=key_update_values,
+            upsert=object_permission_upsert,
+            prisma_client=prisma_client,
+        )
     )
     response: Final[Mapping[str, object] | None] = await _update_key_row(
         prisma_client,
         cast("str", key_request.key),  # cast-ok: bulk requests contain the key resolved for this row
         update_values,
         existing_key_row,
+        grants=grant_write,
     )
 
     # Permission row first: a key-object miss between the two evictions would re-cache stale grants
@@ -3976,6 +4076,7 @@ async def _process_single_key_update(
         object_permission_ids=(
             existing_key_row.object_permission_id,
             update_values.get("object_permission_id"),
+            _written_permission_id(response),
         ),
         user_api_key_cache=user_api_key_cache,
     )
@@ -4014,6 +4115,7 @@ async def _process_single_key_update(
         updated_key_info = updated_key_info.model_dump()
     elif hasattr(updated_key_info, "dict"):
         updated_key_info = updated_key_info.dict()
+    updated_key_info = dict(await with_stored_grants(prisma_client, updated_key_info, use_writer=True))
 
     updated_key_info.pop("token", None)
 
@@ -4651,7 +4753,11 @@ async def update_key_fn(
     )
 
     try:
-        refuse_unwritten_grants(data.object_permission)
+        grants: Final = requested_grants(
+            data.object_permission, is_proxy_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value
+        )
+        if grants is not None and (data.project_id is not None or "soft_budget" in data.model_fields_set):
+            raise HTTPException(status_code=400, detail={"error": GRANTS_WITH_BUDGET_OR_PROJECT})
         # Validate budget values are not negative and are finite numbers
         if data.max_budget is not None and (not math.isfinite(data.max_budget) or data.max_budget < 0):
             raise HTTPException(
@@ -4741,9 +4847,44 @@ async def update_key_fn(
             existing_key_row=existing_key_row,
             prisma_client=prisma_client,
         )
+        requested_permission_raw: Final = update_fields.get("object_permission")
+        requested_mcp_reach: Final = isinstance(requested_permission_raw, Mapping) and (
+            "mcp_servers" in requested_permission_raw or "mcp_access_groups" in requested_permission_raw
+        )
+        rechecks_key_grants: Final = grants is None and (
+            requested_mcp_reach
+            or (
+                isinstance(existing_key_row.object_permission_id, str)
+                and (
+                    (data.team_id is not None and data.team_id != existing_key_row.team_id)
+                    or (
+                        data.organization_id is not None
+                        and data.organization_id != getattr(existing_key_row, "organization_id", None)
+                    )
+                    or (
+                        data.access_group_ids is not None and data.access_group_ids != existing_key_row.access_group_ids
+                    )
+                )
+            )
+        )
+        grant_write: Final = (
+            await _key_grant_intent(
+                grants if grants is not None else {},
+                data,
+                existing_key_row,
+                update_fields,
+                object_permission_upsert,
+                prisma_client,
+                keep_stored=grants is None,
+            )
+            if grants is not None or rechecks_key_grants
+            else None
+        )
         update_values: Final = (
             update_fields
             if is_project_assignment
+            else key_update_values
+            if grant_write is not None
             else await _write_prepared_key_update_object_permission(
                 data_json=key_update_values,
                 upsert=object_permission_upsert,
@@ -4774,6 +4915,7 @@ async def update_key_fn(
                 key=key,
                 update_values=update_values,
                 existing_key_row=existing_key_row,
+                grants=grant_write,
             )
         )
 
@@ -4783,6 +4925,7 @@ async def update_key_fn(
             object_permission_ids=(
                 existing_key_row.object_permission_id,
                 update_values.get("object_permission_id"),
+                _written_permission_id(response),
             ),
             user_api_key_cache=user_api_key_cache,
         )
@@ -4829,7 +4972,7 @@ async def update_key_fn(
         if response is None:
             raise ValueError("Failed to update key got response = None")
 
-        return {"key": key, **response["data"]}
+        return {"key": key, **await with_stored_grants(prisma_client, response["data"], use_writer=True)}
         # update based on remaining passed in values
     except Exception as e:
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.update_key_fn(): Exception occured - %s", e)
@@ -4941,7 +5084,6 @@ async def bulk_update_keys(
 
     for key_update_item in data.keys:
         try:
-            refuse_unwritten_grants(key_update_item.object_permission)
             updated_key_info = await _process_single_key_update(
                 update_key_request=UpdateKeyRequest.model_validate(key_update_item.model_dump(exclude_unset=True)),
                 user_api_key_dict=user_api_key_dict,
@@ -4952,6 +5094,7 @@ async def bulk_update_keys(
                 llm_router=llm_router,
                 user_custom_key_update=custom_key_update_hook,
                 user_custom_key_policy=custom_key_policy_hook,
+                grants=requested_grants(key_update_item.object_permission, is_proxy_admin=True),
             )
 
             successful_updates.append(
@@ -7121,7 +7264,7 @@ async def regenerate_key_fn(
     Note: This is an Enterprise feature. It requires a premium license to use.
     """
     try:
-        refuse_unwritten_grants(None if data is None else data.object_permission)
+        _refuse_grants_on_regeneration(data, user_api_key_dict)
         from litellm.proxy.proxy_server import (
             hash_token,
             llm_router,
