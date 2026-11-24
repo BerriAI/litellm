@@ -796,3 +796,48 @@ async fn a_profile_with_a_live_session_cannot_be_deleted_until_it_ended() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_new_parent_image_reaches_every_derived_profile_and_a_child_cannot_pick_its_own() {
+    bounded(async {
+        let env = env("sandbox_image_rotation").await;
+        let parent = env.global("base").await;
+        env.grant_to_a(parent).await;
+        let child = env
+            .derive(parent, "child", DeriveRequest::default())
+            .await
+            .unwrap();
+        let grandchild = env
+            .derive(child, "grandchild", DeriveRequest::default())
+            .await
+            .unwrap();
+
+        let child_now = env.svc.get(&env.platform, child).await.unwrap();
+        let mut own_image = child_now.profile.clone();
+        own_image.image = Some(ImageDigest::parse(&format!("sha256:{}", "ee".repeat(32))).unwrap());
+        let refused = env
+            .svc
+            .update(&env.platform, child, child_now.version, own_image)
+            .await;
+        assert_eq!(
+            refused.unwrap_err(),
+            SandboxError::NotTightening(DeriveError::ImageChanged)
+        );
+
+        let rotated = ImageDigest::parse(&format!("sha256:{}", "cd".repeat(32))).unwrap();
+        let current = env.svc.get(&env.platform, parent).await.unwrap();
+        let mut next = current.profile.clone();
+        next.image = Some(rotated.clone());
+        env.svc
+            .update(&env.platform, parent, current.version, next)
+            .await
+            .unwrap();
+        for id in [child, grandchild] {
+            let stored = env.svc.get(&env.platform, id).await.unwrap();
+            assert_eq!(stored.profile.image, Some(rotated.clone()));
+        }
+        env.close().await;
+    })
+    .await;
+}

@@ -185,6 +185,20 @@ fn derive_cannot_loosen_by_dropping_a_limit_or_widening_the_network() {
 }
 
 #[test]
+fn a_host_only_parent_cannot_be_narrowed_to_a_cidr() {
+    let mut host_only = parent();
+    host_only.egress = allowlist(json!([{"host": "8.8.8.8", "port": 53}]));
+    let request = DeriveRequest {
+        egress: Some(allowlist(json!([{"cidr": "8.8.8.0/24"}]))),
+        ..DeriveRequest::default()
+    };
+    assert_eq!(
+        derive(&host_only, &request),
+        Err(DeriveError::EgressNotSubset)
+    );
+}
+
+#[test]
 fn derive_cannot_change_image_or_lower_price() {
     let other = ImageDigest::parse(&format!("sha256:{}", "cd".repeat(32))).unwrap();
     let swapped = DeriveRequest {

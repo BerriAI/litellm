@@ -5443,6 +5443,17 @@ code interpreter：
 - `sandbox_tools` 改为 `sandbox_tools` 表（`owner_org` 可空，`backend` 取 §8.10.13 的 runner 后端之一（含 e2b、opensandbox），`profile_id`；后端凭证只在 runner）。
 - `code_interpreter_interception` 是 §8.6 的内置插件，替换规则、15 分钟缓存、每身份 10 个上限都对等。sandbox 生命周期状态存 Redis（`lgw:sbx:{identity}`）。
 
+**实现回写（E-P9T20，profile、harness 能力矩阵、会话状态机与管理 API）**
+- profile 的派生是纯规则 `domain::sandbox::profile::{derive, check_derived}`。派生值逐项不得超过父值，父值为空表示无上限，子值不得去掉父值已有的上限；`allowed_harnesses` 为子集；egress 白名单为父白名单的子集（父为 `deny_all_except_gateway` 时子只能是同一策略）；镜像与 backend 与父相同（platform_admin 更换父 profile 的镜像时，新镜像在同一事务内传播给全部派生 profile，直接或间接的都包括；父 profile 的 backend 不随派生传播，有派生 profile 时改 backend 被拒绝）；价格（空按 0 比较）不得低于父。同一规则在写入时和父 profile 变化时各检查一次：仓库在父行锁下更新父 profile 时逐个检查存活的子 profile，任何一个不再收紧就拒绝，错误为 422 `not_tightening`。
+- 镜像与 backend 只由 platform_admin 引入。org_admin 不能登记 profile，也不能把自己名下 profile 的镜像或 backend 改成别的值（403）。组织派生需要父 profile 属于本组织，或已向该组织（org 级）授予；只授予 team 或 project 的全局 profile 不能被组织派生。
+- egress 白名单条目是 `{host, port}` 或 IPv4 `{cidr}`。主机条目沿用 `domain::mcp::stdio` 的 `egress_allowed`（IP 字面量走 `domain::net::is_internal_ip`，禁 localhost 与元数据主机名）。CIDR 只接受 IPv4、前缀不小于 8，并逐个 /24 块检查是否触及内网、元数据或集群网段（`is_internal_ip` 只看前三个八位组，所以逐块检查是完备的）；IPv6 CIDR 不接受。白名单至少 1 条、至多 64 条。这是设计里"禁止访问云元数据地址与集群内地址，无论配置如何"的网关侧校验，对 platform_admin 同样生效。
+- 价格经覆盖价发布。profile 写入（创建、价格变化、删除）在同一事务内发布新的 `price_override_versions` revision，条目名 `sandbox_profile/<profile id>`，字段 `sandbox_cost_per_second`、`sandbox_cost_per_session`；未配置价格按 0 发布，所以用量被计量且不会落入 `price_missing`（`unpriced_profile_prices_to_zero_and_is_metered`）。这两个键只在覆盖价内容中有效，目录条目带它们会被报告为不识别（与 `training_cost_per_token` 同法，`lower::is_override_only`）。价格不变的更新不发布 revision。已准入会话保留准入时的价格：`admitted_price` 返回当时的 revision 与价格，`price_at(revision, profile)` 之后仍解析为同一价格。
+- 全局 profile 对组织可见需要 grant：表 `grants` 新增列 `sandbox_profile_id`（资源列 CHECK 与 UNIQUE 同步包含它）。profile 有存活的派生 profile、存活的 `sandbox_tools`，或有未结束的 `harness_sessions` 时不能删除（409 `in_use`）；删除同事务移除其 grants。有存活 tool 使用时不能改 backend。
+- `harness_sessions.status` 的取值与领域状态一致：`creating, ready, running, idle, terminated, lost, expired`（取代 Task 3 的 `closed`、`failed`）。`terminated`、`lost`、`expired` 为终态，没有复活。`Ready` 与 `Idle` 的区别是是否已有过 turn；`DeadlineReached`（最长时限）可从 `ready, idle, running` 进入 `expired`，`HeartbeatTimeout` 可从任意非终态进入 `lost`。
+- harness 预检按参考运行时：先 `max_turns >= 1` 与 `timeout_s > 0`，再按能力矩阵检查 permissions、结构化输出、自定义工具、skills、`disable_tools` 与 resume。矩阵逐字取自 `litellm/llms/*/harness/transformation.py`（tool_loop 不支持 resume 与 skills；codex 只支持 read-only 与 full；ask 只有 deepagents 与 tool_loop）。`allowed_harnesses` 为空表示不允许任何 harness（失败关闭）。
+- `sandbox_tools.config` 是允许清单（`template`、`region`、`timeout_seconds`），其他键一律 400 `invalid_tool_config`，所以后端凭证既不会被存下也不会被返回；tool 的 backend 必须等于其 profile 的 backend。全局 tool 只能引用全局 profile；组织 tool 可引用本组织 profile 或已授予的全局 profile；全局 tool 对组织可见的条件是其 profile 已授予该组织。
+- 管理 API：`/admin/v1/sandbox-profiles`（含 `/grants`）与 `/admin/v1/sandbox-tools`，更新带 `If-Match`。路由只在测试里装配，服务端装配属于 Task 54。会话创建、runner 调用与按 turn 增量结算属于后续任务。
+
 ---
 
 #### 8.23.7 A2A 协议与 agent registry
