@@ -800,3 +800,90 @@ async fn a_redirect_never_carries_the_key_of_a_driver_to_another_address() {
         );
     }
 }
+
+fn content_chars(node: &Value) -> usize {
+    match node {
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| match (key.as_str(), value) {
+                ("content", Value::String(text)) => text.chars().count(),
+                _ => content_chars(value),
+            })
+            .sum(),
+        Value::Array(items) => items.iter().map(content_chars).sum(),
+        _ => 0,
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_structured_conversation_reaches_no_vendor_beyond_the_character_bound() {
+    use litellm_domain::guardrails::input::OversizeOutcome;
+    use litellm_domain::guardrails::input::{OnOversize, ScanScope, apply_oversize};
+    let big = "x".repeat(400);
+    let input = GuardrailInput {
+        direction: Direction::Request,
+        texts: vec![
+            TextRef {
+                path: TextPath::new("/messages/0/content"),
+                text: big.clone(),
+            },
+            TextRef {
+                path: TextPath::new("/messages/1/content"),
+                text: big.clone(),
+            },
+        ],
+        images: Vec::new(),
+        unscannable: Vec::new(),
+        tools: Vec::new(),
+        tool_calls: Vec::new(),
+        structured_messages: Some(vec![message(Role::System, &big), message(Role::User, &big)]),
+        mcp: None,
+        model: ModelGroupId::new(Ulid::from_parts(1, 1)),
+        stream_holdback_chars: None,
+    };
+    let scope = ScanScope {
+        max_input_chars: Some(500),
+        on_oversize: OnOversize::EvaluatePrefix,
+        ..ScanScope::default()
+    };
+    let OversizeOutcome::Prefix { input: cut, .. } = apply_oversize(input, &scope) else {
+        panic!("expected a prefix");
+    };
+    let probe = FakeGuardrailVendor::start().await.unwrap();
+    for (driver, cfg) in all(&probe, &json!({})) {
+        let vendor = FakeGuardrailVendor::start().await.unwrap();
+        vendor.always(Behavior::Json(json!({
+            "flagged": false, "finalAction": "NONE", "action": "passthrough",
+            "revised_response": "", "violation": 0.0,
+        })));
+        let cfg = ResolvedGuardrail {
+            config: with_extra(
+                cfg.config.clone(),
+                &json!({ "api_base": vendor.base().unwrap().to_string() }),
+            ),
+            ..cfg
+        };
+        let egress = loopback(&vendor);
+        let cx = GuardrailCx {
+            cfg: &cfg,
+            mode: Mode::PreCall,
+            input: &cut,
+            egress: egress.as_ref(),
+            models: &NoModels,
+            request: &RequestFacts::default(),
+            now: jiff::Timestamp::now(),
+            units: &UnitMeter::default(),
+        };
+        driver.check(&cx).await.unwrap();
+        let sent: usize = vendor
+            .requests()
+            .iter()
+            .map(|r| content_chars(&body(r)))
+            .sum();
+        assert!(
+            (1..=500).contains(&sent),
+            "{} sent {sent} characters under a bound of 500",
+            driver.name()
+        );
+    }
+}

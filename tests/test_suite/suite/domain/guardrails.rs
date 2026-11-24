@@ -9,8 +9,8 @@ use litellm_domain::guardrails::failure::{
     GuardrailUnavailable, OnFail, fold_failure,
 };
 use litellm_domain::guardrails::input::{
-    Direction, GuardrailInput, OnOversize, OversizeOutcome, ScanScope, TextPath, TextRef,
-    apply_oversize,
+    Direction, GuardrailInput, Message, OnOversize, OversizeOutcome, ScanScope, TextPath, TextRef,
+    Role, apply_oversize,
 };
 use litellm_domain::guardrails::mounts::{
     MountCandidate, MountCandidates, MountSource, RequestGuardrailFields, ResolveOptions,
@@ -717,6 +717,51 @@ fn padding_beyond_max_input_chars_is_not_waved_through() {
     assert_eq!(input.text_chars(), 100);
     assert_eq!(input.texts.len(), 1);
     assert_eq!(prefix.status_floor(), Some(GuardrailStatus::Flagged));
+
+    let structured = GuardrailInput {
+        structured_messages: Some(vec![
+            Message {
+                role: Role::User,
+                text: format!("ok{}", "a".repeat(98)),
+            },
+            Message {
+                role: Role::Assistant,
+                text: "tail".to_owned(),
+            },
+        ]),
+        ..padded.clone()
+    };
+    let OversizeOutcome::Prefix { input: cut, .. } =
+        apply_oversize(structured, &scope(100, OnOversize::EvaluatePrefix))
+    else {
+        panic!("expected a prefix");
+    };
+    let kept = cut.structured_messages.unwrap();
+    assert_eq!(
+        kept.iter().map(|m| m.text.chars().count()).sum::<usize>(),
+        100
+    );
+    assert_eq!(
+        kept.len(),
+        1,
+        "the structured messages are cut with the texts"
+    );
+    let edge = GuardrailInput {
+        structured_messages: Some(vec![Message {
+            role: Role::User,
+            text: "b".repeat(101),
+        }]),
+        ..padded.clone()
+    };
+    let OversizeOutcome::Prefix { input: cut, .. } =
+        apply_oversize(edge, &scope(100, OnOversize::EvaluatePrefix))
+    else {
+        panic!("expected a prefix");
+    };
+    assert_eq!(
+        cut.structured_messages.unwrap()[0].text.chars().count(),
+        100
+    );
 
     let skipped = apply_oversize(padded.clone(), &scope(100, OnOversize::Skip));
     assert_eq!(skipped, OversizeOutcome::Skipped { unscanned_chars: 4 });
