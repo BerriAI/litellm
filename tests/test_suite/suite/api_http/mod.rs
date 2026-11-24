@@ -51,6 +51,7 @@ mod skills_routes;
 mod files_routes;
 mod gemini_routes;
 mod media_routes;
+mod memory_routes;
 mod passthrough_routes;
 mod passthrough_ws_routes;
 mod realtime_routes;

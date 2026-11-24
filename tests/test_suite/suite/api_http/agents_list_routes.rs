@@ -33,7 +33,9 @@ use crate::support::bounded;
 
 const CANARY: &str = "canary-list-5d21";
 
-struct ViaServices<A: ApiAuthentication>(Arc<litellm_app::inference::PipelineServices<A>>);
+pub(super) struct ViaServices<A: ApiAuthentication>(
+    pub(super) Arc<litellm_app::inference::PipelineServices<A>>,
+);
 
 impl<A: ApiAuthentication + 'static> ApiAuthentication for ViaServices<A> {
     async fn authenticate_inference(
