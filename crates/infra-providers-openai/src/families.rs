@@ -24,6 +24,7 @@ use litellm_infra_providers_core::exchange::{
 use litellm_infra_providers_core::form::{FilePart, Form};
 use litellm_infra_providers_core::transport::{PodRoute, Transport};
 use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::decisions::DecisionsProvider;
 use litellm_ports::provider::{
     AssistantsProvider, AudioProvider, BatchesProvider, Call, CancelAck, Capabilities,
     ContainersProvider, Created, DeleteOutcome, DeploymentView, EvalsProvider, FamilyPorts,
@@ -106,6 +107,7 @@ impl OpenAiFamilies {
                 images: Some(Arc::clone(&adapter) as Arc<dyn ImagesProvider>),
                 audio: Some(Arc::clone(&adapter) as Arc<dyn AudioProvider>),
                 moderations: Some(Arc::clone(&adapter) as Arc<dyn ModerationsProvider>),
+                decisions: Some(Arc::clone(&adapter) as Arc<dyn DecisionsProvider>),
                 video: Some(Arc::clone(&adapter) as Arc<dyn VideoProvider>),
                 realtime: Some(Arc::clone(&adapter) as Arc<dyn RealtimeProvider>),
                 files: Some(Arc::clone(&adapter) as Arc<dyn FilesProvider>),
@@ -136,6 +138,7 @@ impl Provider for OpenAiFamilies {
             Protocol::Translation,
             Protocol::Speech,
             Protocol::Moderations,
+            Protocol::Decisions,
         ]
         .into_iter()
         .collect();

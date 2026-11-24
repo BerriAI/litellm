@@ -6,6 +6,7 @@ pub mod adapter;
 pub mod azure_hosts;
 pub mod bound;
 pub mod deadline;
+pub mod decisions;
 pub mod error;
 pub mod events;
 pub mod exchange;
