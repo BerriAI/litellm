@@ -11,13 +11,13 @@ use litellm_domain::alerting::{
     AlertPattern, AlertRoute, AlertType, BudgetScope, Level, RouteScope, Silence,
 };
 use litellm_domain::ids::{
-    ChannelId, CredentialId, DeploymentId, OperationId, OrgId, RequestId, TeamId,
+    ChannelId, CredentialId, DeploymentId, IntegrationId, OperationId, OrgId, RequestId, TeamId,
 };
 use litellm_ports::alerting::{
     AlertAdminExtraRepo, AlertAdminRepo, AlertDelivery, AlertRepo, AlertStateRow, ChannelKind,
     ChannelRow, ConsumerLag, CoreChannelRepo, DetectorSetting, EmailEventRow, EmailEventSettings,
-    EmailEventSettingsStore, HangingOperation, HangingRepo, HistoryRow, RecipientRepo, StoredRoute,
-    StoredSilence,
+    EmailEventSettingsStore, FailedJob, FailedJobs, HangingOperation, HangingRepo, HistoryRow,
+    ProblemCursor, ProblemCursors, ProblemState, RecipientRepo, StoredRoute, StoredSilence,
 };
 use litellm_ports::integration::RepoError;
 use litellm_ports::tenancy::AuditEntry;
@@ -1076,6 +1076,64 @@ impl AlertAdminExtraRepo for PgAlerts {
             .await
             .map_err(repo_db)?;
             tx.commit().await.map_err(repo_db)
+        })
+    }
+}
+
+impl ProblemCursors for PgAlerts {
+    fn problem_cursors(&self) -> Boxed<'_, Result<Vec<ProblemCursor>, RepoError>> {
+        Box::pin(async move {
+            let rows = sqlx::query!(
+                r#"SELECT i.id AS "id!", i.org_id, i.kind AS "kind!", c.state AS "state!"
+                     FROM integrations i
+                     JOIN integration_cursors c ON c.integration_id = i.id
+                    WHERE c.state IN ('misconfigured', 'stalled') AND i.kind <> 'internal'
+                    ORDER BY i.id"#
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|row| {
+                    let state = match row.state.as_str() {
+                        "misconfigured" => ProblemState::Misconfigured,
+                        "stalled" => ProblemState::Stalled,
+                        _ => return None,
+                    };
+                    Some(ProblemCursor {
+                        integration: IntegrationId::new(from_uuid(row.id)),
+                        org: row.org_id.map(|org| OrgId::new(from_uuid(org))),
+                        kind: row.kind,
+                        state,
+                    })
+                })
+                .collect())
+        })
+    }
+}
+
+impl FailedJobs for PgAlerts {
+    fn failed_jobs(&self, at_least: u32) -> Boxed<'_, Result<Vec<FailedJob>, RepoError>> {
+        Box::pin(async move {
+            let floor = i32::try_from(at_least).unwrap_or(i32::MAX);
+            let rows = sqlx::query!(
+                r#"SELECT job_name AS "job_name!", consecutive_failures AS "failures!"
+                     FROM job_runs
+                    WHERE consecutive_failures >= $1
+                    ORDER BY job_name"#,
+                floor
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repo_db)?;
+            Ok(rows
+                .into_iter()
+                .map(|row| FailedJob {
+                    name: row.job_name,
+                    failures: u32::try_from(row.failures).unwrap_or(0),
+                })
+                .collect())
         })
     }
 }

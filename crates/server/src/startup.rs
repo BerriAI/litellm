@@ -125,7 +125,7 @@ use litellm_infra_telemetry::otlp::{
 use litellm_infra_telemetry::sentry::{SentryClient, SentryConfig, install_panic_hook};
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_infra_tokenizer::{builtin_names, load_builtin};
-use litellm_ports::alerting::DbFailureClass;
+use litellm_ports::alerting::{DbFailureClass, OpsAlertWriter};
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
 use litellm_ports::clock::Clock;
 use litellm_ports::clock::{IdGen, RandomDraw};
@@ -542,6 +542,7 @@ async fn start(
             providers: &providers,
             health: Arc::clone(&health_store) as Arc<dyn HealthStore>,
             instance,
+            ops: p8_core.ops(),
         },
     )?;
     for job in identity.jobs(&pools)? {
@@ -932,6 +933,7 @@ struct UpstreamJobs<'a> {
     providers: &'a ProviderServices,
     health: Arc<dyn HealthStore>,
     instance: InstanceId,
+    ops: Arc<dyn OpsAlertWriter>,
 }
 
 fn tokenizers(cfg: &BootstrapConfig) -> Result<Tokenizers, StartupError> {
@@ -1737,6 +1739,7 @@ fn scheduler(
         envelope: keyring,
         ttl: cfg.heartbeat.ttl,
         batch: REWRAP_BATCH,
+        blocked_alerts: Some(Arc::clone(&upstream.ops)),
     }));
     if let (Some(source), Some(refresh)) = (boot.catalog_source.clone(), &cfg.catalog.refresh) {
         jobs.register(Box::new(CatalogRefreshJob {
@@ -1802,6 +1805,7 @@ fn scheduler(
         providers,
         health,
         instance,
+        ops: _,
     } = upstream;
     jobs.register(Box::new(ModelDiscovery {
         snapshot: snapshot.clone(),

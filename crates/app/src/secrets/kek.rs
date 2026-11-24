@@ -6,8 +6,11 @@
 //! a `SealedRecord` in an instance's snapshot keeps opening with the old KEK, which every
 //! instance must hold until the rotation completes (guarded registration guarantees it).
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use litellm_domain::alerting::AlertType;
+use litellm_ports::alerting::{OpsAlert, OpsAlertWriter};
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::ops::InstanceRegistry;
 use litellm_ports::secrets::{
@@ -22,7 +25,7 @@ const REWRAP_PERIOD: Duration = Duration::from_secs(30);
 
 /// Activates a requested KEK once every live instance holds it, then rewraps every data key
 /// under it in batches of `batch` and closes the rotation (leader-elected, admin only).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KekRewrapJob<S, D, R, E> {
     pub store: S,
     pub deks: D,
@@ -31,6 +34,8 @@ pub struct KekRewrapJob<S, D, R, E> {
     /// Heartbeat TTL: instances seen within it count for the gate, ready or not.
     pub ttl: Duration,
     pub batch: u32,
+    /// Told when the rotation cannot proceed because a live instance lacks the target KEK.
+    pub blocked_alerts: Option<Arc<dyn OpsAlertWriter>>,
 }
 
 impl<S: KekStore, D: WrappedDekRepo, R: InstanceRegistry, E: Envelope> KekRewrapJob<S, D, R, E> {
@@ -51,6 +56,8 @@ impl<S: KekStore, D: WrappedDekRepo, R: InstanceRegistry, E: Envelope> KekRewrap
                     ActivateOutcome::Activated(activated) => state = activated,
                     // An instance without the target registered after the gate was read.
                     ActivateOutcome::InstancesMissing => {
+                        self.alert_blocked(&target, "an instance without the target appeared")
+                            .await;
                         tracing::warn!(
                             event = "kek_rotation_waiting",
                             target = %target.0,
@@ -64,6 +71,22 @@ impl<S: KekStore, D: WrappedDekRepo, R: InstanceRegistry, E: Envelope> KekRewrap
             RewrapPhase::Rewrapping => {}
         }
         self.rewrap_all(lease, &state.active).await
+    }
+
+    async fn alert_blocked(&self, target: &KekId, reason: &str) {
+        let Some(alerts) = &self.blocked_alerts else {
+            return;
+        };
+        let alert = OpsAlert {
+            alert_type: AlertType::KekRotationBlocked,
+            level: AlertType::KekRotationBlocked.default_level(),
+            org: None,
+            summary: format!("kek rotation to `{}` is blocked", target.0),
+            detail: serde_json::json!({ "target": target.0, "reason": reason }),
+        };
+        if let Err(error) = alerts.emit(&alert).await {
+            tracing::warn!(%error, "kek rotation blocked alert was not written");
+        }
     }
 
     /// Whether every live instance holds `target`; logs the ones that do not.
@@ -84,6 +107,8 @@ impl<S: KekStore, D: WrappedDekRepo, R: InstanceRegistry, E: Envelope> KekRewrap
             target = %target.0,
             missing = %missing.join(",")
         );
+        self.alert_blocked(target, "live instances do not hold the target")
+            .await;
         Ok(false)
     }
 

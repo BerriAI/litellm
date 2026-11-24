@@ -13,10 +13,10 @@ use litellm_api_http::integrations::{self as integrations_http, IntegrationsApi}
 use litellm_app::alerting::{
     AlertAdmin, AlertAdminParts, AlertPipelineWatchdog, AlertRouter, AlertSidecar, ChannelEnv,
     ChannelSender, DeprecationDetector, DetectorSettings, EgressChannelEnv,
-    EmailInvitationDelivery, FallbackReport, HangingDetector, OutageDetector,
+    EmailInvitationDelivery, FallbackReport, HangingDetector, JobFailureWatch, OutageDetector,
     ProjectedLimitDetector, ROUTER_NAME, RetryPolicy, SettlementFailureCounter, SidecarTargets,
-    SlowDetector, SpendCaptureCheck, SpendReports, SpendSettings, TrackingDetector,
-    UserSpendDetector,
+    SlowDetector, SpendCaptureCheck, SpendReports, SpendSettings, StateAlertSweeper,
+    TrackingDetector, UserSpendDetector,
 };
 use litellm_app::config::SnapshotHandle;
 use litellm_app::guardrails::binder::{RequestModelsFactory, SnapshotGuardrailBinder};
@@ -60,8 +60,8 @@ use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_ports::alerting::{
     AlertAdminExtraRepo, AlertAdminRepo, AlertChannel, AlertRepo, AlertWindows, ChannelKind,
-    ConsumerLag, CoreChannelRepo, EmailError, EmailEventSettings, EmailSender, Mail,
-    OpsAlertWriter, RecipientRepo, SettlementObserver, SpendAlertSource,
+    ConsumerLag, CoreChannelRepo, EmailError, EmailEventSettings, EmailSender, FailedJobs, Mail,
+    OpsAlertWriter, ProblemCursors, RecipientRepo, SettlementObserver, SpendAlertSource,
 };
 use litellm_ports::clock::{Clock, IdGen, RandomDraw};
 use litellm_ports::egress::{DriverRegistry, EgressProvider, EndpointPolicy, GuardrailRegistry};
@@ -266,6 +266,10 @@ pub(crate) fn core(parts: CoreParts<'_>) -> Core {
 }
 
 impl Core {
+    pub(crate) fn ops(&self) -> Arc<dyn OpsAlertWriter> {
+        Arc::clone(&self.ops) as Arc<dyn OpsAlertWriter>
+    }
+
     /// Invitation links reach the invited address through the platform SMTP channel only.
     pub(crate) fn invitation_delivery(&self) -> MailDelivery {
         EmailInvitationDelivery::new(
@@ -724,6 +728,14 @@ impl P8 {
                     entitlement: Arc::clone(&self.entitlement),
                     clock: clock(),
                 },
+            )),
+            Box::new(StateAlertSweeper::new(
+                Arc::clone(&self.alerts) as Arc<dyn ProblemCursors>,
+                ops(),
+            )),
+            Box::new(JobFailureWatch::new(
+                Arc::clone(&self.alerts) as Arc<dyn FailedJobs>,
+                ops(),
             )),
             Box::new(WatchdogJob(AlertPipelineWatchdog::new(
                 Arc::clone(&self.alerts) as Arc<dyn ConsumerLag>,

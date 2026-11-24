@@ -649,3 +649,45 @@ pub trait AlertAdminExtraRepo: Send + Sync {
         org: Option<OrgId>,
     ) -> BoxFuture<'a, Result<(), RepoError>>;
 }
+
+/// A cursor state that needs an operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProblemState {
+    Misconfigured,
+    Stalled,
+}
+
+impl ProblemState {
+    pub fn name(self) -> &'static str {
+        match self {
+            ProblemState::Misconfigured => "misconfigured",
+            ProblemState::Stalled => "stalled",
+        }
+    }
+}
+
+/// A destination whose cursor is `misconfigured` or `stalled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProblemCursor {
+    pub integration: litellm_domain::ids::IntegrationId,
+    pub org: Option<OrgId>,
+    pub kind: String,
+    pub state: ProblemState,
+}
+
+/// The destinations that need an operator, read from their stored cursor state.
+pub trait ProblemCursors: Send + Sync {
+    fn problem_cursors(&self) -> BoxFuture<'_, Result<Vec<ProblemCursor>, RepoError>>;
+}
+
+/// A leader-elected job whose last runs all failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedJob {
+    pub name: String,
+    pub failures: u32,
+}
+
+/// The jobs that failed `at_least` runs in a row.
+pub trait FailedJobs: Send + Sync {
+    fn failed_jobs(&self, at_least: u32) -> BoxFuture<'_, Result<Vec<FailedJob>, RepoError>>;
+}
