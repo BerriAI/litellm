@@ -7,17 +7,17 @@ use litellm_test_suite::workspace_root;
 
 const P8_DRIVER: &str = r#"
 [[driver]]
-id = "azure/prompt_shield"
+id = "fixture/vendor_x"
 owner = "p8"
 crate = "infra-guardrails-saas"
-driver = "PromptShieldDriver"
-aliases = ["azure_prompt_shield"]
-legacy_names = ["prompt_shield"]
+driver = "FixtureVendorDriver"
+aliases = ["fixture_vendor_alias"]
+legacy_names = ["fixture_vendor_old"]
 supported_modes = ["pre_call", "during_call"]
 inspects = ["texts"]
 capabilities = ["block"]
 cost_units = ["text_records"]
-config_schema = "prompt_shield"
+config_schema = "fixture_vendor_old"
 secrets = ["api_key"]
 request_overridable = []
 data_categories = ["content"]
@@ -62,23 +62,23 @@ fn a_p8_driver_renders_the_server_registry_and_all_of_its_names() {
     let files = render(&manifest);
     let kind = files.iter().find(|f| f.path == DRIVER_KIND_PATH).unwrap();
     for name in [
-        "azure/prompt_shield",
-        "azure_prompt_shield",
-        "prompt_shield",
+        "fixture/vendor_x",
+        "fixture_vendor_alias",
+        "fixture_vendor_old",
     ] {
         assert!(
             kind.content.contains(&format!("\"{name}\" => Some(")),
             "{name}"
         );
     }
-    assert!(kind.content.contains("AzurePromptShield"));
+    assert!(kind.content.contains("FixtureVendorX"));
     let registry = files
         .iter()
         .find(|f| f.path == SERVER_REGISTRY_PATH)
         .unwrap();
     assert!(registry.content.contains(
-        "registry.register(&[\"azure/prompt_shield\", \"azure_prompt_shield\", \"prompt_shield\"], \
-         Arc::new(litellm_infra_guardrails_saas::PromptShieldDriver::new()))?"
+        "registry.register(&[\"fixture/vendor_x\", \"fixture_vendor_alias\", \"fixture_vendor_old\"], \
+         Arc::new(litellm_infra_guardrails_saas::FixtureVendorDriver::new()))?"
     ));
 }
 
@@ -104,13 +104,13 @@ fn the_manifest_rejects_what_would_generate_a_broken_registry() {
         ),
         (
             "registered twice",
-            P8_DRIVER.replace("azure/prompt_shield", "mcp_jwt_signer"),
+            P8_DRIVER.replace("fixture/vendor_x", "mcp_jwt_signer"),
         ),
         (
             "registered twice",
             P8_DRIVER.replace(
-                "legacy_names = [\"prompt_shield\"]",
-                "legacy_names = [\"azure_prompt_shield\"]",
+                "legacy_names = [\"fixture_vendor_old\"]",
+                "legacy_names = [\"fixture_vendor_alias\"]",
             ),
         ),
         ("unknown mode", P8_DRIVER.replace("during_call", "mid_call")),
@@ -140,7 +140,7 @@ fn unknown_manifest_fields_and_bad_ids_are_refused() {
         parse_manifest(&with_entry(&extra_field)),
         Err(XtaskError::Manifest(_))
     ));
-    let bad_id = P8_DRIVER.replace("azure/prompt_shield", "Azure Shield");
+    let bad_id = P8_DRIVER.replace("fixture/vendor_x", "Azure Shield");
     assert!(rejection(&bad_id).contains("id must be"));
 }
 
@@ -198,9 +198,9 @@ fn a_manifest_license_feature_and_overridable_keys_render_into_the_driver_kind()
     let files = render(&parse_manifest(&with_entry(&entry)).unwrap());
     let kind = files.iter().find(|f| f.path == DRIVER_KIND_PATH).unwrap();
     for line in [
-        "DriverKind::AzurePromptShield => &[DataCategory::Content, DataCategory::Tools],",
-        "DriverKind::AzurePromptShield => &[\"threshold\"],",
-        "DriverKind::AzurePromptShield => Some(FeatureId::EntGuardrailLlmGuard),",
+        "DriverKind::FixtureVendorX => &[DataCategory::Content, DataCategory::Tools],",
+        "DriverKind::FixtureVendorX => &[\"threshold\"],",
+        "DriverKind::FixtureVendorX => Some(FeatureId::EntGuardrailLlmGuard),",
     ] {
         assert!(kind.content.contains(line), "{line}");
     }
@@ -216,7 +216,7 @@ fn a_default_api_base_renders_and_must_be_an_http_url() {
     let kind = files.iter().find(|f| f.path == DRIVER_KIND_PATH).unwrap();
     assert!(
         kind.content
-            .contains("DriverKind::AzurePromptShield => Some(\"https://vendor.example/api\"),")
+            .contains("DriverKind::FixtureVendorX => Some(\"https://vendor.example/api\"),")
     );
     for bad in ["not a url", "ftp://vendor.example/api", ""] {
         let why = rejection(&P8_DRIVER.replace(
@@ -235,9 +235,12 @@ fn a_preset_names_a_registered_driver_and_carries_its_own_license_feature() {
                 "owner = \"p8\"",
                 &format!("owner = \"p8\"\npreset_of = \"{base}\""),
             )
-            .replace("azure/prompt_shield", "a_preset")
-            .replace("aliases = [\"azure_prompt_shield\"]", "aliases = []")
-            .replace("legacy_names = [\"prompt_shield\"]", "legacy_names = []")
+            .replace("fixture/vendor_x", "a_preset")
+            .replace("aliases = [\"fixture_vendor_alias\"]", "aliases = []")
+            .replace(
+                "legacy_names = [\"fixture_vendor_old\"]",
+                "legacy_names = []",
+            )
             + feature
     };
     let licensed = "license_feature = \"ent_guardrail.banned_keywords\"\n";

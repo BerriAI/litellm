@@ -460,14 +460,14 @@ async fn a_call_bound_outside_the_allowed_range_is_refused_on_every_azure_driver
 fn every_driver(
     vendor: &FakeGuardrailVendor,
     extra: Value,
-) -> [(Box<dyn GuardrailDriver>, ResolvedGuardrail); 3] {
+) -> Vec<(Box<dyn GuardrailDriver>, ResolvedGuardrail)> {
     let mut bedrock = bedrock_config(vendor);
     let mut azure = config(vendor, json!({}));
     for (key, value) in extra.as_object().unwrap() {
         bedrock[key] = value.clone();
         azure[key] = value.clone();
     }
-    [
+    let mut all: Vec<(Box<dyn GuardrailDriver>, ResolvedGuardrail)> = vec![
         (
             Box::new(BedrockDriver::new()),
             guardrail(bedrock, &static_keys()),
@@ -477,7 +477,9 @@ fn every_driver(
             keyed(azure.clone()),
         ),
         (Box::new(AzurePromptShieldDriver::new()), keyed(azure)),
-    ]
+    ];
+    all.extend(super::cloud_c::drivers(vendor, &extra));
+    all
 }
 
 #[tokio::test]
@@ -552,7 +554,8 @@ async fn a_cloud_driver_without_its_own_secrets_sends_nothing() {
 
 #[tokio::test]
 async fn a_redirect_never_carries_the_credentials_of_a_cloud_driver_to_another_address() {
-    for index in 0..3 {
+    let count = every_driver(&FakeGuardrailVendor::start().await.unwrap(), json!({})).len();
+    for index in 0..count {
         let vendor = FakeGuardrailVendor::start().await.unwrap();
         let landing = FakeGuardrailVendor::start().await.unwrap();
         vendor.always(Behavior::Redirect(landing.base().unwrap().to_string()));

@@ -5,8 +5,9 @@
 //!
 //! The shape of the call is from the public API reference (`ApplyGuardrail`,
 //! `GuardrailContentBlock`, `GuardrailTextBlock`). Not taken from it, and so declared here and
-//! marked unverified: the signing name and the default host of the runtime endpoint. Images are
-//! not sent: the reference does not say how their bytes are encoded.
+//! marked unverified: the signing name. `api_base` is required (the host depends on the region and
+//! the gateway pins its egress to the configured origin). Images are not sent: the reference
+//! does not say how their bytes are encoded.
 
 use std::num::NonZeroU64;
 use std::time::SystemTime;
@@ -18,9 +19,7 @@ use http::header::CONTENT_TYPE;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::{Direction, TextRef};
-use litellm_domain::guardrails::verdict::{
-    Detection, DetectionLabel, GuardrailEdits, TextEdit, Verdict,
-};
+use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::usage::GuardrailUnitName;
 use litellm_infra_cloud_auth::aws::{AwsAuth, AwsAuthConfig, is_valid_region};
 use litellm_infra_guardrails_core::config::{invalid, parse};
@@ -36,7 +35,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::common::{Piece, blocked, checked_base, max_calls, pieces, within_bound};
+use crate::common::{Piece, blocked, checked_base, max_calls, pieces, rewritten, within_bound};
 
 const SIGNING_SERVICE: &str = "bedrock";
 const ACCESS_KEY: &str = "access_key_id";
@@ -72,7 +71,7 @@ struct Config {
     guardrail_id: String,
     guardrail_version: String,
     region: String,
-    api_base: Option<String>,
+    api_base: String,
     #[serde(default)]
     allow_insecure_http: bool,
     max_chunk_chars: Option<usize>,
@@ -145,10 +144,7 @@ fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
             return Err(invalid(&format!("secrets.{key}")));
         }
     }
-    let raw = wire
-        .api_base
-        .unwrap_or_else(|| format!("https://bedrock-runtime.{}.amazonaws.com", wire.region));
-    let base = checked_base(&raw, wire.allow_insecure_http)?;
+    let base = checked_base(&wire.api_base, wire.allow_insecure_http)?;
     let max_chunk_chars = wire.max_chunk_chars.unwrap_or(DEFAULT_CHUNK_CHARS);
     if !CHUNK_RANGE.contains(&max_chunk_chars) {
         return Err(invalid("max_chunk_chars"));
@@ -419,37 +415,7 @@ impl GuardrailDriver for BedrockDriver {
             if replaced.iter().all(Option::is_none) {
                 return Ok(Verdict::Allow);
             }
-            let report = Detection {
-                categories: DetectionLabel::new(CATEGORY).into_iter().collect(),
-                score: None,
-                entities: Vec::new(),
-            };
-            if !matches!(cx.mode, Mode::PreCall | Mode::PostCall) {
-                return Ok(Verdict::Flag(report));
-            }
-            let edits = texts
-                .iter()
-                .enumerate()
-                .map(|(index, text)| TextEdit {
-                    path: text.path.clone(),
-                    span: None,
-                    replacement: pieces
-                        .iter()
-                        .zip(&replaced)
-                        .filter(|(piece, _)| piece.text == index)
-                        .map(|(piece, out)| out.as_deref().unwrap_or(&piece.body))
-                        .collect::<String>(),
-                })
-                .filter(|edit| {
-                    texts
-                        .iter()
-                        .any(|t| t.path == edit.path && t.text != edit.replacement)
-                })
-                .collect();
-            Ok(Verdict::Modify(GuardrailEdits {
-                texts: edits,
-                ..GuardrailEdits::default()
-            }))
+            Ok(rewritten(cx.mode, CATEGORY, &texts, &pieces, &replaced))
         })
     }
 
