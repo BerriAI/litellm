@@ -1,18 +1,20 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chooseSelectOption, renderWithProviders, testQueryClient } from "../../../tests/test-utils";
 import { KeyResponse } from "../key_team_helpers/key_list";
 import { MODEL_MAX_BUDGET_PREMIUM_HINT } from "../key_team_helpers/ModelMaxBudgetEditor";
 import i18n from "@/i18n/i18n";
 import {
   fetchMCPServers,
+  fetchMCPToolsets,
   getPassThroughEndpointsCall,
   getPoliciesList,
   getUiSettings,
   getPromptsList,
   listMCPTools,
   modelAvailableCall,
+  teamInfoCall,
   vectorStoreListCall,
 } from "../networking";
 import { toast } from "@/lib/toast";
@@ -25,9 +27,11 @@ vi.mock("@/app/(dashboard)/hooks/useCan", () => ({
 }));
 
 vi.mock("../networking", async () => {
-  const actual = await vi.importActual("../networking");
+  const actual = await vi.importActual<typeof import("../networking")>("../networking");
   return {
     ...actual,
+    fetchMCPToolsets: vi.fn(actual.fetchMCPToolsets),
+    teamInfoCall: vi.fn(actual.teamInfoCall),
     getUiSettings: vi.fn().mockResolvedValue({ values: {} }),
     getPromptsList: vi.fn().mockResolvedValue({
       prompts: [{ prompt_id: "prompt-1" }, { prompt_id: "prompt-2" }],
@@ -188,6 +192,8 @@ const optionByContent = (label: string): HTMLElement | undefined =>
   visibleOptions().find((el) => el.textContent === label);
 
 describe("KeyEditView", () => {
+  const anyServerList = expect.toBeOneOf([undefined, expect.any(Array)]);
+
   const MOCK_KEY_DATA: KeyResponse = {
     token: "test-token-123",
     token_id: "test-token-123",
@@ -315,6 +321,7 @@ describe("KeyEditView", () => {
             }),
           }),
           expect.any(Array),
+          anyServerList,
         );
       });
     });
@@ -336,6 +343,7 @@ describe("KeyEditView", () => {
             }),
           }),
           expect.any(Array),
+          anyServerList,
         );
       });
     });
@@ -684,6 +692,7 @@ describe("KeyEditView", () => {
       expect(onSubmitMock).toHaveBeenCalledWith(
         expect.objectContaining({ throttle_on_budget_exceeded: true }),
         expect.any(Array),
+        anyServerList,
       );
     });
   });
@@ -717,6 +726,7 @@ describe("KeyEditView", () => {
       expect(onSubmitMock).toHaveBeenCalledWith(
         expect.objectContaining({ enable_prompt_caching: true }),
         expect.any(Array),
+        anyServerList,
       );
     });
   });
@@ -1090,7 +1100,9 @@ describe("KeyEditView", () => {
       metadata: JSON.stringify({ note: "new" }, null, 2),
       vector_stores: ["store-new"],
     };
-    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining(expected), expect.any(Array)));
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining(expected), expect.any(Array), anyServerList),
+    );
     const [, dirtyFields] = onSubmit.mock.calls[0];
     expect(dirtyFields).toContain("max_budget");
     expect(dirtyFields).not.toContain("rpm_limit");
@@ -1193,7 +1205,11 @@ describe("KeyEditView", () => {
     await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
 
     await waitFor(() =>
-      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ max_budget: 25 }), expect.any(Array)),
+      expect(onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({ max_budget: 25 }),
+        expect.any(Array),
+        anyServerList,
+      ),
     );
   });
 
@@ -1220,7 +1236,11 @@ describe("KeyEditView", () => {
     await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
 
     await waitFor(() =>
-      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ max_budget: 25 }), expect.any(Array)),
+      expect(onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({ max_budget: 25 }),
+        expect.any(Array),
+        anyServerList,
+      ),
     );
   });
 
@@ -1893,6 +1913,183 @@ describe("KeyEditView", () => {
       expect(selector).toHaveAttribute("data-user-id", "owner-7");
     });
 
+    it.each([
+      ["U2-team-key-without-an-entry-follows-the-team", undefined, "None (team or default)"],
+      ["G6-team-key-with-default-pins-the-default", { "srv-a": "default" }, "Default profile"],
+      ["U2-team-key-with-a-profile-shows-it", { "srv-a": "wiki-bots" }, "wiki-bots"],
+    ])("%s", async (_row, grants, shown) => {
+      vi.mocked(fetchMCPServers).mockResolvedValue([
+        {
+          server_id: "srv-a",
+          server_name: "team-wiki",
+          url: "https://srv-a.example",
+          transport: "http",
+          auth_type: "none",
+          additional_auth: [{ id: "wiki-bots", auth_type: "api_key" }],
+          created_at: "",
+          created_by: "",
+          updated_at: "",
+          updated_by: "",
+        },
+      ]);
+      vi.mocked(fetchMCPToolsets).mockResolvedValue([]);
+      vi.mocked(teamInfoCall).mockResolvedValue({ team_info: { team_id: "group-maple", object_permission: {} } });
+      testQueryClient.clear();
+      renderWithProviders(
+        <KeyEditView
+          keyData={{
+            ...MOCK_KEY_DATA,
+            team_id: "group-maple",
+            object_permission: { mcp_servers: ["srv-a"], mcp_auth_profiles: grants },
+          }}
+          onCancel={() => {}}
+          onSubmit={vi.fn()}
+          accessToken=""
+          userID=""
+          userRole="Admin"
+          premiumUser={false}
+        />,
+      );
+
+      expect(await screen.findByLabelText("team-wiki")).toHaveTextContent(shown);
+      vi.mocked(fetchMCPServers).mockResolvedValue([]);
+    });
+
+    describe("auth profile picker reach", () => {
+      const ticketsServer = {
+        server_id: "tickets",
+        server_name: "tickets",
+        url: "https://tickets.example",
+        transport: "http",
+        auth_type: "none",
+        additional_auth: [{ id: "tickets-bots", auth_type: "api_key" }],
+        created_at: "",
+        created_by: "",
+        updated_at: "",
+        updated_by: "",
+      };
+      const ticketsRead = {
+        toolset_id: "tickets-read",
+        toolset_name: "tickets-read",
+        tools: [{ server_id: "tickets", tool_name: "list_tickets" }],
+      };
+      const renderKey = (objectPermission: KeyResponse["object_permission"], userRole = "Admin") =>
+        renderWithProviders(
+          <KeyEditView
+            keyData={{ ...MOCK_KEY_DATA, team_id: "group-maple", object_permission: objectPermission }}
+            onCancel={() => {}}
+            onSubmit={vi.fn()}
+            accessToken=""
+            userID=""
+            userRole={userRole}
+            premiumUser={false}
+          />,
+        );
+
+      beforeEach(() => {
+        testQueryClient.clear();
+        vi.mocked(fetchMCPServers).mockResolvedValue([ticketsServer]);
+        vi.mocked(fetchMCPToolsets).mockResolvedValue([ticketsRead]);
+        vi.mocked(teamInfoCall).mockResolvedValue({ team_info: { team_id: "group-maple", object_permission: {} } });
+      });
+
+      afterEach(() => {
+        vi.mocked(fetchMCPServers).mockResolvedValue([]);
+      });
+
+      it("U2-picker-per-toolset-server", async () => {
+        renderKey({ mcp_toolsets: ["tickets-read"], mcp_auth_profiles: { tickets: "tickets-bots" } });
+
+        expect(await screen.findByLabelText("tickets")).toHaveTextContent("tickets-bots");
+      });
+
+      const wikiServer = { ...ticketsServer, server_id: "wiki", server_name: "wiki" };
+
+      it.each<{
+        row: string;
+        team: Record<string, unknown>;
+        key: Record<string, unknown>;
+        open: boolean;
+        shown: string[];
+        hidden: string[];
+      }>([
+        {
+          row: "U2-key-picker-shows-team-inherited-server",
+          team: { mcp_servers: ["tickets"] },
+          key: {},
+          open: false,
+          shown: ["tickets"],
+          hidden: ["wiki"],
+        },
+        {
+          row: "U2-key-picker-shows-team-inherited-toolset-server",
+          team: { mcp_toolsets: ["tickets-read"] },
+          key: {},
+          open: false,
+          shown: ["tickets"],
+          hidden: ["wiki"],
+        },
+        {
+          row: "U2-key-picker-shows-allow-all-keys-server",
+          team: {},
+          key: {},
+          open: true,
+          shown: ["tickets", "wiki"],
+          hidden: [],
+        },
+        {
+          row: "G2-key-and-team-intersect-so-the-team-only-server-is-not-offered",
+          team: { mcp_servers: ["tickets", "wiki"] },
+          key: { mcp_servers: ["tickets"] },
+          open: false,
+          shown: ["tickets"],
+          hidden: ["wiki"],
+        },
+        {
+          row: "G2-key-without-a-team-selection-reaches-only-its-own",
+          team: {},
+          key: { mcp_servers: ["tickets"] },
+          open: false,
+          shown: ["tickets"],
+          hidden: ["wiki"],
+        },
+        {
+          row: "U2-key-picker-hides-a-server-neither-the-key-nor-its-team-reaches",
+          team: {},
+          key: {},
+          open: false,
+          shown: [],
+          hidden: ["tickets", "wiki"],
+        },
+      ])("$row", async ({ team, key, open, shown, hidden }) => {
+        vi.mocked(fetchMCPServers).mockResolvedValue([
+          { ...ticketsServer, allow_all_keys: open },
+          { ...wikiServer, allow_all_keys: open && shown.includes("wiki") },
+        ]);
+        vi.mocked(teamInfoCall).mockResolvedValue({ team_info: { team_id: "group-maple", object_permission: team } });
+        renderKey({ ...key, mcp_auth_profiles: {} });
+
+        await waitFor(() => expect(testQueryClient.isFetching()).toBe(0));
+        expect(screen.getByTestId("mcp-server-selector")).toBeInTheDocument();
+        shown.forEach((label) => expect(screen.getByLabelText(label)).toBeInTheDocument());
+        hidden.forEach((label) => expect(screen.queryByLabelText(label)).not.toBeInTheDocument());
+      });
+
+      it("U2-picker-offered-to-Admin", async () => {
+        renderKey({ mcp_servers: ["tickets"], mcp_auth_profiles: { tickets: "tickets-bots" } }, "Admin");
+
+        expect(await screen.findByLabelText("tickets")).toHaveTextContent("tickets-bots");
+      });
+
+      it("U2-picker-hidden-from-Internal-User", async () => {
+        renderKey({ mcp_servers: ["tickets"], mcp_auth_profiles: { tickets: "tickets-bots" } }, "Internal User");
+
+        await waitFor(() => expect(testQueryClient.isFetching()).toBe(0));
+        expect(screen.getByTestId("mcp-server-selector")).toBeInTheDocument();
+        expect(screen.queryByLabelText("tickets")).not.toBeInTheDocument();
+      });
+    });
+
     it("keeps a saved MCP grant editable when it falls outside the key's team scope", async () => {
       const server = (server_id: string, server_name: string) => ({
         server_id,
@@ -1930,15 +2127,30 @@ describe("KeyEditView", () => {
       vi.mocked(fetchMCPServers).mockResolvedValue([]);
     });
 
-    it("rescopes the MCP server selector and drops stale MCP grants when the team is changed before saving", async () => {
+    it("U2-keeps-the-picker-of-a-server-granted-only-to-the-key-and-saves-against-the-same-list", async () => {
+      const keyServer = {
+        server_id: "srv-key",
+        server_name: "key-wiki",
+        url: "https://srv-key.example",
+        transport: "http",
+        auth_type: "none",
+        additional_auth: [{ id: "key-bots", auth_type: "api_key" }],
+        created_at: "",
+        created_by: "",
+        updated_at: "",
+        updated_by: "",
+      };
+      vi.mocked(fetchMCPServers).mockImplementation(async (_token, teamId) => (teamId ? [] : [keyServer]));
+      vi.mocked(fetchMCPToolsets).mockResolvedValue([]);
+      vi.mocked(teamInfoCall).mockResolvedValue({ team_info: { team_id: "group-maple", object_permission: {} } });
+      testQueryClient.clear();
       const onSubmit = vi.fn().mockResolvedValue(undefined);
       renderWithProviders(
         <KeyEditView
           keyData={{
             ...MOCK_KEY_DATA,
-            organization_id: "org-1",
             team_id: "group-maple",
-            object_permission: { mcp_servers: ["srv-a"], mcp_tool_permissions: { "srv-a": ["read"] } },
+            object_permission: { mcp_servers: ["srv-key"], mcp_auth_profiles: { "srv-key": "key-bots" } },
           }}
           onCancel={() => {}}
           onSubmit={onSubmit}
@@ -1949,26 +2161,60 @@ describe("KeyEditView", () => {
         />,
       );
 
-      const selector = await screen.findByTestId("mcp-server-selector");
-      expect(selector).toHaveAttribute("data-team-id", "group-maple");
-      await waitFor(() => {
-        expect(screen.getAllByRole("button", { name: "Clear" })).toHaveLength(2);
-      });
-      await userEvent.click(screen.getAllByRole("button", { name: "Clear" })[1]);
-
-      await waitFor(() => {
-        expect(screen.getByTestId("mcp-server-selector")).toHaveAttribute("data-team-id", "");
-      });
+      expect(await screen.findByLabelText("key-wiki")).toHaveTextContent("key-bots");
       await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
-
-      await waitFor(() => {
-        expect(onSubmit).toHaveBeenCalled();
-      });
-      expect(onSubmit.mock.calls[0][0]).toMatchObject({
-        mcp_servers_and_groups: { servers: [], accessGroups: [], toolsets: [] },
-        mcp_tool_permissions: {},
-      });
+      await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+      expect(onSubmit.mock.calls[0][2]).toEqual([keyServer]);
+      vi.mocked(fetchMCPServers).mockResolvedValue([]);
     });
+
+    it.each(["Admin", "Internal User"])(
+      "U3-rescopes-the-MCP-server-selector-drops-stale-MCP-grants-and-keeps-the-auth-profile-grant-on-a-team-change-by-%s",
+      async (userRole) => {
+        const onSubmit = vi.fn().mockResolvedValue(undefined);
+        renderWithProviders(
+          <KeyEditView
+            keyData={{
+              ...MOCK_KEY_DATA,
+              organization_id: "org-1",
+              team_id: "group-maple",
+              object_permission: {
+                mcp_servers: ["srv-a"],
+                mcp_tool_permissions: { "srv-a": ["read"] },
+                mcp_auth_profiles: { "srv-a": "maple-bots" },
+              },
+            }}
+            onCancel={() => {}}
+            onSubmit={onSubmit}
+            accessToken=""
+            userID=""
+            userRole={userRole}
+            premiumUser={false}
+          />,
+        );
+
+        const selector = await screen.findByTestId("mcp-server-selector");
+        expect(selector).toHaveAttribute("data-team-id", "group-maple");
+        await waitFor(() => {
+          expect(screen.getAllByRole("button", { name: "Clear" })).toHaveLength(2);
+        });
+        await userEvent.click(screen.getAllByRole("button", { name: "Clear" })[1]);
+
+        await waitFor(() => {
+          expect(screen.getByTestId("mcp-server-selector")).toHaveAttribute("data-team-id", "");
+        });
+        await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+        await waitFor(() => {
+          expect(onSubmit).toHaveBeenCalled();
+        });
+        expect(onSubmit.mock.calls[0][0]).toMatchObject({
+          mcp_servers_and_groups: { servers: [], accessGroups: [], toolsets: [] },
+          mcp_tool_permissions: {},
+          mcp_auth_profiles: { "srv-a": "maple-bots" },
+        });
+      },
+    );
 
     it("keeps the team change's cleared MCP grants when the same key refreshes before saving", async () => {
       const onSubmit = vi.fn().mockResolvedValue(undefined);
@@ -2036,6 +2282,7 @@ describe("KeyEditView", () => {
         expect(onSubmit).toHaveBeenCalledWith(
           expect.objectContaining({ organization_id: null, team_id: null }),
           expect.any(Array),
+          anyServerList,
         );
       });
       expect(JSON.parse(JSON.stringify(onSubmit.mock.calls[0][0]))).toMatchObject({
@@ -2082,7 +2329,11 @@ describe("KeyEditView", () => {
       await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
       const expectedDetach = { project_id: null, organization_id: "org-1", team_id: "group-maple", models: key.models };
       await waitFor(() =>
-        expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining(expectedDetach), expect.any(Array)),
+        expect(onSubmit).toHaveBeenCalledWith(
+          expect.objectContaining(expectedDetach),
+          expect.any(Array),
+          anyServerList,
+        ),
       );
       expect(screen.getByRole("combobox", { name: "Team" })).toBeDisabled();
       view.rerender(<></>);
@@ -2386,6 +2637,7 @@ describe("KeyEditView", () => {
         expect(onSubmit).toHaveBeenCalledWith(
           expect.objectContaining({ end_user_budget_id: "svc-b-budget" }),
           expect.any(Array),
+          anyServerList,
         );
       });
     });
@@ -2398,7 +2650,11 @@ describe("KeyEditView", () => {
       await save();
 
       await waitFor(() => {
-        expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ end_user_budget_id: "" }), expect.any(Array));
+        expect(onSubmit).toHaveBeenCalledWith(
+          expect.objectContaining({ end_user_budget_id: "" }),
+          expect.any(Array),
+          anyServerList,
+        );
       });
     });
 
@@ -3053,6 +3309,7 @@ describe("KeyEditView", () => {
         expect(onSubmitMock).toHaveBeenCalledWith(
           expect.objectContaining({ team_id: null, organization_id: "org-1" }),
           expect.any(Array),
+          anyServerList,
         );
       });
     });

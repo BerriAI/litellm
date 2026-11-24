@@ -6,6 +6,7 @@ import {
   grantChoiceFor,
   grantableProfileIds,
   parseAuthProfileGrants,
+  permissionWithGrants,
   profileServers,
   reachableServers,
   sameProfileId,
@@ -350,5 +351,44 @@ describe("authProfileGrantEntry", () => {
       const waiting = { ...tickets, approval_status: "pending_review" as const };
       expect(entry({ grants: { tickets: "default" }, reachedServers: [waiting] })).toEqual({});
     });
+  });
+});
+
+describe("permissionWithGrants", () => {
+  const stored = { mcp_servers: ["tickets"], mcp_auth_profiles: { tickets: "bots" } };
+
+  it.each([
+    {
+      name: "drops the stored grants from a form permission built from the stored one",
+      form: stored,
+      entry: {},
+      expected: { mcp_servers: ["tickets"] },
+    },
+    {
+      name: "drops the unreadable marker from a form permission built from the stored one",
+      form: { mcp_auth_profiles: "unreadable" },
+      entry: {},
+      expected: {},
+    },
+    {
+      name: "sends no permission when the form built none and no grant changed",
+      form: undefined,
+      entry: {},
+      expected: undefined,
+    },
+    {
+      name: "puts the new grants over the form permission",
+      form: { mcp_servers: ["a"] },
+      entry: { mcp_auth_profiles: { a: "bots" } },
+      expected: { mcp_servers: ["a"], mcp_auth_profiles: { a: "bots" } },
+    },
+    {
+      name: "puts the new grants over the stored permission when the form built none",
+      form: undefined,
+      entry: { mcp_auth_profiles: {} },
+      expected: { mcp_servers: ["tickets"], mcp_auth_profiles: {} },
+    },
+  ])("$name", ({ form, entry, expected }) => {
+    expect(permissionWithGrants(form, stored, entry)).toEqual(expected);
   });
 });

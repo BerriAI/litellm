@@ -54,6 +54,7 @@ import {
   KEY_MAX_BUDGET_ALERT_EMAILS_KEY,
 } from "../key_team_helpers/budgetAlertEmails";
 import { KeyResponse } from "../key_team_helpers/key_list";
+import type { MCPServer } from "../mcp_tools/types";
 import LoggingSettingsView from "../logging_settings_view";
 import { toast } from "@/lib/toast";
 import { getPolicyInfoWithGuardrails, keyDeleteCall, keyUpdateCall } from "../networking";
@@ -64,6 +65,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
 import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolsets";
 import { useTeamMemberBudgets } from "@/app/(dashboard)/hooks/teams/useTeamMemberBudgets";
+import {
+  authProfileGrantEntry,
+  parseAuthProfileGrants,
+  permissionWithGrants,
+} from "../mcp_server_management/mcpAuthProfileGrants";
 import { extractMcpEntitlement } from "../mcp_server_management/mcpEntitlement";
 import ObjectPermissionsView from "../object_permissions_view";
 import { RegenerateKeyModal } from "../organisms/RegenerateKeyModal";
@@ -108,6 +114,12 @@ const PREMIUM_METADATA_FIELDS = ["policies", "guardrails", "prompts", "tags", "a
 
 const isEmptyValue = (v: unknown): boolean =>
   v == null || (Array.isArray(v) && v.length === 0) || (typeof v === "string" && v.trim() === "");
+
+const MCP_REACH_FIELDS = ["mcp_servers_and_groups", "mcp_tool_permissions", "access_group_ids", "team_id"];
+
+// Whether this save changes which MCP servers the key can reach, which is when stored profile grants may need pruning.
+const reachChanged = (dirtyFields: readonly string[]): boolean =>
+  MCP_REACH_FIELDS.some((field) => dirtyFields.includes(field));
 
 export default function KeyInfoView({
   onClose,
@@ -253,7 +265,11 @@ export default function KeyInfoView({
   };
   const editingMemberKeyAsTeamAdmin = isTeamAdminEditingMemberKey(memberKeyEditContext);
 
-  const handleKeyUpdate = async (formValues: Record<string, any>, dirtyFields: readonly string[] = []) => {
+  const handleKeyUpdate = async (
+    formValues: Record<string, any>,
+    dirtyFields: readonly string[] = [],
+    authProfileServers?: readonly MCPServer[],
+  ) => {
     try {
       if (!accessToken) return;
 
@@ -340,8 +356,24 @@ export default function KeyInfoView({
           ...mcpEntitlement,
         };
       }
+      const grantRequest = {
+        canGrant: isProxyAdminRole(userRole || ""),
+        grants: parseAuthProfileGrants(formValues.mcp_auth_profiles),
+        reachedServers: authProfileServers,
+        loadedGrants: parseAuthProfileGrants(currentKeyData.object_permission?.mcp_auth_profiles),
+        registry: allMcpServers,
+        reachChanged: reachChanged(dirtyFields),
+      };
+      const grantEntry = authProfileGrantEntry(grantRequest);
+      const permission = permissionWithGrants(
+        formValues.object_permission,
+        currentKeyData.object_permission,
+        grantEntry,
+      );
+      if (permission !== undefined) formValues.object_permission = permission;
       delete formValues.mcp_servers_and_groups;
       delete formValues.mcp_tool_permissions;
+      delete formValues.mcp_auth_profiles;
 
       // Handle agent permissions
       if (formValues.agents_and_groups !== undefined) {

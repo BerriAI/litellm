@@ -186,3 +186,20 @@ export const authProfileGrantEntry = ({
   const kept = Object.fromEntries([...unseen, ...chosen]);
   return sameGrants(kept, loaded) ? {} : { mcp_auth_profiles: kept };
 };
+
+type Permission = Readonly<Record<string, unknown>>;
+
+/**
+ * The `object_permission` a save sends once grants are decided. Saves start from the stored permission, which
+ * carries the stored `mcp_auth_profiles` (possibly the unreadable marker); only the grant entry may set it.
+ */
+export const permissionWithGrants = (
+  formPermission: Permission | undefined,
+  storedPermission: Permission | null | undefined,
+  entry: { readonly mcp_auth_profiles?: AuthProfileGrants },
+): Permission | undefined => {
+  if (entry.mcp_auth_profiles !== undefined) return { ...(formPermission ?? storedPermission), ...entry };
+  if (formPermission === undefined) return undefined;
+  const { mcp_auth_profiles: _stored, ...withoutGrants } = formPermission;
+  return withoutGrants;
+};

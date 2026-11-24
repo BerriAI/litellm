@@ -77,7 +77,11 @@ import {
   hasAllModelsSentinel,
 } from "../key_team_helpers/fetch_available_models_team_key";
 import { Team } from "../key_team_helpers/key_list";
+import type { MCPServer } from "../mcp_tools/types";
 import MCPServerSelector from "../mcp_server_management/MCPServerSelector";
+import { AuthProfileGrantPicker } from "../mcp_server_management/AuthProfileGrantPicker";
+import { useTeam } from "@/app/(dashboard)/hooks/teams/useTeams";
+import { useAuthProfileServers } from "../mcp_server_management/useAuthProfileServers";
 import MCPToolPermissions from "../mcp_server_management/MCPToolPermissions";
 import { toast } from "@/lib/toast";
 import {
@@ -189,6 +193,26 @@ const McpToolPermissionsField: React.FC<McpToolPermissionsFieldProps> = ({ acces
     </div>
   );
 };
+
+interface McpAuthProfilesFieldProps {
+  readonly userRole: string | null | undefined;
+  readonly teamId: string | null;
+  readonly reachedServers: readonly MCPServer[] | undefined;
+}
+
+const McpAuthProfilesField: React.FC<McpAuthProfilesFieldProps> = ({ userRole, teamId, reachedServers }) => (
+  <MountedFormField name="mcp_auth_profiles" bare>
+    {(field) => (
+      <AuthProfileGrantPicker
+        userRole={userRole}
+        value={field.value}
+        onChange={field.onChange}
+        reachedServers={reachedServers}
+        followsTeam={teamId !== null}
+      />
+    )}
+  </MountedFormField>
+);
 
 /**
  * Interface for pre-filling the create key form from URL parameters
@@ -358,9 +382,21 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   }, [projects, teams, selectedCreateKeyTeam, filterTeam, canCreateInAnyTeam]);
   const memberOwnerOptions = teamMemberOwnerOptions(selectedCreateKeyTeam, userID);
   const createKeyOwner = form.watch("user_id");
+  const mcpSelection = useWatch({ control: form.control, name: "allowed_mcp_servers_and_groups" }) as
+    | McpSelectorValue
+    | undefined;
+  const mcpToolPermissions = useWatch({ control: form.control, name: "mcp_tool_permissions" }) as
+    | Record<string, string[]>
+    | undefined;
+  const keyTeamId = selectedCreateKeyTeam?.team_id ?? null;
+  const { data: keyTeam } = useTeam(keyTeamId ?? undefined);
+  const keyTeamScope = { teamId: keyTeamId, team: keyTeam };
+  const accessGroupIds = useWatch({ control: form.control, name: "access_group_ids" }) as string[] | undefined;
+  const authProfileServers = useAuthProfileServers(mcpSelection, mcpToolPermissions, keyTeamScope, accessGroupIds);
   useEffect(() => {
     form.setValue("allowed_mcp_servers_and_groups", { servers: [], accessGroups: [] });
     form.setValue("mcp_tool_permissions", {});
+    form.setValue("mcp_auth_profiles", undefined);
   }, [createKeyOwner, form]);
   const ownerRequiresTeam = keyOwner === "service_account" || ownerLimitedToTeamMembers;
   const handleCancel = () => {
@@ -524,6 +560,8 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
         modelMaxBudget,
         tagRateLimits,
         budgetFallbacks,
+        authProfileServers,
+        canGrantAuthProfiles: userRole != null && isProxyAdminRole(userRole),
       };
       const built = buildKeyCreatePayload(input);
       if (built.kind === "duplicate_alias") {
@@ -613,6 +651,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     // Clear MCP server selection when team changes (available servers may differ)
     form.setValue("allowed_mcp_servers_and_groups", { servers: [], accessGroups: [] });
     form.setValue("mcp_tool_permissions", {});
+    form.setValue("mcp_auth_profiles", undefined);
   }, [selectedCreateKeyTeam, selectedProjectId, accessToken, userID, userRole, form]);
 
   // Apply deferred model prefill once the available model list arrives.
@@ -1759,6 +1798,12 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                             accessToken={accessToken}
                             control={form.control}
                             setValue={form.setValue}
+                          />
+
+                          <McpAuthProfilesField
+                            userRole={userRole}
+                            teamId={selectedCreateKeyTeam?.team_id ?? null}
+                            reachedServers={authProfileServers}
                           />
                         </CollapsibleContent>
                       </Collapsible>

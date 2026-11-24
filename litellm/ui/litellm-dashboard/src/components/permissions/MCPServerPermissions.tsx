@@ -1,3 +1,4 @@
+import type { ParseKeys } from "i18next";
 import React, { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { ServerIcon, ChevronDownIcon, ChevronRightIcon } from "@heroicons/react/outline";
@@ -7,13 +8,21 @@ import { fetchMCPServers, fetchMCPToolsets } from "../networking";
 import { MCPServer, MCPToolset } from "../mcp_tools/types";
 import { ALL_PROXY_MCP_SERVERS_SENTINEL, NO_MCP_SERVERS_SENTINEL } from "../mcp_tools/constants";
 import { mcpAllowedToolsFor, mcpServersForIdentifier } from "../mcp_server_management/effectiveMcpServers";
+import { grantChoiceFor, type GrantChoice } from "../mcp_server_management/mcpAuthProfileGrants";
 import { InheritedGrant, inheritedGrantTooltip } from "./inheritedGrants";
+
+const AUTH_PROFILE_NOTES: Partial<Record<GrantChoice["kind"], ParseKeys>> = {
+  unavailable: "permissions.mcpServerPermissions.authProfileUnavailable",
+  awaiting_review: "permissions.mcpServerPermissions.authProfileAwaitingReview",
+};
 
 interface MCPServerPermissionsProps {
   mcpServers: string[];
   mcpAccessGroups?: string[];
   mcpToolPermissions?: Record<string, string[]>;
   mcpToolsets?: string[];
+  mcpAuthProfiles?: Record<string, string>;
+  mcpAuthProfilesUnreadable?: boolean;
   inheritedMcpServers?: InheritedGrant[];
   accessToken?: string | null;
 }
@@ -23,6 +32,8 @@ export function MCPServerPermissions({
   mcpAccessGroups = [],
   mcpToolPermissions = {},
   mcpToolsets = [],
+  mcpAuthProfiles = {},
+  mcpAuthProfilesUnreadable = false,
   inheritedMcpServers = [],
   accessToken,
 }: MCPServerPermissionsProps) {
@@ -297,6 +308,25 @@ export function MCPServerPermissions({
           <ServerIcon className="h-4 w-4 text-muted-foreground" />
           <p className="text-muted-foreground text-sm">{t("permissions.mcpServerPermissions.empty")}</p>
         </div>
+      )}
+
+      {mcpAuthProfilesUnreadable && (
+        <p className="text-xs text-muted-foreground">{t("permissions.mcpServerPermissions.authProfilesUnreadable")}</p>
+      )}
+      {Object.keys(mcpAuthProfiles).length > 0 && (
+        <p className="text-xs text-muted-foreground">
+          {t("permissions.mcpServerPermissions.authProfiles")}{" "}
+          <span className="font-mono text-foreground">
+            {Object.entries(mcpAuthProfiles)
+              .map(([serverId, profileId]) => {
+                const [server] = mcpServersForIdentifier(mcpServerDetails, serverId);
+                const state = server && grantChoiceFor({ [server.server_id]: profileId }, server).kind;
+                const note = state && AUTH_PROFILE_NOTES[state];
+                return `${getMCPServerDisplayName(serverId)}: ${profileId}${note ? ` ${t(note)}` : ""}`;
+              })
+              .join(", ")}
+          </span>
+        </p>
       )}
     </div>
   );

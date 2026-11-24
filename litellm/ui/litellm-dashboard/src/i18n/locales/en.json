@@ -3394,7 +3394,11 @@
       "tools_one": "tool",
       "tools_other": "tools",
       "toolset": "Toolset",
-      "empty": "No MCP servers, access groups, or toolsets configured"
+      "empty": "No MCP servers, access groups, or toolsets configured",
+      "authProfiles": "Auth profiles:",
+      "authProfileUnavailable": "(no longer available)",
+      "authProfileAwaitingReview": "(awaiting review)",
+      "authProfilesUnreadable": "Auth profile choices could not be read."
     },
     "agentPermissions": {
       "fullId": "Full ID: {{id}}",
