@@ -1332,6 +1332,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: `xtask gen-integrations`，过滤测试** `… infra_guardrails::saas_s4`，期望 PASS。
 - [ ] **Step 5: 提交**（每驱动一个提交）`feat(guardrails): noma, crowdstrike, hiddenlayer, cisco and panw drivers`。
 
+- **E-T55-1（实现期裁定，已回写设计 §8.20.5 末尾）**：只实现 `cisco_ai_defense` 与 `panw_prisma_airs`（有可用公开厂商文档）。`noma`、`noma_v2`（文档在登录墙后）、`hiddenlayer`（判定只在响应头 `hl-runtime-action`，完整 schema 在要登录的门户里）不实现，`crowdstrike_aidr` 早已推迟；`noma_v2_declares_no_postm_log_or_rt_modes`、`noma_v2_block_failures_true_blocks_on_scan_failure`、`hiddenlayer_token_is_cached_and_refreshed` 随之不做。Task 55b（`aim`、`cato_networks`）整体不实现：两家都没有厂商自己的 `/fw/v1/analyze` 与 WebSocket 文档，WebSocket 没有任何文档，也就不需要 `ws_stream`。以上进入下方推迟表。测试文件用 `saas_s4.rs`。
+
 ### Task 55b: WebSocket 流式厂商（aim、cato_networks）
 
 **Files:**
@@ -1896,7 +1898,7 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 
 ## 推迟项与研究更正（用户裁定 2026-11-16「按照推荐处理」，依据 research/p8 的 2026-11-15 调研）
 
-**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`、Task 52 的 `lakera`、`lasso`、`pillar`，Task 53 的 `zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix`，Task 54 的 `onyx`、`vigil_guard`、`singulr`、`straiker`、`airia`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。
+**推迟，不实现，不删除（用户要求时可恢复）**：Task 52 的 `pangea`、Task 55 的 `crowdstrike_aidr`、Task 54 的 `alice`、Task 51 的 `agent_365`、Task 52 的 `lakera`、`lasso`、`pillar`，Task 53 的 `zscaler_ai_guard`、`javelin`、`xecguard`、`prompt_security`、`ovalix`，Task 54 的 `onyx`、`vigil_guard`、`singulr`、`straiker`、`airia`，Task 55 的 `noma`、`noma_v2`、`hiddenlayer`，Task 55b 的 `aim`、`cato_networks`（后加，见下表）。对应的清单条目、驱动名与测试名保留在上文，这些驱动在 P8 不实现，也不进入 manifest。
 
 | 驱动 | 推迟原因 | 来源 | 调研日期 |
 |---|---|---|---|
@@ -1914,6 +1916,11 @@ P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所�
 | `singulr` | 没有任何公开文档 | 无 | 2026-11-21 |
 | `straiker` | 文档在访问码登录墙后 | https://docs.straiker.ai | 2026-11-21 |
 | `airia` | 只有 LiteLLM 页，没有路径、请求与应答 schema、鉴权头 | https://docs.litellm.ai/docs/proxy/guardrails/airia | 2026-11-21 |
+| `noma` | 文档在 GitBook 登录墙后，没有公开线格式，参考实现已在 2026-03-31 弃用 | https://docs.noma.security | 2026-11-21 |
+| `noma_v2` | 同 noma | https://docs.noma.security | 2026-11-21 |
+| `hiddenlayer` | v2 内联端点的判定只在响应头 `hl-runtime-action`，只有 BLOCK 一个取值有文档，完整 schema 在要登录的开发者门户里，v1 路径不在公开文档里 | https://docs.hiddenlayer.ai/docs/products/runtime/agentic/evaluation_endpoints.md | 2026-11-21 |
+| `aim`（Task 55b） | 厂商没有 `/fw/v1/analyze` 与 WebSocket `/fw/v1/analyze/stream` 的公开文档，只有第三方页面与参考实现 | https://docs.litellm.ai/docs/proxy/guardrails/aim_security（第三方） | 2026-11-21 |
+| `cato_networks`（Task 55b） | 同 aim，WebSocket 没有任何文档 | https://www.truefoundry.com/docs/ai-gateway/cato-networks（第三方） | 2026-11-21 |
 | `lakera` | 旧 `/v1/prompt_injection` 的厂商文档页全部 404，厂商标记 deprecated 并要求迁移到 `/v2/guard`，线格式只有参考实现与搜索摘要 | https://docs.lakera.ai/docs/api | 2026-11-21 |
 | `lasso` | 厂商文档在访问码登录墙后，没有公开线格式（只有第三方目录列出路径） | https://docs.lasso.security/ | 2026-11-21 |
 | `pillar` | 厂商文档在访问码登录墙后，没有 `/api/v1/protect` 的公开页 | https://docs.pillar.security/ | 2026-11-21 |

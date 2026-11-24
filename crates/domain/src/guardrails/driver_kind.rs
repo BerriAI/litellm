@@ -37,10 +37,12 @@ pub enum DriverKind {
     Enkryptai,
     Akto,
     Repelloai,
+    CiscoAiDefense,
+    PanwPrismaAirs,
 }
 
 impl DriverKind {
-    pub const ALL: [DriverKind; 31] = [
+    pub const ALL: [DriverKind; 33] = [
         DriverKind::McpEndUserPermission,
         DriverKind::McpJwtSigner,
         DriverKind::HideSecrets,
@@ -72,6 +74,8 @@ impl DriverKind {
         DriverKind::Enkryptai,
         DriverKind::Akto,
         DriverKind::Repelloai,
+        DriverKind::CiscoAiDefense,
+        DriverKind::PanwPrismaAirs,
     ];
 
     pub fn name(self) -> &'static str {
@@ -107,6 +111,8 @@ impl DriverKind {
             DriverKind::Enkryptai => "enkryptai",
             DriverKind::Akto => "akto",
             DriverKind::Repelloai => "repelloai",
+            DriverKind::CiscoAiDefense => "cisco_ai_defense",
+            DriverKind::PanwPrismaAirs => "panw_prisma_airs",
         }
     }
 
@@ -146,6 +152,8 @@ impl DriverKind {
             "enkryptai" => Some(DriverKind::Enkryptai),
             "akto" => Some(DriverKind::Akto),
             "repelloai" => Some(DriverKind::Repelloai),
+            "cisco_ai_defense" => Some(DriverKind::CiscoAiDefense),
+            "panw_prisma_airs" => Some(DriverKind::PanwPrismaAirs),
             _ => None,
         }
     }
@@ -183,6 +191,8 @@ impl DriverKind {
             DriverKind::Enkryptai => &[DataCategory::Content],
             DriverKind::Akto => &[DataCategory::Content],
             DriverKind::Repelloai => &[DataCategory::Content],
+            DriverKind::CiscoAiDefense => &[DataCategory::Content],
+            DriverKind::PanwPrismaAirs => &[DataCategory::Content],
         }
     }
 
@@ -219,6 +229,8 @@ impl DriverKind {
             DriverKind::Enkryptai => &[],
             DriverKind::Akto => &[],
             DriverKind::Repelloai => &[],
+            DriverKind::CiscoAiDefense => &[],
+            DriverKind::PanwPrismaAirs => &[],
         }
     }
 
@@ -255,6 +267,8 @@ impl DriverKind {
             DriverKind::Enkryptai => None,
             DriverKind::Akto => None,
             DriverKind::Repelloai => None,
+            DriverKind::CiscoAiDefense => None,
+            DriverKind::PanwPrismaAirs => None,
         }
     }
 
@@ -291,6 +305,12 @@ impl DriverKind {
             DriverKind::Enkryptai => Some("https://api.enkryptai.com"),
             DriverKind::Akto => None,
             DriverKind::Repelloai => Some("https://argusapi.repello.ai"),
+            DriverKind::CiscoAiDefense => {
+                Some("https://us.api.inspect.aidefense.security.cisco.com")
+            }
+            DriverKind::PanwPrismaAirs => {
+                Some("https://service.api.aisecurity.paloaltonetworks.com")
+            }
         }
     }
 }

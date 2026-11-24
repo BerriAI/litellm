@@ -512,3 +512,37 @@ default_api_base = "https://argusapi.repello.ai"
 secrets = ["api_key"]
 request_overridable = []
 data_categories = ["content"]
+
+[[driver]]
+id = "cisco_ai_defense"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "cisco::CiscoAiDefenseDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts", "structured_messages"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "CiscoAiDefenseConfig"
+default_api_base = "https://us.api.inspect.aidefense.security.cisco.com"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
+
+[[driver]]
+id = "panw_prisma_airs"
+owner = "p8"
+aliases = []
+legacy_names = []
+crate = "infra-guardrails-saas"
+driver = "panw::PanwPrismaAirsDriver"
+supported_modes = ["pre_call", "post_call", "during_call"]
+inspects = ["texts"]
+capabilities = ["block", "flag"]
+cost_units = []
+config_schema = "PanwPrismaAirsConfig"
+default_api_base = "https://service.api.aisecurity.paloaltonetworks.com"
+secrets = ["api_key"]
+request_overridable = []
+data_categories = ["content"]
