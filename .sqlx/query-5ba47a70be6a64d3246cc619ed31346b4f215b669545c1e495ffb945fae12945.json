@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO guardrail_results (request_id, guardrail_id, mode, status, duration_ms, org_id, team_id) VALUES ($1, $2, 'pre_call', 'success', 5, $3, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5ba47a70be6a64d3246cc619ed31346b4f215b669545c1e495ffb945fae12945"
+}

@@ -4186,7 +4186,7 @@ pub struct GuardrailBlocked {
 | 管理面审批 | 平台管理员创建的实例 `active`，组织管理员创建的 `pending_review`。非平台写者改 `driver`、`params`、`credential_id` 时回到 `pending_review`。批准与驳回只由平台管理员执行（`guardrails:review` scope 不存在，未建）。 |
 | 管理面写入 | 驱动 `validate`、模式、失败策略、凭证与 endpoint 绑定、`allow_insecure_http` 仅平台管理员写全局实例、驱动 license 特性经 `check_write`；同事务写审计并 `bump` 配置修订。 |
 | 挂载 | `PUT /guardrails/{id}/mounts` 整体替换；组织实例只挂本组织实体；团队、项目、key 挂载属 `scoped_guardrails`，按 `check_write` 的创建、扩大、收窄、删除矩阵。 |
-| 欠账 | `content-filter-lists`、`guardrail-usage`、`test` 的 CEL cost 估算、创建的 `Idempotency-Key`、`guardrails:review` scope 未做，原因见 P8 计划 E-T44-6。 |
+| 欠账 | `test` 的 CEL cost 估算、创建的 `Idempotency-Key`、`guardrails:review` scope 未做，原因见 P8 计划 E-T44-6。`content-filter-lists` 与 `guardrail-usage` 已建，裁定见 P8 计划 E-T44-7。 |
 
 #### 8.20.8 CEL 取代 custom_code
 

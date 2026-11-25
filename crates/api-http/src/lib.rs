@@ -11,6 +11,7 @@ pub mod client_ip;
 pub mod content_filter;
 pub mod error;
 pub mod files;
+pub mod guardrail_lists;
 pub mod guardrails;
 pub mod inbound;
 pub mod inference;

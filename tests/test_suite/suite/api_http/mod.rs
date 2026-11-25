@@ -42,6 +42,7 @@ mod alerting;
 mod apply_guardrail;
 mod error;
 mod guardrail_errors;
+mod guardrail_lists;
 mod guardrails;
 mod inference;
 mod integrations;

@@ -13,7 +13,9 @@ use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::{GuardrailInput, RequestFacts};
 use litellm_domain::guardrails::mounts::MountCandidate;
 use litellm_domain::guardrails::verdict::Verdict;
-use litellm_domain::ids::{ApiKeyId, GuardrailId, ModelGroupId, OrgId, ProjectId, TeamId};
+use litellm_domain::ids::{
+    ApiKeyId, ContentFilterListId, GuardrailId, ModelGroupId, OrgId, ProjectId, RequestId, TeamId,
+};
 use litellm_domain::usage::GuardrailUnitName;
 use litellm_util::secret::SecretValue;
 
@@ -306,4 +308,137 @@ pub trait GuardrailAdminRepo: Send + Sync {
         &self,
         scope: MountScope,
     ) -> BoxFuture<'_, Result<Option<Option<OrgId>>, RepoError>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentFilterListRow {
+    pub id: ContentFilterListId,
+    pub owner_org: Option<OrgId>,
+    pub kind: String,
+    pub name: String,
+    pub content: Vec<u8>,
+    pub sha256: String,
+}
+
+/// Where uploaded blocked-word and category files are kept (§8.22.6). A write is one
+/// transaction that carries its audit record.
+pub trait ContentFilterListRepo: Send + Sync {
+    fn by_id(
+        &self,
+        id: ContentFilterListId,
+    ) -> BoxFuture<'_, Result<Option<ContentFilterListRow>, RepoError>>;
+
+    /// Lists in id order after `after`, narrowed to what `visible` can reach; the caller still
+    /// authorizes each row.
+    fn page<'a>(
+        &'a self,
+        visible: &'a Visibility,
+        after: Option<ContentFilterListId>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<ContentFilterListRow>, RepoError>>;
+
+    fn create_audited<'a>(
+        &'a self,
+        entry: &'a AuditEntry,
+        row: &'a ContentFilterListRow,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn delete_audited<'a>(
+        &'a self,
+        entry: &'a AuditEntry,
+        row: &'a ContentFilterListRow,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+}
+
+/// The files that ship with the gateway: content filter categories, policy templates and the
+/// airline list. Read only.
+pub trait ContentFilterCatalog: Send + Sync {
+    fn categories(&self) -> Vec<&'static str>;
+    fn category(&self, name: &str) -> Option<&'static str>;
+    fn templates(&self) -> Vec<&'static str>;
+    fn template(&self, name: &str) -> Option<&'static str>;
+    fn major_airlines(&self) -> &'static str;
+    /// Whether `text` is a category file the content filter driver would load.
+    fn check_category(&self, name: &str, text: &str) -> Result<(), String>;
+}
+
+/// Inclusive day range of a usage read; a missing end means the default window of the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UsageWindow {
+    pub from: Option<jiff::civil::Date>,
+    pub to: Option<jiff::civil::Date>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageTotals {
+    pub count: u64,
+    pub duration_ms_sum: u64,
+    pub score_sum: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageBucket {
+    pub guardrail: GuardrailId,
+    pub decision: String,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageDayBucket {
+    pub day: jiff::civil::Date,
+    pub decision: String,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResultLogRow {
+    pub created_micros: i64,
+    pub request_id: RequestId,
+    pub guardrail: GuardrailId,
+    pub mode: String,
+    pub status: String,
+    pub duration_ms: u32,
+    pub cost: String,
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+}
+
+/// Position after the last row of a log page, in the order of the primary key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultLogCursor {
+    pub created_micros: i64,
+    pub request_id: RequestId,
+    pub guardrail: GuardrailId,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResultLogFilter {
+    pub guardrail: Option<GuardrailId>,
+    pub request: Option<RequestId>,
+}
+
+/// Reads of the guardrail rollups and results, narrowed to the organizations `visible` reaches.
+pub trait GuardrailUsageRepo: Send + Sync {
+    fn overview<'a>(
+        &'a self,
+        visible: &'a Visibility,
+        window: UsageWindow,
+    ) -> BoxFuture<'a, Result<Vec<UsageBucket>, RepoError>>;
+
+    fn daily<'a>(
+        &'a self,
+        visible: &'a Visibility,
+        guardrail: GuardrailId,
+        window: UsageWindow,
+    ) -> BoxFuture<'a, Result<Vec<UsageDayBucket>, RepoError>>;
+
+    fn results<'a>(
+        &'a self,
+        visible: &'a Visibility,
+        filter: &'a ResultLogFilter,
+        window: UsageWindow,
+        after: Option<&'a ResultLogCursor>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<ResultLogRow>, RepoError>>;
 }

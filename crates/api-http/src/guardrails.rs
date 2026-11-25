@@ -54,10 +54,14 @@ struct Call<S> {
     body: Body,
 }
 
-struct Fault(Box<Response>);
+pub(crate) struct Fault(Box<Response>);
 
 impl Fault {
-    fn new(response: Response) -> Fault {
+    pub(crate) fn into_response(self) -> Response {
+        *self.0
+    }
+
+    pub(crate) fn new(response: Response) -> Fault {
         Fault(Box::new(response))
     }
 }
@@ -68,9 +72,9 @@ impl From<GuardrailAdminError> for Fault {
     }
 }
 
-type Reply = Result<Response, Fault>;
+pub(crate) type Reply = Result<Response, Fault>;
 
-fn error_body(status: StatusCode, code: &str, message: &str, field: Option<&str>) -> Response {
+pub(crate) fn error_body(status: StatusCode, code: &str, message: &str, field: Option<&str>) -> Response {
     let mut error = json!({ "code": code, "message": message });
     if let (Some(field), Some(map)) = (field, error.as_object_mut()) {
         map.insert("field".to_owned(), Value::String(field.to_owned()));
@@ -78,7 +82,7 @@ fn error_body(status: StatusCode, code: &str, message: &str, field: Option<&str>
     json_response(status, &json!({ "error": error }))
 }
 
-fn bad_request() -> Fault {
+pub(crate) fn bad_request() -> Fault {
     Fault::new(error_body(
         StatusCode::BAD_REQUEST,
         "invalid_request",
@@ -87,11 +91,11 @@ fn bad_request() -> Fault {
     ))
 }
 
-fn not_found() -> Fault {
+pub(crate) fn not_found() -> Fault {
     Fault::new(admin_error(&GuardrailAdminError::NotFound))
 }
 
-fn admin_error(error: &GuardrailAdminError) -> Response {
+pub(crate) fn admin_error(error: &GuardrailAdminError) -> Response {
     match error {
         GuardrailAdminError::NotFound => error_body(
             StatusCode::NOT_FOUND,
@@ -151,7 +155,12 @@ where
     Fut: Future<Output = Reply>,
 {
     let (parts, body) = req.into_parts();
-    let actor = match authenticate(api, &parts, route).await {
+    let edge = AdminEdge {
+        trusted_proxies: &api.trusted_proxies,
+        identity_header_names: &api.identity_header_names,
+        webhook_header_names: &api.webhook_header_names,
+    };
+    let actor = match authenticate(api.auth.as_ref(), edge, &parts, route).await {
         Ok(actor) => actor,
         Err(response) => return *response,
     };
@@ -167,8 +176,15 @@ where
     }
 }
 
-async fn authenticate<A, S>(
-    api: &GuardrailsApi<A, S>,
+pub(crate) struct AdminEdge<'a> {
+    pub(crate) trusted_proxies: &'a TrustedProxies,
+    pub(crate) identity_header_names: &'a [String],
+    pub(crate) webhook_header_names: &'a [String],
+}
+
+pub(crate) async fn authenticate<A>(
+    auth: &A,
+    edge: AdminEdge<'_>,
     parts: &Parts,
     route: &str,
 ) -> Result<Actor, Box<Response>>
@@ -185,18 +201,17 @@ where
     let ctx = request_context(
         parts,
         peer,
-        &api.trusted_proxies,
+        edge.trusted_proxies,
         route,
-        &api.identity_header_names,
-        &api.webhook_header_names,
+        edge.identity_header_names,
+        edge.webhook_header_names,
     );
-    api.auth
-        .authenticate_admin(creds.as_ref(), &ctx)
+    auth.authenticate_admin(creds.as_ref(), &ctx)
         .await
         .map_err(|e| refused(e.into()))
 }
 
-async fn read_json<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Fault> {
+pub(crate) async fn read_json<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Fault> {
     let bytes = to_bytes(body, MAX_BODY_BYTES).await.map_err(|_| {
         Fault::new(error_body(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -208,7 +223,7 @@ async fn read_json<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Faul
     serde_json::from_slice(&bytes).map_err(|_| bad_request())
 }
 
-fn parse_id<T: FromStr>(raw: &str) -> Result<T, Fault> {
+pub(crate) fn parse_id<T: FromStr>(raw: &str) -> Result<T, Fault> {
     raw.parse().map_err(|_| not_found())
 }
 
@@ -224,13 +239,13 @@ fn if_match(parts: &Parts) -> Result<Option<u64>, Fault> {
         .map_err(|_| bad_request())
 }
 
-struct ListQuery {
-    limit: Option<u32>,
-    cursor: Option<String>,
+pub(crate) struct ListQuery {
+    pub(crate) limit: Option<u32>,
+    pub(crate) cursor: Option<String>,
 }
 
 impl ListQuery {
-    fn parse(parts: &Parts) -> Result<ListQuery, Fault> {
+    pub(crate) fn parse(parts: &Parts) -> Result<ListQuery, Fault> {
         let mut query = ListQuery {
             limit: None,
             cursor: None,
