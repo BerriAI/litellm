@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT name, config FROM integrations WHERE kind = 'internal'",
+  "query": "SELECT name, config FROM integrations WHERE kind = 'internal' ORDER BY name",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "16f61541cc2268d4c548e11f4b983e6402f1ee6870a782581c0244ac7ff9cb0e"
+  "hash": "a4976f51440dbd90306ba122d888e9aae84c025d705f57f639ad71d258fd97ad"
 }

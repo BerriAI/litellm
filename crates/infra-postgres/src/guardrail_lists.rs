@@ -1,20 +1,25 @@
 //! Storage of uploaded content filter files and the reads behind the guardrail usage API
 //! (design §8.22.6).
 
+use std::sync::Arc;
+
 use futures_util::future::BoxFuture;
 use jiff::civil::Date;
 use litellm_domain::ids::{ContentFilterListId, GuardrailId, OrgId, RequestId, TeamId};
+use litellm_ports::clock::Clock;
 use litellm_ports::guardrail::{
-    ContentFilterListRepo, ContentFilterListRow, GuardrailUsageRepo, ResultLogCursor,
-    ResultLogFilter, ResultLogRow, UsageBucket, UsageDayBucket, UsageTotals, UsageWindow,
+    ContentFilterListRepo, ContentFilterListRow, GuardrailResultSink, GuardrailUsageRepo,
+    GuardrailVerdict, GuardrailVerdictWriter, ResultLogCursor, ResultLogFilter, ResultLogRow,
+    UsageBucket, UsageDayBucket, UsageTotals, UsageWindow, VerdictWriteError,
 };
 use litellm_ports::integration::{RepoError, Visibility};
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
+use ulid::Ulid;
 use uuid::Uuid;
 
-use crate::ids::{from_uuid, to_uuid};
+use crate::ids::{from_uuid, to_uuid, ts_to_micros};
 use crate::integrations::{repo_db, write_error};
 use crate::pools::PgPools;
 use crate::tenancy::{Audited, write_audit_details};
@@ -385,5 +390,143 @@ impl GuardrailUsageRepo for PgGuardrailUsage {
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<ResultLogRow>, RepoError>> {
         Box::pin(self.read_results(visible, filter, window, after, limit))
+    }
+}
+
+/// [`GuardrailVerdictWriter`] that inserts one `guardrail_verdict` row into `event_outbox` per
+/// verdict, outside every request transaction. The dedup key is the request, guardrail and mode,
+/// so a repeated write changes nothing.
+pub struct PgGuardrailVerdictWriter {
+    pool: PgPool,
+    clock: Arc<dyn Clock>,
+}
+
+impl PgGuardrailVerdictWriter {
+    pub fn new(pools: &PgPools, clock: Arc<dyn Clock>) -> PgGuardrailVerdictWriter {
+        PgGuardrailVerdictWriter {
+            pool: pools.jobs().clone(),
+            clock,
+        }
+    }
+
+    async fn insert(&self, verdict: &GuardrailVerdict) -> Result<(), sqlx::Error> {
+        let metadata = verdict.to_metadata(ts_to_micros(self.clock.now()));
+        let dedup = format!(
+            "guardrail_verdict:{}:{}:{}",
+            verdict.request.ulid(),
+            verdict.guardrail.ulid(),
+            verdict.mode.name()
+        );
+        sqlx::query!(
+            "INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata, dedup_key)
+             VALUES ($1, 'guardrail_verdict', $2, $3, $4, $5)
+             ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING",
+            to_uuid(Ulid::new()),
+            to_uuid(verdict.org.ulid()),
+            to_uuid(verdict.team.ulid()),
+            metadata,
+            dedup
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+impl GuardrailVerdictWriter for PgGuardrailVerdictWriter {
+    fn write<'a>(
+        &'a self,
+        verdict: &'a GuardrailVerdict,
+    ) -> BoxFuture<'a, Result<(), VerdictWriteError>> {
+        Box::pin(async move {
+            self.insert(verdict)
+                .await
+                .map_err(|e| VerdictWriteError(e.to_string()))
+        })
+    }
+}
+
+/// [`GuardrailResultSink`] over `guardrail_results` and `guardrail_rollups`. A verdict whose
+/// result row already exists (a redelivered event) adds nothing to the rollup.
+pub struct PgGuardrailResults {
+    pool: PgPool,
+}
+
+impl PgGuardrailResults {
+    pub fn new(pools: &PgPools) -> PgGuardrailResults {
+        PgGuardrailResults {
+            pool: pools.jobs().clone(),
+        }
+    }
+
+    async fn store_all(&self, verdicts: &[(GuardrailVerdict, i64)]) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        for (verdict, at_micros) in verdicts {
+            let took = i32::try_from(verdict.took_ms).unwrap_or(i32::MAX);
+            let sources: Vec<String> = verdict
+                .sources
+                .iter()
+                .map(|source| source.as_str().to_owned())
+                .collect();
+            let org = to_uuid(verdict.org.ulid());
+            let team = to_uuid(verdict.team.ulid());
+            let guardrail = to_uuid(verdict.guardrail.ulid());
+            let inserted = sqlx::query!(
+                "INSERT INTO guardrail_results
+                   (created_at, request_id, guardrail_id, mode, status, duration_ms, units,
+                    sources, org_id, team_id)
+                 VALUES (timestamptz 'epoch' + $1::bigint * interval '1 microsecond',
+                         $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                 ON CONFLICT DO NOTHING",
+                at_micros,
+                to_uuid(verdict.request.ulid()),
+                guardrail,
+                verdict.mode.name(),
+                verdict.status.as_str(),
+                took,
+                serde_json::json!(verdict.units),
+                &sources,
+                org,
+                team,
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if inserted == 0 {
+                continue;
+            }
+            sqlx::query!(
+                "INSERT INTO guardrail_rollups
+                   (day, subject_kind, subject_id, org_id, team_id, decision, count,
+                    duration_ms_sum, score_sum)
+                 VALUES (((timestamptz 'epoch' + $1::bigint * interval '1 microsecond')
+                            AT TIME ZONE 'UTC')::date,
+                         'guardrail', $2, $3, $4, $5, 1, $6, $7)
+                 ON CONFLICT (day, subject_kind, subject_id, org_id, team_id, decision)
+                 DO UPDATE SET count = guardrail_rollups.count + 1,
+                               duration_ms_sum = guardrail_rollups.duration_ms_sum
+                                                 + EXCLUDED.duration_ms_sum,
+                               score_sum = guardrail_rollups.score_sum + EXCLUDED.score_sum",
+                at_micros,
+                guardrail,
+                org,
+                team,
+                verdict.status.as_str(),
+                i64::from(took),
+                verdict.score.unwrap_or(0.0),
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await
+    }
+}
+
+impl GuardrailResultSink for PgGuardrailResults {
+    fn store<'a>(
+        &'a self,
+        verdicts: &'a [(GuardrailVerdict, i64)],
+    ) -> BoxFuture<'a, Result<(), RepoError>> {
+        Box::pin(async move { self.store_all(verdicts).await.map_err(repo_db) })
     }
 }

@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::Mode;
-use litellm_domain::guardrails::failure::DriverFailure;
+use litellm_domain::guardrails::failure::{DriverFailure, GuardrailStatus};
 use litellm_domain::guardrails::input::{GuardrailInput, RequestFacts};
-use litellm_domain::guardrails::mounts::MountCandidate;
+use litellm_domain::guardrails::mounts::{MountCandidate, MountSource};
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{
     ApiKeyId, ContentFilterListId, GuardrailId, ModelGroupId, OrgId, ProjectId, RequestId, TeamId,
@@ -260,7 +260,10 @@ pub trait RoutePins: Send + Sync {
 /// transaction that carries its audit record and bumps the configuration revision of the
 /// instance's scope, so the data plane sees it.
 pub trait GuardrailAdminRepo: Send + Sync {
-    fn by_id(&self, id: GuardrailId) -> BoxFuture<'_, Result<Option<GuardrailConfigRow>, RepoError>>;
+    fn by_id(
+        &self,
+        id: GuardrailId,
+    ) -> BoxFuture<'_, Result<Option<GuardrailConfigRow>, RepoError>>;
 
     /// Instances in id order after `after`, narrowed to what `visible` can reach; the caller
     /// still authorizes each row.
@@ -441,4 +444,93 @@ pub trait GuardrailUsageRepo: Send + Sync {
         after: Option<&'a ResultLogCursor>,
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<ResultLogRow>, RepoError>>;
+}
+
+/// What one guardrail check of one request ended with. It carries ids, the status, billed units
+/// and the mount sources, never the checked text or what the check found in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuardrailVerdict {
+    pub request: RequestId,
+    pub guardrail: GuardrailId,
+    pub mode: Mode,
+    pub status: GuardrailStatus,
+    pub took_ms: u64,
+    pub units: BTreeMap<String, u64>,
+    pub sources: Vec<MountSource>,
+    pub score: Option<f64>,
+    pub org: OrgId,
+    pub team: TeamId,
+}
+
+impl GuardrailVerdict {
+    /// The metadata of the `guardrail_verdict` event row; `at_micros` is when the check ended.
+    pub fn to_metadata(&self, at_micros: i64) -> serde_json::Value {
+        serde_json::json!({
+            "request_id": self.request.ulid().to_string(),
+            "guardrail_id": self.guardrail.ulid().to_string(),
+            "mode": self.mode.name(),
+            "status": self.status.as_str(),
+            "duration_ms": self.took_ms,
+            "units": self.units,
+            "sources": self.sources.iter().map(MountSource::as_str).collect::<Vec<_>>(),
+            "score": self.score,
+            "at_micros": at_micros,
+        })
+    }
+
+    /// Reads a verdict back from event metadata, with the organization and team of the event
+    /// row. `None` when the metadata is not a verdict this version wrote.
+    pub fn from_metadata(
+        metadata: &serde_json::Value,
+        org: OrgId,
+        team: TeamId,
+    ) -> Option<(GuardrailVerdict, i64)> {
+        let text = |key: &str| metadata.get(key)?.as_str();
+        let verdict = GuardrailVerdict {
+            request: RequestId::from_ulid(text("request_id")?.parse().ok()?),
+            guardrail: GuardrailId::new(text("guardrail_id")?.parse().ok()?),
+            mode: text("mode")?.parse().ok()?,
+            status: text("status")?.parse().ok()?,
+            took_ms: metadata.get("duration_ms")?.as_u64()?,
+            units: metadata
+                .get("units")?
+                .as_object()?
+                .iter()
+                .map(|(unit, count)| Some((unit.clone(), count.as_u64()?)))
+                .collect::<Option<_>>()?,
+            sources: metadata
+                .get("sources")?
+                .as_array()?
+                .iter()
+                .map(|source| source.as_str()?.parse().ok())
+                .collect::<Option<_>>()?,
+            score: metadata.get("score").and_then(serde_json::Value::as_f64),
+            org,
+            team,
+        };
+        Some((verdict, metadata.get("at_micros")?.as_i64()?))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("guardrail verdict was not written: {0}")]
+pub struct VerdictWriteError(pub String);
+
+/// Records a verdict after the request it belongs to has settled. Usage is best-effort: the
+/// write is not part of the settlement transaction, so a crash between the two loses the row
+/// and billing stays the atomic record of what a check cost.
+pub trait GuardrailVerdictWriter: Send + Sync {
+    fn write<'a>(
+        &'a self,
+        verdict: &'a GuardrailVerdict,
+    ) -> BoxFuture<'a, Result<(), VerdictWriteError>>;
+}
+
+/// Stores the verdicts the `guardrail_logging` consumer reads from the event log: one
+/// `guardrail_results` row each and the `guardrail_rollups` counters, in one transaction.
+pub trait GuardrailResultSink: Send + Sync {
+    fn store<'a>(
+        &'a self,
+        verdicts: &'a [(GuardrailVerdict, i64)],
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
 }

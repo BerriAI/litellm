@@ -25,8 +25,8 @@ use litellm_domain::ids::{GuardrailId, ModelGroupId, OrgId, RequestId};
 use litellm_domain::integrations::IntegrationScope;
 use litellm_ports::config::{GuardrailConfigRow, ModelGroupRow};
 use litellm_ports::guardrail::{
-    Metering, ModelCallError, ModelCallReply, ModelCallRequest, ModelCaller, ResolveCtx,
-    ResolvedGuardrail, RoutePins,
+    GuardrailVerdict, Metering, ModelCallError, ModelCallReply, ModelCallRequest, ModelCaller,
+    ResolveCtx, ResolvedGuardrail, RoutePins,
 };
 use litellm_ports::provider::Protocol;
 use serde_json::{Map, Value};
@@ -41,6 +41,7 @@ use super::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
 use super::stream::{
     AbortCause, StageSpec, StreamAbort, StreamGuard, StreamGuardConfig, StreamLimits,
 };
+use super::verdicts::{VerdictRecorder, VerdictSink};
 use crate::auth::Principal;
 use crate::error::AppError;
 use crate::plugins::{PluginBinding, PluginMode};
@@ -106,6 +107,7 @@ pub struct BoundGuardrails {
     pinned: Option<ModelGroupId>,
     session: Option<SessionPin>,
     stream: Mutex<Option<StreamGuard>>,
+    recorder: Option<VerdictRecorder>,
 }
 
 fn closed() -> AppError {
@@ -114,6 +116,14 @@ fn closed() -> AppError {
             cause: DriverFailure::ForcedClosed,
         },
         retry_after: None,
+    }
+}
+
+impl Drop for BoundGuardrails {
+    fn drop(&mut self) {
+        if let Some(recorder) = &self.recorder {
+            recorder.spawn(self.verdicts());
+        }
     }
 }
 
@@ -126,7 +136,51 @@ impl BoundGuardrails {
             pinned: None,
             session: None,
             stream: Mutex::new(None),
+            recorder: None,
         }
+    }
+
+    /// What every guardrail check of the request ended with so far, for the usage record.
+    pub fn verdicts(&self) -> Vec<GuardrailVerdict> {
+        let Some(recorder) = &self.recorder else {
+            return Vec::new();
+        };
+        self.plugins
+            .iter()
+            .flat_map(|bound| {
+                let sources = bound
+                    .plugin
+                    .set()
+                    .members()
+                    .iter()
+                    .flat_map(|member| member.sources.iter().copied())
+                    .collect::<Vec<_>>();
+                bound
+                    .plugin
+                    .recorded()
+                    .into_iter()
+                    .map(move |(mode, result)| GuardrailVerdict {
+                        request: recorder.request,
+                        guardrail: result.guardrail,
+                        mode,
+                        status: result.status,
+                        took_ms: u64::try_from(result.took.as_millis()).unwrap_or(u64::MAX),
+                        units: result
+                            .units
+                            .iter()
+                            .map(|(unit, count)| (unit.as_str().to_owned(), *count))
+                            .collect(),
+                        sources: sources.clone(),
+                        score: result
+                            .detection
+                            .as_ref()
+                            .and_then(|detection| detection.score)
+                            .map(|score| f64::from(score.get())),
+                        org: recorder.org,
+                        team: recorder.team,
+                    })
+            })
+            .collect()
     }
 
     /// The guard that checks the response of the stream, handed out once to the call that serves
@@ -272,6 +326,7 @@ pub struct SnapshotGuardrailBinder {
     models: Arc<dyn RequestModelsFactory>,
     stream_limits: StreamLimits,
     default_timeout: Duration,
+    verdicts: Option<VerdictSink>,
 }
 
 impl SnapshotGuardrailBinder {
@@ -291,7 +346,14 @@ impl SnapshotGuardrailBinder {
             models,
             stream_limits,
             default_timeout: FailurePolicy::default().timeout(),
+            verdicts: None,
         }
+    }
+
+    /// Records what the guardrail checks of each request ended with, after the request is done.
+    pub fn with_verdict_sink(mut self, sink: VerdictSink) -> SnapshotGuardrailBinder {
+        self.verdicts = Some(sink);
+        self
     }
 
     /// The bound on a vendor call of an instance that sets no `timeout_ms`.
@@ -597,8 +659,13 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
             });
             let pinned = self.pinned(session.as_ref()).await;
             let stream = Mutex::new(self.stream_guard(ctx, &plugins)?);
+            let recorder = self
+                .verdicts
+                .as_ref()
+                .map(|sink| sink.recorder(ctx.request_id, ctx.principal.org, ctx.principal.team));
             Ok(BoundGuardrails {
                 stream,
+                recorder,
                 bindings: plugins
                     .iter()
                     .map(|bound| bound.plugin.binding(PluginMode::Blocking))

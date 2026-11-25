@@ -14,17 +14,26 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::guardrail_lists::{GuardrailListsApi, router};
+use litellm_app::SystemClock;
 use litellm_app::UlidGen;
 use litellm_app::auth::{AuthError, Credentials, Principal, RequestContext};
 use litellm_app::guardrails::content_lists::ContentFilterLists;
 use litellm_app::guardrails::usage::GuardrailUsage;
+use litellm_app::guardrails::verdicts::GuardrailLogging;
 use litellm_app::identity::api_auth::ApiAuthentication;
-use litellm_app::integrations::Actor;
+use litellm_app::integrations::{Actor, InternalConsumer};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{OrgId, TeamId, UserId};
+use litellm_domain::guardrails::Mode;
+use litellm_domain::guardrails::failure::GuardrailStatus;
+use litellm_domain::guardrails::mounts::MountSource;
+use litellm_domain::ids::{EventId, GuardrailId, OrgId, RequestId, TeamId, UserId};
+use litellm_domain::integrations::{EventBody, EventKind, IntegrationEvent};
 use litellm_infra_guardrails_local::content_filter::data::BuiltinCatalog;
-use litellm_infra_postgres::guardrail_lists::{PgContentFilterLists, PgGuardrailUsage};
+use litellm_infra_postgres::guardrail_lists::{
+    PgContentFilterLists, PgGuardrailResults, PgGuardrailUsage, PgGuardrailVerdictWriter,
+};
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
+use litellm_ports::guardrail::{GuardrailVerdict, GuardrailVerdictWriter};
 use litellm_test_suite::pg::TestDb;
 use litellm_test_suite::tenant::{FixtureIds, TenantFixture};
 use litellm_util::secret::SecretValue;
@@ -290,7 +299,11 @@ async fn uploaded_files_are_visible_only_to_their_organization() {
         let (status, _) = site
             .get(PLATFORM, &format!("/admin/v1/content-filter-lists/{id}"))
             .await;
-        assert_eq!(status, StatusCode::OK, "a platform administrator reads it by id");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a platform administrator reads it by id"
+        );
 
         let (status, _) = site
             .upload(ORG_A, None, "blocked_words", "global", WORDS)
@@ -626,6 +639,119 @@ async fn result_log_pages_cover_every_row_once_and_respect_organizations() {
             .get(ORG_A, "/admin/v1/guardrail-usage/logs?cursor=garbage")
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        site.close().await;
+    })
+    .await;
+}
+
+fn verdict(
+    site: &Site,
+    guardrail: Ulid,
+    status: GuardrailStatus,
+    took_ms: u64,
+) -> GuardrailVerdict {
+    GuardrailVerdict {
+        request: RequestId::from_ulid(Ulid::new()),
+        guardrail: GuardrailId::new(guardrail),
+        mode: Mode::PreCall,
+        status,
+        took_ms,
+        units: BTreeMap::from([("text_units".to_owned(), 3)]),
+        sources: vec![MountSource::Org, MountSource::Key],
+        score: Some(0.5),
+        org: OrgId::new(site.a.org),
+        team: TeamId::new(site.a.team),
+    }
+}
+
+async fn logged_events(site: &Site) -> Vec<IntegrationEvent> {
+    sqlx::query!(
+        "SELECT org_id, team_id, metadata FROM event_outbox
+         WHERE kind = 'guardrail_verdict' ORDER BY created_seq"
+    )
+    .fetch_all(&site.pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .zip(1u64..)
+    .map(|(row, seq)| IntegrationEvent {
+        schema_version: 1,
+        seq,
+        event_id: EventId::new(Ulid::new()),
+        kind: EventKind::GuardrailVerdict,
+        org: row.org_id.map(|org| OrgId::new(Ulid::from(org))),
+        team: row.team_id.map(|team| TeamId::new(Ulid::from(team))),
+        key: None,
+        body: EventBody::Other(row.metadata),
+        content: None,
+    })
+    .collect()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn recorded_verdicts_reach_the_usage_api_through_the_consumer() {
+    bounded(async {
+        let site = Site::open("cfl_verdict_flow").await;
+        let guardrail = Ulid::new();
+        let writer = PgGuardrailVerdictWriter::new(&site.pools, Arc::new(SystemClock));
+        let first = verdict(&site, guardrail, GuardrailStatus::Intervened, 40);
+        let second = verdict(&site, guardrail, GuardrailStatus::Intervened, 60);
+        let third = verdict(&site, guardrail, GuardrailStatus::Success, 5);
+        for v in [&first, &second, &third, &first] {
+            writer.write(v).await.unwrap();
+        }
+        let events = logged_events(&site).await;
+        assert_eq!(
+            events.len(),
+            3,
+            "the same check of a request is recorded once"
+        );
+
+        let consumer = GuardrailLogging::new(Arc::new(PgGuardrailResults::new(&site.pools)));
+        let poison = IntegrationEvent {
+            body: EventBody::Other(json!({ "unrelated": true })),
+            ..events[0].clone()
+        };
+        let mut batch = events.clone();
+        batch.push(poison);
+        consumer.handle(&batch).await.unwrap();
+        consumer.handle(&events).await.unwrap();
+
+        let (status, overview) = site.get(ORG_A, "/admin/v1/guardrail-usage/overview").await;
+        assert_eq!(status, StatusCode::OK, "{overview}");
+        let bucket = |decision: &str| {
+            overview["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["guardrail_id"] == guardrail.to_string() && b["decision"] == decision)
+                .map(|b| b["totals"].clone())
+        };
+        let intervened = bucket("intervened").expect("intervened bucket");
+        assert_eq!(
+            intervened["count"], 2,
+            "a redelivered batch counts nothing twice"
+        );
+        assert_eq!(intervened["duration_ms_sum"], 100);
+        assert_eq!(bucket("success").unwrap()["count"], 1);
+
+        let (_, logs) = site
+            .get(ORG_A, "/admin/v1/guardrail-usage/logs?limit=10")
+            .await;
+        assert_eq!(logs["data"].as_array().unwrap().len(), 3);
+        let (_, other) = site.get(ORG_B, "/admin/v1/guardrail-usage/overview").await;
+        assert!(other["data"].as_array().unwrap().is_empty());
+
+        let stored = sqlx::query!(
+            "SELECT sources, units FROM guardrail_results WHERE request_id = $1",
+            Uuid::from(first.request.ulid())
+        )
+        .fetch_one(&site.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored.sources, vec!["org".to_owned(), "key".to_owned()]);
+        assert_eq!(stored.units, json!({ "text_units": 3 }));
         site.close().await;
     })
     .await;
