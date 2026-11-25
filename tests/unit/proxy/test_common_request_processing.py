@@ -4114,6 +4114,7 @@ class TestOverrideOpenAIResponseModel:
         expected_model = "gpt-4o-mini" if return_raw_model_name else "auto_router/complexity_router"
         assert response_obj["model"] == expected_model
 
+    @pytest.mark.parametrize("provider_from_logging_obj", [False, True])
     @pytest.mark.parametrize("as_dict", [False, True])
     @pytest.mark.parametrize(
         "provider, downstream_model, expected_model",
@@ -4126,9 +4127,9 @@ class TestOverrideOpenAIResponseModel:
         ],
     )
     def test_raw_model_name_drops_only_the_litellm_provider_prefix(
-        self, provider, downstream_model, expected_model, as_dict
+        self, provider, downstream_model, expected_model, as_dict, provider_from_logging_obj
     ):
-        hidden_params = {"custom_llm_provider": provider}
+        hidden_params = {} if provider_from_logging_obj else {"custom_llm_provider": provider}
         response = ModelResponse(model=downstream_model)
         response._hidden_params = hidden_params
         response_obj = {"model": downstream_model, "_hidden_params": hidden_params} if as_dict else response
@@ -4138,6 +4139,7 @@ class TestOverrideOpenAIResponseModel:
             requested_model="public-alias",
             log_context="test_context",
             return_raw_model_name=True,
+            served_provider=provider if provider_from_logging_obj else None,
         )
 
         assert (result["model"] if as_dict else result.model) == expected_model
