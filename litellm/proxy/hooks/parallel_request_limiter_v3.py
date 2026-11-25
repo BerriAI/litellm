@@ -1345,9 +1345,6 @@ class ParallelRequestLimiterHook(CustomLogger):
         requested_model: str | None,
         turn: Mapping[str, object],
     ) -> ResponsesWsTurnTokenReservation | None:
-        """Reserve one WebSocket turn's estimated tokens on the token windows ``enforce_token_limits_for_frame``
-        reads, all or nothing, the way an HTTP call reserves at admission. The turn's log replaces the reservation
-        with its usage, and a turn that never logs keeps it until the window rolls."""
         connection_stash: Final = get_request_stash()
         if not self.tpm_reservation_enabled or connection_stash is None:
             await self.enforce_token_limits_for_frame(user_api_key_dict, requested_model)
