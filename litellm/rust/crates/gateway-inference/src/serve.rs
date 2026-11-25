@@ -77,6 +77,12 @@ pub(crate) trait Endpoint: RouteAttempt {
     /// The provider's id for a complete output's response.
     fn response_id(output: &Self::Output) -> Option<String>;
 
+    /// Keeps in the call's record what its logging payload's `response` is built from of the
+    /// complete output that served it. A route whose payload logs no response keeps nothing.
+    fn keep_output(output: &Self::Output) {
+        let _ = output;
+    }
+
     /// Whether a call of this route with `body` runs under a deployment's stream timeout.
     fn streamed(body: &Map<String, Value>) -> bool {
         routing::streamed(body)
