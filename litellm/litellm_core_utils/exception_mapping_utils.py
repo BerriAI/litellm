@@ -30,7 +30,7 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string as redact_secret_string
 from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
 from litellm.llms.minimax.common_utils import minimax_safety_error
-from litellm.types.utils import LlmProviders
+from litellm.types.utils import CallTypes, LlmProviders
 
 from ..exceptions import (
     APIConnectionError,
@@ -318,7 +318,25 @@ def _openai_cyber_policy_body(original_exception: object) -> Mapping[str, object
     return error if error is not None and error.get("code") == "cyber_policy" else None
 
 
-def _openai_moderation_blocked(original_exception: object, response: httpx.Response | None) -> bool:
+_OPENAI_IMAGE_CALL_TYPES: Final = frozenset(
+    {
+        CallTypes.image_generation.value,
+        CallTypes.aimage_generation.value,
+        CallTypes.image_edit.value,
+        CallTypes.aimage_edit.value,
+    }
+)
+
+
+def _openai_moderation_blocked(
+    original_exception: object,
+    response: httpx.Response | None,
+    custom_llm_provider: str,
+    request_kwargs: Mapping[str, object],
+) -> bool:
+    call_type: Final[object] = getattr(request_kwargs.get("litellm_logging_obj"), "call_type", None)
+    if custom_llm_provider != "openai" or call_type not in _OPENAI_IMAGE_CALL_TYPES:
+        return False
     if getattr(original_exception, "status_code", None) != 400:
         return False
     error: Final = _openai_error_object(original_exception) or _reply_error_object(response)
@@ -416,6 +434,7 @@ def _map_openai_exception(
     exception_type: str,
     exception_provider: str,
     extra_information: str,
+    request_kwargs: Mapping[str, object],
 ) -> None:
     response: Final = _litellm_proxy_response(original_exception, custom_llm_provider)
     if (cyber_policy_body := _openai_cyber_policy_body(original_exception)) is not None:
@@ -491,7 +510,7 @@ def _map_openai_exception(
         ("invalid_request_error" in error_str and "content_policy_violation" in error_str)
         or ("Invalid prompt" in error_str and "violating our usage policy" in error_str)
         or ("request was rejected as a result of the safety system" in error_str.lower())
-        or _openai_moderation_blocked(original_exception, response)
+        or _openai_moderation_blocked(original_exception, response, custom_llm_provider, request_kwargs)
     ):
         raise ContentPolicyViolationError(
             message=f"ContentPolicyViolationError: {exception_provider} - {message}",
@@ -2563,6 +2582,9 @@ def _map_exception_by_status(
             )
 
 
+_NO_LITELLM_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
 def _is_guardrail_block(original_exception: Exception) -> bool:
     from litellm.integrations.custom_guardrail import is_guardrail_intervention
 
@@ -2702,6 +2724,8 @@ def exception_type(
                     exception_type=exception_type,
                     exception_provider=exception_provider,
                     extra_information=extra_information,
+                    request_kwargs=as_str_mapping(cast("object", extra_kwargs))  # cast-ok: widening to object is sound
+                    or _NO_LITELLM_PARAMS,
                 )
             elif custom_llm_provider == "anthropic" or custom_llm_provider == "anthropic_text":  # one of the anthropics
                 _map_anthropic_exception(
