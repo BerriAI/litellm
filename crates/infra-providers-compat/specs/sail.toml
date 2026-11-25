@@ -1,0 +1,52 @@
+# Sail (plan P5 follow-up to Task 32). Evidence: litellm/llms/sail/chat/transformation.py and common_utils.py plus openai_like/providers.json (reference gateway, read 2026-11-25, not recorded) for the base https://api.sailresearch.com/v1, the fields Sail rejects (stop, seed, penalties, logit_bias, logprobs, top_logprobs) and the two it accepts beyond them (reasoning_effort, user). The reference turns service_tier into metadata.completion_window to pick speed and price: that translation is not carried, so service_tier and metadata are refused before sending and no request runs in a window the gateway does not price. Responses and messages are not declared.
+schema_version = 1
+id = "sail"
+display_name = "Sail Research"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.sailresearch.com/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stream", "tools", "tool_choice", "parallel_tool_calls", "response_format", "reasoning_effort", "user",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

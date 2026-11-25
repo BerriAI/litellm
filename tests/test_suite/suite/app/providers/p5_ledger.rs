@@ -8,7 +8,7 @@ use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_tokenizer::builtin_names;
 
 const TOTAL: usize = 215;
-const SPECS_IN_COMPAT: usize = 131;
+const SPECS_IN_COMPAT: usize = 133;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
@@ -204,7 +204,7 @@ fn compat_crate_spec_count_matches_the_ledger() {
             row.id.as_str()
         })
         .collect();
-    assert_eq!(chat_specs, ["aiml", "assemblyai"]);
+    assert_eq!(chat_specs, ["assemblyai"]);
     assert_eq!(
         by_crate["infra-providers-compat"] + chat_specs.len(),
         SPECS_IN_COMPAT

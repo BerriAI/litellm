@@ -84,15 +84,15 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 
 [[row]]
 id = "aiml"
-family = "媒体与工具类"
-crate = "infra-providers-media"
-mode = "media"
+family = "OpenAI 兼容·纯配置"
+crate = "infra-providers-compat"
+mode = "spec"
 task = "Task 38（G1）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
-note = "chat spec lives in infra-providers-compat, the other endpoints in the media crate"
-reason = "documentation contradicts itself on the response shape"
+note = ""
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "aiohttp_openai"
@@ -443,15 +443,15 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 
 [[row]]
 id = "clarifai"
-family = "OpenAI 兼容·有差异"
+family = "OpenAI 兼容·纯配置"
 crate = "infra-providers-compat"
-mode = "spec_quirks"
+mode = "spec"
 task = "Task 31（D2）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "vendor documentation unreachable, base URL and contract unverified (held)"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "clf_ai_gateway"
@@ -479,15 +479,15 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 
 [[row]]
 id = "codestral"
-family = "OpenAI 兼容·有差异"
+family = "OpenAI 兼容·纯配置"
 crate = "infra-providers-compat"
-mode = "spec_quirks"
+mode = "spec"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "FIM response shape and the dedicated host are unverified"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "cognition"
@@ -527,15 +527,15 @@ reason = "variant row, the alias table has no production wiring"
 
 [[row]]
 id = "cometapi"
-family = "OpenAI 兼容·有差异"
+family = "OpenAI 兼容·纯配置"
 crate = "infra-providers-compat"
-mode = "spec_quirks"
+mode = "spec"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "documentation unreachable or only search snippets, base, paths and usage unverified (held)"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "compactifai"
@@ -753,15 +753,15 @@ note = ""
 
 [[row]]
 id = "edenai"
-family = "OpenAI 兼容·有差异"
+family = "OpenAI 兼容·纯配置"
 crate = "infra-providers-compat"
-mode = "spec_quirks"
+mode = "spec"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "documentation host moved and the base has two spellings, usage units undocumented (held)"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "elevenlabs"
@@ -1542,15 +1542,15 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 
 [[row]]
 id = "nvidia_nim"
-family = "OpenAI 兼容·有差异"
+family = "OpenAI 兼容·纯配置"
 crate = "infra-providers-compat"
-mode = "spec_quirks"
+mode = "spec"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "chat auth header and per-model parameter limits unverified (held)"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "nvidia_riva"
@@ -1876,15 +1876,15 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 
 [[row]]
 id = "recraft"
-family = "媒体与工具类"
-crate = "infra-providers-media"
-mode = "media"
+family = "OpenAI 兼容·纯配置"
+crate = "infra-providers-compat"
+mode = "spec"
 task = "Task 38（G1）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "needs a native JSON mapper and the evidence is incomplete"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "reducto"
@@ -1896,7 +1896,7 @@ tier = "T1"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "needs a native JSON mapper and the evidence is incomplete"
+reason = "the reference gateway has no reducto implementation (litellm/llms/reducto holds an empty module) and no vendor documentation was read"
 
 [[row]]
 id = "refuseless"
@@ -1996,15 +1996,15 @@ reason = "variant row, the alias table has no production wiring"
 
 [[row]]
 id = "sail"
-family = "OpenAI 兼容·有差异"
+family = "OpenAI 兼容·纯配置"
 crate = "infra-providers-compat"
-mode = "spec_quirks"
+mode = "spec"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "documentation unknown or contradictory (held)"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "sambanova"
@@ -2231,7 +2231,7 @@ tier = "T1"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "FIM response shape and the dedicated host are unverified"
+reason = "the FIM endpoint answers a chat-shaped body for a completion and the completions protocol has no response mapper for it"
 
 [[row]]
 id = "text-completion-inception"
@@ -2449,15 +2449,15 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 
 [[row]]
 id = "voyage"
-family = "媒体与工具类"
-crate = "infra-providers-media"
-mode = "media"
+family = "OpenAI 兼容·纯配置"
+crate = "infra-providers-compat"
+mode = "spec"
 task = "Task 38（G1）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "rerank, contextual and multimodal need native mappers and the evidence is incomplete"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "wandb"

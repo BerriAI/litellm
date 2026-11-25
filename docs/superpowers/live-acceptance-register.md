@@ -982,3 +982,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 ## 72. P5 阶段收尾汇总（Task 44）
 
 台账层级与状态的分布（`provider_ledger.toml`，2026-11-22）：T0 的 14 行 `implemented`、12 行 `not_implemented`，T1 的 109 行 `implemented`、38 行 `not_implemented`，T2 的 6 行 `implemented`、15 行 `not_implemented`、3 行 `deferred`，T3 的 7 行全部 `not_implemented`，另有 11 行 `n/a`。每个 `implemented` 行的 `live` 字段是 `exception: live acceptance pending until credentials are provided (Task 45)`，真实录制按 Task 45 的 T0 至 T3 分层执行，凭证到位后才能把对应行改为已验收。`not_implemented` 与 `deferred` 的理由在台账 `reason` 字段与设计 A.1 状态列，各批的证据与未核实项见上面各节与 `scratchpad/research/p5/` 的研究记录。
+
+## 73. P5 按 Python 参考补做的规格（2026-11-25 用户裁定）
+
+按用户裁定，被卡的行以仓库当前 Python 实现为线格式参考，凭证只影响实机验收。已落地的 aiml、clarifai、cometapi、edenai、nvidia_nim、sail、codestral（chat）、voyage（embeddings 与 rerank）、recraft（图像生成）都是 Python 来源，未录制。偏离 Python 之处如下。clarifai 不改写模型名，由部署写完整的 clarifai.com 模型 URL。cometapi 不做 reasoning 到 reasoning_content 的流改写。edenai 不提取上游报价，按目录计价。nvidia_nim 对所有模型取最宽松参数集，厂商拒绝不支持的字段。sail 不翻译 service_tier，`service_tier` 与 `metadata` 在发送前拒绝，避免请求落在网关未计价的完成窗口。voyage 的主机由部署的 base 决定，不按密钥前缀选主机，rerank 的 `top_n` 发为 `top_k`。reducto 在 Python 里是空模块，保持 `not_implemented`。text-completion-codestral 的 FIM 端点以聊天形状回答补全，补全协议没有对应的响应映射，保持 `not_implemented`。

@@ -1,0 +1,53 @@
+# Voyage AI (plan P5 follow-up to Task 38). Evidence: litellm/llms/voyage/common_utils.py, embedding/transformation.py and rerank/transformation.py (reference gateway, read 2026-11-25, not recorded) for the base https://api.voyageai.com/v1, Bearer auth, /embeddings with encoding_format and dimensions sent as output_dimension, and /rerank with top_n sent as top_k and the results in data. The reference reads usage.total_tokens for both. The reference picks https://ai.mongodb.com/v1 for a key that starts with al-: here the deployment writes that base, a key never picks a host. Contextual and multimodal embeddings are not declared.
+schema_version = 1
+id = "voyage"
+display_name = "Voyage AI"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.voyageai.com/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+embeddings = "/embeddings"
+rerank = "/rerank"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.embeddings]
+
+[params.embeddings]
+supported = ["encoding_format"]
+renames = { dimensions = "output_dimension" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+[services.rerank]
+units = "tokens"
+native = "voyage_rerank"
+
+[capabilities]
+tools = false
