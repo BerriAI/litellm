@@ -48,6 +48,8 @@ pub enum Behavior {
     Truncated,
     /// Answers 302 pointing at `Location`.
     Redirect(String),
+    /// Adds response headers to what the wrapped behavior answers.
+    WithHeaders(Vec<(String, String)>, Box<Behavior>),
 }
 
 /// One request as the vendor saw it.
@@ -81,10 +83,20 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 async fn respond(behavior: Behavior) -> Response {
     let mut behavior = behavior;
-    while let Behavior::Delayed(wait, next) = behavior {
-        tokio::time::sleep(wait).await;
-        behavior = *next;
-    }
+    let mut extra = Vec::new();
+    let behavior = loop {
+        match behavior {
+            Behavior::Delayed(wait, next) => {
+                tokio::time::sleep(wait).await;
+                behavior = *next;
+            }
+            Behavior::WithHeaders(headers, next) => {
+                extra.extend(headers);
+                behavior = *next;
+            }
+            settled => break settled,
+        }
+    };
     let location = match &behavior {
         Behavior::Redirect(to) => Some(to.clone()),
         _ => None,
@@ -101,7 +113,7 @@ async fn respond(behavior: Behavior) -> Response {
             ])),
         ),
         Behavior::Redirect(_) => (302, Body::empty()),
-        Behavior::Delayed(..) => (500, Body::empty()),
+        Behavior::Delayed(..) | Behavior::WithHeaders(..) => (500, Body::empty()),
     };
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -112,6 +124,14 @@ async fn respond(behavior: Behavior) -> Response {
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
+    for (name, value) in extra {
+        if let (Ok(name), Ok(value)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            header::HeaderValue::from_str(&value),
+        ) {
+            response.headers_mut().insert(name, value);
+        }
+    }
     response
 }
 
