@@ -17,6 +17,7 @@ interface UsageOverviewProps {
   requestCountsPending: boolean;
   budget: number | null;
   promptCachingAlert?: ReactNode;
+  budgetPending?: boolean;
   subscriptionCosts: ReactNode;
   topKeys: ReactNode;
   topUsers: ReactNode;
@@ -38,6 +39,7 @@ export default function UsageOverview({
   topAgents,
   providerBreakdown,
   budget,
+  budgetPending = false,
 }: UsageOverviewProps) {
   const { t } = useTranslation();
   return (
@@ -49,6 +51,7 @@ export default function UsageOverview({
         loading={loading}
         requestCountsPending={requestCountsPending}
         budget={budget}
+        showBudgetHint={!budgetPending}
         spendDetails={<SpendDisplayCurrency usdSpend={totals.spend} loading={loading} />}
       />
 
