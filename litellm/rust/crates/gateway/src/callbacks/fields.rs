@@ -81,18 +81,19 @@ pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
             Some(MASTER_KEY_ALIAS.to_owned()),
             None,
             Some(PROXY_ADMIN_NAME.to_owned()),
-            Budget::default(),
+            Some(Budget::default()),
             None,
-            Map::new(),
+            Some(Map::new()),
         ),
-        Credential::Key { key } => (
+        Credential::Key { key, .. } => (
             identity.hash().map(ToString::to_string),
             key.alias().map(str::to_owned),
             key.record().user_id.clone(),
-            key.budget(),
+            Some(key.budget()),
             key.budget_reset_at().map(isoformat),
-            key.metadata().clone(),
+            Some(key.metadata().clone()),
         ),
+        Credential::Jwt { .. } => (None, None, None, None, None, None),
     };
     Charged {
         key_hash,
@@ -101,11 +102,13 @@ pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
         team: holder.team().map(Team::label),
         org: org.as_ref().map(Named::label),
         project: project.as_ref().map(Named::label),
-        end_user_id: end_user.end_user_id.clone(),
-        spend: Some(budget.spend),
-        max_budget: budget.max,
+        end_user_id: end_user
+            .as_ref()
+            .and_then(|end_user| end_user.end_user_id.clone()),
+        spend: budget.as_ref().map(|budget| budget.spend),
+        max_budget: budget.and_then(|budget| budget.max),
         budget_reset_at,
-        metadata: Some(metadata),
+        metadata,
     }
 }
 
@@ -869,10 +872,10 @@ mod tests {
     }
 
     fn master_for(end_user_id: &str) -> Authenticated<NativeRows> {
-        Authenticated::from(Caller::master_key(EndUserRecord {
+        Authenticated::from(Caller::master_key(Some(EndUserRecord {
             end_user_id: Some(end_user_id.to_owned()),
             ..EndUserRecord::default()
-        }))
+        })))
     }
 
     #[rstest]
