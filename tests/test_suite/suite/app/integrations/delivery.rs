@@ -118,14 +118,14 @@ impl Clock for ScaledClock {
 }
 
 #[derive(Default)]
-pub(super) struct Recorder {
+pub(in crate::app) struct Recorder {
     pub(super) outcomes: Mutex<Vec<DeliveryOutcome>>,
     pub(super) dlq: AtomicU32,
     pub(super) deferred: Mutex<Vec<(String, u64)>>,
 }
 
 impl Recorder {
-    pub(super) fn outcomes(&self) -> Vec<DeliveryOutcome> {
+    pub(in crate::app) fn outcomes(&self) -> Vec<DeliveryOutcome> {
         self.outcomes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

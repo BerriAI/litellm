@@ -1,5 +1,5 @@
 mod config;
-mod delivery;
+pub(in crate::app) mod delivery;
 mod egress_entries;
 mod entitlement;
 mod export;

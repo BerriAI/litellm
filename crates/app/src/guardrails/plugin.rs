@@ -74,7 +74,7 @@ pub struct GuardrailPlugin {
     streaming: bool,
     pre_attached: bool,
     metered: bool,
-    results: Mutex<Vec<GuardrailResult>>,
+    results: Mutex<Vec<(Mode, GuardrailResult)>>,
     route: Mutex<Option<ModelGroupId>>,
 }
 
@@ -209,6 +209,14 @@ impl GuardrailPlugin {
 
     /// One result per run so far, for the usage event.
     pub fn results(&self) -> Vec<GuardrailResult> {
+        self.recorded()
+            .into_iter()
+            .map(|(_, result)| result)
+            .collect()
+    }
+
+    /// One result per run so far with the mode it ran in.
+    pub fn recorded(&self) -> Vec<(Mode, GuardrailResult)> {
         self.results
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -331,7 +339,7 @@ impl GuardrailPlugin {
         self.results
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .extend(outcome.results.iter().cloned());
+            .extend(outcome.results.iter().cloned().map(|result| (mode, result)));
         outcome
     }
 

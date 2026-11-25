@@ -14,4 +14,5 @@ pub mod runner;
 mod stage;
 pub mod stream;
 pub mod usage;
+pub mod verdicts;
 pub mod view;

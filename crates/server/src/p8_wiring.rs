@@ -34,6 +34,7 @@ use litellm_app::guardrails::runner::RequestModels;
 use litellm_app::guardrails::runner::{BoundInstanceSecrets, GuardrailRunner};
 use litellm_app::guardrails::stream::StreamLimits;
 use litellm_app::guardrails::usage::GuardrailUsage;
+use litellm_app::guardrails::verdicts::{GuardrailLogging, VerdictSink};
 use litellm_app::integrations::{
     AdminServices, ConfigValidator, DeadLetterReplay, DeliveryConfig, DeliveryServices,
     DeliveryWorker, EntitlementSweeper, EventLogRetention, ExportJob, ExportServices,
@@ -59,7 +60,9 @@ use litellm_infra_postgres::alerting::PgAlerts;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::event_log::{PgEventLog, PgEventLogRetention};
 use litellm_infra_postgres::export_runs::PgExports;
-use litellm_infra_postgres::guardrail_lists::{PgContentFilterLists, PgGuardrailUsage};
+use litellm_infra_postgres::guardrail_lists::{
+    PgContentFilterLists, PgGuardrailResults, PgGuardrailUsage, PgGuardrailVerdictWriter,
+};
 use litellm_infra_postgres::guardrails_admin::PgGuardrailAdmin;
 use litellm_infra_postgres::integrations::{
     PgDeferredBacklog, PgIntegrations, PgOpsAlertWriter, PgSidecarLedger,
@@ -316,6 +319,7 @@ pub(crate) struct P8 {
     env: Arc<EgressChannelEnv>,
     channels: Vec<Arc<dyn AlertChannel>>,
     router: Arc<AlertRouter>,
+    guardrail_logging: Arc<GuardrailLogging>,
     worker: Arc<PgDelivery>,
     integrations: PgIntegrations,
     sidecar: Arc<AlertSidecar>,
@@ -431,6 +435,9 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         ids: Arc::clone(&ids),
     }));
 
+    let guardrail_logging = Arc::new(GuardrailLogging::new(Arc::new(PgGuardrailResults::new(
+        parts.pools,
+    ))));
     let worker = Arc::new(DeliveryWorker::new(
         PgEventLog::new(parts.pools, Arc::clone(&clock))
             .with_retention(cfg.integrations.event_log_retention),
@@ -439,7 +446,10 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         integrations.clone(),
         DeliveryServices {
             drivers: Arc::clone(&drivers) as Arc<dyn DriverRegistry>,
-            internal: vec![Arc::clone(&router) as Arc<dyn InternalConsumer>],
+            internal: vec![
+                Arc::clone(&router) as Arc<dyn InternalConsumer>,
+                Arc::clone(&guardrail_logging) as Arc<dyn InternalConsumer>,
+            ],
             egress: Arc::clone(&egress_provider),
             secrets: Arc::clone(&core.secrets),
             entitlement: Arc::clone(&entitlement),
@@ -557,7 +567,14 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
                 max_buffer: STREAM_HOLD_LIMIT,
             },
         )
-        .with_default_timeout(cfg.guardrails.default_timeout),
+        .with_default_timeout(cfg.guardrails.default_timeout)
+        .with_verdict_sink(VerdictSink {
+            writer: Arc::new(PgGuardrailVerdictWriter::new(
+                parts.pools,
+                Arc::clone(&clock),
+            )),
+            metrics: Arc::clone(&metrics),
+        }),
     );
     let surfaces = surfaces.merge(guardrails_http::router(GuardrailsApi {
         auth: Arc::clone(&parts.api),
@@ -619,6 +636,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         env: core.env,
         channels,
         router,
+        guardrail_logging,
         worker,
         integrations,
         sidecar,
@@ -823,8 +841,11 @@ impl P8 {
         if !matches!(role, Role::All | Role::DataPlane) {
             return;
         }
-        if let Err(error) = ensure_internal_consumer(&self.integrations, &*self.router).await {
-            tracing::error!(%error, "internal_consumer_not_registered");
+        let consumers: [&dyn InternalConsumer; 2] = [&*self.router, &*self.guardrail_logging];
+        for consumer in consumers {
+            if let Err(error) = ensure_internal_consumer(&self.integrations, consumer).await {
+                tracing::error!(%error, "internal_consumer_not_registered");
+            }
         }
         set.spawn(Arc::clone(&self.worker).run(stop.clone()));
         tracing::info!(

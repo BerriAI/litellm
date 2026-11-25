@@ -21,13 +21,15 @@ use litellm_app::guardrails::resolver::{
 };
 use litellm_app::guardrails::runner::GuardrailRunner;
 use litellm_app::guardrails::stream::StreamLimits;
+use litellm_app::guardrails::verdicts::VerdictSink;
 use litellm_app::plugins::PluginRejection;
 use litellm_app::{OsRandom, SystemClock};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::cost::bound::GUARDRAIL_OUTPUT_CHARS_PER_TOKEN;
 use litellm_domain::guardrails::Mode;
-use litellm_domain::guardrails::failure::DriverFailure;
+use litellm_domain::guardrails::failure::{DriverFailure, GuardrailStatus};
 use litellm_domain::guardrails::input::RequestFacts;
+use litellm_domain::guardrails::mounts::MountSource;
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{GuardrailId, ModelGroupId, OrgId};
 use litellm_domain::integrations::IntegrationScope;
@@ -39,11 +41,12 @@ use litellm_ports::clock::Clock;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::egress::{Egress, EgressError, EgressProvider};
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, Metering, ModeSet, ModelCallError, ModelCallReply,
-    ModelCallRequest, ResolvedGuardrail, RoutePins,
+    Capabilities, GuardrailCx, GuardrailDriver, GuardrailVerdict, GuardrailVerdictWriter, Metering,
+    ModeSet, ModelCallError, ModelCallReply, ModelCallRequest, ResolvedGuardrail, RoutePins,
+    VerdictWriteError,
 };
 use litellm_ports::integration::ConfigError;
-use litellm_ports::telemetry::NoopServiceMetrics;
+use litellm_ports::telemetry::{DeliveryOutcome, NoopServiceMetrics, ServiceMetrics};
 use litellm_test_suite::fake_guardrail_vendor::LoopbackEgressProvider;
 use litellm_test_suite::faults::{Fault, FaultProxy};
 use litellm_test_suite::tenant::{GroupPolicy, GuardrailFixture, InstanceSpec};
@@ -55,6 +58,7 @@ use crate::app::admission::e2e::Setup;
 use crate::app::inference::attached::call;
 use crate::app::inference::rig::{Edit, Rig, STUB, base_of, binding, closed_base, closed_port};
 use crate::app::inference::success::PRICED_MODEL;
+use crate::app::integrations::delivery::Recorder;
 use crate::support::bounded;
 use litellm_infra_postgres::ids::to_uuid;
 
@@ -184,6 +188,10 @@ pub(super) async fn publish_all(rig: &mut Rig) {
 }
 
 async fn install(rig: &mut Rig, probes: &[Probe]) -> Installed {
+    install_with(rig, probes, None).await
+}
+
+async fn install_with(rig: &mut Rig, probes: &[Probe], sink: Option<VerdictSink>) -> Installed {
     let mut registry = StaticGuardrailRegistry::new();
     let mut calls = Vec::new();
     let mut ids = Vec::new();
@@ -224,7 +232,11 @@ async fn install(rig: &mut Rig, probes: &[Probe]) -> Installed {
         ids.push(id);
     }
     publish_all(rig).await;
-    let pins = wire(rig, registry, Arc::new(NoModelCalls));
+    let pins = wire_with(
+        rig,
+        (registry, Arc::new(LoopbackEgressProvider::new())),
+        (Arc::new(NoModelCalls), sink),
+    );
     Installed { calls, ids, pins }
 }
 
@@ -236,14 +248,14 @@ pub(super) fn wire(
     wire_with(
         rig,
         (registry, Arc::new(LoopbackEgressProvider::new())),
-        models,
+        (models, None),
     )
 }
 
 fn wire_with(
     rig: &Rig,
     (registry, egress): (StaticGuardrailRegistry, Arc<dyn EgressProvider>),
-    models: Arc<dyn RequestModelsFactory>,
+    (models, sink): (Arc<dyn RequestModelsFactory>, Option<VerdictSink>),
 ) -> Arc<RedisRoutePins> {
     let runner = GuardrailRunner::new(
         Arc::new(registry),
@@ -263,17 +275,21 @@ fn wire_with(
         rig.stack.client.clone(),
         KeySpace::new(rig.stack.redis.prefix()),
     ));
-    rig.guardrails
-        .install(Arc::new(SnapshotGuardrailBinder::new(
-            Arc::new(resolver),
-            Arc::new(runner),
-            Arc::clone(&pins) as Arc<dyn RoutePins>,
-            Duration::from_secs(3600),
-            models,
-            StreamLimits {
-                max_buffer: STREAM_BUFFER,
-            },
-        )));
+    let binder = SnapshotGuardrailBinder::new(
+        Arc::new(resolver),
+        Arc::new(runner),
+        Arc::clone(&pins) as Arc<dyn RoutePins>,
+        Duration::from_secs(3600),
+        models,
+        StreamLimits {
+            max_buffer: STREAM_BUFFER,
+        },
+    );
+    let binder = match sink {
+        Some(sink) => binder.with_verdict_sink(sink),
+        None => binder,
+    };
+    rig.guardrails.install(Arc::new(binder));
     pins
 }
 
@@ -789,7 +805,7 @@ async fn drivers_see_who_sent_the_request_and_a_preset_endpoint_without_api_base
         wire_with(
             &rig,
             (registry, Arc::clone(&endpoints) as Arc<dyn EgressProvider>),
-            Arc::new(NoModelCalls),
+            (Arc::new(NoModelCalls), None),
         );
 
         let outcome = rig.call(body("home-facts", "hi", None), &[]).await;
@@ -1136,6 +1152,123 @@ async fn sensitive_data_routing_is_authorized_by_the_binder_and_pins_the_session
         assert!(shut_proxy.captured_requests().is_empty());
         assert!(home_shut_proxy.captured_requests().is_empty());
         rig.close().await;
+    })
+    .await;
+}
+
+struct VerdictLog {
+    fail: bool,
+    verdicts: Mutex<Vec<GuardrailVerdict>>,
+}
+
+impl GuardrailVerdictWriter for VerdictLog {
+    fn write<'a>(
+        &'a self,
+        verdict: &'a GuardrailVerdict,
+    ) -> BoxFuture<'a, Result<(), VerdictWriteError>> {
+        Box::pin(async move {
+            if self.fail {
+                return Err(VerdictWriteError("outbox unavailable".to_owned()));
+            }
+            self.verdicts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(verdict.clone());
+            Ok(())
+        })
+    }
+}
+
+async fn recorded_call(
+    fail: bool,
+) -> (
+    Vec<GuardrailVerdict>,
+    Vec<DeliveryOutcome>,
+    GuardrailId,
+    OrgId,
+) {
+    let mut rig = Rig::open("binder_verdicts", Setup::default()).await;
+    let (home, _home_proxy) = serving(&rig, "home-verdicts", true).await;
+    let (target, target_proxy) = serving(&rig, "verdict-target", true).await;
+    let log = Arc::new(VerdictLog {
+        fail,
+        verdicts: Mutex::new(Vec::new()),
+    });
+    let metrics = Arc::new(Recorder::default());
+    let installed = install_with(
+        &mut rig,
+        &[Probe {
+            on: home,
+            name: "route_for_verdicts",
+            target,
+            marker: None,
+            priority: 0,
+        }],
+        Some(VerdictSink {
+            writer: Arc::clone(&log) as Arc<dyn GuardrailVerdictWriter>,
+            metrics: Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
+        }),
+    )
+    .await;
+    let outcome = rig.call(body("home-verdicts", "hello", None), &[]).await;
+    assert!(
+        reached_upstream(&outcome),
+        "a verdict write never changes the request outcome: {outcome:?}"
+    );
+    assert_eq!(target_proxy.captured_requests().len(), 1);
+    for _ in 0..100 {
+        let settled = if fail {
+            !metrics.outcomes().is_empty()
+        } else {
+            !log.verdicts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        };
+        if settled {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let org = rig.stack.fx.org;
+    rig.close().await;
+    let verdicts = log
+        .verdicts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    (
+        verdicts,
+        metrics.outcomes(),
+        installed.ids[0],
+        org,
+    )
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn finished_request_records_each_check_with_ids_status_and_sources() {
+    bounded(async {
+        let (verdicts, failures, guardrail, org) = recorded_call(false).await;
+        assert_eq!(verdicts.len(), 1, "{verdicts:?}");
+        let verdict = &verdicts[0];
+        assert_eq!(verdict.guardrail, guardrail);
+        assert_eq!(verdict.mode, Mode::PreCall);
+        assert_eq!(verdict.status, GuardrailStatus::Intervened);
+        assert_eq!(verdict.org, org);
+        assert!(verdict.sources.contains(&MountSource::ModelGroup));
+        assert!(failures.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn failed_verdict_write_leaves_the_request_alone_and_is_counted() {
+    bounded(async {
+        let (verdicts, failures, _, _) = recorded_call(true).await;
+        assert!(verdicts.is_empty());
+        assert_eq!(failures, vec![DeliveryOutcome::PermanentEvent]);
     })
     .await;
 }

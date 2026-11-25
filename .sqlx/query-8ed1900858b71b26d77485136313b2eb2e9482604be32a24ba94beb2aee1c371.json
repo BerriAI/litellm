@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT sources, units FROM guardrail_results WHERE request_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sources",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 1,
+        "name": "units",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "8ed1900858b71b26d77485136313b2eb2e9482604be32a24ba94beb2aee1c371"
+}

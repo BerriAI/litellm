@@ -104,8 +104,8 @@ async fn data_plane_runs_delivery_loops_but_not_admin_jobs() {
             .unwrap();
     assert_eq!(
         consumers,
-        Some(1),
-        "the alert router consumer is registered"
+        Some(2),
+        "the alert router and guardrail_logging consumers are registered"
     );
     pool.close().await;
 }
@@ -211,12 +211,14 @@ async fn internal_consumers_are_upserted_idempotently_across_two_instances() {
     second.wait_ready(STARTUP).await.unwrap();
     tokio::time::sleep(Duration::from_secs(3)).await;
     let pool = fx.db.pool().await.unwrap();
-    let rows = sqlx::query!("SELECT name, config FROM integrations WHERE kind = 'internal'")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 1);
+    let rows =
+        sqlx::query!("SELECT name, config FROM integrations WHERE kind = 'internal' ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].config, json!({"consumer": "alert_router"}));
+    assert_eq!(rows[1].config, json!({"consumer": "guardrail_logging"}));
     pool.close().await;
 }
 
