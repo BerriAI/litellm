@@ -10,6 +10,12 @@
 //! object are failures, never an allow. `block` blocks (or flags in `audit_only` mode), `warn`
 //! flags, everything else is ignored.
 //!
+//! The entity is the user the instance names (`user_object_id`) or, with `user_from_principal`, the
+//! authenticated principal's own email as the Graph user principal name. That email reaches the
+//! driver only when the instance is given the identity data class, and a request without a usable
+//! one fails closed. The Python `user_id_field` (a caller-supplied metadata key) is not honored,
+//! it is the untrusted source the reference itself refuses to send to Graph.
+//!
 //! Unverified: the size limit of one call (the chunk default is the gateway's own bound), the
 //! required subfields of `deviceMetadata` (sent empty), whether a 200 with processing errors
 //! means the content was evaluated, and the billing meter (the answer reports no usage, so the
@@ -65,7 +71,9 @@ enum Enforcement {
 #[serde(deny_unknown_fields)]
 struct Config {
     client_id: String,
-    user_object_id: String,
+    user_object_id: Option<String>,
+    #[serde(default)]
+    user_from_principal: bool,
     tenant_id: Option<String>,
     api_base: Option<String>,
     #[serde(default)]
@@ -79,7 +87,7 @@ struct Config {
 struct Settings {
     base: Url,
     client_id: String,
-    user_object_id: String,
+    user: UserSource,
     tenant_id: Option<String>,
     enforcement: Enforcement,
     max_chunk_chars: usize,
@@ -97,6 +105,26 @@ fn is_guid(text: &str) -> bool {
         })
 }
 
+#[derive(Debug)]
+enum UserSource {
+    Fixed(String),
+    PrincipalEmail,
+}
+
+fn is_upn(text: &str) -> bool {
+    let Some((name, domain)) = text.split_once('@') else {
+        return false;
+    };
+    let plain = |part: &str, extra: &[u8]| {
+        !part.is_empty()
+            && part.len() <= 255
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+    };
+    plain(name, b"._-+") && plain(domain, b".-")
+}
+
 fn is_tenant(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 255
@@ -111,9 +139,12 @@ fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
     if !is_guid(&wire.client_id) {
         return Err(invalid("client_id"));
     }
-    if !is_guid(&wire.user_object_id) {
-        return Err(invalid("user_object_id"));
-    }
+    let user = match (wire.user_object_id, wire.user_from_principal) {
+        (Some(id), false) if is_guid(&id) => UserSource::Fixed(id),
+        (None, true) => UserSource::PrincipalEmail,
+        (Some(_), false) => return Err(invalid("user_object_id")),
+        _ => return Err(invalid("user_from_principal")),
+    };
     match (secret(cfg, CLIENT_SECRET), &wire.tenant_id) {
         (Some(_), Some(tenant)) if is_tenant(tenant) => {}
         (None, None) => {}
@@ -131,7 +162,7 @@ fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
     Ok(Settings {
         base: checked_base(raw, wire.allow_insecure_http)?,
         client_id: wire.client_id,
-        user_object_id: wire.user_object_id,
+        user,
         tenant_id: wire.tenant_id,
         enforcement: wire.enforcement,
         max_chunk_chars,
@@ -243,9 +274,10 @@ impl MicrosoftPurviewDriver {
         &self,
         cx: &GuardrailCx<'_>,
         s: &Settings,
+        user: &str,
         activity: &str,
     ) -> Result<Scope, DriverFailure> {
-        let url = endpoint(&s.base, &user_path(s, "protectionScopes/compute"))?;
+        let url = endpoint(&s.base, &user_path(user, "protectionScopes/compute"))?;
         let body = json!({
             "activities": activity,
             "locations": [app_location(&s.client_id)],
@@ -260,11 +292,12 @@ impl MicrosoftPurviewDriver {
         &self,
         cx: &GuardrailCx<'_>,
         s: &Settings,
+        user: &str,
         activity: &str,
         text: &str,
         at: usize,
     ) -> Result<Actions, DriverFailure> {
-        let url = endpoint(&s.base, &user_path(s, "processContent"))?;
+        let url = endpoint(&s.base, &user_path(user, "processContent"))?;
         let stamp = cx.now.to_string();
         let run = cx.now.as_nanosecond();
         let body = json!({ "contentToProcess": {
@@ -297,11 +330,20 @@ impl MicrosoftPurviewDriver {
     }
 }
 
-fn user_path(s: &Settings, operation: &str) -> String {
-    format!(
-        "/v1.0/users/{}/dataSecurityAndGovernance/{operation}",
-        s.user_object_id
-    )
+fn user_path(user: &str, operation: &str) -> String {
+    format!("/v1.0/users/{user}/dataSecurityAndGovernance/{operation}")
+}
+
+fn user_of<'a>(cx: &'a GuardrailCx<'_>, s: &'a Settings) -> Result<&'a str, DriverFailure> {
+    match &s.user {
+        UserSource::Fixed(id) => Ok(id),
+        UserSource::PrincipalEmail => cx
+            .request
+            .email
+            .as_deref()
+            .filter(|email| is_upn(email))
+            .ok_or(DriverFailure::Error),
+    }
 }
 
 impl GuardrailDriver for MicrosoftPurviewDriver {
@@ -342,13 +384,16 @@ impl GuardrailDriver for MicrosoftPurviewDriver {
                 Direction::Request => "uploadText",
                 Direction::Response => "downloadText",
             };
-            let scope = self.compute(cx, &s, activity).await?;
+            let user = user_of(cx, &s)?;
+            let scope = self.compute(cx, &s, user, activity).await?;
             if scope == Scope::NoneApplies {
                 return Ok(Verdict::Allow);
             }
             let mut seen = Actions::default();
             for (at, piece) in pieces.iter().enumerate() {
-                let found = self.process(cx, &s, activity, &piece.body, at).await?;
+                let found = self
+                    .process(cx, &s, user, activity, &piece.body, at)
+                    .await?;
                 seen.block |= found.block;
                 seen.warn |= found.warn;
             }
