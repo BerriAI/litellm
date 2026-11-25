@@ -75,14 +75,14 @@ pub enum GuardrailAdminError {
     Unavailable,
 }
 
-fn invalid(field: &str, code: &'static str) -> GuardrailAdminError {
+pub(super) fn invalid(field: &str, code: &'static str) -> GuardrailAdminError {
     GuardrailAdminError::Invalid {
         field: field.chars().take(FIELD_MAX_CHARS).collect(),
         code,
     }
 }
 
-fn store_failure(error: RepoError) -> GuardrailAdminError {
+pub(super) fn store_failure(error: RepoError) -> GuardrailAdminError {
     match error {
         RepoError::NotFound => GuardrailAdminError::NotFound,
         RepoError::Conflict => GuardrailAdminError::Conflict("changed_or_name_taken"),
@@ -207,14 +207,14 @@ pub struct DriverInfo {
     pub default_api_base: Option<&'static str>,
 }
 
-fn target_of(owner: Option<OrgId>) -> Target {
+pub(super) fn target_of(owner: Option<OrgId>) -> Target {
     Target {
         org: owner,
         ..Target::default()
     }
 }
 
-fn readable(actor: &Actor, target: &Target) -> Result<(), GuardrailAdminError> {
+pub(super) fn readable(actor: &Actor, target: &Target) -> Result<(), GuardrailAdminError> {
     match authorize(
         &actor.subject,
         &Action::Read(AdminResource::Guardrails),
@@ -228,7 +228,7 @@ fn readable(actor: &Actor, target: &Target) -> Result<(), GuardrailAdminError> {
     }
 }
 
-fn writable(actor: &Actor, target: &Target) -> Result<(), GuardrailAdminError> {
+pub(super) fn writable(actor: &Actor, target: &Target) -> Result<(), GuardrailAdminError> {
     match authorize(
         &actor.subject,
         &Action::Write(AdminResource::Guardrails),
@@ -239,14 +239,14 @@ fn writable(actor: &Actor, target: &Target) -> Result<(), GuardrailAdminError> {
     }
 }
 
-fn manageable(actor: &Actor, owner: Option<OrgId>) -> Result<(), GuardrailAdminError> {
+pub(super) fn manageable(actor: &Actor, owner: Option<OrgId>) -> Result<(), GuardrailAdminError> {
     let target = target_of(owner);
     readable(actor, &target)?;
     writable(actor, &target)
 }
 
 /// Whether the actor writes guardrails of the whole gateway (a platform administrator).
-fn platform_wide(actor: &Actor) -> bool {
+pub(super) fn platform_wide(actor: &Actor) -> bool {
     authorize(
         &actor.subject,
         &Action::Write(AdminResource::Guardrails),
@@ -254,7 +254,7 @@ fn platform_wide(actor: &Actor) -> bool {
     ) == Decision::Allow
 }
 
-fn visibility(actor: &Actor) -> Visibility {
+pub(super) fn visibility(actor: &Actor) -> Visibility {
     actor
         .subject
         .grants
@@ -273,7 +273,7 @@ pub fn page_limit(requested: Option<u32>) -> u32 {
     requested.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_MAX)
 }
 
-fn valid_name(name: &str) -> Result<String, GuardrailAdminError> {
+pub(super) fn valid_name(name: &str) -> Result<String, GuardrailAdminError> {
     let name = name.trim();
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
     if name.is_empty() || name.chars().count() > NAME_MAX_CHARS || !name.chars().all(plain) {

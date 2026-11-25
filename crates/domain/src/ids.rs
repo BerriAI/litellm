@@ -132,6 +132,7 @@ define_ulid_id!(
     SearchToolId,
     VectorStoreId,
     GuardrailId,
+    ContentFilterListId,
     AgentId,
     PassthroughEndpointId,
     SandboxProfileId,

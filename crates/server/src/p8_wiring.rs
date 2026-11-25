@@ -9,13 +9,18 @@ use std::time::Duration;
 use axum::Router;
 use futures_util::future::BoxFuture;
 use litellm_api_http::alerting::{self as alerting_http, AlertingApi};
+use litellm_api_http::guardrail_lists::{self as guardrail_lists_http, GuardrailListsApi};
 use litellm_api_http::guardrails::{self as guardrails_http, GuardrailsApi};
 use litellm_api_http::integrations::{self as integrations_http, IntegrationsApi};
 use litellm_app::guardrails::admin::{
     AdminServices as GuardrailAdminServices, GuardrailAdmin, GuardrailWriteGate,
 };
 use litellm_app::guardrails::binder::RefusingModels;
+use litellm_app::guardrails::content_lists::ContentFilterLists;
 use litellm_app::guardrails::runner::RequestModels;
+use litellm_app::guardrails::usage::GuardrailUsage;
+use litellm_infra_guardrails_local::content_filter::data::BuiltinCatalog;
+use litellm_infra_postgres::guardrail_lists::{PgContentFilterLists, PgGuardrailUsage};
 use litellm_infra_postgres::guardrails_admin::PgGuardrailAdmin;
 use litellm_app::alerting::{
     AlertAdmin, AlertAdminParts, AlertPipelineWatchdog, AlertRouter, AlertSidecar, ChannelEnv,
@@ -576,7 +581,19 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
             },
         )),
         trusted_proxies: cfg.server.trusted_proxies(),
-        identity_header_names: parts.identity_headers,
+        identity_header_names: parts.identity_headers.clone(),
+        webhook_header_names: parts.webhook_headers.clone(),
+    }));
+    let surfaces = surfaces.merge(guardrail_lists_http::router(GuardrailListsApi {
+        auth: Arc::clone(&parts.api),
+        lists: Arc::new(ContentFilterLists::new(
+            PgContentFilterLists::new(parts.pools),
+            Arc::new(BuiltinCatalog),
+            Arc::clone(&ids),
+        )),
+        usage: Arc::new(GuardrailUsage::new(PgGuardrailUsage::new(parts.pools))),
+        trusted_proxies: cfg.server.trusted_proxies(),
+        identity_header_names: parts.identity_headers.clone(),
         webhook_header_names: parts.webhook_headers,
     }));
 

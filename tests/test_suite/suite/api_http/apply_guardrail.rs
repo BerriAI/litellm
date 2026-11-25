@@ -193,15 +193,16 @@ async fn the_edge_authenticates_parses_strictly_and_renders_the_envelope() {
         assert_eq!(body["texts"], json!(["[masked]", "b"]));
         assert_eq!(body["verdict"], "modify");
         assert_eq!(body["guardrail"]["name"], "probe");
-        let seen = recorder
-            .calls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(seen[0].0, "probe");
-        assert_eq!(seen[0].1.texts, ["a", "b"]);
-        assert_eq!(seen[0].1.input_type, InputType::Response);
-        assert_eq!(seen[0].1.metadata.get("k").map(String::as_str), Some("v"));
-        drop(seen);
+        {
+            let seen = recorder
+                .calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(seen[0].0, "probe");
+            assert_eq!(seen[0].1.texts, ["a", "b"]);
+            assert_eq!(seen[0].1.input_type, InputType::Response);
+            assert_eq!(seen[0].1.metadata.get("k").map(String::as_str), Some("v"));
+        }
 
         let (status, body, recorder) = send(
             Arc::clone(&principal),

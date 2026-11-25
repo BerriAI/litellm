@@ -1,0 +1,80 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch from created_at) * 1000000)::bigint AS \"created_micros!\",\n                      request_id, guardrail_id, mode, status, duration_ms,\n                      cost::text AS \"cost!\", org_id, team_id\n               FROM guardrail_results\n               WHERE ($1::boolean OR org_id = ANY($2))\n                 AND ($3::uuid IS NULL OR guardrail_id = $3)\n                 AND ($4::uuid IS NULL OR request_id = $4)\n                 AND created_at >= (COALESCE($5::text::date,\n                       (now() AT TIME ZONE 'UTC')::date - 29)::timestamp AT TIME ZONE 'UTC')\n                 AND created_at < ((COALESCE($6::text::date,\n                       (now() AT TIME ZONE 'UTC')::date) + 1)::timestamp AT TIME ZONE 'UTC')\n                 AND ($7::bigint IS NULL OR (created_at, request_id, guardrail_id, mode) <\n                       (timestamptz 'epoch' + $7::bigint * interval '1 microsecond',\n                        $8::uuid, $9::uuid, $10::text))\n               ORDER BY created_at DESC, request_id DESC, guardrail_id DESC, mode DESC\n               LIMIT $11",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "created_micros!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "request_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "guardrail_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "mode",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "duration_ms",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 6,
+        "name": "cost!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 8,
+        "name": "team_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      false,
+      true
+    ]
+  },
+  "hash": "efc1eeefcbdb95032abe606bd05b69a31fad509ae5b94d26b41043ad7803b883"
+}

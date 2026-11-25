@@ -500,3 +500,35 @@ pub fn category_from_file(path: &str) -> Result<CategoryDef, DataError> {
 pub fn compile(name: &str, pattern: &str) -> Result<fancy_regex::Regex, DataError> {
     fancy_regex::Regex::new(&format!("(?i){pattern}")).map_err(|e| malformed(name, e))
 }
+
+/// The embedded files as the management API serves them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BuiltinCatalog;
+
+impl litellm_ports::guardrail::ContentFilterCatalog for BuiltinCatalog {
+    fn categories(&self) -> Vec<&'static str> {
+        CATEGORY_FILES.iter().map(|(name, _)| *name).collect()
+    }
+
+    fn category(&self, name: &str) -> Option<&'static str> {
+        find(CATEGORY_FILES, name)
+    }
+
+    fn templates(&self) -> Vec<&'static str> {
+        POLICY_TEMPLATES.iter().map(|(name, _)| *name).collect()
+    }
+
+    fn template(&self, name: &str) -> Option<&'static str> {
+        find(POLICY_TEMPLATES, name)
+    }
+
+    fn major_airlines(&self) -> &'static str {
+        MAJOR_AIRLINES_JSON
+    }
+
+    fn check_category(&self, name: &str, text: &str) -> Result<(), String> {
+        category_from_json(name, text)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+}
