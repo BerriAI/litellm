@@ -2093,6 +2093,23 @@ def is_azure_model_router_request(model: str, hidden_params: Mapping[str, object
 _is_azure_model_router_request: Final = is_azure_model_router_request
 
 
+def _served_model_name(model: object, hidden_params: Mapping[str, object]) -> str | None:
+    provider: Final = hidden_params.get("custom_llm_provider")
+    if not isinstance(model, str) or not isinstance(provider, str) or not model.startswith(f"{provider}/"):
+        return None
+    return model.removeprefix(f"{provider}/")
+
+
+def _without_provider_prefix(response_obj: _ResponseT, log_context: str) -> _ResponseT:
+    model: Final[object] = (
+        response_obj.get("model") if is_str_keyed_dict(response_obj) else getattr(response_obj, "model", None)
+    )
+    served_model: Final = _served_model_name(model, get_hidden_params_dict(response_obj))
+    if served_model is None:
+        return response_obj
+    return _restamp_response_model(response_obj=response_obj, requested_model=served_model, log_context=log_context)
+
+
 def _override_openai_response_model(
     *,
     response_obj: _ResponseT,
@@ -2122,7 +2139,9 @@ def _override_openai_response_model(
     3. If this was a fastest_response batch completion, use the winning model's
        model group name instead of the comma-separated list the client sent.
     """
-    if return_raw_model_name or not requested_model:
+    if return_raw_model_name:
+        return _without_provider_prefix(response_obj, log_context)
+    if not requested_model:
         return response_obj
 
     hidden_params: Final = get_hidden_params_dict(response_obj)
@@ -2165,6 +2184,10 @@ def _override_openai_response_model(
         )
         return response_obj
 
+    return _restamp_response_model(response_obj=response_obj, requested_model=requested_model, log_context=log_context)
+
+
+def _restamp_response_model(*, response_obj: _ResponseT, requested_model: str, log_context: str) -> _ResponseT:
     unchanged_response: Final = response_obj
     if isinstance(response_obj, dict):
         if "model" not in response_obj:

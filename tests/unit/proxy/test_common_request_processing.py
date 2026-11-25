@@ -110,7 +110,7 @@ from litellm.router_python_host import python_host
 from litellm.router_rust.core import RustCore
 from litellm.router_rust.invoke.streaming import StreamAttempt, open_attempt_stream
 from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
-from litellm.types.utils import CachingDetails, Delta, ModelResponseStream, SpecialEnums, StreamingChoices
+from litellm.types.utils import CachingDetails, Delta, ModelResponse, ModelResponseStream, SpecialEnums, StreamingChoices
 from litellm.utils import ModelResponseListIterator
 from tests._support.clock_loops import AutojumpClockLoop
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
@@ -4113,6 +4113,33 @@ class TestOverrideOpenAIResponseModel:
 
         expected_model = "gpt-4o-mini" if return_raw_model_name else "auto_router/complexity_router"
         assert response_obj["model"] == expected_model
+
+    @pytest.mark.parametrize("as_dict", [False, True])
+    @pytest.mark.parametrize(
+        "provider, downstream_model, expected_model",
+        [
+            ("databricks", "databricks/meta-llama-3.3-70b-instruct-121024", "meta-llama-3.3-70b-instruct-121024"),
+            ("azure_ai", "azure_ai/mistral-large", "mistral-large"),
+            ("openrouter", "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-5-5"),
+            ("openai", "gpt-5.4-mini-2026-03-17", "gpt-5.4-mini-2026-03-17"),
+        ],
+    )
+    def test_raw_model_name_drops_only_the_litellm_provider_prefix(
+        self, provider, downstream_model, expected_model, as_dict
+    ):
+        hidden_params = {"custom_llm_provider": provider}
+        response = ModelResponse(model=downstream_model)
+        response._hidden_params = hidden_params
+        response_obj = {"model": downstream_model, "_hidden_params": hidden_params} if as_dict else response
+
+        result = _override_openai_response_model(
+            response_obj=response_obj,
+            requested_model="public-alias",
+            log_context="test_context",
+            return_raw_model_name=True,
+        )
+
+        assert (result["model"] if as_dict else result.model) == expected_model
 
     @pytest.mark.parametrize(
         "request_data, expected",
