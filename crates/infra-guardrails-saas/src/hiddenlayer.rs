@@ -242,7 +242,12 @@ impl GuardrailDriver for HiddenLayerDriver {
                         }
                     }
                     if alerted {
-                        return Ok(flagged(CATEGORY));
+                        return Ok(
+                            match edits_verdict(cx.mode, CATEGORY, &cx.input.texts, replacements) {
+                                Verdict::Allow => flagged(CATEGORY),
+                                redacted => redacted,
+                            },
+                        );
                     }
                 }
             }

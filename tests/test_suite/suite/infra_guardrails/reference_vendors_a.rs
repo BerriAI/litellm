@@ -1663,3 +1663,42 @@ async fn straiker_refuses_a_v3_key_and_an_oversized_body() {
     ));
     assert!(StraikerDriver::new().validate(&zero).await.is_err());
 }
+
+#[tokio::test]
+async fn hiddenlayer_keeps_a_redaction_when_another_text_only_alerts() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    vendor.then(action("alert", json!({})));
+    vendor.then(action(
+        "redact",
+        json!({ "choices": [{ "message": { "content": "SECOND" } }] }),
+    ));
+    let verdict = run_with(
+        &HiddenLayerDriver::new(),
+        &vendor,
+        &cfg("hiddenlayer", &vendor),
+        Direction::Response,
+        Mode::PostCall,
+        &["first", "second"],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replacements(&verdict),
+        vec![("/messages/1/content".to_owned(), "SECOND".to_owned())]
+    );
+    vendor.then(action("alert", json!({})));
+    vendor.then(action("allow", json!({})));
+    let only_alert = run_with(
+        &HiddenLayerDriver::new(),
+        &vendor,
+        &cfg("hiddenlayer", &vendor),
+        Direction::Response,
+        Mode::PostCall,
+        &["first", "second"],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(word(&only_alert), "flag");
+}
