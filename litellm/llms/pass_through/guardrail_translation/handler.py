@@ -19,6 +19,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamingScanKey,
     StreamTransformSink,
 )
+from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig
 from litellm.types.passthrough_endpoints.pass_through_endpoints import PassThroughGuardrailSettings
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -240,9 +241,25 @@ def _get_provider_handlers() -> dict[str, type[BaseTranslation]]:
         from litellm.llms.bedrock.passthrough.guardrail_translation.handler import (
             BedrockPassthroughGuardrailHandler,
         )
+        from litellm.llms.openai.passthrough.guardrail_translation.handler import (
+            OpenAIPassthroughGuardrailHandler,
+        )
 
-        _PROVIDER_HANDLERS = {"bedrock": BedrockPassthroughGuardrailHandler}
+        _PROVIDER_HANDLERS = {
+            "bedrock": BedrockPassthroughGuardrailHandler,
+            "openai": OpenAIPassthroughGuardrailHandler,
+        }
     return _PROVIDER_HANDLERS
+
+
+def _request_provider(data: Mapping[str, object]) -> str | None:
+    provider: Final = data.get("custom_llm_provider")
+    if isinstance(provider, str):
+        return provider
+    provider_config: Final = data.get("provider_config")
+    return (
+        provider_config.required_custom_llm_provider() if isinstance(provider_config, BasePassthroughConfig) else None
+    )
 
 
 def _provider_handler(provider: object) -> type[BaseTranslation] | None:
@@ -268,7 +285,7 @@ class LlmPassthroughRouteHandler(BaseTranslation):
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> object:
-        provider: Final = data.get("custom_llm_provider")
+        provider: Final = _request_provider(data)
         handler_cls: Final = _get_provider_handlers().get(provider or "")
         if handler_cls is None:
             verbose_proxy_logger.debug(
@@ -292,7 +309,7 @@ class LlmPassthroughRouteHandler(BaseTranslation):
         user_api_key_dict: Optional["UserAPIKeyAuth"] = None,
         request_data: dict | None = None,
     ) -> object:
-        provider: Final = (request_data or {}).get("custom_llm_provider")
+        provider: Final = _request_provider(request_data or {})
         handler_cls: Final = _get_provider_handlers().get(provider or "")
         if handler_cls is None:
             verbose_proxy_logger.debug(

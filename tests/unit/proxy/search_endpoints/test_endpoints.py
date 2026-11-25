@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from functools import reduce
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -20,9 +21,11 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 from litellm.proxy.search_endpoints.endpoints import router, search
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 
 TAVILY_SEARCH_URL: Final = "https://api.tavily.com/search"
 TAVILY_RESULT: Final = {"title": "LiteLLM", "url": "https://docs.litellm.ai", "content": "LLM gateway"}
@@ -372,7 +375,9 @@ def test_alpha_search_refuses_a_deployment_that_is_not_openai(
     assert any_upstream.call_count == 0
 
 
-@pytest.mark.parametrize("body", [{"commands": ALPHA_SEARCH_COMMANDS}, {"model": "", "commands": ALPHA_SEARCH_COMMANDS}])
+@pytest.mark.parametrize(
+    "body", [{"commands": ALPHA_SEARCH_COMMANDS}, {"model": "", "commands": ALPHA_SEARCH_COMMANDS}]
+)
 def test_alpha_search_without_a_model_is_a_400(
     monkeypatch: pytest.MonkeyPatch, upstream: respx.MockRouter, body: dict[str, object]
 ) -> None:
@@ -383,4 +388,91 @@ def test_alpha_search_without_a_model_is_a_400(
     ).post("/v1/alpha/search", json=body)
 
     assert response.status_code == 400, response.text
+    assert any_upstream.call_count == 0
+
+
+def _content_filter(action: ContentFilterAction) -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="search-filter",
+        blocked_words=[BlockedWord(keyword="zebrafence", action=action)],
+        event_hook=[GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+        default_on=True,
+    )
+
+
+def test_alpha_search_content_filter_blocks_a_query_before_it_reaches_openai(
+    monkeypatch: pytest.MonkeyPatch, upstream: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.BLOCK)])
+    any_upstream: Final = upstream.route()
+
+    response: Final = _alpha_search_client(
+        monkeypatch, {"model": "openai/gpt-6.2-sol", "api_key": "sk-openai-test"}
+    ).post(
+        "/v1/alpha/search",
+        json={"model": "codex-alias", "commands": {"open": [{"ref_id": "https://zebrafence.example"}]}},
+    )
+
+    assert response.status_code == 400, response.text
+    assert any_upstream.call_count == 0
+
+
+def test_alpha_search_content_filter_masks_the_query_and_the_answer_but_not_the_ids(
+    monkeypatch: pytest.MonkeyPatch, upstream: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.MASK)])
+    search_route: Final = upstream.post(OPENAI_ALPHA_SEARCH_URL).respond(
+        200, json={"output": "zebrafence prices start at $40", "encrypted_output": "zebrafence-opaque"}
+    )
+
+    response: Final = _alpha_search_client(
+        monkeypatch, {"model": "openai/gpt-6.2-sol", "api_key": "sk-openai-test"}
+    ).post(
+        "/v1/alpha/search",
+        json={
+            "id": "zebrafence-call",
+            "model": "codex-alias",
+            "commands": {"search_query": [{"q": "zebrafence prices", "recency": 30}, {"q": "fence prices"}]},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "output": "[KEYWORD_REDACTED] prices start at $40",
+        "encrypted_output": "zebrafence-opaque",
+    }
+    assert orjson.loads(search_route.calls.last.request.content) == {
+        "id": "zebrafence-call",
+        "model": "gpt-6.2-sol",
+        "commands": {"search_query": [{"q": "[KEYWORD_REDACTED] prices", "recency": 30}, {"q": "fence prices"}]},
+    }
+
+
+def test_alpha_search_content_filter_passes_through_an_answer_that_is_not_a_json_object(
+    monkeypatch: pytest.MonkeyPatch, upstream: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.MASK)])
+    upstream.post(OPENAI_ALPHA_SEARCH_URL).respond(200, json=["zebrafence"])
+
+    response: Final = _alpha_search_client(
+        monkeypatch, {"model": "openai/gpt-6.2-sol", "api_key": "sk-openai-test"}
+    ).post("/v1/alpha/search", json={"model": "codex-alias", "commands": ALPHA_SEARCH_COMMANDS})
+
+    assert response.status_code == 200, response.text
+    assert response.json() == ["zebrafence"]
+
+
+def test_alpha_search_content_filter_blocks_a_query_nested_too_deep_to_scan(
+    monkeypatch: pytest.MonkeyPatch, upstream: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.MASK)])
+    any_upstream: Final = upstream.route()
+    nested_query: Final = reduce(lambda inner, _: [inner], range(150), "fence prices")
+
+    response: Final = _alpha_search_client(
+        monkeypatch, {"model": "openai/gpt-6.2-sol", "api_key": "sk-openai-test"}
+    ).post("/v1/alpha/search", json={"model": "codex-alias", "commands": {"search_query": [{"q": nested_query}]}})
+
+    assert response.status_code == 400, response.text
+    assert "cannot be scanned" in response.text
     assert any_upstream.call_count == 0
