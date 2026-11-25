@@ -2,7 +2,7 @@
 //! design §7.3, §8.13). Each adapter family crate assembles its own adapters in `all`, so a new
 //! provider is registered in its crate and not here.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
@@ -10,6 +10,7 @@ use http::HeaderName;
 use litellm_app::config::SnapshotHandle;
 use litellm_app::error::AppError;
 use litellm_app::inference::CredentialResolver;
+use litellm_app::providers::aliases::{AliasError, AliasTable, Declared, builtin_aliases};
 use litellm_app::providers::{CredentialStore, ProviderCredentials, TokenSources};
 use litellm_app::secrets::CredentialService;
 use litellm_domain::credential::{CredentialKind, CredentialPayload};
@@ -50,6 +51,16 @@ pub(crate) enum ProvidersError {
     Registry(#[from] RegistryError),
     #[error(transparent)]
     OpenAi(#[from] BuildError),
+}
+
+/// The alias table of the built-in adapters and the specs, built once at startup.
+pub(crate) fn alias_table(specs: &SpecSet) -> Result<AliasTable, AliasError> {
+    let spec_names = specs.iter().map(|spec| Declared {
+        provider: ProviderId(spec.spec().id.clone()),
+        aliases: spec.spec().aliases.clone(),
+        variants: BTreeMap::new(),
+    });
+    AliasTable::from_adapters(builtin_aliases().into_iter().chain(spec_names))
 }
 
 /// What the native and family adapters are built from.
@@ -124,6 +135,7 @@ fn anthropic_deps(deps: &CompatDeps, betas: &BTreeSet<String>) -> AnthropicDeps 
 /// consumed by its ports, so the one that formats credentials is a second instance.
 pub(crate) fn build(
     specs: &SpecSet,
+    aliases: &AliasTable,
     deps: &CompatDeps,
     native: NativeDeps,
     anthropic_betas: BTreeSet<String>,
@@ -148,7 +160,7 @@ pub(crate) fn build(
     ]
     .concat();
     Ok(Providers {
-        registry: Arc::new(ProviderRegistry::new(ports)?),
+        registry: Arc::new(ProviderRegistry::new(ports)?.with_aliases(aliases.providers())?),
         vertex: VertexAdapter::new(google),
     })
 }

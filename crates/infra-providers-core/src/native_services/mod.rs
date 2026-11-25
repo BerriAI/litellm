@@ -4,14 +4,14 @@
 mod deepseek_search;
 mod fireworks_rerank;
 mod json_search;
+mod list_rerank;
 mod mistral_batches;
 mod mistral_moderations;
 mod mistral_tts;
-mod voyage_rerank;
 mod xai_batches;
 mod xai_video;
 
-use json_search::JsonSearch;
+use json_search::{GetSearch, JsonSearch};
 
 use crate::services::ServiceRegistry;
 
@@ -22,7 +22,14 @@ static MISTRAL_MODERATIONS: mistral_moderations::MistralModerations =
     mistral_moderations::MistralModerations;
 static MISTRAL_TTS: mistral_tts::MistralTts = mistral_tts::MistralTts;
 static XAI_BATCHES: xai_batches::XaiBatches = xai_batches::XaiBatches;
-static VOYAGE_RERANK: voyage_rerank::VoyageRerank = voyage_rerank::VoyageRerank;
+static VOYAGE_RERANK: list_rerank::ListRerank = list_rerank::ListRerank {
+    top: "top_k",
+    results: "/data",
+};
+static INFINITY_RERANK: list_rerank::ListRerank = list_rerank::ListRerank {
+    top: "top_n",
+    results: "/results",
+};
 static XAI_VIDEO: xai_video::XaiVideo = xai_video::XaiVideo;
 
 /// `search_depth` is fixed to the basic tier, the vendor prices the advanced one higher; the answer
@@ -118,6 +125,113 @@ static PARALLEL_AI_SEARCH: JsonSearch = JsonSearch {
     id: Some("/search_id"),
 };
 
+static SERPER_SEARCH: JsonSearch = JsonSearch {
+    query: "q",
+    query_list: false,
+    max_results: "num",
+    max_results_cap: 10,
+    extras: &["gl", "hl", "location", "tbs", "autocorrect", "page"],
+    fixed: &[],
+    results: "/organic",
+    id: None,
+};
+
+static NIMBLE_SEARCH: JsonSearch = JsonSearch {
+    query: "query",
+    query_list: false,
+    max_results: "max_results",
+    max_results_cap: 10,
+    extras: &[],
+    fixed: &[],
+    results: "/results",
+    id: None,
+};
+
+static BRAVE_SEARCH: GetSearch = GetSearch(JsonSearch {
+    query: "q",
+    query_list: false,
+    max_results: "count",
+    max_results_cap: 20,
+    extras: &[
+        "search_lang",
+        "ui_lang",
+        "freshness",
+        "safesearch",
+        "spellcheck",
+        "offset",
+        "units",
+        "text_decorations",
+    ],
+    fixed: &[],
+    results: "/web/results",
+    id: None,
+});
+
+static SEARCHAPI_SEARCH: GetSearch = GetSearch(JsonSearch {
+    query: "q",
+    query_list: false,
+    max_results: "num",
+    max_results_cap: 10,
+    extras: &[
+        "device",
+        "location",
+        "gl",
+        "hl",
+        "lr",
+        "cr",
+        "nfpr",
+        "filter",
+        "safe",
+        "time_period",
+        "time_period_min",
+        "time_period_max",
+        "page",
+    ],
+    fixed: &[("engine", "google")],
+    results: "/organic_results",
+    id: None,
+});
+
+static SEARXNG_SEARCH: GetSearch = GetSearch(JsonSearch {
+    query: "q",
+    query_list: false,
+    max_results: "",
+    max_results_cap: 0,
+    extras: &[
+        "categories",
+        "engines",
+        "language",
+        "pageno",
+        "time_range",
+        "safesearch",
+    ],
+    fixed: &[("format", "json")],
+    results: "/results",
+    id: None,
+});
+
+static TINYFISH_SEARCH: GetSearch = GetSearch(JsonSearch {
+    query: "query",
+    query_list: false,
+    max_results: "",
+    max_results_cap: 0,
+    extras: &["location", "page"],
+    fixed: &[],
+    results: "/results",
+    id: None,
+});
+
+static APISERPENT_SEARCH: GetSearch = GetSearch(JsonSearch {
+    query: "q",
+    query_list: false,
+    max_results: "num",
+    max_results_cap: 10,
+    extras: &["freshness", "safe", "language"],
+    fixed: &[("engine", "google"), ("format", "full")],
+    results: "/results/organic",
+    id: None,
+});
+
 pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "deepseek_search" => &DEEPSEEK_SEARCH,
     "fireworks_ai_rerank" => &FIREWORKS_RERANK,
@@ -126,6 +240,7 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "mistral_tts" => &MISTRAL_TTS,
     "xai_batches" => &XAI_BATCHES,
     "voyage_rerank" => &VOYAGE_RERANK,
+    "infinity_rerank" => &INFINITY_RERANK,
     "xai_video" => &XAI_VIDEO,
     "tavily_search" => &TAVILY_SEARCH,
     "exa_ai_search" => &EXA_AI_SEARCH,
@@ -134,4 +249,11 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "parallel_ai_search" => &PARALLEL_AI_SEARCH,
     "you_com_search" => &YOU_COM_SEARCH,
     "fastcrw_search" => &FASTCRW_SEARCH,
+    "serper_search" => &SERPER_SEARCH,
+    "nimble_search" => &NIMBLE_SEARCH,
+    "brave_search" => &BRAVE_SEARCH,
+    "searchapi_search" => &SEARCHAPI_SEARCH,
+    "searxng_search" => &SEARXNG_SEARCH,
+    "tinyfish_search" => &TINYFISH_SEARCH,
+    "apiserpent_search" => &APISERPENT_SEARCH,
 };

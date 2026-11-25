@@ -1,0 +1,46 @@
+# Brave Search web search (plan P5 follow-up to Task 42). Evidence: litellm/llms/brave/search/transformation.py (reference gateway, read 2026-11-25, not recorded). Only the request fields the reference passes and the vendor page shows are declared, the mapper refuses any other field before it is sent. One query is one flat billed unit, so no field that raises the vendor's own price per call is passed and the result count is capped. A status that proves the request did not run is not documented, so nothing settles at zero on a status alone. GET /res/v1/web/search with q and count (at most 20) as the query string, key in the X-Subscription-Token header, results in web.results. The reference also merges discussions, faqs, news and videos and sends include_fetch_metadata: here only web results are read and the summarizer, goggles, rich callback and result_filter options are not declared. The query string carries the search text, the gateway never logs the URL.
+schema_version = 1
+id = "brave"
+display_name = "Brave Search"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.search.brave.com"
+base_url_override = "deployment"
+
+[endpoint.paths]
+search = "/res/v1/web/search"
+
+[auth]
+kind = "header"
+header = "X-Subscription-Token"
+format = "{key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.search]
+units = "queries"
+native = "brave_search"
+
+[capabilities]
+tools = false

@@ -4,6 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use litellm_ports::config::{
+    ConfigScope, ConfigSnapshotData, CredentialRow, DeploymentRow, GlobalConfig, OrgConfig,
+    PartialSnapshotData, RevisionVector, SnapshotError, SnapshotSource,
+};
 use litellm_ports::provider::{Protocol, ProviderId};
 
 /// What an alias stands for.
@@ -70,11 +74,119 @@ impl AliasTable {
         self.targets.get(name)
     }
 
+    fn canonical(&self, name: &str) -> Option<String> {
+        self.target(name).map(|target| target.provider.0.clone())
+    }
+
     /// The provider each name stands for, to give to `ProviderRegistry::with_aliases`.
     pub fn providers(&self) -> BTreeMap<String, ProviderId> {
         self.targets
             .iter()
             .map(|(name, target)| (name.clone(), target.provider.clone()))
             .collect()
+    }
+}
+
+/// The names the built-in adapters answer to besides their spec aliases: the variant rows of the
+/// ledger. Each parent serves the variant's route natively, so a variant is a plain alias of it.
+pub fn builtin_aliases() -> Vec<Declared> {
+    const NAMES: [(&str, &[&str]); 4] = [
+        ("openai", &["aiohttp_openai", "text-completion-openai"]),
+        ("azure", &["azure_text"]),
+        ("cohere", &["cohere_chat"]),
+        ("ollama", &["ollama_chat"]),
+    ];
+    NAMES
+        .into_iter()
+        .map(|(provider, aliases)| Declared {
+            provider: ProviderId(provider.to_owned()),
+            aliases: aliases.iter().map(|name| (*name).to_owned()).collect(),
+            variants: BTreeMap::new(),
+        })
+        .collect()
+}
+
+/// A snapshot source whose deployments and credentials name each provider by its id: a stored
+/// alias is replaced by the provider it stands for before anything reads the snapshot.
+pub struct AliasedSource<S> {
+    inner: S,
+    table: AliasTable,
+}
+
+impl<S> AliasedSource<S> {
+    pub fn new(inner: S, table: AliasTable) -> AliasedSource<S> {
+        AliasedSource { inner, table }
+    }
+
+    fn deployment(&self, row: &mut DeploymentRow) {
+        if let Some(provider) = self.table.canonical(&row.provider) {
+            row.provider = provider;
+        }
+    }
+
+    fn credential(&self, row: &mut CredentialRow) {
+        if let Some(provider) = row
+            .allowed_provider
+            .as_deref()
+            .and_then(|name| self.table.canonical(name))
+        {
+            row.allowed_provider = Some(provider);
+        }
+    }
+
+    fn global(&self, config: &mut GlobalConfig) {
+        config
+            .deployments
+            .iter_mut()
+            .for_each(|row| self.deployment(row));
+        config
+            .credentials
+            .iter_mut()
+            .for_each(|row| self.credential(row));
+    }
+
+    fn org(&self, config: &mut OrgConfig) {
+        config
+            .deployments
+            .iter_mut()
+            .for_each(|row| self.deployment(row));
+        config
+            .credentials
+            .iter_mut()
+            .for_each(|row| self.credential(row));
+    }
+}
+
+impl<S: SnapshotSource> SnapshotSource for AliasedSource<S> {
+    type Subscription = S::Subscription;
+
+    fn subscribe(&self) -> impl Future<Output = Result<Self::Subscription, SnapshotError>> + Send {
+        self.inner.subscribe()
+    }
+
+    async fn load_full(&self) -> Result<ConfigSnapshotData, SnapshotError> {
+        let mut data = self.inner.load_full().await?;
+        self.global(&mut data.global);
+        data.orgs.values_mut().for_each(|org| self.org(org));
+        Ok(data)
+    }
+
+    async fn load_scopes(
+        &self,
+        scopes: &BTreeSet<ConfigScope>,
+    ) -> Result<PartialSnapshotData, SnapshotError> {
+        let mut data = self.inner.load_scopes(scopes).await?;
+        if let Some(global) = data.global.as_mut() {
+            self.global(global);
+        }
+        data.orgs
+            .values_mut()
+            .flatten()
+            .for_each(|org| self.org(org));
+        Ok(data)
+    }
+
+    fn read_revisions(&self) -> impl Future<Output = Result<RevisionVector, SnapshotError>> + Send {
+        self.inner.read_revisions()
     }
 }

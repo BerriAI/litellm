@@ -1,0 +1,46 @@
+# Serper search (plan P5 follow-up to Task 42). Evidence: litellm/llms/serper/search/transformation.py (reference gateway, read 2026-11-25, not recorded). Only the request fields the reference passes and the vendor page shows are declared, the mapper refuses any other field before it is sent. One query is one flat billed unit, so no field that raises the vendor's own price per call is passed and the result count is capped. A status that proves the request did not run is not documented, so nothing settles at zero on a status alone. POST /search with q and num (the reference sends num unclamped, here at most 10 because a larger count is priced in more credits), organic[] with title, link, snippet and date. The reference's domain filter and country mapping are refused here.
+schema_version = 1
+id = "serper"
+display_name = "Serper"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://google.serper.dev"
+base_url_override = "deployment"
+
+[endpoint.paths]
+search = "/search"
+
+[auth]
+kind = "header"
+header = "X-API-KEY"
+format = "{key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.search]
+units = "queries"
+native = "serper_search"
+
+[capabilities]
+tools = false

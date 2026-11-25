@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use super::p5_services::{adapter, adapter_priced, frozen};
 use super::wire::{SECRET, Target, call, price};
 
-const SERVICES: [(&str, &[&str]); 20] = [
+const SERVICES: [(&str, &[&str]); 28] = [
     ("deepseek", &["search"]),
     ("groq", &["audio_speech", "audio_transcription"]),
     ("nscale", &["images_generate"]),
@@ -76,6 +76,14 @@ const SERVICES: [(&str, &[&str]); 20] = [
     ("fastcrw", &["search"]),
     ("voyage", &["rerank"]),
     ("recraft", &["images_generate"]),
+    ("infinity", &["rerank"]),
+    ("serper", &["search"]),
+    ("nimble", &["search"]),
+    ("brave", &["search"]),
+    ("searchapi", &["search"]),
+    ("searxng", &["search"]),
+    ("tinyfish", &["search"]),
+    ("apiserpent", &["search"]),
 ];
 
 fn spec_text(id: &str) -> &'static str {
@@ -805,5 +813,91 @@ async fn recraft_image_generation_posts_under_the_v1_route_and_counts_the_images
     assert_eq!(
         sent.header("authorization"),
         Some(format!("Bearer {SECRET}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn infinity_rerank_sends_top_n_reads_the_string_documents_and_bills_the_total_tokens() {
+    let rig = Rig::new("infinity", "bge-reranker").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({
+            "id": "r-1", "results": [{"index": 1, "relevance_score": 0.7, "document": "b"}],
+            "usage": {"prompt_tokens": 20, "total_tokens": 31}
+        }),
+    ));
+    let request: rerank::Request = serde_json::from_value(json!({
+        "model": "group", "query": "q", "documents": ["a", {"text": "b"}], "top_n": 1,
+        "return_documents": true
+    }))
+    .unwrap();
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let (response, usage) = rig
+        .adapter
+        .rerank(call(request, &view, &rig.creds, &span))
+        .await
+        .unwrap();
+    assert_eq!(response.id.as_deref(), Some("r-1"));
+    assert_eq!(response.results[0].document, Some(json!({"text": "b"})));
+    assert_eq!(usage.input_uncached, 31);
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/rerank");
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "bge-reranker", "query": "q", "documents": ["a", "b"], "top_n": 1,
+            "return_documents": true
+        })
+    );
+}
+
+#[tokio::test]
+async fn infinity_runs_without_a_key_and_sends_none() {
+    let rig = Rig::new("infinity", "bge-reranker").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"results": [{"index": 0, "relevance_score": 0.1}]}),
+    ));
+    let request: rerank::Request =
+        serde_json::from_value(json!({"model": "group", "query": "q", "documents": ["a"]}))
+            .unwrap();
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    rig.adapter
+        .rerank(call(request, &view, &ResolvedCredentials::None, &span))
+        .await
+        .unwrap();
+    assert!(rig.server.requests()[0].header("authorization").is_none());
+}
+
+#[tokio::test]
+async fn infinity_refuses_a_rerank_field_its_wire_cannot_carry_and_fails_an_unreadable_answer() {
+    let rig = Rig::new("infinity", "bge-reranker").await;
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let request: rerank::Request = serde_json::from_value(
+        json!({"model": "group", "query": "q", "documents": ["a"], "rank_fields": ["t"]}),
+    )
+    .unwrap();
+    let error = rig
+        .adapter
+        .rerank(call(request, &view, &rig.creds, &span))
+        .await
+        .unwrap_err();
+    assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false));
+    assert!(rig.server.requests().is_empty());
+    rig.server.queue(Reply::json(200, &json!({"data": []})));
+    let request: rerank::Request =
+        serde_json::from_value(json!({"model": "group", "query": "q", "documents": ["a"]}))
+            .unwrap();
+    let error = rig
+        .adapter
+        .rerank(call(request, &view, &rig.creds, &span))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
     );
 }

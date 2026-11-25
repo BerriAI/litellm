@@ -305,6 +305,32 @@ fn cases() -> Vec<Case> {
             results_len: 3,
             expensive: vec![json!({"sources": ["news", "images"]})],
         },
+        Case {
+            id: "serper",
+            path: "/search",
+            header: "x-api-key",
+            key_prefix: "",
+            query: "q",
+            count: "num",
+            cap: 10,
+            list_query: false,
+            answer: json!({"organic": [row(), row(), row()]}),
+            results_len: 3,
+            expensive: vec![json!({"num": 100}), json!({"type": "images"})],
+        },
+        Case {
+            id: "nimble",
+            path: "/search",
+            header: "authorization",
+            key_prefix: "Bearer ",
+            query: "query",
+            count: "max_results",
+            cap: 10,
+            list_query: false,
+            answer: json!({"results": [row()]}),
+            results_len: 1,
+            expensive: vec![json!({"search_depth": "deep"})],
+        },
     ]
 }
 
@@ -513,6 +539,208 @@ async fn an_empty_list_a_blank_string_or_a_blank_entry_never_reaches_a_vendor() 
                 "{id} {query}"
             );
             assert!(rig.server.requests().is_empty(), "{id} {query}");
+        }
+    }
+}
+
+struct GetCase {
+    id: &'static str,
+    path: &'static str,
+    header: &'static str,
+    key_prefix: &'static str,
+    query: &'static str,
+    count: Option<(&'static str, u32)>,
+    fixed: Vec<(&'static str, &'static str)>,
+    answer: Value,
+    results_len: usize,
+    expensive: Vec<Value>,
+}
+
+fn get_cases() -> Vec<GetCase> {
+    let row = || json!({"title": "t", "url": "https://a.test"});
+    vec![
+        GetCase {
+            id: "brave",
+            path: "/res/v1/web/search",
+            header: "x-subscription-token",
+            key_prefix: "",
+            query: "q",
+            count: Some(("count", 20)),
+            fixed: vec![],
+            answer: json!({"web": {"results": [row(), row()]}, "news": {"results": [row()]}}),
+            results_len: 2,
+            expensive: vec![json!({"summary": true}), json!({"result_filter": "news"})],
+        },
+        GetCase {
+            id: "searchapi",
+            path: "/api/v1/search",
+            header: "authorization",
+            key_prefix: "Bearer ",
+            query: "q",
+            count: Some(("num", 10)),
+            fixed: vec![("engine", "google")],
+            answer: json!({"organic_results": [row(), row(), row()]}),
+            results_len: 3,
+            expensive: vec![json!({"engine": "google_maps"}), json!({"api_key": "x"})],
+        },
+        GetCase {
+            id: "searxng",
+            path: "/search",
+            header: "authorization",
+            key_prefix: "Bearer ",
+            query: "q",
+            count: None,
+            fixed: vec![("format", "json")],
+            answer: json!({"results": [row()]}),
+            results_len: 1,
+            expensive: vec![json!({"format": "rss"})],
+        },
+        GetCase {
+            id: "tinyfish",
+            path: "/",
+            header: "x-api-key",
+            key_prefix: "",
+            query: "query",
+            count: None,
+            fixed: vec![],
+            answer: json!({"results": [row(), row()]}),
+            results_len: 2,
+            expensive: vec![json!({"page_size": 100})],
+        },
+        GetCase {
+            id: "apiserpent",
+            path: "/api/search/quick",
+            header: "x-api-key",
+            key_prefix: "",
+            query: "q",
+            count: Some(("num", 10)),
+            fixed: vec![("engine", "google"), ("format", "full")],
+            answer: json!({"results": {"organic": [row(), row()]}}),
+            results_len: 2,
+            expensive: vec![json!({"pages": 10}), json!({"deep": true})],
+        },
+    ]
+}
+
+fn pairs(query: Option<&str>) -> std::collections::BTreeMap<String, String> {
+    url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .into_owned()
+        .collect()
+}
+
+#[tokio::test]
+async fn the_get_search_providers_send_their_fields_as_a_query_string_and_the_key_in_a_header() {
+    for case in get_cases() {
+        let rig = rig_for(case.id).await;
+        rig.server.queue(Reply::json(200, &case.answer));
+        let mut request = json!({"query": "rust a&b=c"});
+        if case.count.is_some() {
+            request["max_results"] = json!(4);
+        }
+        let (response, usage) = rig.search(request).await.unwrap();
+        assert_eq!(queries(&usage), Some(Decimal::ONE), "{}", case.id);
+        let sent = &rig.server.requests()[0];
+        assert_eq!(sent.method, "GET", "{}", case.id);
+        assert_eq!(sent.path, case.path, "{}", case.id);
+        assert!(sent.body.is_empty(), "{}", case.id);
+        assert_eq!(
+            sent.header(case.header),
+            Some(format!("{}{SECRET}", case.key_prefix).as_str()),
+            "{}",
+            case.id
+        );
+        let mut expected: std::collections::BTreeMap<String, String> = case
+            .fixed
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        expected.insert(case.query.to_owned(), "rust a&b=c".to_owned());
+        if let Some((name, _)) = case.count {
+            expected.insert(name.to_owned(), "4".to_owned());
+        }
+        assert_eq!(pairs(sent.query.as_deref()), expected, "{}", case.id);
+        assert!(
+            !sent.query.as_deref().unwrap_or_default().contains(SECRET),
+            "{}",
+            case.id
+        );
+        let results = serde_json::from_str::<Value>(response.results.get()).unwrap();
+        assert_eq!(
+            results.as_array().map(Vec::len),
+            Some(case.results_len),
+            "{}",
+            case.id
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_get_search_providers_refuse_what_their_table_does_not_name_before_sending() {
+    for case in get_cases() {
+        let mut refused = vec![
+            json!({"query": "q", "country": "us"}),
+            json!({"query": "q", "search_domain_filter": ["a.test"]}),
+            json!({"query": "q", "not_a_field": 1}),
+            json!({"query": "q", "nested": {"a": 1}}),
+            json!({"query": ["a", "b"]}),
+        ];
+        refused.extend(case.expensive.iter().map(|extra| {
+            let mut request = json!({"query": "q"});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            request
+        }));
+        match case.count {
+            Some((_, cap)) => refused.push(json!({"query": "q", "max_results": cap + 1})),
+            None => refused.push(json!({"query": "q", "max_results": 1})),
+        }
+        for request in refused {
+            let rig = rig_for(case.id).await;
+            let error = rig.search(request.clone()).await.unwrap_err();
+            assert_eq!(
+                (error.class, error.sent),
+                (UpstreamErrorClass::BadRequest, false),
+                "{} {request}",
+                case.id
+            );
+            assert!(rig.server.requests().is_empty(), "{} {request}", case.id);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_get_search_answer_without_the_results_is_a_failure_after_the_send() {
+    for case in get_cases() {
+        let rig = rig_for(case.id).await;
+        rig.server
+            .queue(Reply::json(200, &json!({"unexpected": true})));
+        let error = rig.search(json!({"query": "q"})).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{}",
+            case.id
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_get_search_runs_without_a_key_only_where_the_spec_makes_it_optional() {
+    for case in get_cases() {
+        let rig = rig_for(case.id).await;
+        rig.server.queue(Reply::json(200, &case.answer));
+        let span = tracing::Span::none();
+        let view = rig.target.view();
+        let request: search::Request = serde_json::from_value(json!({"query": "rust"})).unwrap();
+        let result = rig
+            .adapter
+            .search(call(request, &view, &ResolvedCredentials::None, &span))
+            .await;
+        assert_eq!(result.is_ok(), case.id == "searxng", "{}", case.id);
+        if case.id == "searxng" {
+            assert!(rig.server.requests()[0].header("authorization").is_none());
         }
     }
 }

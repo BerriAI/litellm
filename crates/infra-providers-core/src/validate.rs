@@ -22,7 +22,7 @@ use crate::spec::{
 };
 
 /// The built-in local-class specs that may reach a private network (§7.4.2, §8.14).
-const LOCAL_SPECS: [&str; 8] = [
+const LOCAL_SPECS: [&str; 10] = [
     "ollama",
     "lm_studio",
     "xinference",
@@ -31,6 +31,8 @@ const LOCAL_SPECS: [&str; 8] = [
     "docker_model_runner",
     "lemonade",
     "hosted_vllm",
+    "infinity",
+    "searxng",
 ];
 
 const FORBIDDEN_STATIC_HEADERS: [&str; 5] = [

@@ -4,11 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use litellm_app::providers::aliases::builtin_aliases;
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_tokenizer::builtin_names;
 
 const TOTAL: usize = 215;
-const SPECS_IN_COMPAT: usize = 133;
+const SPECS_IN_COMPAT: usize = 141;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
@@ -213,6 +214,10 @@ fn compat_crate_spec_count_matches_the_ledger() {
 
 #[test]
 fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
+    let aliases: Vec<String> = builtin_aliases()
+        .into_iter()
+        .flat_map(|declared| declared.aliases)
+        .collect();
     let registered: BTreeSet<&str> = BTreeSet::from([
         litellm_infra_providers_native::ollama::PROVIDER_ID,
         litellm_infra_providers_anthropic::PROVIDER_ID,
@@ -229,6 +234,10 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         litellm_infra_providers_native::nlp_cloud::PROVIDER_ID,
         litellm_infra_providers_native::predibase::PROVIDER_ID,
     ]);
+    let registered: BTreeSet<&str> = registered
+        .into_iter()
+        .chain(aliases.iter().map(String::as_str))
+        .collect();
     let rows = ledger();
     let implemented: BTreeSet<&str> = rows
         .iter()
