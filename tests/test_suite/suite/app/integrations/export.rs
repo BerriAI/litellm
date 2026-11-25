@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures_util::future::BoxFuture;
 use jiff::{SignedDuration, Timestamp};
 use litellm_app::integrations::{
-    EXPORT_JOB, ExportJob, ExportServices, IntegrationRecord, IntegrationSecrets, SecretOpenError,
+    EXPORT_JOB, ExportJob, ExportRunError, ExportRunner, ExportServices, IntegrationRecord,
+    IntegrationSecrets, QueuedExportRunner, SecretOpenError,
 };
 use litellm_app::jobs::Job;
 use litellm_domain::ids::{EventId, InstanceId, IntegrationId, OrgId};
@@ -23,9 +24,9 @@ use litellm_domain::license::feature::FeatureId;
 use litellm_ports::clock::Clock;
 use litellm_ports::egress::{DriverRegistry, Egress, EgressError, EgressProvider, EgressResponse};
 use litellm_ports::integration::{
-    DeliveryCx, DeliveryEntitlement, ExportDriver, ExportOutcome, ExportReceipt, ExportRow,
-    ExportRowSource, ExportRunStore, ExportStoreError, ExportWindow, IntegrationDriver,
-    IntegrationRepo, RepoError,
+    DeliveryCx, DeliveryEntitlement, ExportDriver, ExportOutcome, ExportReceipt,
+    ExportRequestStore, ExportRequested, ExportRow, ExportRowSource, ExportRunStore,
+    ExportStoreError, ExportWindow, IntegrationDriver, IntegrationRepo, RepoError,
 };
 use litellm_ports::jobs::{LeaderEpoch, LeaderLease};
 use litellm_util::secret::SecretValue;
@@ -370,6 +371,7 @@ fn lease() -> LeaderLease {
 }
 
 struct Site {
+    requests: Arc<Requests>,
     job: ExportJob,
     ledger: Arc<Ledger>,
     rows: Arc<Rows>,
@@ -385,6 +387,7 @@ fn site(records: Vec<IntegrationRecord>, consenting: BTreeSet<OrgId>, now: &str)
         fail_on: Mutex::new(BTreeSet::new()),
         hold: Arc::new(tokio::sync::Semaphore::new(1000)),
     });
+    let requests = Arc::new(Requests::default());
     let clock = Clk::new(now);
     let job = ExportJob::new(
         Arc::new(Repo {
@@ -400,8 +403,10 @@ fn site(records: Vec<IntegrationRecord>, consenting: BTreeSet<OrgId>, now: &str)
             entitlement: Arc::new(Entitled),
             clock: Arc::clone(&clock) as Arc<dyn Clock>,
         },
-    );
+    )
+    .with_requests(Arc::clone(&requests) as Arc<dyn ExportRequestStore>);
     Site {
+        requests,
         job,
         ledger,
         rows,
@@ -730,4 +735,147 @@ fn the_plan_follows_the_cadence_and_the_grace() {
         Cadence::default_for(IntegrationKind::Focus),
         Cadence::Hourly
     );
+}
+
+#[derive(Default)]
+struct Requests {
+    queued: Mutex<BTreeSet<IntegrationId>>,
+    running: Mutex<BTreeSet<IntegrationId>>,
+}
+
+impl ExportRequestStore for Requests {
+    fn request<'a>(
+        &'a self,
+        id: IntegrationId,
+        _now: Timestamp,
+    ) -> BoxFuture<'a, Result<ExportRequested, ExportStoreError>> {
+        Box::pin(async move {
+            if self
+                .running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&id)
+            {
+                return Ok(ExportRequested::Running);
+            }
+            self.queued
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id);
+            Ok(ExportRequested::Queued)
+        })
+    }
+
+    fn take<'a>(
+        &'a self,
+        _lease: &'a LeaderLease,
+    ) -> BoxFuture<'a, Result<Vec<IntegrationId>, ExportStoreError>> {
+        Box::pin(async move {
+            Ok(
+                std::mem::take(&mut *self.queued.lock().unwrap_or_else(PoisonError::into_inner))
+                    .into_iter()
+                    .collect(),
+            )
+        })
+    }
+}
+
+fn runner(site: &Site, rec: IntegrationRecord) -> QueuedExportRunner {
+    QueuedExportRunner::new(
+        Arc::new(Repo {
+            records: vec![rec],
+            consenting: BTreeSet::new(),
+        }),
+        Arc::clone(&site.requests) as Arc<dyn ExportRequestStore>,
+        Arc::clone(&site.clock) as Arc<dyn Clock>,
+    )
+}
+
+#[tokio::test]
+async fn a_manual_request_exports_the_open_day_again_on_the_next_pass() {
+    bounded(async {
+        let rec = record(IntegrationScope::Org(OrgId::new(Ulid::from_parts(5, 5))), {
+            let mut config = config();
+            config["backfill_days"] = json!(0);
+            config
+        });
+        let id = rec.id;
+        let site = site(vec![rec.clone()], BTreeSet::new(), "2026-11-09T10:00:00Z");
+        site.job.run_once(&lease()).await.unwrap();
+        site.clock.set("2026-11-09T10:10:00Z");
+        site.job.run_once(&lease()).await.unwrap();
+        assert_eq!(site.exported().len(), 1, "nothing is due without a request");
+
+        runner(&site, rec).run_now(id).await.unwrap();
+        site.job.run_once(&lease()).await.unwrap();
+        assert_eq!(
+            site.exported(),
+            [at("2026-11-09T00:00:00Z"), at("2026-11-09T00:00:00Z")]
+        );
+
+        site.job.run_once(&lease()).await.unwrap();
+        assert_eq!(site.exported().len(), 2, "a request is taken once");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_manual_request_for_another_destination_does_not_export_this_one() {
+    bounded(async {
+        let rec = record(IntegrationScope::Org(OrgId::new(Ulid::from_parts(5, 5))), {
+            let mut config = config();
+            config["backfill_days"] = json!(0);
+            config
+        });
+        let site = site(vec![rec], BTreeSet::new(), "2026-11-09T10:00:00Z");
+        site.job.run_once(&lease()).await.unwrap();
+        site.requests
+            .queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(IntegrationId::new(Ulid::from_parts(9, 9)));
+        site.job.run_once(&lease()).await.unwrap();
+        assert_eq!(site.exported().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_manual_run_is_refused_for_an_unknown_unscheduled_or_running_destination() {
+    bounded(async {
+        let scope = IntegrationScope::Org(OrgId::new(Ulid::from_parts(5, 5)));
+        let rec = record(scope, config());
+        let site = site(vec![rec.clone()], BTreeSet::new(), "2026-11-09T10:00:00Z");
+        assert_eq!(
+            runner(&site, rec.clone())
+                .run_now(IntegrationId::new(Ulid::from_parts(9, 9)))
+                .await,
+            Err(ExportRunError::NotScheduled)
+        );
+        let mut event_based = rec.clone();
+        event_based.kind = IntegrationKind::Internal;
+        assert_eq!(
+            runner(&site, event_based.clone())
+                .run_now(event_based.id)
+                .await,
+            Err(ExportRunError::NotScheduled)
+        );
+        site.requests
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(rec.id);
+        assert_eq!(
+            runner(&site, rec.clone()).run_now(rec.id).await,
+            Err(ExportRunError::Running)
+        );
+        assert!(
+            site.requests
+                .queued
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+    })
+    .await;
 }

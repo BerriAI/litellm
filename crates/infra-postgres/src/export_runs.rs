@@ -11,7 +11,8 @@ use jiff::Timestamp;
 use litellm_domain::ids::{EventId, IntegrationId, OrgId};
 use litellm_domain::integrations::export::{DayWindow, LastDone};
 use litellm_ports::integration::{
-    EXPORT_CLAIM_STALE, ExportOutcome, ExportRow, ExportRowSource, ExportRunStore, ExportStoreError,
+    EXPORT_CLAIM_STALE, ExportOutcome, ExportRequestStore, ExportRequested, ExportRow,
+    ExportRowSource, ExportRunStore, ExportStoreError,
 };
 use litellm_ports::jobs::LeaderLease;
 use rust_decimal::Decimal;
@@ -21,7 +22,7 @@ use sqlx::PgPool;
 use ulid::Ulid;
 use uuid::Uuid;
 
-use crate::ids::{to_uuid, ts_from_micros, ts_to_micros};
+use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::jobs::fence;
 use crate::pools::PgPools;
 
@@ -109,6 +110,57 @@ impl PgExports {
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(claimed.is_some())
+    }
+
+    async fn queue_request(
+        &self,
+        id: IntegrationId,
+        now: Timestamp,
+    ) -> Result<ExportRequested, ExportStoreError> {
+        let stale_secs = i64::try_from(EXPORT_CLAIM_STALE.as_secs()).map_err(db)?;
+        let running = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM export_runs
+                              WHERE integration_id = $1 AND status = 'running'
+                                AND started_at >= timestamptz 'epoch' + $2::bigint * interval '1 microsecond'
+                                                  - $3::bigint * interval '1 second') AS "running!""#,
+            to_uuid(id.ulid()),
+            ts_to_micros(now),
+            stale_secs,
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db)?;
+        if running {
+            return Ok(ExportRequested::Running);
+        }
+        sqlx::query!(
+            r#"INSERT INTO export_requests (integration_id) VALUES ($1)
+               ON CONFLICT (integration_id) DO NOTHING"#,
+            to_uuid(id.ulid()),
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(ExportRequested::Queued)
+    }
+
+    async fn take_requests(
+        &self,
+        lease: &LeaderLease,
+    ) -> Result<Vec<IntegrationId>, ExportStoreError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        fence(&mut tx, lease)
+            .await
+            .map_err(ExportStoreError::Fenced)?;
+        let taken = sqlx::query_scalar!(r#"DELETE FROM export_requests RETURNING integration_id"#)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(taken
+            .into_iter()
+            .map(|id| IntegrationId::new(from_uuid(id)))
+            .collect())
     }
 
     async fn finish_window(
@@ -387,5 +439,22 @@ impl ExportRowSource for PgExports {
         orgs: Option<&'a BTreeSet<OrgId>>,
     ) -> BoxFuture<'a, Result<Vec<ExportRow>, ExportStoreError>> {
         Box::pin(self.rollup_rows(window, orgs))
+    }
+}
+
+impl ExportRequestStore for PgExports {
+    fn request<'a>(
+        &'a self,
+        id: IntegrationId,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<ExportRequested, ExportStoreError>> {
+        Box::pin(self.queue_request(id, now))
+    }
+
+    fn take<'a>(
+        &'a self,
+        lease: &'a LeaderLease,
+    ) -> BoxFuture<'a, Result<Vec<IntegrationId>, ExportStoreError>> {
+        Box::pin(self.take_requests(lease))
     }
 }

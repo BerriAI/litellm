@@ -688,3 +688,33 @@ async fn a_route_with_a_cel_filter_matches_only_the_alerts_the_filter_names() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_ops_alert_that_says_it_resolved_is_delivered_as_resolved() {
+    bounded(async {
+        let w = World::open("alert_resolved").await;
+        let channel = w.add_channel(None).await;
+        w.add_route("*", ("global", None), channel, None).await;
+        let ops = |key: &str, detail: Value| {
+            w.alert(
+                EventKind::Ops,
+                Some(w.org()),
+                json!({ "alert_type": "cooldown_deployment", "dedup_key": key, "detail": detail }),
+            )
+        };
+        w.router
+            .handle(&[
+                ops("opened", json!({ "until_ms": 1 })),
+                ops("closed", json!({ "resolved": true })),
+            ])
+            .await
+            .unwrap();
+        let sent = w.channel.to(channel);
+        assert_eq!(sent.len(), 2);
+        let resolved: Vec<bool> = sent.iter().map(|alert| alert.resolved).collect();
+        assert_eq!(resolved, [false, true]);
+        w.close().await;
+    })
+    .await;
+}

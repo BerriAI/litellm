@@ -982,12 +982,15 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let rng: Arc<dyn RandomDraw> = Arc::new(OsRandom);
     let limiter = Arc::new(RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL));
     let service_metrics: Arc<dyn ServiceMetrics> = Arc::clone(&metrics) as Arc<dyn ServiceMetrics>;
-    let health = Arc::new(
-        HealthView::new(store.clone(), Arc::clone(&clock))
-            .with_cooldown_metrics(snapshot.clone(), Arc::clone(&service_metrics))
-            .with_cooldown_alerts(p8.ops())
-            .with_alert_windows(p8.windows(), snapshot.clone(), p8.slow_after()),
-    );
+    let health_view = HealthView::new(store.clone(), Arc::clone(&clock))
+        .with_cooldown_metrics(snapshot.clone(), Arc::clone(&service_metrics))
+        .with_cooldown_alerts(p8.ops())
+        .with_alert_windows(p8.windows(), snapshot.clone(), p8.slow_after());
+    let health = Arc::new(if cfg.alerting.notify_recovery {
+        health_view.with_recovery_alerts()
+    } else {
+        health_view
+    });
     let ProviderServices {
         registry,
         credentials,

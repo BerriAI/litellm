@@ -152,7 +152,7 @@ async fn admin_surfaces_absent_on_data_plane() {
 #[test]
 fn bad_p8_config_exits_2_with_key_paths_only() {
     let fx = Fixture::new("server_p8_config");
-    let cases: [(&str, toml::Value, &str); 6] = [
+    let cases: [(&str, toml::Value, &str); 5] = [
         (
             "integrations.delivery_slots",
             5000.into(),
@@ -164,11 +164,6 @@ fn bad_p8_config_exits_2_with_key_paths_only() {
             "deferred_capacity",
         ),
         ("integrations.bogus", true.into(), "bogus"),
-        (
-            "alerting.notify_recovery",
-            true.into(),
-            "alerting.notify_recovery",
-        ),
         ("alerting.sidecar_queue", 0.into(), "sidecar_queue"),
         ("guardrails.default_timeout", "0s".into(), "default_timeout"),
     ];

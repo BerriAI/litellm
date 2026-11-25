@@ -267,3 +267,35 @@ async fn health_view_counts_server_errors_and_slow_attempts_into_the_windows() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_successful_probe_writes_one_resolved_alert_only_when_recovery_notices_are_on() {
+    let org = OrgId::new(Ulid::new());
+    let scoped = key(Some(org));
+    for (enabled, expected) in [(false, 0), (true, 1)] {
+        let store = Arc::new(OpeningStore::default());
+        let ops = Arc::new(RecordingOps::default());
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let mut view = HealthView::new(store.clone(), clock).with_cooldown_alerts(ops.clone());
+        if enabled {
+            view = view.with_recovery_alerts();
+        }
+        view.record(&scoped, Outcome::Success { probe: false });
+        view.flush().await;
+        assert!(
+            ops.0.lock().unwrap().is_empty(),
+            "a plain success is no recovery"
+        );
+        view.record(&scoped, Outcome::Success { probe: true });
+        view.flush().await;
+        let alerts = ops.0.lock().unwrap();
+        assert_eq!(alerts.len(), expected);
+        if enabled {
+            assert_eq!(alerts[0].alert_type, AlertType::CooldownDeployment);
+            assert_eq!(alerts[0].level, Level::Low);
+            assert_eq!(alerts[0].org, Some(org));
+            assert_eq!(alerts[0].detail["resolved"], true);
+            assert!(alerts[0].summary.contains(&scoped.deployment.to_string()));
+        }
+    }
+}

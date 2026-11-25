@@ -726,6 +726,29 @@ pub enum ExportOutcome {
     Failed,
 }
 
+/// What taking a manual export request came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportRequested {
+    Queued,
+    Running,
+}
+
+/// Manual export requests, written by any instance and taken by the export job under its fence.
+pub trait ExportRequestStore: Send + Sync {
+    /// Queues a request for `id`, or says an export of it is running (a run not stale yet).
+    fn request<'a>(
+        &'a self,
+        id: IntegrationId,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<ExportRequested, ExportStoreError>>;
+
+    /// Removes and returns every queued request under the job's fence.
+    fn take<'a>(
+        &'a self,
+        lease: &'a LeaderLease,
+    ) -> BoxFuture<'a, Result<Vec<IntegrationId>, ExportStoreError>>;
+}
+
 /// The `export_runs` of scheduled destinations, one row per `(destination, window start)`.
 pub trait ExportRunStore: Send + Sync {
     /// The latest run of the destination with status `done`, the high water of its exports.
