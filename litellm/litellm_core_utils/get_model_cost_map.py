@@ -433,10 +433,12 @@ def _refreshed(boot: _BootRefresh) -> CostMapRefreshed | CostMapKept | None:
 
 def _refresh_in_background(boot: _BootRefresh) -> None:
     try:
+        # nothing this thread logs may race `import litellm` (#54369); _refreshed() logs
+        # on the CostMapKept path and the retry loop below logs on failure.
+        _litellm_import_complete.wait()
         refreshed: Final = _refreshed(boot)
         if not isinstance(refreshed, CostMapRefreshed):
             return
-        _litellm_import_complete.wait()
         if _replaced_by_a_later_load(boot):
             return
         installed: Final = model_cost_inputs.install_refreshed(refreshed)
