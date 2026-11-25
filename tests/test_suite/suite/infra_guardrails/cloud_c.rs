@@ -1205,6 +1205,7 @@ async fn purview_per_principal_mode_fails_closed_without_a_usable_identity() {
         Some("no-at-sign"),
         Some("a/../b@corp.example"),
         Some("a@corp.example/../../x"),
+        Some("a@corp.example/x"),
         Some("a@b@corp.example"),
         Some("a b@corp.example"),
         Some("a?x=1@corp.example"),

@@ -13,8 +13,8 @@ use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::integrations::PgIntegrations;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_ports::integration::{
-    ExportOutcome, ExportRowSource, ExportRunStore, ExportStoreError, IntegrationRecord,
-    IntegrationRepo,
+    ExportOutcome, ExportRequestStore, ExportRequested, ExportRowSource, ExportRunStore,
+    ExportStoreError, IntegrationRecord, IntegrationRepo,
 };
 use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -567,6 +567,82 @@ async fn org_team_rows_carry_the_team_and_still_sum_to_the_org_total() {
             3,
             "every team row has its own id"
         );
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn manual_requests_are_queued_once_taken_once_and_refused_while_a_run_is_live() {
+    bounded(async {
+        let h = harness("export_requests").await;
+        let id = h.destination().await;
+        let other = h.destination().await;
+        let lease = h.elect(1).await;
+        let now = at("2026-11-09T10:00:00Z");
+
+        assert_eq!(
+            h.exports.request(id, now).await,
+            Ok(ExportRequested::Queued)
+        );
+        assert_eq!(
+            h.exports.request(id, now).await,
+            Ok(ExportRequested::Queued),
+            "asking twice is one request"
+        );
+        assert_eq!(
+            h.exports.request(other, now).await,
+            Ok(ExportRequested::Queued)
+        );
+        let taken: BTreeSet<IntegrationId> =
+            h.exports.take(&lease).await.unwrap().into_iter().collect();
+        assert_eq!(taken, BTreeSet::from([id, other]));
+        assert!(h.exports.take(&lease).await.unwrap().is_empty());
+
+        assert!(
+            h.exports
+                .claim(&lease, id, window("2026-11-09"), false, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            h.exports
+                .request(id, now + SignedDuration::from_secs(60))
+                .await,
+            Ok(ExportRequested::Running)
+        );
+        assert_eq!(
+            h.exports
+                .request(id, now + SignedDuration::from_secs(3600))
+                .await,
+            Ok(ExportRequested::Queued),
+            "a claim nobody finished for a long time does not block a request"
+        );
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_deposed_leader_takes_no_requests() {
+    bounded(async {
+        let h = harness("export_requests_fence").await;
+        let id = h.destination().await;
+        let old = h.elect(1).await;
+        let _new = h.elect(2).await;
+        h.exports
+            .request(id, at("2026-11-09T10:00:00Z"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            h.exports.take(&old).await,
+            Err(ExportStoreError::Fenced(JobError::Fenced { .. }))
+        ));
+        let queued = sqlx::query_scalar!("SELECT count(*) AS \"n!\" FROM export_requests")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, 1);
         h.close().await;
     })
     .await;

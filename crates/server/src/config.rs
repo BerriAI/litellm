@@ -2134,8 +2134,8 @@ impl IntegrationsSection {
     }
 }
 
-/// `[alerting]` (plan Task 70): the sidecar queue, and the recovery notice the plan names but no
-/// code sends, so `true` is refused instead of silently doing nothing.
+/// `[alerting]` (plan Task 70): the sidecar queue, and whether a deployment that recovers from a
+/// cooldown raises a resolved `cooldown_deployment` alert.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct AlertingSection {
@@ -2161,12 +2161,6 @@ impl AlertingSection {
             return Err(invalid(
                 "alerting.sidecar_queue",
                 format!("must be at most {MAX_SIDECAR_QUEUE}"),
-            ));
-        }
-        if self.notify_recovery {
-            return Err(invalid(
-                "alerting.notify_recovery",
-                "the cooldown recovery notice is not implemented",
             ));
         }
         Ok(())

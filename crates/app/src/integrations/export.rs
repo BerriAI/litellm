@@ -11,22 +11,25 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_domain::ids::OrgId;
+use litellm_domain::ids::{IntegrationId, OrgId};
 use litellm_domain::integrations::binding::endpoint_of;
 use litellm_domain::integrations::export::{
-    Cadence, DEFAULT_BACKFILL_DAYS, DayWindow, MAX_BACKFILL_DAYS, plan,
+    Cadence, DEFAULT_BACKFILL_DAYS, DayWindow, MAX_BACKFILL_DAYS, plan, with_open_day,
 };
 use litellm_domain::integrations::{DeliveryMode, IntegrationScope};
 use litellm_ports::clock::Clock;
 use litellm_ports::egress::{DriverRegistry, EgressProvider};
 use litellm_ports::integration::{
-    DeliveryCx, DeliveryEntitlement, ExportOutcome, ExportRowSource, ExportRunStore,
-    ExportStoreError, ExportWindow, IntegrationRecord, IntegrationRepo, ResolvedConfig,
+    DeliveryCx, DeliveryEntitlement, ExportOutcome, ExportRequestStore, ExportRequested,
+    ExportRowSource, ExportRunStore, ExportStoreError, ExportWindow, IntegrationRecord,
+    IntegrationRepo, ResolvedConfig,
 };
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use serde_json::Value;
 
+use super::admin::{ExportRunError, ExportRunner};
 use super::entitlement::{permits, scope_key};
 use super::secret_opener::IntegrationSecrets;
 use crate::jobs::{Job, Schedule};
@@ -52,6 +55,7 @@ pub struct ExportJob {
     integrations: Arc<dyn IntegrationRepo>,
     runs: Arc<dyn ExportRunStore>,
     rows: Arc<dyn ExportRowSource>,
+    requests: Option<Arc<dyn ExportRequestStore>>,
     svc: ExportServices,
 }
 
@@ -98,8 +102,14 @@ impl ExportJob {
             integrations,
             runs,
             rows,
+            requests: None,
             svc,
         }
+    }
+
+    pub fn with_requests(mut self, requests: Arc<dyn ExportRequestStore>) -> Self {
+        self.requests = Some(requests);
+        self
     }
 
     async fn audience(&self, rec: &IntegrationRecord) -> Result<Option<BTreeSet<OrgId>>, JobError> {
@@ -119,6 +129,7 @@ impl ExportJob {
         &self,
         lease: &LeaderLease,
         rec: &IntegrationRecord,
+        forced: bool,
         now: Timestamp,
     ) -> Result<(), JobError> {
         if !permits(
@@ -170,7 +181,11 @@ impl ExportJob {
             secrets,
         };
         let last = self.runs.last_done(rec.id).await.map_err(failed)?;
-        for planned in plan(now, last, settings.cadence, settings.backfill_days) {
+        let mut windows = plan(now, last, settings.cadence, settings.backfill_days);
+        if forced {
+            windows = with_open_day(now, windows);
+        }
+        for planned in windows {
             let window = planned.window;
             let refresh = last.is_some_and(|done| done.window.start == window.start);
             let taken = self
@@ -255,12 +270,66 @@ impl Job for ExportJob {
             .list()
             .await
             .map_err(|error| JobError::Job(format!("finops_export: {error}")))?;
+        let forced = match &self.requests {
+            Some(requests) => requests.take(lease).await.map_err(failed)?,
+            None => Vec::new(),
+        };
         for rec in destinations
             .iter()
             .filter(|rec| rec.enabled && rec.kind.delivery() == DeliveryMode::Scheduled)
         {
-            self.export_destination(lease, rec, now).await?;
+            self.export_destination(lease, rec, forced.contains(&rec.id), now)
+                .await?;
         }
         Ok(())
+    }
+}
+
+/// The manual export run: queues a request that the export job takes under its leader lease, so
+/// it works from any instance. The run itself happens on the leader's next pass.
+pub struct QueuedExportRunner {
+    integrations: Arc<dyn IntegrationRepo>,
+    requests: Arc<dyn ExportRequestStore>,
+    clock: Arc<dyn Clock>,
+}
+
+impl QueuedExportRunner {
+    pub fn new(
+        integrations: Arc<dyn IntegrationRepo>,
+        requests: Arc<dyn ExportRequestStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            integrations,
+            requests,
+            clock,
+        }
+    }
+
+    async fn queue(&self, id: IntegrationId) -> Result<(), ExportRunError> {
+        let record = self
+            .integrations
+            .by_id(id)
+            .await
+            .map_err(|_| ExportRunError::Unavailable)?
+            .ok_or(ExportRunError::NotScheduled)?;
+        if record.kind.delivery() != DeliveryMode::Scheduled {
+            return Err(ExportRunError::NotScheduled);
+        }
+        match self
+            .requests
+            .request(id, self.clock.now())
+            .await
+            .map_err(|_| ExportRunError::Unavailable)?
+        {
+            ExportRequested::Queued => Ok(()),
+            ExportRequested::Running => Err(ExportRunError::Running),
+        }
+    }
+}
+
+impl ExportRunner for QueuedExportRunner {
+    fn run_now(&self, integration: IntegrationId) -> BoxFuture<'_, Result<(), ExportRunError>> {
+        Box::pin(self.queue(integration))
     }
 }

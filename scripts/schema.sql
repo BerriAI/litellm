@@ -540,6 +540,10 @@ CREATE TABLE export_runs (
   started_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
   PRIMARY KEY (integration_id, window_start)
 );
+CREATE TABLE export_requests (
+  integration_id uuid PRIMARY KEY REFERENCES integrations (id) ON DELETE CASCADE,
+  requested_at timestamptz NOT NULL DEFAULT now()
+);
 
 CREATE TABLE plugins (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), kind text NOT NULL, enabled boolean NOT NULL DEFAULT true,

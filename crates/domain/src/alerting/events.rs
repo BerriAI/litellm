@@ -23,6 +23,8 @@ pub struct AlertEvent {
     pub dedup_key: String,
     /// The one pointer to the request that raised the alert; an alert never carries its content.
     pub request_id: Option<String>,
+    /// The alert says its condition ended, as a cooldown recovery notice does.
+    pub resolved: bool,
 }
 
 fn text<'a>(metadata: &'a Value, key: &str) -> Option<&'a str> {
@@ -113,5 +115,10 @@ pub fn alert_of(event: &IntegrationEvent) -> Option<AlertEvent> {
             str::to_owned,
         ),
         request_id: text(metadata, "request_id").map(str::to_owned),
+        resolved: metadata
+            .get("detail")
+            .and_then(|detail| detail.get("resolved"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }

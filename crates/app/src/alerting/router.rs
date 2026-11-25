@@ -99,7 +99,11 @@ fn rendered(alert: &AlertEvent) -> RenderedAlert {
     RenderedAlert {
         alert_type: a.alert_type,
         level: a.level,
-        title: format!("{} ({:?})", a.alert_type.name(), a.level),
+        title: if alert.resolved {
+            format!("{} resolved", a.alert_type.name())
+        } else {
+            format!("{} ({:?})", a.alert_type.name(), a.level)
+        },
         body: format!(
             "{} ({:?}) scope={} request_id={}",
             a.alert_type.name(),
@@ -109,7 +113,7 @@ fn rendered(alert: &AlertEvent) -> RenderedAlert {
         ),
         dedup_key: alert.dedup_key.clone(),
         count: 1,
-        resolved: false,
+        resolved: alert.resolved,
         budget_scope: alert.budget_scope.clone(),
     }
 }

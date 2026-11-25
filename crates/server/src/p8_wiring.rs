@@ -12,16 +12,6 @@ use litellm_api_http::alerting::{self as alerting_http, AlertingApi};
 use litellm_api_http::guardrail_lists::{self as guardrail_lists_http, GuardrailListsApi};
 use litellm_api_http::guardrails::{self as guardrails_http, GuardrailsApi};
 use litellm_api_http::integrations::{self as integrations_http, IntegrationsApi};
-use litellm_app::guardrails::admin::{
-    AdminServices as GuardrailAdminServices, GuardrailAdmin, GuardrailWriteGate,
-};
-use litellm_app::guardrails::binder::RefusingModels;
-use litellm_app::guardrails::content_lists::ContentFilterLists;
-use litellm_app::guardrails::runner::RequestModels;
-use litellm_app::guardrails::usage::GuardrailUsage;
-use litellm_infra_guardrails_local::content_filter::data::BuiltinCatalog;
-use litellm_infra_postgres::guardrail_lists::{PgContentFilterLists, PgGuardrailUsage};
-use litellm_infra_postgres::guardrails_admin::PgGuardrailAdmin;
 use litellm_app::alerting::{
     AlertAdmin, AlertAdminParts, AlertPipelineWatchdog, AlertRouter, AlertSidecar, ChannelEnv,
     ChannelSender, DeprecationDetector, DetectorSettings, EgressChannelEnv,
@@ -31,29 +21,37 @@ use litellm_app::alerting::{
     TrackingDetector, UserSpendDetector,
 };
 use litellm_app::config::SnapshotHandle;
+use litellm_app::guardrails::admin::{
+    AdminServices as GuardrailAdminServices, GuardrailAdmin, GuardrailWriteGate,
+};
+use litellm_app::guardrails::apply::{ApplyParts, GuardrailApplier};
+use litellm_app::guardrails::binder::RefusingModels;
 use litellm_app::guardrails::binder::{RequestModelsFactory, SnapshotGuardrailBinder};
+use litellm_app::guardrails::content_lists::ContentFilterLists;
 use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_app::guardrails::resolver::{GuardrailResolver, ManifestDrivers, NoPolicySource};
-use litellm_app::guardrails::apply::{ApplyParts, GuardrailApplier};
+use litellm_app::guardrails::runner::RequestModels;
 use litellm_app::guardrails::runner::{BoundInstanceSecrets, GuardrailRunner};
 use litellm_app::guardrails::stream::StreamLimits;
+use litellm_app::guardrails::usage::GuardrailUsage;
 use litellm_app::integrations::{
     AdminServices, ConfigValidator, DeadLetterReplay, DeliveryConfig, DeliveryServices,
-    DeliveryWorker, EntitlementSweeper, EventLogRetention, ExportJob, ExportRunError, ExportRunner,
-    ExportServices, IntegrationAdmin, IntegrationSecrets, InternalConsumer, OutboxSequencer,
+    DeliveryWorker, EntitlementSweeper, EventLogRetention, ExportJob, ExportServices,
+    IntegrationAdmin, IntegrationSecrets, InternalConsumer, OutboxSequencer, QueuedExportRunner,
     SecretOpener, TestSendServices, ensure_internal_consumer,
 };
 use litellm_app::jobs::{DynJob, Job, Schedule};
 use litellm_app::license::{RuntimeDecision, RuntimeGate};
 use litellm_app::secrets::CredentialService;
 use litellm_app::{OsRandom, SystemClock, UlidGen};
-use litellm_domain::ids::{InstanceId, IntegrationId};
+use litellm_domain::ids::InstanceId;
 use litellm_domain::integrations::IntegrationKind;
 use litellm_domain::license::feature::FeatureId;
 use litellm_infra_alerting::{
     PagerDutyChannel, ResendChannel, SendGridChannel, SlackChannel, SmtpChannel, SmtpSender,
     SmtpSettings, TeamsChannel, WebhookChannel, smtp::SmtpConfig,
 };
+use litellm_infra_guardrails_local::content_filter::data::BuiltinCatalog;
 use litellm_infra_http::HttpClients;
 use litellm_infra_integrations_core::schema::ManifestSchemas;
 use litellm_infra_integrations_core::{DriverDeps, EgressConfig, EgressFactory};
@@ -61,6 +59,8 @@ use litellm_infra_postgres::alerting::PgAlerts;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::event_log::{PgEventLog, PgEventLogRetention};
 use litellm_infra_postgres::export_runs::PgExports;
+use litellm_infra_postgres::guardrail_lists::{PgContentFilterLists, PgGuardrailUsage};
+use litellm_infra_postgres::guardrails_admin::PgGuardrailAdmin;
 use litellm_infra_postgres::integrations::{
     PgDeferredBacklog, PgIntegrations, PgOpsAlertWriter, PgSidecarLedger,
 };
@@ -80,8 +80,8 @@ use litellm_ports::clock::{Clock, IdGen, RandomDraw};
 use litellm_ports::egress::{DriverRegistry, EgressProvider, EndpointPolicy, GuardrailRegistry};
 use litellm_ports::guardrail::RoutePins;
 use litellm_ports::integration::{
-    ConfigSchemas, DeferredLimits, DeliveryEntitlement, ExportDriver, ExportRowSource,
-    ExportRunStore, IntegrationDriver, IntegrationRepo,
+    ConfigSchemas, DeferredLimits, DeliveryEntitlement, ExportDriver, ExportRequestStore,
+    ExportRowSource, ExportRunStore, IntegrationDriver, IntegrationRepo,
 };
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::ops::Role;
@@ -151,16 +151,6 @@ struct GateEntitlement(Arc<dyn RuntimeGate>);
 impl DeliveryEntitlement for GateEntitlement {
     fn entitled(&self, feature: FeatureId, scope_key: &str) -> bool {
         self.0.runtime(feature, scope_key) == RuntimeDecision::Allowed
-    }
-}
-
-/// A manual export run needs the export job's leader lease, which only the leading instance
-/// holds, so it is refused until a trigger across instances exists.
-struct ManualExportUnavailable;
-
-impl ExportRunner for ManualExportUnavailable {
-    fn run_now(&self, _integration: IntegrationId) -> BoxFuture<'_, Result<(), ExportRunError>> {
-        Box::pin(std::future::ready(Err(ExportRunError::Unavailable)))
     }
 }
 
@@ -483,7 +473,11 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
             secrets: Arc::clone(&core.secrets),
             entitlement: Arc::clone(&entitlement),
             replay: Arc::clone(&worker) as Arc<dyn DeadLetterReplay>,
-            exports: Arc::new(ManualExportUnavailable),
+            exports: Arc::new(QueuedExportRunner::new(
+                Arc::new(integrations.clone()) as Arc<dyn IntegrationRepo>,
+                Arc::new(PgExports::new(parts.pools)),
+                Arc::clone(&clock),
+            )),
             clock: Arc::clone(&clock),
             ids: Arc::clone(&ids),
         },
@@ -788,18 +782,21 @@ impl P8 {
                 clock(),
                 SPEND_CAPTURE_THRESHOLD,
             )),
-            Box::new(ExportJob::new(
-                Arc::new(self.integrations.clone()) as Arc<dyn IntegrationRepo>,
-                Arc::clone(&exports) as Arc<dyn ExportRunStore>,
-                exports as Arc<dyn ExportRowSource>,
-                ExportServices {
-                    drivers: Arc::clone(&self.drivers) as Arc<dyn DriverRegistry>,
-                    egress: Arc::clone(&self.egress) as Arc<dyn EgressProvider>,
-                    secrets: Arc::clone(&self.secrets),
-                    entitlement: Arc::clone(&self.entitlement),
-                    clock: clock(),
-                },
-            )),
+            Box::new(
+                ExportJob::new(
+                    Arc::new(self.integrations.clone()) as Arc<dyn IntegrationRepo>,
+                    Arc::clone(&exports) as Arc<dyn ExportRunStore>,
+                    Arc::clone(&exports) as Arc<dyn ExportRowSource>,
+                    ExportServices {
+                        drivers: Arc::clone(&self.drivers) as Arc<dyn DriverRegistry>,
+                        egress: Arc::clone(&self.egress) as Arc<dyn EgressProvider>,
+                        secrets: Arc::clone(&self.secrets),
+                        entitlement: Arc::clone(&self.entitlement),
+                        clock: clock(),
+                    },
+                )
+                .with_requests(Arc::clone(&exports) as Arc<dyn ExportRequestStore>),
+            ),
             Box::new(StateAlertSweeper::new(
                 Arc::clone(&self.alerts) as Arc<dyn ProblemCursors>,
                 ops(),

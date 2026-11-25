@@ -122,6 +122,7 @@ pub struct HealthView {
     report_down: AtomicBool,
     cooldowns: Option<CooldownCounter>,
     alerts: Option<Arc<dyn OpsAlertWriter>>,
+    notify_recovery: bool,
     feed: Option<AlertFeed>,
     window_counts: Mutex<WindowCounts>,
 }
@@ -137,6 +138,7 @@ impl HealthView {
             report_down: AtomicBool::new(false),
             cooldowns: None,
             alerts: None,
+            notify_recovery: false,
             feed: None,
             window_counts: Mutex::new(HashMap::new()),
         }
@@ -147,6 +149,14 @@ impl HealthView {
     /// instances.
     pub fn with_cooldown_alerts(mut self, alerts: Arc<dyn OpsAlertWriter>) -> HealthView {
         self.alerts = Some(alerts);
+        self
+    }
+
+    /// Also writes one `cooldown_deployment` alert with `resolved` set when a probe this instance ran
+    /// succeeded. The store gives the probe right to exactly one caller per opening, so a recovery
+    /// alerts once across instances. Needs [`HealthView::with_cooldown_alerts`].
+    pub fn with_recovery_alerts(mut self) -> HealthView {
+        self.notify_recovery = true;
         self
     }
 
@@ -233,6 +243,26 @@ impl HealthView {
             if let Err(error) = result {
                 tracing::warn!(%error, "alert window counts were not written");
             }
+        }
+    }
+
+    async fn alert_recovered(&self, alerts: &dyn OpsAlertWriter, key: &HealthKey) {
+        let alert = OpsAlert {
+            alert_type: AlertType::CooldownDeployment,
+            level: Level::Low,
+            org: key.org,
+            summary: format!(
+                "deployment {} recovered at {}",
+                key.deployment,
+                self.now_ms()
+            ),
+            detail: serde_json::json!({
+                "deployment": key.deployment.to_string(),
+                "resolved": true,
+            }),
+        };
+        if let Err(error) = alerts.emit(&alert).await {
+            tracing::warn!(%error, "cooldown recovery alert was not written");
         }
     }
 
@@ -434,6 +464,14 @@ impl HealthView {
                 if let Some(alerts) = &self.alerts {
                     for opened in &opened {
                         self.alert_opened(alerts.as_ref(), opened).await;
+                    }
+                    if self.notify_recovery {
+                        for report in batch
+                            .iter()
+                            .filter(|r| r.probe == Some(ProbeResult::Succeeded))
+                        {
+                            self.alert_recovered(alerts.as_ref(), &report.key).await;
+                        }
                     }
                 }
             }
