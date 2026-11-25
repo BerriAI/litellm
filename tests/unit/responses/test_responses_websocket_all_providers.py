@@ -2143,6 +2143,32 @@ class _TokenLimits:
             raise outcome
 
 
+class _TurnTokenReservations:
+    """A proxy hook that reserves each later turn's tokens and notes which reservations it was asked to give back."""
+
+    def __init__(self) -> None:
+        self._ids: Final = (f"reservation-{turn}" for turn in itertools.count(1))
+        self.refunded: Final[list[str]] = []
+
+    async def enforce_token_limits_for_frame(self, user_api_key_dict: object, requested_model: str | None) -> None:
+        return None
+
+    async def reserve_token_limits_for_turn(
+        self, user_api_key_dict: object, requested_model: str | None, turn: Mapping[str, object]
+    ) -> object:
+        from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
+        from litellm.types.responses.streaming_websocket import ResponsesWsTurnTokenReservation
+
+        reservation_id: Final = next(self._ids)
+
+        async def refund() -> None:
+            self.refunded.append(reservation_id)
+
+        return ResponsesWsTurnTokenReservation(
+            metadata={SOCKET_TURN_TPM_RESERVATION_ID_KEY: reservation_id}, refund=refund
+        )
+
+
 def _out_of_tokens() -> Exception:
     from litellm.exceptions import RateLimitError
 
@@ -3303,6 +3329,126 @@ class TestWebSocketTurnAdmission:
         assert [frame["input"] for frame in provider.sent] == forwarded
         assert token_limits.checked == ([(user_api_key_dict, "gpt-5.4")] * 2 if keyed else [])
         assert [(status, error["type"]) for status, error in _errors(websocket)] == ([refusal_frame] if refused else [])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "later_hook_refuses, expected_sent, expected_refunded",
+        [(False, [None, "reservation-2"], ["reservation-1"]), (True, [None, "reservation-1"], ["reservation-2"])],
+        ids=["deployment-refuses", "later-token-limit-refuses"],
+    )
+    async def test_managed_socket_carries_each_turns_tpm_reservation_and_gives_back_a_refused_turns(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        later_hook_refuses: bool,
+        expected_sent: list[str | None],
+        expected_refunded: list[str],
+    ) -> None:
+        import litellm
+        from litellm.litellm_core_utils.core_helpers import as_str_mapping
+        from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+        from litellm.proxy._types import UserAPIKeyAuth
+
+        reservations_sent: Final[list[object]] = []
+
+        async def fake_aresponses(*args: object, **kwargs: object):
+            turn_metadata: Final = as_str_mapping(kwargs.get("litellm_metadata")) or {}
+            reservations_sent.append(turn_metadata.get(SOCKET_TURN_TPM_RESERVATION_ID_KEY))
+
+            async def _empty():
+                return
+                yield
+
+            return _empty()
+
+        monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
+        reservations: Final = _TurnTokenReservations()
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [reservations, _TokenLimits(None, _out_of_tokens())] if later_hook_refuses else [reservations],
+        )
+        first, second, third = _turn_frames()
+        websocket: Final = _ClientSocket(second, third)
+
+        await BaseLLMHTTPHandler().async_responses_websocket(
+            model="anthropic/claude-sonnet-4-5",
+            websocket=websocket,
+            logging_obj=Logging(
+                model="anthropic/claude-sonnet-4-5",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="socket-open",
+                function_id="test-func",
+            ),
+            responses_api_provider_config=None,
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+            litellm_metadata={"model_group": "claude-ws"},
+            first_message=first,
+            turn_admission=None if later_hook_refuses else _admission_refusing_the_next_turn(),
+        )
+
+        assert reservations_sent == expected_sent
+        assert reservations.refunded == expected_refunded
+        assert [(status, error["type"]) for status, error in _errors(websocket)] == [(429, "rate_limit_exceeded")]
+
+    @pytest.mark.asyncio
+    async def test_native_socket_turn_logs_carry_the_tpm_reservation_its_admission_took(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import websockets.exceptions  # noqa: F401  # backend_to_client reads this lazy submodule
+
+        from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.responses.streaming_iterator import with_token_limit_checks
+        from litellm.types.utils import CallTypes
+
+        logged_reservations: Final[list[tuple[object, object]]] = []
+
+        async def record_success(self: Logging, result: object, **kwargs: object) -> None:
+            logged_reservations.append(
+                (
+                    self.litellm_params["metadata"].get(SOCKET_TURN_TPM_RESERVATION_ID_KEY),
+                    self.litellm_params["litellm_metadata"].get(SOCKET_TURN_TPM_RESERVATION_ID_KEY),
+                )
+            )
+
+        monkeypatch.setattr(Logging, "pre_call", lambda self, input, api_key, **kwargs: None)
+        monkeypatch.setattr(Logging, "dispatch_success_handlers", record_success)
+        connection_logging: Final = Logging(
+            model="gpt-5.4",
+            messages=[],
+            stream=False,
+            call_type=CallTypes.aresponses_websocket.value,
+            start_time=0,
+            litellm_call_id="socket-open",
+            function_id="socket-open",
+        )
+        connection_logging.litellm_params = {"metadata": {}, "litellm_metadata": {}}
+        first, second, _ = _turn_frames()
+        backend_ws: Final = MagicMock()
+        backend_ws.send = AsyncMock()
+        backend_ws.recv = AsyncMock(side_effect=[_turn_completed(), _turn_completed(), Exception("socket closed")])
+        handler: Final = _make_streaming(
+            websocket=_ClientSocket(second),
+            backend_ws=backend_ws,
+            logging_obj=connection_logging,
+            request_data={},
+            first_message=first,
+            turn_admission=with_token_limit_checks(
+                None, (_TurnTokenReservations(),), UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000), "gpt-5.4"
+            ),
+        )
+
+        await handler.client_to_backend()
+        await handler.backend_to_client()
+        await asyncio.sleep(0)
+
+        assert logged_reservations == [(None, None), ("reservation-1", "reservation-1")]
 
     @pytest.mark.asyncio
     async def test_native_relay_runs_the_guardrail_before_the_deployment_counts_a_turn(self):

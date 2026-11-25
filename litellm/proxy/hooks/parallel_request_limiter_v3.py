@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 )
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
@@ -70,10 +71,12 @@ from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_
 from litellm.litellm_core_utils.token_counter import (
     count_embedding_input_tokens,
     estimate_media_block_tokens,
+    offload_token_count,
     split_embedding_input_tokens,
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import (
+    get_estimated_output_tokens,
     get_key_own_model_rate_limit,
     get_model_rate_limit_from_metadata,
     team_models_counting_cached_tokens,
@@ -109,6 +112,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.proxy.auth.customer_hierarchy import CustomerScopeAuth
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnTokenReservation
 from litellm.types.utils import (
     CallTypes,
     Usage,
@@ -824,6 +828,9 @@ class RequestRateLimiterStash:
     tpm_limited_tags: frozenset[str] = field(default_factory=frozenset)
     socket_agent_windows: tuple[RateLimitDescriptor, ...] = ()
     socket_turn_owner: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    socket_turn_reservations: Mapping[str, tuple[WindowGuardedIncrement, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
     native_state: "NativeParallelRequestLimiterState | None" = None
     native_capacity_state: "NativeModelCapacityState | None" = None
 
@@ -831,6 +838,18 @@ class RequestRateLimiterStash:
         if self.native_capacity_state is None:
             self.native_capacity_state = create()
         return self.native_capacity_state
+
+    def hold_socket_turn_reservation(self, refund: tuple[WindowGuardedIncrement, ...]) -> str:
+        reservation_id: Final = uuid.uuid4().hex
+        self.socket_turn_reservations = MappingProxyType({**self.socket_turn_reservations, reservation_id: refund})
+        return reservation_id
+
+    def claim_socket_turn_reservation(self, reservation_id: str) -> tuple[WindowGuardedIncrement, ...]:
+        refund: Final = self.socket_turn_reservations.get(reservation_id, ())
+        self.socket_turn_reservations = MappingProxyType(
+            {held_id: held for held_id, held in self.socket_turn_reservations.items() if held_id != reservation_id}
+        )
+        return refund
 
 
 @dataclass(frozen=True, slots=True)
@@ -1320,6 +1339,85 @@ class ParallelRequestLimiterHook(CustomLogger):
             handle_rate_limit_error(self, response, scoped.descriptors, requested_model)
 
     @with_service_target(RATE_LIMITS_TARGET)
+    async def reserve_token_limits_for_turn(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        requested_model: str | None,
+        turn: Mapping[str, object],
+    ) -> ResponsesWsTurnTokenReservation | None:
+        """Reserve one WebSocket turn's estimated tokens on the token windows ``enforce_token_limits_for_frame``
+        reads, all or nothing, the way an HTTP call reserves at admission. The turn's log replaces the reservation
+        with its usage, and a turn that never logs keeps it until the window rolls."""
+        connection_stash: Final = get_request_stash()
+        if not self.tpm_reservation_enabled or connection_stash is None:
+            await self.enforce_token_limits_for_frame(user_api_key_dict, requested_model)
+            return None
+        try:
+            scoped: Final = await run_scoped(
+                self,
+                user_api_key_dict,
+                MappingProxyType(
+                    {"model": requested_model, "metadata": {"tags": sorted(connection_stash.tpm_limited_tags)}}
+                ),
+                {
+                    "kind": "socket_turn",
+                    "agent_windows": [dict(window) for window in connection_stash.socket_agent_windows],
+                    "project_io": False,
+                },
+                {"kind": "build"},
+                call_type=CallTypes.aresponses_websocket.value,
+            )
+            if not scoped.descriptors:
+                return None
+            reserved_tokens: Final = await self._socket_turn_token_estimate(
+                user_api_key_dict, requested_model, turn, scoped.descriptors
+            )
+            response: Final = await _native_atomic_check_and_increment(
+                self, scoped.descriptors, tuple({"tokens": reserved_tokens} for _ in scoped.descriptors)
+            )
+        except RateLimitUnverifiableError as unverifiable:
+            raise ServiceUnavailableError(
+                message=RATE_LIMIT_UNVERIFIABLE_MESSAGE, llm_provider="litellm_proxy", model=requested_model or ""
+            ) from unverifiable
+        if response["overall_code"] == "OVER_LIMIT":
+            handle_rate_limit_error(self, response, scoped.descriptors, requested_model)
+        reservation_id: Final = connection_stash.hold_socket_turn_reservation(
+            _socket_turn_refund_operations(
+                response.get("reservation_windows", frozenset()), reserved_tokens, self.window_size
+            )
+        )
+
+        async def refund() -> None:
+            await increment_reservation_aware_tokens(
+                self,
+                connection_stash.claim_socket_turn_reservation(reservation_id),
+                user_api_key_dict.parent_otel_span,
+            )
+
+        return ResponsesWsTurnTokenReservation(
+            metadata=MappingProxyType({SOCKET_TURN_TPM_RESERVATION_ID_KEY: reservation_id}), refund=refund
+        )
+
+    async def _socket_turn_token_estimate(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        requested_model: str | None,
+        turn: Mapping[str, object],
+        descriptors: Sequence[RateLimitDescriptor],
+    ) -> int:
+        estimate: Final = await offload_token_count(estimate_tokens_and_unpriced_media)(
+            data={"model": requested_model, **turn},
+            min_configured_tpm_limit=_minimum_descriptor_limit(descriptors, "tokens_per_unit"),
+            call_type=CallTypes.aresponses.value,
+            configured_output_tokens=get_estimated_output_tokens(
+                user_api_key_dict=user_api_key_dict, model_name=requested_model
+            ),
+            team_id=user_api_key_dict.team_id,
+            media_model_resolver=self.media_model_resolver,
+        )
+        return max(estimate.input_tokens + estimate.output_tokens, 1)
+
+    @with_service_target(RATE_LIMITS_TARGET)
     async def charge_realtime_turn_usage(
         self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None, usage: Usage
     ) -> None:
@@ -1397,6 +1495,7 @@ class ParallelRequestLimiterHook(CustomLogger):
             callback_kwargs: Final = _callback_kwargs_mapping(kwargs)
             stash: Final = get_request_stash_for_call(_call_id_from_callback_kwargs(callback_kwargs))
             turn: Final = stash is None and _is_socket_turn(callback_kwargs)
+            turn_reservation: Final = _claimed_socket_turn_reservation(callback_kwargs) if turn else ()
             native_state = _native_state(self, get_request_stash() if turn else stash)
             await self.native_companion.log_success(
                 native_state,
@@ -1409,6 +1508,7 @@ class ParallelRequestLimiterHook(CustomLogger):
                 request=post_call_request() if self.rate_limits.has_redis else None,
                 turn=turn,
             )
+            await increment_reservation_aware_tokens(self, turn_reservation)
         except Exception as e:
             verbose_proxy_logger.exception("Error in rate limit success event: %s", e)
             if native_state is not None:
@@ -1453,6 +1553,7 @@ class ParallelRequestLimiterHook(CustomLogger):
             native_state: Final = _native_state(self, get_request_stash() if turn else stash)
             if native_state is None and not turn:
                 return
+            turn_reservation: Final = _claimed_socket_turn_reservation(failed_call) if turn else ()
             await self.native_companion.log_failure(
                 native_state,
                 failed_call,
@@ -1461,6 +1562,7 @@ class ParallelRequestLimiterHook(CustomLogger):
                 request=post_call_request() if self.rate_limits.has_redis else None,
                 turn=turn,
             )
+            await increment_reservation_aware_tokens(self, turn_reservation)
         except Exception as e:
             verbose_proxy_logger.exception("Error in rate limit failure event: %s", e)
 
@@ -2561,6 +2663,31 @@ def _project_io_refund_operations(
         for counter, window_start, backend in sorted(reservation_windows)
         if reserved.get(counter)
     )
+
+
+def _socket_turn_refund_operations(
+    reservation_windows: frozenset[ReservationWindowIdentity], reserved_tokens: int, ttl: int
+) -> tuple[WindowGuardedIncrement, ...]:
+    return tuple(
+        WindowGuardedIncrement(
+            increment=CounterIncrement(counter=counter, amount=-reserved_tokens, ttl=ttl),
+            expected_window_start=window_start,
+            reservation_backend=backend,
+        )
+        for counter, window_start, backend in sorted(reservation_windows)
+        if counter.kind == "tokens"
+    )
+
+
+def _claimed_socket_turn_reservation(kwargs: Mapping[str, object]) -> tuple[WindowGuardedIncrement, ...]:
+    connection_stash: Final = get_request_stash()
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or MappingProxyType({})
+    buckets: Final = (as_str_mapping(litellm_params.get(key)) for key in ("metadata", "litellm_metadata"))
+    reservation_ids: Final = (bucket.get(SOCKET_TURN_TPM_RESERVATION_ID_KEY) for bucket in buckets if bucket)
+    reservation_id: Final = next((held for held in reservation_ids if isinstance(held, str)), None)
+    if connection_stash is None or reservation_id is None:
+        return ()
+    return connection_stash.claim_socket_turn_reservation(reservation_id)
 
 
 def _native_operation(operation: ReservationOperation) -> _NativeOp:

@@ -86,6 +86,7 @@ from litellm.types.llms.openai import (
     replayable_responses_input,
 )
 from litellm.types.responses.main import GenericResponseOutputItem, OutputText
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnTokenReserver
 from litellm.types.utils import CallTypes, ModelResponse
 from litellm.utils import async_post_call_success_deployment_hook
 
@@ -2349,13 +2350,41 @@ def with_token_limit_checks(
         return turn_admission
 
     async def admit(turn_params: Mapping[str, object]) -> Mapping[str, object]:
-        for callback in token_limit_callbacks:
-            await callback.enforce_token_limits_for_frame(
-                user_api_key_dict=user_api_key_dict, requested_model=requested_model
+        async with contextlib.AsyncExitStack() as held:
+            reserved: Final = tuple(
+                [
+                    await _hold_turn_token_reservation(held, callback, user_api_key_dict, requested_model, turn_params)
+                    for callback in token_limit_callbacks
+                ]
             )
-        return MappingProxyType({}) if turn_admission is None else await turn_admission(turn_params)
+            admitted: Final[Mapping[str, object]] = (
+                EMPTY_MAPPING if turn_admission is None else await turn_admission(turn_params)
+            )
+            _ = held.pop_all()
+        return MappingProxyType({**admitted, **dict(chain.from_iterable(metadata.items() for metadata in reserved))})
 
     return admit
+
+
+async def _hold_turn_token_reservation(
+    held: contextlib.AsyncExitStack,
+    callback: TokenLimitCallback,
+    user_api_key_dict: UserAPIKeyAuth,
+    requested_model: str | None,
+    turn_params: Mapping[str, object],
+) -> Mapping[str, object]:
+    if not isinstance(callback, ResponsesWsTurnTokenReserver):
+        await callback.enforce_token_limits_for_frame(
+            user_api_key_dict=user_api_key_dict, requested_model=requested_model
+        )
+        return EMPTY_MAPPING
+    reservation: Final = await callback.reserve_token_limits_for_turn(
+        user_api_key_dict=user_api_key_dict, requested_model=requested_model, turn=turn_params
+    )
+    if reservation is None:
+        return EMPTY_MAPPING
+    _ = held.push_async_callback(_refund_frame_quota, (reservation.refund,))
+    return reservation.metadata
 
 
 async def _admit_frame_turn(

@@ -6335,6 +6335,19 @@ async def test_fail_closed_socket_turn_check_refuses_with_503_when_redis_counter
 
 
 @pytest.mark.asyncio
+async def test_fail_closed_socket_turn_reservation_refuses_with_503_when_redis_counters_are_unreachable():
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("sk-fail-closed-socket-turn-reservation"), tpm_limit=1000)
+    get_or_create_request_stash().owner_litellm_call_id = "responses-websocket-open"
+
+    with pytest.raises(ServiceUnavailableError) as exc:
+        await _handler_with_unreachable_redis(fail_closed=True).reserve_token_limits_for_turn(
+            user_api_key_dict=auth, requested_model="gpt-5.4", turn={"input": "hi"}
+        )
+    assert exc.value.status_code == 503
+    assert "fail_closed_rate_limit_enforcement" in str(exc.value)
+
+
+@pytest.mark.asyncio
 async def test_fail_closed_rate_limit_enforcement_is_read_from_general_settings(monkeypatch):
     from litellm.proxy import proxy_server
 
