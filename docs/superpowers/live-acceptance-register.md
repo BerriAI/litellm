@@ -986,3 +986,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 ## 73. P5 按 Python 参考补做的规格（2026-11-25 用户裁定）
 
 按用户裁定，被卡的行以仓库当前 Python 实现为线格式参考，凭证只影响实机验收。已落地的 aiml、clarifai、cometapi、edenai、nvidia_nim、sail、codestral（chat）、voyage（embeddings 与 rerank）、recraft（图像生成）都是 Python 来源，未录制。偏离 Python 之处如下。clarifai 不改写模型名，由部署写完整的 clarifai.com 模型 URL。cometapi 不做 reasoning 到 reasoning_content 的流改写。edenai 不提取上游报价，按目录计价。nvidia_nim 对所有模型取最宽松参数集，厂商拒绝不支持的字段。sail 不翻译 service_tier，`service_tier` 与 `metadata` 在发送前拒绝，避免请求落在网关未计价的完成窗口。voyage 的主机由部署的 base 决定，不按密钥前缀选主机，rerank 的 `top_n` 发为 `top_k`。reducto 在 Python 里是空模块，保持 `not_implemented`。text-completion-codestral 的 FIM 端点以聊天形状回答补全，补全协议没有对应的响应映射，保持 `not_implemented`。
+
+## 74. P5 跟进批 C-2（2026-11-25，Python 参考，未录制）
+
+infinity、serper、nimble、brave、searchapi、searxng、tinyfish、apiserpent 来自仓库当前 Python 实现，没有对厂商页或实机的核对。需要实机核对的点：searchapi 是否接受 `Authorization: Bearer` 取代查询串里的 `api_key`（这里只发头，Python 发查询串）；nimble 的字段只来自 Python 示例，数量上限 10 是网关取值；apiserpent 的计费未读，quick 端点的数量上限 10 是网关取值；searxng 要自建实例，`format=json` 必须被该实例启用，带 `max_results` 的请求被拒绝；tinyfish 同样拒绝 `max_results`；brave 只读 `web.results`。infinity 与 searxng 是内置本机 spec，部署仍需 platform_admin 的私网放行。别名接线的五个变体行（aiohttp_openai、text-completion-openai、azure_text、cohere_chat、ollama_chat）只做名字解析，真实调用在各自父适配器的录制里覆盖。

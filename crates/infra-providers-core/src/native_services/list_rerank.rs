@@ -9,12 +9,15 @@ use crate::exchange::{malformed, refused};
 use crate::services::ServiceImpl;
 use crate::spec::SpecService;
 
-pub(super) struct VoyageRerank;
+pub(super) struct ListRerank {
+    pub top: &'static str,
+    pub results: &'static str,
+}
 
 #[derive(Deserialize)]
 struct Wire {
-    data: Vec<Item>,
     usage: Option<WireUsage>,
+    id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -44,7 +47,7 @@ fn text_of(document: &Value) -> Result<Value, UpstreamError> {
     }
 }
 
-impl ServiceImpl for VoyageRerank {
+impl ServiceImpl for ListRerank {
     fn service(&self) -> SpecService {
         SpecService::Rerank
     }
@@ -74,7 +77,7 @@ impl ServiceImpl for VoyageRerank {
             ("documents".to_owned(), Value::Array(documents)),
         ]);
         if let Some(top_n) = request.top_n {
-            wire.insert("top_k".to_owned(), json!(top_n));
+            wire.insert(self.top.to_owned(), json!(top_n));
         }
         if let Some(flag) = request.return_documents {
             wire.insert("return_documents".to_owned(), json!(flag));
@@ -83,7 +86,13 @@ impl ServiceImpl for VoyageRerank {
     }
 
     fn response(&self, wire: Bytes) -> Result<Bytes, UpstreamError> {
-        let wire: Wire = serde_json::from_slice(&wire).map_err(|_| malformed())?;
+        let wire: Value = serde_json::from_slice(&wire).map_err(|_| malformed())?;
+        let items: Vec<Item> = wire
+            .pointer(self.results)
+            .cloned()
+            .and_then(|items| serde_json::from_value(items).ok())
+            .ok_or_else(malformed)?;
+        let wire: Wire = serde_json::from_value(wire).map_err(|_| malformed())?;
         let meta = wire
             .usage
             .and_then(|usage| usage.total_tokens)
@@ -95,8 +104,7 @@ impl ServiceImpl for VoyageRerank {
                 }),
                 extra: Extra::new(),
             });
-        let results = wire
-            .data
+        let results = items
             .into_iter()
             .map(|item| rerank::RerankResult {
                 index: item.index,
@@ -106,7 +114,7 @@ impl ServiceImpl for VoyageRerank {
             })
             .collect();
         let canonical = rerank::Response {
-            id: None,
+            id: wire.id,
             results,
             meta,
             extra: Extra::new(),

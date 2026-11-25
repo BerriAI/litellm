@@ -1359,13 +1359,15 @@ fn a_self_hosted_c6_spec_pins_no_address_and_a_deployment_without_one_is_refused
 
 #[test]
 fn only_the_builtin_local_specs_may_reach_a_private_network() {
-    const LOCAL: [&str; 6] = [
+    const LOCAL: [&str; 8] = [
         "lm_studio",
         "xinference",
         "oobabooga",
         "docker_model_runner",
         "lemonade",
         "hosted_vllm",
+        "infinity",
+        "searxng",
     ];
     let check = |text: &str| {
         validate(
@@ -3658,6 +3660,50 @@ async fn voyage_posts_embeddings_with_dimensions_renamed_and_refuses_other_field
             .unwrap();
     let error = adapter
         .embed(call(refused, &view, &creds, &span))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, false)
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn infinity_posts_embeddings_with_dimensions_renamed_and_the_modality_passed() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({
+            "object": "list", "model": "m",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.5, 0.25]}],
+            "usage": {"prompt_tokens": 2, "total_tokens": 2}
+        }),
+    ));
+    let target = Target::new("infinity", &server.base_url(), "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text("infinity"));
+    let span = tracing::Span::none();
+    let request: embeddings::Request = serde_json::from_value(json!({
+        "model": "client-name", "input": ["a"], "dimensions": 256, "encoding_format": "float",
+        "modality": "text"
+    }))
+    .unwrap();
+    adapter
+        .embed(call(request, &view, &ResolvedCredentials::None, &span))
+        .await
+        .unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/embeddings");
+    assert_eq!(sent.json()["output_dimension"], 256);
+    assert_eq!(sent.json()["modality"], "text");
+    assert!(sent.json().get("dimensions").is_none());
+    assert!(sent.header("authorization").is_none());
+    let refused: embeddings::Request =
+        serde_json::from_value(json!({"model": "client-name", "input": ["a"], "user": "u"}))
+            .unwrap();
+    let error = adapter
+        .embed(call(refused, &view, &ResolvedCredentials::None, &span))
         .await
         .unwrap_err();
     assert_eq!(

@@ -266,3 +266,43 @@ fn a_second_native_adapter_registers_without_touching_server_providers() {
             .is_some()
     );
 }
+
+#[test]
+fn every_declared_alias_resolves_to_the_adapter_it_stands_for() {
+    use litellm_app::providers::aliases::{AliasTable, Declared, builtin_aliases};
+    let specs = builtin_specs();
+    let from_specs = specs.iter().map(|spec| Declared {
+        provider: ProviderId(spec.spec().id.clone()),
+        aliases: spec.spec().aliases.clone(),
+        variants: Default::default(),
+    });
+    let table = AliasTable::from_adapters(builtin_aliases().into_iter().chain(from_specs)).unwrap();
+    let registry = assembled().with_aliases(table.providers()).unwrap();
+    let expected = [
+        ("aiohttp_openai", litellm_infra_providers_openai::OPENAI_ID),
+        (
+            "text-completion-openai",
+            litellm_infra_providers_openai::OPENAI_ID,
+        ),
+        ("azure_text", litellm_infra_providers_openai::AZURE_ID),
+        (
+            "cohere_chat",
+            litellm_infra_providers_native::cohere::PROVIDER_ID,
+        ),
+        (
+            "ollama_chat",
+            litellm_infra_providers_native::ollama::PROVIDER_ID,
+        ),
+        ("vllm", "hosted_vllm"),
+        ("ai21_chat", "ai21"),
+        ("custom_openai", "openai_like"),
+    ];
+    for (alias, id) in expected {
+        let ports = registry.resolve(alias).unwrap();
+        assert_eq!(ports.provider().id(), ProviderId(id.to_owned()), "{alias}");
+        assert!(
+            registry.get(&ProviderId(alias.to_owned())).is_none(),
+            "{alias}"
+        );
+    }
+}

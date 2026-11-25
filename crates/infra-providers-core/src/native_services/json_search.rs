@@ -23,7 +23,8 @@ pub(super) struct JsonSearch {
     /// The vendor takes its query as a list: one query is a list of one. Several queries are
     /// refused either way, no vendor documents how many a call may carry.
     pub query_list: bool,
-    /// The field the result count goes under, a dot names a nested object.
+    /// The field the result count goes under, a dot names a nested object. Empty when the vendor
+    /// takes no count: a request that sets one is refused.
     pub max_results: &'static str,
     /// The most results a call may ask for: the flat per-query price covers no more, so a larger
     /// count is refused, not clamped.
@@ -81,7 +82,7 @@ impl ServiceImpl for JsonSearch {
             || request.search_recency_filter.is_some()
             || request
                 .max_results
-                .is_some_and(|count| count > self.max_results_cap)
+                .is_some_and(|count| self.max_results.is_empty() || count > self.max_results_cap)
             || !self.extras_ok(&request.extra);
         if unsupported_field {
             return Err(unsupported());
@@ -121,5 +122,25 @@ impl ServiceImpl for JsonSearch {
         serde_json::to_vec(&canonical)
             .map(Bytes::from)
             .map_err(|_| malformed())
+    }
+}
+
+pub(super) struct GetSearch(pub JsonSearch);
+
+impl ServiceImpl for GetSearch {
+    fn service(&self) -> SpecService {
+        self.0.service()
+    }
+
+    fn request(&self, request: Value) -> Result<Value, UpstreamError> {
+        self.0.request(request)
+    }
+
+    fn response(&self, wire: Bytes) -> Result<Bytes, UpstreamError> {
+        self.0.response(wire)
+    }
+
+    fn http_get(&self) -> bool {
+        true
     }
 }

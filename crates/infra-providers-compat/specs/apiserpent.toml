@@ -1,0 +1,46 @@
+# APISerpent search (plan P5 follow-up to Task 42). Evidence: litellm/llms/apiserpent/search/transformation.py and defaults.py (reference gateway, read 2026-11-25, not recorded). Only the request fields the reference passes and the vendor page shows are declared, the mapper refuses any other field before it is sent. One query is one flat billed unit, so no field that raises the vendor's own price per call is passed and the result count is capped. A status that proves the request did not run is not documented, so nothing settles at zero on a status alone. GET /api/search/quick with engine=google, format=full, q and num (at most 10) as the query string, key in X-API-Key, results in results.organic. Only the quick endpoint is declared, the deep endpoint and the pages option are not. Vendor pricing is not read, so the live case is an exception.
+schema_version = 1
+id = "apiserpent"
+display_name = "APISerpent"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://apiserpent.com"
+base_url_override = "deployment"
+
+[endpoint.paths]
+search = "/api/search/quick"
+
+[auth]
+kind = "header"
+header = "X-API-Key"
+format = "{key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[services.search]
+units = "queries"
+native = "apiserpent_search"
+
+[capabilities]
+tools = false

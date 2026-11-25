@@ -66,6 +66,10 @@ pub trait ServiceImpl: Send + Sync {
         requested
     }
 
+    fn http_get(&self) -> bool {
+        false
+    }
+
     fn job_response(&self, _job: Option<&str>, wire: Bytes) -> Result<Bytes, UpstreamError> {
         self.response(wire)
     }
@@ -1491,6 +1495,24 @@ fn has_usable_queries(request: &search::Request) -> bool {
     }
 }
 
+fn query_pairs(body: &ServiceBody) -> Result<Vec<(String, String)>, UpstreamError> {
+    let ServiceBody::Json(bytes) = body else {
+        return Err(refusal(UpstreamErrorClass::Server));
+    };
+    let Ok(Value::Object(fields)) = serde_json::from_slice(bytes) else {
+        return Err(refusal(UpstreamErrorClass::Server));
+    };
+    fields
+        .into_iter()
+        .map(|(name, value)| match value {
+            Value::String(text) => Ok((name, text)),
+            Value::Number(number) => Ok((name, number.to_string())),
+            Value::Bool(flag) => Ok((name, flag.to_string())),
+            _ => Err(refusal(UpstreamErrorClass::BadRequest)),
+        })
+        .collect()
+}
+
 impl SearchProvider for CompatAdapter {
     fn search<'a>(&'a self, call: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {
         Box::pin(async move {
@@ -1499,17 +1521,33 @@ impl SearchProvider for CompatAdapter {
             }
             let env = Env::of(&call);
             let queries = call.request.query_count();
+            let native = self.native(SpecService::Search)?;
             let body = self.service_body(SpecService::Search, &call.request)?;
-            let wire = self
-                .resource_bytes(
+            let wire = if native.is_some_and(|native| native.http_get()) {
+                let pairs = query_pairs(&body)?;
+                let pairs: Vec<(&str, &str)> = pairs
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                self.resource_bytes_query(
+                    &env,
+                    SpecService::Search,
+                    Method::GET,
+                    ResourcePath::Under(&[]),
+                    &pairs,
+                    ServiceBody::Empty,
+                )
+                .await?
+            } else {
+                self.resource_bytes(
                     &env,
                     SpecService::Search,
                     Method::POST,
                     ResourcePath::Under(&[]),
                     body,
                 )
-                .await?;
-            let native = self.native(SpecService::Search)?;
+                .await?
+            };
             let canonical = match native {
                 Some(native) => native.response(wire)?,
                 None => wire,
