@@ -10,7 +10,8 @@ import re
 import sys
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from typing import Final
+from datetime import datetime, timezone
+from typing import Final, cast
 
 import pytest
 
@@ -33,7 +34,11 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     refetch_model_cost_map,
     registration_rows,
 )
-from litellm.rust_bridge._native import NativeInstalled, NativeModelCostMap, NativeRegistered
+from litellm.rust_bridge._native import (
+    NativeInstalled,
+    NativeModelCostMap,
+    NativeRegistered,
+)
 from litellm.utils import catalog_with_runtime_registrations, get_model_cost_key, runtime_model_cost_registrations
 
 FALLBACK_GENERALIZATIONS_KEY: Final = "fallback_generalizations"
@@ -168,6 +173,52 @@ def test_shipped_backup_marks_claude_4_6_plus_adaptive_not_4_0():
 def test_integrity_limits_out_of_range_name_the_limit_and_value(limits: dict[str, float], message: str):
     with pytest.raises(ValueError, match=re.escape(message)):
         NativeModelCostMap.bundled(**limits)
+
+
+# ---------------------------------------------------------------------------
+# The import-time fetch
+# ---------------------------------------------------------------------------
+
+
+def test_the_background_refresh_waits_for_the_import_to_finish_before_it_logs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#54369: the refresh thread's first log record must not race `import litellm`.
+
+    `_refreshed()` reports a kept backup with a warning, so the wait has to happen before
+    it is called, not between the fetch and the install.
+    """
+    from litellm.litellm_core_utils import get_model_cost_map as cost_map
+
+    calls: list[str] = []
+
+    class _ImportGate:
+        def wait(self, *args: object, **kwargs: object) -> None:
+            calls.append("wait")
+
+    class _Logger:
+        def warning(self, *args: object, **kwargs: object) -> None:
+            calls.append("log")
+
+    def _refreshed_that_logs(boot: object) -> None:
+        # The real implementation warns "keeping the local backup" on this path, before
+        # anything else in the thread runs; the wait must already have happened.
+        cost_map.verbose_logger.warning("kept")
+
+    monkeypatch.setattr(cost_map, "_litellm_import_complete", _ImportGate())
+    monkeypatch.setattr(cost_map, "verbose_logger", _Logger())
+    monkeypatch.setattr(cost_map, "_refreshed", _refreshed_that_logs)
+
+    boot = cost_map._BootRefresh(  # pyright: ignore[reportPrivateUsage]  # the import-time refresh itself
+        source=cast(object, None),  # pyright: ignore[reportArgumentType]
+        timeout=5,
+        max_attempts=3,
+        started=datetime.now(timezone.utc),
+        installs=0,
+    )
+    cost_map._refresh_in_background(boot)  # pyright: ignore[reportPrivateUsage]
+
+    assert calls == ["wait", "log"], calls  # nothing is logged before the import completes
 
 
 # ---------------------------------------------------------------------------
