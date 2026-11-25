@@ -2093,9 +2093,14 @@ def is_azure_model_router_request(model: str, hidden_params: Mapping[str, object
 _is_azure_model_router_request: Final = is_azure_model_router_request
 
 
+_PROVIDERS_LITELLM_NEVER_PREFIXES: Final = frozenset({"openai"})
+
+
 def _served_model_name(model: object, hidden_params: Mapping[str, object]) -> str | None:
     provider: Final = hidden_params.get("custom_llm_provider")
     if not isinstance(model, str) or not isinstance(provider, str) or not model.startswith(f"{provider}/"):
+        return None
+    if provider in _PROVIDERS_LITELLM_NEVER_PREFIXES:
         return None
     return model.removeprefix(f"{provider}/")
 

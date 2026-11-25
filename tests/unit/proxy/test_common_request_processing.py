@@ -4122,6 +4122,7 @@ class TestOverrideOpenAIResponseModel:
             ("azure_ai", "azure_ai/mistral-large", "mistral-large"),
             ("openrouter", "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-5-5"),
             ("openai", "gpt-5.4-mini-2026-03-17", "gpt-5.4-mini-2026-03-17"),
+            ("openai", "openai/gpt-oss-120b", "openai/gpt-oss-120b"),
         ],
     )
     def test_raw_model_name_drops_only_the_litellm_provider_prefix(
