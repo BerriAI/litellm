@@ -286,6 +286,18 @@ async fn a_successful_probe_writes_one_resolved_alert_only_when_recovery_notices
             ops.0.lock().unwrap().is_empty(),
             "a plain success is no recovery"
         );
+        view.record(
+            &scoped,
+            Outcome::Failure {
+                failure: failure(),
+                probe: true,
+            },
+        );
+        view.flush().await;
+        assert!(
+            ops.0.lock().unwrap().is_empty(),
+            "a probe that failed is no recovery"
+        );
         view.record(&scoped, Outcome::Success { probe: true });
         view.flush().await;
         let alerts = ops.0.lock().unwrap();
