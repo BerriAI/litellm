@@ -9,7 +9,14 @@ use std::time::Duration;
 use axum::Router;
 use futures_util::future::BoxFuture;
 use litellm_api_http::alerting::{self as alerting_http, AlertingApi};
+use litellm_api_http::guardrails::{self as guardrails_http, GuardrailsApi};
 use litellm_api_http::integrations::{self as integrations_http, IntegrationsApi};
+use litellm_app::guardrails::admin::{
+    AdminServices as GuardrailAdminServices, GuardrailAdmin, GuardrailWriteGate,
+};
+use litellm_app::guardrails::binder::RefusingModels;
+use litellm_app::guardrails::runner::RequestModels;
+use litellm_infra_postgres::guardrails_admin::PgGuardrailAdmin;
 use litellm_app::alerting::{
     AlertAdmin, AlertAdminParts, AlertPipelineWatchdog, AlertRouter, AlertSidecar, ChannelEnv,
     ChannelSender, DeprecationDetector, DetectorSettings, EgressChannelEnv,
@@ -22,6 +29,7 @@ use litellm_app::config::SnapshotHandle;
 use litellm_app::guardrails::binder::{RequestModelsFactory, SnapshotGuardrailBinder};
 use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_app::guardrails::resolver::{GuardrailResolver, ManifestDrivers, NoPolicySource};
+use litellm_app::guardrails::apply::{ApplyParts, GuardrailApplier};
 use litellm_app::guardrails::runner::{BoundInstanceSecrets, GuardrailRunner};
 use litellm_app::guardrails::stream::StreamLimits;
 use litellm_app::integrations::{
@@ -322,6 +330,9 @@ pub(crate) struct P8 {
     detectors: DetectorSettings,
     spend: SpendSettings,
     binder: Arc<SnapshotGuardrailBinder>,
+    resolver: Arc<GuardrailResolver>,
+    runner: Arc<GuardrailRunner>,
+    default_timeout: Duration,
     models: Arc<PipelineModels<Arc<Api>>>,
     surfaces: Router,
     event_log_retention: Duration,
@@ -363,6 +374,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
     let ids: Arc<dyn IdGen> = Arc::new(UlidGen);
     let metrics: Arc<dyn ServiceMetrics> = Arc::clone(&parts.metrics) as Arc<dyn ServiceMetrics>;
     let ops: Arc<dyn OpsAlertWriter> = Arc::clone(&core.ops) as Arc<dyn OpsAlertWriter>;
+    let write_gate: Arc<dyn GuardrailWriteGate> = Arc::new(parts.gate.clone());
     let gate: Arc<dyn RuntimeGate> = Arc::new(parts.gate);
     let entitlement: Arc<dyn DeliveryEntitlement> = Arc::new(GateEntitlement(Arc::clone(&gate)));
     let egress_provider: Arc<dyn EgressProvider> =
@@ -491,8 +503,8 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         auth: Arc::clone(&parts.api),
         admin: alert_admin,
         trusted_proxies: cfg.server.trusted_proxies(),
-        identity_header_names: parts.identity_headers,
-        webhook_header_names: parts.webhook_headers,
+        identity_header_names: parts.identity_headers.clone(),
+        webhook_header_names: parts.webhook_headers.clone(),
     }));
 
     let targets = Arc::new(SidecarTargets::new());
@@ -515,7 +527,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         Arc::new(guardrail_registry().map_err(startup_failure("guardrail_registry_invalid"))?);
     let runner = Arc::new(
         GuardrailRunner::new(
-            registry,
+            Arc::clone(&registry),
             Arc::clone(&egress_provider),
             Arc::clone(&ops),
             Arc::clone(&metrics),
@@ -536,8 +548,8 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
     ));
     let binder = Arc::new(
         SnapshotGuardrailBinder::new(
-            resolver,
-            runner,
+            Arc::clone(&resolver),
+            Arc::clone(&runner),
             Arc::new(RedisRoutePins::new(parts.redis.clone(), parts.keys.clone()))
                 as Arc<dyn RoutePins>,
             GUARDRAIL_PIN_TTL,
@@ -548,6 +560,25 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         )
         .with_default_timeout(cfg.guardrails.default_timeout),
     );
+    let surfaces = surfaces.merge(guardrails_http::router(GuardrailsApi {
+        auth: Arc::clone(&parts.api),
+        admin: Arc::new(GuardrailAdmin::new(
+            PgGuardrailAdmin::new(parts.pools),
+            GuardrailAdminServices {
+                registry,
+                drivers: Arc::new(ManifestDrivers),
+                secrets: Arc::clone(&core.secrets),
+                gate: write_gate,
+                runner: Arc::clone(&runner),
+                models: RequestModels(Arc::new(RefusingModels)),
+                ids: Arc::clone(&ids),
+                default_timeout: cfg.guardrails.default_timeout,
+            },
+        )),
+        trusted_proxies: cfg.server.trusted_proxies(),
+        identity_header_names: parts.identity_headers,
+        webhook_header_names: parts.webhook_headers,
+    }));
 
     let detectors = match alerts.detector_settings().await {
         Ok(rows) => detector_settings(&rows),
@@ -586,6 +617,9 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         detectors,
         spend: SpendSettings::default(),
         binder,
+        resolver,
+        runner,
+        default_timeout: cfg.guardrails.default_timeout,
         models,
         surfaces,
         event_log_retention: cfg.integrations.event_log_retention,
@@ -600,6 +634,26 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
 impl P8 {
     pub(crate) fn guardrails(&self) -> Arc<SnapshotGuardrailBinder> {
         Arc::clone(&self.binder)
+    }
+
+    /// The apply use case of `POST /v1/guardrails/{name}/apply`, over the request-path services.
+    pub(crate) fn applier(
+        &self,
+        admission: Arc<dyn litellm_app::inference::CallAdmission>,
+        ids: Arc<dyn IdGen>,
+        settle_retries: u32,
+    ) -> Arc<GuardrailApplier> {
+        Arc::new(GuardrailApplier::new(ApplyParts {
+            resolver: Arc::clone(&self.resolver),
+            runner: Arc::clone(&self.runner),
+            models: Arc::clone(&self.models) as Arc<dyn RequestModelsFactory>,
+            admission,
+            snapshot: self.snapshot.clone(),
+            clock: Arc::clone(&self.clock),
+            ids,
+            default_timeout: self.default_timeout,
+            settle_retries,
+        }))
     }
 
     pub(crate) fn models(&self) -> Arc<PipelineModels<Arc<Api>>> {

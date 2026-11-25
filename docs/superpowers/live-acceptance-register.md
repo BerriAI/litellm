@@ -524,3 +524,18 @@ P4 协议示例缺口（本表第 2.6 节补-e）中 images、audio、OCR 的请
 | `live::qostodian_nexus::roundtrip` | `LITELLM_TEST_QOSTODIAN_API_BASE` | 真实 Nexus 网关返回可解析的判定 |
 | 入站头、end_user 与 email 的来源 | 真实厂商往返用上面各行的变量 | 流水线已把入站头与 end_user 经 `BindCtx.caller` 交给绑定器（E-T45-10）：实例声明 `headers` 或 `identity` 且组织同意（组织自有实例视为同意）才进 `RequestFacts`，凭证类头名一律剔除。真实厂商是否收到 `request_headers`、`end_user_id` 需在上面各行的往返用例里补断言。`email` 在调用路径上仍没有来源（`Principal` 不带邮箱），恒为空 |
 | mTLS 客户端证书 | 无 | `EgressFactory` 没有客户端证书支持，V1 未实现（E-T45-8） |
+
+## 29. P8 阶段收尾登记（Task 72，2026-11-25）
+
+P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip，验收行保持"实现中"。各驱动的具体请求形态登记见第 8 节起各 P8 任务行，本节只列收尾时核对出的欠账与它们的依赖。
+
+| 项 | 依赖 | 说明 |
+|---|---|---|
+| Task 71：Azure Key Vault 与 GCP Secret Manager 的令牌路径 | 一个可写的 Azure Key Vault 与客户端密钥，一个可写的 GCP 项目与 service-account JSON | `writers` 四个后端的请求形态由 `FakeDestination` 验证，Azure 的 Entra 令牌与 GCP 的 service-account 访问令牌需对真实端点各取一次，结果是可用的写入而不是 401 |
+| GCP service-account 令牌铸造 | 真实 service-account JSON | JWT 断言的 `aud`、`scope` 与签名算法需被 Google 令牌端点接受 |
+| Entra 客户端密钥令牌铸造 | 真实租户与客户端密钥 | 令牌请求的 `scope` 形态需被 Entra 接受 |
+| conduct guardrail 的实机抓包 | 一个 conduct 账号与抓包 | 契约测试仍为"实现中"（OD-8），请求与响应形态取自公开文档，未经真实端点验证 |
+| 厂商请求形态验收 | 各厂商的测试账号 | 所有 SaaS、云与 local guardrail 驱动（Task 45 至 60）与 REST、OTLP、FinOps 集成驱动（Task 21 至 31）的请求形态取自旧实现与厂商公开文档，未经真实厂商接收验证；没有公开文档的厂商记为 `not_implemented` 与 deferred，不在此列 |
+| Task 44：`apply` 与管理 API 的真实厂商往返 | 任一有价格的驱动账号（如 Bedrock） | `apply` 对有价格驱动的计费用例由类型化驱动验证，真实厂商返回的单元数与价格目录行的对账需 live |
+| G6 正式测量 | 符合 `adr_007` §2 的环境 | 本机测量按 `non_conforming` 只作冒烟（见 `adr_042`），正式环境测量登记为欠账 |
+| 覆盖率 | `cargo llvm-cov` 版本裁定 | 版本未裁定，本阶段未安装未运行，记 deferred（见 `adr_042` 与路线图 P8 节） |

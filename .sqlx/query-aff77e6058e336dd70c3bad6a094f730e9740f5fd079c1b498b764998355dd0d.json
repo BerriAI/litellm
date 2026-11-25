@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE guardrail_configs SET name = $2, driver = $3, group_name = $4, modes = $5, params = $6, credential_id = $7, default_on = $8, enforced = $9, priority = $10, weight = $11, run_in_parallel = $12, scan_raw_request = $13, stream_policy = $14, on_unreachable = $15, on_error = $16, timeout_ms = $17, num_retries = $18, status = $19, version = version + 1 WHERE id = $1 AND version = $20",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "Jsonb",
+        "Uuid",
+        "Bool",
+        "Bool",
+        "Int4",
+        "Int4",
+        "Bool",
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Int4",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "aff77e6058e336dd70c3bad6a094f730e9740f5fd079c1b498b764998355dd0d"
+}

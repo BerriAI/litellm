@@ -17,8 +17,10 @@ use litellm_domain::ids::{ApiKeyId, GuardrailId, ModelGroupId, OrgId, ProjectId,
 use litellm_domain::usage::GuardrailUnitName;
 use litellm_util::secret::SecretValue;
 
+use crate::config::{GuardrailConfigRow, MountScope};
 use crate::egress::Egress;
-use crate::integration::ConfigError;
+use crate::integration::{ConfigError, RepoError, Visibility};
+use crate::tenancy::AuditEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ModeSet(u8);
@@ -250,4 +252,58 @@ pub trait RoutePins: Send + Sync {
         group: ModelGroupId,
         ttl: Duration,
     ) -> BoxFuture<'a, Result<(), RoutePinError>>;
+}
+
+/// Where the management side of guardrail instances reads and writes (§8.22.6). Every write is one
+/// transaction that carries its audit record and bumps the configuration revision of the
+/// instance's scope, so the data plane sees it.
+pub trait GuardrailAdminRepo: Send + Sync {
+    fn by_id(&self, id: GuardrailId) -> BoxFuture<'_, Result<Option<GuardrailConfigRow>, RepoError>>;
+
+    /// Instances in id order after `after`, narrowed to what `visible` can reach; the caller
+    /// still authorizes each row.
+    fn page<'a>(
+        &'a self,
+        visible: &'a Visibility,
+        after: Option<GuardrailId>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<GuardrailConfigRow>, RepoError>>;
+
+    /// `Conflict` when the name is taken in the owner's namespace.
+    fn create_audited<'a>(
+        &'a self,
+        entry: &'a AuditEntry,
+        row: &'a GuardrailConfigRow,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    /// Replaces the row when the stored version is `row.version` and stores `row.version + 1`;
+    /// `Conflict` when the version moved or the name is taken.
+    fn update_audited<'a>(
+        &'a self,
+        entry: &'a AuditEntry,
+        action: &'static str,
+        row: &'a GuardrailConfigRow,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn delete_audited<'a>(
+        &'a self,
+        entry: &'a AuditEntry,
+        row: &'a GuardrailConfigRow,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn mounts(&self, id: GuardrailId) -> BoxFuture<'_, Result<Vec<MountScope>, RepoError>>;
+
+    fn replace_mounts_audited<'a>(
+        &'a self,
+        entry: &'a AuditEntry,
+        row: &'a GuardrailConfigRow,
+        scopes: &'a [MountScope],
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    /// The organization of the entity a mount names, read from the stored rows: `None` when the
+    /// entity does not exist, `Some(None)` for a gateway-wide model group or deployment.
+    fn mount_owner(
+        &self,
+        scope: MountScope,
+    ) -> BoxFuture<'_, Result<Option<Option<OrgId>>, RepoError>>;
 }
