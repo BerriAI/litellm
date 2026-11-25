@@ -6767,6 +6767,106 @@ async def test_nonstreaming_response_model_echoes_the_path_model_when_the_body_h
     assert getattr(response, "model", None) == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("return_raw_model_name", [False, True])
+async def test_nonstreaming_response_model_keeps_the_upstream_model_when_the_global_opt_out_is_on(
+    return_raw_model_name: bool,
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "public-alias",
+                "litellm_params": {"model": "openai/upstream-model", "api_key": "sk-test", "mock_response": "pong"},
+            }
+        ]
+    )
+    response: Final = await ProxyBaseLLMRequestProcessing(
+        data={"model": "public-alias", "messages": [{"role": "user", "content": "hi"}]}
+    ).base_process_llm_request(
+        request=Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+            }
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+        route_type="acompletion",
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        general_settings={"return_raw_model_name": return_raw_model_name},
+        proxy_config=RealProxyConfig(),
+        llm_router=router,
+        model="public-alias",
+    )
+
+    assert getattr(response, "model", None) == ("upstream-model" if return_raw_model_name else "public-alias")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("return_raw_model_name", [False, True])
+async def test_messages_stream_start_keeps_the_upstream_model_when_the_global_opt_out_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    return_raw_model_name: bool,
+) -> None:
+    import litellm.proxy.common_request_processing as crp
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    message_start: Final = {
+        "type": "message_start",
+        "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-upstream", "content": []},
+    }
+
+    async def _stream():
+        yield f"event: message_start\ndata: {json.dumps(message_start)}\n\n".encode()
+
+    async def fake_route_request(**kwargs):
+        async def _llm_call():
+            return _stream()
+
+        return _llm_call()
+
+    monkeypatch.setattr(crp, "route_request", fake_route_request)
+    response: Final = await ProxyBaseLLMRequestProcessing(
+        data={
+            "model": "public-alias",
+            "max_tokens": 10,
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+    ).base_process_llm_request(
+        request=Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/messages",
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+            }
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+        route_type="anthropic_messages",
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        general_settings={"return_raw_model_name": return_raw_model_name},
+        proxy_config=RealProxyConfig(),
+        llm_router=None,
+        model="public-alias",
+    )
+    body: Final = b"".join(
+        [chunk if isinstance(chunk, bytes) else chunk.encode() async for chunk in response.body_iterator]
+    ).decode()
+    data_line: Final = next(line for line in body.splitlines() if line.startswith("data: "))
+
+    assert json.loads(data_line.removeprefix("data: "))["message"]["model"] == (
+        "claude-upstream" if return_raw_model_name else "public-alias"
+    )
+
+
 class TestStreamingClientDisconnectLogging:
     @pytest.mark.asyncio
     async def test_record_streaming_client_disconnect_sets_error_information(self):

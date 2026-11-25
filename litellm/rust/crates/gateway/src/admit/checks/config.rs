@@ -217,6 +217,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         store_model_in_db: _,
         forward_client_headers_to_llm_api,
         cancel_on_disconnect,
+        return_raw_model_name,
         infer_model_from_keys,
         dangerously_permit_weak_or_unset_master_key,
         plugins,
@@ -269,6 +270,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             background_health_checks,
             forward_client_headers_to_llm_api,
             cancel_on_disconnect,
+            return_raw_model_name,
             infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
         ]
@@ -510,6 +512,10 @@ mod tests {
         "general_settings:\n  forward_client_headers_to_llm_api: true\n",
         "general_settings.forward_client_headers_to_llm_api"
     )]
+    #[case::the_raw_model_name_opt_out(
+        "general_settings:\n  return_raw_model_name: true\n",
+        "general_settings.return_raw_model_name"
+    )]
     #[case::a_flag_the_config_spells_as_text(
         "litellm_settings:\n  modify_params: \"true\"\n",
         "litellm_settings.modify_params"
@@ -563,7 +569,7 @@ mod tests {
 
     #[rstest]
     fn a_flag_written_off_is_not_named() {
-        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n";
+        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n  return_raw_model_name: false\n";
 
         assert_eq!(
             (

@@ -1609,6 +1609,68 @@ async def test_async_data_generator_emits_fallback_error_metadata_event(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("return_raw_model_name", [False, True])
+async def test_responses_stream_keeps_the_upstream_model_on_every_event_when_the_global_opt_out_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    return_raw_model_name: bool,
+) -> None:
+    _patch_logging_flags(monkeypatch)
+    monkeypatch.setitem(ps.general_settings, "expose_fallback_errors_to_caller", True)
+    monkeypatch.setitem(ps.general_settings, "return_raw_model_name", return_raw_model_name)
+    fallback_errors: Final = [
+        {"message": "litellm.RateLimitError: upstream limited request", "type": "RateLimitError", "code": "429"}
+    ]
+    response: Final = ResponsesAPIResponse(
+        id="resp_fallback", created_at=1, model="openai/internal-fallback", output=[]
+    )
+    upstream: Final = _FakeStream(
+        [
+            ResponseCreatedEvent.model_validate(
+                {"type": "response.created", "sequence_number": 0, "response": response}
+            ),
+            ResponseCompletedEvent.model_validate(
+                {"type": "response.completed", "sequence_number": 1, "response": response}
+            ),
+        ],
+        hidden_params={
+            "additional_headers": {
+                "x-litellm-attempted-fallbacks": 1,
+                "x-litellm-model-group": "fallback-model",
+                "x-litellm-fallback-errors": json.dumps(fallback_errors),
+            }
+        },
+    )
+
+    frames: Final = tuple(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in async_data_generator(
+                response=upstream,
+                user_api_key_dict=_user_auth(),
+                request_data={"model": "primary-model", "include_fallback_errors": True},
+                responses_stream_errors=True,
+            )
+        ]
+    )
+    payloads: Final = tuple(
+        json.loads(next(line.removeprefix("data: ") for line in frame.splitlines() if line.startswith("data: ")))
+        for frame in frames
+        if frame != "data: [DONE]\n\n"
+    )
+    nested_models: Final = tuple(payload["response"]["model"] for payload in payloads if "response" in payload)
+
+    assert tuple(payload.get("type") for payload in payloads) == (
+        "response.created",
+        "litellm.fallback_metadata",
+        "response.completed",
+    )
+    assert {payload.get("model") for payload in payloads} == {None if return_raw_model_name else "fallback-model"}
+    assert nested_models == (
+        ("openai/internal-fallback",) * 2 if return_raw_model_name else ("fallback-model",) * 2
+    )
+
+
+@pytest.mark.asyncio
 async def test_chat_stream_sends_fallback_metadata_in_place_of_a_stripped_usage_artifact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
