@@ -106,6 +106,7 @@ fn batch_ids() -> impl Iterator<Item = &'static str> {
         .chain(D3)
         .chain(D4)
         .chain(["snowflake", "bedrock_mantle"])
+        .chain(F)
 }
 
 fn chat_path(id: &str) -> String {
@@ -1395,6 +1396,7 @@ fn only_the_builtin_local_specs_may_reach_a_private_network() {
         .chain(D3)
         .chain(D4)
         .chain(["snowflake", "bedrock_mantle"])
+        .chain(F)
         .chain(["bytez"])
         .filter(|id| !LOCAL.contains(id))
     {
@@ -1629,6 +1631,16 @@ async fn xinference_forwards_what_its_pages_show_and_refuses_the_rest() {
         assert!(server.requests().is_empty(), "{refused}");
     }
 }
+
+const F: [&str; 7] = [
+    "aiml",
+    "clarifai",
+    "cometapi",
+    "edenai",
+    "nvidia_nim",
+    "sail",
+    "codestral",
+];
 
 const D3: [&str; 3] = ["openrouter", "vercel_ai_gateway", "cloudflare"];
 
@@ -3554,4 +3566,103 @@ fn jina_ai_serves_embeddings_and_rerank_only() {
     assert!(spec.endpoint.paths.chat.is_none() && spec.protocols.chat.is_none());
     assert!(spec.protocols.embeddings.is_some());
     assert!(spec.endpoint.paths.rerank.is_some());
+}
+
+#[tokio::test]
+async fn sail_refuses_what_its_reference_says_it_rejects_and_the_service_tier_it_cannot_price() {
+    for field in [
+        json!({"stop": ["x"]}),
+        json!({"seed": 1}),
+        json!({"frequency_penalty": 0.5}),
+        json!({"logprobs": true}),
+        json!({"service_tier": "flex"}),
+        json!({"metadata": {"completion_window": "flex"}}),
+    ] {
+        refused_before_sending("sail", field).await;
+    }
+    let (result, server) = send("sail", json!({"reasoning_effort": "low", "user": "u1"})).await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(
+        (&body["reasoning_effort"], &body["user"]),
+        (&json!("low"), &json!("u1"))
+    );
+}
+
+#[tokio::test]
+async fn codestral_sends_the_seed_under_the_name_the_mistral_family_reads() {
+    let (result, server) = send("codestral", json!({"seed": 9})).await;
+    result.unwrap();
+    let body = server.requests()[0].json();
+    assert_eq!(body["random_seed"], 9);
+    assert!(body.get("seed").is_none());
+}
+
+#[tokio::test]
+async fn clarifai_and_edenai_ask_for_streamed_usage_so_a_stream_settles_on_reported_tokens() {
+    for id in ["clarifai", "edenai"] {
+        let (_, server) = send_spec(spec_text(id), id, None, json!({"stream": true})).await;
+        assert_eq!(
+            server.requests()[0].json()["stream_options"]["include_usage"],
+            true,
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn aiml_cometapi_and_nvidia_nim_take_tools_and_refuse_a_field_outside_the_chat_set() {
+    let tools =
+        json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]);
+    for id in ["aiml", "cometapi", "nvidia_nim"] {
+        let (result, server) = send(id, json!({"tools": tools, "tool_choice": "auto"})).await;
+        result.unwrap();
+        assert_eq!(server.requests()[0].json()["tools"], tools, "{id}");
+        refused_before_sending(id, json!({"top_k": 5})).await;
+    }
+}
+
+#[tokio::test]
+async fn voyage_posts_embeddings_with_dimensions_renamed_and_refuses_other_fields() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({
+            "object": "list", "model": "m",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.5, 0.25]}],
+            "usage": {"total_tokens": 2}
+        }),
+    ));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new("voyage", &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text("voyage"));
+    let creds = adapter
+        .credentials_for(Some(SpecProtocol::Embeddings), &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let request: embeddings::Request = serde_json::from_value(
+        json!({"model": "client-name", "input": ["a"], "dimensions": 256, "encoding_format": "float"}),
+    )
+    .unwrap();
+    adapter
+        .embed(call(request, &view, &creds, &span))
+        .await
+        .unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/embeddings");
+    assert_eq!(sent.json()["output_dimension"], 256);
+    assert!(sent.json().get("dimensions").is_none());
+    let refused: embeddings::Request =
+        serde_json::from_value(json!({"model": "client-name", "input": ["a"], "user": "u"}))
+            .unwrap();
+    let error = adapter
+        .embed(call(refused, &view, &creds, &span))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, false)
+    );
+    assert_eq!(server.requests().len(), 1);
 }

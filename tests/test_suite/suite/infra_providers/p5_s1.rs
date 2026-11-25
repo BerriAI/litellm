@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use super::p5_services::{adapter, adapter_priced, frozen};
 use super::wire::{SECRET, Target, call, price};
 
-const SERVICES: [(&str, &[&str]); 18] = [
+const SERVICES: [(&str, &[&str]); 20] = [
     ("deepseek", &["search"]),
     ("groq", &["audio_speech", "audio_transcription"]),
     ("nscale", &["images_generate"]),
@@ -74,6 +74,8 @@ const SERVICES: [(&str, &[&str]); 18] = [
     ("parallel_ai", &["search"]),
     ("you_com", &["search"]),
     ("fastcrw", &["search"]),
+    ("voyage", &["rerank"]),
+    ("recraft", &["images_generate"]),
 ];
 
 fn spec_text(id: &str) -> &'static str {
@@ -705,5 +707,103 @@ async fn mistral_moderations_flag_a_result_when_any_category_is_set() {
     assert_eq!(
         sent.json(),
         json!({"model": "mistral-moderation-2603", "input": ["a", "b"]})
+    );
+}
+
+#[tokio::test]
+async fn voyage_rerank_sends_top_n_as_top_k_and_bills_the_total_tokens() {
+    let rig = Rig::new("voyage", "rerank-2").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({
+            "object": "list", "data": [{"index": 1, "relevance_score": 0.7, "document": "b"}],
+            "usage": {"total_tokens": 31}
+        }),
+    ));
+    let request: rerank::Request = serde_json::from_value(json!({
+        "model": "group", "query": "q", "documents": ["a", {"text": "b"}], "top_n": 1,
+        "return_documents": true
+    }))
+    .unwrap();
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let (response, usage) = rig
+        .adapter
+        .rerank(call(request, &view, &rig.creds, &span))
+        .await
+        .unwrap();
+    assert_eq!(response.results[0].index, 1);
+    assert_eq!(response.results[0].document, Some(json!({"text": "b"})));
+    assert_eq!(usage.input_uncached, 31);
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/rerank");
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": "rerank-2", "query": "q", "documents": ["a", "b"], "top_k": 1,
+            "return_documents": true
+        })
+    );
+}
+
+#[tokio::test]
+async fn voyage_rerank_refuses_what_its_wire_cannot_carry_before_sending() {
+    let rig = Rig::new("voyage", "rerank-2").await;
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    for extra in [
+        json!({"rank_fields": ["title"]}),
+        json!({"max_chunks_per_doc": 2}),
+        json!({"truncation": true}),
+        json!({"documents": [7]}),
+    ] {
+        let mut body = json!({"model": "group", "query": "q", "documents": ["a"]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let request: rerank::Request = serde_json::from_value(body).unwrap();
+        let error = rig
+            .adapter
+            .rerank(call(request, &view, &rig.creds, &span))
+            .await
+            .unwrap_err();
+        assert_eq!(unsent(&error), (UpstreamErrorClass::BadRequest, false));
+    }
+    assert!(rig.server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn recraft_image_generation_posts_under_the_v1_route_and_counts_the_images() {
+    let mut rig = Rig::new("recraft", "recraftv3").await;
+    rig.target = Target::new("recraft", &rig.server.base_url(), "recraftv3");
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"data": [{"url": "https://img.recraft.example/a.png"}, {"url": "https://img.recraft.example/b.png"}]}),
+    ));
+    let span = tracing::Span::none();
+    let view = rig.target.view();
+    let request: images::GenerateRequest =
+        serde_json::from_value(json!({"model": "group", "prompt": "a fox", "n": 2})).unwrap();
+    let Outcome::Complete(response, usage) = rig
+        .adapter
+        .generate(call(request, &view, &rig.creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("a response, not a stream");
+    };
+    assert_eq!(response.data.len(), 2);
+    let produced: Decimal = usage
+        .service
+        .iter()
+        .filter(|(unit, _)| matches!(unit, ServiceUnit::ImageCount { .. }))
+        .map(|(_, quantity)| quantity.value())
+        .sum();
+    assert_eq!(produced, Decimal::from(2));
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/images/generations");
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
     );
 }

@@ -7,6 +7,7 @@ mod json_search;
 mod mistral_batches;
 mod mistral_moderations;
 mod mistral_tts;
+mod voyage_rerank;
 mod xai_batches;
 mod xai_video;
 
@@ -21,6 +22,7 @@ static MISTRAL_MODERATIONS: mistral_moderations::MistralModerations =
     mistral_moderations::MistralModerations;
 static MISTRAL_TTS: mistral_tts::MistralTts = mistral_tts::MistralTts;
 static XAI_BATCHES: xai_batches::XaiBatches = xai_batches::XaiBatches;
+static VOYAGE_RERANK: voyage_rerank::VoyageRerank = voyage_rerank::VoyageRerank;
 static XAI_VIDEO: xai_video::XaiVideo = xai_video::XaiVideo;
 
 /// `search_depth` is fixed to the basic tier, the vendor prices the advanced one higher; the answer
@@ -123,6 +125,7 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "mistral_moderations" => &MISTRAL_MODERATIONS,
     "mistral_tts" => &MISTRAL_TTS,
     "xai_batches" => &XAI_BATCHES,
+    "voyage_rerank" => &VOYAGE_RERANK,
     "xai_video" => &XAI_VIDEO,
     "tavily_search" => &TAVILY_SEARCH,
     "exa_ai_search" => &EXA_AI_SEARCH,
