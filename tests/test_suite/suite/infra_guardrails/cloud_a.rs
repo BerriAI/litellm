@@ -100,6 +100,25 @@ pub(super) async fn run_metered(
     texts: &[&str],
     units: &UnitMeter,
 ) -> Result<Verdict, DriverFailure> {
+    run_as(
+        driver,
+        cfg,
+        egress,
+        (direction, mode),
+        texts,
+        (&RequestFacts::default(), units),
+    )
+    .await
+}
+
+pub(super) async fn run_as(
+    driver: &dyn GuardrailDriver,
+    cfg: &ResolvedGuardrail,
+    egress: &dyn Egress,
+    (direction, mode): (Direction, Mode),
+    texts: &[&str],
+    (request, units): (&RequestFacts, &UnitMeter),
+) -> Result<Verdict, DriverFailure> {
     let input = GuardrailInput {
         direction,
         texts: texts
@@ -125,7 +144,7 @@ pub(super) async fn run_metered(
         input: &input,
         egress,
         models: &NoModels,
-        request: &RequestFacts::default(),
+        request,
         now: jiff::Timestamp::now(),
         units,
     };

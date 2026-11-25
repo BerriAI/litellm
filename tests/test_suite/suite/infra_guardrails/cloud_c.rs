@@ -8,16 +8,16 @@
 
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
-use litellm_domain::guardrails::input::Direction;
+use litellm_domain::guardrails::input::{Direction, RequestFacts};
 use litellm_domain::guardrails::verdict::Verdict;
 use litellm_infra_guardrails_cloud::google_text::GoogleTextModerationDriver;
 use litellm_infra_guardrails_cloud::model_armor::ModelArmorDriver;
 use litellm_infra_guardrails_cloud::purview::MicrosoftPurviewDriver;
-use litellm_ports::guardrail::{GuardrailDriver, ResolvedGuardrail};
+use litellm_ports::guardrail::{GuardrailDriver, ResolvedGuardrail, UnitMeter};
 use litellm_test_suite::fake_guardrail_vendor::{Behavior, FakeGuardrailVendor, Received};
 use serde_json::{Value, json};
 
-use super::cloud_a::{guardrail, loopback, run};
+use super::cloud_a::{guardrail, loopback, run, run_as};
 
 const TOKEN: &str = "test-only-access-token";
 const CLIENT: &str = "11111111-2222-3333-4444-555555555555";
@@ -1143,4 +1143,118 @@ mod google_text_license {
         })
         .await;
     }
+}
+
+fn principal_config(vendor: &FakeGuardrailVendor) -> ResolvedGuardrail {
+    let mut config = purview_config(vendor, &json!({}));
+    config.as_object_mut().unwrap().remove("user_object_id");
+    config["user_from_principal"] = json!(true);
+    token(config)
+}
+
+async fn purview_as(
+    vendor: &FakeGuardrailVendor,
+    cfg: &ResolvedGuardrail,
+    email: Option<&str>,
+) -> Result<Verdict, DriverFailure> {
+    let request = RequestFacts {
+        email: email.map(str::to_owned),
+        ..RequestFacts::default()
+    };
+    run_as(
+        &MicrosoftPurviewDriver::new(),
+        cfg,
+        loopback(vendor).as_ref(),
+        (Direction::Request, Mode::PreCall),
+        &["hello"],
+        (&request, &UnitMeter::default()),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn purview_evaluates_as_the_authenticated_principal_when_the_instance_says_so() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let cfg = principal_config(&vendor);
+    scripted(
+        &vendor,
+        scopes(&[("uploadText", "evaluateInline")]),
+        &[actions(&[])],
+    );
+    assert!(matches!(
+        purview_as(&vendor, &cfg, Some("alice.b+x@corp.example")).await,
+        Ok(Verdict::Allow)
+    ));
+    let seen = vendor.requests();
+    let user = "v1.0/users/alice.b+x@corp.example/dataSecurityAndGovernance";
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[0].path,
+        at(&vendor, &format!("{user}/protectionScopes/compute"))
+    );
+    assert_eq!(seen[1].path, at(&vendor, &format!("{user}/processContent")));
+}
+
+#[tokio::test]
+async fn purview_per_principal_mode_fails_closed_without_a_usable_identity() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let cfg = principal_config(&vendor);
+    for email in [
+        None,
+        Some(""),
+        Some("no-at-sign"),
+        Some("a/../b@corp.example"),
+        Some("a@corp.example/../../x"),
+        Some("a@b@corp.example"),
+        Some("a b@corp.example"),
+        Some("a?x=1@corp.example"),
+        Some("@corp.example"),
+        Some("a@"),
+    ] {
+        assert_eq!(
+            purview_as(&vendor, &cfg, email).await,
+            Err(DriverFailure::Error),
+            "{email:?}"
+        );
+    }
+    assert!(vendor.requests().is_empty());
+}
+
+#[tokio::test]
+async fn purview_fixed_user_ignores_the_email_of_the_request() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let cfg = token(purview_config(&vendor, &json!({})));
+    scripted(
+        &vendor,
+        scopes(&[("uploadText", "evaluateInline")]),
+        &[actions(&[])],
+    );
+    purview_as(&vendor, &cfg, Some("mallory@corp.example"))
+        .await
+        .unwrap();
+    let seen = vendor.requests();
+    assert!(seen[0].path.contains(USER));
+    assert!(!seen[0].path.contains("mallory"));
+}
+
+#[tokio::test]
+async fn purview_needs_exactly_one_way_to_name_the_user() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let mut neither = purview_config(&vendor, &json!({}));
+    neither.as_object_mut().unwrap().remove("user_object_id");
+    let both = purview_config(&vendor, &json!({ "user_from_principal": true }));
+    for config in [neither, both] {
+        assert!(
+            MicrosoftPurviewDriver::new()
+                .validate(&token(config))
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        MicrosoftPurviewDriver::new()
+            .validate(&principal_config(&vendor))
+            .await
+            .is_ok()
+    );
 }
