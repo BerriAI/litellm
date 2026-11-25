@@ -9,6 +9,7 @@ Validates:
   WebSocket pair (no real network calls)
 """
 
+import base64
 import json
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -577,3 +578,88 @@ def test_vertex_native_audio_unmapped_voice_passes_through(patch_native_audio_co
 
     generation_config = json.loads(messages[0])["setup"]["generationConfig"]
     assert generation_config["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Kore"
+
+
+_SYNTHETIC_TRANSCRIBE_MODEL: Final = "gemini-synthetic-transcribe-live"
+_SYNTHETIC_LIVE_MODEL: Final = "gemini-synthetic-live"
+
+
+@pytest.fixture
+def vertex_only_transcribe_cost_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm, "model_cost", {f"vertex_ai/{_SYNTHETIC_TRANSCRIBE_MODEL}": {"mode": "audio_transcription"}}
+    )
+
+
+def _vertex_config() -> VertexAIRealtimeConfig:
+    return VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1")
+
+
+@pytest.mark.parametrize(
+    "cost_map_key",
+    [f"vertex_ai/{_SYNTHETIC_TRANSCRIBE_MODEL}", _SYNTHETIC_TRANSCRIBE_MODEL, f"gemini/{_SYNTHETIC_TRANSCRIBE_MODEL}"],
+)
+def test_vertex_text_only_live_model_default_setup_requests_text(
+    monkeypatch: pytest.MonkeyPatch, cost_map_key: str
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {cost_map_key: {"mode": "audio_transcription"}})
+
+    setup: Final = json.loads(_vertex_config().session_configuration_request(_SYNTHETIC_TRANSCRIBE_MODEL))["setup"]
+
+    assert setup["generationConfig"]["responseModalities"] == ["TEXT"]
+
+
+@pytest.mark.parametrize("entry", [{"mode": "realtime"}, {"mode": "realtime", "gemini_native_audio": True}])
+def test_vertex_audio_live_model_default_setup_keeps_audio_defaults(
+    monkeypatch: pytest.MonkeyPatch, entry: dict[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", {f"vertex_ai/{_SYNTHETIC_LIVE_MODEL}": entry})
+
+    assert json.loads(_vertex_config().session_configuration_request(_SYNTHETIC_LIVE_MODEL)) == {
+        "setup": {
+            "model": f"projects/my-proj/locations/us-central1/publishers/google/models/{_SYNTHETIC_LIVE_MODEL}",
+            "generationConfig": {"responseModalities": ["AUDIO"]},
+            "realtimeInputConfig": {"automaticActivityDetection": {"disabled": False, "silenceDurationMs": 800}},
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {},
+        }
+    }
+
+
+def test_vertex_text_only_live_model_session_created_reports_text(vertex_only_transcribe_cost_map: None) -> None:
+    cfg: Final = _vertex_config()
+
+    session: Final = cfg.transform_session_created_event(
+        _SYNTHETIC_TRANSCRIBE_MODEL,
+        "sess_transcribe",
+        session_configuration_request=cfg.session_configuration_request(_SYNTHETIC_TRANSCRIBE_MODEL),
+    )["session"]
+
+    assert session["modalities"] == ["text"]
+
+
+def test_vertex_only_text_only_live_model_session_update_defaults_to_text(
+    vertex_only_transcribe_cost_map: None,
+) -> None:
+    messages: Final = _vertex_config().transform_realtime_request(
+        json.dumps({"type": "session.update", "session": {"instructions": "Transcribe the audio."}}),
+        _SYNTHETIC_TRANSCRIBE_MODEL,
+        session_configuration_request=None,
+    )
+
+    assert json.loads(messages[0])["setup"]["generationConfig"]["responseModalities"] == ["TEXT"]
+
+
+def test_vertex_only_text_only_live_model_estimates_usage_for_streamed_audio(
+    vertex_only_transcribe_cost_map: None,
+) -> None:
+    cfg: Final = _vertex_config()
+    cfg.transform_realtime_request(
+        json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(b"\x00" * 96000).decode()}),
+        _SYNTHETIC_TRANSCRIBE_MODEL,
+    )
+
+    usage: Final = cfg.unbilled_usage_on_session_close(_SYNTHETIC_TRANSCRIBE_MODEL)
+
+    assert usage is not None
+    assert usage["input_token_details"]["audio_tokens"] > 0
