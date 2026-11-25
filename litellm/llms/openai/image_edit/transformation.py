@@ -1,5 +1,5 @@
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from io import BufferedReader
 from pathlib import Path
 from types import MappingProxyType
@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.images.utils import ImageEditRequestUtils
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.images.main import ImageEditOptionalRequestParams
@@ -78,6 +79,15 @@ def _build_upload_part(upload: object, default_name: str) -> tuple[object, ...]:
     return (_upload_file_name(upload, default_name), upload_content, image_content_type)
 
 
+def _is_uploaded_file(value: object) -> bool:
+    return value is not None and not isinstance(value, Mapping)
+
+
+def _has_uploaded_file(value: object) -> bool:
+    items: Final = as_object_list(value)
+    return any(map(_is_uploaded_file, items)) if items is not None else _is_uploaded_file(value)
+
+
 class OpenAIImageEditConfig(BaseImageEditConfig):
     """
     Base configuration for OpenAI image edit API.
@@ -126,6 +136,18 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
         """Add an image to the files list with appropriate content type"""
         files_list.append((field_name, _build_upload_part(image, default_name)))
 
+    def uses_json_body(
+        self,
+        image: FileTypes | Sequence[FileTypes | None] | None,
+        image_edit_optional_request_params: Mapping[str, object],
+    ) -> bool:
+        return super().uses_json_body(image, image_edit_optional_request_params) or (
+            "images" in image_edit_optional_request_params
+            and not _has_uploaded_file(image)
+            and not _has_uploaded_file(image_edit_optional_request_params.get("mask"))
+            and image_edit_optional_request_params.get("markup") is None
+        )
+
     def transform_image_edit_request(
         self,
         model: str,
@@ -150,6 +172,8 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
                 **({"prompt": prompt} if prompt is not None else {}),
             }
         )
+        if self.uses_json_body(image, request_dict):
+            return {key: value for key, value in request_dict.items() if key != "image"}, []
 
         #########################################################
         # Separate images, masks, and markup as `files` and send other parameters as `data`

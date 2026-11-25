@@ -7168,8 +7168,7 @@ class BaseLLMHTTPHandler:
         )
 
         try:
-            # Check if provider uses multipart/form-data or JSON
-            if image_edit_provider_config.use_multipart_form_data():
+            if not image_edit_provider_config.uses_json_body(image, image_edit_optional_request_params):
                 # Use form-data (OpenAI style)
                 response = sync_httpx_client.post(
                     url=api_base,
@@ -7270,8 +7269,7 @@ class BaseLLMHTTPHandler:
         )
 
         try:
-            # Check if provider uses multipart/form-data or JSON
-            if image_edit_provider_config.use_multipart_form_data():
+            if not image_edit_provider_config.uses_json_body(image, image_edit_optional_request_params):
                 # Use form-data (OpenAI style)
                 response = await async_httpx_client.post(
                     url=api_base,
