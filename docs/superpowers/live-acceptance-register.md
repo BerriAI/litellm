@@ -539,3 +539,27 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | Task 44：`apply` 与管理 API 的真实厂商往返 | 任一有价格的驱动账号（如 Bedrock） | `apply` 对有价格驱动的计费用例由类型化驱动验证，真实厂商返回的单元数与价格目录行的对账需 live |
 | G6 正式测量 | 符合 `adr_007` §2 的环境 | 本机测量按 `non_conforming` 只作冒烟（见 `adr_042`），正式环境测量登记为欠账 |
 | 覆盖率 | `cargo llvm-cov` 版本裁定 | 版本未裁定，本阶段未安装未运行，记 deferred（见 `adr_042` 与路线图 P8 节） |
+
+## 30. P8 Python 参考驱动登记（2026-11-25，B 轨）
+
+这批驱动的线格式取自本仓库 Python 实现（文件路径见各驱动模块头），没有厂商公开文档，用例只对本地假厂商运行，真实厂商往返全部是 live 欠账。安全规则优先于 Python：未知或缺失的判定一律 fail closed，凭证只用实例绑定凭证，客户端头与请求体不上送。
+
+| 驱动 | 参考文件 | live 欠账 |
+|---|---|---|
+| `onyx` | `guardrail_hooks/onyx/onyx.py` | 真实 Onyx 接受只含 `messages` 的 `payload`（Python 发整个 `proxy_server_request`），key 在 URL 路径，日志与错误不含路径 |
+| `airia` | `guardrail_hooks/airia/airia.py` | 网关接受空的 `images`、`tools`、`tool_calls` 与 null `model` |
+| `ovalix` | `guardrail_hooks/ovalix/ovalix.py` | 端点（`/tracking/custom_application/checkpoint` 对 `/beta/checkpoint`）与鉴权头（Bearer 对 `x-api-key`）以实例配置为准，需对真实 Tracker 各验一次 |
+| `noma_v2` | `guardrail_hooks/noma/noma_v2.py` | 服务接受只含 `inputs.texts` 的精简请求体 |
+| `zscaler_ai_guard` | `guardrail_hooks/zscaler_ai_guard/zscaler_ai_guard.py` | 默认主机的区域、`policyId` 必填（不实现 Python 的按头解析策略） |
+| `singulr` | `guardrail_hooks/singulr/singulr.py` | 响应方向不带原始 messages 时服务仍判定 |
+| `alice` | `guardrail_hooks/alice/alice.py` | 不带 `request_data`（应用定位）时服务的判定行为 |
+| `xecguard` | `guardrail_hooks/xecguard/xecguard.py` | `SAFE` 与 `UNSAFE` 之外的 `decision` 取值，grounding 与 logging_only 未实现 |
+| `vigil_guard` | `guardrail_hooks/vigil_guard/vigil_guard.py` | 字段大小写（`sanitizedText`、`outputText`、`decision`）与 429、5xx 的单次重试未实现 |
+| `prompt_security` | `guardrail_hooks/prompt_security/prompt_security.py` | `action` 的全部取值，只认 `allow`、`block`、`modify` |
+| `pillar` | `guardrail_hooks/pillar/pillar.py` | 服务是否需要 model 与 provider 名，`plr_async` 与 `plr_persist` 未发送 |
+| `lasso` | `guardrail_hooks/lasso/lasso.py` | finding 的 `action` 全集（只认 `BLOCK`、`AUTO_MASKING`、`WARN`），tool 块未发送 |
+| `hiddenlayer` | `guardrail_hooks/hiddenlayer/hiddenlayer.py` | 头 `hl-runtime-action` 的 `allow`、`alert`、`redact` 取值，SaaS 令牌换取（另一 origin）未实现，v1 未实现 |
+| `rubrik` | `integrations/rubrik.py` | 阻断由"应答与请求文本不同"推断，真实 webhook 的行为需 live；工具调用审核未实现 |
+| `straiker` | `guardrail_hooks/straiker/straiker.py` | v1 信封接受精简内容（无 identity、无 tools）；v3 key（`sk_agt_`）被拒 |
+| `aim`、`cato_networks` | `guardrail_hooks/aim/aim.py`、`cato_networks/cato_networks.py` | 仍为 `not_implemented`：守卫出口没有 WebSocket 能力 |
+| `llm_shield_proxy` | `guardrail_hooks/llm_shield_proxy/` | 仍为 `not_implemented`：可逆脱敏需要请求级状态与增量流还原，与 presidio 可逆脱敏同一能力 |

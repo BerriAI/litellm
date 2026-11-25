@@ -9,6 +9,7 @@ mod generic_api;
 mod local_a;
 mod llm_a;
 mod local_b;
+mod reference_vendors_a;
 mod saas_s1;
 mod saas_s2;
 mod saas_s3;

@@ -182,5 +182,65 @@ pub fn guardrail_registry() -> Result<StaticGuardrailRegistry, DuplicateDriverNa
         &["conduct"],
         Arc::new(litellm_infra_guardrails_saas::conduct::ConductDriver::new()),
     )?;
+    let registry = registry.register(
+        &["onyx"],
+        Arc::new(litellm_infra_guardrails_saas::onyx::OnyxDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["airia"],
+        Arc::new(litellm_infra_guardrails_saas::airia::AiriaDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["ovalix"],
+        Arc::new(litellm_infra_guardrails_saas::ovalix::OvalixDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["noma_v2"],
+        Arc::new(litellm_infra_guardrails_saas::noma_v2::NomaV2Driver::new()),
+    )?;
+    let registry = registry.register(
+        &["zscaler_ai_guard"],
+        Arc::new(litellm_infra_guardrails_saas::zscaler_ai_guard::ZscalerAiGuardDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["singulr"],
+        Arc::new(litellm_infra_guardrails_saas::singulr::SingulrDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["alice"],
+        Arc::new(litellm_infra_guardrails_saas::alice::AliceDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["xecguard"],
+        Arc::new(litellm_infra_guardrails_saas::xecguard::XecGuardDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["vigil_guard"],
+        Arc::new(litellm_infra_guardrails_saas::vigil_guard::VigilGuardDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["prompt_security"],
+        Arc::new(litellm_infra_guardrails_saas::prompt_security::PromptSecurityDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["pillar"],
+        Arc::new(litellm_infra_guardrails_saas::pillar::PillarDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["lasso"],
+        Arc::new(litellm_infra_guardrails_saas::lasso::LassoDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["hiddenlayer"],
+        Arc::new(litellm_infra_guardrails_saas::hiddenlayer::HiddenLayerDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["rubrik"],
+        Arc::new(litellm_infra_guardrails_saas::rubrik::RubrikDriver::new()),
+    )?;
+    let registry = registry.register(
+        &["straiker"],
+        Arc::new(litellm_infra_guardrails_saas::straiker::StraikerDriver::new()),
+    )?;
     Ok(registry)
 }
