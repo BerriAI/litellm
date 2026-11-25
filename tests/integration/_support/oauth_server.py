@@ -28,6 +28,7 @@ class AuthorizationServer:
     revoked: set[str] = field(default_factory=set)
     lock: threading.Lock = field(default_factory=threading.Lock)
     mint: Callable[[str], str] | None = None
+    expires_in: int = 3600
 
     @property
     def issuer(self) -> str:
@@ -56,7 +57,7 @@ class AuthorizationServer:
         return {
             "access_token": access,
             "token_type": "Bearer",
-            "expires_in": 3600,
+            "expires_in": self.expires_in,
             "refresh_token": refresh,
             "scope": scope,
         }
@@ -82,7 +83,10 @@ def _client_credentials(request: Request, form: dict[str, str]) -> tuple[str, st
 
 @contextmanager
 def oauth_server(
-    *, scopes: tuple[str, ...] = ("tools.read", "tools.call"), mint: Callable[[str], str] | None = None
+    *,
+    scopes: tuple[str, ...] = ("tools.read", "tools.call"),
+    mint: Callable[[str], str] | None = None,
+    expires_in: int = 3600,
 ) -> Iterator[AuthorizationServer]:
     """``mint(grant)``, when given, chooses each issued access token instead of a random one."""
     holder: list[AuthorizationServer] = []
@@ -198,5 +202,5 @@ def oauth_server(
         return _json(404, {"error": "not_found", "path": path, "method": request.method})
 
     with wire_server(respond) as wire:
-        holder.append(AuthorizationServer(wire, mint=mint))
+        holder.append(AuthorizationServer(wire, mint=mint, expires_in=expires_in))
         yield holder[0]
