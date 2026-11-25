@@ -9,6 +9,7 @@ The HuggingFace download boundary (Tokenizer.from_pretrained) is mocked so these
 stay hermetic unit tests; the proxy's extraction-and-selection path runs for real.
 """
 
+import traceback
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -104,6 +105,93 @@ async def test_model_without_custom_tokenizer_uses_default(monkeypatch):
     assert response.model_used == "gpt-4"
     assert response.total_tokens > 0
 
+
+def _self_hosted_chat_router(custom_tokenizer: object) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "my-chat-model",
+                "litellm_params": {"model": "openai/self-hosted-chat", "api_base": "http://localhost:8080/v1"},
+                "model_info": {"custom_tokenizer": custom_tokenizer},
+            }
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("custom_tokenizer", "loaded_with"),
+    [
+        pytest.param("lit-tests/repo-id-string", ("lit-tests/repo-id-string", "main", None), id="repo id string"),
+        pytest.param(
+            {"identifier": "lit-tests/identifier-only"}, ("lit-tests/identifier-only", "main", None), id="identifier"
+        ),
+        pytest.param(
+            {"identifier": "lit-tests/no-auth-token", "revision": "v2"},
+            ("lit-tests/no-auth-token", "v2", None),
+            id="identifier and revision",
+        ),
+        pytest.param(
+            {"identifier": "lit-tests/private", "auth_token": "hf_test_token"},
+            ("lit-tests/private", "main", "hf_test_token"),
+            id="identifier and auth_token",
+        ),
+        pytest.param(
+            {"identifier": "lit-tests/extra-key", "revision": "v3", "auth_token": None, "notes": "kept from main"},
+            ("lit-tests/extra-key", "v3", None),
+            id="mapping with an extra key",
+        ),
+    ],
+)
+async def test_custom_tokenizer_written_in_any_documented_shape_counts_with_that_tokenizer(
+    monkeypatch: pytest.MonkeyPatch, custom_tokenizer: object, loaded_with: tuple[str, str, str | None]
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _self_hosted_chat_router(custom_tokenizer))
+    identifier, revision, token = loaded_with
+
+    with patch.object(litellm.utils, "tokenizer_dispatch") as mock_tokenizer_cls:
+        mock_tokenizer_cls.from_pretrained.return_value = _fake_hf_tokenizer(7)
+
+        response: Final = await count_request_tokens(
+            request=TokenCountRequest(model="my-chat-model", messages=[{"role": "user", "content": "Bonjour"}])
+        )
+
+    mock_tokenizer_cls.from_pretrained.assert_called_once_with(identifier, revision=revision, token=token)
+    assert response.tokenizer_type == "huggingface_tokenizer"
+    assert response.total_tokens >= 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "custom_tokenizer",
+    [
+        pytest.param(42, id="number"),
+        pytest.param("", id="empty string"),
+        pytest.param(["lit-tests/listed"], id="list"),
+        pytest.param({"revision": "main", "auth_token": "hf_secret_token"}, id="mapping without identifier"),
+        pytest.param({"identifier": "", "auth_token": "hf_secret_token"}, id="empty identifier"),
+        pytest.param({"identifier": "lit-tests/bad-token", "auth_token": 123}, id="non-string auth_token"),
+    ],
+)
+async def test_invalid_custom_tokenizer_answers_an_error_naming_the_setting_without_leaking_the_token(
+    monkeypatch: pytest.MonkeyPatch, custom_tokenizer: object
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _self_hosted_chat_router(custom_tokenizer))
+
+    with (
+        patch.object(litellm.utils, "tokenizer_dispatch") as mock_tokenizer_cls,
+        pytest.raises(ProxyException) as raised,
+    ):
+        await count_request_tokens(
+            request=TokenCountRequest(model="my-chat-model", messages=[{"role": "user", "content": "Bonjour"}])
+        )
+
+    logged: Final = "".join(traceback.format_exception(raised.value))
+    mock_tokenizer_cls.from_pretrained.assert_not_called()
+    assert raised.value.code == "500"
+    assert "model_info.custom_tokenizer" in raised.value.message
+    assert "my-chat-model" in raised.value.message
+    assert "hf_secret_token" not in logged
 
 
 def _vertex_glm_router_with_its_own_tokenizer() -> Router:

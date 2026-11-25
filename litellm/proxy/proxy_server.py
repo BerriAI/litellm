@@ -197,7 +197,9 @@ from litellm.proxy.common_utils.token_count_settings import (
     TOKENIZER_LOAD_WAIT_SECONDS,
     ProviderCountFailure,
     TokenCountSettings,
+    configured_custom_tokenizer,
     cost_map_entry,
+    custom_tokenizer_not_loaded,
     resolve_token_count_settings,
 )
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
@@ -15805,9 +15807,7 @@ class _TokenizerLoadSlot:
 
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
-def _tokenizer_load_slot(
-    model: str, custom_tokenizer: _CustomTokenizerKey | None, loop: asyncio.AbstractEventLoop
-) -> _TokenizerLoadSlot:
+def _tokenizer_load_slot(tokenizer: str | _CustomTokenizerKey, loop: asyncio.AbstractEventLoop) -> _TokenizerLoadSlot:
     return _TokenizerLoadSlot()
 
 
@@ -15822,8 +15822,7 @@ def _model_tokenizer_load_slot(
     model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, loop: asyncio.AbstractEventLoop
 ) -> _TokenizerLoadSlot:
     return _tokenizer_load_slot(
-        model,
-        None
+        model
         if custom_tokenizer is None
         else _CustomTokenizerKey(
             identifier=custom_tokenizer["identifier"],
@@ -15854,20 +15853,49 @@ async def _tokenizer_within_load_wait(
     return outcome.tokenizer
 
 
-async def _tokenizer_or_provider_error(
-    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, provider_failure: ProviderCountFailure
-) -> SelectTokenizerResponse:
+async def _model_tokenizer_within_load_wait(
+    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None
+) -> SelectTokenizerResponse | BaseException:
     tokenizer: Final = await _tokenizer_within_load_wait(
         model,
         custom_tokenizer,
         _tokenizer_loads_for_this_loop(_TOKENIZER_LOADS),
         partial(_model_tokenizer_load_slot, model, custom_tokenizer),
     )
+    if isinstance(tokenizer, BaseException) and not _answers_provider_error(tokenizer):
+        raise tokenizer.with_traceback(None)
+    return tokenizer
+
+
+async def _tokenizer_or_provider_error(
+    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, provider_failure: ProviderCountFailure
+) -> SelectTokenizerResponse:
+    tokenizer: Final = await _model_tokenizer_within_load_wait(model, custom_tokenizer)
     if not isinstance(tokenizer, BaseException):
         return tokenizer
-    if not _answers_provider_error(tokenizer):
-        raise tokenizer.with_traceback(None)
     raise _provider_error_after_failed_estimate(provider_failure, tokenizer) from tokenizer
+
+
+async def _loaded_custom_tokenizer(model: str, custom_tokenizer: CustomHuggingfaceTokenizer) -> SelectTokenizerResponse:
+    tokenizer: Final = await _model_tokenizer_within_load_wait(model, custom_tokenizer)
+    if not isinstance(tokenizer, BaseException):
+        return tokenizer
+    verbose_proxy_logger.warning(
+        "Custom tokenizer %s is not loaded: %s", custom_tokenizer["identifier"], type(tokenizer).__name__
+    )
+    raise custom_tokenizer_not_loaded(
+        custom_tokenizer["identifier"], still_loading=isinstance(tokenizer, (TimeoutError, _TokenizerLoadsBusy))
+    ) from tokenizer
+
+
+async def _estimate_tokenizer(
+    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, provider_failure: ProviderCountFailure | None
+) -> SelectTokenizerResponse:
+    if provider_failure is not None:
+        return await _tokenizer_or_provider_error(model, custom_tokenizer, provider_failure)
+    if custom_tokenizer is not None:
+        return await _loaded_custom_tokenizer(model, custom_tokenizer)
+    return await asyncify(litellm.utils.select_tokenizer)(model=model)
 
 
 async def _tokenizer_model(model: str, base_model: str | None) -> str:
@@ -15896,11 +15924,7 @@ async def _local_token_estimate(
     custom_tokenizer: CustomHuggingfaceTokenizer | None,
     provider_failure: ProviderCountFailure | None,
 ) -> _LocalTokenEstimate:
-    tokenizer: Final = (
-        await asyncify(litellm.utils.select_tokenizer)(model=model, custom_tokenizer=custom_tokenizer)
-        if provider_failure is None
-        else await _tokenizer_or_provider_error(model, custom_tokenizer, provider_failure)
-    )
+    tokenizer: Final = await _estimate_tokenizer(model, custom_tokenizer, provider_failure)
     count: Final = offload_token_count(litellm.token_counter)(
         model=template_model,
         text=prompt,
@@ -16802,13 +16826,11 @@ async def _count_request_tokens(
         else post_edit_system
     )
 
-    # Default LiteLLM token counting
-    custom_tokenizer: CustomHuggingfaceTokenizer | None = None
-    if model_info is not None:
-        custom_tokenizer = cast(
-            CustomHuggingfaceTokenizer | None,
-            _with_get(model_info).get("custom_tokenizer", None),
-        )
+    custom_tokenizer: Final = configured_custom_tokenizer(
+        None if model_info is None else _with_get(model_info).get("custom_tokenizer"), request.model
+    )
+    if isinstance(custom_tokenizer, ProxyException):
+        raise custom_tokenizer
     system_message: Final = _system_message(local_system)
     prompt_turn: Final = prompt_as_turn or (prompt_only and not (system_message is None and not tools))
     typed_messages: Final = cast(  # cast-ok: request messages are raw chat-shaped dicts that token_counter normalizes
