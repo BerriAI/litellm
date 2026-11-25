@@ -472,7 +472,7 @@ impl Stack {
         )
     }
 
-    pub(in crate::app) async fn principal(&self) -> Arc<Principal> {
+    pub(crate) async fn principal(&self) -> Arc<Principal> {
         self.running.auth(&self.key.secret).await.unwrap()
     }
 

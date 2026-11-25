@@ -189,7 +189,7 @@ fn candidate(row: &GuardrailConfigRow, source: MountSource) -> MountCandidate {
     }
 }
 
-fn scope_key(scope: &MountScope) -> String {
+pub(crate) fn scope_key(scope: &MountScope) -> String {
     match scope {
         MountScope::Org(id) => format!("guardrail_mount:org:{id}"),
         MountScope::Team(id) => format!("guardrail_mount:team:{id}"),
@@ -465,7 +465,42 @@ impl GuardrailResolver {
     }
 }
 
+/// One instance an organization can run by name, with the classes of the caller it may be given.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedGuardrail {
+    pub row: GuardrailConfigRow,
+    pub disclosure: Disclosure,
+}
+
 impl GuardrailResolver {
+    /// The instance `name` as `org` sees it: its own first, then a gateway-wide one it consented
+    /// to. An instance that is not visible, not consented to or skipped by the license is `None`,
+    /// the same answer as a name that does not exist.
+    pub fn resolve_named(
+        &self,
+        org: OrgId,
+        name: &str,
+    ) -> Result<Option<NamedGuardrail>, GuardrailBindError> {
+        let snapshot = self.snapshot.load();
+        let library = Library::new(&snapshot, org, self.drivers.as_ref());
+        let row = match library.named(name) {
+            Ok(Some(row)) => row,
+            Ok(None) | Err(GuardrailBindError::EnforcedConsentRequired) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let kept = match library.rule(row)?.license_feature {
+            Some(feature) => self.decide(feature, &format!("guardrail:{}", row.id))?,
+            None => true,
+        };
+        if !kept {
+            return Ok(None);
+        }
+        Ok(Some(NamedGuardrail {
+            row: row.clone(),
+            disclosure: library.disclosure(row)?,
+        }))
+    }
+
     fn require_scoped_license(
         &self,
         licensed_scopes: &BTreeSet<String>,

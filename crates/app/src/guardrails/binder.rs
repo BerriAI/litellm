@@ -225,7 +225,8 @@ pub trait RequestModelsFactory: Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoModelCalls;
 
-struct RefusingModels;
+/// A model caller that refuses every call, for the uses that have no request to bill to.
+pub struct RefusingModels;
 
 impl ModelCaller for RefusingModels {
     fn call<'a>(
@@ -336,7 +337,7 @@ impl SnapshotGuardrailBinder {
 
 const REQUEST_PATH_MODES: [Mode; 3] = [Mode::PreCall, Mode::DuringCall, Mode::PostCall];
 
-fn params_of(row: &GuardrailConfigRow, overrides: Option<&Map<String, Value>>) -> Value {
+pub(super) fn params_of(row: &GuardrailConfigRow, overrides: Option<&Map<String, Value>>) -> Value {
     let mut params = match &row.params {
         Value::Object(params) => params.clone(),
         _ => Map::new(),
@@ -382,7 +383,7 @@ fn endpoint_of(
     }
 }
 
-fn facts_of(
+pub(super) fn facts_of(
     principal: &Principal,
     (caller, tags): (CallerFacts<'_>, &[String]),
     open: Disclosure,
@@ -429,7 +430,7 @@ fn sticky_of(params: &Value) -> bool {
         .unwrap_or(true)
 }
 
-fn instance_of(
+pub(super) fn instance_of(
     row: &GuardrailConfigRow,
     params: Value,
     (models, request): (RequestModels, RequestFacts),

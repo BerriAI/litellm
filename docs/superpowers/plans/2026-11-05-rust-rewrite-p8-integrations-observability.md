@@ -1122,6 +1122,15 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite api_http::apply_guardrail api_http::guardrails`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(api): apply_guardrail endpoint and guardrail management resources`。
 
+**实现期裁定（Task 44，协调方 2026-11-25，按推荐，设计 §8.20.7、§8.22.6 已回写）**
+
+- **E-T44-1（授权资源）**：按 `Integrations` 先例新增 `AdminResource::Guardrails`，取最窄解读：平台管理员和组织管理员可写（组织管理员只在本组织，不可读写全局行），只读角色按既有惯例（`platform_viewer` 读全部），团队及以下角色、`billing_admin` 无权。授权目标取自存储行的 `owner_org`，不取自请求。`guardrail-drivers` 清单对所有已登录调用者开放（设计"已登录"）。
+- **E-T44-2（apply 端点）**：`apply` 用推理认证（`authenticate_inference`，它要求 key 带 `inference`），再要求 key scope `guardrails:apply`，所以只带 `guardrails:apply` 而不带 `inference` 的 key 通不过认证，这是 fail closed 的取值。实例按主体组织可见性解析（`GuardrailResolver::resolve_named`，不可见、未获同意、被 license 跳过的实例与不存在的名字同为 404）。请求体 `deny_unknown_fields`，不能带凭证或 endpoint，`language`、`entities` 是实例设置，非空时 422（旧协议的请求级覆盖不保留）。`input_type = request` 而实例只有 `post_call`、`post_mcp_call` 时升级为响应检查，实例没有对应方向的模式时 422。MCP 模式以 MCP 输入或输出执行（`server = guardrail_apply`，`tool` 为实例名）。限流经 `AdmissionShape::OWNED_READ`（无价格驱动，只计 rpm），有价格驱动经新增的 `AdmissionShape::GUARDRAIL_APPLY` 作为单个 Primary 操作预占与结算（`ResourceRef::Guardrail`，沿用 `GuardrailAttached` 的上界与结算规则，`in_spend` 决定 Billable 或 MeteredOnly）。不经 Router。Block 返回 Task 42 的错误，`Route` 结果按 fail closed 处理。
+- **E-T44-3（管理面）**：实例 CRUD 以 `If-Match` 乐观并发，PATCH 即更新（不提供 PUT，语义重合）。平台管理员创建的实例直接 `active`，组织管理员创建的进入 `pending_review`，数据面只解析 `active`；非平台写者改动 `driver`、`params` 或 `credential_id` 时实例回到 `pending_review`，其余字段不重审。批准与驳回只由平台管理员执行（`guardrails:review` key scope 不存在，需要新增 `KeyScope`，未做）。写入前校验：驱动已注册、模式属于驱动支持集合、失败策略、扫描范围、流式策略、驱动自己的 `validate`、凭证经 `IntegrationSecrets::authorize` 绑定到实例范围与 endpoint，`allow_insecure_http` 只允许平台管理员写全局实例（E-T45-1 的写路径部分），驱动自带的 license 特性经 `check_write`。每次写入同事务写审计并 `bump` 实例所属范围的配置修订（挂载同时 `bump` 被挂载实体所属组织）。
+- **E-T44-4（挂载）**：`GET/PUT /guardrails/{id}/mounts` 整体替换挂载集合，组织的实例只能挂在本组织的实体上（实体所属组织读自存储行），全局实例可挂任意存在的实体。团队、项目、key 三类挂载属 `scoped_guardrails`，按 `check_write` 的四类写入矩阵：无 license 时创建与扩大被拒，收窄与删除放行。
+- **E-T44-5（test 端点）**：`POST /guardrails/test` 对实例草稿执行一次，需与实例写入同样的授权与校验，不经准入、不计费、不落库、模型调用一律拒绝（`RefusingModels`），返回 verdict、原因、改写后的文本、检测摘要与耗时。
+- **E-T44-6（未做，登记为欠账）**：`content-filter-lists` 全部路由（CRUD、`/validate`、内置类别只读查询）与 `guardrail-usage`（overview、`/{id}`、logs，来自 `guardrail_rollups` 与 `guardrail_results`）未建，`guardrail_results` 的写入方（E-T43-5 余项）尚不存在，用量接口没有数据来源；`guardrails/test` 的 CEL 编译期 cost 估算未接入（cel 驱动在 `infra-guardrails-local`，app 层无依赖）；创建的 `Idempotency-Key` 未做（名字唯一约束使重试得到 409）；`price_override`、`in_spend`、`logging_only` 三列无运行时读取方，管理接口不接受（`in_spend` 经 `params.in_spend`）；`guardrail-drivers` 不含配置 schema 与 `decision_model_providers` 的实际内容（decision_model 已 deferred，列表恒空）；`policies*` 归 P9。
+
 ### Task 45: webhook guardrail 与协议族（generic_guardrail_api、deepkeep、qostodian_nexus、reco、wingback，§8.20.9）
 
 **Files:**
@@ -1644,7 +1653,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 5: 提交** `feat(server): wire p8 jobs, delivery loops, guardrail binder and invitation delivery`。
 
 - **E-T70-1（实现裁定，协调方 2026-11-24，按推荐）**：装配分两段，`p8_wiring::core` 在 identity 之前（凭证打开器、`EgressFactory`、`PgAlerts`、邀请邮件发送器），`p8_wiring::build` 在 identity 之后；`PipelineServices.guardrails` 用 `SnapshotGuardrailBinder`（计划原文的 `DbGuardrailBinder` 不存在，快照就是真源）。护栏凭证绑定补在 `GuardrailRunner`（`InstanceSecrets`），设计 §8.20.5 已回写。`SettlementObserver`（ports）接 `AdmissionService::settle`，连续 `Persistence` 失败交 `SettlementFailureCounter`，就绪探针失败按 `pool_failure_class` 分类喂 `AlertSidecar`。`ChannelSender` 同时是 `ChannelTester`。`alert_pipeline_watchdog` 作为选主任务（30 s）。检测器周期与阈值启动时读 `alert_detector_settings` 的平台行，改动在下次启动生效。
-- **E-T70-2（deferred，写依赖）**：`ExportRunner` 固定 503（依赖跨实例触发）；`notify_recovery = true` 被拒（依赖 `HealthView` 恢复通知）；`SpendCaptureCheck` 空 provider（依赖账单凭证配置段）；`guardrail_logging` 内置消费者不存在；护栏路由（`/v1/guardrails/{name}/apply`、`/admin/v1/guardrails`）依赖 Task 44，Task 44 完成后补挂载。流式缓冲上限 1 MiB 为自选默认值。
+- **E-T70-2（deferred，写依赖）**：`ExportRunner` 固定 503（依赖跨实例触发）；`notify_recovery = true` 被拒（依赖 `HealthView` 恢复通知）；`SpendCaptureCheck` 空 provider（依赖账单凭证配置段）；`guardrail_logging` 内置消费者不存在；护栏路由已由 Task 44 挂载（`/v1/guardrails/{name}/apply` 在推理面，`/admin/v1/guardrails*` 在管理面）。流式缓冲上限 1 MiB 为自选默认值。
 
 ### Task 71: virtual key 明文的外部 secret manager 存储（§16.1 #7、A.3.3 key_management_event_hooks，OD-12）
 

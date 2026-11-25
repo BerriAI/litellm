@@ -39,8 +39,10 @@ use crate::support::{LogBuf, bounded};
 
 mod admission_http;
 mod alerting;
+mod apply_guardrail;
 mod error;
 mod guardrail_errors;
+mod guardrails;
 mod inference;
 mod integrations;
 mod ops;

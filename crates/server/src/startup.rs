@@ -685,6 +685,8 @@ struct Inference {
     edge: Edge,
     drain: Arc<DrainState>,
     surface: Surface,
+    /// `POST /v1/guardrails/{name}/apply`.
+    apply: axum::Router,
 }
 
 /// What shutdown needs of the inference side.
@@ -1103,6 +1105,21 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         },
         cfg.jobs.jobs_config(),
     ));
+    let apply = litellm_api_http::apply_guardrail::router(
+        litellm_api_http::apply_guardrail::ApplyGuardrailApi {
+            auth: Arc::clone(&api),
+            apply: p8.applier(
+                Arc::clone(&admission),
+                Arc::clone(&ids),
+                cfg.inference
+                    .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION)
+                    .settle_retries,
+            ),
+            trusted_proxies: cfg.server.trusted_proxies(),
+            identity_header_names: auth_headers.identity(),
+            webhook_header_names: auth_headers.webhook(),
+        },
+    );
     let services = Arc::new(PipelineServices {
         auth: api,
         admission,
@@ -1187,6 +1204,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         edge,
         drain,
         surface,
+        apply,
     })
 }
 
@@ -2044,10 +2062,11 @@ async fn http_listen(
             services,
             edge,
             surface,
+            apply,
             ..
         }) => {
             inbound_config.body_limit_exemption = surface.exemption();
-            surface.attach(inference_http::router(services, edge))
+            apply.merge(surface.attach(inference_http::router(services, edge)))
         }
         None => Router::new(),
     };

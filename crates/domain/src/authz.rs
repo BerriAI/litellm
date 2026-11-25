@@ -140,6 +140,8 @@ pub enum AdminResource {
     Integrations,
     /// Alert channels, routes and silences (§8.22.6).
     Alerts,
+    /// Guardrail instances, their mounts and content-filter lists (§8.22.6).
+    Guardrails,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -476,7 +478,8 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::McpServers
         | AdminResource::Plugins
         | AdminResource::Integrations
-        | AdminResource::Alerts => true,
+        | AdminResource::Alerts
+        | AdminResource::Guardrails => true,
         AdminResource::EmailDomains
         | AdminResource::AuthPolicy
         | AdminResource::Sessions

@@ -171,6 +171,16 @@ impl AdmissionShape {
         billable: true,
         checks_model_access: false,
     };
+    /// The apply of a guardrail that costs money (§8.20.7): one request and one operation settled
+    /// on the units the vendor billed, no tokens and no permit, judged by the guardrail and not by
+    /// a model.
+    pub const GUARDRAIL_APPLY: AdmissionShape = AdmissionShape {
+        counts_rpm: true,
+        counts_tpm: false,
+        counts_concurrency: false,
+        billable: true,
+        checks_model_access: false,
+    };
     /// The read, delete and cancel of a stored resource (§8.15, §4.2 Resource shape): rpm only, no
     /// operation, no model permission check.
     pub const OWNED_READ: AdmissionShape = AdmissionShape {

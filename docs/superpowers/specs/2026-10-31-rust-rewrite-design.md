@@ -4174,6 +4174,20 @@ pub struct GuardrailBlocked {
 - 授权：key 需 scope `guardrails:apply`，实例对 principal 可见；经 §8.2 限流（计入 rpm），有价格的驱动经 §8.7 计费；不经过 Router。旧系统 `input_type` 在实例为 post_call 模式时自动升级为 response（`guardrail_endpoints.py:2353-2359`），保留。
 - 测试端点 `/guardrails/test_custom_code` → `POST /admin/v1/guardrails/test`（对任意实例草稿执行，不计费，需 `guardrails:write`）。
 
+**P8 Task 44 回写 [执行期裁定]**：
+
+| 项 | 取值 |
+|---|---|
+| 授权资源 | 新增 `AdminResource::Guardrails`（按 `Integrations` 先例）：平台管理员与组织管理员可写，组织管理员只限本组织的行，`platform_viewer` 只读，团队及以下角色与 `billing_admin` 无权；授权目标取自存储行的 `owner_org`。文中的 `guardrails:read/write` 即这个资源的 Read/Write。`guardrail-drivers` 对所有已登录调用者开放。 |
+| `apply` 认证 | 走推理认证（key 需 `inference`），再要求 scope `guardrails:apply`。只带 `guardrails:apply` 的 key 通不过认证。 |
+| `apply` 可见性与请求体 | 名字在主体组织可见的实例中解析（自己的优先，其次已获同意的全局实例）；不可见、未同意、被 license 跳过都与不存在同为 404。请求体拒绝未知字段，不能带凭证或 endpoint；`language`、`entities` 是实例设置，非空即 422。 |
+| `apply` 模式 | `input_type = request` 时取 `pre_call`、`pre_mcp_call`、`during_call`、`during_mcp_call` 中实例声明的第一个；没有则在实例有 `post_call` 或 `post_mcp_call` 时升级为响应检查；都没有 422。MCP 模式用 `McpCall { server = guardrail_apply, tool = 实例名 }`。 |
+| `apply` 计费与限流 | 无价格驱动只计 rpm（`OWNED_READ`）；有价格驱动是一个 Primary 操作（`GUARDRAIL_APPLY`：rpm 与一个操作，无 token 与许可），上界与结算规则同附属操作。不经 Router。 |
+| 管理面审批 | 平台管理员创建的实例 `active`，组织管理员创建的 `pending_review`。非平台写者改 `driver`、`params`、`credential_id` 时回到 `pending_review`。批准与驳回只由平台管理员执行（`guardrails:review` scope 不存在，未建）。 |
+| 管理面写入 | 驱动 `validate`、模式、失败策略、凭证与 endpoint 绑定、`allow_insecure_http` 仅平台管理员写全局实例、驱动 license 特性经 `check_write`；同事务写审计并 `bump` 配置修订。 |
+| 挂载 | `PUT /guardrails/{id}/mounts` 整体替换；组织实例只挂本组织实体；团队、项目、key 挂载属 `scoped_guardrails`，按 `check_write` 的创建、扩大、收窄、删除矩阵。 |
+| 欠账 | `content-filter-lists`、`guardrail-usage`、`test` 的 CEL cost 估算、创建的 `Idempotency-Key`、`guardrails:review` scope 未做，原因见 P8 计划 E-T44-6。 |
+
 #### 8.20.8 CEL 取代 custom_code
 
 旧 custom_code：RestrictedPython 编译 + 线程超时（默认 30s，`P/guardrails/guardrail_hooks/custom_code/sandbox.py`、`bounded_execution.py:102-231`），用户实现 `apply_guardrail(inputs, request_data, input_type)`，返回 `allow / block / flag / modify`，可调用约 40 个 primitive，其中 `http_request/http_get/http_post` 可发出网络请求（`primitives.py:393-637`）。

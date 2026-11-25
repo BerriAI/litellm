@@ -15,6 +15,7 @@ pub mod event_log;
 pub mod error;
 pub mod export_runs;
 pub mod guardrails;
+pub mod guardrails_admin;
 pub mod idempotency;
 pub mod identity;
 pub mod ids;
