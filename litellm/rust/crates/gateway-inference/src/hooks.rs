@@ -20,11 +20,11 @@ use tokio::sync::oneshot;
 use crate::{
     Ended, Gateway, Host,
     headers::Routing,
-    record::{self, AttemptRecord, ServedDeployment},
+    record::{self, AttemptRecord, CallFailure, ServedDeployment},
     routing::RouteChunks,
     serve::Endpoint,
     stream_event::{Counts, Read},
-    stream_outcome::{self, Outcome},
+    stream_outcome::{self, Outcome, StreamFailure},
 };
 
 /// The route a call came in on, each named as Python's `call_type` for it.
@@ -149,17 +149,19 @@ impl PostCall {
 /// Serves one call with the host's hooks around it: `serve` runs on the
 /// body the pre-call hook left, a complete answer is logged off the request, as the proxy logs
 /// it after it went out, and a call that ends on an error, a refusal by that hook included,
-/// tells the hooks it failed.
-pub(crate) async fn around<H, F, Fut>(
+/// tells the hooks it failed once `record_failure` has written how.
+pub(crate) async fn around<H, F, Fut, R>(
     gateway: &Gateway<H>,
     identity: &Authenticated<H::Rows>,
     body: Map<String, Value>,
     serve: F,
+    record_failure: R,
 ) -> Result<Response, Ended>
 where
     H: Host,
     F: FnOnce(Arc<H::Hooks>, Map<String, Value>) -> Fut,
     Fut: Future<Output = Result<HookResponse, Ended>>,
+    R: FnOnce(&mut Ended),
 {
     let hooks = Arc::new(gateway.host.hooks(identity));
     let served = match hooks.pre_call(body).await {
@@ -176,7 +178,8 @@ where
             }
             Ok(response)
         }
-        Err(ended) => {
+        Err(mut ended) => {
+            record_failure(&mut ended);
             hooks.failed().await;
             Err(ended)
         }
@@ -355,10 +358,28 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
             }
         })
         .boxed();
+    let provider = deployment.provider().to_owned();
     *chunks = stream_outcome::watched(
         unwatched,
         read,
         stream_outcome::broke,
+        move |failure: StreamFailure<'_, _>| {
+            let failure = match failure {
+                StreamFailure::Event { status, answer } => CallFailure::error_event(status, answer),
+                StreamFailure::Broke(error) => {
+                    let timeout = record::read(|entries| {
+                        entries
+                            .served_deployment
+                            .as_ref()
+                            .and_then(|served| served.timeout)
+                    })
+                    .flatten();
+                    CallFailure::stream_broke(error, Some(&provider), timeout)
+                }
+                StreamFailure::ClientDisconnected => CallFailure::ClientDisconnected,
+            };
+            record::write(|entries| entries.failure = Some(failure));
+        },
         move |outcome: Outcome| {
             let (hooks, model_group, deployment, seen) = (
                 hooks.clone(),

@@ -67,12 +67,20 @@ pub(crate) fn broke(error: &litellm_host_http::Error<InferenceError>) -> Attempt
     }
 }
 
+/// What a stream failed on: the provider's error event, or the error it broke with.
+pub(crate) enum StreamFailure<'a, E> {
+    Event { status: u16, answer: &'a str },
+    Broke(&'a E),
+    ClientDisconnected,
+}
+
 /// A stream being watched, with whom to tell how it went.
-struct Watched<E, R, F>
+struct Watched<E, R, F, S>
 where
     E: Send + 'static,
     R: Fn(Outcome) -> F + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
+    S: Fn(StreamFailure<'_, E>) + Send + Sync + 'static,
 {
     blocks: BoxStream<'static, Result<SseBlock, E>>,
     /// What a stream whose outcome is not known yet counted so far, a later event's count over
@@ -81,16 +89,18 @@ where
     /// A block of the stream arrived.
     read: bool,
     report: R,
+    failed: S,
 }
 
 /// A stream dropped before its outcome was known, after some of it was read, reports what it
 /// counted as a success. Whatever it wraps is dropped first, so a meter inside it has settled by
 /// the time the report runs.
-impl<E, R, F> Drop for Watched<E, R, F>
+impl<E, R, F, S> Drop for Watched<E, R, F, S>
 where
     E: Send + 'static,
     R: Fn(Outcome) -> F + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
+    S: Fn(StreamFailure<'_, E>) + Send + Sync + 'static,
 {
     fn drop(&mut self) {
         let Some(counted) = self.counted.take().filter(|_| self.read) else {
@@ -100,28 +110,32 @@ where
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        (self.failed)(StreamFailure::ClientDisconnected);
         litellm_call_scope::spawn_in_call_on(&runtime, (self.report)(Ok(counted)));
     }
 }
 
 /// `blocks` as they are, with `report` told how the stream went: once, and never for a stream
 /// that is dropped before any of it was read.
-pub(crate) fn watched<E, R, F>(
+pub(crate) fn watched<E, R, F, S>(
     blocks: BoxStream<'static, Result<SseBlock, E>>,
     read: Read,
     broke: fn(&E) -> AttemptError,
+    failed: S,
     report: R,
 ) -> BoxStream<'static, Result<SseBlock, E>>
 where
     E: Send + 'static,
     R: Fn(Outcome) -> F + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
+    S: Fn(StreamFailure<'_, E>) + Send + Sync + 'static,
 {
     let watched = Watched {
         blocks,
         counted: Some(Counts::default()),
         read: false,
         report,
+        failed,
     };
     stream::unfold(watched, move |mut watched| async move {
         let block = watched.blocks.next().await;
@@ -133,7 +147,13 @@ where
                     Some(Reading {
                         kind: Kind::Failed { status, answer },
                         ..
-                    }) => Some(Err(AttemptError::from_provider(status, &answer, None))),
+                    }) => {
+                        (watched.failed)(StreamFailure::Event {
+                            status,
+                            answer: &answer,
+                        });
+                        Some(Err(AttemptError::from_provider(status, &answer, None)))
+                    }
                     Some(Reading {
                         usage: Some(usage), ..
                     }) => {
@@ -143,7 +163,10 @@ where
                     Some(Reading { usage: None, .. }) | None => None,
                 }
             }
-            (Some(Err(error)), Some(_)) => Some(Err(broke(error))),
+            (Some(Err(error)), Some(_)) => {
+                (watched.failed)(StreamFailure::Broke(error));
+                Some(Err(broke(error)))
+            }
             (None, Some(counted)) => Some(Ok(counted)),
         };
         if let Some(outcome) = outcome {
@@ -190,30 +213,37 @@ pub(crate) fn reporting_outcome<H: routing::Host>(
     let router = gateway.router.clone();
     let routing = gateway.routing.clone();
     let deployment = deployment.clone();
-    watched(blocks, read, broke, move |outcome: Outcome| {
-        let (router, routing, deployment) = (router.clone(), routing.clone(), deployment.clone());
-        let outcome = outcome.map(|counted| counted.recounted(cost.as_ref()));
-        async move {
-            let total_tokens = match outcome {
-                Ok(counted) => counted.total(),
-                Err(failure) => {
-                    return record_failure(&router, &*routing, &deployment, &failure).await;
+    watched(
+        blocks,
+        read,
+        broke,
+        |_| {},
+        move |outcome: Outcome| {
+            let (router, routing, deployment) =
+                (router.clone(), routing.clone(), deployment.clone());
+            let outcome = outcome.map(|counted| counted.recounted(cost.as_ref()));
+            async move {
+                let total_tokens = match outcome {
+                    Ok(counted) => counted.total(),
+                    Err(failure) => {
+                        return record_failure(&router, &*routing, &deployment, &failure).await;
+                    }
+                };
+                let recorded = router
+                    .report_success(
+                        &*routing,
+                        &deployment.id,
+                        total_tokens as f64,
+                        0.0,
+                        SuccessReport::default(),
+                    )
+                    .await;
+                if let Err(error) = recorded {
+                    tracing::warn!(deployment_id = %deployment.id, %error, "stream outcome was not recorded");
                 }
-            };
-            let recorded = router
-                .report_success(
-                    &*routing,
-                    &deployment.id,
-                    total_tokens as f64,
-                    0.0,
-                    SuccessReport::default(),
-                )
-                .await;
-            if let Err(error) = recorded {
-                tracing::warn!(deployment_id = %deployment.id, %error, "stream outcome was not recorded");
             }
-        }
-    })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -253,14 +283,20 @@ mod tests {
         let chunks =
             stream::iter(chunks).map(|chunk| chunk.map(|text| Bytes::from_static(text.as_bytes())));
         let blocks = sse::blocks(chunks).boxed();
-        let delivered = watched(blocks, read, dropped, move |outcome: Outcome| {
-            sink.lock().push(
-                outcome
-                    .map(Counts::total)
-                    .map_err(|failure| (failure.status, failure.kind)),
-            );
-            async {}
-        })
+        let delivered = watched(
+            blocks,
+            read,
+            dropped,
+            |_| {},
+            move |outcome: Outcome| {
+                sink.lock().push(
+                    outcome
+                        .map(Counts::total)
+                        .map_err(|failure| (failure.status, failure.kind)),
+                );
+                async {}
+            },
+        )
         .take(take)
         .count()
         .await;
