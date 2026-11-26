@@ -449,7 +449,7 @@ def llm_passthrough_route(
     client: HTTPHandler | AsyncHTTPHandler | None = None,
     guardrailConfig: object = None,
     anthropic_user_profile_id_pin: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> (
     httpx.Response
     | Coroutine[object, object, httpx.Response]
