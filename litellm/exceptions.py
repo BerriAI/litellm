@@ -405,10 +405,6 @@ class UnknownPreviousResponseError(UnresolvablePreviousResponseError):
     pass
 
 
-class PreviousResponseNotReplayableError(UnknownPreviousResponseError):
-    pass
-
-
 class UnprocessableEntityError(openai.UnprocessableEntityError):
     def __init__(
         self,

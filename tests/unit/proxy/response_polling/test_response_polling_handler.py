@@ -1774,7 +1774,7 @@ class TestBackgroundStreamingTerminalEvents:
                 id="unknown_id",
             ),
             pytest.param(
-                _redacted_history_error("resp_unknown", "claude-sonnet-4-6", "anthropic"),
+                _redacted_history_error(("resp_unknown",), "claude-sonnet-4-6", "anthropic"),
                 "cannot be replayed.",
                 id="turns_stored_redacted",
             ),

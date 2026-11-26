@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 
 import litellm
 from litellm.constants import LITELLM_TRUNCATED_PAYLOAD_FIELD, REDACTED_BY_LITELLM
+from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
 from litellm.litellm_core_utils.tool_fields import chat_member_name, truncate_tool_name
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy.spend_tracking.spend_tracking_utils import (
@@ -1192,6 +1193,64 @@ async def test_previous_response_refusal_on_a_fallback_hop_ends_the_fallbacks(mo
     assert not last_route.called
 
 
+async def test_previous_response_refusal_on_a_fallback_hop_hands_a_response_a_provider_holds_to_the_next_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored: Final = _SpendLogTable((_turn_stored_redacted("resp_turn_1", "My code word is PLUM-42."),))
+    last_base: Final = "https://last-fallback.example/v1"
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "native", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "test-key"}},
+            {"model_name": "bridged", "litellm_params": {"model": "gemini/gemini-3.5-flash", "api_key": "test-key"}},
+            {
+                "model_name": "last",
+                "litellm_params": {"model": "openai/gpt-5.6", "api_key": "test-key", "api_base": last_base},
+            },
+        ],
+        fallbacks=[{"native": ["bridged", "last"]}],
+        num_retries=0,
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        respx.post(_OPENAI_RESPONSES_URL).mock(
+            return_value=httpx.Response(500, json={"error": {"message": "upstream down", "type": "server_error"}})
+        )
+        last_route: Final = respx.post(f"{last_base}/responses").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "resp_turn_2",
+                    "object": "response",
+                    "created_at": 0,
+                    "status": "completed",
+                    "model": "gpt-5.6",
+                    "output": [
+                        {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "PLUM-42", "annotations": []}],
+                        }
+                    ],
+                    "usage": {"input_tokens": 9, "output_tokens": 1, "total_tokens": 10},
+                },
+            )
+        )
+        response: Final = await router.aresponses(
+            model="native",
+            input="What is my code word?",
+            previous_response_id=ResponsesAPIRequestUtils._build_responses_api_response_id(
+                custom_llm_provider="openai", model_id=None, response_id="resp_turn_1"
+            ),
+        )
+        sent_to_last: Final = json.loads(last_route.calls.last.request.content)
+
+    assert sent_to_last["previous_response_id"] == "resp_turn_1"
+    assert response.output[0].content[0].text == "PLUM-42"
+
+
 async def test_previous_response_refusal_does_not_cool_down_the_deployment(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     stored: Final = _SpendLogTable((_turn_stored_redacted("chatcmpl-turn-1", "My code word is PLUM-42."),))
@@ -1436,6 +1495,37 @@ def _cold_storage_object(
             "tools": [{"type": "function", "function": {"name": declared_name, "parameters": {"type": "object"}}}]
         },
     }
+
+
+@pytest.mark.parametrize("stored_request", STORED_ROWS)
+async def test_previous_response_refuses_to_replay_a_redacted_turn_kept_in_cold_storage(
+    monkeypatch: pytest.MonkeyPatch, stored_request: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "s3_v2")
+    response_id: Final = _gemini_response_id("chatcmpl-turn-1")
+    stored: Final = _SpendLogTable(
+        (_kept_in_cold_storage(_turn_stored_redacted("chatcmpl-turn-1", "My code word is PLUM-42."), stored_request),)
+    )
+
+    with (
+        patch.object(session_handler, "COLD_STORAGE_HANDLER") as cold_storage,
+        patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)),
+        respx.mock,
+    ):
+        cold_storage.get_proxy_server_request_from_cold_storage_with_object_key = AsyncMock(
+            return_value=dict(redacted_standard_logging_payload({"messages": _CODE_WORD_TURN}))
+        )
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed"):
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input="What is my code word?",
+                previous_response_id=response_id,
+                api_key="test-gemini-key",
+            )
+
+    assert not route.called
 
 
 @pytest.mark.parametrize("stored_request", STORED_ROWS)

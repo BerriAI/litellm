@@ -43,7 +43,6 @@ from litellm._logging import verbose_logger
 from litellm.caching import InMemoryCache
 from litellm.constants import REDACTED_BY_LITELLM, REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
 from litellm.exceptions import (
-    PreviousResponseNotReplayableError,
     UnknownPreviousResponseError,
     UnresolvablePreviousResponseError,
 )
@@ -343,6 +342,12 @@ def previous_response_not_found(
     message: Final = f"Previous response with id '{client_response_ids[-1]}' not found. " + (
         _PROXY_REPLAY_REQUIREMENTS if "litellm.proxy.proxy_server" in sys.modules else _SDK_REPLAY_REQUIREMENTS
     )
+    return _previous_response_refused(client_response_ids, message, model, provider)
+
+
+def _previous_response_refused(
+    client_response_ids: tuple[str, ...], message: str, model: str, provider: str | None
+) -> UnresolvablePreviousResponseError:
     return previous_response_refusal(client_response_ids)(
         message=message,
         model=model,
@@ -658,24 +663,14 @@ class ChatCompletionSession(TypedDict, total=False):
 
 
 def _redacted_history_error(
-    previous_response_id: str, model: str, provider: str | None
-) -> PreviousResponseNotReplayableError:
+    client_response_ids: tuple[str, ...], model: str, provider: str | None
+) -> UnresolvablePreviousResponseError:
     message: Final = (
-        f"Previous response with id '{previous_response_id}' cannot be replayed. LiteLLM stored the earlier turns "
+        f"Previous response with id '{client_response_ids[-1]}' cannot be replayed. LiteLLM stored the earlier turns "
         "of this conversation redacted because message logging is turned off, so it no longer has their content. "
         "Send the earlier turns in input instead of previous_response_id."
     )
-    return PreviousResponseNotReplayableError(
-        message=message,
-        model=model,
-        llm_provider=provider,
-        body={
-            "message": message,
-            "type": "invalid_request_error",
-            "param": "previous_response_id",
-            "code": "previous_response_not_found",
-        },
-    )
+    return _previous_response_refused(client_response_ids, message, model, provider)
 
 
 class LiteLLMCompletionResponsesConfig:
@@ -1155,8 +1150,12 @@ class LiteLLMCompletionResponsesConfig:
             if previous_response_id
             else ChatCompletionSession(messages=[], litellm_session_id=None)
         )
-        if chat_completion_session.get("replays_redacted_turns") and not holds_an_earlier_reply(request_input):
-            raise _redacted_history_error((previous_response_id, *previous_response_client_ids)[-1], model, provider)
+        if (
+            previous_response_id
+            and chat_completion_session.get("replays_redacted_turns")
+            and not holds_an_earlier_reply(request_input)
+        ):
+            raise _redacted_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
         _messages: Final = litellm_completion_request.get("messages") or []
         stored_messages: Final = chat_completion_session.get("messages") or []
         if previous_response_id and not stored_messages and not holds_an_earlier_reply(request_input):
