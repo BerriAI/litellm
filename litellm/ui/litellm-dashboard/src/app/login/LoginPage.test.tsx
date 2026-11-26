@@ -140,7 +140,7 @@ describe("LoginPage", () => {
     );
 
     await waitFor(() => {
-      expect(mockReplaceDocument).toHaveBeenCalledWith(new URL("/ui", window.location.origin).href);
+      expect(mockReplaceDocument).toHaveBeenCalledWith(new URL("/ui/", window.location.origin).href);
     });
   });
 
@@ -230,7 +230,7 @@ describe("LoginPage", () => {
     );
 
     await waitFor(() => {
-      expect(mockReplaceDocument).toHaveBeenCalledWith(new URL("/ui", window.location.origin).href);
+      expect(mockReplaceDocument).toHaveBeenCalledWith(new URL("/ui/", window.location.origin).href);
     });
 
     expect(mockPush).not.toHaveBeenCalled();
@@ -449,7 +449,7 @@ describe("LoginPage", () => {
         fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
         fireEvent.click(screen.getByRole("button", { name: "Login", exact: true }));
 
-        await waitFor(() => expect(mockAssignDocument).toHaveBeenCalledWith("/ui"));
+        await waitFor(() => expect(mockAssignDocument).toHaveBeenCalledWith("/ui/"));
       },
     );
 
@@ -474,7 +474,7 @@ describe("LoginPage", () => {
         renderLogin();
 
         await waitFor(() =>
-          expect(mockReplaceDocument).toHaveBeenCalledWith(new URL("/ui", window.location.origin).href),
+          expect(mockReplaceDocument).toHaveBeenCalledWith(new URL("/ui/", window.location.origin).href),
         );
       },
     );
@@ -552,7 +552,7 @@ describe("LoginPage", () => {
       );
 
       await waitFor(() => {
-        expect(mockReplaceDocument).toHaveBeenCalledWith(new URL("/ui", window.location.origin).href);
+        expect(mockReplaceDocument).toHaveBeenCalledWith(new URL("/ui/", window.location.origin).href);
       });
 
       expect(document.cookie).not.toContain("token=attacker.jwt.value");
