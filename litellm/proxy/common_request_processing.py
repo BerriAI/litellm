@@ -58,6 +58,7 @@ from litellm.constants import (
     LITELLM_CLIENT_DISCONNECT_DETAIL,
     LITELLM_DETAILED_TIMING,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     MAX_LITELLM_CALL_ID_LENGTH,
     MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG,
     NON_INFERENCE_CALL_TYPES,
@@ -2093,24 +2094,23 @@ def is_azure_model_router_request(model: str, hidden_params: Mapping[str, object
 _is_azure_model_router_request: Final = is_azure_model_router_request
 
 
-_PROVIDERS_LITELLM_NEVER_PREFIXES: Final = frozenset({"openai"})
+def _litellm_model_prefix(response: object, logging_obj: LiteLLMLoggingObj) -> str | None:
+    prefix: Final = get_hidden_params_dict(response).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM) or get_hidden_params_dict(
+        logging_obj.bridged_model_response
+    ).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+    return prefix if isinstance(prefix, str) else None
 
 
-def _served_model_name(model: object, provider: object) -> str | None:
-    if not isinstance(model, str) or not isinstance(provider, str) or not model.startswith(f"{provider}/"):
-        return None
-    if provider in _PROVIDERS_LITELLM_NEVER_PREFIXES:
-        return None
-    return model.removeprefix(f"{provider}/")
-
-
-def _without_provider_prefix(response_obj: _ResponseT, log_context: str, served_provider: str | None) -> _ResponseT:
+def _without_litellm_model_prefix(
+    response_obj: _ResponseT, log_context: str, litellm_model_prefix: str | None
+) -> _ResponseT:
     model: Final[object] = (
         response_obj.get("model") if is_str_keyed_dict(response_obj) else getattr(response_obj, "model", None)
     )
-    provider: Final = get_hidden_params_dict(response_obj).get("custom_llm_provider") or served_provider
-    served_model: Final = _served_model_name(model, provider)
-    if served_model is None:
+    if litellm_model_prefix is None or not isinstance(model, str):
+        return response_obj
+    served_model: Final = model.removeprefix(litellm_model_prefix)
+    if not served_model:
         return response_obj
     return _restamp_response_model(response_obj=response_obj, requested_model=served_model, log_context=log_context)
 
@@ -2121,7 +2121,7 @@ def _override_openai_response_model(
     requested_model: str,
     log_context: str,
     return_raw_model_name: bool = False,
-    served_provider: str | None = None,
+    litellm_model_prefix: str | None = None,
 ) -> _ResponseT:
     """
     Force the OpenAI-compatible `model` field in the response to match what the client requested.
@@ -2146,7 +2146,7 @@ def _override_openai_response_model(
        model group name instead of the comma-separated list the client sent.
     """
     if return_raw_model_name:
-        return _without_provider_prefix(response_obj, log_context, served_provider)
+        return _without_litellm_model_prefix(response_obj, log_context, litellm_model_prefix)
     if not requested_model:
         return response_obj
 
@@ -4448,14 +4448,17 @@ class ProxyBaseLLMRequestProcessing:
         # Always return the client-requested model name (not provider-prefixed internal identifiers)
         # for OpenAI-compatible responses.
         response_model: Final = requested_model_from_client or path_model_for_response
-        logged_provider: Final[object] = logging_obj.model_call_details.get("custom_llm_provider")
         if response_model:
             response = _override_openai_response_model(  # rebind-ok: a frozen response comes back as a copy
                 response_obj=response,
                 requested_model=response_model,
                 log_context=f"litellm_call_id={logging_obj.litellm_call_id}",
                 return_raw_model_name=should_return_raw_model_name(self.data, general_settings),
-                served_provider=logged_provider if isinstance(logged_provider, str) else None,
+                litellm_model_prefix=(
+                    _litellm_model_prefix(response, logging_obj)
+                    if general_settings.get("return_raw_model_name") is True
+                    else None
+                ),
             )
 
         fastapi_response.headers.update(

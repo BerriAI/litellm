@@ -4114,32 +4114,27 @@ class TestOverrideOpenAIResponseModel:
         expected_model = "gpt-4o-mini" if return_raw_model_name else "auto_router/complexity_router"
         assert response_obj["model"] == expected_model
 
-    @pytest.mark.parametrize("provider_from_logging_obj", [False, True])
     @pytest.mark.parametrize("as_dict", [False, True])
     @pytest.mark.parametrize(
-        "provider, downstream_model, expected_model",
+        "downstream_model, litellm_model_prefix, expected_model",
         [
-            ("databricks", "databricks/meta-llama-3.3-70b-instruct-121024", "meta-llama-3.3-70b-instruct-121024"),
-            ("azure_ai", "azure_ai/mistral-large", "mistral-large"),
-            ("openrouter", "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-5-5"),
-            ("openai", "gpt-5.4-mini-2026-03-17", "gpt-5.4-mini-2026-03-17"),
-            ("openai", "openai/gpt-oss-120b", "openai/gpt-oss-120b"),
+            ("databricks/meta-llama-3.3-70b-instruct-121024", "databricks/", "meta-llama-3.3-70b-instruct-121024"),
+            ("perplexity/sonar", None, "perplexity/sonar"),
+            ("openai/gpt-oss-120b", "databricks/", "openai/gpt-oss-120b"),
+            ("friendliai/", "friendliai/", "friendliai/"),
         ],
     )
-    def test_raw_model_name_drops_only_the_litellm_provider_prefix(
-        self, provider, downstream_model, expected_model, as_dict, provider_from_logging_obj
-    ):
-        hidden_params = {} if provider_from_logging_obj else {"custom_llm_provider": provider}
-        response = ModelResponse(model=downstream_model)
-        response._hidden_params = hidden_params
-        response_obj = {"model": downstream_model, "_hidden_params": hidden_params} if as_dict else response
+    def test_raw_model_name_drops_only_the_prefix_litellm_recorded(
+        self, downstream_model: str, litellm_model_prefix: str | None, expected_model: str, as_dict: bool
+    ) -> None:
+        response_obj: Final = {"model": downstream_model} if as_dict else ModelResponse(model=downstream_model)
 
-        result = _override_openai_response_model(
+        result: Final = _override_openai_response_model(
             response_obj=response_obj,
             requested_model="public-alias",
             log_context="test_context",
             return_raw_model_name=True,
-            served_provider=provider if provider_from_logging_obj else None,
+            litellm_model_prefix=litellm_model_prefix,
         )
 
         assert (result["model"] if as_dict else result.model) == expected_model
@@ -6835,6 +6830,249 @@ async def test_nonstreaming_response_model_keeps_the_upstream_model_when_the_glo
     )
 
     assert getattr(response, "model", None) == ("upstream-model" if return_raw_model_name else "public-alias")
+
+
+_UPSTREAM_SERVED_MODEL: Final = "meta-llama-3.3-70b-instruct-121024"
+
+
+def _upstream_chat_reply(model: str) -> httpx.Response:
+    if model.startswith("claude"):
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [{"type": "text", "text": "OK"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+            },
+        )
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": model,
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+        },
+    )
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_type, deployment_model, upstream_model, general_settings, litellm_metadata, expected_model",
+    [
+        pytest.param(
+            "acompletion",
+            "databricks/dbx-endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {"return_raw_model_name": True},
+            {},
+            _UPSTREAM_SERVED_MODEL,
+            id="databricks-chat",
+        ),
+        pytest.param(
+            "anthropic_messages",
+            "databricks/dbx-endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {"return_raw_model_name": True},
+            {},
+            _UPSTREAM_SERVED_MODEL,
+            id="databricks-messages",
+        ),
+        pytest.param(
+            "acompletion",
+            "deepinfra/endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {"return_raw_model_name": True},
+            {},
+            _UPSTREAM_SERVED_MODEL,
+            id="openai-compatible-chat",
+        ),
+        pytest.param(
+            "acompletion",
+            "amazon_nova/endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {"return_raw_model_name": True},
+            {},
+            _UPSTREAM_SERVED_MODEL,
+            id="openai-like-chat",
+        ),
+        pytest.param(
+            "acompletion",
+            "snowflake/claude-sonnet-4-5",
+            "claude-sonnet-4-5",
+            {"return_raw_model_name": True},
+            {},
+            "claude-sonnet-4-5",
+            id="snowflake-claude-chat",
+        ),
+        pytest.param(
+            "acompletion",
+            "fireworks_ai/endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {"return_raw_model_name": True},
+            {},
+            _UPSTREAM_SERVED_MODEL,
+            id="fireworks-chat",
+        ),
+        pytest.param(
+            "acompletion",
+            "snowflake/endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {"return_raw_model_name": True},
+            {},
+            _UPSTREAM_SERVED_MODEL,
+            id="snowflake-chat",
+        ),
+        pytest.param(
+            "acompletion",
+            "openai/endpoint",
+            "openai/gpt-oss-120b",
+            {"return_raw_model_name": True},
+            {},
+            "openai/gpt-oss-120b",
+            id="upstream-own-slash",
+        ),
+        pytest.param(
+            "acompletion",
+            "databricks/dbx-endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {},
+            {RETURN_RAW_MODEL_NAME_METADATA_KEY: True},
+            f"databricks/{_UPSTREAM_SERVED_MODEL}",
+            id="request-opt-out-chat",
+        ),
+        pytest.param(
+            "anthropic_messages",
+            "databricks/dbx-endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {},
+            {RETURN_RAW_MODEL_NAME_METADATA_KEY: True},
+            f"databricks/{_UPSTREAM_SERVED_MODEL}",
+            id="request-opt-out-messages",
+        ),
+        pytest.param(
+            "anthropic_messages", "databricks/dbx-endpoint", _UPSTREAM_SERVED_MODEL, {}, {}, "public-alias", id="off"
+        ),
+    ],
+)
+async def test_raw_model_name_returns_the_upstream_model_without_litellm_provider_prefix(
+    route_type: Literal["acompletion", "anthropic_messages"],
+    deployment_model: str,
+    upstream_model: str,
+    general_settings: Mapping[str, object],
+    litellm_metadata: Mapping[str, object],
+    expected_model: str,
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "public-alias",
+                "litellm_params": {
+                    "model": deployment_model,
+                    "api_base": "https://upstream.example/v1",
+                    "api_key": "sk-upstream",
+                },
+            }
+        ]
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        _ = mock.route(host="upstream.example").mock(return_value=_upstream_chat_reply(upstream_model))
+        response: Final = await ProxyBaseLLMRequestProcessing(
+            data={
+                "model": "public-alias",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "Say OK."}],
+                "litellm_metadata": dict(litellm_metadata),
+            }
+        ).base_process_llm_request(
+            request=Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/v1/messages" if route_type == "anthropic_messages" else "/v1/chat/completions",
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            route_type=route_type,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            general_settings=dict(general_settings),
+            proxy_config=RealProxyConfig(),
+            llm_router=router,
+            model="public-alias",
+        )
+
+    assert (response["model"] if isinstance(response, dict) else getattr(response, "model", None)) == expected_model
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "return_raw_model_name, expected_model", [(True, "e5-base-v2"), (False, "public-embedding-alias")]
+)
+async def test_raw_model_name_returns_the_upstream_embedding_model_without_litellm_provider_prefix(
+    return_raw_model_name: bool, expected_model: str
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "public-embedding-alias",
+                "litellm_params": {
+                    "model": "snowflake/e5-base-v2",
+                    "api_base": "https://upstream.example/v1",
+                    "api_key": "sk-upstream",
+                },
+            }
+        ]
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        _ = mock.route(host="upstream.example").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [{"object": "embedding", "index": 0, "embedding": [[0.1, 0.2]]}],
+                    "model": "e5-base-v2",
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                },
+            )
+        )
+        response: Final = await ProxyBaseLLMRequestProcessing(
+            data={"model": "public-embedding-alias", "input": ["hi"]}
+        ).base_process_llm_request(
+            request=Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/v1/embeddings",
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            route_type="aembedding",
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            general_settings={"return_raw_model_name": return_raw_model_name},
+            proxy_config=RealProxyConfig(),
+            llm_router=router,
+            model="public-embedding-alias",
+        )
+
+    assert getattr(response, "model", None) == expected_model
 
 
 @pytest.mark.asyncio
