@@ -1101,12 +1101,13 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                 persistence_disabled: Final = LiteLLM_Proxy_MCP_Handler.is_persistence_disabled(
                     self.original_request_params
                 )
+                bridged_round: Final = isinstance(self.base_iterator, LiteLLMCompletionStreamingIterator)
 
                 follow_up_input: Final = LiteLLM_Proxy_MCP_Handler.create_follow_up_input(
                     response=self.collected_response,
                     tool_results=self.tool_results,
                     original_input=self._follow_up_history,
-                    preserve_reasoning=persistence_disabled,
+                    preserve_reasoning=persistence_disabled or bridged_round,
                 )
                 self._follow_up_history = cast(  # cast-ok: helper returns valid input items
                     "ResponseInputParam", follow_up_input

@@ -12,6 +12,8 @@ from mcp.types import CallToolResult, TextContent
 import litellm  # noqa: F401 - ensures litellm.responses.main is registered in sys.modules
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.responses.litellm_completion_transformation.streaming_iterator import LiteLLMCompletionStreamingIterator
 from litellm.responses.mcp.mcp_streaming_iterator import (
     MCPEnhancedStreamingIterator,
 )
@@ -20,6 +22,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
 )
+from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
 # `litellm.__init__` re-exports a function named `responses`, which shadows the
 # `litellm.responses` subpackage as an attribute — `import litellm.responses.main`
@@ -445,6 +448,79 @@ async def test_streaming_follow_up_keeps_previous_response_id_when_stored(monkey
     follow_up_kwargs = aresponses_mock.call_args_list[0].kwargs
     assert follow_up_kwargs["previous_response_id"] == "resp_prev"
     assert not [item for item in follow_up_kwargs["input"] if item.get("type") == "reasoning"]
+
+
+class _ChatChunkStream:
+    def __init__(self, chunks: list[ModelResponseStream]) -> None:
+        self._chunks: Final = chunks
+        self.chunks: Final[list[ModelResponseStream]] = []
+        self.logging_obj: Final = MagicMock()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> ModelResponseStream:
+        if not self._chunks:
+            raise StopAsyncIteration
+        self.chunks.append(self._chunks.pop(0))
+        return self.chunks[-1]
+
+
+def _chat_chunk(delta: Delta, finish_reason: str | None = None) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-1",
+        created=0,
+        model="deepseek-v4-flash",
+        object="chat.completion.chunk",
+        choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+    )
+
+
+def _bridged_stream(chunks: list[ModelResponseStream]) -> LiteLLMCompletionStreamingIterator:
+    return LiteLLMCompletionStreamingIterator(
+        model="deepseek-v4-flash",
+        litellm_custom_stream_wrapper=cast(CustomStreamWrapper, _ChatChunkStream(chunks)),
+        request_input="what is berriai/litellm?",
+        responses_api_request={},
+        custom_llm_provider="deepseek",
+    )
+
+
+@pytest.mark.asyncio
+async def test_bridged_streaming_follow_up_replays_the_rounds_reasoning_with_store_left_on(monkeypatch):
+    _mock_mcp_environment(monkeypatch)
+    follow_up: Final = _bridged_stream([_chat_chunk(Delta(role="assistant", content="done"), finish_reason="stop")])
+    aresponses_mock: Final = AsyncMock(side_effect=[follow_up])
+    monkeypatch.setattr(responses_main_module, "aresponses", aresponses_mock)
+    tool_call: Final = {
+        "index": 0,
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "read_wiki_contents", "arguments": "{}"},
+    }
+    iterator: Final = MCPEnhancedStreamingIterator(
+        base_iterator=_bridged_stream(
+            [
+                _chat_chunk(Delta(role="assistant", reasoning_content="I should read the wiki first")),
+                _chat_chunk(Delta(tool_calls=[tool_call]), finish_reason="tool_calls"),
+            ]
+        ),
+        mcp_events=[],
+        tool_server_map={"read_wiki_contents": "deepwiki"},
+        mcp_tools_with_litellm_proxy=[{"require_approval": "never"}],
+        user_api_key_auth=None,
+        original_request_params={
+            "model": "deepseek/deepseek-v4-flash",
+            "input": "what is berriai/litellm?",
+            "tools": [{"type": "mcp"}],
+        },
+    )
+
+    _ = [chunk async for chunk in iterator]
+
+    follow_up_input: Final = aresponses_mock.call_args_list[0].kwargs["input"]
+    replayed_reasoning: Final = [item for item in follow_up_input if _item_type(item) == "reasoning"]
+    assert "I should read the wiki first" in str(replayed_reasoning)
 
 
 def _event(event_type: ResponsesAPIStreamEvents, **fields: object) -> SimpleNamespace:
