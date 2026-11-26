@@ -113,6 +113,7 @@ class BilledRounds:
 class _RoundStart:
     bridged: ModelResponse | None
     breakdown: CostBreakdown | None
+    replaced_answer: AnthropicMessagesResponse | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,7 +134,9 @@ class RoundBilling:
             unlogged: Final = await call
             usage: Final = unlogged.get("usage")
             return BilledRounds(unlogged, usage, RoundCharge(None, None, False), _chat_usage_of(usage), None)
-        before: Final = _RoundStart(logging_obj.bridged_model_response, logging_obj.cost_breakdown)
+        before: Final = _RoundStart(
+            logging_obj.bridged_model_response, logging_obj.cost_breakdown, logging_obj.answer_an_agentic_loop_replaced
+        )
         with internal_sub_call(logging_obj.litellm_call_id):
             response: Final = await call
         return self._billed(logging_obj, response, before)
@@ -149,15 +152,16 @@ class RoundBilling:
             or logging_obj.model_call_details.get("cache_hit") is True
             or (before.bridged is not None and fresh_bridged is None)
         )
-        price: Final[UncachedPrice] = SERVED_FROM_CACHE if cached else logging_obj.uncached_price(response)
+        replaced: Final = logging_obj.answer_an_agentic_loop_replaced
+        own_answer: Final = response if replaced is None or replaced is before.replaced_answer else replaced
+        price: Final[UncachedPrice] = SERVED_FROM_CACHE if cached else logging_obj.uncached_price(own_answer)
         breakdown: Final = None if price.cost_breakdown is before.breakdown else price.cost_breakdown
-        usage: Final = response.get("usage")
         bridged_usage: Final[object] = getattr(fresh_bridged, "usage", None)
         return BilledRounds(
             response,
-            usage,
+            response.get("usage"),
             RoundCharge(price.cost, breakdown, cached),
-            bridged_usage if isinstance(bridged_usage, Usage) else _chat_usage_of(usage),
+            bridged_usage if isinstance(bridged_usage, Usage) else _chat_usage_of(own_answer.get("usage")),
             bridged,
         )
 
@@ -167,7 +171,7 @@ class RoundBilling:
             yield
         except (Exception, CancelledError):
             if self.logging_obj is not None and not billed.charge.served_from_cache:
-                self.logging_obj.record_billed_rounds_for_failure(billed.spend)
+                self.logging_obj.record_billed_rounds_of_a_failed_attempt(billed.spend)
             raise
 
     def finish(

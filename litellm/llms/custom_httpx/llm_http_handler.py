@@ -13,7 +13,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from functools import lru_cache, partial, reduce
 from itertools import chain
 from types import MappingProxyType
@@ -49,7 +49,7 @@ import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
-from litellm._internal_context import internal_sub_call
+from litellm._internal_context import a_round_of_its_parent_row, billed_separately, internal_sub_call
 from litellm._logging import redact_string, verbose_logger
 from litellm.anthropic_beta_headers_manager import (
     aload_beta_headers_config,
@@ -3161,17 +3161,21 @@ class BaseLLMHTTPHandler:
         custom_llm_provider: str,
         kwargs: dict[str, object],
     ) -> AnthropicMessagesResponse | AsyncIterator:
-        final_response: Final = await self._call_agentic_completion_hooks(
-            response=initial_response,
-            model=model,
-            messages=messages,
-            anthropic_messages_provider_config=anthropic_messages_provider_config,
-            anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
-            logging_obj=logging_obj,
-            stream=False,
-            custom_llm_provider=custom_llm_provider,
-            kwargs=kwargs,
-        )
+        round_of_parent_row: Final = a_round_of_its_parent_row(logging_obj.litellm_call_id)
+        with billed_separately() if round_of_parent_row else nullcontext():
+            final_response: Final = await self._call_agentic_completion_hooks(
+                response=initial_response,
+                model=model,
+                messages=messages,
+                anthropic_messages_provider_config=anthropic_messages_provider_config,
+                anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
+                logging_obj=logging_obj,
+                stream=False,
+                custom_llm_provider=custom_llm_provider,
+                kwargs=kwargs,
+            )
+        if final_response is not None and round_of_parent_row:
+            logging_obj.record_answer_an_agentic_loop_replaced(initial_response)
 
         return self._maybe_wrap_in_fake_stream(
             final_response if final_response is not None else initial_response,

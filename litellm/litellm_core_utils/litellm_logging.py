@@ -347,6 +347,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.passthrough.transformation import PassthroughStreamCollector
     from litellm.proxy.hooks.autorouter_baseline_cache import BaselineCacheContext, CapturedBaselineObservation
     from litellm.proxy.hooks.search_free_tier import SearchAllowanceAllocation
+    from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
     from litellm.types.llms.base import HiddenParams
 try:
     from litellm_enterprise.enterprise_callbacks.callback_controls import (
@@ -1081,6 +1082,7 @@ class Logging(LiteLLMLoggingBaseClass):
     streamed_anthropic_message_id: str | None = None
     served_agentic_follow_up: bool = False
     bridged_model_response: ModelResponse | None = None
+    answer_an_agentic_loop_replaced: "AnthropicMessagesResponse | None" = None
     every_round_usage: Usage | None = None
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
@@ -3339,6 +3341,12 @@ class Logging(LiteLLMLoggingBaseClass):
         self.record_partial_usage_for_failure(spend.usage, spend.cost)
         self.cost_breakdown = spend.cost_breakdown
 
+    def record_billed_rounds_of_a_failed_attempt(self, spend: BilledRoundsSpend) -> None:
+        """Bill the rounds an attempt paid for before it failed on its failure log, and keep them owed by the retry
+        that serves the request."""
+        self.record_billed_rounds_for_failure(spend)
+        self._stash_owed_on_success = True
+
     def record_every_round_breakdown(self, cost_breakdown: CostBreakdown | None) -> None:
         self.cost_breakdown = cost_breakdown
 
@@ -3554,6 +3562,11 @@ class Logging(LiteLLMLoggingBaseClass):
                 },
             )
         return combined_usage
+
+    def _add_unbilled_failed_attempts_spend(self, own_usage: Usage | None) -> None:
+        if self.failed_attempts_billed_on_success is self._failed_attempts_owed_on_success:
+            return
+        self._add_failed_attempts_spend(own_usage)
 
     def _add_failed_attempts_spend(self, own_usage: Usage | None) -> None:
         if own_usage is None:
@@ -3992,7 +4005,7 @@ class Logging(LiteLLMLoggingBaseClass):
             # Preserve response_cost if already calculated (e.g., by pass-through
             # handlers like Gemini/Vertex which call completion_cost directly).
             # Do not preserve 0 from failure_handler on intermediate router retries.
-            pass
+            self._add_unbilled_failed_attempts_spend(_billed_usage(logging_result))
         else:
             self.model_call_details["response_cost"] = self.response_cost_calculator(result=logging_result)
             self._add_failed_attempts_spend(_billed_usage(logging_result))
@@ -6500,6 +6513,10 @@ class Logging(LiteLLMLoggingBaseClass):
     def record_served_agentic_follow_up(self) -> None:
         """This call served an agentic follow-up's reply, so its own spend row is keyed by its upstream reply."""
         self.served_agentic_follow_up = True
+
+    def record_answer_an_agentic_loop_replaced(self, answer: "AnthropicMessagesResponse") -> None:
+        """The model's own answer to a round of a parent row, which an agentic loop's follow-up replaced."""
+        self.answer_an_agentic_loop_replaced = answer
 
     def record_bridged_model_response(self, response: ModelResponse) -> None:
         """The chat completion a /v1/messages response was translated from.
