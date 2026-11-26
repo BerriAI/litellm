@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from itertools import accumulate, chain, islice
+from itertools import accumulate, chain, groupby, islice
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -48,7 +48,12 @@ from litellm.exceptions import (
 )
 from litellm.integrations.anthropic_cache_control_hook import MAX_CACHE_CONTROL_BLOCKS, AnthropicCacheControlHook
 from litellm.litellm_core_utils.cloud_storage_security import is_s3_uri
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, normalize_drop_params
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    drops_unsupported_params,
+    normalize_drop_params,
+)
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
@@ -380,11 +385,18 @@ def holds_an_earlier_reply(request_input: str | ResponseInputParam | None) -> bo
     return isinstance(request_input, list) and any(map(_is_earlier_reply, request_input))
 
 
-def resends_the_conversation(request_input: str | ResponseInputParam | None) -> bool:
-    if not isinstance(request_input, list):
-        return False
-    first_reply: Final = next((index for index, item in enumerate(request_input) if _is_earlier_reply(item)), None)
-    return first_reply is not None and any(map(_is_user_message, request_input[:first_reply]))
+def _earlier_reply_count(input_items: Sequence[Mapping[str, object]]) -> int:
+    return sum(1 for is_reply, _ in groupby(input_items, key=_is_earlier_reply) if is_reply)
+
+
+def resends_the_conversation(request_input: object, earlier_turns: int) -> bool:
+    input_items: Final = tuple(filter(None, map(as_str_mapping, as_object_list(request_input) or ())))
+    first_reply: Final = next((index for index, item in enumerate(input_items) if _is_earlier_reply(item)), None)
+    return (
+        first_reply is not None
+        and any(map(_is_user_message, input_items[:first_reply]))
+        and _earlier_reply_count(input_items) >= earlier_turns
+    )
 
 
 SessionMessage: TypeAlias = (
@@ -669,6 +681,7 @@ class ChatCompletionSession(TypedDict, total=False):
     litellm_session_id: str | None
     instructions: ReadOnly[str | None]
     replays_redacted_turns: ReadOnly[bool]
+    replayed_turns: ReadOnly[int]
 
 
 ########### End of Initialize Classes used for Responses API  ###########
@@ -1172,7 +1185,9 @@ class LiteLLMCompletionResponsesConfig:
             else ChatCompletionSession(messages=[], litellm_session_id=None)
         )
         replays_redacted_turns: Final = bool(chat_completion_session.get("replays_redacted_turns"))
-        resent_over_redacted_turns: Final = replays_redacted_turns and resends_the_conversation(request_input)
+        resent_over_redacted_turns: Final = replays_redacted_turns and resends_the_conversation(
+            request_input, chat_completion_session.get("replayed_turns", 0)
+        )
         if previous_response_id and replays_redacted_turns and not resent_over_redacted_turns:
             raise _redacted_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
         _messages: Final = litellm_completion_request.get("messages") or []

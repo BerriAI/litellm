@@ -1,7 +1,9 @@
 import asyncio
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
+from functools import reduce
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import litellm
@@ -143,6 +145,68 @@ def _stored_responses_api_output(stored_response: object) -> ResponseInputParam 
             return None
 
 
+def _stored_input(proxy_server_request: Mapping[str, object]) -> object:
+    return proxy_server_request.get("input") or proxy_server_request.get("messages")
+
+
+def _resends_over_redacted_turns(
+    index: int,
+    start: int,
+    proxy_server_requests: Sequence[Mapping[str, object] | None],
+    resends_the_conversation: Callable[[object, int], bool],
+) -> bool:
+    request: Final = proxy_server_requests[index]
+    return (
+        request is not None
+        and any(map(_is_redacted_request, proxy_server_requests[start:index]))
+        and resends_the_conversation(_stored_input(request), index - start)
+    )
+
+
+def _replay_start(
+    proxy_server_requests: Sequence[Mapping[str, object] | None],
+    resends_the_conversation: Callable[[object, int], bool],
+) -> int:
+    return reduce(
+        lambda start, index: (
+            index
+            if _resends_over_redacted_turns(index, start, proxy_server_requests, resends_the_conversation)
+            else start
+        ),
+        range(len(proxy_server_requests)),
+        0,
+    )
+
+
+_INSTRUCTION_ROLES: Final = ("system", "developer")
+
+
+def _is_instruction_item(item: object) -> bool:
+    fields: Final = as_str_mapping(item)
+    return (
+        fields is not None and fields.get("type", "message") == "message" and fields.get("role") in _INSTRUCTION_ROLES
+    )
+
+
+def _instruction_items(proxy_server_request: Mapping[str, object] | None) -> tuple[object, ...]:
+    stored_input: Final = None if proxy_server_request is None else as_object_list(_stored_input(proxy_server_request))
+    return tuple(filter(_is_instruction_item, stored_input or ()))
+
+
+def _replayed_request(
+    index: int,
+    proxy_server_request: Mapping[str, object] | None,
+    start: int,
+    earlier_instructions: tuple[object, ...],
+) -> Mapping[str, object] | None:
+    if proxy_server_request is None or index != start or not earlier_instructions:
+        return proxy_server_request
+    stored_input: Final = as_object_list(_stored_input(proxy_server_request))
+    if stored_input is None:
+        return proxy_server_request
+    return {**proxy_server_request, "input": [*earlier_instructions, *stored_input]}
+
+
 class ResponsesSessionHandler:
     @staticmethod
     async def get_chat_completion_message_history_for_previous_response_id(
@@ -155,6 +219,7 @@ class ResponsesSessionHandler:
         """
         from litellm.responses.litellm_completion_transformation.transformation import (
             ChatCompletionSession,
+            resends_the_conversation,
         )
 
         verbose_proxy_logger.debug("inside get_chat_completion_message_history_for_previous_response_id")
@@ -182,7 +247,13 @@ class ResponsesSessionHandler:
             await ResponsesSessionHandler.get_proxy_server_request_from_spend_log(spend_log=spend_log)
             for spend_log in all_spend_logs
         ]
-        for spend_log, proxy_server_request_dict in zip(all_spend_logs, proxy_server_requests):
+        start: Final = _replay_start(proxy_server_requests, resends_the_conversation)
+        earlier_instructions: Final = tuple(chain.from_iterable(map(_instruction_items, proxy_server_requests[:start])))
+        replayed_requests: Final = [
+            _replayed_request(index, proxy_server_requests[index], start, earlier_instructions)
+            for index in range(start, len(proxy_server_requests))
+        ]
+        for spend_log, proxy_server_request_dict in zip(all_spend_logs[start:], replayed_requests):
             chat_completion_message_history = (
                 ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
                     spend_log=spend_log,
@@ -207,7 +278,8 @@ class ResponsesSessionHandler:
                 ),
                 None,
             ),
-            replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests)),
+            replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start:])),
+            replayed_turns=len(proxy_server_requests) - start,
         )
 
     @staticmethod
@@ -238,7 +310,7 @@ class ResponsesSessionHandler:
         ############################################################
         if proxy_server_request_dict:
             _response_input_param: Final = _input_named_as_declared(
-                proxy_server_request_dict.get("input") or proxy_server_request_dict.get("messages"),
+                _stored_input(proxy_server_request_dict),
                 declared_tool_names,
             )
             if isinstance(_response_input_param, (str, list)):
