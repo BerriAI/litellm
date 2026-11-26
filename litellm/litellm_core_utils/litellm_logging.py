@@ -1081,6 +1081,7 @@ class Logging(LiteLLMLoggingBaseClass):
     streamed_anthropic_message_id: str | None = None
     served_agentic_follow_up: bool = False
     bridged_model_response: ModelResponse | None = None
+    cached_model_prefix: str | None = None
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
     baseline_observation: "CapturedBaselineObservation | None" = None
@@ -6500,6 +6501,9 @@ class Logging(LiteLLMLoggingBaseClass):
         The Anthropic shape served to the caller has no field for reasoning tokens, so the spend
         row is built from this response rather than re-parsed from the served body."""
         self.bridged_model_response = response
+
+    def record_cached_model_prefix(self, model_prefix: str) -> None:
+        self.cached_model_prefix = model_prefix
 
     def record_bridged_chat_request(
         self, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]

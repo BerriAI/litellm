@@ -7250,10 +7250,10 @@ async def test_raw_model_name_strips_the_provider_prefix_litellm_adds_to_the_req
     assert getattr(response, "model", None) == expected_model
 
 
-@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("httpx_transport", "router_redis")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "route_type, path, deployment_model, request_fields, upstream_reply, expected_model",
+    "route_type, path, deployment_model, request_fields, upstream_reply, expected_model, routed",
     [
         pytest.param(
             "acompletion",
@@ -7262,6 +7262,7 @@ async def test_raw_model_name_strips_the_provider_prefix_litellm_adds_to_the_req
             {"max_tokens": 8, "messages": [{"role": "user", "content": "Say OK."}]},
             {**_OPENAI_CHAT_REPLY, "model": _UPSTREAM_SERVED_MODEL},
             _UPSTREAM_SERVED_MODEL,
+            True,
             id="chat",
         ),
         pytest.param(
@@ -7271,6 +7272,7 @@ async def test_raw_model_name_strips_the_provider_prefix_litellm_adds_to_the_req
             {"max_tokens": 8, "prompt": "Say OK."},
             {**_OPENAI_CHAT_REPLY, "model": _UPSTREAM_SERVED_MODEL},
             _UPSTREAM_SERVED_MODEL,
+            True,
             id="text-completion",
         ),
         pytest.param(
@@ -7280,7 +7282,28 @@ async def test_raw_model_name_strips_the_provider_prefix_litellm_adds_to_the_req
             {"max_output_tokens": 16, "input": "Say OK."},
             {**_OPENAI_CHAT_REPLY, "model": _UPSTREAM_SERVED_MODEL},
             _UPSTREAM_SERVED_MODEL,
+            True,
             id="responses",
+        ),
+        pytest.param(
+            "anthropic_messages",
+            "/v1/messages",
+            "databricks/dbx-endpoint",
+            {"max_tokens": 8, "messages": [{"role": "user", "content": "Say OK."}]},
+            {**_OPENAI_CHAT_REPLY, "model": _UPSTREAM_SERVED_MODEL},
+            _UPSTREAM_SERVED_MODEL,
+            True,
+            id="anthropic-messages",
+        ),
+        pytest.param(
+            "anthropic_messages",
+            "/v1/messages",
+            "databricks/dbx-endpoint",
+            {"max_tokens": 8, "messages": [{"role": "user", "content": "Say OK."}]},
+            {**_OPENAI_CHAT_REPLY, "model": _UPSTREAM_SERVED_MODEL},
+            _UPSTREAM_SERVED_MODEL,
+            False,
+            id="anthropic-messages-without-router",
         ),
         pytest.param(
             "aembedding",
@@ -7289,42 +7312,41 @@ async def test_raw_model_name_strips_the_provider_prefix_litellm_adds_to_the_req
             {"input": ["hi"]},
             {"model": "nomic-embed-text", "embeddings": [[0.1, 0.2]], "prompt_eval_count": 1},
             "nomic-embed-text",
+            True,
             id="embedding",
         ),
     ],
 )
 async def test_raw_model_name_strips_the_provider_prefix_on_a_response_cache_hit(
     monkeypatch: pytest.MonkeyPatch,
-    route_type: Literal["acompletion", "atext_completion", "aresponses", "aembedding"],
+    route_type: Literal["acompletion", "atext_completion", "aresponses", "anthropic_messages", "aembedding"],
     path: str,
     deployment_model: str,
     request_fields: Mapping[str, object],
     upstream_reply: Mapping[str, object],
     expected_model: str,
+    routed: bool,
 ) -> None:
     from litellm.caching.caching import Cache
     from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
     from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+    from litellm.types.caching import LiteLLMCacheType
 
-    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
-    router: Final = Router(
-        model_list=[
-            {
-                "model_name": "public-alias",
-                "litellm_params": {
-                    "model": deployment_model,
-                    "api_base": "https://upstream.example/v1",
-                    "api_key": "sk-upstream",
-                },
-            }
-        ],
-        cache_responses=True,
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.REDIS, url="redis://router-unit.example:6379/0"))
+    upstream_params: Final = {"api_base": "https://upstream.example/v1", "api_key": "sk-upstream"}
+    router: Final = (
+        Router(
+            model_list=[{"model_name": "public-alias", "litellm_params": {"model": deployment_model, **upstream_params}}],
+            cache_responses=True,
+        )
+        if routed
+        else None
     )
+    request_model: Final = "public-alias" if routed else deployment_model
+    request_data: Final = {"model": request_model, **request_fields, **({} if routed else upstream_params)}
 
     async def served_response() -> object:
-        response: Final = await ProxyBaseLLMRequestProcessing(
-            data={"model": "public-alias", **request_fields}
-        ).base_process_llm_request(
+        response: Final = await ProxyBaseLLMRequestProcessing(data=dict(request_data)).base_process_llm_request(
             request=Request(
                 {
                     "type": "http",
@@ -7341,7 +7363,8 @@ async def test_raw_model_name_strips_the_provider_prefix_on_a_response_cache_hit
             general_settings={"return_raw_model_name": True},
             proxy_config=RealProxyConfig(),
             llm_router=router,
-            model="public-alias",
+            model=request_model,
+            user_model=None if routed else deployment_model,
         )
         await asyncio.wait_for(asyncio.gather(*tuple(_PENDING_CACHE_WRITES)), timeout=10)
         return response
@@ -7353,7 +7376,7 @@ async def test_raw_model_name_strips_the_provider_prefix_on_a_response_cache_hit
         fresh, cached = await served_response(), await served_response()
 
     assert upstream.call_count == 1
-    assert (getattr(fresh, "model", None), getattr(cached, "model", None)) == (expected_model, expected_model)
+    assert (jsonable_encoder(fresh)["model"], jsonable_encoder(cached)["model"]) == (expected_model, expected_model)
     assert jsonable_encoder(cached).keys() == jsonable_encoder(fresh).keys()
 
 

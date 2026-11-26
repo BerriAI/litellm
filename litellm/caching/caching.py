@@ -377,13 +377,13 @@ _PER_INPUT_EXTRA_BODY_PROVIDERS: Final = frozenset(("gemini", "vertex_ai", "vert
 
 @dataclass(frozen=True, slots=True)
 class SerializedResponse:
-    response_json: str
+    response: str | Mapping[str, object]
     model_prefix: str | None
 
 
 def serialized_response(result: BaseModel) -> SerializedResponse:
     return SerializedResponse(
-        response_json=result.model_dump_json(exclude_unset=True), model_prefix=recorded_model_prefix(result)
+        response=result.model_dump_json(exclude_unset=True), model_prefix=recorded_model_prefix(result)
     )
 
 
@@ -391,8 +391,8 @@ def _stored_response_fields(result: object) -> Mapping[str, object]:
     if not isinstance(result, SerializedResponse):
         return {"response": result}
     if result.model_prefix is None:
-        return {"response": result.response_json}
-    return {"response": result.response_json, LITELLM_MODEL_PREFIX_HIDDEN_PARAM: result.model_prefix}
+        return {"response": result.response}
+    return {"response": result.response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM: result.model_prefix}
 
 
 def _with_stored_model_prefix(response: object, entry: Mapping[str, object]) -> object:

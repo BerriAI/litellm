@@ -31,6 +31,7 @@ from litellm._logging import print_verbose, verbose_logger
 from litellm.caching import InMemoryCache
 from litellm.caching.caching import (
     S3Cache,
+    SerializedResponse,
     has_per_input_extra_body,
     kwargs_for_input,
     response_cache_phase,
@@ -41,7 +42,7 @@ from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_CACHE_EXCLUDED_PROVIDERS,
 )
-from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, recorded_model_prefix
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
@@ -380,6 +381,16 @@ def _stored_model_prefix(cached_result: object) -> str | None:
     entry: Final = as_str_mapping(cached_result)
     prefix: Final = entry.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM) if entry is not None else None
     return prefix if isinstance(prefix, str) else None
+
+
+def _with_bridged_model_prefix(result: object, logging_obj: object) -> object:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    entry: Final = as_str_mapping(result)
+    if entry is None or not isinstance(logging_obj, Logging):
+        return result
+    model_prefix: Final = recorded_model_prefix(logging_obj.bridged_model_response)
+    return result if model_prefix is None else SerializedResponse(response=entry, model_prefix=model_prefix)
 
 
 def _without_stored_model_prefix(cached_result: object) -> object:
@@ -1394,6 +1405,7 @@ class LLMCachingHandler:
 
         if stored_model_prefix is not None:
             _set_cached_hidden_param(cached_result, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, stored_model_prefix)
+            logging_obj.record_cached_model_prefix(stored_model_prefix)
         _set_cached_hidden_param(cached_result, "cache_hit", True)
 
         #########################################################
@@ -1512,7 +1524,10 @@ class LLMCachingHandler:
                     )
             else:
                 create_cache_write_task(
-                    lambda: cache.async_add_cache(result, **_CacheCallKwargs(**new_kwargs, **lookup_cache_key))
+                    lambda: cache.async_add_cache(
+                        _with_bridged_model_prefix(result, new_kwargs.get("litellm_logging_obj")),
+                        **_CacheCallKwargs(**new_kwargs, **lookup_cache_key),
+                    )
                 )
 
     def sync_set_cache(

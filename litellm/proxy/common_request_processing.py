@@ -2121,9 +2121,11 @@ _is_azure_model_router_request: Final = is_azure_model_router_request
 
 
 def _litellm_model_prefix(response: object, logging_obj: LiteLLMLoggingObj) -> str | None:
-    prefix: Final = get_hidden_params_dict(response).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM) or get_hidden_params_dict(
-        logging_obj.bridged_model_response
-    ).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+    prefix: Final = (
+        get_hidden_params_dict(response).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+        or get_hidden_params_dict(logging_obj.bridged_model_response).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+        or logging_obj.cached_model_prefix
+    )
     return prefix if isinstance(prefix, str) else None
 
 
