@@ -469,6 +469,7 @@ TEXT_COMPLETION_API_CALL_TYPES: Final = ("atext_completion", "text_completion")
 RERANK_API_CALL_TYPES: Final = (CallTypes.rerank.value, CallTypes.arerank.value)
 EXTRACTION_API_CALL_TYPES: Final = (CallTypes.extraction.value, CallTypes.aextraction.value)
 REALTIME_API_CALL_TYPES: Final = (CallTypes.arealtime.value,)
+SOCKET_OPEN_CALL_TYPES: Final = (*REALTIME_API_CALL_TYPES, CallTypes.aresponses_websocket.value)
 GOOGLE_GENAI_NATIVE_CALL_TYPES: Final = (
     CallTypes.generate_content.value,
     CallTypes.agenerate_content.value,
@@ -2976,7 +2977,7 @@ def estimate_tokens_and_unpriced_media(
     generates_no_output: Final = (
         _is_embedding_request(request_data, call_type)
         or call_type in EXTRACTION_API_CALL_TYPES
-        or call_type in REALTIME_API_CALL_TYPES
+        or call_type in SOCKET_OPEN_CALL_TYPES
     )
 
     base_output_floor: Final = no_max_tokens_output_floor(min_configured_tpm_limit)

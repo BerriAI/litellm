@@ -79,7 +79,11 @@ from litellm.redis.stores.rate_limits import (
     RateLimitScope,
     RateLimitStore,
 )
-from litellm.responses.streaming_iterator import _record_usage_for_failure
+from litellm.responses.streaming_iterator import (
+    ResponsesWsTokenLimits,
+    _record_usage_for_failure,
+    with_token_limit_checks,
+)
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.extraction import ExtractionResponse
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
@@ -3098,6 +3102,28 @@ async def test_the_socket_turn_check_ignores_request_limits_and_charges_nothing_
 
     assert _tokens_counted(handler, "api_key", api_key) == tokens_after_open
 
+
+
+@pytest.mark.asyncio
+async def test_a_socket_on_a_key_with_an_output_estimate_admits_a_turn_while_the_last_is_unsettled_v3() -> None:
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    api_key: Final = hash_token("sk-socket-output-estimate")
+    key: Final = UserAPIKeyAuth(api_key=api_key, tpm_limit=20000, metadata={"default_estimated_output_tokens": 8000})
+    await handler.async_pre_call_hook(
+        user_api_key_dict=key,
+        cache=local_cache,
+        data={"model": "gpt-5.4", "litellm_call_id": "socket-open"},
+        call_type=CallTypes.aresponses_websocket.value,
+    )
+    admit: Final = with_token_limit_checks(None, ResponsesWsTokenLimits((handler,), key, "gpt-5.4"), context_tokens=0)
+    assert admit is not None
+    hundred_token_turn: Final = {"input": "x" * 400}
+
+    _ = await admit(hundred_token_turn)
+    _ = await admit(hundred_token_turn)
+
+    assert _tokens_counted(handler, "api_key", api_key) == 1 + 2 * (100 + 8000)
 
 _REALTIME_MODEL: Final = "gpt-realtime"
 
@@ -7961,18 +7987,13 @@ async def test_a_closed_responses_websocket_gives_back_its_slot_and_tpm_reservat
     cache: Final = DualCache()
     handler, proxy_logging_obj = _responses_websocket_limiter(cache)
     api_key: Final = hash_token("sk-responses-websocket-close")
-    auth: Final = UserAPIKeyAuth(
-        api_key=api_key,
-        tpm_limit=100,
-        max_parallel_requests=1,
-        metadata={"default_estimated_output_tokens": 60},
-    )
+    auth: Final = UserAPIKeyAuth(api_key=api_key, tpm_limit=1, max_parallel_requests=1)
     tokens_key: Final = _counter("api_key", api_key)
     parallel_key: Final = RateLimitScope("api_key", api_key).gauge
 
     await _admit_responses_websocket(handler, cache, auth, "first-socket")
     reserved: Final = int(_local(handler, tokens_key) or 0)
-    assert 2 * reserved > 100
+    assert 2 * reserved > 1
     assert _gauge_in_flight(handler, _local(handler, parallel_key)) == 1
 
     async with _background_work_awaited():
