@@ -4,6 +4,7 @@ import contextlib
 import json
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -44,6 +45,7 @@ from litellm.llms.xai.realtime.transformation import XAIRealtimeNormalizer
 from litellm.llms.xai.realtime.usage_meter import XAIRealtimeUsageMeter
 
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
 from litellm.proxy.hooks.parallel_request_limiter_v3 import TagRateLimit
 from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.redis.stores.rate_limits import RateLimitScope
@@ -7109,6 +7111,34 @@ async def test_a_turn_over_deployment_capacity_is_refused_and_not_sent_upstream(
     assert [json.loads(call.args[0])["error"]["type"] for call in client_ws.send_text.await_args_list] == [
         "rate_limit_exceeded"
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_realtime_turn_is_refused_once_the_legacy_limiter_sees_the_key_minute_at_its_tpm_limit() -> None:
+    opened_at: Final = datetime(2026, 1, 1, 12, 34, 56)
+    legacy_limiter: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: opened_at
+    )
+    bucket: Final = f"hashed-key::{opened_at.strftime('%Y-%m-%d-%H-%M')}::request_count"
+    minute_usage: Final = {"current_requests": 1, "current_tpm": 1000, "current_rpm": 1}
+    await legacy_limiter.internal_usage_cache.async_set_cache(
+        key=bucket, value=dict(minute_usage), litellm_parent_otel_span=None
+    )
+    streaming, client_ws, backend_ws = _scripted_session(
+        legacy_limiter,
+        client_frames=(_CLIENT_RESPONSE_CREATE,),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+    )
+
+    await streaming.client_ack_messages()
+
+    backend_ws.send.assert_not_awaited()
+    assert [json.loads(call.args[0])["error"]["type"] for call in client_ws.send_text.await_args_list] == [
+        "rate_limit_exceeded"
+    ]
+    assert await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == (
+        minute_usage
+    )
 
 
 @pytest.mark.asyncio
