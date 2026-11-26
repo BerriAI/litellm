@@ -354,6 +354,7 @@ _DECLINED: Final = frozenset(
     {
         "MalformedRequestFieldError",
         "UnsupportedEndpointError",
+        "DocumentFetchError",
         "PreviousResponseNotReplayableError",
         *_IMAGE_ANSWERS_WITHOUT_AN_IMAGE,
     }

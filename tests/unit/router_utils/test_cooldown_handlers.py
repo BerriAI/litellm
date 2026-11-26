@@ -87,6 +87,7 @@ def _ctx_double(
         (litellm.APIConnectionError, False),
         (litellm.UnsupportedEndpointError, False),
         (PreviousResponseNotReplayableError, False),
+        (litellm.DocumentFetchError, False),
         (litellm.BadRequestError, True),
     ),
 )

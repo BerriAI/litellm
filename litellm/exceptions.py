@@ -424,6 +424,10 @@ class PreviousResponseNotReplayableError(BadRequestError):
     pass
 
 
+class DocumentFetchError(BadRequestError):
+    pass
+
+
 class EndpointNotSupportedByModelError(BadRequestError):
     def __init__(self, message: str, model: str, llm_provider: str = "") -> None:
         super().__init__(  # pyright: ignore[reportUnknownMemberType]  # inherited public exception constructor is untyped
@@ -1169,6 +1173,7 @@ LITELLM_EXCEPTION_TYPES: Final = [
     UnprocessableEntityError,
     UnsupportedParamsError,
     UnsupportedEndpointError,
+    DocumentFetchError,
     Timeout,
     PermissionDeniedError,
     RateLimitError,
