@@ -11,7 +11,9 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
@@ -386,6 +388,7 @@ class OllamaConfig(BaseConfig):
             model_response.choices[0].message.reasoning_content = reasoning_content
         model_response.created = int(time.time())
         model_response.model = "ollama/" + model
+        set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "ollama/")
         _prompt: Final = request_data.get("prompt", "")
         tokenizer: Final = encoding if encoding is not None else litellm.encoding
         prompt_tokens: Final = response_json.get(

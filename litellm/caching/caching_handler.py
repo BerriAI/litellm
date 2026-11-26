@@ -18,7 +18,7 @@ import asyncio
 import datetime
 import inspect
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Optional, Protocol, TypeVar
 
@@ -29,8 +29,18 @@ import litellm
 from litellm._internal_context import is_internal_call, post_response_phase
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching import InMemoryCache
-from litellm.caching.caching import S3Cache, has_per_input_extra_body, kwargs_for_input, response_cache_phase
-from litellm.constants import CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS, RESPONSE_CACHE_EXCLUDED_PROVIDERS
+from litellm.caching.caching import (
+    S3Cache,
+    cache_entry_json,
+    has_per_input_extra_body,
+    kwargs_for_input,
+    response_cache_phase,
+)
+from litellm.constants import (
+    CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
+    RESPONSE_CACHE_EXCLUDED_PROVIDERS,
+)
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
@@ -366,6 +376,15 @@ def _set_cached_hidden_param(response: object, key: str, value: object) -> None:
         hidden_params[key] = value
 
 
+def _stored_model_prefix(cached_result: object) -> str | None:
+    entry: Final = as_str_mapping(cached_result)
+    stored_hidden_params: Final = as_str_mapping(entry.get("_hidden_params")) if entry is not None else None
+    prefix: Final = (
+        stored_hidden_params.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM) if stored_hidden_params is not None else None
+    )
+    return prefix if isinstance(prefix, str) else None
+
+
 class _CachedEmbeddingRecord(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -376,6 +395,7 @@ class _CachedEmbeddingRecord(LiteLLMBaseModel):
     prompt_tokens: int | None
     prompt_tokens_details: dict | None
     format_version: int
+    litellm_model_prefix: str | None = None
 
 
 def _current_format_embedding_entry(entry: object) -> CachedEmbedding | None:
@@ -393,6 +413,7 @@ def _current_format_embedding_entry(entry: object) -> CachedEmbedding | None:
         "prompt_tokens": record.prompt_tokens,
         "prompt_tokens_details": record.prompt_tokens_details,
         "format_version": record.format_version,
+        "litellm_model_prefix": record.litellm_model_prefix,
     }
     return cached
 
@@ -817,6 +838,13 @@ class LLMCachingHandler:
                 return cr["model"]
         return None
 
+    @staticmethod
+    def _model_prefix_from_cached_results(cached_result: Sequence[CachedEmbedding | None]) -> str | None:
+        entries: Final = (as_str_mapping(cr) for cr in cached_result)
+        first_with_model: Final = next((entry for entry in entries if entry is not None and entry.get("model")), None)
+        prefix: Final = None if first_with_model is None else first_with_model.get("litellm_model_prefix")
+        return prefix if isinstance(prefix, str) else None
+
     def _process_async_embedding_cached_response(
         self,
         final_embedding_cached_response: EmbeddingResponse | None,
@@ -861,11 +889,15 @@ class LLMCachingHandler:
             model_name = self._extract_model_from_cached_results(non_null_list)
             if not model_name:
                 model_name = kwargs.get("model")
+            model_prefix: Final = self._model_prefix_from_cached_results(cached_result)
             final_embedding_cached_response = EmbeddingResponse(
                 model=model_name,
                 data=[None] * len(kwargs_input_as_list),
+                hidden_params={
+                    "cache_hit": True,
+                    **({} if model_prefix is None else {LITELLM_MODEL_PREFIX_HIDDEN_PARAM: model_prefix}),
+                },
             )
-            final_embedding_cached_response.hidden_params["cache_hit"] = True
 
             prompt_tokens = 0
             aggregated_details: dict | None = None
@@ -1242,6 +1274,7 @@ class LLMCachingHandler:
         """
         from litellm.utils import convert_to_model_response_object
 
+        stored_model_prefix: Final = _stored_model_prefix(cached_result)
         if (call_type == CallTypes.acompletion.value or call_type == CallTypes.completion.value) and isinstance(
             cached_result, dict
         ):
@@ -1350,6 +1383,8 @@ class LLMCachingHandler:
                 else:
                     cached_result = response_obj
 
+        if stored_model_prefix is not None:
+            _set_cached_hidden_param(cached_result, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, stored_model_prefix)
         _set_cached_hidden_param(cached_result, "cache_hit", True)
 
         #########################################################
@@ -1457,7 +1492,7 @@ class LLMCachingHandler:
                         )
                     )
                 else:
-                    result_json: Final = result.model_dump_json(exclude_unset=True)
+                    result_json: Final = cache_entry_json(result)
                     create_cache_write_task(
                         lambda: cache.async_add_cache(
                             result_json,

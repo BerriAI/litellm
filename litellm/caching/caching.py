@@ -28,9 +28,15 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import current_service_target, service_target
 from litellm._logging import verbose_logger
-from litellm.constants import CACHED_STREAMING_CHUNK_DELAY, CALLER_MESSAGE_COUNT_KEY, SEMANTIC_CACHE_POLICY_KEY
+from litellm.constants import (
+    CACHED_STREAMING_CHUNK_DELAY,
+    CALLER_MESSAGE_COUNT_KEY,
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
+    SEMANTIC_CACHE_POLICY_KEY,
+)
 from litellm.integrations.otel.runtime import phase_span
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
     embeds_thought_signature_in_tool_call_id,
@@ -96,6 +102,7 @@ class _UnvalidatedCachedEmbedding(TypedDict):
     prompt_tokens_details: ReadOnly[Mapping[str, object] | None]
     format_version: ReadOnly[int]
     object: ReadOnly[object]
+    litellm_model_prefix: ReadOnly[str | None]
 
 
 def _embedding_item(response: _SupportsEmbeddingData, index: int) -> object:
@@ -365,6 +372,23 @@ def with_caller_message_count(request_kwargs: Mapping[str, object], count: int |
 
 
 _PER_INPUT_EXTRA_BODY_PROVIDERS: Final = frozenset(("gemini", "vertex_ai", "vertex_ai_beta"))
+
+
+def _recorded_model_prefix(result: object) -> str | None:
+    recorded_model_prefix: Final = (get_hidden_params(result) or {}).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+    return recorded_model_prefix if isinstance(recorded_model_prefix, str) else None
+
+
+def cache_entry_json(result: BaseModel) -> str:
+    recorded_model_prefix: Final = _recorded_model_prefix(result)
+    if recorded_model_prefix is None:
+        return result.model_dump_json(exclude_unset=True)
+    return json.dumps(
+        {
+            **result.model_dump(mode="json", exclude_unset=True),
+            "_hidden_params": {LITELLM_MODEL_PREFIX_HIDDEN_PARAM: recorded_model_prefix},
+        }
+    )
 
 
 def has_per_input_extra_body(kwargs: Mapping[str, object]) -> bool:
@@ -1082,7 +1106,7 @@ class Cache:
                 cache_key = self.get_cache_key(**kwargs)
             if cache_key is not None:
                 if isinstance(result, BaseModel):
-                    result = result.model_dump_json(exclude_unset=True)
+                    result = cache_entry_json(result)
 
                 ## DEFAULT TTL ##
                 if self.ttl is not None:
@@ -1174,6 +1198,7 @@ class Cache:
         model: str | None,
         prompt_tokens: int | None = None,
         prompt_tokens_details: Mapping[str, object] | None = None,
+        model_prefix: str | None = None,
     ) -> _UnvalidatedCachedEmbedding:
         """
         Convert any embedding response into the standardized CachedEmbedding TypedDict format.
@@ -1188,6 +1213,7 @@ class Cache:
                 "prompt_tokens": prompt_tokens,
                 "prompt_tokens_details": prompt_tokens_details,
                 "format_version": EMBEDDING_CACHE_FORMAT_VERSION,
+                "litellm_model_prefix": model_prefix,
             }
             return cached
         except KeyError as e:
@@ -1300,6 +1326,7 @@ class Cache:
             model_name,
             prompt_tokens=prompt_tokens,
             prompt_tokens_details=prompt_tokens_details,
+            model_prefix=_recorded_model_prefix(result),
         )
 
         _, cached_data, kwargs = self._add_cache_logic(

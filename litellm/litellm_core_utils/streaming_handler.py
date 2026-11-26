@@ -24,6 +24,7 @@ import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import (
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     PROVIDER_FINISH_REASONS_HIDDEN_PARAM,
     STREAM_CHUNK_CHOICE_FIELDS,
     STREAM_FINISH_CHOICE_FIELDS,
@@ -660,10 +661,12 @@ class CustomStreamWrapper:
 
         _cached_logging_provider: Final = self.logging_obj.model_call_details.get("custom_llm_provider", None)
         self._cached_logging_llm_provider: str | None = _cached_logging_provider
-        _effective_model = model or ""
-        if custom_llm_provider == "openai" and custom_llm_provider != _cached_logging_provider:
-            _effective_model = f"{_cached_logging_provider}/{_effective_model}"
-        self._cached_model_name: str = _effective_model
+        self._cached_model_prefix: Final = (
+            f"{_cached_logging_provider}/"
+            if custom_llm_provider == "openai" and custom_llm_provider != _cached_logging_provider
+            else ""
+        )
+        self._cached_model_name: str = self._cached_model_prefix + (model or "")
 
         # Snapshot assumes self._hidden_params is populated from litellm_params
         # at init and never mutated during the stream. If that ever changes,
@@ -1158,6 +1161,11 @@ class CustomStreamWrapper:
     ) -> ModelResponseStream:
         _model: Final = self._served_openrouter_model() or self._cached_model_name
         _logging_obj_llm_provider: Final = self._cached_logging_llm_provider
+        recorded_model_prefix: Final = (
+            {LITELLM_MODEL_PREFIX_HIDDEN_PARAM: self._cached_model_prefix}
+            if self._cached_model_prefix and _model == self._cached_model_name
+            else {}
+        )
 
         if chunk is not None:
             chunk.pop("model", None)
@@ -1191,12 +1199,14 @@ class CustomStreamWrapper:
                 **hidden_params,
                 "custom_llm_provider": _logging_obj_llm_provider,
                 "created_at": time.time(),
+                **recorded_model_prefix,
                 **self._base_hidden_params,
             }
         else:
             model_response.hidden_params = {
                 "custom_llm_provider": _logging_obj_llm_provider,
                 "created_at": time.time(),
+                **recorded_model_prefix,
                 **self._base_hidden_params,
             }
 

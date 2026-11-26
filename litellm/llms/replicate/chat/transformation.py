@@ -7,7 +7,8 @@ from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
-from litellm.constants import REPLICATE_MODEL_NAME_WITH_ID_LENGTH
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, REPLICATE_MODEL_NAME_WITH_ID_LENGTH
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
@@ -283,6 +284,7 @@ class ReplicateConfig(BaseConfig):
             count_response_tokens=True,
         )
         model_response.model = "replicate/" + model
+        set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "replicate/")
         usage: Final = Usage(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
