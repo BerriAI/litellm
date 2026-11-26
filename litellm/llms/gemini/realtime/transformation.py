@@ -418,21 +418,23 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
         return normalized
 
-    @staticmethod
-    def _model_cost_entry(model: str) -> Mapping[str, object]:
+    @classmethod
+    def _cost_map_provider_prefixes(cls) -> tuple[str, ...]:
+        return ("gemini",)
+
+    @classmethod
+    def _model_cost_entry(cls, model: str) -> Mapping[str, object]:
         model_cost: Final[Mapping[str, Mapping[str, object]]] = litellm.model_cost
         stripped: Final = model.split("/", 1)[-1]
-        return (
-            model_cost.get(model)
-            or model_cost.get(stripped)
-            or model_cost.get(f"gemini/{stripped}")
-            or model_cost.get(f"vertex_ai/{stripped}")
-            or {}
-        )
+        prefixed: Final = tuple(f"{prefix}/{stripped}" for prefix in cls._cost_map_provider_prefixes())
+        for key in (model, stripped, *prefixed):
+            if entry := model_cost.get(key):
+                return entry
+        return {}
 
-    @staticmethod
-    def _is_audio_only_live_model(model: str) -> bool:
-        entry: Final = GeminiRealtimeConfig._model_cost_entry(model)
+    @classmethod
+    def _is_audio_only_live_model(cls, model: str) -> bool:
+        entry: Final = cls._model_cost_entry(model)
         return bool(entry.get("gemini_native_audio") or entry.get("gemini_audio_only_live"))
 
     @staticmethod
@@ -446,45 +448,42 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             and "audio" not in output_modalities
         )
 
-    @staticmethod
-    def _is_text_only_live_model(model: str) -> bool:
-        entry: Final = GeminiRealtimeConfig._model_cost_entry(model)
-        return entry.get("mode") == "audio_transcription" or GeminiRealtimeConfig._is_realtime_text_output_entry(entry)
+    @classmethod
+    def _is_text_only_live_model(cls, model: str) -> bool:
+        entry: Final = cls._model_cost_entry(model)
+        return entry.get("mode") == "audio_transcription" or cls._is_realtime_text_output_entry(entry)
 
-    @staticmethod
-    def _is_transcription_live_model(model: str) -> bool:
-        entry: Final = GeminiRealtimeConfig._model_cost_entry(model)
+    @classmethod
+    def _is_transcription_live_model(cls, model: str) -> bool:
+        entry: Final = cls._model_cost_entry(model)
         return entry.get("mode") == "audio_transcription" or (
-            GeminiRealtimeConfig._is_realtime_text_output_entry(entry)
-            and entry.get("supported_modalities") == ["audio"]
+            cls._is_realtime_text_output_entry(entry) and entry.get("supported_modalities") == ["audio"]
         )
 
-    @staticmethod
-    def _default_response_modality(model: str) -> GeminiResponseModalities:
-        return "TEXT" if GeminiRealtimeConfig._is_text_only_live_model(model) else "AUDIO"
+    @classmethod
+    def _default_response_modality(cls, model: str) -> GeminiResponseModalities:
+        return "TEXT" if cls._is_text_only_live_model(model) else "AUDIO"
 
-    @staticmethod
-    def _coerce_response_modalities(model: str, modalities: Sequence[object]) -> tuple[str, ...]:
+    @classmethod
+    def _coerce_response_modalities(cls, model: str, modalities: Sequence[object]) -> tuple[str, ...]:
         """Swap responseModalities a Live model cannot produce: TEXT to AUDIO for
         audio-only models, AUDIO to TEXT for text-only ones (e.g. transcribe-live)."""
         normalized: Final = tuple(
             modality.upper() if isinstance(modality, str) else str(modality).upper() for modality in modalities
         )
-        if GeminiRealtimeConfig._is_audio_only_live_model(model) and "TEXT" in normalized:
+        if cls._is_audio_only_live_model(model) and "TEXT" in normalized:
             return tuple(modality for modality in normalized if modality != "TEXT") or ("AUDIO",)
-        if GeminiRealtimeConfig._is_text_only_live_model(model) and "AUDIO" in normalized:
+        if cls._is_text_only_live_model(model) and "AUDIO" in normalized:
             return tuple(modality for modality in normalized if modality != "AUDIO") or ("TEXT",)
         return normalized
 
-    @staticmethod
-    def _finalize_gemini_live_setup(model: str, setup: dict[str, object]) -> dict[str, object]:
+    @classmethod
+    def _finalize_gemini_live_setup(cls, model: str, setup: dict[str, object]) -> dict[str, object]:
         generation_config: Final = setup.get("generationConfig")
         if isinstance(generation_config, dict):
             modalities: Final = generation_config.get("responseModalities")
             if isinstance(modalities, list):
-                generation_config["responseModalities"] = GeminiRealtimeConfig._coerce_response_modalities(
-                    model, modalities
-                )
+                generation_config["responseModalities"] = cls._coerce_response_modalities(model, modalities)
         return setup
 
     def _handle_session_update(
@@ -517,7 +516,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
         if session_configuration_request is None:
             generation_config: Final = new_overrides.setdefault("generationConfig", {})
-            generation_config.setdefault("responseModalities", [GeminiRealtimeConfig._default_response_modality(model)])
+            generation_config.setdefault("responseModalities", [self._default_response_modality(model)])
             new_overrides.setdefault("inputAudioTranscription", {})
             new_overrides["model"] = f"models/{model}"
             verbose_logger.debug("Gemini Realtime: Sending initial setup with tools to backend")
@@ -1695,9 +1694,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         ```
         """
 
-        response_modalities: Final[list[GeminiResponseModalities]] = [
-            GeminiRealtimeConfig._default_response_modality(model)
-        ]
+        response_modalities: Final[list[GeminiResponseModalities]] = [self._default_response_modality(model)]
         output_audio_transcription: Final = False
         # if "audio" in model: ## UNCOMMENT THIS WHEN AUDIO IS SUPPORTED
         #     output_audio_transcription = True

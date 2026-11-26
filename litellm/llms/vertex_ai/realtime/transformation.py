@@ -47,6 +47,10 @@ class VertexAIRealtimeConfig(GeminiRealtimeConfig):
     def _include_function_response_id(self) -> bool:
         return False
 
+    @classmethod
+    def _cost_map_provider_prefixes(cls) -> tuple[str, ...]:
+        return ("vertex_ai", "gemini")
+
     # ------------------------------------------------------------------
     # URL
     # ------------------------------------------------------------------
