@@ -1541,19 +1541,64 @@ _RESPONSES_ANSWERS: Final = _responses_round(
     492,
     432,
 )
+_RESPONSES_ASKS_FOR_ADD: Final = _responses_round(
+    (
+        {
+            "type": "function_call",
+            "id": "fc_add",
+            "call_id": "toolu_add",
+            "name": "add",
+            "arguments": '{"a": 2, "b": 3}',
+            "status": "completed",
+        },
+    ),
+    205,
+    31,
+)
+_RESPONSES_FINAL: Final = _responses_round(
+    (
+        {
+            "type": "message",
+            "id": "msg_final",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Two and three make five", "annotations": []}],
+        },
+    ),
+    611,
+    57,
+)
 _SEARCH_HOST: Final = "api.perplexity.ai"
 _BRIDGED_PRICING: Final = MappingProxyType({"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6})
 
 
 @pytest.mark.parametrize(
-    ("model", "rounds", "pricing"),
+    ("model", "rounds", "pricing", "stream"),
     [
-        pytest.param(_ROUNDS_MODEL, (_SEARCHES, _ANSWERS), MappingProxyType({}), id="search-answers"),
+        pytest.param(_ROUNDS_MODEL, (_SEARCHES, _ANSWERS), MappingProxyType({}), False, id="search-answers"),
         pytest.param(
-            _ROUNDS_MODEL, (_SEARCHES, _ASKS_FOR_ADD, _ANSWERS), MappingProxyType({}), id="search-then-mcp-round"
+            _ROUNDS_MODEL, (_SEARCHES, _ASKS_FOR_ADD, _ANSWERS), MappingProxyType({}), False, id="search-then-mcp-round"
         ),
         pytest.param(
-            _RESPONSES_MODEL, (_RESPONSES_SEARCHES, _RESPONSES_ANSWERS), _BRIDGED_PRICING, id="responses-model-searches"
+            _RESPONSES_MODEL,
+            (_RESPONSES_SEARCHES, _RESPONSES_ANSWERS),
+            _BRIDGED_PRICING,
+            False,
+            id="responses-model-searches",
+        ),
+        pytest.param(
+            _RESPONSES_MODEL,
+            (_RESPONSES_SEARCHES, _RESPONSES_ANSWERS),
+            _BRIDGED_PRICING,
+            True,
+            id="responses-model-searches-streamed",
+        ),
+        pytest.param(
+            _RESPONSES_MODEL,
+            (_RESPONSES_SEARCHES, _RESPONSES_ASKS_FOR_ADD, _RESPONSES_FINAL),
+            _BRIDGED_PRICING,
+            False,
+            id="responses-model-searches-then-mcp-round",
         ),
     ],
 )
@@ -1564,6 +1609,7 @@ async def test_auto_execute_bills_a_web_search_inside_its_rounds_once(
     model: str,
     rounds: Sequence[Mapping[str, object]],
     pricing: Mapping[str, object],
+    stream: bool,
 ):
     from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
 
@@ -1589,11 +1635,13 @@ async def test_auto_execute_bills_a_web_search_inside_its_rounds_once(
             api_key="sk-mcp-messages-rounds",
             api_base=f"https://{_ROUNDS_HOST}{_API_PATH.get(model, '')}",
             client=AsyncHTTPHandler(),
+            stream=stream,
             **pricing,
         )
         await _served(result)
     await recorder.settled(logged=3)
     rows: Final = recorder.logged
+    spend_rows: Final = recorder.spend_rows
     monkeypatch.setattr(litellm, "callbacks", [])
     plain_rows: Final = await _plain_rows(respx_mock, monkeypatch, rounds, model, pricing)
 
@@ -1608,6 +1656,8 @@ async def test_auto_execute_bills_a_web_search_inside_its_rounds_once(
     assert sum(row["response_cost"] for row in model_rows) == pytest.approx(
         sum(plain["response_cost"] for plain in plain_rows)
     )
+    if model == _RESPONSES_MODEL:
+        assert len({row["request_id"] for row in spend_rows if row["call_type"] != "asearch"}) == len(model_rows)
 
 
 @pytest.mark.parametrize("stream", [False, True])
