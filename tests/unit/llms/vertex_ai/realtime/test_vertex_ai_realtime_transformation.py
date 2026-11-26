@@ -881,6 +881,62 @@ def test_vertex_text_only_live_model_default_setup_requests_text_when_deployment
     assert cfg.unbilled_usage_on_session_close(_SYNTHETIC_TRANSCRIBE_MODEL) is not None
 
 
+def _register_realtime_mode_vertex_deployment(model: str) -> None:
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "transcribe-live",
+                "litellm_params": {"model": f"vertex_ai/{model}", "vertex_project": "my-proj"},
+                "model_info": {"mode": "realtime"},
+            }
+        ]
+    )
+
+
+def test_vertex_reads_live_fields_missing_from_the_vertex_row_from_the_ai_studio_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            f"vertex_ai/{_SYNTHETIC_TRANSCRIBE_MODEL}": {
+                "litellm_provider": "vertex_ai",
+                "mode": "audio_transcription",
+            },
+            f"gemini/{_SYNTHETIC_TRANSCRIBE_MODEL}": {
+                "litellm_provider": "gemini",
+                "mode": "audio_transcription",
+                "supported_endpoints": ["/v1/realtime"],
+                "supported_modalities": ["audio"],
+                "supported_output_modalities": ["text"],
+            },
+        },
+    )
+    _register_realtime_mode_vertex_deployment(_SYNTHETIC_TRANSCRIBE_MODEL)
+
+    cfg: Final = _vertex_config()
+    setup: Final = json.loads(cfg.session_configuration_request(_SYNTHETIC_TRANSCRIBE_MODEL))["setup"]
+    cfg.transform_realtime_request(_audio_append_message(96000), _SYNTHETIC_TRANSCRIBE_MODEL)
+
+    assert setup["generationConfig"]["responseModalities"] == ["TEXT"]
+    assert cfg.unbilled_usage_on_session_close(_SYNTHETIC_TRANSCRIBE_MODEL) is not None
+
+
+@pytest.mark.parametrize("model", ["gemini-3.5-transcribe-live", "gemini-3.5-transcribe-live-preview"])
+def test_vertex_transcribe_live_deployment_in_realtime_mode_requests_text_on_the_bundled_cost_map(
+    local_model_cost_map: None, model: str
+) -> None:
+    _register_realtime_mode_vertex_deployment(model)
+
+    cfg: Final = _vertex_config()
+    setup: Final = json.loads(cfg.session_configuration_request(model))["setup"]
+    cfg.transform_realtime_request(_audio_append_message(96000), model)
+
+    assert setup["generationConfig"]["responseModalities"] == ["TEXT"]
+    assert cfg.unbilled_usage_on_session_close(model) is not None
+
+
 @pytest.mark.parametrize("mode", ["realtime", "chat"])
 def test_vertex_text_output_live_chat_model_requests_text_without_estimated_transcription_usage(
     monkeypatch: pytest.MonkeyPatch, mode: str
