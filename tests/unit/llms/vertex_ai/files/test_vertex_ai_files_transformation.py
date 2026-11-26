@@ -2933,6 +2933,234 @@ def test_drop_params_keeps_json_schema_literals_whole_while_dropping_annotations
     }
 
 
+_OPTIONAL_TAGS: Final = MappingProxyType(
+    {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}], "title": "Tags"}
+)
+_OPTIONAL_TAGS_ALIGNED: Final = MappingProxyType(
+    {
+        "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null", "items": {"type": "string"}}],
+        "title": "Tags",
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("field", "uploaded_field"),
+    [
+        (_OPTIONAL_TAGS, _OPTIONAL_TAGS_ALIGNED),
+        (
+            {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+            {"anyOf": [{"type": "string", "items": {"type": "string"}}, {"type": "array", "items": {"type": "string"}}]},
+        ),
+        (
+            {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]},
+            {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "null", "format": "date-time"}]},
+        ),
+        (
+            {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "string", "maxLength": 3}]},
+            {
+                "oneOf": [
+                    {"type": "integer", "minimum": 0, "maxLength": 3},
+                    {"type": "string", "maxLength": 3, "minimum": 0},
+                ]
+            },
+        ),
+        (
+            {"type": "array", "prefixItems": [{"type": "string", "format": "date"}, {"type": "integer", "minimum": 1}]},
+            {
+                "type": "array",
+                "prefixItems": [
+                    {"type": "string", "format": "date", "minimum": 1},
+                    {"type": "integer", "minimum": 1, "format": "date"},
+                ],
+            },
+        ),
+        (
+            {
+                "anyOf": [
+                    {
+                        "type": "array",
+                        "items": {"anyOf": [{"type": "array", "items": {"type": "integer", "minimum": 1}}, {"type": "null"}]},
+                    },
+                    {"type": "null"},
+                ]
+            },
+            {
+                "anyOf": [
+                    {
+                        "type": "array",
+                        "items": {
+                            "anyOf": [
+                                {"type": "array", "items": {"type": "integer", "minimum": 1}},
+                                {"type": "null", "items": {"type": "integer", "minimum": 1}},
+                            ]
+                        },
+                    },
+                    {"type": "null", "items": {}},
+                ]
+            },
+        ),
+        (
+            {"anyOf": [{"type": "string", "description": "a name"}, {"type": "integer", "description": "an id"}]},
+            {"anyOf": [{"type": "string", "description": "a name"}, {"type": "integer", "description": "an id"}]},
+        ),
+        (
+            {"anyOf": [{"type": "string", "default": None}, {"type": "object", "default": {"city": "Paris"}}]},
+            {"anyOf": [{"type": "string", "default": None}, {"type": "object", "default": {"city": "Paris"}}]},
+        ),
+        (
+            {"anyOf": [{"type": "array", "prefixItems": None}, {"type": "array", "prefixItems": [{"type": "string"}]}]},
+            {"anyOf": [{"type": "array", "prefixItems": None}, {"type": "array", "prefixItems": [{"type": "string"}]}]},
+        ),
+    ],
+    ids=[
+        "optional_list",
+        "string_or_list",
+        "optional_datetime",
+        "integer_or_string",
+        "tuple_items",
+        "nested_optional_lists",
+        "already_aligned",
+        "null_beside_object",
+        "null_beside_schema_list",
+    ],
+)
+def test_a_json_schema_union_gives_each_branch_the_keys_its_siblings_set_that_do_not_apply_to_it(
+    config: VertexAIFilesConfig, field: Mapping[str, object], uploaded_field: Mapping[str, object]
+) -> None:
+    """Vertex loads a batch file into BigQuery, which merges the keys of every anyOf branch, so one Optional[list[str]]
+    field failed its row with 'schema at properties.tags.anyOf.1.items must be a boolean or an object'"""
+    assert _uploaded_json_schema(
+        config, _GEMINI_DEPLOYMENT, {"type": "object", "properties": {"tags": dict(field)}}
+    ) == {"type": "object", "properties": {"tags": uploaded_field}}
+
+
+def test_a_json_schema_optional_object_gives_its_null_branch_the_objects_keys_but_not_its_required_list(
+    config: VertexAIFilesConfig,
+) -> None:
+    address_keys: Final = {
+        "title": "Address",
+        "description": "A mailing address",
+        "properties": {
+            "city": {"type": "string", "title": "City"},
+            "zip": {"type": "string", "pattern": "^[0-9]{5}$", "examples": ["94133"]},
+        },
+        "additionalProperties": False,
+    }
+    address: Final = {"type": "object", **address_keys, "required": ["city"]}
+    schema: Final = {"type": "object", "properties": {"address": {"anyOf": [address, {"type": "null"}]}}}
+
+    assert _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, schema) == {
+        "type": "object",
+        "properties": {
+            "address": {
+                "anyOf": [
+                    address,
+                    {
+                        "type": "null",
+                        **address_keys,
+                        "properties": {
+                            "city": {"type": "string", "title": "City"},
+                            "zip": {"type": "string", "pattern": "^[0-9]{5}$"},
+                        },
+                    },
+                ]
+            }
+        },
+    }
+
+
+def test_a_responses_row_json_schema_union_gives_each_branch_the_keys_its_siblings_set(
+    config: VertexAIFilesConfig,
+) -> None:
+    entry: Final = _responses_entry(
+        {
+            "model": "gemini-2.5-flash",
+            "input": "hi",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "post",
+                    "schema": {"type": "object", "properties": {"tags": dict(_OPTIONAL_TAGS)}},
+                }
+            },
+        }
+    )
+
+    (row,) = TypeAdapter(tuple[dict[str, object]]).validate_python(_uploaded_rows(config, _GEMINI_DEPLOYMENT, [entry]))
+
+    assert TypeAdapter(dict[str, object]).validate_python(_request_of(row)["generation_config"])[
+        "response_json_schema"
+    ] == {"type": "object", "properties": {"tags": _OPTIONAL_TAGS_ALIGNED}}
+
+
+@pytest.mark.parametrize(
+    ("field", "reason"),
+    [
+        (
+            {
+                "anyOf": [
+                    {"type": "object", "properties": {"bark": {"type": "boolean"}}},
+                    {"type": "object", "properties": {"meow": {"type": "boolean"}}},
+                ]
+            },
+            r"only some of them set properties\.bark",
+        ),
+        ({"anyOf": [{}, {"type": "null"}]}, r"only some of them set type"),
+        ({"anyOf": [{"type": ["string", "null"]}, {"type": "integer"}]}, r"set type to different kinds"),
+        (
+            {"anyOf": [{"type": "array", "items": True}, {"type": "array", "items": {"type": "string"}}]},
+            r"set items to different kinds",
+        ),
+        ({"anyOf": [True, {"type": "string"}]}, r"some of them are objects and others are not"),
+    ],
+    ids=[
+        "objects_with_different_properties",
+        "untyped_branch",
+        "type_list_beside_type_name",
+        "boolean_items_beside_schema_items",
+        "boolean_branch_beside_schema_branch",
+    ],
+)
+def test_a_json_schema_union_bigquery_cannot_merge_answers_400_even_with_drop_params(
+    config: VertexAIFilesConfig, field: Mapping[str, object], reason: str
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    schema: Final = {"type": "object", "properties": {"pet": field}}
+    with pytest.raises(VertexAIError, match=rf"line 1 .*properties\.pet\.anyOf.*{reason}") as exc_info:
+        _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, "drop_params": True}, [_schema_entry(schema)])
+    assert exc_info.value.status_code == 400
+
+
+def test_a_json_schema_union_that_grows_past_the_inlining_budget_once_aligned_answers_400(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    lines: Final = {f"line_{index}": {"type": "string", "description": "x" * 100} for index in range(1000)}
+    address: Final = {"type": "object", "properties": lines}
+    schema: Final = {"type": "object", "properties": {"address": {"anyOf": [address, *[{"type": "null"}] * 100]}}}
+
+    with pytest.raises(VertexAIError, match=r"line 1 .*json_schema grows by more than") as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema)])
+    assert exc_info.value.status_code == 400
+
+
+def test_a_json_schema_nested_past_the_recursion_cap_answers_400(config: VertexAIFilesConfig) -> None:
+    from functools import reduce
+
+    from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    nested: Final = reduce(
+        lambda inner, _: {"type": "array", "items": inner}, range(DEFAULT_MAX_RECURSE_DEPTH), {"type": "string"}
+    )
+
+    with pytest.raises(VertexAIError, match=rf"line 1 .*json_schema nests deeper than {DEFAULT_MAX_RECURSE_DEPTH}"):
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry({"type": "object", "properties": {"grid": nested}})])
+
+
 _DEEPWIKI_SERVER: Final = {"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"}
 _RESPONSES_WEATHER_TOOL: Final = {"type": "function", "name": "get_weather", "parameters": {"type": "object"}}
 
