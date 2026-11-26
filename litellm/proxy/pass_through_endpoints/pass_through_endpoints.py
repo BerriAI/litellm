@@ -5126,13 +5126,12 @@ class InitPassThroughEndpointHelpers:
         ``get_request_route()`` (already stripped); prefixed ``request.url.path``
         values are stripped via ``normalize_route_for_root_path``.
         """
-        normalized_route: Final = normalize_route_for_root_path(route)
-        return normalized_route if normalized_route is not None else route
+        return normalize_route_for_root_path(route)
 
     @staticmethod
     def is_builtin_pass_through_route(route: str) -> bool:
         normalized_route: Final = normalize_route_for_root_path(route)
-        if normalized_route is not None and any(
+        if any(
             normalized_route.startswith(mapped_route) for mapped_route in LiteLLMRoutes.mapped_pass_through_routes.value
         ):
             return True

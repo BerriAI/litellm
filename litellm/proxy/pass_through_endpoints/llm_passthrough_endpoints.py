@@ -3821,7 +3821,7 @@ async def anthropic_route_auth_header() -> Mapping[str, str] | None:
 
 
 async def anthropic_route_uses_client_oauth(request: Request, user_api_key_dict: UserAPIKeyAuth) -> bool:
-    route: Final = normalize_route_for_root_path(request.url.path) or request.url.path
+    route: Final = normalize_route_for_root_path(request.url.path)
     if route.startswith("/anthropic/claude-code/"):
         return is_anthropic_oauth_key(request.headers.get("authorization"))
     await _upstream_headers_for_anthropic_route(request, user_api_key_dict, await anthropic_route_auth_header())
@@ -4664,7 +4664,7 @@ async def openai_websocket_proxy_route(
         custom_headers=custom_headers,
         user_api_key_dict=user_api_key_dict,
         forward_headers=False,
-        endpoint=normalize_route_for_root_path(websocket.url.path) or websocket.url.path,
+        endpoint=normalize_route_for_root_path(websocket.url.path),
         accept_websocket=False,
         client_frame_model_gate=frame_model_gate,
         upstream_frame_kind=openai_websocket_frame_kind,

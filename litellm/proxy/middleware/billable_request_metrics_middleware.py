@@ -21,6 +21,7 @@ from enum import Enum
 from typing import Final, Literal, Protocol, runtime_checkable
 
 from starlette.requests import Request
+from starlette.routing import get_route_path
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
@@ -113,7 +114,7 @@ def _extract_model_id(headers: Sequence[tuple[bytes, bytes]]) -> str | None:
 
 
 class _RequestLineFields(Protocol):
-    def get(self, key: Literal["path", "method"], default: str, /) -> str: ...
+    def get(self, key: Literal["method"], default: str, /) -> str: ...
 
 
 class _ResponseStartFields(Protocol):
@@ -200,7 +201,7 @@ class BillableRequestMetricsMiddleware:
             return
 
         request_line: Final = _request_line_fields(scope)
-        path: Final = request_line.get("path", "")
+        path: Final = get_route_path(scope)
         method: Final = request_line.get("method", "POST")
         classification: Final = classify_billable_request(path, method)
         relay_prefix: Final = billable_route_management_call_prefix(path, method) if classification is None else None
