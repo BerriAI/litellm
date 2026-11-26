@@ -95,6 +95,7 @@ jobs:
     timeout-minutes: 150
     permissions:
       contents: read
+      pull-requests: read
     outputs:
       drafts: ${{ steps.agent.outputs.drafts }}
     steps:

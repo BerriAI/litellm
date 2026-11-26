@@ -3,3 +3,9 @@ model_list:
     litellm_params:
       model: anthropic/claude-opus-5-5
       api_key: os.environ/ANTHROPIC_API_KEY
+
+router_settings:
+  provider_budget_config:
+    anthropic:
+      budget_limit: 20
+      time_period: 1d
