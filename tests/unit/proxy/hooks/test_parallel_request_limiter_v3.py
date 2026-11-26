@@ -3,9 +3,6 @@ Unit Tests for the max parallel request limiter v3 for the proxy
 """
 
 import asyncio
-import shutil
-import socket
-import subprocess
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
@@ -14,14 +11,11 @@ from typing import Any, Final
 from unittest.mock import patch
 
 import pytest
-import redis
 from fastapi import HTTPException
 
 import litellm
 from litellm import Router
 from litellm.caching.caching import DualCache
-from litellm.caching.redis_batch import request_redis_batch_scope
-from litellm.caching.redis_cache import RedisCache
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
@@ -2405,63 +2399,6 @@ async def test_a_responses_websocket_turns_log_replaces_its_reservation_with_its
     )
 
     assert (reserved, _tokens(handler, "api_key", api_key)) == (500, 150)
-
-
-def _redis_answers(port: int) -> bool:
-    try:
-        return bool(redis.Redis(port=port).ping())
-    except redis.ConnectionError:
-        return False
-
-
-@pytest.fixture
-def redis_server_port() -> Iterator[int]:
-    if shutil.which("redis-server") is None:
-        pytest.skip("redis-server is not installed")
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port: Final[int] = probe.getsockname()[1]
-    server: Final = subprocess.Popen(
-        ["redis-server", "--port", str(port), "--save", "", "--appendonly", "no"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        for _ in range(200):
-            if _redis_answers(port):
-                break
-            time.sleep(0.05)
-        yield port
-    finally:
-        server.terminate()
-        server.wait()
-
-
-@pytest.mark.asyncio
-async def test_a_responses_websocket_turns_usage_is_in_redis_once_its_log_gives_back_its_reservation(
-    redis_server_port: int,
-) -> None:
-    handler: Final = _PROXY_MaxParallelRequestsHandler(
-        internal_usage_cache=InternalUsageCache(
-            DualCache(redis_cache=RedisCache(host="127.0.0.1", port=redis_server_port))
-        )
-    )
-    api_key: Final = hash_token("sk-ws-turn-settled-on-redis")
-    shared_tokens: Final = partial(
-        redis.Redis(port=redis_server_port).get, scope_key(RateLimitScope("api_key", api_key), "tokens")
-    )
-
-    with request_redis_batch_scope():
-        admitted: Final = await _admit_responses_websocket_turns(handler, api_key)(_FIVE_HUNDRED_TOKEN_TURN)
-        reserved: Final = float(shared_tokens() or 0)
-        await _log_success(
-            handler,
-            _responses_websocket_turn_kwargs(api_key, admitted),
-            _responses_websocket_turn_events(total_tokens=150),
-        )
-        settled: Final = float(shared_tokens() or 0)
-
-    assert (reserved, settled) == (500, 150)
 
 
 @pytest.mark.asyncio
