@@ -3,7 +3,7 @@ Test A2A cost calculator with cost_per_query parameter.
 """
 
 import asyncio
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Final, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -286,6 +286,99 @@ async def test_asend_message_uses_input_output_cost_per_token(monkeypatch):
 
     # Verify exact cost calculation
     assert response_cost == expected_cost, f"response_cost {response_cost} should equal expected {expected_cost}"
+
+
+_TEXT_INPUT_PRICE_AGENT: Final = {"input_cost_per_token": "abc", "output_cost_per_token": 0.0002}
+
+
+async def _mock_execute_a2a_send_agent_message(a2a_client: Any, request: Any, **kwargs: Any) -> Any:
+    from a2a.compat.v0_3.types import (
+        Message,
+        Part,
+        Role,
+        SendMessageResponse,
+        SendMessageSuccessResponse,
+        TextPart,
+    )
+
+    reply = Message(message_id="msg-agent", role=Role.agent, parts=[Part(root=TextPart(kind="text", text="pong"))])
+    return SendMessageResponse(root=SendMessageSuccessResponse(id=request.id, result=reply))
+
+
+@pytest.mark.asyncio
+async def test_asend_message_bills_numeric_price_when_another_price_is_text(monkeypatch):
+    from litellm.a2a_protocol import asend_message
+
+    await _reset_callbacks_and_settle_pending_logs()
+    token_cost_logger = TokenAndCostLogger()
+    monkeypatch.setattr(litellm, "callbacks", [token_cost_logger])
+
+    mock_client = MagicMock()
+    mock_client._litellm_agent_card.name = "test-agent"
+
+    with patch("litellm.a2a_protocol.main._execute_a2a_send_with_retry", new=_mock_execute_a2a_send_agent_message):
+        await asend_message(
+            a2a_client=mock_client,
+            request=_make_send_message_request("test-123"),
+            litellm_params=dict(_TEXT_INPUT_PRICE_AGENT),
+        )
+
+    assert await asyncio.wait_for(token_cost_logger.logged.wait(), timeout=5)
+    assert token_cost_logger.completion_tokens
+    assert token_cost_logger.response_cost == pytest.approx(token_cost_logger.completion_tokens * 0.0002)
+
+
+@pytest.mark.asyncio
+async def test_asend_message_completion_bridge_answers_and_bills_numeric_price_when_another_price_is_text(monkeypatch):
+    from litellm.a2a_protocol import asend_message
+
+    await _reset_callbacks_and_settle_pending_logs()
+    token_cost_logger = TokenAndCostLogger()
+    monkeypatch.setattr(litellm, "callbacks", [token_cost_logger])
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    response = await asend_message(
+        request=_make_send_message_request("test-bridge-123"),
+        litellm_params={
+            "custom_llm_provider": "databricks_agent",
+            "model": "test-agent",
+            "api_key": "test-key",
+            "mock_response": "pong",
+            **_TEXT_INPUT_PRICE_AGENT,
+        },
+    )
+
+    assert "pong" in str(response.model_dump())
+    assert await asyncio.wait_for(token_cost_logger.logged.wait(), timeout=5)
+    assert token_cost_logger.completion_tokens
+    assert token_cost_logger.response_cost == pytest.approx(token_cost_logger.completion_tokens * 0.0002)
+
+
+@pytest.mark.asyncio
+async def test_asend_message_streaming_bills_numeric_price_when_another_price_is_text():
+    from litellm.a2a_protocol import asend_message_streaming
+
+    await _reset_callbacks_and_settle_pending_logs()
+    token_cost_logger = TokenAndCostLogger()
+    litellm.logging_callback_manager.add_litellm_async_success_callback(token_cost_logger)
+
+    mock_client = MagicMock()
+    mock_client._litellm_agent_card.name = "test-agent"
+
+    with patch("litellm.a2a_protocol.main._stream_messages", new=_mock_stream_messages):
+        chunks: Final = [
+            chunk
+            async for chunk in asend_message_streaming(
+                a2a_client=mock_client,
+                request=_make_streaming_request("test-stream-123"),
+                litellm_params=dict(_TEXT_INPUT_PRICE_AGENT),
+            )
+        ]
+
+    assert len(chunks) == 2
+    assert await asyncio.wait_for(token_cost_logger.logged.wait(), timeout=5)
+    assert token_cost_logger.completion_tokens
+    assert token_cost_logger.response_cost == pytest.approx(token_cost_logger.completion_tokens * 0.0002)
 
 
 class AgentIdLogger(CustomLogger):

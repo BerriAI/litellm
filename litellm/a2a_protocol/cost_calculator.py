@@ -8,7 +8,11 @@ to define custom costs per agent query or per token.
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, SupportsFloat, SupportsIndex
 
+from pydantic import ConfigDict, ValidationError
 from typing_extensions import Buffer
+
+from litellm._logging import verbose_logger
+from litellm.types.utils import CustomPricingLiteLLMParams
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import (
@@ -16,6 +20,25 @@ if TYPE_CHECKING:
     )
 else:
     LitellmLoggingObject = Any
+
+
+class _AgentPrices(CustomPricingLiteLLMParams):
+    model_config = ConfigDict(frozen=True)
+
+    cost_per_query: float | None = None
+
+
+_AGENT_PRICE_KEYS: Final = frozenset(_AgentPrices.model_fields)
+
+
+def numeric_prices(params: Mapping[str, object]) -> Mapping[str, object]:
+    try:
+        _AgentPrices.model_validate({key: value for key, value in params.items() if key in _AGENT_PRICE_KEYS})
+    except ValidationError as e:
+        unusable: Final = frozenset(str(error["loc"][0]) for error in e.errors() if error["loc"])
+        verbose_logger.warning("A2A agent prices %s are not numbers, so they are not billed", sorted(unusable))
+        return {key: value for key, value in params.items() if key not in unusable}
+    return params
 
 
 def _custom_response_cost(model_call_details: Mapping[str, object]) -> float | None:
