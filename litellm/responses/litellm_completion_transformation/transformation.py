@@ -702,11 +702,23 @@ def _input_item_role(input_item: Mapping[str, object]) -> str:
     return cast(str, input_item.get("role") or "user")  # cast-ok: client-supplied role forwarded verbatim, unvalidated
 
 
+def _is_earlier_reply(input_item: Mapping[str, object]) -> bool:
+    return _input_item_role(input_item) == "assistant" or input_item.get("type") in _TOOL_CALL_ITEM_TYPES
+
+
+def _is_user_message(input_item: Mapping[str, object]) -> bool:
+    return input_item.get("type") in (None, "message") and _input_item_role(input_item) == "user"
+
+
 def holds_an_earlier_reply(request_input: str | ResponseInputParam | None) -> bool:
-    return isinstance(request_input, list) and any(
-        _input_item_role(input_item) == "assistant" or input_item.get("type") in _TOOL_CALL_ITEM_TYPES
-        for input_item in request_input
-    )
+    return isinstance(request_input, list) and any(map(_is_earlier_reply, request_input))
+
+
+def resends_the_conversation(request_input: str | ResponseInputParam | None) -> bool:
+    if not isinstance(request_input, list):
+        return False
+    first_reply: Final = next((index for index, item in enumerate(request_input) if _is_earlier_reply(item)), None)
+    return first_reply is not None and any(map(_is_user_message, request_input[:first_reply]))
 
 
 def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
@@ -1221,8 +1233,8 @@ def _redacted_history_error(
 ) -> UnresolvablePreviousResponseError:
     message: Final = (
         f"Previous response with id '{client_response_ids[-1]}' cannot be replayed. LiteLLM stored the earlier turns "
-        "of this conversation redacted because message logging is turned off, so it no longer has their content. "
-        "Send the earlier turns in input instead of previous_response_id."
+        "of this conversation redacted, so it no longer has their content. "
+        "Send the whole conversation in input, starting from its first user message."
     )
     return _previous_response_refused(client_response_ids, message, model, provider)
 
@@ -1873,7 +1885,13 @@ class LiteLLMCompletionResponsesConfig:
             else ChatCompletionSession(messages=[], litellm_session_id=None)
         )
         input_stands_alone: Final = input_replaces_history or holds_an_earlier_reply(request_input)
-        if previous_response_id and chat_completion_session.get("replays_redacted_turns") and not input_stands_alone:
+        replays_redacted_turns: Final = bool(chat_completion_session.get("replays_redacted_turns"))
+        resent_over_redacted_turns: Final = replays_redacted_turns and resends_the_conversation(request_input)
+        if (
+            previous_response_id
+            and replays_redacted_turns
+            and not (input_replaces_history or resent_over_redacted_turns)
+        ):
             raise _redacted_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
         _messages: Final = litellm_completion_request.get("messages") or []
         route: Final = CompletionRoute(model=model, custom_llm_provider=provider)
@@ -1881,7 +1899,9 @@ class LiteLLMCompletionResponsesConfig:
         if previous_response_id and not session_history and not input_stands_alone:
             raise previous_response_not_found(previous_response_client_ids or (previous_response_id,), model, provider)
         stored_messages: Final = LiteLLMCompletionResponsesConfig._with_compaction_blocks_the_route_takes(
-            _instruction_messages(session_history) if input_replaces_history else session_history,
+            _instruction_messages(session_history)
+            if input_replaces_history or resent_over_redacted_turns
+            else session_history,
             route,
             request_fields.get("context_management"),
         )
