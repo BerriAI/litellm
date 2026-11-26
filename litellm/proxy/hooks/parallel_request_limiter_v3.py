@@ -490,7 +490,6 @@ _AUDIO_BYTES_PER_TOKEN: Final = 1600
 # on the same project+model simultaneously without colliding on cache keys.
 PROJECT_ITPM_DESCRIPTOR_KEY: Final = "model_per_project_itpm"
 PROJECT_OTPM_DESCRIPTOR_KEY: Final = "model_per_project_otpm"
-PTU_TEAM_DESCRIPTOR_KEY: Final = "model_per_team_ptu"
 # How long an acquired slot counts toward the in-flight total before it is
 # considered leaked (worker crashed without any release callback firing) and
 # pruned. Also the longest request duration the gauge can track: a request
@@ -961,26 +960,6 @@ def request_stash_for_callback(kwargs: Mapping[str, object]) -> RequestRateLimit
     if call_stash is not None:
         return call_stash
     return get_request_stash() if _is_socket_turn(kwargs) else None
-
-
-_SOCKET_TURN_UNCOUNTED_DESCRIPTOR_KEYS: Final = frozenset(
-    {PROJECT_ITPM_DESCRIPTOR_KEY, PROJECT_OTPM_DESCRIPTOR_KEY, PTU_TEAM_DESCRIPTOR_KEY}
-)
-
-
-def socket_turn_tpm_windows(descriptors: Sequence[RateLimitDescriptor]) -> tuple[RateLimitDescriptor, ...]:
-    return tuple(
-        RateLimitDescriptor(
-            key=descriptor["key"],
-            value=descriptor["value"],
-            rate_limit=RateLimitDescriptorRateLimitObject(
-                tokens_per_unit=tokens_per_unit, window_size=(descriptor.get("rate_limit") or {}).get("window_size")
-            ),
-        )
-        for descriptor in descriptors
-        if descriptor["key"] not in _SOCKET_TURN_UNCOUNTED_DESCRIPTOR_KEYS
-        and (tokens_per_unit := (descriptor.get("rate_limit") or {}).get("tokens_per_unit")) is not None
-    )
 
 
 def _mcp_scope(user_api_key_dict: UserAPIKeyAuth | None, server: MCPServer) -> Mapping[str, object]:

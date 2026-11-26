@@ -22,8 +22,6 @@ use crate::{
     state::RateLimitedModel,
 };
 
-/// `CallTypes.aresponses_websocket`, whose turns settle without a PTU charge.
-pub const RESPONSES_WEBSOCKET_CALL_TYPE: &str = "_aresponses_websocket";
 /// The one internal call origin that still consumes the caller's token limits.
 const COMPACTION_ORIGIN: &str = "autorouter_compaction";
 
@@ -402,10 +400,6 @@ impl LoggedCall {
             .is_some_and(|call_type| EMBEDDING_CALL_TYPES.contains(&call_type))
     }
 
-    fn socket(&self) -> bool {
-        self.call_type.as_deref() == Some(RESPONSES_WEBSOCKET_CALL_TYPE)
-    }
-
     /// Background evaluations are exempt from the caller's token limits; foreground compaction is
     /// caller traffic and is charged.
     fn exempt(&self) -> bool {
@@ -508,13 +502,6 @@ impl LoggedCall {
             Some(usage) => reconciled(source(usage)),
             None => self.response.reconciled(),
         };
-        let socket = self.socket();
-        let ptu_usage = if usage.is_none() || socket {
-            self.response.reconciled()
-        } else {
-            settled
-        };
-        let ptu_total = if socket { 0 } else { total_tokens };
         let targets = self.targets();
         let models = resolved
             .models
@@ -525,8 +512,8 @@ impl LoggedCall {
                         value: format!("{team}:{}", ceiling.model_group),
                         actual_tokens: settlement_tokens(
                             Some(ceiling),
-                            ptu_usage.as_ref(),
-                            ptu_total,
+                            settled.as_ref(),
+                            total_tokens,
                         ),
                     }),
                     _ => None,
@@ -775,7 +762,7 @@ mod tests {
     #[test]
     fn an_unmodeled_response_charges_its_combined_usage() {
         let call = LoggedCall {
-            call_type: Some(RESPONSES_WEBSOCKET_CALL_TYPE.to_owned()),
+            call_type: Some("_aresponses_websocket".to_owned()),
             origin: json!("autorouter_compaction"),
             metadata: members(json!({"user_api_key_team_id": "team-a", "session_id": 7})),
             response: LoggedObject::Other,
@@ -795,6 +782,49 @@ mod tests {
                 prompt_tokens: 3,
                 completion_tokens: 4,
                 cached_tokens: 0,
+            })
+        );
+    }
+
+    #[rstest]
+    #[case::responses_websocket_turn("_aresponses_websocket")]
+    #[case::http_responses_call("aresponses")]
+    fn a_call_charges_the_team_ptu_share_the_normalized_tokens_its_usage_implies(
+        #[case] call_type: &str,
+    ) {
+        let call = LoggedCall {
+            call_type: Some(call_type.to_owned()),
+            metadata: members(json!({"user_api_key_team_id": "t"})),
+            response: LoggedObject::Events {
+                usage: Some(UsageObject::Responses {
+                    members: members(
+                        json!({"input_tokens": 140, "output_tokens": 10, "total_tokens": 150, "cached_tokens": 40}),
+                    ),
+                }),
+            },
+            ..LoggedCall::default()
+        };
+        let resolved = Resolved {
+            models: BTreeMap::from([(
+                "gpt".to_owned(),
+                SettledModel {
+                    candidates: Vec::new(),
+                    ptu_ceiling: Some(Ceiling {
+                        model_group: "gpt".into(),
+                        tpm_limit: 30_000,
+                        output_to_input_ratio: 4.0,
+                        cached_input_ratio: 0.5,
+                    }),
+                },
+            )]),
+            ..Resolved::default()
+        };
+        let facts = call.success_facts(&resolved, TokenRateLimitType::Total, true);
+        assert_eq!(
+            facts.models["gpt"].ptu,
+            Some(PtuFacts {
+                value: "t:gpt".into(),
+                actual_tokens: 100 + 20 + 40,
             })
         );
     }

@@ -930,8 +930,8 @@ fn keyed(descriptor: &Value, keys: &[&str]) -> bool {
 }
 
 /// Each descriptor's token window alone, for the turns of a socket that took its slot and RPM at
-/// admission. PTU budgets are charged by their own path, and so is project IO unless the turns
-/// charge it themselves, so those are left out.
+/// admission. A socket checks the windows its turns charge: a Responses WebSocket turn charges
+/// the team PTU share but not project IO, and a realtime turn charges project IO but no PTU share.
 pub fn socket_turn_tpm_windows(
     built: Vec<Value>,
     agent_windows: &[Value],
@@ -940,7 +940,7 @@ pub fn socket_turn_tpm_windows(
     let uncounted: &[&str] = if project_io {
         &[PTU_TEAM]
     } else {
-        &[PROJECT_ITPM, PROJECT_OTPM, PTU_TEAM]
+        &[PROJECT_ITPM, PROJECT_OTPM]
     };
     let built_scopes: Vec<(Value, Value)> = built.iter().map(identity).collect();
     built

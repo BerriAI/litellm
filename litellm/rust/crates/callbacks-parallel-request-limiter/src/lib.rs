@@ -48,8 +48,8 @@ pub use limiter::{
     manifest, prior_response,
 };
 pub use logged::{
-    LoggedCall, LoggedObject, RESPONSES_WEBSOCKET_CALL_TYPE, Resolved, SettledModel, UsageObject,
-    aggregate_only, charged_tokens, reconciled,
+    LoggedCall, LoggedObject, Resolved, SettledModel, UsageObject, aggregate_only, charged_tokens,
+    reconciled,
 };
 pub use ptu::{Ceiling, Usage, settlement_tokens};
 pub use refusal::{
