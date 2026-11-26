@@ -8528,7 +8528,9 @@ class Router:
             response = add_retry_headers_to_response(response=response, attempted_retries=0, max_retries=None)
             return response
         except Exception as e:
-            if is_guardrail_intervention(e) or isinstance(e, UnresolvablePreviousResponseError):
+            if is_guardrail_intervention(e) or isinstance(
+                e, (UnresolvablePreviousResponseError, PreviousResponseNotReplayableError)
+            ):
                 raise
             current_attempt = None
             original_exception = e
@@ -8632,7 +8634,7 @@ class Router:
                     return response
 
                 except Exception as e:
-                    if isinstance(e, UnresolvablePreviousResponseError):
+                    if isinstance(e, (UnresolvablePreviousResponseError, PreviousResponseNotReplayableError)):
                         raise
                     # Always track the latest error so we raise the most
                     # recent exception instead of the first one.

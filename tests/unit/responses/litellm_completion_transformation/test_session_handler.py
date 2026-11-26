@@ -25,6 +25,7 @@ from litellm.responses.litellm_completion_transformation.session_handler import 
     _normalize_redacted_tool_call_arguments,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.types.router import RetryPolicy
 from litellm.types.utils import Message
 
 
@@ -1072,6 +1073,35 @@ async def test_previous_response_refusal_does_not_fall_back_to_another_model_gro
     assert not bridged_route.called
     assert not native_route.called
     assert (refusal.value.param, refusal.value.code) == ("previous_response_id", "previous_response_not_found")
+
+
+async def test_previous_response_refusal_is_not_retried_under_a_bad_request_retry_policy(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored: Final = _SpendLogTable((_turn_stored_redacted("chatcmpl-turn-1", "My code word is PLUM-42."),))
+    lookups: Final = AsyncMock(side_effect=stored.query_raw)
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "bridged", "litellm_params": {"model": "gemini/gemini-3.5-flash", "api_key": "test-key"}},
+        ],
+        num_retries=3,
+        retry_policy=RetryPolicy(BadRequestErrorRetries=2),
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=SimpleNamespace(query_raw=lookups))):
+        with respx.mock:
+            bridged_route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+            with pytest.raises(litellm.BadRequestError) as refusal:
+                await router.aresponses(
+                    model="bridged",
+                    input="What is my code word?",
+                    previous_response_id=_gemini_response_id("chatcmpl-turn-1"),
+                )
+
+    assert not bridged_route.called
+    assert refusal.value.param == "previous_response_id"
+    assert lookups.await_count == 1
 
 
 async def test_previous_response_refusal_does_not_cool_down_the_deployment(monkeypatch: pytest.MonkeyPatch):
