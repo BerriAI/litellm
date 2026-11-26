@@ -25,6 +25,7 @@ from litellm.llms.vertex_ai.batches.transformation import (  # noqa: E402
     native_vertex_batch_row_stats,
 )
 from litellm.llms.vertex_ai.common_utils import VertexAIError  # noqa: E402
+from litellm.types.llms.vertex_ai import VertexBatchPredictionResponse  # noqa: E402
 from litellm.types.utils import LiteLLMBatch  # noqa: E402
 
 T = VertexAIBatchTransformation
@@ -159,6 +160,90 @@ def test_transform_vertex_response_error_file_id_always_none():
         }
     )
     assert batch.error_file_id is None
+
+
+_CREATE_TIME: Final = "2024-12-04T21:53:12.120184Z"
+_IMPORT_FAILURE: Final = (
+    'Failed to import data. Query error: Invalid field name "unit.price". Fields must contain the allowed characters'
+)
+_MISSING_FILE: Final = "Failed to read gs://bucket/in-2.jsonl: object not found"
+
+
+@pytest.mark.parametrize(
+    "response,expected_status,expected_errors",
+    [
+        pytest.param(
+            {
+                "name": "x/y/1",
+                "state": "JOB_STATE_FAILED",
+                "createTime": _CREATE_TIME,
+                "error": {"code": 3, "message": _IMPORT_FAILURE},
+            },
+            "failed",
+            (("3", _IMPORT_FAILURE),),
+            id="failed-job-error",
+        ),
+        pytest.param(
+            {
+                "name": "x/y/2",
+                "state": "JOB_STATE_FAILED",
+                "createTime": _CREATE_TIME,
+                "error": {"code": 3, "message": _IMPORT_FAILURE},
+                "partialFailures": [{"code": 5, "message": _MISSING_FILE}],
+            },
+            "failed",
+            (("3", _IMPORT_FAILURE), ("5", _MISSING_FILE)),
+            id="job-error-then-partial-failures",
+        ),
+        pytest.param(
+            {
+                "name": "x/y/3",
+                "state": "JOB_STATE_PARTIALLY_SUCCEEDED",
+                "createTime": _CREATE_TIME,
+                "partialFailures": [{"code": 5, "message": _MISSING_FILE}],
+            },
+            "completed",
+            (("5", _MISSING_FILE),),
+            id="partially-succeeded-partial-failures",
+        ),
+        pytest.param(
+            {
+                "name": "x/y/4",
+                "state": "JOB_STATE_CANCELLED",
+                "createTime": _CREATE_TIME,
+                "error": {"message": "Job was cancelled."},
+            },
+            "cancelled",
+            ((None, "Job was cancelled."),),
+            id="error-without-code",
+        ),
+    ],
+)
+def test_transform_vertex_response_surfaces_vertex_errors(
+    response: VertexBatchPredictionResponse,
+    expected_status: str,
+    expected_errors: tuple[tuple[str | None, str | None], ...],
+) -> None:
+    batch: Final = T.transform_vertex_ai_batch_response_to_openai_batch_response(response)
+
+    assert batch.status == expected_status
+    assert batch.errors is not None
+    assert batch.errors.object == "list"
+    assert tuple((error.code, error.message) for error in batch.errors.data or ()) == expected_errors
+
+
+@pytest.mark.parametrize(
+    "vertex_errors",
+    [
+        pytest.param({}, id="no-error-fields"),
+        pytest.param({"error": {}}, id="empty-error"),
+        pytest.param({"partialFailures": []}, id="no-partial-failures"),
+    ],
+)
+def test_transform_vertex_response_errors_none_without_vertex_error(vertex_errors: Mapping[str, object]) -> None:
+    response: Final = {"name": "x/y/5", "state": "JOB_STATE_SUCCEEDED", "createTime": _CREATE_TIME, **vertex_errors}
+
+    assert T.transform_vertex_ai_batch_response_to_openai_batch_response(response).errors is None
 
 
 # =========================================================================== #
@@ -456,6 +541,18 @@ def test_list_response_multiple_jobs():
     assert out["last_id"] == "333"
     assert out["has_more"] is True
     assert out["next_page_token"] == "tok-abc"
+
+
+def test_list_response_keeps_each_failed_job_error():
+    failed_job: Final = {**_job("222"), "state": "JOB_STATE_FAILED", "error": {"code": 3, "message": _IMPORT_FAILURE}}
+    out: Final = T.transform_vertex_ai_batch_list_response_to_openai_list_response(
+        {"batchPredictionJobs": [_job("111"), failed_job]}
+    )
+
+    assert [
+        (batch.status, batch.errors.data[0].message if batch.errors and batch.errors.data else None)
+        for batch in out["data"]
+    ] == [("completed", None), ("failed", _IMPORT_FAILURE)]
 
 
 def test_list_response_no_next_page_token():
