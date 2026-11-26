@@ -31,10 +31,10 @@ from litellm._logging import print_verbose, verbose_logger
 from litellm.caching import InMemoryCache
 from litellm.caching.caching import (
     S3Cache,
-    cache_entry_json,
     has_per_input_extra_body,
     kwargs_for_input,
     response_cache_phase,
+    serialized_response,
 )
 from litellm.constants import (
     CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
@@ -378,11 +378,15 @@ def _set_cached_hidden_param(response: object, key: str, value: object) -> None:
 
 def _stored_model_prefix(cached_result: object) -> str | None:
     entry: Final = as_str_mapping(cached_result)
-    stored_hidden_params: Final = as_str_mapping(entry.get("_hidden_params")) if entry is not None else None
-    prefix: Final = (
-        stored_hidden_params.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM) if stored_hidden_params is not None else None
-    )
+    prefix: Final = entry.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM) if entry is not None else None
     return prefix if isinstance(prefix, str) else None
+
+
+def _without_stored_model_prefix(cached_result: object) -> object:
+    entry: Final = as_str_mapping(cached_result)
+    if entry is None or LITELLM_MODEL_PREFIX_HIDDEN_PARAM not in entry:
+        return cached_result
+    return {key: value for key, value in entry.items() if key != LITELLM_MODEL_PREFIX_HIDDEN_PARAM}
 
 
 class _CachedEmbeddingRecord(LiteLLMBaseModel):
@@ -543,13 +547,14 @@ class LLMCachingHandler:
         if litellm.cache is not None and read.checked:
             if read.end_time is not None:
                 cached_result = self._convert_cached_result_to_model_response(
-                    cached_result=cached_result,
+                    cached_result=_without_stored_model_prefix(cached_result),
                     call_type=original_function.__name__,
                     kwargs=kwargs,
                     logging_obj=logging_obj,
                     model=read.model,
                     custom_llm_provider=kwargs.get("custom_llm_provider", None),
                     args=args,
+                    stored_model_prefix=_stored_model_prefix(cached_result),
                 )
                 if not _should_defer_streaming_cache_hit_callbacks(cached_result=cached_result):
                     # LOG SUCCESS
@@ -731,13 +736,16 @@ class LLMCachingHandler:
                         verbose_logger.debug("LiteLLM Cache: unusable per-input embedding entry, treating it as a miss")
                         return CachingHandlerResponse(cached_result=None)
                     converted_result: Final = self._convert_cached_result_to_model_response(
-                        cached_result=cached_result if expanded_entry is None else expanded_entry,
+                        cached_result=_without_stored_model_prefix(cached_result)
+                        if expanded_entry is None
+                        else expanded_entry,
                         call_type=call_type,
                         kwargs=kwargs,
                         logging_obj=logging_obj,
                         model=model,
                         custom_llm_provider=kwargs.get("custom_llm_provider", None),
                         args=args,
+                        stored_model_prefix=_stored_model_prefix(cached_result),
                     )
 
                     # LOG SUCCESS
@@ -1253,6 +1261,7 @@ class LLMCachingHandler:
         model: str,
         args: tuple[object, ...],
         custom_llm_provider: object = None,
+        stored_model_prefix: str | None = None,
     ) -> object:
         """
         Internal method to process the cached result
@@ -1268,13 +1277,13 @@ class LLMCachingHandler:
             model: str:
             custom_llm_provider: Optional[str] = None:
             args: Optional[Tuple[Any, ...]] = None:
+            stored_model_prefix: the provider prefix the cache entry recorded, if any
 
         Returns:
             Optional[Any]:
         """
         from litellm.utils import convert_to_model_response_object
 
-        stored_model_prefix: Final = _stored_model_prefix(cached_result)
         if (call_type == CallTypes.acompletion.value or call_type == CallTypes.completion.value) and isinstance(
             cached_result, dict
         ):
@@ -1492,10 +1501,10 @@ class LLMCachingHandler:
                         )
                     )
                 else:
-                    result_json: Final = cache_entry_json(result)
+                    stored_response: Final = serialized_response(result)
                     create_cache_write_task(
                         lambda: cache.async_add_cache(
-                            result_json,
+                            stored_response,
                             dynamic_cache_object=self.dual_cache,
                             **new_kwargs,
                             **lookup_cache_key,

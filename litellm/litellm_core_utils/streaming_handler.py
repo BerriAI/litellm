@@ -571,6 +571,7 @@ class CustomStreamWrapper:
         is_mock: bool = False,
         response_cost: float | None = None,
         stored_finish_reason_indices: frozenset[int] = frozenset(),
+        recorded_model_prefix: str = "",
     ):
         self.model = model
         self.stored_finish_reason_indices: Final = stored_finish_reason_indices
@@ -661,12 +662,13 @@ class CustomStreamWrapper:
 
         _cached_logging_provider: Final = self.logging_obj.model_call_details.get("custom_llm_provider", None)
         self._cached_logging_llm_provider: str | None = _cached_logging_provider
-        self._cached_model_prefix: Final = (
+        added_model_prefix: Final = (
             f"{_cached_logging_provider}/"
             if custom_llm_provider == "openai" and custom_llm_provider != _cached_logging_provider
             else ""
         )
-        self._cached_model_name: str = self._cached_model_prefix + (model or "")
+        self._cached_model_prefix: Final = added_model_prefix or recorded_model_prefix
+        self._cached_model_name: str = added_model_prefix + (model or "")
 
         # Snapshot assumes self._hidden_params is populated from litellm_params
         # at init and never mutated during the stream. If that ever changes,

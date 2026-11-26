@@ -122,7 +122,7 @@ from litellm.litellm_core_utils.health_check_utils import (
     _filter_model_params,
     create_health_check_response,
 )
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, recorded_model_prefix
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
@@ -1545,6 +1545,7 @@ def _replayed_stream(
         model=response.model,
         logging_obj=logging_obj,
         stream_options=stream_options,
+        recorded_model_prefix=recorded_model_prefix(response) or "",
         _response_headers=(
             _RESPONSE_HEADERS_ADAPTER.validate_python(provider_headers)
             if isinstance(provider_headers, Mapping)

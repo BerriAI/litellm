@@ -16,6 +16,7 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 from itertools import chain
@@ -36,7 +37,7 @@ from litellm.constants import (
 )
 from litellm.integrations.otel.runtime import phase_span
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
-from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.litellm_core_utils.hidden_params import recorded_model_prefix
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
     embeds_thought_signature_in_tool_call_id,
@@ -374,21 +375,32 @@ def with_caller_message_count(request_kwargs: Mapping[str, object], count: int |
 _PER_INPUT_EXTRA_BODY_PROVIDERS: Final = frozenset(("gemini", "vertex_ai", "vertex_ai_beta"))
 
 
-def _recorded_model_prefix(result: object) -> str | None:
-    recorded_model_prefix: Final = (get_hidden_params(result) or {}).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
-    return recorded_model_prefix if isinstance(recorded_model_prefix, str) else None
+@dataclass(frozen=True, slots=True)
+class SerializedResponse:
+    response_json: str
+    model_prefix: str | None
 
 
-def cache_entry_json(result: BaseModel) -> str:
-    recorded_model_prefix: Final = _recorded_model_prefix(result)
-    if recorded_model_prefix is None:
-        return result.model_dump_json(exclude_unset=True)
-    return json.dumps(
-        {
-            **result.model_dump(mode="json", exclude_unset=True),
-            "_hidden_params": {LITELLM_MODEL_PREFIX_HIDDEN_PARAM: recorded_model_prefix},
-        }
+def serialized_response(result: BaseModel) -> SerializedResponse:
+    return SerializedResponse(
+        response_json=result.model_dump_json(exclude_unset=True), model_prefix=recorded_model_prefix(result)
     )
+
+
+def _stored_response_fields(result: object) -> Mapping[str, object]:
+    if not isinstance(result, SerializedResponse):
+        return {"response": result}
+    if result.model_prefix is None:
+        return {"response": result.response_json}
+    return {"response": result.response_json, LITELLM_MODEL_PREFIX_HIDDEN_PARAM: result.model_prefix}
+
+
+def _with_stored_model_prefix(response: object, entry: Mapping[str, object]) -> object:
+    model_prefix: Final = entry.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+    fields: Final = as_str_mapping(response)
+    if not isinstance(model_prefix, str) or fields is None:
+        return response
+    return {**fields, LITELLM_MODEL_PREFIX_HIDDEN_PARAM: model_prefix}
 
 
 def has_per_input_extra_body(kwargs: Mapping[str, object]) -> bool:
@@ -972,7 +984,7 @@ class Cache:
                     )  # Convert string to dictionary
             except Exception:
                 cached_response = _DECODED_LITERAL.validate_python(ast.literal_eval(cached_response))
-            return cached_response
+            return _with_stored_model_prefix(cached_response, cached_result)
         return cached_result
 
     _get_cache_logic = get_cache_logic
@@ -1106,7 +1118,7 @@ class Cache:
                 cache_key = self.get_cache_key(**kwargs)
             if cache_key is not None:
                 if isinstance(result, BaseModel):
-                    result = cache_entry_json(result)
+                    result = serialized_response(result)
 
                 ## DEFAULT TTL ##
                 if self.ttl is not None:
@@ -1121,7 +1133,7 @@ class Cache:
                 ttl: Final = response_cache_policy_ttl(kwargs)
                 cached_data: Final = {
                     "timestamp": time.time(),
-                    "response": result,
+                    **_stored_response_fields(result),
                     **({"response_cache_ttl": ttl} if ttl is not None and not self._is_semantic_cache() else {}),
                 }
                 if ttl is not None:
@@ -1326,7 +1338,7 @@ class Cache:
             model_name,
             prompt_tokens=prompt_tokens,
             prompt_tokens_details=prompt_tokens_details,
-            model_prefix=_recorded_model_prefix(result),
+            model_prefix=recorded_model_prefix(result),
         )
 
         _, cached_data, kwargs = self._add_cache_logic(

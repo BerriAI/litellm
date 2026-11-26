@@ -25,6 +25,7 @@ import openai
 import pytest
 import respx
 from fastapi import HTTPException, Request, Response, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 
 import litellm
@@ -7320,7 +7321,7 @@ async def test_raw_model_name_strips_the_provider_prefix_on_a_response_cache_hit
         cache_responses=True,
     )
 
-    async def served_model() -> object:
+    async def served_response() -> object:
         response: Final = await ProxyBaseLLMRequestProcessing(
             data={"model": "public-alias", **request_fields}
         ).base_process_llm_request(
@@ -7343,16 +7344,17 @@ async def test_raw_model_name_strips_the_provider_prefix_on_a_response_cache_hit
             model="public-alias",
         )
         await asyncio.wait_for(asyncio.gather(*tuple(_PENDING_CACHE_WRITES)), timeout=10)
-        return getattr(response, "model", None)
+        return response
 
     with respx.mock(assert_all_called=True) as mock:
         upstream: Final = mock.route(host="upstream.example").mock(
             return_value=httpx.Response(200, json=dict(upstream_reply))
         )
-        models: Final = (await served_model(), await served_model())
+        fresh, cached = await served_response(), await served_response()
 
     assert upstream.call_count == 1
-    assert models == (expected_model, expected_model)
+    assert (getattr(fresh, "model", None), getattr(cached, "model", None)) == (expected_model, expected_model)
+    assert jsonable_encoder(cached).keys() == jsonable_encoder(fresh).keys()
 
 
 def _upstream_chat_stream_reply(model: str) -> httpx.Response:
@@ -7372,12 +7374,37 @@ def _upstream_chat_stream_reply(model: str) -> httpx.Response:
     )
 
 
+_SAY_OK_MESSAGES: Final = ({"role": "user", "content": "Say OK."},)
+_STREAMED_REQUESTS: Final = {
+    "chat": (
+        "acompletion",
+        "/v1/chat/completions",
+        {"stream_options": {"include_usage": True}, "messages": _SAY_OK_MESSAGES},
+        "my-endpoint",
+    ),
+    "responses": ("aresponses", "/v1/responses", {"input": "Say OK."}, "my-endpoint"),
+    "text": (
+        "atext_completion",
+        "/v1/completions",
+        {"stream_options": {"include_usage": True}, "prompt": "Say OK."},
+        "my-endpoint",
+    ),
+    "fake-stream chat": (
+        "acompletion",
+        "/v1/chat/completions",
+        {"fake_stream": True, "messages": _SAY_OK_MESSAGES},
+        _UPSTREAM_SERVED_MODEL,
+    ),
+}
+
+
 @pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route_type", ["acompletion", "aresponses"])
+@pytest.mark.parametrize("request_name", tuple(_STREAMED_REQUESTS))
 async def test_raw_model_name_strips_the_provider_prefix_from_every_streamed_model(
-    monkeypatch: pytest.MonkeyPatch, route_type: Literal["acompletion", "aresponses"]
+    monkeypatch: pytest.MonkeyPatch, request_name: str
 ) -> None:
+    route_type, path, request_fields, served_model = _STREAMED_REQUESTS[request_name]
     from litellm.proxy import proxy_server
     from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
 
@@ -7395,24 +7422,21 @@ async def test_raw_model_name_strips_the_provider_prefix_from_every_streamed_mod
         ]
     )
     with respx.mock(assert_all_called=True) as mock:
-        _ = mock.route(host="upstream.example").mock(return_value=_upstream_chat_stream_reply(_UPSTREAM_SERVED_MODEL))
-        response: Final = await ProxyBaseLLMRequestProcessing(
-            data=(
-                {"model": "public-alias", "input": "Say OK.", "stream": True}
-                if route_type == "aresponses"
-                else {
-                    "model": "public-alias",
-                    "stream": True,
-                    "stream_options": {"include_usage": True},
-                    "messages": [{"role": "user", "content": "Say OK."}],
-                }
+        _ = mock.route(host="upstream.example").mock(
+            return_value=(
+                _upstream_chat_reply(_UPSTREAM_SERVED_MODEL)
+                if request_fields.get("fake_stream") is True
+                else _upstream_chat_stream_reply(_UPSTREAM_SERVED_MODEL)
             )
+        )
+        response: Final = await ProxyBaseLLMRequestProcessing(
+            data={"model": "public-alias", "stream": True, **request_fields}
         ).base_process_llm_request(
             request=Request(
                 {
                     "type": "http",
                     "method": "POST",
-                    "path": "/v1/responses" if route_type == "aresponses" else "/v1/chat/completions",
+                    "path": path,
                     "query_string": b"",
                     "headers": [(b"content-type", b"application/json")],
                 }
@@ -7443,7 +7467,7 @@ async def test_raw_model_name_strips_the_provider_prefix_from_every_streamed_mod
         model for event in events if isinstance(model := event.get("response", event).get("model"), str)
     )
 
-    assert streamed_models == {"my-endpoint"}
+    assert streamed_models == {served_model}
 
 
 @pytest.mark.asyncio
