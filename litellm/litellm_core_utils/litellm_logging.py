@@ -666,6 +666,7 @@ class Logging(LiteLLMLoggingBaseClass):
     litellm_request_debug: bool = False
     streamed_anthropic_message_id: str | None = None
     bridged_model_response: ModelResponse | None = None
+    answer_an_agentic_loop_replaced: object = None
     every_round_spend: EveryRoundSpend | None = None
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
@@ -3383,6 +3384,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 self.model_call_details["response_cost"] = self.response_cost_calculator(
                     result=complete_streaming_response
                 )
+                self._add_failed_attempts_spend(complete_streaming_response, None)
                 self._merge_hidden_params_from_response_into_metadata(complete_streaming_response)
                 logged_streaming_response: Final = self._with_full_tool_names(
                     self._with_client_facing_stream_model(complete_streaming_response)
@@ -3959,6 +3961,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
                 self.model_call_details["response_cost"] = None
 
+            self._add_failed_attempts_spend(complete_streaming_response, None)
             self._merge_hidden_params_from_response_into_metadata(complete_streaming_response)
 
             await self._prepare_baseline_cache_estimate(complete_streaming_response)
@@ -4832,6 +4835,14 @@ class Logging(LiteLLMLoggingBaseClass):
         The Anthropic shape served to the caller has no field for reasoning tokens, so the spend
         row is built from this response rather than re-parsed from the served body."""
         self.bridged_model_response = response
+
+    def record_answer_an_agentic_loop_replaced(self, answer: object) -> None:
+        """The model's own answer to a round of a parent row, which an agentic loop's follow-up replaced."""
+        self.answer_an_agentic_loop_replaced = (
+            self._translate_responses_api_response_to_model_response(answer)
+            if isinstance(answer, ResponsesAPIResponse)
+            else answer
+        )
 
     def record_bridged_tool_names(self, full_names_by_sent_name: Mapping[str, str]) -> None:
         self.bridged_tool_names = dict(full_names_by_sent_name)

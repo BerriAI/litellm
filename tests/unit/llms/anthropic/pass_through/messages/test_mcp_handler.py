@@ -287,9 +287,7 @@ async def test_anthropic_messages_with_mcp_hands_execution_the_requests_served_t
     ]
 
     process = AsyncMock(return_value=(served, {"read_wiki_structure": "deepwiki"}))
-    execute = AsyncMock(
-        return_value=[{"tool_call_id": "toolu_1", "result": "ok", "name": "read_wiki_structure"}]
-    )
+    execute = AsyncMock(return_value=[{"tool_call_id": "toolu_1", "result": "ok", "name": "read_wiki_structure"}])
     responses = [
         {
             "stop_reason": "tool_use",
@@ -1114,7 +1112,9 @@ class _SyncRowRecorder(CustomLogger):
         self.rows: tuple[StandardLoggingPayload, ...] = ()
         self.recorded: Final = threading.Event()
 
-    def logging_hook(self, kwargs: dict[str, object], result: object, call_type: str) -> tuple[dict[str, object], object]:
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
         self.rows = (*self.rows, cast(StandardLoggingPayload, kwargs["standard_logging_object"]))
         self.recorded.set()
         return kwargs, result
@@ -1482,3 +1482,178 @@ async def test_anthropic_messages_with_mcp_fails_a_follow_up_round_that_comes_ba
             )
 
     assert rounds.await_count == 2
+
+
+_WEB_SEARCH_TOOL: Final = MappingProxyType({"type": "web_search_20250305", "name": "web_search", "max_uses": 3})
+_SEARCHES: Final = MappingProxyType(
+    {
+        **_messages_round("tool_use", 117, 19),
+        "content": [{"type": "tool_use", "id": "toolu_ws", "name": "litellm_web_search", "input": {"query": "apples"}}],
+    }
+)
+_RESPONSES_MODEL: Final = "openai/gpt-5.6"
+
+
+def _responses_round(
+    output: Sequence[Mapping[str, object]], input_tokens: int, output_tokens: int
+) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            "id": f"resp_{input_tokens}",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "gpt-5.6",
+            "output": list(output),
+            "usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+            },
+        }
+    )
+
+
+_RESPONSES_SEARCHES: Final = _responses_round(
+    (
+        {
+            "type": "function_call",
+            "id": "fc_ws",
+            "call_id": "call_ws",
+            "name": "litellm_web_search",
+            "arguments": '{"query": "apples"}',
+            "status": "completed",
+        },
+    ),
+    117,
+    19,
+)
+_RESPONSES_ANSWERS: Final = _responses_round(
+    (
+        {
+            "type": "message",
+            "id": "msg_answer",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Five apples sat in a row", "annotations": []}],
+        },
+    ),
+    492,
+    432,
+)
+_SEARCH_HOST: Final = "api.perplexity.ai"
+_BRIDGED_PRICING: Final = MappingProxyType({"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6})
+
+
+@pytest.mark.parametrize(
+    ("model", "rounds", "pricing"),
+    [
+        pytest.param(_ROUNDS_MODEL, (_SEARCHES, _ANSWERS), MappingProxyType({}), id="search-answers"),
+        pytest.param(
+            _ROUNDS_MODEL, (_SEARCHES, _ASKS_FOR_ADD, _ANSWERS), MappingProxyType({}), id="search-then-mcp-round"
+        ),
+        pytest.param(
+            _RESPONSES_MODEL, (_RESPONSES_SEARCHES, _RESPONSES_ANSWERS), _BRIDGED_PRICING, id="responses-model-searches"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_auto_execute_bills_a_web_search_inside_its_rounds_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    rounds: Sequence[Mapping[str, object]],
+    pricing: Mapping[str, object],
+):
+    from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
+
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    litellm.get_model_info.cache_clear()
+    monkeypatch.setenv("PERPLEXITYAI_API_KEY", "pplx-mcp-messages-rounds")
+    respx_mock.route(host=_SEARCH_HOST).mock(
+        return_value=_ok({"results": [{"title": "Apples", "url": "https://example.com/apples", "snippet": "Five"}]})
+    )
+    recorder: Final = _RoundRecorder()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [WebSearchInterceptionLogger(enabled_providers=["anthropic", "openai"]), recorder],
+    )
+    _serve_rounds(respx_mock, monkeypatch, _ROUNDS_HOST, tuple(_ok(body) for body in rounds))
+    with _add_tool_served(AsyncMock(return_value=list(_ADDED))):
+        result: Final = await litellm.anthropic_messages(
+            model=model,
+            max_tokens=1000,
+            messages=[dict(_ASK)],
+            tools=[dict(_ADD_REFERENCE), dict(_WEB_SEARCH_TOOL)],
+            api_key="sk-mcp-messages-rounds",
+            api_base=f"https://{_ROUNDS_HOST}{_API_PATH.get(model, '')}",
+            client=AsyncHTTPHandler(),
+            **pricing,
+        )
+        await _served(result)
+    await recorder.settled(logged=3)
+    rows: Final = recorder.logged
+    monkeypatch.setattr(litellm, "callbacks", [])
+    plain_rows: Final = await _plain_rows(respx_mock, monkeypatch, rounds, model, pricing)
+
+    search_rows: Final = tuple(row for row in rows if row["call_type"] == "asearch")
+    model_rows: Final = tuple(row for row in rows if row["call_type"] != "asearch")
+    assert len(search_rows) == 1
+    assert search_rows[0]["response_cost"] > 0
+    assert (sum(row["prompt_tokens"] for row in model_rows), sum(row["completion_tokens"] for row in model_rows)) == (
+        sum(plain["prompt_tokens"] for plain in plain_rows),
+        sum(plain["completion_tokens"] for plain in plain_rows),
+    )
+    assert sum(row["response_cost"] for row in model_rows) == pytest.approx(
+        sum(plain["response_cost"] for plain in plain_rows)
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_auto_execute_bills_a_round_the_router_retried_on_the_one_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    served_rounds: Final = (_ASKS_FOR_ADD, _ASKS_FOR_ADD, _ANSWERS)
+    _serve_rounds(
+        respx_mock,
+        monkeypatch,
+        _ROUNDS_HOST,
+        (
+            _ok(_ASKS_FOR_ADD),
+            httpx.Response(500, json={"type": "error", "error": {"type": "api_error", "message": "overloaded"}}),
+            _ok(_ASKS_FOR_ADD),
+            _ok(_ANSWERS),
+        ),
+    )
+    recorder: Final = _RoundRecorder()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "mcp-rounds",
+                "litellm_params": {
+                    "model": _ROUNDS_MODEL,
+                    "api_key": "sk-mcp-messages-rounds",
+                    "api_base": f"https://{_ROUNDS_HOST}",
+                },
+            }
+        ],
+        num_retries=1,
+        retry_after=0,
+    )
+    with _add_tool_served(AsyncMock(return_value=list(_ADDED))):
+        result: Final = await router.aanthropic_messages(
+            model="mcp-rounds",
+            max_tokens=1000,
+            messages=[dict(_ASK)],
+            tools=[dict(_ADD_REFERENCE)],
+            stream=stream,
+            litellm_logging_obj=_rounds_logging_obj(recorder, f"mcp-messages-retried-{stream}", stream),
+        )
+        await _served(result)
+    await recorder.settled(logged=1)
+    plain_rows: Final = await _plain_rows(respx_mock, monkeypatch, served_rounds)
+
+    assert len(recorder.logged) == 1
+    _assert_bills(recorder.logged[0], plain_rows)

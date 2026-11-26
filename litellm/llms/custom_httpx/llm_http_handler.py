@@ -36,6 +36,7 @@ import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
+from litellm._internal_context import agentic_loop_outside_a_parent_round
 from litellm._logging import redact_string, verbose_logger
 from litellm.anthropic_beta_headers_manager import aload_beta_headers_config, update_headers_with_filtered_beta
 from litellm.constants import MAX_FILE_LIST_LIMIT, REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES
@@ -6009,6 +6010,7 @@ class BaseLLMHTTPHandler:
             return FakeAnthropicMessagesStreamIterator(response=cast(AnthropicMessagesResponse, response))
         return response
 
+    @agentic_loop_outside_a_parent_round
     async def _call_agentic_completion_hooks(
         self,
         response: object,
@@ -6210,6 +6212,7 @@ class BaseLLMHTTPHandler:
 
         return None
 
+    @agentic_loop_outside_a_parent_round
     async def _call_agentic_chat_completion_hooks(
         self,
         response: ModelResponse,

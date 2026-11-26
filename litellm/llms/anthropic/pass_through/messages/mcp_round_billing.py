@@ -210,6 +210,7 @@ class _RoundStart:
     bridged: ModelResponse | None
     breakdown: CostBreakdown | None
     caching: CachingDetails | None
+    replaced_answer: object
 
 
 def _served_from_the_response_cache(
@@ -236,7 +237,10 @@ class RoundBilling:
             usage: Final = unlogged.get("usage")
             return BilledRounds(unlogged, usage, RoundCharge(None, None, False), _chat_usage_of(usage))
         before: Final = _RoundStart(
-            logging_obj.bridged_model_response, logging_obj.cost_breakdown, logging_obj.caching_details
+            logging_obj.bridged_model_response,
+            logging_obj.cost_breakdown,
+            logging_obj.caching_details,
+            logging_obj.answer_an_agentic_loop_replaced,
         )
         with internal_sub_call():
             response: Final = await call
@@ -246,18 +250,12 @@ class RoundBilling:
     def _billed(
         logging_obj: LiteLLMLoggingObj, response: AnthropicMessagesResponse, before: _RoundStart
     ) -> BilledRounds:
-        bridged: Final = logging_obj.bridged_model_response
-        fresh_bridged: Final = None if bridged is before.bridged else bridged
+        own_answer: Final = _own_answer(logging_obj, response, before)
+        if isinstance(own_answer, ModelResponse):
+            logging_obj.record_bridged_model_response(own_answer)
         cached: Final = _served_from_the_response_cache(logging_obj, response, before)
-        charge: Final = RoundCharge(0.0, None, True) if cached else _uncached_charge(logging_obj, response, before)
-        usage: Final = response.get("usage")
-        bridged_usage: Final[object] = getattr(fresh_bridged, "usage", None)
-        return BilledRounds(
-            response,
-            usage,
-            charge,
-            bridged_usage if isinstance(bridged_usage, Usage) else _chat_usage_of(usage),
-        )
+        charge: Final = RoundCharge(0.0, None, True) if cached else _uncached_charge(logging_obj, own_answer, before)
+        return BilledRounds(response, response.get("usage"), charge, _own_chat_usage(logging_obj, own_answer, before))
 
     @contextmanager
     def billed_on_failure(self, billed: BilledRounds) -> Generator[None]:
@@ -293,9 +291,21 @@ def _record_rounds(logging_obj: LiteLLMLoggingObj, billed: BilledRounds) -> None
         logging_obj.record_every_round_breakdown(billed.charge.cost_breakdown)
 
 
-def _uncached_charge(
-    logging_obj: LiteLLMLoggingObj, response: AnthropicMessagesResponse, before: _RoundStart
-) -> RoundCharge:
+def _own_answer(logging_obj: LiteLLMLoggingObj, response: AnthropicMessagesResponse, before: _RoundStart) -> object:
+    replaced: Final = logging_obj.answer_an_agentic_loop_replaced
+    return response if replaced is before.replaced_answer or replaced is None else replaced
+
+
+def _own_chat_usage(logging_obj: LiteLLMLoggingObj, own_answer: object, before: _RoundStart) -> Usage | None:
+    bridged: Final = logging_obj.bridged_model_response
+    bridged_usage: Final[object] = None if bridged is before.bridged else getattr(bridged, "usage", None)
+    if isinstance(bridged_usage, Usage):
+        return bridged_usage
+    usage: Final = _STR_KEYED.validate_python(own_answer).get("usage") if isinstance(own_answer, Mapping) else None
+    return None if usage is None else _chat_usage_of(_ANTHROPIC_USAGE.validate_python(usage))
+
+
+def _uncached_charge(logging_obj: LiteLLMLoggingObj, response: object, before: _RoundStart) -> RoundCharge:
     with logging_obj.pricing_left_unrecorded():
         cost: Final = logging_obj.response_cost_calculator(result=response, cache_hit=False)
         breakdown: Final = logging_obj.cost_breakdown

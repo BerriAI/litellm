@@ -7,12 +7,12 @@ asyncio task and cannot be injected via HTTP request bodies.
 """
 
 import inspect
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
 from functools import wraps
-from typing import Final, ParamSpec, TypeVar, cast
+from typing import Final, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -29,7 +29,7 @@ _billing_time: Final[ContextVar[datetime | None]] = ContextVar("billing_time", d
 
 _post_response: Final[ContextVar[bool]] = ContextVar("post_response", default=False)
 
-_round_of_a_parent_row: Final[ContextVar[bool]] = ContextVar("round_of_a_parent_row", default=False)
+_internal_outside_the_round: Final[ContextVar[bool | None]] = ContextVar("internal_outside_the_round", default=None)
 
 _service_target: Final[ContextVar[str | None]] = ContextVar("service_target", default=None)
 # Event-metadata key under which a Redis pipeline reports the sorted, comma-joined families its ops were
@@ -63,17 +63,55 @@ def _restore(var: ContextVar[_T], token: Token[_T]) -> None:
 
 @contextmanager
 def internal_sub_call() -> Generator[None]:
+    round_token: Final = _internal_outside_the_round.set(is_internal_call.get())
     internal_token: Final = is_internal_call.set(True)
-    round_token: Final = _round_of_a_parent_row.set(True)
     try:
         yield
     finally:
-        _restore(_round_of_a_parent_row, round_token)
         _restore(is_internal_call, internal_token)
+        _restore(_internal_outside_the_round, round_token)
 
 
 def in_round_of_a_parent_row() -> bool:
-    return _round_of_a_parent_row.get()
+    return _internal_outside_the_round.get() is not None
+
+
+@contextmanager
+def outside_a_parent_round() -> Generator[None]:
+    """Calls a round's agentic loop makes on logging objects of their own, its searches and follow-ups, are
+    logged and billed as they would be outside the round."""
+    internal_token: Final = is_internal_call.set(bool(_internal_outside_the_round.get()))
+    round_token: Final = _internal_outside_the_round.set(None)
+    try:
+        yield
+    finally:
+        _restore(_internal_outside_the_round, round_token)
+        _restore(is_internal_call, internal_token)
+
+
+@runtime_checkable
+class _RecordsTheAnswerItsLoopReplaced(Protocol):
+    def record_answer_an_agentic_loop_replaced(self, answer: object) -> None: ...
+
+
+def agentic_loop_outside_a_parent_round(hooks: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    """Run an agentic loop's hooks outside the round of a parent row that called them, so the loop's calls bill
+    on their own rows, and record the ``response`` a loop replaced on its ``logging_obj`` for the round to bill."""
+    signature: Final = inspect.signature(hooks)
+
+    @wraps(hooks)
+    async def run(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: ParamSpec keeps the hook runner's signature
+        if not in_round_of_a_parent_row():
+            return await hooks(*args, **kwargs)
+        with outside_a_parent_round():
+            replaced: Final = await hooks(*args, **kwargs)
+        arguments: Final[Mapping[str, object]] = signature.bind(*args, **kwargs).arguments
+        logging_obj: Final = arguments.get("logging_obj")
+        if replaced is not None and isinstance(logging_obj, _RecordsTheAnswerItsLoopReplaced):
+            logging_obj.record_answer_an_agentic_loop_replaced(arguments.get("response"))
+        return replaced
+
+    return run
 
 
 @contextmanager
