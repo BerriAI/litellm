@@ -3737,6 +3737,8 @@ class BaseLLMHTTPHandler:
             api_surface="responses",
             skip_chat_completion_loops=chat_completion_loop_follows,
         )
+        if final_response is not None and a_round_of_its_parent_row(logging_obj.litellm_call_id):
+            logging_obj.record_answer_an_agentic_loop_replaced(initial_response)
 
         result: Final = final_response if final_response is not None else initial_response
         if (
@@ -6440,7 +6442,11 @@ class BaseLLMHTTPHandler:
         )
 
         try:
-            with internal_sub_call(logging_obj.litellm_call_id):
+            with (
+                billed_separately()
+                if a_round_of_its_parent_row(logging_obj.litellm_call_id)
+                else internal_sub_call(logging_obj.litellm_call_id)
+            ):
                 response: Final[ResponsesAPIResponse | BaseResponsesAPIStreamingIterator] = await litellm.aresponses(
                     model=patch.model or model,
                     input=patch.messages,

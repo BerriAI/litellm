@@ -113,7 +113,7 @@ class BilledRounds:
 class _RoundStart:
     bridged: ModelResponse | None
     breakdown: CostBreakdown | None
-    replaced_answer: AnthropicMessagesResponse | None
+    replaced_answer: AnthropicMessagesResponse | ModelResponse | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +145,11 @@ class RoundBilling:
     def _billed(
         logging_obj: LiteLLMLoggingObj, response: AnthropicMessagesResponse, before: _RoundStart
     ) -> BilledRounds:
+        replaced: Final = logging_obj.answer_an_agentic_loop_replaced
+        own_answer: Final = response if replaced is None or replaced is before.replaced_answer else replaced
+        if isinstance(own_answer, ModelResponse):
+            logging_obj.record_bridged_model_response(own_answer)
+        own_body: Final = response if isinstance(own_answer, ModelResponse) else own_answer
         bridged: Final = logging_obj.bridged_model_response
         fresh_bridged: Final = None if bridged is before.bridged else bridged
         cached: Final = (
@@ -152,16 +157,14 @@ class RoundBilling:
             or logging_obj.model_call_details.get("cache_hit") is True
             or (before.bridged is not None and fresh_bridged is None)
         )
-        replaced: Final = logging_obj.answer_an_agentic_loop_replaced
-        own_answer: Final = response if replaced is None or replaced is before.replaced_answer else replaced
-        price: Final[UncachedPrice] = SERVED_FROM_CACHE if cached else logging_obj.uncached_price(own_answer)
+        price: Final[UncachedPrice] = SERVED_FROM_CACHE if cached else logging_obj.uncached_price(own_body)
         breakdown: Final = None if price.cost_breakdown is before.breakdown else price.cost_breakdown
         bridged_usage: Final[object] = getattr(fresh_bridged, "usage", None)
         return BilledRounds(
             response,
             response.get("usage"),
             RoundCharge(price.cost, breakdown, cached),
-            bridged_usage if isinstance(bridged_usage, Usage) else _chat_usage_of(own_answer.get("usage")),
+            bridged_usage if isinstance(bridged_usage, Usage) else _chat_usage_of(own_body.get("usage")),
             bridged,
         )
 

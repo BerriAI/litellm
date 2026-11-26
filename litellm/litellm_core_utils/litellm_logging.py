@@ -1082,7 +1082,7 @@ class Logging(LiteLLMLoggingBaseClass):
     streamed_anthropic_message_id: str | None = None
     served_agentic_follow_up: bool = False
     bridged_model_response: ModelResponse | None = None
-    answer_an_agentic_loop_replaced: "AnthropicMessagesResponse | None" = None
+    answer_an_agentic_loop_replaced: "AnthropicMessagesResponse | ModelResponse | None" = None
     every_round_usage: Usage | None = None
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
@@ -6514,9 +6514,15 @@ class Logging(LiteLLMLoggingBaseClass):
         """This call served an agentic follow-up's reply, so its own spend row is keyed by its upstream reply."""
         self.served_agentic_follow_up = True
 
-    def record_answer_an_agentic_loop_replaced(self, answer: "AnthropicMessagesResponse") -> None:
+    def record_answer_an_agentic_loop_replaced(
+        self, answer: "AnthropicMessagesResponse | ResponsesAPIResponse"
+    ) -> None:
         """The model's own answer to a round of a parent row, which an agentic loop's follow-up replaced."""
-        self.answer_an_agentic_loop_replaced = answer
+        self.answer_an_agentic_loop_replaced = (
+            self._translate_responses_api_response_to_model_response(answer)
+            if isinstance(answer, ResponsesAPIResponse)
+            else answer
+        )
 
     def record_bridged_model_response(self, response: ModelResponse) -> None:
         """The chat completion a /v1/messages response was translated from.
