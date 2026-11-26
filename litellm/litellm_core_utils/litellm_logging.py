@@ -2555,6 +2555,9 @@ class Logging(LiteLLMLoggingBaseClass):
         if spend.cost is not None:
             self.model_call_details["response_cost"] = spend.cost
 
+    def record_every_round_breakdown(self, cost_breakdown: CostBreakdown) -> None:
+        self.cost_breakdown = cost_breakdown
+
     def record_every_round_spend_for_failure(self, spend: EveryRoundSpend) -> None:
         self.record_partial_usage_for_failure(
             spend.usage if spend.usage is not None else Usage(), spend.cost if spend.cost is not None else 0.0

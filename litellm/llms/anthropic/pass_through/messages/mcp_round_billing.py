@@ -273,15 +273,24 @@ class RoundBilling:
     ) -> AnthropicMessagesResponse | FakeAnthropicMessagesStreamIterator:
         served: Final = billed.served(client_response)
         logging_obj: Final = self.logging_obj
-        if logging_obj is not None and billed.rounds > 1:
-            logging_obj.record_every_round_spend(billed.spend)
-        if logging_obj is not None and billed.rounds == 1 and billed.charge.served_from_cache:
-            logging_obj.record_every_round_spend(EveryRoundSpend(None, None, None, True))
+        if logging_obj is not None:
+            _record_rounds(logging_obj, billed)
         if not stream:
             return served
         if logging_obj is None:
             return FakeAnthropicMessagesStreamIterator(served)
         return BilledRoundsStream(served, _RoundsLog(logging_obj, served))
+
+
+def _record_rounds(logging_obj: LiteLLMLoggingObj, billed: BilledRounds) -> None:
+    if billed.rounds > 1:
+        logging_obj.record_every_round_spend(billed.spend)
+        return
+    if billed.charge.served_from_cache:
+        logging_obj.record_every_round_spend(EveryRoundSpend(None, None, None, True))
+        return
+    if billed.charge.cost_breakdown is not None:
+        logging_obj.record_every_round_breakdown(billed.charge.cost_breakdown)
 
 
 def _uncached_charge(

@@ -1281,12 +1281,18 @@ async def _proxy_cost_headers(rounds: Sequence[Mapping[str, object]], stream: bo
     return result.headers
 
 
+@pytest.mark.parametrize(
+    "rounds",
+    [pytest.param((_ASKS_FOR_ADD, _ANSWERS), id="two_rounds"), pytest.param((_ANSWERS,), id="one_round")],
+)
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.asyncio
 async def test_auto_execute_cost_headers_price_every_round(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    rounds: Sequence[Mapping[str, object]],
 ):
-    rounds: Final = (_ASKS_FOR_ADD, _ANSWERS)
     _ = respx_mock.route(host="127.0.0.1").pass_through()
     headers: Final = await _proxy_cost_headers(rounds, stream)
     await _settled()
