@@ -119,6 +119,8 @@ IGNORE_FUNCTIONS = [
     "_context_chain",  # router_rust core: max depth set (_LONGEST_CONTEXT_CHAIN links of __context__).
     "_schema_rejection",  # cohere v2 response_format schema check: max depth set (_SCHEMA_DEPTH_CHECKED); returns a rejection at the cap.
     "_without_token_data",  # guardrail fingerprint: max depth set (DEFAULT_MAX_RECURSE_DEPTH); hashes the subtree as is at the cap.
+    "_schema_json_bytes",  # vertex batch json_schema size: max depth set (DEFAULT_MAX_RECURSE_DEPTH); fails closed by raising ValueError at the cap.
+    "_filler_skeleton",  # vertex batch json_schema filler: copies part of a schema _schema_json_bytes already capped at DEFAULT_MAX_RECURSE_DEPTH.
 ]
 
 
