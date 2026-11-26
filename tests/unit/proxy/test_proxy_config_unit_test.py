@@ -163,7 +163,7 @@ async def test_multiple_includes():
     assert config["litellm_settings"]["callbacks"] == ["prometheus"]
 
 
-def test_add_callbacks_from_db_config(monkeypatch: pytest.MonkeyPatch):
+def test_add_callbacks_from_db_config():
     """Test that callbacks are added correctly and duplicates are prevented"""
     # Setup
     from litellm.integrations.langfuse.langfuse_prompt_management import (
@@ -171,9 +171,6 @@ def test_add_callbacks_from_db_config(monkeypatch: pytest.MonkeyPatch):
     )
 
     proxy_config = ProxyConfig()
-
-    monkeypatch.setattr(litellm, "success_callback", [])
-    monkeypatch.setattr(litellm, "failure_callback", [])
 
     # Test Case 1: Add new callbacks
     config_data = {
@@ -201,12 +198,9 @@ def test_add_callbacks_from_db_config(monkeypatch: pytest.MonkeyPatch):
     assert len(litellm.failure_callback) == 1
 
 
-def test_add_callbacks_invalid_input(monkeypatch: pytest.MonkeyPatch):
+def test_add_callbacks_invalid_input():
     """Test handling of invalid input for callbacks"""
     proxy_config = ProxyConfig()
-
-    monkeypatch.setattr(litellm, "success_callback", [])
-    monkeypatch.setattr(litellm, "failure_callback", [])
 
     # Test Case 1: Invalid callback format
     config_data = {
