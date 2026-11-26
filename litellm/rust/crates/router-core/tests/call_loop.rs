@@ -526,16 +526,6 @@ fn follow_up_to_an_unknown_response() -> AttemptError {
     failed
 }
 
-fn follow_up_to_turns_stored_redacted() -> AttemptError {
-    let mut failed = failure(FailureKind::Declined, 400);
-    failed.classes = [
-        "PreviousResponseNotReplayableError".into(),
-        "BadRequestError".into(),
-    ]
-    .into();
-    failed
-}
-
 fn create_may_exist() -> AttemptError {
     let mut failed = failure(FailureKind::Timeout, 408);
     failed.create_may_exist = true;
@@ -2573,28 +2563,6 @@ async fn a_follow_up_to_an_unknown_response_is_neither_retried_nor_falls_back(
     let refused = router.call(Op::from("acompletion"), request()).await;
     assert!(
         matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.is_a("UnresolvablePreviousResponseError"))
-    );
-    assert_eq!((host.retries(), host.selected().len()), (0, 1));
-}
-
-#[rstest]
-#[case::fallbacks(json!({"num_retries": 3, "fallbacks": [{"primary": ["backup"]}]}))]
-#[case::default_fallbacks(json!({"num_retries": 3, "default_fallbacks": ["backup"]}))]
-#[tokio::test]
-async fn a_follow_up_to_turns_stored_redacted_is_neither_retried_nor_falls_back(
-    config: RouterConfig,
-    #[case] dynamic: Value,
-) {
-    let mut config = config;
-    config.retry_policy = serde_json::from_value(json!({"BadRequestErrorRetries": 2})).unwrap();
-    let host = Arc::new(ScriptedHost::failing(
-        "primary",
-        vec![follow_up_to_turns_stored_redacted()],
-    ));
-    let router = router(config, dynamic, host.clone());
-    let refused = router.call(Op::from("acompletion"), request()).await;
-    assert!(
-        matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.is_a("PreviousResponseNotReplayableError"))
     );
     assert_eq!((host.retries(), host.selected().len()), (0, 1));
 }

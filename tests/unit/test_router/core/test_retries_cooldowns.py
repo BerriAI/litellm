@@ -13,6 +13,7 @@ import pytest
 
 import litellm
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, INITIAL_RETRY_DELAY, JITTER
+from litellm.exceptions import PreviousResponseNotReplayableError
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutNotApplicable, total_deadline
 from litellm.router_api import ChangeSet
 from litellm.router_core import RouterCore
@@ -305,6 +306,28 @@ async def test_retry_policy_given_as_a_dict_works_like_a_retry_policy(make_core:
     await attempt(core)
 
     assert len(host.calls_to("acompletion")) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_bad_request_retry_policy_does_not_retry_a_follow_up_to_turns_stored_redacted(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "a"), deployment("g", "b")],
+        num_retries=3,
+        retry_policy={"BadRequestErrorRetries": 2},
+    )
+
+    def refusal() -> PreviousResponseNotReplayableError:
+        return PreviousResponseNotReplayableError(
+            message="Previous response with id 'resp_1' cannot be replayed.", model="gpt-4o", llm_provider="openai"
+        )
+
+    host.answer("openai/a", fresh(refusal))
+    host.answer("openai/b", fresh(refusal))
+
+    assert isinstance(await attempt(core), PreviousResponseNotReplayableError)
+    assert len(host.calls_to("acompletion")) == 1
 
 
 @pytest.mark.asyncio

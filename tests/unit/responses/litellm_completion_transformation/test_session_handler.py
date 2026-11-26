@@ -655,8 +655,10 @@ async def test_message_history_looks_up_the_decoded_chat_completion_id():
 class _StoredSpendLogs:
     def __init__(self, rows: tuple[dict, ...]) -> None:
         self.rows = rows
+        self.lookups = 0
 
     async def query_raw(self, query: str, request_ids: Sequence[str]) -> list[dict]:
+        self.lookups += 1
         sessions: Final = {row["session_id"] for row in self.rows if row["request_id"] in request_ids}
         return [row for row in self.rows if row["session_id"] in sessions]
 
@@ -2510,6 +2512,56 @@ async def test_previous_response_refuses_to_replay_turns_stored_redacted(
     assert not route.called
     assert (refusal.value.param, refusal.value.code) == ("previous_response_id", "previous_response_not_found")
     assert response_ids[1] in refusal.value.message
+
+
+async def test_previous_response_on_turns_stored_redacted_answers_from_the_history_resent_in_input(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = _gemini_response_id("chatcmpl-turn-1")
+    stored: Final = _StoredSpendLogs((_turn_stored_redacted(response_id, "My code word is PLUM-42."),))
+    resent_history: Final = [
+        *_CODE_WORD_TURN,
+        {"role": "assistant", "content": "OK"},
+        {"role": "user", "content": "What is my code word?"},
+    ]
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input=resent_history,
+            previous_response_id=response_id,
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "PLUM-42" in sent_body
+
+
+async def test_previous_response_refusal_is_not_rerun_for_num_retries(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = _gemini_response_id("chatcmpl-turn-1")
+    stored: Final = _StoredSpendLogs((_turn_stored_redacted(response_id, "My code word is PLUM-42."),))
+
+    async def refused_follow_up(num_retries: int) -> None:
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed"):
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input="What is my code word?",
+                previous_response_id=response_id,
+                api_key="test-gemini-key",
+                num_retries=num_retries,
+            )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await refused_follow_up(num_retries=0)
+        lookups_for_one_try: Final = stored.lookups
+        await refused_follow_up(num_retries=2)
+
+    assert not route.called
+    assert stored.lookups == 2 * lookups_for_one_try
 
 
 _OPENAI_RESPONSES_URL: Final = "https://api.openai.com/v1/responses"

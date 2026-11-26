@@ -1881,12 +1881,12 @@ class LiteLLMCompletionResponsesConfig:
             if previous_response_id
             else ChatCompletionSession(messages=[], litellm_session_id=None)
         )
-        if chat_completion_session.get("replays_redacted_turns") and not input_replaces_history:
+        input_stands_alone: Final = input_replaces_history or holds_an_earlier_reply(request_input)
+        if chat_completion_session.get("replays_redacted_turns") and not input_stands_alone:
             raise _redacted_history_error((previous_response_id, *previous_response_client_ids)[-1], model, provider)
         _messages: Final = litellm_completion_request.get("messages") or []
         route: Final = CompletionRoute(model=model, custom_llm_provider=provider)
         session_history: Final = chat_completion_session.get("messages") or []
-        input_stands_alone: Final = input_replaces_history or holds_an_earlier_reply(request_input)
         if previous_response_id and not session_history and not input_stands_alone:
             raise previous_response_not_found(previous_response_client_ids or (previous_response_id,), model, provider)
         stored_messages: Final = LiteLLMCompletionResponsesConfig._with_compaction_blocks_the_route_takes(
