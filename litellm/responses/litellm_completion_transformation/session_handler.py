@@ -2,7 +2,7 @@ import asyncio
 import json
 import sys
 from bisect import bisect_left
-from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
 from itertools import chain, repeat
@@ -254,15 +254,39 @@ def _compaction_point(
     return None
 
 
+def _stored_input(proxy_server_request: Mapping[str, object]) -> object:
+    stored_request_input: Final = proxy_server_request.get("input")
+    return proxy_server_request.get("messages") if stored_request_input is None else stored_request_input
+
+
+def _resend_point(
+    index: int,
+    proxy_server_requests: Sequence[Mapping[str, object] | None],
+    start: _ReplayStart,
+    resends_the_conversation: Callable[[object, int], bool],
+) -> _ReplayStart | None:
+    request: Final = proxy_server_requests[index]
+    if (
+        request is None
+        or not any(map(_is_redacted_request, proxy_server_requests[start.index : index]))
+        or not resends_the_conversation(_stored_input(request), index - start.index)
+    ):
+        return None
+    return _ReplayStart(index=index, at_output=False)
+
+
 def _replay_start(
-    spend_logs: Sequence[Mapping[str, object]], proxy_server_requests: Sequence[Mapping[str, object] | None]
+    spend_logs: Sequence[Mapping[str, object]],
+    proxy_server_requests: Sequence[Mapping[str, object] | None],
+    resends_the_conversation: Callable[[object, int], bool],
 ) -> _ReplayStart:
-    return next(
-        (
-            start
-            for index in range(len(spend_logs) - 1, -1, -1)
-            if (start := _compaction_point(index, spend_logs[index], proxy_server_requests[index])) is not None
+    return reduce(
+        lambda start, index: (
+            _compaction_point(index, spend_logs[index], proxy_server_requests[index])
+            or _resend_point(index, proxy_server_requests, start, resends_the_conversation)
+            or start
         ),
+        range(len(spend_logs)),
         _ReplayStart(index=0, at_output=False),
     )
 
@@ -337,7 +361,7 @@ def _replayed_request(
 ) -> Mapping[str, object] | None:
     if proxy_server_request is None or index != start.index:
         return proxy_server_request
-    stored_input: Final = proxy_server_request.get("input")
+    stored_input: Final = _stored_input(proxy_server_request)
     if start.at_output:
         return {
             **proxy_server_request,
@@ -354,7 +378,7 @@ def _instruction_items_before(
 ) -> tuple[object, ...]:
     return tuple(
         chain.from_iterable(
-            instruction_items(request.get("input"))
+            instruction_items(_stored_input(request))
             for request in proxy_server_requests[: start.index]
             if request is not None
         )
@@ -623,6 +647,7 @@ class ResponsesSessionHandler:
         """
         from litellm.responses.litellm_completion_transformation.transformation import (
             ChatCompletionSession,
+            resends_the_conversation,
             with_stored_calls_the_input_answers,
         )
 
@@ -645,7 +670,9 @@ class ResponsesSessionHandler:
         replayable_turns: Final = _turns_through_referenced_response(
             all_spend_logs, _referenced_request_ids(previous_response_id, client_response_ids)
         )
-        start: Final = _replay_start(all_spend_logs[:replayable_turns], proxy_server_requests[:replayable_turns])
+        start: Final = _replay_start(
+            all_spend_logs[:replayable_turns], proxy_server_requests[:replayable_turns], resends_the_conversation
+        )
         replayed_turns: Final = (
             replayable_turns if _holds_compaction_point(all_spend_logs, proxy_server_requests) else len(all_spend_logs)
         )
@@ -687,6 +714,7 @@ class ResponsesSessionHandler:
             litellm_session_id=litellm_session_id,
             instructions=_latest_replayable_instructions(proxy_server_requests),
             replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start.index : replayed_turns])),
+            replayed_turns=replayed_turns - start.index,
             previous_response_ids=tuple(
                 _REQUEST_IDS_ADAPTER.validate_python(
                     [spend_log["request_id"] for spend_log in all_spend_logs[:replayed_turns]]
@@ -790,10 +818,8 @@ class ResponsesSessionHandler:
         # Add Input messages for this Spend Log
         ############################################################
         if proxy_server_request_dict:
-            stored_request_input: Final = proxy_server_request_dict.get("input")
             _response_input_param: Final = _input_named_as_declared(
-                proxy_server_request_dict.get("messages") if stored_request_input is None else stored_request_input,
-                declared_tool_names,
+                _stored_input(proxy_server_request_dict), declared_tool_names
             )
             if isinstance(_response_input_param, (str, list)):
                 response_input_param = _response_input_param
