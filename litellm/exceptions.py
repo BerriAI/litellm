@@ -416,10 +416,6 @@ class UnknownPreviousResponseError(UnresolvablePreviousResponseError):
     pass
 
 
-class PreviousResponseNotReplayableError(UnknownPreviousResponseError):
-    pass
-
-
 class UnsupportedEndpointError(BadRequestError):
     pass
 

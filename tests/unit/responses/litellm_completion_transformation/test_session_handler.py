@@ -18,6 +18,7 @@ from litellm.constants import LITELLM_TRUNCATED_PAYLOAD_FIELD, PREVIOUS_RESPONSE
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.factory import EMPTY_TEXT_PLACEHOLDER
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
+from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
 from litellm.litellm_core_utils.tool_fields import chat_member_name, truncate_tool_name
 from litellm.proxy._types import SpendLogsPayload
 from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
@@ -2512,6 +2513,37 @@ async def test_previous_response_refuses_to_replay_turns_stored_redacted(
     assert not route.called
     assert (refusal.value.param, refusal.value.code) == ("previous_response_id", "previous_response_not_found")
     assert response_ids[1] in refusal.value.message
+
+
+@pytest.mark.parametrize("stored_request", STORED_ROWS)
+async def test_previous_response_refuses_to_replay_a_redacted_turn_kept_in_cold_storage(
+    monkeypatch: pytest.MonkeyPatch, stored_request: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "s3_v2")
+    response_id: Final = _gemini_response_id("chatcmpl-turn-1")
+    stored: Final = _StoredSpendLogs(
+        (_kept_in_cold_storage(_turn_stored_redacted(response_id, "My code word is PLUM-42."), stored_request),)
+    )
+
+    with (
+        patch.object(session_handler, "COLD_STORAGE_HANDLER") as cold_storage,
+        patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)),
+        respx.mock,
+    ):
+        cold_storage.get_proxy_server_request_from_cold_storage_with_object_key = AsyncMock(
+            return_value=dict(redacted_standard_logging_payload({"messages": _CODE_WORD_TURN}))
+        )
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed"):
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input="What is my code word?",
+                previous_response_id=response_id,
+                api_key="test-gemini-key",
+            )
+
+    assert not route.called
 
 
 async def test_previous_response_on_turns_stored_redacted_answers_from_the_history_resent_in_input(

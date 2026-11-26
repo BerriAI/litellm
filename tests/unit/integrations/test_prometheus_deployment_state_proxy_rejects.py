@@ -17,8 +17,9 @@ from fastapi import HTTPException
 from prometheus_client import REGISTRY
 
 from litellm.constants import PROXY_REJECTED_BEFORE_ROUTING_KEY
-from litellm.exceptions import GuardrailRaisedException, MalformedRequestFieldError, PreviousResponseNotReplayableError
+from litellm.exceptions import GuardrailRaisedException, MalformedRequestFieldError
 from litellm.integrations.prometheus import PrometheusLogger
+from litellm.responses.litellm_completion_transformation.transformation import _redacted_history_error
 from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError
 from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
@@ -113,9 +114,7 @@ def test_failure_after_routing_still_marks_deployment_partial_outage(failure: Ex
         MalformedRequestFieldError(
             message="tools: Input should be a valid list", model="internal-model", llm_provider="openai"
         ),
-        PreviousResponseNotReplayableError(
-            message="previous_response_id turns were stored redacted", model="internal-model", llm_provider="openai"
-        ),
+        _redacted_history_error(("resp_1",), "internal-model", "openai"),
     ],
     ids=["malformed_field", "redacted_previous_response"],
 )

@@ -5145,13 +5145,18 @@ def test_is_client_error_exception_budget_exceeded_5xx_is_not_client_error() -> 
     assert _is_client_error_exception(exc) is False
 
 
-@pytest.mark.parametrize("refusal_name", ["UnresolvablePreviousResponseError", "PreviousResponseNotReplayableError"])
-def test_is_client_error_exception_an_unresolvable_previous_response_is_client_error(refusal_name: str) -> None:
-    from litellm import exceptions
+@pytest.mark.parametrize("cannot_replay", [False, True], ids=["not_found", "turns_stored_redacted"])
+def test_is_client_error_exception_an_unresolvable_previous_response_is_client_error(cannot_replay: bool) -> None:
+    from litellm.exceptions import UnresolvablePreviousResponseError
     from litellm.proxy.utils import _is_client_error_exception
+    from litellm.responses.litellm_completion_transformation.transformation import _redacted_history_error
 
-    exc: Final = getattr(exceptions, refusal_name)(
-        message="Previous response with id 'resp_unknown' cannot be used.", model="gpt-5.4-mini", llm_provider="openai"
+    exc: Final = (
+        _redacted_history_error(("resp_unknown",), "gpt-5.4-mini", "openai")
+        if cannot_replay
+        else UnresolvablePreviousResponseError(
+            message="Previous response with id 'resp_unknown' not found.", model="gpt-5.4-mini", llm_provider="openai"
+        )
     )
     assert _is_client_error_exception(exc) is True
 
