@@ -1908,11 +1908,14 @@ class TestPostCallFailureHookLLMExceptionAlerting:
         assert alerting_handler.called is False
 
     @pytest.mark.asyncio
-    async def test_unresolvable_previous_response_does_not_alert(self):
-        from litellm.exceptions import UnresolvablePreviousResponseError
+    @pytest.mark.parametrize(
+        "refusal_name", ["UnresolvablePreviousResponseError", "PreviousResponseNotReplayableError"]
+    )
+    async def test_unresolvable_previous_response_does_not_alert(self, refusal_name: str):
+        from litellm import exceptions
 
-        exc: Final = UnresolvablePreviousResponseError(
-            message="Previous response with id 'resp_unknown' not found.", model="gpt-5.4-mini", llm_provider="openai"
+        exc: Final = getattr(exceptions, refusal_name)(
+            message="Previous response with id 'resp_unknown' cannot be used.", model="gpt-5.4-mini", llm_provider="openai"
         )
         assert (await self._alerted(exc)).called is False
 

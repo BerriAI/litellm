@@ -1042,6 +1042,58 @@ async def test_previous_response_refuses_to_replay_turns_stored_redacted(
     assert previous_response_id in refusal.value.message
 
 
+async def test_previous_response_on_turns_stored_redacted_answers_from_the_history_resent_in_input(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored: Final = _SpendLogTable((_turn_stored_redacted("chatcmpl-turn-1", "My code word is PLUM-42."),))
+    resent_history: Final = [
+        *_CODE_WORD_TURN,
+        {"role": "assistant", "content": "OK"},
+        {"role": "user", "content": "What is my code word?"},
+    ]
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input=resent_history,
+            previous_response_id=_gemini_response_id("chatcmpl-turn-1"),
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "PLUM-42" in sent_body
+
+
+async def test_previous_response_refusal_is_not_rerun_for_num_retries(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored: Final = _SpendLogTable((_turn_stored_redacted("chatcmpl-turn-1", "My code word is PLUM-42."),))
+    lookups: Final = AsyncMock(side_effect=stored.query_raw)
+
+    async def refused_follow_up(num_retries: int) -> None:
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed"):
+            await litellm.aresponses(
+                model="gemini/gemini-3.5-flash",
+                input="What is my code word?",
+                previous_response_id=_gemini_response_id("chatcmpl-turn-1"),
+                api_key="test-gemini-key",
+                num_retries=num_retries,
+            )
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=SimpleNamespace(query_raw=lookups))),
+        respx.mock,
+    ):
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await refused_follow_up(num_retries=0)
+        lookups_for_one_try: Final = lookups.await_count
+        await refused_follow_up(num_retries=2)
+
+    assert not route.called
+    assert lookups.await_count == 2 * lookups_for_one_try
+
+
 _OPENAI_RESPONSES_URL: Final = "https://api.openai.com/v1/responses"
 
 
@@ -1102,6 +1154,42 @@ async def test_previous_response_refusal_is_not_retried_under_a_bad_request_retr
     assert not bridged_route.called
     assert refusal.value.param == "previous_response_id"
     assert lookups.await_count == 1
+
+
+async def test_previous_response_refusal_on_a_fallback_hop_ends_the_fallbacks(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored: Final = _SpendLogTable((_turn_stored_redacted("chatcmpl-turn-1", "My code word is PLUM-42."),))
+    last_base: Final = "https://last-fallback.example/v1"
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "native", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "test-key"}},
+            {"model_name": "bridged", "litellm_params": {"model": "gemini/gemini-3.5-flash", "api_key": "test-key"}},
+            {
+                "model_name": "last",
+                "litellm_params": {"model": "openai/gpt-5.6", "api_key": "test-key", "api_base": last_base},
+            },
+        ],
+        fallbacks=[{"native": ["bridged", "last"]}],
+        num_retries=0,
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        respx.post(_OPENAI_RESPONSES_URL).mock(
+            return_value=httpx.Response(500, json={"error": {"message": "upstream down", "type": "server_error"}})
+        )
+        last_route: Final = respx.post(f"{last_base}/responses").mock(
+            return_value=httpx.Response(
+                400, json={"error": {"message": "Invalid previous_response_id", "type": "invalid_request_error"}}
+            )
+        )
+        with pytest.raises(litellm.BadRequestError, match="cannot be replayed"):
+            await router.aresponses(
+                model="native",
+                input="What is my code word?",
+                previous_response_id=_gemini_response_id("chatcmpl-turn-1"),
+            )
+
+    assert not last_route.called
 
 
 async def test_previous_response_refusal_does_not_cool_down_the_deployment(monkeypatch: pytest.MonkeyPatch):

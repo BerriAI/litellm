@@ -405,7 +405,7 @@ class UnknownPreviousResponseError(UnresolvablePreviousResponseError):
     pass
 
 
-class PreviousResponseNotReplayableError(BadRequestError):
+class PreviousResponseNotReplayableError(UnknownPreviousResponseError):
     pass
 
 

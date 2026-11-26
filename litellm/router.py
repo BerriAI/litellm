@@ -77,11 +77,7 @@ from litellm.constants import (
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
 )
 from litellm.decisions.call import validate_router_connection
-from litellm.exceptions import (
-    PreviousResponseNotReplayableError,
-    UnknownPreviousResponseError,
-    UnresolvablePreviousResponseError,
-)
+from litellm.exceptions import UnknownPreviousResponseError, UnresolvablePreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel.routing import routing_decision_attributes
@@ -8101,7 +8097,6 @@ class Router:
             or is_guardrail_intervention(e)
             or isinstance(e, UnknownPreviousResponseError)
             or unsupported_params_without_fallback
-            or isinstance(e, PreviousResponseNotReplayableError)
         ):
             raise e
 
@@ -8528,9 +8523,7 @@ class Router:
             response = add_retry_headers_to_response(response=response, attempted_retries=0, max_retries=None)
             return response
         except Exception as e:
-            if is_guardrail_intervention(e) or isinstance(
-                e, (UnresolvablePreviousResponseError, PreviousResponseNotReplayableError)
-            ):
+            if is_guardrail_intervention(e) or isinstance(e, UnresolvablePreviousResponseError):
                 raise
             current_attempt = None
             original_exception = e
@@ -8634,7 +8627,7 @@ class Router:
                     return response
 
                 except Exception as e:
-                    if isinstance(e, (UnresolvablePreviousResponseError, PreviousResponseNotReplayableError)):
+                    if isinstance(e, UnresolvablePreviousResponseError):
                         raise
                     # Always track the latest error so we raise the most
                     # recent exception instead of the first one.

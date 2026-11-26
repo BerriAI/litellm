@@ -1155,7 +1155,7 @@ class LiteLLMCompletionResponsesConfig:
             if previous_response_id
             else ChatCompletionSession(messages=[], litellm_session_id=None)
         )
-        if chat_completion_session.get("replays_redacted_turns"):
+        if chat_completion_session.get("replays_redacted_turns") and not holds_an_earlier_reply(request_input):
             raise _redacted_history_error((previous_response_id, *previous_response_client_ids)[-1], model, provider)
         _messages: Final = litellm_completion_request.get("messages") or []
         stored_messages: Final = chat_completion_session.get("messages") or []
