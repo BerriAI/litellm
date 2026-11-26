@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use litellm_config::Spelled;
 use litellm_config_load::Error;
 use litellm_secrets::{OidcResolver, SecretManagerState, SecretResolver};
 use rstest::{fixture, rstest};
@@ -223,4 +224,34 @@ async fn a_settings_section_set_to_text_still_fails_the_load(
     std::fs::write(&path, format!("{section}: callbacks\n")).unwrap();
 
     assert!(litellm_config_load::load(path, secrets).await.is_err());
+}
+
+#[rstest]
+#[case::only_the_config_exports_it(None, None)]
+#[case::the_process_sets_it_too(Some("5"), Some(5.0))]
+#[tokio::test]
+async fn a_request_timeout_is_read_from_the_process_and_never_from_what_the_config_exports(
+    directory: TempDir,
+    #[case] process: Option<&'static str>,
+    #[case] seconds: Option<f64>,
+) {
+    let path = directory.path().join("config.yaml");
+    std::fs::write(&path, "environment_variables:\n  REQUEST_TIMEOUT: \"2\"\n").unwrap();
+    let secrets = SecretResolver::new_python_compatible(
+        Arc::new(SecretManagerState::default()),
+        Arc::new(move |name: &str| {
+            (name == "REQUEST_TIMEOUT")
+                .then_some(process)
+                .flatten()
+                .map(str::to_owned)
+        }),
+        OidcResolver::new(litellm_http::Client::for_test()),
+    );
+
+    let config = litellm_config_load::load(path, secrets).await.unwrap();
+
+    assert_eq!(
+        config.litellm_settings.request_timeout,
+        seconds.map(Spelled::Value)
+    );
 }
