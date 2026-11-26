@@ -60,6 +60,8 @@ def _logged_usage(kwargs: Mapping[str, object], response_obj: object) -> object:
             return None
         case ResponsesAPIResponse(usage=usage):
             return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+        case Usage():
+            return response_obj
         case _:
             return socket_session_usage(kwargs, response_obj)
 
@@ -560,6 +562,31 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         refused: Final = next((scope for scope in scopes if _token_limit_reached(scope)), None)
         if refused is not None:
             self._raise_limit_reached(refused, RateLimitType.TOKENS, requested_model)
+
+    async def charge_realtime_turn_usage(
+        self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None, usage: Usage
+    ) -> None:
+        now: Final = self._clock()
+        await self.async_log_success_event(  # pyright: ignore[reportUnknownMemberType]  # legacy callback signature is untyped
+            kwargs={
+                USAGE_ONLY_SETTLEMENT_KEY: True,
+                "litellm_params": {
+                    "metadata": {
+                        "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
+                        "user_api_key_user_id": user_api_key_dict.user_id,
+                        "user_api_key_team_id": user_api_key_dict.team_id,
+                        "user_api_key_model_max_budget": user_api_key_dict.model_max_budget,  # pyright: ignore[reportUnknownMemberType]  # UserAPIKeyAuth.model_max_budget is a bare dict
+                        "user_api_key_metadata": user_api_key_dict.metadata,
+                        "user_api_key_team_metadata": user_api_key_dict.team_metadata,
+                        "model_group": requested_model,
+                    }
+                },
+                "user": user_api_key_dict.end_user_id,
+            },
+            response_obj=usage,
+            start_time=now,
+            end_time=now,
+        )
 
     async def async_release_admitted_max_parallel_requests(self, user_api_key_dict: UserAPIKeyAuth) -> None:
         """Release the slot this request's ``async_pre_call_hook`` took, once its counter write has landed, and

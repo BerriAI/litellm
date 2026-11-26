@@ -7142,6 +7142,33 @@ async def test_a_realtime_turn_is_refused_once_the_legacy_limiter_sees_the_key_m
 
 
 @pytest.mark.asyncio
+async def test_a_finished_realtime_turn_counts_toward_the_legacy_limiter_so_the_next_turn_over_tpm_is_refused() -> None:
+    opened_at: Final = datetime(2026, 1, 1, 12, 34, 56)
+    legacy_limiter: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: opened_at
+    )
+    streaming, client_ws, backend_ws = _scripted_session(
+        legacy_limiter,
+        client_frames=(_CLIENT_RESPONSE_CREATE,),
+        backend_frames=(_response_done(1000),),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+    )
+
+    await streaming.backend_to_client_send_messages()
+    await streaming.client_ack_messages()
+
+    backend_ws.send.assert_not_awaited()
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["error"]["type"] for event in sent if event["type"] == "error"] == ["rate_limit_exceeded"]
+    bucket: Final = f"hashed-key::{opened_at.strftime('%Y-%m-%d-%H-%M')}::request_count"
+    assert await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == {
+        "current_requests": 0,
+        "current_tpm": 1000,
+        "current_rpm": 0,
+    }
+
+
+@pytest.mark.asyncio
 async def test_a_response_the_provider_cannot_cancel_over_the_limit_ends_the_session_before_its_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
