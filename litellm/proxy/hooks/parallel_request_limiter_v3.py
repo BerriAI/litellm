@@ -36,7 +36,7 @@ import litellm
 from litellm import DualCache
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.caching.redis_batch import Batch
+from litellm.caching.redis_batch import Batch, flush_post_call_redis_batches
 from litellm.caching.redis_cache import log_redis_failure
 from litellm.constants import (
     DYNAMIC_RATE_LIMIT_ERROR_THRESHOLD_PER_MINUTE,
@@ -1507,7 +1507,7 @@ class ParallelRequestLimiterHook(CustomLogger):
                 request=post_call_request() if self.rate_limits.has_redis else None,
                 turn=turn,
             )
-            await increment_reservation_aware_tokens(self, turn_reservation)
+            await _refund_turn_reservation_after_its_usage(self, turn_reservation)
         except Exception as e:
             verbose_proxy_logger.exception("Error in rate limit success event: %s", e)
             if native_state is not None:
@@ -1561,7 +1561,7 @@ class ParallelRequestLimiterHook(CustomLogger):
                 request=post_call_request() if self.rate_limits.has_redis else None,
                 turn=turn,
             )
-            await increment_reservation_aware_tokens(self, turn_reservation)
+            await _refund_turn_reservation_after_its_usage(self, turn_reservation)
         except Exception as e:
             verbose_proxy_logger.exception("Error in rate limit failure event: %s", e)
 
@@ -2726,6 +2726,15 @@ async def increment_reservation_aware_tokens(
     await limiter.native_companion.reservation_aware(
         [_native_operation(operation) for operation in pipeline_operations]
     )
+
+
+async def _refund_turn_reservation_after_its_usage(
+    limiter: ParallelRequestLimiterHook, turn_reservation: Sequence[ReservationOperation]
+) -> None:
+    if not turn_reservation:
+        return
+    await flush_post_call_redis_batches()
+    await increment_reservation_aware_tokens(limiter, turn_reservation)
 
 
 def _team_counts_cached_tokens_from_request_metadata(
