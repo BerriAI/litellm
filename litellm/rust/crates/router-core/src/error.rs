@@ -525,13 +525,15 @@ impl AttemptError {
 
     /// No retry can clear the failure: a failed agentic follow-up reruns every paid round, a
     /// request alone over every deployment's tpm limit (`RequestOverDeploymentTpmError`) stays
-    /// over it, a follow-up whose earlier turns cannot be found stays unanswerable, and a queue
-    /// rejection ends the request. Its fallbacks still run, except a queue rejection's and those
-    /// of a follow-up to a response no provider holds.
+    /// over it, a follow-up whose earlier turns cannot be found or were stored redacted stays
+    /// unanswerable, and a queue rejection ends the request. Its fallbacks still run, except a
+    /// queue rejection's and those of a follow-up to a response no provider holds or to turns
+    /// stored redacted.
     pub fn ends_retries(&self) -> bool {
         self.agentic_followup
             || self.is_a("RequestOverDeploymentTpmError")
             || self.is_a("UnresolvablePreviousResponseError")
+            || self.is_a("PreviousResponseNotReplayableError")
             || self.queue_rejected()
     }
 
