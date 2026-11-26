@@ -57,6 +57,13 @@ fn decode_hosts(field: &Field<'_>) -> Result<Vec<String>, ProjectionError> {
 }
 
 fn decode_ssl_verify(field: &Field<'_>) -> Result<Option<SslVerify>, ProjectionError> {
+    decode_ssl_verify_with(field, Path::exists)
+}
+
+fn decode_ssl_verify_with(
+    field: &Field<'_>,
+    exists: impl Fn(&Path) -> bool,
+) -> Result<Option<SslVerify>, ProjectionError> {
     let value = field.value();
     if value.is_none() {
         return Ok(None);
@@ -69,11 +76,7 @@ fn decode_ssl_verify(field: &Field<'_>) -> Result<Option<SslVerify>, ProjectionE
         }));
     }
     if value.is_instance_of::<PyString>() {
-        return Ok(Some(match field.str_bool()? {
-            Some(true) => SslVerify::Enabled,
-            Some(false) => SslVerify::Disabled,
-            None => SslVerify::CaBundle(field.strict_string()?.into()),
-        }));
+        return Ok(Some(SslVerify::parse_with(&field.strict_string()?, exists)));
     }
     let context = value.py().import("ssl")?.getattr("SSLContext")?;
     if value.is_instance(&context)? {
@@ -458,6 +461,9 @@ user_agent='litellm/9.9.9',
     #[case::disabled("ssl_verify=False", Verify::Disabled)]
     #[case::disabled_string("ssl_verify='False'", Verify::Disabled)]
     #[case::enabled_string("ssl_verify='true'", Verify::BuiltInRoots)]
+    #[case::zero_string("ssl_verify='0'", Verify::Disabled)]
+    #[case::padded_off_string("ssl_verify=' OFF '", Verify::Disabled)]
+    #[case::yes_string("ssl_verify='yes'", Verify::BuiltInRoots)]
     #[case::bundle("ssl_verify='/tmp/ca.pem'", Verify::CaBundle("/tmp/ca.pem".into()))]
     fn ssl_verify_global_resolves_like_get_ssl_verify(
         #[case] overrides: &str,
@@ -545,6 +551,21 @@ user_agent='litellm/9.9.9',
             let settings =
                 HttpSettings::from_layers([call, configured_ssl_verify(SslVerify::Disabled)]);
             assert_eq!(settings.ssl_verify, Some(SslVerify::Disabled));
+        });
+    }
+
+    #[rstest]
+    #[case::on_word("on")]
+    #[case::zero("0")]
+    #[case::true_word("true")]
+    fn ssl_verify_argument_naming_an_existing_file_is_a_bundle_path(#[case] value: &str) {
+        Python::initialize();
+        Python::attach(|py| {
+            let field = Field::new("request", "ssl_verify", PyString::new(py, value).into_any());
+            assert_eq!(
+                decode_ssl_verify_with(&field, |_| true).unwrap(),
+                Some(SslVerify::CaBundle(value.into()))
+            );
         });
     }
 

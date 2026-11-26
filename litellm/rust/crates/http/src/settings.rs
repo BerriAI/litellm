@@ -20,7 +20,7 @@ impl SslVerify {
         Self::parse_with(value, Path::exists)
     }
 
-    fn parse_with(value: &str, exists: impl Fn(&Path) -> bool) -> Self {
+    pub fn parse_with(value: &str, exists: impl Fn(&Path) -> bool) -> Self {
         let path = Path::new(value);
         if exists(path) {
             return Self::CaBundle(path.to_path_buf());
