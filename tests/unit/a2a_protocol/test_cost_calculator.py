@@ -291,6 +291,23 @@ async def test_asend_message_uses_input_output_cost_per_token(monkeypatch):
 _TEXT_INPUT_PRICE_AGENT: Final = {"input_cost_per_token": "abc", "output_cost_per_token": 0.0002}
 
 
+class BilledCallLogger(CustomLogger):
+    def __init__(self, call_type: str) -> None:
+        self.call_type: Final = call_type
+        self.completion_tokens: int | None = None
+        self.response_cost: float | None = None
+        self.logged: Final = asyncio.Event()
+        super().__init__()
+
+    async def async_log_success_event(self, kwargs: Any, response_obj: Any, start_time: Any, end_time: Any) -> None:
+        slp: Final = kwargs.get("standard_logging_object") or {}
+        if slp.get("call_type") != self.call_type:
+            return
+        self.completion_tokens = slp.get("completion_tokens")
+        self.response_cost = slp.get("response_cost")
+        self.logged.set()
+
+
 async def _mock_execute_a2a_send_agent_message(a2a_client: Any, request: Any, **kwargs: Any) -> Any:
     from a2a.compat.v0_3.types import (
         Message,
@@ -310,7 +327,7 @@ async def test_asend_message_bills_numeric_price_when_another_price_is_text(monk
     from litellm.a2a_protocol import asend_message
 
     await _reset_callbacks_and_settle_pending_logs()
-    token_cost_logger = TokenAndCostLogger()
+    token_cost_logger = BilledCallLogger("asend_message")
     monkeypatch.setattr(litellm, "callbacks", [token_cost_logger])
 
     mock_client = MagicMock()
@@ -333,7 +350,7 @@ async def test_asend_message_completion_bridge_answers_and_bills_numeric_price_w
     from litellm.a2a_protocol import asend_message
 
     await _reset_callbacks_and_settle_pending_logs()
-    token_cost_logger = TokenAndCostLogger()
+    token_cost_logger = BilledCallLogger("asend_message")
     monkeypatch.setattr(litellm, "callbacks", [token_cost_logger])
     monkeypatch.setattr(litellm, "drop_params", False)
 
@@ -359,7 +376,7 @@ async def test_asend_message_streaming_bills_numeric_price_when_another_price_is
     from litellm.a2a_protocol import asend_message_streaming
 
     await _reset_callbacks_and_settle_pending_logs()
-    token_cost_logger = TokenAndCostLogger()
+    token_cost_logger = BilledCallLogger("asend_message_streaming")
     litellm.logging_callback_manager.add_litellm_async_success_callback(token_cost_logger)
 
     mock_client = MagicMock()
