@@ -1047,8 +1047,14 @@ mod tests {
         StoredConfig::Unread,
         None
     )]
-    #[case::fips_mode_that_is_not_a_boolean_is_unread(
+    #[case::fips_mode_yes_decrypts_like_true(
         "'yes'",
+        &[("LITELLM_SALT_KEY", FIPS_SALT_KEY)],
+        StoredConfig::Loaded(StoredObjects::default()),
+        Some("fips-key")
+    )]
+    #[case::fips_mode_that_is_not_a_boolean_is_unread(
+        "'enabled'",
         &[("LITELLM_SALT_KEY", FIPS_SALT_KEY)],
         StoredConfig::Unread,
         None

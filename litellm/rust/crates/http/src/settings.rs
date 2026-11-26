@@ -17,10 +17,18 @@ pub enum SslVerify {
 
 impl SslVerify {
     pub fn parse(value: &str) -> Self {
+        Self::parse_with(value, Path::exists)
+    }
+
+    fn parse_with(value: &str, exists: impl Fn(&Path) -> bool) -> Self {
+        let path = Path::new(value);
+        if exists(path) {
+            return Self::CaBundle(path.to_path_buf());
+        }
         match str_to_bool(value) {
             Some(true) => Self::Enabled,
             Some(false) => Self::Disabled,
-            _ => Self::CaBundle(PathBuf::from(value)),
+            _ => Self::CaBundle(path.to_path_buf()),
         }
     }
 }
@@ -224,6 +232,17 @@ mod tests {
         #[case] expected: SslVerify,
     ) {
         assert_eq!(SslVerify::parse(value), expected);
+    }
+
+    #[rstest]
+    #[case::on_word("on")]
+    #[case::zero("0")]
+    #[case::true_word("true")]
+    fn ssl_verify_reads_an_existing_file_named_like_a_bool_as_a_bundle_path(#[case] value: &str) {
+        assert_eq!(
+            SslVerify::parse_with(value, |_| true),
+            SslVerify::CaBundle(value.into())
+        );
     }
 
     #[test]

@@ -163,7 +163,8 @@ mod tests {
     #[case::file_on(Some(true), None, "{}", true)]
     #[case::file_off(Some(false), None, "{}", false)]
     #[case::variable_true_in_any_case_and_padding(None, Some(" True "), "{}", true)]
-    #[case::variable_one_is_not_true(None, Some("1"), "{}", false)]
+    #[case::variable_one(None, Some("1"), "{}", true)]
+    #[case::variable_unknown_word(None, Some("enabled"), "{}", false)]
     #[case::variable_false_does_not_turn_the_file_off(Some(true), Some("false"), "{}", true)]
     #[case::stored_true(
         None,
@@ -245,7 +246,9 @@ mod tests {
     #[case::false_bool("{fips_mode: false}", FipsMode::Off)]
     #[case::text_any_case_padded("{fips_mode: ' TRUE '}", FipsMode::On)]
     #[case::false_text("{fips_mode: 'False'}", FipsMode::Off)]
-    #[case::other_text("{fips_mode: 'yes'}", FipsMode::NotABoolean)]
+    #[case::yes_text("{fips_mode: 'yes'}", FipsMode::On)]
+    #[case::off_text("{fips_mode: 'off'}", FipsMode::Off)]
+    #[case::other_text("{fips_mode: 'enabled'}", FipsMode::NotABoolean)]
     #[case::empty_key("{fips_mode: null}", FipsMode::NotABoolean)]
     #[case::number("{fips_mode: 1}", FipsMode::NotABoolean)]
     fn fips_mode_reads_as_python_reads_it(#[case] general: &str, #[case] expected: FipsMode) {
