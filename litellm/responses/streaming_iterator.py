@@ -2456,6 +2456,7 @@ def responses_ws_error_frame(
     message: str,
     provider_specific_fields: Mapping[str, object] | None = None,
     openai_fields: Mapping[str, str] = MappingProxyType({}),
+    headers: Mapping[str, str] = MappingProxyType({}),
 ) -> str:
     return json.dumps(
         {
@@ -2467,6 +2468,7 @@ def responses_ws_error_frame(
                 **openai_fields,
                 **({"provider_specific_fields": dict(provider_specific_fields)} if provider_specific_fields else {}),
             },
+            **({"headers": dict(headers)} if headers else {}),
         },
         default=str,
     )
@@ -2496,7 +2498,7 @@ def _turn_failure_frame(failure: Exception) -> str:
 
 
 def turn_refusal_frame(refusal: RateLimitError) -> str:
-    return responses_ws_error_frame(429, "rate_limit_exceeded", str(refusal))
+    return responses_ws_error_frame(429, "rate_limit_exceeded", str(refusal), headers=refusal.headers or {})
 
 
 def _turn_admission_error_frame(failure: Exception, status: int) -> str:

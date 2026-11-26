@@ -2511,6 +2511,14 @@ def _errors(websocket: _ClientSocket) -> list[tuple[object, object]]:
     return [(frame.get("status"), frame["error"]) for frame in websocket.sent if frame.get("type") == "error"]
 
 
+def _retry_afters(websocket: _ClientSocket) -> list[object]:
+    return [
+        headers.get("retry-after") if isinstance(headers := frame.get("headers"), dict) else None
+        for frame in websocket.sent
+        if frame.get("type") == "error"
+    ]
+
+
 _FIVE_HUNDRED_TOKEN_FRAME: Final = {"type": "response.create", "input": "x" * 1600, "max_output_tokens": 100}
 _THREE_HUNDRED_TOKEN_FRAME: Final = {"type": "response.create", "input": "x" * 800, "max_output_tokens": 100}
 _SERVED_TURN_USAGE: Final = (300, 200)
@@ -3591,6 +3599,8 @@ class TestWebSocketTurnAdmission:
     async def test_a_first_frame_past_the_key_s_tpm_limit_is_refused_and_holds_none_of_the_key_s_tokens(
         self, monkeypatch: pytest.MonkeyPatch, relay: _Relay
     ) -> None:
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import rate_limit_window_size
+
         websocket: Final = _ClientSocket(json.dumps(_THREE_HUNDRED_TOKEN_FRAME))
 
         turns_sent, tokens_held = await _relay_on_a_tpm_limited_key(
@@ -3598,6 +3608,7 @@ class TestWebSocketTurnAdmission:
         )
 
         assert [(status, error["type"]) for status, error in _errors(websocket)] == [(429, "rate_limit_exceeded")]
+        assert _retry_afters(websocket) == [str(rate_limit_window_size())]
         assert (turns_sent, tokens_held) == (1, 300)
 
     @pytest.mark.asyncio
@@ -3616,6 +3627,8 @@ class TestWebSocketTurnAdmission:
         turns_sent: int,
         tokens_held: float,
     ) -> None:
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import rate_limit_window_size
+
         websocket: Final = _ClientChainingOnEachReply(chained_turn)
 
         outcome: Final = await _relay_on_a_tpm_limited_key(
@@ -3625,6 +3638,7 @@ class TestWebSocketTurnAdmission:
         assert [(status, error["type"]) for status, error in _errors(websocket)] == (
             [(429, "rate_limit_exceeded")] if refused else []
         )
+        assert _retry_afters(websocket) == ([str(rate_limit_window_size())] if refused else [])
         assert outcome == (turns_sent, tokens_held)
 
     @pytest.mark.asyncio
