@@ -29,6 +29,8 @@ _billing_time: Final[ContextVar[datetime | None]] = ContextVar("billing_time", d
 
 _post_response: Final[ContextVar[bool]] = ContextVar("post_response", default=False)
 
+_round_of_a_parent_row: Final[ContextVar[bool]] = ContextVar("round_of_a_parent_row", default=False)
+
 _service_target: Final[ContextVar[str | None]] = ContextVar("service_target", default=None)
 # Event-metadata key under which a Redis pipeline reports the sorted, comma-joined families its ops were
 # declared under when they span more than one.
@@ -57,6 +59,21 @@ def _restore(var: ContextVar[_T], token: Token[_T]) -> None:
     """Reset ``var``; a coroutine the GC closes from another context has no value left to restore."""
     with suppress(ValueError):
         var.reset(token)
+
+
+@contextmanager
+def internal_sub_call() -> Generator[None]:
+    internal_token: Final = is_internal_call.set(True)
+    round_token: Final = _round_of_a_parent_row.set(True)
+    try:
+        yield
+    finally:
+        _restore(_round_of_a_parent_row, round_token)
+        _restore(is_internal_call, internal_token)
+
+
+def in_round_of_a_parent_row() -> bool:
+    return _round_of_a_parent_row.get()
 
 
 @contextmanager

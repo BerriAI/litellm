@@ -86,7 +86,13 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.error_normalization import normalize_error
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, served_from_cache, set_hidden_param
+from litellm.litellm_core_utils.hidden_params import (
+    HIDDEN_PARAMS_ATTR,
+    get_hidden_params,
+    served_from_cache,
+    set_hidden_param,
+    set_hidden_params,
+)
 from litellm.litellm_core_utils.internal_call_metadata import (
     MODEL_ACCESS_GROUP_METADATA_KEY,
     is_unbilled_non_inference_call,
@@ -590,6 +596,22 @@ class A2AAgentBilling:
     price_entry: ModelInfo | None
 
 
+@dataclass(frozen=True, slots=True)
+class EveryRoundSpend:
+    usage: Usage | None
+    cost: float | None
+    cost_breakdown: CostBreakdown | None
+    served_from_cache: bool
+
+    def billed(self, row: ModelResponse) -> ModelResponse:
+        if self.usage is None and self.cost is None:
+            return row
+        billed_row: Final = row.model_copy(update=None if self.usage is None else {"usage": self.usage})
+        if self.cost is not None:
+            set_hidden_params(billed_row, {**(get_hidden_params(row) or {}), "response_cost": self.cost})
+        return billed_row
+
+
 def _provider_response_id(source: object) -> str | None:
     candidate: Final = source.get("id") if isinstance(source, dict) else getattr(source, "id", None)
     return candidate if isinstance(candidate, str) and candidate else None
@@ -644,6 +666,7 @@ class Logging(LiteLLMLoggingBaseClass):
     litellm_request_debug: bool = False
     streamed_anthropic_message_id: str | None = None
     bridged_model_response: ModelResponse | None = None
+    every_round_spend: EveryRoundSpend | None = None
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
     baseline_observation: "CapturedBaselineObservation | None" = None
@@ -2524,6 +2547,20 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["combined_usage_object"] = usage
         self.model_call_details["response_cost"] = response_cost
 
+    def record_every_round_spend(self, spend: EveryRoundSpend) -> None:
+        self.every_round_spend = spend
+        self.cost_breakdown = spend.cost_breakdown
+        if spend.usage is not None:
+            self.model_call_details["combined_usage_object"] = spend.usage
+        if spend.cost is not None:
+            self.model_call_details["response_cost"] = spend.cost
+
+    def record_every_round_spend_for_failure(self, spend: EveryRoundSpend) -> None:
+        self.record_partial_usage_for_failure(
+            spend.usage if spend.usage is not None else Usage(), spend.cost if spend.cost is not None else 0.0
+        )
+        self.cost_breakdown = spend.cost_breakdown
+
     def owe_failed_attempt_on_success(self, usage: Usage, response_cost: float) -> None:
         """A failed attempt the router falls back from stays owed by the attempt that serves the request."""
         self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, (usage, response_cost))
@@ -2998,7 +3035,11 @@ class Logging(LiteLLMLoggingBaseClass):
 
             self.model_call_details["log_event_type"] = "successful_api_call"
             self.model_call_details["end_time"] = end_time
-            self.model_call_details["cache_hit"] = cache_hit
+            self.model_call_details["cache_hit"] = (
+                True
+                if cache_hit is None and self.every_round_spend is not None and self.every_round_spend.served_from_cache
+                else cache_hit
+            )
 
             if self.call_type == CallTypes.anthropic_messages.value:
                 result = self._anthropic_messages_logged_response(result=result)
@@ -4819,7 +4860,8 @@ class Logging(LiteLLMLoggingBaseClass):
         caller was served is minted locally rather than issued upstream, so it is absent from the
         response the row would otherwise be keyed on and has to be carried over here.
         """
-        logged: Final = self._handle_anthropic_messages_response_logging(result=result)
+        parsed: Final = self._handle_anthropic_messages_response_logging(result=result)
+        logged: Final = parsed if self.every_round_spend is None else self.every_round_spend.billed(parsed)
         streamed_message_id: Final = self.streamed_anthropic_message_id
         if streamed_message_id is None:
             return logged

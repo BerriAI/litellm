@@ -466,6 +466,35 @@ async def test_execute_tool_calls_passes_litellm_call_id_and_trace_id_to_functio
 
 
 @pytest.mark.asyncio
+async def test_execute_tool_calls_can_log_each_tool_call_under_its_own_id(monkeypatch):
+    _setup_proxy_logging(monkeypatch)
+    _setup_mcp_call_environment(monkeypatch)
+    logged_call_ids: list[object] = []
+
+    def fake_function_setup(*_args, **kwargs):
+        logged_call_ids.append(kwargs.get("litellm_call_id"))
+        return None, None
+
+    handler_module = importlib.import_module("litellm.responses.mcp.litellm_proxy_mcp_handler")
+    monkeypatch.setattr(handler_module, "function_setup", fake_function_setup)
+    tool_name = "deepwiki-read_wiki_structure"
+
+    await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+        tool_server_map={tool_name: "deepwiki"},
+        tool_calls=[
+            {"id": "call-1", "function": {"name": tool_name, "arguments": "{}"}},
+            {"id": "call-2", "function": {"name": tool_name, "arguments": "{}"}},
+        ],
+        user_api_key_auth=None,
+        litellm_call_id="cid",
+        litellm_trace_id="tid",
+        log_each_tool_call_under_its_own_id=True,
+    )
+
+    assert logged_call_ids == ["cid_call-1", "cid_call-2"]
+
+
+@pytest.mark.asyncio
 async def test_execute_tool_calls_threads_logging_obj_into_call_tool(monkeypatch):
     """The Responses-API MCP path must hand the request's litellm_logging_obj to
     global_mcp_server_manager.call_tool, otherwise pre_call_tool_check /
