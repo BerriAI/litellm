@@ -16,7 +16,12 @@ from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionAnnotation, ChatCompletionAnnotationURLCitation
 from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
-from litellm.utils import declared_value_factory, get_model_info_helper, is_explicitly_disabled_factory
+from litellm.utils import (
+    ModelInfoLookupMiss,
+    declared_value_factory,
+    is_explicitly_disabled_factory,
+    lookup_catalog_model_info,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
@@ -43,9 +48,8 @@ def _capability_model(model: str) -> str:
     own ids (`perplexity/glm-5.3`). When routing matched the row only under `perplexity/<model>`, hand the helpers
     that id so their strip lands back on the one routing resolved."""
     qualified: Final = f"perplexity/{model}"
-    try:
-        routed: Final = get_model_info_helper(model=model, custom_llm_provider="perplexity", catalog_only=True)
-    except Exception:  # noqa: BLE001  # routing reads a failed lookup as no row, so the helpers keep the id as given
+    routed: Final = lookup_catalog_model_info(model, "perplexity")
+    if isinstance(routed, ModelInfoLookupMiss):
         return model
     return qualified if routed.get("key") == qualified else model
 

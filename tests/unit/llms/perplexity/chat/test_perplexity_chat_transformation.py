@@ -1074,6 +1074,18 @@ def test_chat_tools_reach_a_perplexity_own_agent_model_whose_id_repeats_the_prov
     assert sent["parallel_tool_calls"] is False
 
 
+def test_supported_params_for_an_unmapped_doubled_prefix_id_leave_out_tools_without_raising() -> None:
+    model: Final = "perplexity/perplexity/not-a-mapped-agent-model"
+    assert model not in litellm.model_cost
+
+    params: Final = litellm.get_supported_openai_params(
+        model=model.removeprefix("perplexity/"), custom_llm_provider="perplexity"
+    )
+
+    assert params is not None and "stream" in params
+    assert not {"tools", "tool_choice", "parallel_tool_calls"} & set(params)
+
+
 @pytest.mark.parametrize("supported", [True, False])
 def test_supported_params_for_a_perplexity_own_agent_model_follow_its_cost_map_row(
     supported: bool, monkeypatch: pytest.MonkeyPatch
