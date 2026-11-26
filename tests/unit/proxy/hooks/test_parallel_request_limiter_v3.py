@@ -54,7 +54,11 @@ from litellm.redis.stores.rate_limits import (
     RateLimitEntry,
     RateLimitScope,
 )
-from litellm.responses.streaming_iterator import ResponsesWsTurnAdmission, with_token_limit_checks
+from litellm.responses.streaming_iterator import (
+    ResponsesWsTokenLimits,
+    ResponsesWsTurnAdmission,
+    with_token_limit_checks,
+)
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.utils import (
@@ -2349,7 +2353,9 @@ def _admit_responses_websocket_turns(
     if connection_open:
         get_or_create_request_stash().owner_litellm_call_id = "responses-websocket-open"
     admit: Final = with_token_limit_checks(
-        deployment_admission, (handler,), UserAPIKeyAuth(api_key=api_key, tpm_limit=tpm_limit), "gpt-4o"
+        deployment_admission,
+        ResponsesWsTokenLimits((handler,), UserAPIKeyAuth(api_key=api_key, tpm_limit=tpm_limit), "gpt-4o"),
+        context_tokens=0,
     )
     assert admit is not None
     return admit

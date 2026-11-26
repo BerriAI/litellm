@@ -6341,7 +6341,7 @@ async def test_fail_closed_socket_turn_reservation_refuses_with_503_when_redis_c
 
     with pytest.raises(ServiceUnavailableError) as exc:
         await _handler_with_unreachable_redis(fail_closed=True).reserve_token_limits_for_turn(
-            user_api_key_dict=auth, requested_model="gpt-5.4", turn={"input": "hi"}
+            user_api_key_dict=auth, requested_model="gpt-5.4", turn={"input": "hi"}, context_tokens=0
         )
     assert exc.value.status_code == 503
     assert "fail_closed_rate_limit_enforcement" in str(exc.value)

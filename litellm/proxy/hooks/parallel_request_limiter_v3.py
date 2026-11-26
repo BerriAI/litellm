@@ -1344,6 +1344,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
         requested_model: str | None,
         turn: Mapping[str, object],
+        context_tokens: int,
     ) -> ResponsesWsTurnTokenReservation | None:
         connection_stash: Final = get_request_stash()
         if not self.tpm_reservation_enabled or connection_stash is None:
@@ -1366,7 +1367,7 @@ class ParallelRequestLimiterHook(CustomLogger):
             )
             if not scoped.descriptors:
                 return None
-            reserved_tokens: Final = await self._socket_turn_token_estimate(
+            reserved_tokens: Final = context_tokens + await self._socket_turn_token_estimate(
                 user_api_key_dict, requested_model, turn, scoped.descriptors
             )
             response: Final = await _native_atomic_check_and_increment(

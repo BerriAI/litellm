@@ -2340,21 +2340,57 @@ class _RefusedTurn:
 ResponsesWsTurnAdmission: TypeAlias = Callable[[Mapping[str, object]], Awaitable[Mapping[str, object]]]
 
 
+@dataclass(frozen=True, slots=True)
+class ResponsesWsTokenLimits:
+    callbacks: tuple[TokenLimitCallback, ...]
+    user_api_key_dict: UserAPIKeyAuth
+    requested_model: str | None
+
+
+def responses_ws_token_limits(
+    callbacks: Sequence[TokenLimitCallback], user_api_key_dict: UserAPIKeyAuth | None, requested_model: str | None
+) -> ResponsesWsTokenLimits | None:
+    if not callbacks or user_api_key_dict is None:
+        return None
+    return ResponsesWsTokenLimits(tuple(callbacks), user_api_key_dict, requested_model)
+
+
+def _with_served_context_tokens(served: Mapping[str, int], terminal_event: object) -> Mapping[str, int]:
+    response: Final = terminal_event.get("response") if _is_json_object(terminal_event) else None
+    if not _is_json_object(response):
+        return served
+    response_id: Final = response.get("id")
+    usage: Final = response.get("usage")
+    input_tokens: Final = usage.get("input_tokens") if _is_json_object(usage) else None
+    output_tokens: Final = usage.get("output_tokens") if _is_json_object(usage) else None
+    if not isinstance(response_id, str) or not isinstance(input_tokens, int) or not isinstance(output_tokens, int):
+        return served
+    return MappingProxyType({**served, _original_response_id(response_id): input_tokens + output_tokens})
+
+
+def _chained_context_tokens(served: Mapping[str, int], turn_params: Mapping[str, object]) -> int:
+    previous_response_id: Final = turn_params.get("previous_response_id")
+    return served.get(_original_response_id(previous_response_id), 0) if isinstance(previous_response_id, str) else 0
+
+
+def _original_response_id(response_id: str) -> str:
+    return ResponsesAPIRequestUtils.decode_previous_response_id_to_original_previous_response_id(response_id)
+
+
 def with_token_limit_checks(
     turn_admission: ResponsesWsTurnAdmission | None,
-    token_limit_callbacks: Sequence[TokenLimitCallback],
-    user_api_key_dict: UserAPIKeyAuth | None,
-    requested_model: str | None,
+    token_limits: ResponsesWsTokenLimits | None,
+    context_tokens: int,
 ) -> ResponsesWsTurnAdmission | None:
-    if not token_limit_callbacks or user_api_key_dict is None:
+    if token_limits is None:
         return turn_admission
 
     async def admit(turn_params: Mapping[str, object]) -> Mapping[str, object]:
         async with contextlib.AsyncExitStack() as held:
             reserved: Final = tuple(
                 [
-                    await _hold_turn_token_reservation(held, callback, user_api_key_dict, requested_model, turn_params)
-                    for callback in token_limit_callbacks
+                    await _hold_turn_token_reservation(held, callback, token_limits, turn_params, context_tokens)
+                    for callback in token_limits.callbacks
                 ]
             )
             admitted: Final[Mapping[str, object]] = (
@@ -2369,17 +2405,20 @@ def with_token_limit_checks(
 async def _hold_turn_token_reservation(
     held: contextlib.AsyncExitStack,
     callback: TokenLimitCallback,
-    user_api_key_dict: UserAPIKeyAuth,
-    requested_model: str | None,
+    token_limits: ResponsesWsTokenLimits,
     turn_params: Mapping[str, object],
+    context_tokens: int,
 ) -> Mapping[str, object]:
     if not isinstance(callback, ResponsesWsTurnTokenReserver):
         await callback.enforce_token_limits_for_frame(
-            user_api_key_dict=user_api_key_dict, requested_model=requested_model
+            user_api_key_dict=token_limits.user_api_key_dict, requested_model=token_limits.requested_model
         )
         return EMPTY_MAPPING
     reservation: Final = await callback.reserve_token_limits_for_turn(
-        user_api_key_dict=user_api_key_dict, requested_model=requested_model, turn=turn_params
+        user_api_key_dict=token_limits.user_api_key_dict,
+        requested_model=token_limits.requested_model,
+        turn=turn_params,
+        context_tokens=context_tokens,
     )
     if reservation is None:
         return EMPTY_MAPPING
@@ -2388,13 +2427,22 @@ async def _hold_turn_token_reservation(
 
 
 async def _admit_frame_turn(
-    turn_admission: ResponsesWsTurnAdmission | None, raw_message: str
+    turn_admission: ResponsesWsTurnAdmission | None,
+    token_limits: ResponsesWsTokenLimits | None,
+    served_context_tokens: Mapping[str, int],
+    raw_message: str,
 ) -> _AdmittedTurn | _RefusedTurn:
     frame: Final = _json_object_or_none(raw_message)
-    if turn_admission is None or frame is None or frame.get("type") != "response.create":
+    if frame is None or frame.get("type") != "response.create":
+        return _AdmittedTurn()
+    turn_params: Final = _response_create_params(frame)
+    admission: Final = with_token_limit_checks(
+        turn_admission, token_limits, _chained_context_tokens(served_context_tokens, turn_params)
+    )
+    if admission is None:
         return _AdmittedTurn()
     try:
-        return _AdmittedTurn(await turn_admission(_response_create_params(frame)))
+        return _AdmittedTurn(await admission(turn_params))
     except RateLimitError as refusal:
         return _RefusedTurn(refusal)
     except Exception as e:
@@ -2767,6 +2815,7 @@ class ResponsesWebSocketStreaming:
         turn_usage_recorder: ResponsesWsTurnUsageRecorder | None = None,
         frame_guard: ResponsesWsFrameGuard | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
+        token_limits: ResponsesWsTokenLimits | None = None,
     ):
         self.websocket = websocket
         self.backend_ws = backend_ws
@@ -2790,6 +2839,8 @@ class ResponsesWebSocketStreaming:
         self.request_defaults: ResponsesWebSocketRequestDefaults | None = request_defaults
         self.turn_admission: ResponsesWsTurnAdmission | None = turn_admission
         self.turn_usage_recorder: ResponsesWsTurnUsageRecorder | None = turn_usage_recorder
+        self.token_limits: ResponsesWsTokenLimits | None = token_limits
+        self._served_context_tokens: Mapping[str, int] = MappingProxyType({})
 
     def _start_turn(
         self,
@@ -2886,6 +2937,7 @@ class ResponsesWebSocketStreaming:
         if event_obj.get("type") not in _RESPONSES_WS_TERMINAL_EVENT_TYPES:
             return
         if event_obj.get("type") in _HISTORY_TERMINAL_EVENT_TYPES:
+            self._served_context_tokens = _with_served_context_tokens(self._served_context_tokens, event_obj)
             await self._record_turn_usage(turn)
         self._open_turns = self._open_turns[1:]
         self._log_turn(turn)
@@ -3296,7 +3348,9 @@ class ResponsesWebSocketStreaming:
         turn_admission: ResponsesWsTurnAdmission | None,
         quota_refunds: Sequence[ResponsesWsQuotaRefund],
     ) -> _AdmittedTurn | None:
-        verdict: Final = await _admit_frame_turn(turn_admission, message)
+        verdict: Final = await _admit_frame_turn(
+            turn_admission, self.token_limits, self._served_context_tokens, message
+        )
         match verdict:
             case _AdmittedTurn():
                 return verdict
@@ -3315,8 +3369,11 @@ class ResponsesWebSocketStreaming:
     async def client_to_backend(self) -> None:
         """Forward response.create events from client to backend."""
         try:
-            if self.first_message is not None and await self._enforce_or_reject_frame(self.first_message) is not None:
-                await self._forward_guarded_frame(self.first_message)
+            if (
+                self.first_message is not None
+                and (first_quota_refunds := await self._enforce_or_reject_frame(self.first_message)) is not None
+            ):
+                await self._forward_guarded_frame(self.first_message, quota_refunds=first_quota_refunds)
 
             while True:
                 message = await self.websocket.receive_text()
@@ -3403,6 +3460,7 @@ class ManagedResponsesWebSocketHandler:
         frame_guard: ResponsesWsFrameGuard | None = None,
         guardrail_callbacks: Sequence[PresidioGuardrailCallback] | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
+        token_limits: ResponsesWsTokenLimits | None = None,
         **kwargs: object,
     ) -> None:
         self.websocket = websocket
@@ -3426,6 +3484,8 @@ class ManagedResponsesWebSocketHandler:
         self.first_message = first_message
         self.quota_callbacks: tuple[ProjectQuotaCallback, ...] = tuple(quota_callbacks) if quota_callbacks else ()
         self.turn_admission: ResponsesWsTurnAdmission | None = turn_admission
+        self.token_limits: ResponsesWsTokenLimits | None = token_limits
+        self._served_context_tokens: Mapping[str, int] = MappingProxyType({})
         self._failure: Exception | None = None
         # Carry through safe pass-through kwargs (e.g. extra_headers)
         self.extra_kwargs: dict[str, object] = {k: v for k, v in kwargs.items() if k not in _MANAGED_WS_SKIP_KWARGS}
@@ -3893,7 +3953,9 @@ class ManagedResponsesWebSocketHandler:
         guarded: Final = await self._guard_frame(raw_message)
         if guarded is None:
             return
-        verdict: Final = await _admit_frame_turn(turn_admission, raw_message)
+        verdict: Final = await _admit_frame_turn(
+            turn_admission, self.token_limits, self._served_context_tokens, raw_message
+        )
         if isinstance(verdict, _RefusedTurn):
             if self._failure is None:
                 self._failure = verdict.rejection
@@ -3944,6 +4006,7 @@ class ManagedResponsesWebSocketHandler:
             await self._send_frame(_turn_failure_frame(exc))
             return
 
+        self._served_context_tokens = _with_served_context_tokens(self._served_context_tokens, terminal_event)
         self._save_turn_history(terminal_event, prior_history, current_messages)
 
     # ------------------------------------------------------------------

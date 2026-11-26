@@ -25,6 +25,7 @@ class ResponsesWsTurnTokenReserver(Protocol):
         user_api_key_dict: UserAPIKeyAuth,
         requested_model: str | None,
         turn: Mapping[str, object],
+        context_tokens: int,
     ) -> ResponsesWsTurnTokenReservation | None: ...
 
 
