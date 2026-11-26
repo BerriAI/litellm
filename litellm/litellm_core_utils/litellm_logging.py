@@ -6636,7 +6636,9 @@ class Logging(LiteLLMLoggingBaseClass):
         provider_response_id: Final = _provider_response_id(raw_body)
         bridged: Final = self.bridged_model_response
         if bridged is not None and isinstance(result, dict):
-            return bridged if provider_response_id is None else bridged.model_copy(update={"id": provider_response_id})
+            if provider_response_id is None or self._replaced_by_a_follow_up_row(bridged):
+                return bridged
+            return bridged.model_copy(update={"id": provider_response_id})
         httpx_response: Final = self.model_call_details.get("httpx_response", None)
         if httpx_response and isinstance(httpx_response, httpx.Response):
             result = litellm.AnthropicConfig().transform_response(
@@ -6677,6 +6679,10 @@ class Logging(LiteLLMLoggingBaseClass):
             )
         set_response_cost_in_hidden_params(result, reported_cost)
         return result
+
+    def _replaced_by_a_follow_up_row(self, bridged: ModelResponse) -> bool:
+        replaced: Final = self.answer_an_agentic_loop_replaced
+        return isinstance(replaced, ModelResponse) and replaced.id == bridged.id
 
     def _first_round_row(self, reparsed: ModelResponse, upstream: Response) -> ModelResponse:
         body: Final = _LITELLM_PARAMS.validate_python(upstream.json())
