@@ -5,6 +5,8 @@ This file contains the transformation logic for the Gemini realtime API.
 import json
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from itertools import chain
+from types import MappingProxyType
 from typing import Any, Final, cast
 
 from typing_extensions import ReadOnly, Required, TypedDict
@@ -12,6 +14,7 @@ from typing_extensions import ReadOnly, Required, TypedDict
 import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
@@ -74,6 +77,7 @@ MAP_GEMINI_FIELD_TO_OPENAI_EVENT: Final[dict[str, OpenAIRealtimeEventTypes | Res
 
 # Keys the main transform loop handles; siblings like ``usageMetadata`` are skipped.
 _KNOWN_GEMINI_TOP_LEVEL_KEYS: Final[set] = {map_key.split(".", 1)[0] for map_key in MAP_GEMINI_FIELD_TO_OPENAI_EVENT}
+_NO_COST_MAP_ROW: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 OPENAI_STOCK_REALTIME_VOICES: Final[frozenset[str]] = frozenset(
@@ -424,13 +428,14 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     @classmethod
     def _model_cost_entry(cls, model: str) -> Mapping[str, object]:
-        model_cost: Final[Mapping[str, Mapping[str, object]]] = litellm.model_cost
+        model_cost: Final[Mapping[str, object]] = litellm.model_cost
         stripped: Final = model.split("/", 1)[-1]
         prefixed: Final = tuple(f"{prefix}/{stripped}" for prefix in cls._cost_map_provider_prefixes())
-        for key in (model, stripped, *prefixed):
-            if entry := model_cost.get(key):
-                return entry
-        return {}
+        rows: Final = (
+            as_str_mapping(model_cost.get(key)) or _NO_COST_MAP_ROW for key in reversed((model, stripped, *prefixed))
+        )
+        fields: Final = chain.from_iterable(row.items() for row in rows)
+        return MappingProxyType({name: value for name, value in fields if value is not None})
 
     @classmethod
     def _is_audio_only_live_model(cls, model: str) -> bool:
