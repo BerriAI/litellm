@@ -3847,6 +3847,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-a2a"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "ipnet",
+ "litellm-domain",
+ "litellm-infra-http",
+ "litellm-ports",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "litellm-infra-cache-memory"
 version = "0.1.0"
 dependencies = [
@@ -4620,6 +4636,7 @@ dependencies = [
  "litellm-api-http",
  "litellm-app",
  "litellm-domain",
+ "litellm-infra-a2a",
  "litellm-infra-cache-memory",
  "litellm-infra-catalog",
  "litellm-infra-cloud-auth",

@@ -6,7 +6,9 @@ use litellm_domain::platform::agent::access::{
     AccessSet, AgentIdentityStatus, ManagedAgent, NarrowHeaders, Restriction, agent_access,
     managed_agent_allowed,
 };
-use litellm_domain::platform::agent::card::{convert_0_3_to_1_0, convert_1_0_to_0_3, rewrite_url};
+use litellm_domain::platform::agent::card::{
+    convert_0_3_to_1_0, convert_1_0_to_0_3, rewrite_url, rpc_endpoint,
+};
 use litellm_domain::platform::agent::headers::{AgentCfg, CallerFacts, outbound};
 use litellm_domain::platform::agent::kill_switch::{
     KillOutcome, RESPONSE_BODY_MAX_CHARS, outcome, truncate,
@@ -752,4 +754,36 @@ fn kill_switch_status_mapping_and_2000_char_truncation() {
     assert_eq!(truncate(&exact, RESPONSE_BODY_MAX_CHARS), exact);
     assert_eq!(truncate("short", RESPONSE_BODY_MAX_CHARS), "short");
     assert_eq!(truncate("anything", 0), "");
+}
+
+#[test]
+fn rpc_endpoint_follows_a_card_on_the_registered_origin() {
+    let backend = Url::parse("https://agents.example.com/a2a/x").unwrap();
+    let card = json!({"url": "https://agents.example.com/a2a/x/v2"});
+    assert_eq!(
+        rpc_endpoint(&backend, &card).as_str(),
+        "https://agents.example.com/a2a/x/v2"
+    );
+    let card = json!({"supportedInterfaces": [{"url": "https://agents.example.com/rpc"}]});
+    assert_eq!(
+        rpc_endpoint(&backend, &card).as_str(),
+        "https://agents.example.com/rpc"
+    );
+}
+
+#[test]
+fn rpc_endpoint_ignores_a_card_that_names_another_origin() {
+    let backend = Url::parse("https://agents.example.com/a2a/x").unwrap();
+    for declared in [
+        "http://localhost:8000/",
+        "http://0.0.0.0:8001/",
+        "https://elsewhere.example.net/a2a/x",
+        "http://agents.example.com/a2a/x",
+        "https://agents.example.com:8443/a2a/x",
+        "not a url",
+    ] {
+        let card = json!({"url": declared});
+        assert_eq!(rpc_endpoint(&backend, &card), backend, "{declared}");
+    }
+    assert_eq!(rpc_endpoint(&backend, &json!({})), backend);
 }

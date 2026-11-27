@@ -694,6 +694,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**（`FakeA2aAgent` 按 A2A JSON-RPC 与 SSE 线协议实现 `message/send`、`message/stream`、`tasks/*`，只验证本仓请求构造与错误分类）：`card_url_to_a_metadata_address_or_private_range_is_refused`、`redirect_to_an_internal_host_is_not_followed`、`dns_rebinding_between_card_fetch_and_call_is_refused`、`localhost_card_retry_goes_through_the_url_policy`、`oversized_card_response_or_sse_event_is_refused`、`sse_event_over_the_cap_ends_the_stream_with_an_error_event`、`foundry_card_path_is_tried_after_the_standard_paths`、`default_timeout_is_6000s_and_per_agent_override_applies`、`databricks_token_is_cached_until_60s_before_expiry`、`concurrent_token_fetches_for_one_key_collapse_to_one_request`、`outbound_requests_never_carry_the_callers_authorization_or_cookies`、`token_and_static_header_secrets_never_appear_in_logs_or_debug`。live：`live::a2a::{langgraph, bedrock_agentcore, databricks}`，缺凭证 skip 并登记。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `infra_a2a::client::`。
 - [ ] **Step 5: 提交** `feat(a2a): a2a client with ssrf safe card fetch and databricks oauth`。
+- 实现回写（E-P9T29）：不新建 `databricks_oauth.rs`（用已有 `infra_cloud_auth::DatabricksM2mAuth`），不新建 `fake_a2a_agent.rs`（复用 `RecordingServer`），新增 `ports::a2a` 与 `domain::platform::agent::card::rpc_endpoint`，详见设计 8.23.7。
 
 ### Task 30: A2A 服务端：路由、JSON-RPC、`model=a2a/<agent>` 入口、准入与计费（§8.23.7 服务端与计费）
 
