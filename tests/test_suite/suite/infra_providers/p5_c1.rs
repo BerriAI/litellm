@@ -3856,3 +3856,261 @@ fn meta_is_served_by_the_llama_api_spec_as_an_alias() {
     let spec = ProviderSpec::from_toml(spec_text("meta_llama")).unwrap();
     assert!(spec.aliases.contains("meta"));
 }
+
+struct BflRig {
+    server: RecordingServer,
+    target: Target,
+    adapter: CompatAdapter,
+    creds: ResolvedCredentials,
+}
+
+impl BflRig {
+    async fn new(model: &str) -> BflRig {
+        let server = RecordingServer::start().await.unwrap();
+        let adapter = adapter(spec_text("black_forest_labs"));
+        let creds = adapter
+            .credentials_for(None, &SecretValue::new(SECRET))
+            .unwrap();
+        BflRig {
+            target: Target::new("black_forest_labs", &server.base_url(), model),
+            server,
+            adapter,
+            creds,
+        }
+    }
+
+    fn submitted(&self, polling_url: &str) {
+        self.server.queue(Reply::json(
+            200,
+            &json!({"id": "task-1", "polling_url": polling_url}),
+        ));
+    }
+
+    fn polling_url(&self) -> String {
+        format!("{}/v1/get_result?id=task-1", self.server.base_url())
+    }
+
+    async fn generate(&self, request: Value) -> Result<(images::Response, Usage), UpstreamError> {
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        let request: images::GenerateRequest = serde_json::from_value(request).unwrap();
+        match self
+            .adapter
+            .generate(call(request, &view, &self.creds, &span))
+            .await?
+        {
+            Outcome::Complete(response, usage) => Ok((response, usage)),
+            Outcome::Stream(_) => panic!("a response, not a stream"),
+        }
+    }
+}
+
+fn ready(urls: Value) -> Value {
+    json!({"status": "Ready", "result": urls})
+}
+
+#[tokio::test]
+async fn black_forest_labs_submits_below_the_model_and_polls_with_the_key_until_ready() {
+    let rig = BflRig::new("flux-pro-1.1").await;
+    rig.submitted(&rig.polling_url());
+    rig.server
+        .queue(Reply::json(200, &json!({"status": "Pending"})));
+    rig.server.queue(Reply::json(
+        200,
+        &ready(json!({"sample": "https://delivery.test/a.png"})),
+    ));
+    let (response, usage) = rig
+        .generate(json!({"model": "client", "prompt": "a cat", "size": "1024x768"}))
+        .await
+        .unwrap();
+    assert_eq!(response.data.len(), 1);
+    assert_eq!(
+        response.data[0].url.as_deref(),
+        Some("https://delivery.test/a.png")
+    );
+    let produced: Decimal = usage
+        .service
+        .iter()
+        .filter(|(unit, _)| matches!(unit, ServiceUnit::ImageCount { .. }))
+        .map(|(_, quantity)| quantity.value())
+        .sum();
+    assert_eq!(produced, Decimal::ONE);
+    let sent = rig.server.requests();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(
+        (sent[0].method.as_str(), sent[0].path.as_str()),
+        ("POST", "/v1/flux-pro-1.1")
+    );
+    assert_eq!(
+        sent[0].json(),
+        json!({"prompt": "a cat", "output_format": "png", "width": 1024, "height": 768})
+    );
+    for polled in &sent[1..] {
+        assert_eq!(
+            (
+                polled.method.as_str(),
+                polled.path.as_str(),
+                polled.query.as_deref()
+            ),
+            ("GET", "/v1/get_result", Some("id=task-1"))
+        );
+    }
+    for request in &sent {
+        assert_eq!(request.header("x-key"), Some(SECRET));
+    }
+}
+
+#[tokio::test]
+async fn black_forest_labs_never_sends_the_key_to_a_polling_url_outside_the_deployment_origin() {
+    let foreign = RecordingServer::start().await.unwrap();
+    let shapes: [fn(&str, &str) -> String; 6] = [
+        |_, other| format!("{other}/v1/get_result"),
+        |own, _| format!("https://{own}/v1/get_result"),
+        |own, _| format!("http://user:pw@{own}/v1/get_result"),
+        |own, _| format!("http://{own}.evil.test/v1/get_result"),
+        |_, _| "https://attacker.test/v1/get_result".to_owned(),
+        |_, _| "not a url".to_owned(),
+    ];
+    for shape in shapes {
+        let rig = BflRig::new("flux-pro-1.1").await;
+        let base = Url::parse(&rig.server.base_url()).unwrap();
+        let own = format!("{}:{}", base.host_str().unwrap(), base.port().unwrap());
+        let url = shape(&own, &foreign.base_url());
+        rig.submitted(&url);
+        let error = rig
+            .generate(json!({"model": "m", "prompt": "a cat"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{url}"
+        );
+        assert_eq!(rig.server.requests().len(), 1, "{url}");
+        assert!(foreign.requests().is_empty(), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn black_forest_labs_fails_closed_on_every_status_but_ready() {
+    let cases = [
+        (
+            json!({"status": "Content Moderated"}),
+            UpstreamErrorClass::ContentPolicy,
+        ),
+        (
+            json!({"status": "Request Moderated"}),
+            UpstreamErrorClass::ContentPolicy,
+        ),
+        (json!({"status": "Error"}), UpstreamErrorClass::Server),
+        (
+            json!({"status": "Task not found"}),
+            UpstreamErrorClass::Server,
+        ),
+        (json!({"status": "Mystery"}), UpstreamErrorClass::Server),
+        (json!({"status": "Ready"}), UpstreamErrorClass::Server),
+        (
+            ready(json!({"sample": "http://plain.test/a.png"})),
+            UpstreamErrorClass::Server,
+        ),
+        (ready(json!({"sample": 3})), UpstreamErrorClass::Server),
+        (ready(json!([])), UpstreamErrorClass::Server),
+    ];
+    for (answer, class) in cases {
+        let rig = BflRig::new("flux-pro-1.1").await;
+        rig.submitted(&rig.polling_url());
+        rig.server.queue(Reply::json(200, &answer));
+        let error = rig
+            .generate(json!({"model": "m", "prompt": "a cat"}))
+            .await
+            .unwrap_err();
+        assert_eq!((error.class, error.sent), (class, true), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn black_forest_labs_submit_without_a_polling_url_or_with_errors_fails_after_the_send() {
+    for answer in [
+        json!({"id": "task-1"}),
+        json!({"errors": {"detail": "bad"}, "polling_url": "x"}),
+    ] {
+        let rig = BflRig::new("flux-pro-1.1").await;
+        rig.server.queue(Reply::json(200, &answer));
+        let error = rig
+            .generate(json!({"model": "m", "prompt": "a cat"}))
+            .await
+            .unwrap_err();
+        assert!(error.sent, "{answer}");
+        assert_eq!(rig.server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn black_forest_labs_more_images_than_asked_fail_closed() {
+    let rig = BflRig::new("flux-pro-1.1-ultra").await;
+    rig.submitted(&rig.polling_url());
+    rig.server.queue(Reply::json(
+        200,
+        &ready(json!([
+            "https://delivery.test/a.png",
+            "https://delivery.test/b.png"
+        ])),
+    ));
+    let error = rig
+        .generate(json!({"model": "m", "prompt": "a cat"}))
+        .await
+        .unwrap_err();
+    assert!(error.sent);
+}
+
+#[tokio::test]
+async fn black_forest_labs_ultra_asks_for_the_images_it_is_billed_for() {
+    let rig = BflRig::new("flux-pro-1.1-ultra").await;
+    rig.submitted(&rig.polling_url());
+    rig.server.queue(Reply::json(
+        200,
+        &ready(json!([
+            {"url": "https://delivery.test/a.png"},
+            "https://delivery.test/b.png"
+        ])),
+    ));
+    let (response, _) = rig
+        .generate(json!({"model": "m", "prompt": "a cat", "n": 2, "quality": "hd", "seed": 7}))
+        .await
+        .unwrap();
+    assert_eq!(response.data.len(), 2);
+    assert_eq!(
+        rig.server.requests()[0].json(),
+        json!({"prompt": "a cat", "output_format": "png", "num_images": 2, "raw": true, "seed": 7})
+    );
+}
+
+#[tokio::test]
+async fn black_forest_labs_refuses_what_its_wire_cannot_carry_before_sending() {
+    let refused = [
+        ("flux-pro-1.1", json!({"n": 2})),
+        ("flux-pro-1.1-ultra", json!({"n": 5})),
+        ("flux-pro-1.1", json!({"stream": true})),
+        ("flux-pro-1.1", json!({"response_format": "b64_json"})),
+        ("flux-pro-1.1", json!({"quality": "hd"})),
+        ("flux-pro-1.1", json!({"size": "wide"})),
+        ("flux-pro-1.1", json!({"image_url": "https://a.test/x.png"})),
+        ("flux-pro-1.1", json!({"seed": "7"})),
+        ("not-a-flux-model", json!({})),
+    ];
+    for (model, extra) in refused {
+        let rig = BflRig::new(model).await;
+        let mut request = json!({"model": "m", "prompt": "a cat"});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let error = rig.generate(request.clone()).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{model} {request}"
+        );
+        assert!(rig.server.requests().is_empty(), "{model} {request}");
+    }
+}

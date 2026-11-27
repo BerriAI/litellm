@@ -359,15 +359,15 @@ reason = "an agent tool, no standalone search endpoint"
 
 [[row]]
 id = "black_forest_labs"
-family = "媒体与工具类"
-crate = "infra-providers-media"
-mode = "media"
+family = "OpenAI 兼容·纯配置"
+crate = "infra-providers-compat"
+mode = "spec"
 task = "Task 38（G1）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "async job polls a returned URL with an x-key header, outside the engine job shape"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "brave"

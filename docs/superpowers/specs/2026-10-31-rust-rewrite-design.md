@@ -7086,7 +7086,7 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 
 生成方法见 §7.3.1：四个来源的并集共 232 个名称，其中 215 个 provider 逐行列出，17 个非 provider 条目列在本节末尾。"原生端点"只列代码中存在的 provider 侧实现；JSON 中带 `bridges_to_chat_completion` 的 a2a、messages、generateContent、interactions、responses、text_completion 是网关桥接，可达性由 §7.5 矩阵推导，不在此重复。
 
-家族统计：OpenAI 兼容·纯配置 99，OpenAI 兼容·有差异 42，原生协议 18，云鉴权 17，媒体与工具类 39。
+家族统计：OpenAI 兼容·纯配置 100，OpenAI 兼容·有差异 42，原生协议 18，云鉴权 17，媒体与工具类 38。
 
 **A.1 状态列取值（P5 Task 44 回写，按"取推荐项"的常设裁定）**：`实现中`（本机请求构造与桩用例已交付，真实录制与 live 待凭证，已验收端点：无）、`未实现（理由）`（台账状态 `not_implemented`，理由必填，表示按当前证据或引擎能力不实现，与"以后会做"无关）、`推迟（理由）`（台账状态 `deferred`，理由必填，表示以后要做，目前缺一块证据或前置）、`不适用`（台账状态 `n/a`，由其他阶段承接）。`not_started` 在阶段退出时不得存在，`ledger_has_no_not_started_rows_at_phase_exit` 在台账层核对这一点，并要求 `not_implemented` 与 `deferred` 行带非空 `reason`、其他行不带；每个 `implemented` 行带 `live`（对应的 `e2e::p5_<b>_live::*` 用例名，或以 `exception: ` 开头的登记例外，P5 末全部是"等凭证"的例外，见路线图 live 验收欠账），`ledger_family_counts_match_the_design_statistics_line` 核对家族统计行与台账一致。
 
@@ -7126,7 +7126,7 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `bespoke` | 媒体与工具类 | dec | Bearer | `bespoke/decisions/transformation.py` | infra-providers-media | 否 | 未开始 |
 | `bigmodel` | OpenAI 兼容·有差异 | chat, msg, resp | Bearer / x-api-key | zai 子类（`bigmodel/*`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `bing_grounding` | 媒体与工具类 | search | Azure AD | `azure/search/transformation.py` | infra-providers-search | 否 | 未实现（an agent tool, no standalone search endpoint） |
-| `black_forest_labs` | 媒体与工具类 | img, imgedit | x-key | 异步轮询（`black_forest_labs/*`） | infra-providers-media | 否 | 未实现（async job polls a returned URL with an x-key header, outside the engine job shape） |
+| `black_forest_labs` | OpenAI 兼容·纯配置 | img | x-key | 异步轮询，轮询地址须在 deployment 自己的源内（`black_forest_labs/*`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `brave` | OpenAI 兼容·纯配置 | search | X-Subscription-Token | `brave/search/transformation.py`，GET 查询串，只读 web.results，摘要与 goggles 不声明 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `bytez` | OpenAI 兼容·纯配置 | chat | 原始密钥（无 scheme） | OpenAI 兼容路由 `/models/v2/openai/v1`，无流式、用量估算（`bytez/chat/transformation.py`，E-P5T34-1） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `cerebras` | OpenAI 兼容·纯配置 | chat | Bearer | 参数支持表（`cerebras/chat.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |

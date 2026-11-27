@@ -1,0 +1,46 @@
+# Black Forest Labs image generation (plan P5 follow-up to Task 38). Evidence: litellm/llms/black_forest_labs (reference gateway, read 2026-11-27, not recorded) and docs.bfl.ml/quick_start/generating_images (named by the plan, 2026-11-15). POST {base}/v1/{model} with x-key answers a polling_url, which is read with GET and the same key until its status is Ready (result.sample or a list of image URLs), a moderated or failed status ends the call. The polling URL must lie in the deployment's own origin, so a regional host other than the deployment's is refused where the reference accepts any bfl.ai host. The call polls at most 200 times within its attempt window. Images are metered by count at the number asked, a larger answer fails closed. The result URLs are returned as they are, never fetched. Image edit and the reference's image_url and image_prompt_strength are not declared.
+schema_version = 1
+id = "black_forest_labs"
+display_name = "Black Forest Labs"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.bfl.ai"
+base_url_override = "deployment"
+
+[endpoint.paths]
+image_generations = "/v1"
+
+[auth]
+kind = "header"
+header = "x-key"
+format = "{key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+[services.images_generate]
+units = "count"
+native = "black_forest_labs_images"
+
+[capabilities]
+tools = false

@@ -2,7 +2,7 @@
 //! registry of compiled-in implementations and the ports a spec's declared services fill. The
 //! images and audio services of a spec without `native` speak the OpenAI wire.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -26,6 +26,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use crate::adapter::{
     ANY_CONTENT, CompatAdapter, JSON, ResourcePath, ResourceRequest, ServiceBody,
@@ -44,6 +45,8 @@ const IMAGE_VARIATION_FIELDS: [&str; 1] = ["image"];
 const AUDIO_FIELDS: [&str; 1] = ["file"];
 const MASK: &str = "mask";
 const SSE: &str = "sse";
+const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const MAX_POLLS: u32 = 200;
 const ANNOTATION_FIELDS: [&str; 2] = ["bbox_annotation_format", "document_annotation_format"];
 
 /// A service implementation compiled in for an upstream whose wire format is not OpenAI shaped.
@@ -88,6 +91,28 @@ pub trait ServiceImpl: Send + Sync {
 
     fn results_page(&self, _wire: Bytes) -> Result<ResultsPage, UpstreamError> {
         Err(refusal(UpstreamErrorClass::BadRequest))
+    }
+
+    /// Whether the submit answer starts a job the call polls to its end. `polling_url` reads the
+    /// URL of the job from the submit answer and `poll_result` reads one poll answer: the
+    /// canonical response when the job is done, `None` while it runs, an error when it failed or
+    /// the answer is not one it knows. The URL must lie in the deployment's origin or the call is
+    /// refused, so the key never leaves it. `submit_path` names the segments the job is created
+    /// below, from the deployment's model.
+    fn polls(&self) -> bool {
+        false
+    }
+
+    fn submit_path(&self, _model: &str) -> Result<Vec<String>, UpstreamError> {
+        Ok(Vec::new())
+    }
+
+    fn polling_url(&self, _submitted: Bytes) -> Result<String, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::Server))
+    }
+
+    fn poll_result(&self, _polled: Bytes) -> Result<Option<Bytes>, UpstreamError> {
+        Err(refusal(UpstreamErrorClass::Server))
     }
 }
 
@@ -421,6 +446,10 @@ fn refusal(class: UpstreamErrorClass) -> UpstreamError {
     }
 }
 
+fn sent(err: UpstreamError) -> UpstreamError {
+    UpstreamError { sent: true, ..err }
+}
+
 fn json_body<T: Serialize>(request: &T) -> Result<ServiceBody, UpstreamError> {
     serde_json::to_vec(request)
         .map(|bytes| ServiceBody::Json(Bytes::from(bytes)))
@@ -496,14 +525,76 @@ impl CompatAdapter {
         service: SpecService,
         body: ServiceBody,
     ) -> Result<Bytes, UpstreamError> {
-        let out = self.service_outbound(env.d, env.credentials, env.route, service, body, false)?;
+        let native = self.native(service)?;
+        let out = match native.filter(|native| native.polls()) {
+            Some(native) => {
+                let segments = native.submit_path(&model_of(env.d))?;
+                let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+                let target = ResourceRequest {
+                    method: Method::POST,
+                    path: ResourcePath::Under(&segments),
+                    query: &[],
+                    accept: JSON,
+                    streaming: false,
+                };
+                self.resource_outbound(env.d, env.credentials, env.route, service, &target, body)?
+            }
+            None => {
+                self.service_outbound(env.d, env.credentials, env.route, service, body, false)?
+            }
+        };
         let wire = self
             .exchange(out, service.protocol(), &env.timeouts, env.budget)
             .await?;
-        match self.native(service)? {
+        match native {
+            Some(native) if native.polls() => self.poll_job(env, service, native, wire).await,
             Some(native) => native.response(wire),
             None => Ok(wire),
         }
+    }
+
+    /// Polls the job a submit answer started until it is done, within the attempt's window and at
+    /// most `MAX_POLLS` times. Every failure after the submit may have reached the upstream.
+    async fn poll_job(
+        &self,
+        env: &Env<'_>,
+        service: SpecService,
+        native: &dyn ServiceImpl,
+        submitted: Bytes,
+    ) -> Result<Bytes, UpstreamError> {
+        let url = Url::parse(&native.polling_url(submitted)?).map_err(|_| malformed())?;
+        let deadline = attempt_deadline(Instant::now(), env.timeouts.total_non_stream, env.budget);
+        let polling = async {
+            for _ in 0..MAX_POLLS {
+                let target = ResourceRequest {
+                    method: Method::GET,
+                    path: ResourcePath::Vendor(&url),
+                    query: &[],
+                    accept: JSON,
+                    streaming: false,
+                };
+                let out = self
+                    .resource_outbound(
+                        env.d,
+                        env.credentials,
+                        env.route,
+                        service,
+                        &target,
+                        ServiceBody::Empty,
+                    )
+                    .map_err(sent)?;
+                let wire = self
+                    .exchange(out, service.protocol(), &env.timeouts, env.budget)
+                    .await
+                    .map_err(sent)?;
+                if let Some(done) = native.poll_result(wire)? {
+                    return Ok(done);
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+            Err(sent_failure(UpstreamErrorClass::Timeout))
+        };
+        complete_by(polling, deadline).await
     }
 
     async fn events<C: Send + 'static>(
@@ -641,16 +732,29 @@ impl ImagesProvider for CompatAdapter {
                 size: request.size.clone(),
                 quality: request.quality.clone(),
             };
-            let body = json_body(&request)?;
-            self.image_call(
-                &env,
-                SpecService::ImagesGenerate,
-                body,
-                tier,
-                None,
-                streaming,
-            )
-            .await
+            let body = self.service_body(SpecService::ImagesGenerate, &request)?;
+            let outcome = self
+                .image_call(
+                    &env,
+                    SpecService::ImagesGenerate,
+                    body,
+                    tier,
+                    None,
+                    streaming,
+                )
+                .await?;
+            let polled = self
+                .native(SpecService::ImagesGenerate)?
+                .is_some_and(|native| native.polls());
+            let asked = usize::try_from(request.n.unwrap_or(1)).unwrap_or(usize::MAX);
+            let over = matches!(
+                &outcome,
+                Outcome::Complete(response, _) if polled && response.data.len() > asked
+            );
+            if over {
+                return Err(malformed());
+            }
+            Ok(outcome)
         })
     }
 

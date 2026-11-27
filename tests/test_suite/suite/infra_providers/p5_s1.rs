@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use super::p5_services::{adapter, adapter_priced, frozen};
 use super::wire::{SECRET, Target, call, price};
 
-const SERVICES: [(&str, &[&str]); 29] = [
+const SERVICES: [(&str, &[&str]); 30] = [
     ("deepseek", &["search"]),
     ("groq", &["audio_speech", "audio_transcription"]),
     ("nscale", &["images_generate"]),
@@ -85,6 +85,7 @@ const SERVICES: [(&str, &[&str]); 29] = [
     ("tinyfish", &["search"]),
     ("apiserpent", &["search"]),
     ("dataforseo", &["search"]),
+    ("black_forest_labs", &["images_generate"]),
 ];
 
 fn spec_text(id: &str) -> &'static str {
