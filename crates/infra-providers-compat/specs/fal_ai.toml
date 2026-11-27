@@ -1,0 +1,46 @@
+# fal.ai image generation (plan P5 follow-up to Task 39). Evidence: litellm/llms/fal_ai/image_generation (reference gateway, read 2026-11-27, not recorded). The reference calls the synchronous fal.run host, here the call goes through the queue host: POST https://queue.fal.run/{model} with Authorization Key answers status_url, response_url and cancel_url, the status_url is read until COMPLETED and then the response_url is read for the images. Both URLs must lie in the deployment's own origin and in one origin with the cancel_url, so the key never goes to another host. Only fal-ai/flux/dev, flux/schnell, flux-pro/v1.1 and flux-pro/v1.1-ultra are declared and every other model is refused. The reference's size fallbacks (landscape_4_3, 16:9) and its b64_json answered as a url are refused, and each family takes only the extra fields its model page documents. Images are metered by count at the number asked, a larger answer fails closed, and the result URLs are returned as they are, never fetched. The queue job is not cancelled when the call gives up.
+schema_version = 1
+id = "fal_ai"
+display_name = "fal.ai"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://queue.fal.run"
+base_url_override = "deployment"
+
+[endpoint.paths]
+image_generations = "/"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Key {key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+[services.images_generate]
+units = "count"
+native = "fal_ai_images"
+
+[capabilities]
+tools = false

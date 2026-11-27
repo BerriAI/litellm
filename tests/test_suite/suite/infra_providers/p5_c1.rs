@@ -4114,3 +4114,376 @@ async fn black_forest_labs_refuses_what_its_wire_cannot_carry_before_sending() {
         assert!(rig.server.requests().is_empty(), "{model} {request}");
     }
 }
+
+struct FalRig {
+    server: RecordingServer,
+    target: Target,
+    adapter: CompatAdapter,
+    creds: ResolvedCredentials,
+}
+
+impl FalRig {
+    async fn new(model: &str) -> FalRig {
+        let server = RecordingServer::start().await.unwrap();
+        let adapter = adapter(spec_text("fal_ai"));
+        let creds = adapter
+            .credentials_for(None, &SecretValue::new(SECRET))
+            .unwrap();
+        FalRig {
+            target: Target::new("fal_ai", &server.base_url(), model),
+            server,
+            adapter,
+            creds,
+        }
+    }
+
+    fn url(&self, tail: &str) -> String {
+        format!("{}/{tail}", self.server.base_url())
+    }
+
+    fn submitted_with(&self, status: &str, response: &str, cancel: &str) {
+        self.server.queue(Reply::json(
+            200,
+            &json!({
+                "status": "IN_QUEUE",
+                "request_id": "req-1",
+                "status_url": status,
+                "response_url": response,
+                "cancel_url": cancel
+            }),
+        ));
+    }
+
+    fn submitted(&self) {
+        self.submitted_with(
+            &self.url("fal-ai/flux/requests/req-1/status"),
+            &self.url("fal-ai/flux/requests/req-1"),
+            &self.url("fal-ai/flux/requests/req-1/cancel"),
+        );
+    }
+
+    fn completed(&self) {
+        self.server.queue(Reply::json(
+            200,
+            &json!({"status": "COMPLETED", "response_url": self.url("fal-ai/flux/requests/req-1")}),
+        ));
+    }
+
+    fn images(&self, images: Value) {
+        self.server
+            .queue(Reply::json(200, &json!({"images": images})));
+    }
+
+    async fn generate(&self, request: Value) -> Result<(images::Response, Usage), UpstreamError> {
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        let request: images::GenerateRequest = serde_json::from_value(request).unwrap();
+        match self
+            .adapter
+            .generate(call(request, &view, &self.creds, &span))
+            .await?
+        {
+            Outcome::Complete(response, usage) => Ok((response, usage)),
+            Outcome::Stream(_) => panic!("a response, not a stream"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn fal_ai_queues_the_job_polls_its_status_and_reads_the_result_with_the_key() {
+    let rig = FalRig::new("fal-ai/flux/dev").await;
+    rig.submitted();
+    rig.server
+        .queue(Reply::json(200, &json!({"status": "IN_QUEUE"})));
+    rig.completed();
+    rig.images(json!([{"url": "https://v3.fal.media/a.jpg", "width": 1024, "height": 768}]));
+    let (response, usage) = rig
+        .generate(json!({"model": "client", "prompt": "a cat", "size": "1024x768", "seed": 7}))
+        .await
+        .unwrap();
+    assert_eq!(response.data.len(), 1);
+    assert_eq!(
+        response.data[0].url.as_deref(),
+        Some("https://v3.fal.media/a.jpg")
+    );
+    let produced: Decimal = usage
+        .service
+        .iter()
+        .filter(|(unit, _)| matches!(unit, ServiceUnit::ImageCount { .. }))
+        .map(|(_, quantity)| quantity.value())
+        .sum();
+    assert_eq!(produced, Decimal::ONE);
+    let sent = rig.server.requests();
+    let seen: Vec<(&str, &str)> = sent
+        .iter()
+        .map(|r| (r.method.as_str(), r.path.as_str()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("POST", "/fal-ai/flux/dev"),
+            ("GET", "/fal-ai/flux/requests/req-1/status"),
+            ("GET", "/fal-ai/flux/requests/req-1/status"),
+            ("GET", "/fal-ai/flux/requests/req-1"),
+        ]
+    );
+    assert_eq!(
+        sent[0].json(),
+        json!({"prompt": "a cat", "image_size": "landscape_4_3", "seed": 7})
+    );
+    for request in &sent {
+        assert_eq!(
+            request.header("authorization"),
+            Some(format!("Key {SECRET}").as_str())
+        );
+    }
+}
+
+#[tokio::test]
+async fn fal_ai_maps_the_size_per_model_family() {
+    let cases = [
+        (
+            "fal-ai/flux/schnell",
+            json!({"size": "512x512", "n": 3}),
+            json!({"prompt": "a cat", "image_size": "square", "num_images": 3}),
+        ),
+        (
+            "fal-ai/flux-pro/v1.1",
+            json!({"size": "640x480", "output_format": "png"}),
+            json!({"prompt": "a cat", "image_size": {"width": 640, "height": 480}, "output_format": "png"}),
+        ),
+        (
+            "fal-ai/flux-pro/v1.1-ultra",
+            json!({"size": "1792x1024", "safety_tolerance": "3", "raw": true}),
+            json!({"prompt": "a cat", "aspect_ratio": "16:9", "safety_tolerance": "3", "raw": true}),
+        ),
+    ];
+    for (model, extra, wire) in cases {
+        let rig = FalRig::new(model).await;
+        rig.submitted();
+        rig.completed();
+        let n = extra.get("n").and_then(Value::as_u64).unwrap_or(1) as usize;
+        rig.images(Value::Array(
+            (0..n)
+                .map(|i| json!({"url": format!("https://v3.fal.media/{i}.jpg")}))
+                .collect(),
+        ));
+        let mut request = json!({"model": "m", "prompt": "a cat"});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (response, _) = rig.generate(request).await.unwrap();
+        assert_eq!(response.data.len(), n, "{model}");
+        let sent = rig.server.requests();
+        assert_eq!(sent[0].path, format!("/{model}"));
+        assert_eq!(sent[0].json(), wire, "{model}");
+    }
+}
+
+#[tokio::test]
+async fn fal_ai_never_sends_the_key_to_a_status_or_result_url_outside_the_deployment_origin() {
+    let foreign = RecordingServer::start().await.unwrap();
+    let other = foreign.base_url();
+    for hostile in [
+        other.clone(),
+        "https://attacker.test".to_owned(),
+        "http://user:pw@127.0.0.1:1".to_owned(),
+    ] {
+        let rig = FalRig::new("fal-ai/flux/dev").await;
+        let hostile_status = format!("{hostile}/status");
+        rig.submitted_with(&hostile_status, &hostile_status, &hostile_status);
+        let error = rig
+            .generate(json!({"model": "m", "prompt": "a cat"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{hostile}"
+        );
+        assert_eq!(rig.server.requests().len(), 1, "{hostile}");
+
+        let rig = FalRig::new("fal-ai/flux/dev").await;
+        rig.submitted();
+        rig.server.queue(Reply::json(
+            200,
+            &json!({"status": "COMPLETED", "response_url": format!("{hostile}/result")}),
+        ));
+        let error = rig
+            .generate(json!({"model": "m", "prompt": "a cat"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{hostile}"
+        );
+        assert_eq!(rig.server.requests().len(), 2, "{hostile}");
+    }
+    assert!(foreign.requests().is_empty());
+}
+
+#[tokio::test]
+async fn fal_ai_refuses_a_cancel_url_in_another_origin_before_polling() {
+    let rig = FalRig::new("fal-ai/flux/dev").await;
+    let own = rig.url("fal-ai/flux/requests/req-1");
+    rig.submitted_with(&own, &own, "https://attacker.test/cancel");
+    let error = rig
+        .generate(json!({"model": "m", "prompt": "a cat"}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
+    );
+    assert_eq!(rig.server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn fal_ai_fails_closed_on_every_answer_it_does_not_know() {
+    let completed_without_url = json!({"status": "COMPLETED"});
+    let completed_with_error = json!({"status": "COMPLETED", "error": "boom"});
+    let unknown_status = json!({"status": "MYSTERY"});
+    let not_an_object = json!(["IN_QUEUE"]);
+    for status in [
+        completed_without_url,
+        completed_with_error,
+        unknown_status,
+        not_an_object,
+    ] {
+        let rig = FalRig::new("fal-ai/flux/dev").await;
+        rig.submitted();
+        rig.server.queue(Reply::json(200, &status));
+        let error = rig
+            .generate(json!({"model": "m", "prompt": "a cat"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{status}"
+        );
+        assert_eq!(rig.server.requests().len(), 2, "{status}");
+    }
+    for images in [
+        json!([]),
+        json!("https://v3.fal.media/a.jpg"),
+        json!([{"url": "http://plain.test/a.jpg"}]),
+        json!([{"url": "data:image/png;base64,AAAA"}]),
+        json!([{"width": 1}]),
+        json!([{"url": 3}]),
+    ] {
+        let rig = FalRig::new("fal-ai/flux/dev").await;
+        rig.submitted();
+        rig.completed();
+        rig.images(images.clone());
+        let error = rig
+            .generate(json!({"model": "m", "prompt": "a cat"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{images}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fal_ai_submit_answers_without_all_three_urls_fail_after_the_send() {
+    let builds: [fn(&FalRig) -> Value; 3] = [
+        |rig| json!({"status_url": rig.url("s"), "response_url": rig.url("r")}),
+        |rig| json!({"status_url": "not a url", "response_url": rig.url("r"), "cancel_url": rig.url("c")}),
+        |_| json!({"request_id": "req-1"}),
+    ];
+    for build in builds {
+        let rig = FalRig::new("fal-ai/flux/dev").await;
+        rig.server.queue(Reply::json(200, &build(&rig)));
+        let error = rig
+            .generate(json!({"model": "m", "prompt": "a cat"}))
+            .await
+            .unwrap_err();
+        assert!(error.sent);
+        assert_eq!(rig.server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn fal_ai_a_result_url_equal_to_the_status_url_does_not_loop() {
+    let rig = FalRig::new("fal-ai/flux/dev").await;
+    let status = rig.url("fal-ai/flux/requests/req-1/status");
+    rig.submitted_with(&status, &status, &status);
+    rig.server.queue(Reply::json(
+        200,
+        &json!({"status": "COMPLETED", "response_url": status}),
+    ));
+    let error = rig
+        .generate(json!({"model": "m", "prompt": "a cat"}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
+    );
+    assert_eq!(rig.server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn fal_ai_more_images_than_asked_fail_closed() {
+    let rig = FalRig::new("fal-ai/flux/dev").await;
+    rig.submitted();
+    rig.completed();
+    rig.images(json!([
+        {"url": "https://v3.fal.media/a.jpg"},
+        {"url": "https://v3.fal.media/b.jpg"}
+    ]));
+    let error = rig
+        .generate(json!({"model": "m", "prompt": "a cat"}))
+        .await
+        .unwrap_err();
+    assert!(error.sent);
+}
+
+#[tokio::test]
+async fn fal_ai_refuses_what_its_wire_cannot_carry_before_sending() {
+    let refused = [
+        ("fal-ai/flux/dev", json!({"n": 5})),
+        ("fal-ai/flux/dev", json!({"n": 0})),
+        ("fal-ai/flux/dev", json!({"stream": true})),
+        ("fal-ai/flux/dev", json!({"response_format": "b64_json"})),
+        ("fal-ai/flux/dev", json!({"quality": "hd"})),
+        ("fal-ai/flux/dev", json!({"size": "wide"})),
+        ("fal-ai/flux/dev", json!({"size": "0x512"})),
+        ("fal-ai/flux/dev", json!({"output_format": "webp"})),
+        ("fal-ai/flux-pro/v1.1-ultra", json!({"size": "1000x1000"})),
+        ("fal-ai/flux/dev", json!({"sync_mode": true})),
+        ("fal-ai/flux/dev", json!({"seed": "7"})),
+        ("fal-ai/flux/dev", json!({"raw": true})),
+        ("fal-ai/flux/dev", json!({"safety_tolerance": "2"})),
+        ("fal-ai/flux/schnell", json!({"guidance_scale": 3.5})),
+        ("fal-ai/flux-pro/v1.1", json!({"num_inference_steps": 4})),
+        ("fal-ai/flux-pro/v1.1", json!({"raw": true})),
+        (
+            "fal-ai/flux-pro/v1.1",
+            json!({"image_url": "https://a.test/x.png"}),
+        ),
+        ("fal-ai/imagen4/preview", json!({})),
+        ("flux/dev", json!({})),
+    ];
+    for (model, extra) in refused {
+        let rig = FalRig::new(model).await;
+        let mut request = json!({"model": "m", "prompt": "a cat"});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let error = rig.generate(request.clone()).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{model} {request}"
+        );
+        assert!(rig.server.requests().is_empty(), "{model} {request}");
+    }
+}

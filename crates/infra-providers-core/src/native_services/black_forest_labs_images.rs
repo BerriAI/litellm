@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::exchange::{malformed, refused, sent_failure};
-use crate::services::ServiceImpl;
+use crate::services::{PollStep, ServiceImpl};
 use crate::spec::SpecService;
 
 const MODELS: [&str; 6] = [
@@ -186,17 +186,17 @@ impl ServiceImpl for BlackForestLabsImages {
         submitted.polling_url.ok_or_else(malformed)
     }
 
-    fn poll_result(&self, polled: Bytes) -> Result<Option<Bytes>, UpstreamError> {
+    fn poll_result(&self, polled: Bytes) -> Result<PollStep, UpstreamError> {
         let polled: Polled = serde_json::from_slice(&polled).map_err(|_| malformed())?;
         match polled.status.as_str() {
-            "Pending" => Ok(None),
+            "Pending" => Ok(PollStep::Running),
             "Ready" => {
                 let data: Vec<Value> = images_of(polled.result)?
                     .into_iter()
                     .map(|url| json!({"url": url}))
                     .collect();
                 serde_json::to_vec(&json!({"data": data}))
-                    .map(|bytes| Some(Bytes::from(bytes)))
+                    .map(|bytes| PollStep::Done(Bytes::from(bytes)))
                     .map_err(|_| malformed())
             }
             status if MODERATED.contains(&status) => {
