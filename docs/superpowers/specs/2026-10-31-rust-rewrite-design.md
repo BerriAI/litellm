@@ -5558,6 +5558,15 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - card 探测顺序为标准路径、旧路径、Foundry 路径。策略拒绝与超限立即终止探测；其余失败报告第一个非 404 状态，全是 404 才报 404。card 声明的地址只在与已登记 origin 相同时才采用（`domain::platform::agent::card::rpc_endpoint`），否则用登记地址，这就是 localhost card 的重试规则，网关凭证不会发往 card 指定的其他地址。
 - 超时默认 6000 s（`DEFAULT_AGENT_TIMEOUT`，以数值为准），`forward` 使用调用方给定的超时。card、响应体与每个 SSE 事件有上限，超限的 SSE 事件以 `Err(TooLarge)` 结束流。
 - 与计划的偏差：不另写 `databricks_oauth.rs`，Databricks M2M 令牌由已有的 `infra_cloud_auth::client_credentials::DatabricksM2mAuth` 提供（缓存、提前 60 s 刷新、单飞），Task 30 把令牌放进 `AgentBackend.headers`；测试复用 `RecordingServer` 而不新建 `fake_a2a_agent.rs`。
+
+**实现回写（E-P9T30，A2A 服务端）**
+- 服务端：`app::agents::call::AgentCaller`（`AgentCalls` trait）与 `api_http::a2a::router`。路由为两个 well-known card、`/a2a/{agent}`、`/a2a/{agent}/message/send`、`/v1/a2a/{agent}/message/send`。agent 按 id 或名称取自 `list_visible`（所有者 org 或授予本 org、team、project 的全局 agent）；禁用、托管身份、不可见一律 404，登记表读失败为 503，不存在任何放行分支。`agent_access` 的 key 与 team 交集这一层尚无调用方（`allowed_agents` 列不存在），本任务以 grant 可见性为授权，key 与 team 的 agent 交集随 P6 授权列落地后接入（顺延）。
+- card：`domain::platform::agent::card::served` 把端点改写为网关地址，按 agent 配置的 `protocolVersion`（无则 `a2a-version` 头，再无则存储的 `card_version`）输出 0.3 或 1.0，并丢弃 `additionalInterfaces` 与第一个之后的所有 `supportedInterfaces`，后端地址不会出现在对外 card 中。`agent/getAuthenticatedExtendedCard` 的结果同样改写。
+- JSON-RPC：`domain::platform::agent::rpc::parse_request` 做 `jsonrpc`、方法（含 1.0 PascalCase 别名）、`params` 与 `message` 校验，错误码 -32600、-32601、-32602、-32000、-32603；push 配置中任意层级的 `url` 必须是字符串、https、非内网字面量，连接时再由 `UrlPolicy` 校验。出站方法名按 agent 的 `card_version` 选择。透传方法超时 60 s，`message/send` 与 `message/stream` 使用 agent 超时（`limit_policy.timeout_seconds`，默认 6000 s）。
+- 准入与计费：`message/send`、`message/stream` 用 `AGENT_SHAPE`（rpm、tpm、并发、可计费，不查模型权限）预占上界，上界为 `cost_per_query`，token 计价为输入估算加 `limit_policy.max_output_tokens`，输出无上限时视为无法计界，硬预算拒绝（402 `cost_unbounded`）。其余方法只计 rpm（`AGENT_FORWARD_SHAPE`）。UsageEvent 明细为 `UsageDetail::Service { family: A2a, target: Agent }`，用量 `estimated`，成功为 `ContractEstimated`，agent 返回错误为 `ProvenZero`，传输未知为 `Unknown`，流在首事件后断开或客户端离开为 `PartialEvidence`。
+- 流式提交点：首个事件读到之前的任何失败都是 JSON 错误响应（502、504），提交后的错误以一个 JSON-RPC -32603 错误事件结束流；流在结算完成后才结束。可选 keepalive 为 `: ping` 注释行。
+- 出站头：沿用 `headers::outbound`，客户端 `authorization`、`cookie`、`x-litellm-*` 不会出站，agent 自己的凭证头最后写入并覆盖同名头。
+- 顺延与拒绝（fail closed）：`backend_kind` 非 `a2a`（completion 桥接）返回 501，`model=a2a/<agent>` 入口，二者依赖 P5 Task 40；agent 配置了 `guardrails` 时返回 503，因为 §8.20 流式 hook 尚未接入 agent 路径；Databricks OAuth 后端认证（`databricks_oauth` 凭证类型）未接入，凭证只支持头注入。`agent/getAuthenticatedExtendedCard` 与 tasks 方法按 agent 登记地址转发。
 ---
 
 #### 8.23.8 RAG

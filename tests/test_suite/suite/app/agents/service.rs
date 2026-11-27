@@ -238,18 +238,18 @@ impl Embedder for SharedEmbed {
 }
 
 type Svc = AgentService<Repo, HttpAgentOutbound, SharedCreds, SharedEmbed, PgSearchModels, UlidGen>;
-type Sealer = TeamSealer<KeyRing, PgTeamDekRepo>;
-type Repo = PgAgentRepo<SystemTeamSealer<Sealer>>;
+pub(super) type Sealer = TeamSealer<KeyRing, PgTeamDekRepo>;
+pub(super) type Repo = PgAgentRepo<SystemTeamSealer<Sealer>>;
 
-struct Env {
-    rig: Rig,
+pub(super) struct Env {
+    pub(super) rig: Rig,
     svc: Svc,
-    repo: Repo,
+    pub(super) repo: Repo,
     platform_team: TeamId,
     pool: PgPool,
     creds: Arc<Creds>,
     asked: Arc<Asked>,
-    org: OrgId,
+    pub(super) org: OrgId,
     other: OrgId,
     platform: Actor,
     org_admin: Actor,
@@ -266,7 +266,11 @@ fn actor(user: UserId, grant: RoleGrant, who: &str) -> Actor {
 }
 
 async fn env(case: &str) -> Env {
-    let mut rig = Rig::open(case, Setup::default()).await;
+    env_with(case, Setup::default()).await
+}
+
+pub(super) async fn env_with(case: &str, setup: Setup) -> Env {
+    let mut rig = Rig::open(case, setup).await;
     rig.publish().await;
     let clients = Arc::new(HttpClients::new(HttpConfig::default()).unwrap());
     let outbound = HttpAgentOutbound::new(clients, vec!["127.0.0.0/8".parse().unwrap()]);
@@ -342,7 +346,7 @@ async fn env(case: &str) -> Env {
     }
 }
 
-async fn credential(env: &Env, org: Option<OrgId>, secret: &str) -> CredentialId {
+pub(super) async fn credential(env: &Env, org: Option<OrgId>, secret: &str) -> CredentialId {
     let id = env.creds.add(org, secret);
     sqlx::query!(
         "INSERT INTO credentials (id, owner_org, name, credential_kind, ciphertext, wrapped_dek, kek_id)
@@ -378,7 +382,7 @@ fn uuid_ulid(id: uuid::Uuid) -> Ulid {
     litellm_infra_postgres::ids::from_uuid(id)
 }
 
-fn spec(owner: Option<OrgId>, name: &str) -> AgentSpec {
+pub(super) fn spec(owner: Option<OrgId>, name: &str) -> AgentSpec {
     AgentSpec {
         owner_org: owner,
         name: name.to_owned(),
@@ -426,7 +430,7 @@ fn keep() -> CredentialEdits {
     }
 }
 
-fn audit_entry() -> AuditEntry {
+pub(super) fn audit_entry() -> AuditEntry {
     AuditEntry {
         id: EventId::new(Ulid::new()),
         actor_kind: AuditActorKind::System,
@@ -434,7 +438,7 @@ fn audit_entry() -> AuditEntry {
     }
 }
 
-async fn insert_direct(env: &Env, spec: &AgentSpec) -> AgentId {
+pub(super) async fn insert_direct(env: &Env, spec: &AgentSpec) -> AgentId {
     let id = AgentId::new(Ulid::new());
     env.repo
         .create(&audit_entry(), id, spec, None, None)
@@ -443,7 +447,7 @@ async fn insert_direct(env: &Env, spec: &AgentSpec) -> AgentId {
     id
 }
 
-async fn principal(env: &Env) -> Arc<Principal> {
+pub(super) async fn principal(env: &Env) -> Arc<Principal> {
     let inbound = env.rig.inbound(json!({}), &[]);
     env.rig
         .services()
