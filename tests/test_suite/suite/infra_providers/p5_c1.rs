@@ -4938,3 +4938,292 @@ async fn deepgram_fails_closed_on_an_answer_it_cannot_read_a_duration_from() {
         );
     }
 }
+
+struct ElevenRig {
+    server: RecordingServer,
+    target: Target,
+    adapter: CompatAdapter,
+    creds: ResolvedCredentials,
+}
+
+impl ElevenRig {
+    async fn new(model: &str) -> ElevenRig {
+        let server = RecordingServer::start().await.unwrap();
+        let adapter = adapter(spec_text("elevenlabs"));
+        let creds = adapter
+            .credentials_for(None, &SecretValue::new(SECRET))
+            .unwrap();
+        ElevenRig {
+            target: Target::new("elevenlabs", &server.base_url(), model),
+            server,
+            adapter,
+            creds,
+        }
+    }
+
+    async fn speak(&self, extra: Value) -> Result<(Bytes, Usage), UpstreamError> {
+        let mut fields = json!({"model": "client", "input": "hello", "voice": "alloy"});
+        fields
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let request: audio::SpeechRequest = serde_json::from_value(fields).unwrap();
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        match self
+            .adapter
+            .speech(call(request, &view, &self.creds, &span))
+            .await?
+        {
+            Outcome::Complete(audio, usage) => Ok((audio, usage)),
+            Outcome::Stream(_) => panic!("audio, not a stream"),
+        }
+    }
+
+    async fn transcribe(
+        &self,
+        extra: Value,
+    ) -> Result<(audio::TranscriptionResponse, Usage), UpstreamError> {
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        match self
+            .adapter
+            .transcribe(call(
+                transcription_of(extra, vec![audio_part("file", b"RIFFaudio")]),
+                &view,
+                &self.creds,
+                &span,
+            ))
+            .await?
+        {
+            Outcome::Complete(response, usage) => Ok((response, usage)),
+            Outcome::Stream(_) => panic!("a response, not a stream"),
+        }
+    }
+}
+
+const RACHEL: &str = "21m00Tcm4TlvDq8ikWAM";
+
+#[tokio::test]
+async fn elevenlabs_speech_posts_the_text_below_the_voice_with_the_output_format() {
+    let rig = ElevenRig::new("eleven_multilingual_v2").await;
+    rig.server.queue(Reply::bytes("audio/mpeg", b"\xff\xfbID3"));
+    let (audio, _) = rig
+        .speak(json!({
+            "response_format": "wav", "speed": 1.1, "seed": 7,
+            "voice_settings": {"stability": 0.5}, "language_code": "en",
+            "previous_text": "before", "next_text": "after",
+            "apply_text_normalization": "auto"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(audio.as_ref(), b"\xff\xfbID3");
+    let sent = rig.server.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].method.as_str(), sent[0].path.as_str()),
+        ("POST", format!("/v1/text-to-speech/{RACHEL}").as_str())
+    );
+    assert_eq!(sent[0].query.as_deref(), Some("output_format=wav_24000"));
+    assert_eq!(
+        sent[0].json(),
+        json!({
+            "text": "hello", "model_id": "eleven_multilingual_v2", "seed": 7,
+            "voice_settings": {"stability": 0.5, "speed": 1.1}, "language_code": "en",
+            "previous_text": "before", "next_text": "after",
+            "apply_text_normalization": "auto"
+        })
+    );
+    assert_eq!(sent[0].header("xi-api-key"), Some(SECRET));
+    assert_eq!(sent[0].header("authorization"), None);
+}
+
+#[tokio::test]
+async fn elevenlabs_speech_resolves_the_voice_and_the_output_format() {
+    let voices = [
+        (json!("alloy"), RACHEL),
+        (json!(" Alloy "), RACHEL),
+        (json!("verse"), "CYw3kZ02Hs0563khs1Fj"),
+        (json!("abcDEF_123-x"), "abcDEF_123-x"),
+        (json!({"voice_id": "v1"}), "v1"),
+        (json!({"id": "v2"}), "v2"),
+        (json!({"name": "v3"}), "v3"),
+    ];
+    for (voice, id) in voices {
+        let rig = ElevenRig::new("m").await;
+        rig.server.queue(Reply::bytes("audio/mpeg", b"a"));
+        rig.speak(json!({"voice": voice})).await.unwrap();
+        assert_eq!(
+            rig.server.requests()[0].path,
+            format!("/v1/text-to-speech/{id}"),
+            "{voice}"
+        );
+    }
+    let formats = [
+        (None, None),
+        (Some("mp3"), Some("output_format=mp3_44100_128")),
+        (Some("pcm"), Some("output_format=pcm_24000")),
+        (Some("opus"), Some("output_format=opus_48000_128")),
+        (Some("mp3_22050_32"), Some("output_format=mp3_22050_32")),
+        (Some("ulaw_8000"), Some("output_format=ulaw_8000")),
+    ];
+    for (format, query) in formats {
+        let rig = ElevenRig::new("m").await;
+        rig.server.queue(Reply::bytes("audio/mpeg", b"a"));
+        let extra = format.map_or(json!({}), |format| json!({"response_format": format}));
+        rig.speak(extra).await.unwrap();
+        assert_eq!(
+            rig.server.requests()[0].query.as_deref(),
+            query,
+            "{format:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn elevenlabs_speech_refuses_what_its_wire_cannot_carry_before_sending() {
+    let refused = [
+        json!({"instructions": "cheerful"}),
+        json!({"stream_format": "sse"}),
+        json!({"speed": 0.5}),
+        json!({"speed": 2.0}),
+        json!({"speed": 1.0, "voice_settings": {"speed": 1.1}}),
+        json!({"speed": 1.0, "voice_settings": [1]}),
+        json!({"voice": "../x"}),
+        json!({"voice": "a/b"}),
+        json!({"voice": ""}),
+        json!({"voice": {}}),
+        json!({"voice": 3}),
+        json!({"voice": "a".repeat(65)}),
+        json!({"response_format": "aac"}),
+        json!({"response_format": "flac"}),
+        json!({"response_format": "mp3_44100_128&x=1"}),
+        json!({"response_format": "mp3_"}),
+        json!({"stability": 0.5}),
+        json!({"seed": "1"}),
+        json!({"apply_text_normalization": "maybe"}),
+        json!({"language_code": "en/x"}),
+        json!({"voice_settings": [1]}),
+        json!({"previous_text": 3}),
+    ];
+    for extra in refused {
+        let rig = ElevenRig::new("m").await;
+        let error = rig.speak(extra.clone()).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
+        assert!(rig.server.requests().is_empty(), "{extra}");
+    }
+}
+
+#[tokio::test]
+async fn elevenlabs_speech_fails_closed_on_an_empty_answer() {
+    let rig = ElevenRig::new("m").await;
+    rig.server.queue(Reply::bytes("audio/mpeg", b""));
+    let error = rig.speak(json!({})).await.unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
+    );
+}
+
+#[tokio::test]
+async fn elevenlabs_transcription_posts_a_form_with_model_id_and_language_code() {
+    let rig = ElevenRig::new("scribe_v1").await;
+    rig.server.queue(Reply::json(
+        200,
+        &json!({
+            "language_code": "eng", "language_probability": 0.9, "text": "hi there",
+            "words": [
+                {"text": "hi", "start": 0.0, "end": 0.4, "type": "word"},
+                {"text": " ", "start": 0.4, "end": 0.5, "type": "spacing"},
+                {"text": "there", "start": 0.5, "end": 0.9, "type": "word"},
+                {"text": "(laughs)", "type": "audio_event"}
+            ]
+        }),
+    ));
+    let (response, usage) = rig
+        .transcribe(json!({"language": "en", "temperature": 0.5}))
+        .await
+        .unwrap();
+    assert_eq!(response.text, "hi there");
+    assert_eq!(response.extra.get("language"), Some(&json!("eng")));
+    assert_eq!(response.extra.get("task"), Some(&json!("transcribe")));
+    let words: Value = serde_json::from_str(response.words.as_ref().unwrap().get()).unwrap();
+    assert_eq!(
+        words,
+        json!([
+            {"word": "hi", "start": 0.0, "end": 0.4},
+            {"word": "there", "start": 0.5, "end": 0.9}
+        ])
+    );
+    assert!(!usage.service.contains_key(&ServiceUnit::AudioInSeconds));
+    let sent = rig.server.requests();
+    assert_eq!(sent[0].path, "/v1/speech-to-text");
+    assert_eq!(sent[0].header("xi-api-key"), Some(SECRET));
+    assert!(
+        sent[0]
+            .header("content-type")
+            .is_some_and(|ct| ct.starts_with("multipart/form-data; boundary="))
+    );
+    let body = sent[0].text();
+    for expected in [
+        "name=\"model_id\"\r\n\r\nscribe_v1\r\n",
+        "name=\"language_code\"\r\n\r\nen\r\n",
+        "name=\"temperature\"\r\n\r\n0.5\r\n",
+        "name=\"file\"; filename=\"clip.wav\"",
+    ] {
+        assert!(body.contains(expected), "{expected}");
+    }
+    assert!(!body.contains("name=\"model\"\r\n"), "{body}");
+    assert!(!body.contains("name=\"language\"\r\n"), "{body}");
+}
+
+#[tokio::test]
+async fn elevenlabs_transcription_refuses_what_its_wire_cannot_carry_before_sending() {
+    let refused = [
+        json!({"prompt": "names"}),
+        json!({"stream": true}),
+        json!({"response_format": "text"}),
+        json!({"include": ["logprobs"]}),
+        json!({"timestamp_granularities": ["word"]}),
+        json!({"chunking_strategy": "auto"}),
+        json!({"known_speaker_names": ["a"]}),
+        json!({"diarize": true}),
+        json!({"temperature": 2.5}),
+        json!({"temperature": -0.1}),
+        json!({"language": "en&x=1"}),
+        json!({"language": ""}),
+    ];
+    for extra in refused {
+        let rig = ElevenRig::new("scribe_v1").await;
+        let error = rig.transcribe(extra.clone()).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
+        assert!(rig.server.requests().is_empty(), "{extra}");
+    }
+}
+
+#[tokio::test]
+async fn elevenlabs_transcription_fails_closed_on_an_unreadable_answer() {
+    for answer in [
+        json!({}),
+        json!({"text": 3}),
+        json!({"text": "a", "words": [{"type": "word", "text": "a"}]}),
+        json!({"text": "a", "words": [{"type": "word", "start": 0.0, "end": 1.0}]}),
+    ] {
+        let rig = ElevenRig::new("scribe_v1").await;
+        rig.server.queue(Reply::json(200, &answer));
+        let error = rig.transcribe(json!({})).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{answer}"
+        );
+    }
+}

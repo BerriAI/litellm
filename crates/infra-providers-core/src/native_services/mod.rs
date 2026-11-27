@@ -5,6 +5,8 @@ mod black_forest_labs_images;
 mod dataforseo_search;
 mod deepgram_transcription;
 mod deepseek_search;
+mod elevenlabs_speech;
+mod elevenlabs_transcription;
 mod fal_ai_images;
 mod fireworks_rerank;
 mod json_search;
@@ -25,7 +27,10 @@ static BLACK_FOREST_LABS_IMAGES: black_forest_labs_images::BlackForestLabsImages
 static DATAFORSEO_SEARCH: dataforseo_search::DataforseoSearch = dataforseo_search::DataforseoSearch;
 static DEEPGRAM_TRANSCRIPTION: deepgram_transcription::DeepgramTranscription =
     deepgram_transcription::DeepgramTranscription;
-static DEEPSEEK_SEARCH:deepseek_search::DeepseekSearch = deepseek_search::DeepseekSearch;
+static ELEVENLABS_SPEECH: elevenlabs_speech::ElevenLabsSpeech = elevenlabs_speech::ElevenLabsSpeech;
+static ELEVENLABS_TRANSCRIPTION: elevenlabs_transcription::ElevenLabsTranscription =
+    elevenlabs_transcription::ElevenLabsTranscription;
+static DEEPSEEK_SEARCH: deepseek_search::DeepseekSearch = deepseek_search::DeepseekSearch;
 static FAL_AI_IMAGES: fal_ai_images::FalAiImages = fal_ai_images::FalAiImages;
 static FIREWORKS_RERANK: fireworks_rerank::FireworksRerank = fireworks_rerank::FireworksRerank;
 static MISTRAL_BATCHES: mistral_batches::MistralBatches = mistral_batches::MistralBatches;
@@ -249,6 +254,8 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "dataforseo_search" => &DATAFORSEO_SEARCH,
     "deepgram_transcription" => &DEEPGRAM_TRANSCRIPTION,
     "deepseek_search" => &DEEPSEEK_SEARCH,
+    "elevenlabs_speech" => &ELEVENLABS_SPEECH,
+    "elevenlabs_transcription" => &ELEVENLABS_TRANSCRIPTION,
     "fal_ai_images" => &FAL_AI_IMAGES,
     "fireworks_ai_rerank" => &FIREWORKS_RERANK,
     "mistral_batches" => &MISTRAL_BATCHES,
