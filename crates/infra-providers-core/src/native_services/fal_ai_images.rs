@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::exchange::{malformed, refused, sent_failure};
-use crate::services::{PollStep, ServiceImpl};
+use crate::services::{PollStep, PollTarget, ServiceImpl};
 use crate::spec::SpecService;
 
 const MAX_IMAGES: u32 = 4;
@@ -218,7 +218,7 @@ impl ServiceImpl for FalAiImages {
             .collect())
     }
 
-    fn polling_url(&self, submitted: Bytes) -> Result<String, UpstreamError> {
+    fn polling_url(&self, submitted: Bytes) -> Result<PollTarget, UpstreamError> {
         let submitted: Submitted = serde_json::from_slice(&submitted).map_err(|_| malformed())?;
         let origin = origin_of(&submitted.status_url)?;
         let together = origin == origin_of(&submitted.response_url)?
@@ -226,7 +226,7 @@ impl ServiceImpl for FalAiImages {
         if !together {
             return Err(malformed());
         }
-        Ok(submitted.status_url)
+        Ok(PollTarget::Url(submitted.status_url))
     }
 
     fn poll_result(&self, polled: Bytes) -> Result<PollStep, UpstreamError> {

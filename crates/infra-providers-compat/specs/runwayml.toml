@@ -1,0 +1,49 @@
+# RunwayML image generation (plan P5 follow-up to Task 39). Evidence: litellm/llms/runwayml/image_generation (reference gateway, read 2026-11-27, not recorded), no vendor page was read. POST {base}/v1/text_to_image with a bearer key and the X-Runway-Version header answers a task id, the task is read from GET {base}/v1/tasks/{id} until it is SUCCEEDED, so the poll path is built below the deployment's own service path and never from a URL the vendor names. The task id must be a short run of letters, digits, dash or underscore. Only gen4_image and gemini_2.5_flash are declared and every other model is refused. One image per call, the reference's size fallback to 1920:1080 for an unknown size is refused, and only seed is forwarded. Images are metered by count, a larger answer fails closed, and the result URLs are returned as they are, never fetched. Video, text to speech and the other image models are not declared.
+schema_version = 1
+id = "runwayml"
+display_name = "RunwayML"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.dev.runwayml.com"
+base_url_override = "deployment"
+
+[endpoint.paths]
+image_generations = "/v1"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[auth.static_headers]
+"X-Runway-Version" = "2024-11-06"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+[services.images_generate]
+units = "count"
+native = "runwayml_images"
+
+[capabilities]
+tools = false

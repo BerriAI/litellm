@@ -107,13 +107,20 @@ pub trait ServiceImpl: Send + Sync {
         Ok(Vec::new())
     }
 
-    fn polling_url(&self, _submitted: Bytes) -> Result<String, UpstreamError> {
+    fn polling_url(&self, _submitted: Bytes) -> Result<PollTarget, UpstreamError> {
         Err(refusal(UpstreamErrorClass::Server))
     }
 
     fn poll_result(&self, _polled: Bytes) -> Result<PollStep, UpstreamError> {
         Err(refusal(UpstreamErrorClass::Server))
     }
+}
+
+/// Where the first poll reads: a URL the upstream named, or segments below the service path of the
+/// deployment.
+pub enum PollTarget {
+    Url(String),
+    Under(Vec<String>),
 }
 
 /// What one poll answer says: the job still runs, its result lives at another URL the next poll
@@ -571,13 +578,25 @@ impl CompatAdapter {
         native: &dyn ServiceImpl,
         submitted: Bytes,
     ) -> Result<Bytes, UpstreamError> {
-        let mut url = Url::parse(&native.polling_url(submitted)?).map_err(|_| malformed())?;
+        let mut location = native.polling_url(submitted)?;
         let deadline = attempt_deadline(Instant::now(), env.timeouts.total_non_stream, env.budget);
         let polling = async {
             for _ in 0..MAX_POLLS {
+                let named;
+                let segments: Vec<&str>;
+                let path = match &location {
+                    PollTarget::Url(text) => {
+                        named = Url::parse(text).map_err(|_| malformed())?;
+                        ResourcePath::Vendor(&named)
+                    }
+                    PollTarget::Under(parts) => {
+                        segments = parts.iter().map(String::as_str).collect();
+                        ResourcePath::Under(&segments)
+                    }
+                };
                 let target = ResourceRequest {
                     method: Method::GET,
-                    path: ResourcePath::Vendor(&url),
+                    path,
                     query: &[],
                     accept: JSON,
                     streaming: false,
@@ -599,11 +618,10 @@ impl CompatAdapter {
                 match native.poll_result(wire)? {
                     PollStep::Done(done) => return Ok(done),
                     PollStep::Next(next) => {
-                        let next = Url::parse(&next).map_err(|_| malformed())?;
-                        if next == url {
+                        if matches!(&location, PollTarget::Url(current) if *current == next) {
                             return Err(malformed());
                         }
-                        url = next;
+                        location = PollTarget::Url(next);
                     }
                     PollStep::Running => tokio::time::sleep(POLL_INTERVAL).await,
                 }

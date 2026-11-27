@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::exchange::{malformed, refused, sent_failure};
-use crate::services::{PollStep, ServiceImpl};
+use crate::services::{PollStep, PollTarget, ServiceImpl};
 use crate::spec::SpecService;
 
 const MODELS: [&str; 6] = [
@@ -178,12 +178,15 @@ impl ServiceImpl for BlackForestLabsImages {
         model_name(model).map(|name| vec![name])
     }
 
-    fn polling_url(&self, submitted: Bytes) -> Result<String, UpstreamError> {
+    fn polling_url(&self, submitted: Bytes) -> Result<PollTarget, UpstreamError> {
         let submitted: Submitted = serde_json::from_slice(&submitted).map_err(|_| malformed())?;
         if submitted.errors.is_some() {
             return Err(sent_failure(UpstreamErrorClass::BadRequest));
         }
-        submitted.polling_url.ok_or_else(malformed)
+        submitted
+            .polling_url
+            .map(PollTarget::Url)
+            .ok_or_else(malformed)
     }
 
     fn poll_result(&self, polled: Bytes) -> Result<PollStep, UpstreamError> {
