@@ -11,6 +11,7 @@ mod retention;
 mod secret_opener;
 mod sequencer;
 
+pub(crate) use admin::canonical;
 pub use admin::{
     AdminError, AdminServices, AdminStore, ConflictReason, Created, DLQ_PAGE_MAX, DeadLetterReplay,
     DeadLetterView, ExportRunError, ExportRunner, IntegrationAdmin, IntegrationPatch,

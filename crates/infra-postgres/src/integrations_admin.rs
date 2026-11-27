@@ -90,19 +90,23 @@ async fn audit(
         .map_err(repo_db)
 }
 
-enum Slot {
+pub(crate) enum Slot<T> {
     Taken,
-    Replayed(IntegrationId),
+    Replayed(T),
 }
 
-/// Takes the idempotency record of `idem` for the integration `resource` inside the caller's
+/// Takes the idempotency record of `idem` for the resource inside the caller's
 /// transaction. A concurrent request with the same key waits on the unique index until the
 /// first one commits or rolls back.
-async fn take_slot(
+pub(crate) async fn take_slot<T>(
     conn: &mut PgConnection,
     idem: &IdempotencyKey,
-    resource: IntegrationId,
-) -> Result<Slot, RepoError> {
+    resource: T,
+) -> Result<Slot<T>, RepoError>
+where
+    T: std::fmt::Display + FromStr,
+    T::Err: std::fmt::Display,
+{
     let retention = i64::try_from(RETENTION.as_micros()).map_err(repo_db)?;
     let taken = sqlx::query_scalar!(
         r#"INSERT INTO idempotency_keys
@@ -144,10 +148,10 @@ async fn take_slot(
     let id = live
         .resource_id
         .as_deref()
-        .map(IntegrationId::from_str)
+        .map(T::from_str)
         .transpose()
         .map_err(repo_db)?
-        .ok_or_else(|| repo_db("idempotency record without an integration id"))?;
+        .ok_or_else(|| repo_db("idempotency record without a resource id"))?;
     Ok(Slot::Replayed(id))
 }
 

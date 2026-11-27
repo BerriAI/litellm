@@ -74,7 +74,12 @@ impl From<GuardrailAdminError> for Fault {
 
 pub(crate) type Reply = Result<Response, Fault>;
 
-pub(crate) fn error_body(status: StatusCode, code: &str, message: &str, field: Option<&str>) -> Response {
+pub(crate) fn error_body(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    field: Option<&str>,
+) -> Response {
     let mut error = json!({ "code": code, "message": message });
     if let (Some(field), Some(map)) = (field, error.as_object_mut()) {
         map.insert("field".to_owned(), Value::String(field.to_owned()));
@@ -565,9 +570,29 @@ where
     S: GuardrailAdminRepo + 'static,
 {
     run(&api, req, "/admin/v1/guardrails", |call| async move {
+        let key = call
+            .parts
+            .headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let body: CreateBody = read_json(call.body).await?;
-        let row = call.admin.create(&call.actor, body.into_new()?).await?;
-        Ok(row_response(StatusCode::CREATED, &row))
+        let created = call
+            .admin
+            .create(&call.actor, body.into_new()?, key.as_deref())
+            .await?;
+        let status = if created.replayed {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        };
+        let mut response = row_response(status, &created.row);
+        if created.replayed {
+            response
+                .headers_mut()
+                .insert("idempotent-replayed", HeaderValue::from_static("true"));
+        }
+        Ok(response)
     })
     .await
 }

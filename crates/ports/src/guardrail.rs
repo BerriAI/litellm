@@ -21,6 +21,7 @@ use litellm_util::secret::SecretValue;
 
 use crate::config::{GuardrailConfigRow, MountScope};
 use crate::egress::Egress;
+use crate::idempotency::IdempotencyKey;
 use crate::integration::{ConfigError, RepoError, Visibility};
 use crate::tenancy::AuditEntry;
 
@@ -385,6 +386,13 @@ pub trait RoutePins: Send + Sync {
     ) -> BoxFuture<'a, Result<(), RoutePinError>>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardrailCreateOutcome {
+    Created,
+    /// The idempotency key was used before with the same request: nothing was written.
+    Replayed(GuardrailId),
+}
+
 /// Where the management side of guardrail instances reads and writes (§8.22.6). Every write is one
 /// transaction that carries its audit record and bumps the configuration revision of the
 /// instance's scope, so the data plane sees it.
@@ -403,12 +411,15 @@ pub trait GuardrailAdminRepo: Send + Sync {
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<GuardrailConfigRow>, RepoError>>;
 
-    /// `Conflict` when the name is taken in the owner's namespace.
+    /// `Conflict` when the name is taken in the owner's namespace. With an idempotency key the
+    /// key's record is taken in the same transaction: the same request answers `Replayed`
+    /// without writing, another request is `IdempotencyMismatch`.
     fn create_audited<'a>(
         &'a self,
         entry: &'a AuditEntry,
         row: &'a GuardrailConfigRow,
-    ) -> BoxFuture<'a, Result<(), RepoError>>;
+        idem: Option<&'a IdempotencyKey>,
+    ) -> BoxFuture<'a, Result<GuardrailCreateOutcome, RepoError>>;
 
     /// Replaces the row when the stored version is `row.version` and stores `row.version + 1`;
     /// `Conflict` when the version moved or the name is taken.

@@ -444,7 +444,7 @@ fn event_kinds(names: &[String]) -> Result<Vec<EventKind>, AdminError> {
     Ok(kinds)
 }
 
-fn canonical(value: &Value) -> Value {
+pub(crate) fn canonical(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
             let sorted: std::collections::BTreeMap<_, _> = map

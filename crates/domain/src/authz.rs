@@ -48,6 +48,7 @@ pub enum KeyScope {
     AdminRead,
     AdminWrite,
     GuardrailsApply,
+    GuardrailsReview,
     WorkflowsWrite,
     KeyClaimSelf,
 }
@@ -58,6 +59,7 @@ persisted_names!(KeyScope, name, {
     AdminRead => "admin:read",
     AdminWrite => "admin:write",
     GuardrailsApply => "guardrails:apply",
+    GuardrailsReview => "guardrails:review",
     WorkflowsWrite => "workflows:write",
     KeyClaimSelf => "key:claim_self",
 });
@@ -161,6 +163,8 @@ pub enum Action {
     ReadEntitlements,
     /// `identity-providers/{id}/debug-login` (§8.21.14).
     DebugLogin,
+    /// Approving or rejecting a guardrail instance that awaits review (§8.22.6).
+    ReviewGuardrail,
 }
 
 /// `org = None` denotes a global resource.
@@ -355,7 +359,8 @@ fn self_service_allows(
         | Action::ApproveScimGuard
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
-        | Action::DebugLogin => false,
+        | Action::DebugLogin
+        | Action::ReviewGuardrail => false,
     }
 }
 
@@ -375,6 +380,7 @@ fn required_scope(action: &Action) -> KeyScope {
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::DebugLogin => KeyScope::AdminWrite,
+        Action::ReviewGuardrail => KeyScope::GuardrailsReview,
     }
 }
 
@@ -531,7 +537,8 @@ fn within_owner_ceiling(action: &Action, target: &Target) -> bool {
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
-        | Action::DebugLogin => true,
+        | Action::DebugLogin
+        | Action::ReviewGuardrail => true,
     }
 }
 
@@ -564,7 +571,8 @@ fn org_admin_provider_allows(action: &Action, target: &Target) -> bool {
             | Action::MergeUsers
             | Action::ConfirmPlatformRoleMapping
             | Action::ReadEntitlements
-            | Action::DebugLogin => false,
+            | Action::DebugLogin
+            | Action::ReviewGuardrail => false,
         }
 }
 
@@ -594,7 +602,8 @@ fn org_admin_allows(action: &Action) -> bool {
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
-        | Action::DebugLogin => false,
+        | Action::DebugLogin
+        | Action::ReviewGuardrail => false,
     }
 }
 
@@ -627,7 +636,8 @@ fn team_admin_allows(action: &Action) -> bool {
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
-        | Action::DebugLogin => false,
+        | Action::DebugLogin
+        | Action::ReviewGuardrail => false,
     }
 }
 
@@ -646,7 +656,8 @@ fn project_admin_allows(action: &Action) -> bool {
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
-        | Action::DebugLogin => false,
+        | Action::DebugLogin
+        | Action::ReviewGuardrail => false,
     }
 }
 
@@ -665,7 +676,8 @@ fn member_allows(action: &Action) -> bool {
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
-        | Action::DebugLogin => false,
+        | Action::DebugLogin
+        | Action::ReviewGuardrail => false,
     }
 }
 
@@ -691,7 +703,8 @@ fn viewer_allows(action: &Action) -> bool {
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
         | Action::ReadEntitlements
-        | Action::DebugLogin => false,
+        | Action::DebugLogin
+        | Action::ReviewGuardrail => false,
     }
 }
 

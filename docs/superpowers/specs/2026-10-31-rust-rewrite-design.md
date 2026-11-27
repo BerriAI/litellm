@@ -4186,10 +4186,10 @@ pub struct GuardrailBlocked {
 | `apply` 可见性与请求体 | 名字在主体组织可见的实例中解析（自己的优先，其次已获同意的全局实例）；不可见、未同意、被 license 跳过都与不存在同为 404。请求体拒绝未知字段，不能带凭证或 endpoint；`language`、`entities` 是实例设置，非空即 422。 |
 | `apply` 模式 | `input_type = request` 时取 `pre_call`、`pre_mcp_call`、`during_call`、`during_mcp_call` 中实例声明的第一个；没有则在实例有 `post_call` 或 `post_mcp_call` 时升级为响应检查；都没有 422。MCP 模式用 `McpCall { server = guardrail_apply, tool = 实例名 }`。 |
 | `apply` 计费与限流 | 无价格驱动只计 rpm（`OWNED_READ`）；有价格驱动是一个 Primary 操作（`GUARDRAIL_APPLY`：rpm 与一个操作，无 token 与许可），上界与结算规则同附属操作。不经 Router。 |
-| 管理面审批 | 平台管理员创建的实例 `active`，组织管理员创建的 `pending_review`。非平台写者改 `driver`、`params`、`credential_id` 时回到 `pending_review`。批准与驳回只由平台管理员执行（`guardrails:review` scope 不存在，未建）。 |
+| 管理面审批 | 平台管理员创建的实例 `active`，组织管理员创建的 `pending_review`。非平台写者改 `driver`、`params`、`credential_id` 时回到 `pending_review`。批准与驳回只由平台管理员执行（key 与 external 调用者须带 `guardrails:review` scope，且仍须 `platform_admin` 角色，两者取交集）。 |
 | 管理面写入 | 驱动 `validate`、模式、失败策略、凭证与 endpoint 绑定、`allow_insecure_http` 仅平台管理员写全局实例、驱动 license 特性经 `check_write`；同事务写审计并 `bump` 配置修订。 |
 | 挂载 | `PUT /guardrails/{id}/mounts` 整体替换；组织实例只挂本组织实体；团队、项目、key 挂载属 `scoped_guardrails`，按 `check_write` 的创建、扩大、收窄、删除矩阵。 |
-| 欠账 | `test` 的 CEL cost 估算、创建的 `Idempotency-Key`、`guardrails:review` scope 未做，原因见 P8 计划 E-T44-6。`content-filter-lists` 与 `guardrail-usage` 已建，裁定见 P8 计划 E-T44-7。 |
+| 欠账 | `test` 的 CEL cost 估算未做（依赖 Track A 的 `PolicyCelRunner`，见 P8 计划 E-T44-9）。创建的 `Idempotency-Key` 与 `guardrails:review` scope 已做，裁定见 E-T44-9。`content-filter-lists` 与 `guardrail-usage` 已建，裁定见 P8 计划 E-T44-7。 |
 
 #### 8.20.8 CEL 取代 custom_code
 
