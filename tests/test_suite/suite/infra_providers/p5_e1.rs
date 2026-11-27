@@ -1465,7 +1465,7 @@ async fn sap_reads_an_answer_it_cannot_express_as_a_failure() {
             Reply::json(
                 200,
                 &json!({"final_result": {"choices": [
-                    {"message": {"content": null, "tool_calls": call_one}, "finish_reason": "tool_calls"}
+                    {"message": {"content": "text", "tool_calls": call_one}, "finish_reason": "stop"}
                 ]}}),
             ),
             UpstreamErrorClass::Server,
