@@ -14,6 +14,7 @@ use bytes::Bytes;
 use litellm_app::error::AppError;
 use litellm_app::session::{
     AllowAll, ClientSocket, SessionConfig, SessionEndpoint, SessionPipeline, SessionSummary,
+    TranscriptionCheck,
 };
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::ids::{OperationId, RequestId};
@@ -66,6 +67,15 @@ impl World {
         cfg: SessionConfig,
         query: &[(&str, &str)],
     ) -> Running {
+        self.start_with::<S>(Arc::new(AllowAll), cfg, query)
+    }
+
+    pub(super) fn start_with<S: SessionEndpoint>(
+        &self,
+        check: Arc<dyn TranscriptionCheck>,
+        cfg: SessionConfig,
+        query: &[(&str, &str)],
+    ) -> Running {
         let mut inbound = self.rig.session_inbound(query);
         if !query.iter().any(|(name, _)| *name == "model") {
             inbound
@@ -74,8 +84,7 @@ impl World {
         }
         let request = inbound.request_id;
         let cancel = inbound.cancel.clone();
-        let pipe =
-            SessionPipeline::<S, Api>::new(Arc::clone(&self.rig.svc), cfg, Arc::new(AllowAll));
+        let pipe = SessionPipeline::<S, Api>::new(Arc::clone(&self.rig.svc), cfg, check);
         let (to_gateway, incoming) = mpsc::channel(64);
         let (outgoing, from_gateway) = mpsc::channel(64);
         let socket = ClientSocket { incoming, outgoing };

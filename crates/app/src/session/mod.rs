@@ -32,7 +32,8 @@ pub use litellm_ports::audit::AuditSink;
 pub use litellm_ports::session::RealtimeHelper;
 pub(crate) use realtime::realtime_usage;
 pub use realtime::{
-    AllowAll, GeminiLiveEndpoint, LiveWire, RealtimeEndpoint, TranscriptionCheck, live_wire,
+    AllowAll, GeminiLiveEndpoint, LiveWire, RealtimeEndpoint, TranscriptionCheck, TranscriptionCx,
+    live_wire,
 };
 pub use ws_responses::{WsResponsesConfig, WsResponsesEndpoint};
 
@@ -110,7 +111,10 @@ pub enum UpstreamEventKind {
     TurnDone(TurnEnd),
     /// A transcription event that is not a completion: the window is billed.
     TranscriptionActivity,
-    TranscriptionDone(Option<Usage>),
+    TranscriptionDone {
+        usage: Option<Usage>,
+        transcript: Option<String>,
+    },
     /// Usage the upstream reports apart from the end of a turn.
     UsageObserved(Usage),
     /// The upstream took the input audio buffer, so a turn it does not start itself can begin.

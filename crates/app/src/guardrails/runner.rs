@@ -161,7 +161,11 @@ enum Flow {
 fn may_modify(mode: Mode) -> bool {
     matches!(
         mode,
-        Mode::PreCall | Mode::PostCall | Mode::PreMcpCall | Mode::PostMcpCall
+        Mode::PreCall
+            | Mode::PostCall
+            | Mode::PreMcpCall
+            | Mode::PostMcpCall
+            | Mode::RealtimeInputTranscription
     )
 }
 

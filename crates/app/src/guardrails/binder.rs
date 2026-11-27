@@ -16,11 +16,14 @@ use litellm_domain::guardrails::driver_kind::DriverKind;
 use litellm_domain::guardrails::failure::{
     DriverFailure, FailurePolicy, GuardrailUnavailable, OnFail,
 };
-use litellm_domain::guardrails::input::{RequestFacts, ScanScope, is_credential_name};
+use litellm_domain::guardrails::input::{
+    Direction, GuardrailInput, RequestFacts, ScanScope, TextPath, TextRef, is_credential_name,
+};
 use litellm_domain::guardrails::mounts::{
-    FrozenGuardrailSet, MountSource, ResolveOptions, TeamGuardrailFlags,
+    FrozenGuardrailSet, MountSource, RequestGuardrailFields, ResolveOptions, TeamGuardrailFlags,
 };
 use litellm_domain::guardrails::stream::StreamPolicy;
+use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{GuardrailId, ModelGroupId, OrgId, RequestId};
 use litellm_domain::integrations::IntegrationScope;
 use litellm_ports::config::{GuardrailConfigRow, ModelGroupRow};
@@ -37,7 +40,7 @@ use super::resolver::{
     Disclosure, GuardrailBindError, GuardrailResolver, ResolveRequest, ResolveStage,
     ResolvedGuardrails,
 };
-use super::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
+use super::runner::{GuardrailInstance, GuardrailRunner, RequestModels, RunCtx};
 use super::stream::{
     AbortCause, StageSpec, StreamAbort, StreamGuard, StreamGuardConfig, StreamLimits,
 };
@@ -45,6 +48,7 @@ use super::verdicts::{VerdictRecorder, VerdictSink};
 use crate::auth::Principal;
 use crate::error::AppError;
 use crate::plugins::{PluginBinding, PluginMode};
+use crate::session::{TranscriptionCheck, TranscriptionCx};
 use tokio_util::sync::CancellationToken;
 
 /// What the inference pipeline knows of the caller that a guardrail may be given, once the
@@ -704,4 +708,154 @@ fn source_names(sources: &[MountSource]) -> Vec<String> {
         .iter()
         .map(|source| source.as_str().to_owned())
         .collect()
+}
+
+const TRANSCRIPT_PATH: &str = "/transcript";
+
+impl SnapshotGuardrailBinder {
+    async fn transcription_members(
+        &self,
+        cx: &TranscriptionCx<'_>,
+    ) -> Result<(ResolvedGuardrails, FrozenGuardrailSet), GuardrailBindError> {
+        let facts = ResolveCtx {
+            org: Some(cx.principal.org),
+            team: Some(cx.principal.team),
+            project: cx.principal.project,
+            key: cx.principal.key,
+            model_group: Some(cx.model),
+            tags: Vec::new(),
+        };
+        let resolved = self
+            .resolver
+            .resolve(&ResolveRequest {
+                ctx: &facts,
+                stage: ResolveStage::PreCall,
+                team: TeamGuardrailFlags {
+                    allow_request_modification: false,
+                },
+                opts: ResolveOptions::default(),
+                fields: RequestGuardrailFields::default(),
+                requested: &[],
+            })
+            .await?;
+        let set = resolved.set.filtered(|member| {
+            resolved
+                .instances
+                .get(&member.guardrail)
+                .is_some_and(|row| row.modes.contains(&Mode::RealtimeInputTranscription))
+        });
+        Ok((resolved, set))
+    }
+
+    fn transcription_instances(
+        &self,
+        cx: &TranscriptionCx<'_>,
+        resolved: &ResolvedGuardrails,
+        set: &FrozenGuardrailSet,
+    ) -> Option<BTreeMap<GuardrailId, GuardrailInstance>> {
+        let models = self.models.for_request(cx.principal, cx.request);
+        set.members()
+            .iter()
+            .map(|member| {
+                let id = member.guardrail;
+                let row = resolved.instances.get(&id)?;
+                let open = resolved.disclosure.get(&id).copied().unwrap_or_default();
+                let facts = facts_of(cx.principal, (CallerFacts::default(), &[]), open);
+                let params = params_of(row, resolved.overrides.get(&id));
+                let instance = instance_of(
+                    row,
+                    params,
+                    (models.clone(), facts, PiiVault::default()),
+                    self.default_timeout,
+                )
+                .ok()?;
+                if self.runner.metering(&instance).is_some() {
+                    tracing::warn!(guardrail = %id, "a metered guardrail cannot check a realtime transcription");
+                    return None;
+                }
+                Some((id, instance))
+            })
+            .collect()
+    }
+
+    /// Whether the guardrails mounted for `realtime_input_transcription` allow `transcript`. A
+    /// block, an edit request (the audio cannot be redacted), a failed check, a metered driver
+    /// and any resolution failure refuse it.
+    async fn transcription_allows(&self, cx: &TranscriptionCx<'_>, transcript: &str) -> bool {
+        let (resolved, set) = match self.transcription_members(cx).await {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::error!(%error, "transcription guardrails were not resolved");
+                return false;
+            }
+        };
+        if set.members().is_empty() {
+            return true;
+        }
+        let Some(instances) = self.transcription_instances(cx, &resolved, &set) else {
+            return false;
+        };
+        let input = GuardrailInput {
+            direction: Direction::Request,
+            texts: vec![TextRef {
+                path: TextPath::new(TRANSCRIPT_PATH),
+                text: transcript.to_owned(),
+            }],
+            images: Vec::new(),
+            unscannable: Vec::new(),
+            tools: Vec::new(),
+            tool_calls: Vec::new(),
+            structured_messages: None,
+            mcp: None,
+            model: cx.model,
+            stream_holdback_chars: None,
+        };
+        let outcome = self
+            .runner
+            .run(
+                &set,
+                Mode::RealtimeInputTranscription,
+                &input,
+                &RunCtx {
+                    instances: &instances,
+                    streaming: false,
+                },
+            )
+            .await;
+        matches!(outcome.verdict, Ok(Verdict::Allow)) && outcome.edits.is_none()
+    }
+}
+
+/// The transcription check of a gateway with guardrails: runs the instances mounted for
+/// `realtime_input_transcription` on what the upstream transcribed.
+pub struct GuardrailTranscriptionCheck {
+    binder: Arc<SnapshotGuardrailBinder>,
+}
+
+impl GuardrailTranscriptionCheck {
+    pub fn new(binder: Arc<SnapshotGuardrailBinder>) -> GuardrailTranscriptionCheck {
+        GuardrailTranscriptionCheck { binder }
+    }
+}
+
+impl TranscriptionCheck for GuardrailTranscriptionCheck {
+    fn inspects<'a>(&'a self, cx: &'a TranscriptionCx<'a>) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            match self.binder.transcription_members(cx).await {
+                Ok((_, set)) => !set.members().is_empty(),
+                Err(error) => {
+                    tracing::error!(%error, "transcription guardrails were not resolved");
+                    true
+                }
+            }
+        })
+    }
+
+    fn allow<'a>(
+        &'a self,
+        cx: &'a TranscriptionCx<'a>,
+        transcript: &'a str,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(self.binder.transcription_allows(cx, transcript))
+    }
 }
