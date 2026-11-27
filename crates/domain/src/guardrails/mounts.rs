@@ -118,6 +118,13 @@ impl FrozenGuardrailSet {
         &self.members
     }
 
+    /// The members `keep` accepts, in their order.
+    pub fn filtered(&self, keep: impl Fn(&FrozenMember) -> bool) -> FrozenGuardrailSet {
+        FrozenGuardrailSet {
+            members: self.members.iter().filter(|m| keep(m)).cloned().collect(),
+        }
+    }
+
     /// A set of one member, for the plugin that runs one mounted instance.
     pub fn single(member: FrozenMember) -> FrozenGuardrailSet {
         FrozenGuardrailSet {

@@ -762,6 +762,7 @@ pub(crate) fn realtime_edge(
     cfg: &BootstrapConfig,
     limits: &BodyLimits,
     audit: Arc<dyn AuditSink>,
+    transcription: Arc<dyn litellm_app::session::TranscriptionCheck>,
 ) -> RealtimeEdge {
     RealtimeEdge {
         session: SessionConfig {
@@ -769,6 +770,7 @@ pub(crate) fn realtime_edge(
             ..SessionConfig::default()
         },
         responses: cfg.responses.ws_responses(),
+        transcription,
         max_frame_bytes: usize::try_from(limits.ws_frame_bytes).unwrap_or(usize::MAX),
         ..RealtimeEdge::new(audit)
     }

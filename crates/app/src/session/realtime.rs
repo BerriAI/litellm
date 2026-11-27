@@ -3,6 +3,7 @@
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use litellm_domain::ids::{ModelGroupId, RequestId};
 use litellm_domain::usage::detail::EndpointFamily;
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_ports::config::DeploymentRow;
@@ -23,18 +24,34 @@ use crate::router::group_deployments;
 /// Providers whose realtime upstream takes `turn_detection.create_response = false`.
 const MANUAL_RESPONSE_PROVIDERS: [&str; 2] = ["openai", "azure"];
 
-/// The check that runs on the input transcription before the gateway starts a response itself
-/// (§8.18.5.2, the guardrail `realtime_input_transcription`); the driver is P8's.
-pub trait TranscriptionCheck: Send + Sync {
-    fn allow<'a>(&'a self, principal: &'a Principal) -> BoxFuture<'a, bool>;
+/// What a transcription check is told of the session.
+pub struct TranscriptionCx<'a> {
+    pub principal: &'a Principal,
+    pub model: ModelGroupId,
+    pub request: RequestId,
 }
 
-/// The check until a guardrail driver exists: everything passes.
+/// The check that runs on the input transcription before the gateway starts a response itself
+/// (§8.18.5.2, the guardrail `realtime_input_transcription`). A check that `inspects` the session
+/// holds the response of every committed input back until the upstream reports its transcription,
+/// and a refused or unreadable transcription never starts a response.
+pub trait TranscriptionCheck: Send + Sync {
+    fn inspects<'a>(&'a self, cx: &'a TranscriptionCx<'a>) -> BoxFuture<'a, bool>;
+
+    fn allow<'a>(&'a self, cx: &'a TranscriptionCx<'a>, transcript: &'a str)
+    -> BoxFuture<'a, bool>;
+}
+
+/// The check of a gateway with no transcription guardrail: everything passes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AllowAll;
 
 impl TranscriptionCheck for AllowAll {
-    fn allow<'a>(&'a self, _: &'a Principal) -> BoxFuture<'a, bool> {
+    fn inspects<'a>(&'a self, _: &'a TranscriptionCx<'a>) -> BoxFuture<'a, bool> {
+        Box::pin(std::future::ready(false))
+    }
+
+    fn allow<'a>(&'a self, _: &'a TranscriptionCx<'a>, _: &'a str) -> BoxFuture<'a, bool> {
         Box::pin(std::future::ready(true))
     }
 }
@@ -224,9 +241,10 @@ impl SessionEndpoint for RealtimeEndpoint {
                 usage: done.response.usage.value().map(realtime_usage),
                 cancelled: done.response.status.as_deref() == Some("cancelled"),
             }),
-            ServerEvent::TranscriptionCompleted(done) => {
-                UpstreamEventKind::TranscriptionDone(done.usage.value().map(transcription_usage))
-            }
+            ServerEvent::TranscriptionCompleted(done) => UpstreamEventKind::TranscriptionDone {
+                usage: done.usage.value().map(transcription_usage),
+                transcript: done.transcript.clone(),
+            },
             ServerEvent::Other(raw) => other_event(raw.get()),
         };
         vec![kind]

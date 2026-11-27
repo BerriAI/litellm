@@ -14,7 +14,8 @@ use litellm_app::auth::AuthError;
 use litellm_app::error::AppError;
 use litellm_app::guardrails::billing::GuardrailAttached;
 use litellm_app::guardrails::binder::{
-    NoModelCalls, RequestModelsFactory, SnapshotGuardrailBinder,
+    GuardrailBinder, GuardrailTranscriptionCheck, NoModelCalls, RequestModelsFactory,
+    SnapshotGuardrailBinder,
 };
 use litellm_app::guardrails::model_caller::PipelineModels;
 use litellm_app::guardrails::resolver::{
@@ -236,7 +237,7 @@ async fn install_with(rig: &mut Rig, probes: &[Probe], sink: Option<VerdictSink>
         ids.push(id);
     }
     publish_all(rig).await;
-    let pins = wire_with(
+    let (_, pins) = wire_with(
         rig,
         (registry, Arc::new(LoopbackEgressProvider::new())),
         (Arc::new(NoModelCalls), sink),
@@ -254,13 +255,14 @@ pub(super) fn wire(
         (registry, Arc::new(LoopbackEgressProvider::new())),
         (models, None),
     )
+    .1
 }
 
 fn wire_with(
     rig: &Rig,
     (registry, egress): (StaticGuardrailRegistry, Arc<dyn EgressProvider>),
     (models, sink): (Arc<dyn RequestModelsFactory>, Option<VerdictSink>),
-) -> Arc<RedisRoutePins> {
+) -> (Arc<SnapshotGuardrailBinder>, Arc<RedisRoutePins>) {
     let runner = GuardrailRunner::new(
         Arc::new(registry),
         egress,
@@ -293,8 +295,10 @@ fn wire_with(
         Some(sink) => binder.with_verdict_sink(sink),
         None => binder,
     };
-    rig.guardrails.install(Arc::new(binder));
-    pins
+    let binder = Arc::new(binder);
+    rig.guardrails
+        .install(Arc::clone(&binder) as Arc<dyn GuardrailBinder>);
+    (binder, pins)
 }
 
 pub(super) fn body(model: &str, text: &str, session: Option<&str>) -> Value {
@@ -1431,6 +1435,148 @@ async fn a_streamed_response_of_a_reversible_instance_reaches_the_client_restore
         }
         assert!(wire.contains("original value"), "{wire}");
         assert!(!wire.contains("PROBE_1"), "{wire}");
+        rig.close().await;
+    })
+    .await;
+}
+
+struct TranscriptProbe;
+
+impl GuardrailDriver for TranscriptProbe {
+    fn name(&self) -> &'static str {
+        "transcript_probe"
+    }
+
+    fn supported_modes(&self) -> ModeSet {
+        ModeSet::of(&[Mode::PreCall, Mode::RealtimeInputTranscription])
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn check<'a>(
+        &'a self,
+        cx: &'a GuardrailCx<'a>,
+    ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
+        use litellm_domain::guardrails::verdict::{
+            BlockPresentation, BlockStatus, Blocked, GuardrailEdits, TextEdit,
+        };
+        Box::pin(async move {
+            let text = &cx.input.texts[0];
+            if text.text.contains("bad") {
+                return Ok(Verdict::Block(Blocked {
+                    guardrail: "transcript_probe".to_owned(),
+                    reason: "refused".to_owned(),
+                    categories: Vec::new(),
+                    detection: None,
+                    presentation: BlockPresentation::Error {
+                        status: BlockStatus::BadRequest,
+                    },
+                }));
+            }
+            if text.text.contains("mask") {
+                return Ok(Verdict::Modify(GuardrailEdits {
+                    texts: vec![TextEdit {
+                        path: text.path.clone(),
+                        span: None,
+                        replacement: "<MASKED>".to_owned(),
+                    }],
+                    ..GuardrailEdits::default()
+                }));
+            }
+            Ok(Verdict::Allow)
+        })
+    }
+
+    fn validate<'a>(
+        &'a self,
+        _cfg: &'a ResolvedGuardrail,
+    ) -> BoxFuture<'a, Result<(), ConfigError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn transcription_world(
+    name: &str,
+    modes: &[&str],
+) -> (Rig, GuardrailTranscriptionCheck, ModelGroupId) {
+    let mut rig = Rig::open(name, Setup::default()).await;
+    let group = rig
+        .group_granted(
+            "home-transcript",
+            ModelGroupKind::Exact,
+            GroupPolicy::default(),
+            true,
+        )
+        .await;
+    let registry = StaticGuardrailRegistry::new()
+        .register(&["transcript_probe"], Arc::new(TranscriptProbe))
+        .unwrap();
+    let id = GuardrailFixture::instance(
+        rig.pg(),
+        &InstanceSpec {
+            modes: modes.iter().map(|mode| (*mode).to_owned()).collect(),
+            ..InstanceSpec::new(
+                "transcript-probe",
+                "transcript_probe",
+                Some(rig.stack.fx.org),
+            )
+        },
+    )
+    .await
+    .unwrap();
+    GuardrailFixture::mount(rig.pg(), "model_group", group.ulid(), id)
+        .await
+        .unwrap();
+    publish_all(&mut rig).await;
+    let (binder, _) = wire_with(
+        &rig,
+        (registry, Arc::new(LoopbackEgressProvider::new())),
+        (Arc::new(NoModelCalls), None),
+    );
+    (rig, GuardrailTranscriptionCheck::new(binder), group)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn guardrails_mounted_for_realtime_input_transcription_judge_the_transcript() {
+    use litellm_app::session::{TranscriptionCheck, TranscriptionCx};
+    bounded(async {
+        let (rig, check, group) =
+            transcription_world("binder_transcript", &["realtime_input_transcription"]).await;
+        let principal = rig.stack.principal().await;
+        let cx = TranscriptionCx {
+            principal: &principal,
+            model: group,
+            request: litellm_domain::ids::RequestId::from_ulid(Ulid::new()),
+        };
+        assert!(check.inspects(&cx).await);
+        assert!(check.allow(&cx, "a fine sentence").await);
+        assert!(!check.allow(&cx, "something bad").await, "a block refuses");
+        assert!(
+            !check.allow(&cx, "please mask this").await,
+            "audio cannot be redacted, so an edit request refuses"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn guardrails_not_mounted_for_the_transcription_mode_neither_hold_nor_refuse_a_session() {
+    use litellm_app::session::{TranscriptionCheck, TranscriptionCx};
+    bounded(async {
+        let (rig, check, group) = transcription_world("binder_transcript_off", &["pre_call"]).await;
+        let principal = rig.stack.principal().await;
+        let cx = TranscriptionCx {
+            principal: &principal,
+            model: group,
+            request: litellm_domain::ids::RequestId::from_ulid(Ulid::new()),
+        };
+        assert!(!check.inspects(&cx).await);
+        assert!(check.allow(&cx, "something bad").await);
         rig.close().await;
     })
     .await;

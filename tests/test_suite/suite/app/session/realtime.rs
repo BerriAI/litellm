@@ -5,13 +5,16 @@
 //! shape (https://ai.google.dev/api/live, doc example, not recorded) and are replaced by
 //! recordings in the live case `e2e::p4_realtime_live`.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use litellm_app::session::{
-    GeminiLiveEndpoint, RealtimeEndpoint, SessionConfig, SessionEnd, SessionEndpoint,
+    ClientFrameKind, GeminiLiveEndpoint, RealtimeEndpoint, SessionConfig, SessionEnd,
+    SessionEndpoint, SessionOverrides, TranscriptionCheck, TranscriptionCx, UpstreamEventKind,
 };
 use litellm_domain::cost::apply::{PricingContext, apply};
 use litellm_domain::cost::catalog::parse_document;
@@ -20,13 +23,17 @@ use litellm_domain::ids::{CatalogVersionId, InstanceId};
 use litellm_domain::limits::{Budget, BudgetPeriod};
 use litellm_domain::money::{Money, Quantity};
 use litellm_domain::session::turn_bound::{TurnCtx, bound};
+use litellm_domain::usage::detail::EndpointFamily;
 use litellm_domain::usage::{ServiceUnit, Usage};
 use litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG;
 use litellm_ports::billing::BillingRepo;
+use litellm_ports::config::DeploymentRow;
+use litellm_ports::session::UpstreamEvent;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use super::StubRealtimeProvider;
 use super::{
     MODEL, World, response_created, response_done, response_done_without_usage, text_usage,
     user_text,
@@ -647,4 +654,195 @@ fn endpoints_classify_a_binary_upstream_event_as_other() {
         GeminiLiveEndpoint::classify_upstream(&event),
         vec![litellm_app::session::UpstreamEventKind::Other]
     );
+}
+
+struct AutoReplyEndpoint;
+
+impl SessionEndpoint for AutoReplyEndpoint {
+    const FAMILY: EndpointFamily = RealtimeEndpoint::FAMILY;
+
+    fn model(query: &[(String, String)]) -> Option<&str> {
+        RealtimeEndpoint::model(query)
+    }
+
+    fn session_overrides(d: &DeploymentRow, query: &[(String, String)]) -> SessionOverrides {
+        SessionOverrides {
+            can_disable_auto_reply: true,
+            ..RealtimeEndpoint::session_overrides(d, query)
+        }
+    }
+
+    fn session_setup(o: &SessionOverrides) -> Option<Bytes> {
+        RealtimeEndpoint::session_setup(o)
+    }
+
+    fn classify_client(frame: &[u8]) -> ClientFrameKind {
+        RealtimeEndpoint::classify_client(frame)
+    }
+
+    fn rewrite_client(frame: Bytes, kind: ClientFrameKind, o: &SessionOverrides) -> Bytes {
+        RealtimeEndpoint::rewrite_client(frame, kind, o)
+    }
+
+    fn classify_upstream(e: &UpstreamEvent) -> Vec<UpstreamEventKind> {
+        RealtimeEndpoint::classify_upstream(e)
+    }
+
+    fn create_response() -> Bytes {
+        RealtimeEndpoint::create_response()
+    }
+
+    fn error_frame(code: &str, message: &str) -> Bytes {
+        RealtimeEndpoint::error_frame(code, message)
+    }
+}
+
+struct ScriptedCheck {
+    inspects: bool,
+    allow: bool,
+    seen: Mutex<Vec<String>>,
+}
+
+impl ScriptedCheck {
+    fn new(inspects: bool, allow: bool) -> Arc<ScriptedCheck> {
+        Arc::new(ScriptedCheck {
+            inspects,
+            allow,
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl TranscriptionCheck for ScriptedCheck {
+    fn inspects<'a>(&'a self, _: &'a TranscriptionCx<'a>) -> BoxFuture<'a, bool> {
+        Box::pin(std::future::ready(self.inspects))
+    }
+
+    fn allow<'a>(&'a self, _: &'a TranscriptionCx<'a>, transcript: &'a str) -> BoxFuture<'a, bool> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(transcript.to_owned());
+        Box::pin(std::future::ready(self.allow))
+    }
+}
+
+fn committed() -> Value {
+    json!({"type": "input_audio_buffer.committed", "item_id": "item_1"})
+}
+
+fn transcribed(transcript: Option<&str>) -> Value {
+    let mut event = json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item_1",
+        "content_index": 0,
+    });
+    if let Some(text) = transcript {
+        event["transcript"] = json!(text);
+    }
+    event
+}
+
+fn response_creates(stub: &StubRealtimeProvider) -> usize {
+    stub.frames()
+        .iter()
+        .filter(|frame| frame["type"] == "response.create")
+        .count()
+}
+
+async fn settle_events() {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_response_waits_for_the_transcription_and_starts_when_the_check_allows_it() {
+    bounded(async {
+        let w = open("rt_transcript_allow").await;
+        let check = ScriptedCheck::new(true, true);
+        let mut run = w.start_with::<AutoReplyEndpoint>(check.clone(), cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        w.stub().push_json(committed());
+        settle_events().await;
+        assert_eq!(
+            response_creates(w.stub()),
+            0,
+            "no response before the transcription"
+        );
+        w.stub().push_json(transcribed(Some("hello there")));
+        for _ in 0..200 {
+            if response_creates(w.stub()) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(response_creates(w.stub()), 1);
+        assert_eq!(
+            *check.seen.lock().unwrap_or_else(PoisonError::into_inner),
+            ["hello there"]
+        );
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_refused_or_missing_transcription_never_starts_a_response() {
+    bounded(async {
+        for (name, transcript, allow) in [
+            ("rt_transcript_refused", Some("bad words"), false),
+            ("rt_transcript_missing", None, true),
+        ] {
+            let w = open(name).await;
+            let mut run =
+                w.start_with::<AutoReplyEndpoint>(ScriptedCheck::new(true, allow), cfg(), &[]);
+            w.until(run.request, "window 0 armed", |r| r.len() == 1)
+                .await;
+            w.stub().push_json(committed());
+            w.stub().push_json(transcribed(transcript));
+            let mut codes = Vec::new();
+            for _ in 0..2 {
+                let event = run.client.next().await;
+                codes.push(event["error"]["code"].as_str().map(str::to_owned));
+            }
+            assert!(
+                codes.contains(&Some("content_policy_violation".to_owned())),
+                "{name}: {codes:?}"
+            );
+            settle_events().await;
+            assert_eq!(response_creates(w.stub()), 0, "{name}");
+            run.client.disconnect();
+            run.finished().await.unwrap();
+            w.close().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn without_an_inspecting_check_the_response_starts_at_the_commit() {
+    bounded(async {
+        let w = open("rt_transcript_none").await;
+        let mut run =
+            w.start_with::<AutoReplyEndpoint>(ScriptedCheck::new(false, false), cfg(), &[]);
+        w.until(run.request, "window 0 armed", |r| r.len() == 1)
+            .await;
+        w.stub().push_json(committed());
+        for _ in 0..200 {
+            if response_creates(w.stub()) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(response_creates(w.stub()), 1);
+        run.client.disconnect();
+        run.finished().await.unwrap();
+        w.close().await;
+    })
+    .await;
 }

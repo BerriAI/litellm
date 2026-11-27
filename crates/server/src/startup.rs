@@ -36,6 +36,7 @@ use litellm_app::config::seed::{SeedError, SeedImporter};
 use litellm_app::config::{ConfigSnapshotSource, ReloadError, Reloader, SnapshotHandle};
 use litellm_app::end_users::EndUserCache;
 use litellm_app::guardrails::billing::GuardrailAttached;
+use litellm_app::guardrails::binder::GuardrailTranscriptionCheck;
 use litellm_app::inference::models::Models;
 use litellm_app::inference::{
     BoundedCache, CredentialResolver, PipelineServices, PlatformCapabilities, Tokenizers,
@@ -1185,7 +1186,12 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         drain_token: secrets.drain_token.clone(),
         drain_timeout: cfg.server.drain_timeout,
         shutdown: CancellationToken::new(),
-        realtime: p4_wiring::realtime_edge(cfg, &boot.limits, Arc::new(PgAuditSink::new(pools))),
+        realtime: p4_wiring::realtime_edge(
+            cfg,
+            &boot.limits,
+            Arc::new(PgAuditSink::new(pools)),
+            Arc::new(GuardrailTranscriptionCheck::new(p8.guardrails())),
+        ),
     };
     let surface = p4_wiring::surface(
         &services,
