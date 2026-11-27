@@ -365,17 +365,23 @@ impl CompatAdapter {
             tracing::error!(deployment = %d.row.id, spec = %spec.spec().id, "compat_base_url_override_refused");
             refused(UpstreamErrorClass::Server)
         })?;
-        let (below_service, segments) = target.path.resolve(declared.content_path.as_deref())?;
-        let mut url = self
-            .upstream
-            .join(if below_service { path } else { "" }, base);
-        url.path_segments_mut()
-            .map_err(|()| refused(UpstreamErrorClass::Server))?
-            .pop_if_empty()
-            .extend(segments);
-        if !target.query.is_empty() {
-            url.query_pairs_mut().extend_pairs(target.query);
-        }
+        let mut url = if let ResourcePath::Vendor(vendor) = target.path {
+            own_origin(vendor, base)?
+        } else {
+            let (below_service, segments) =
+                target.path.resolve(declared.content_path.as_deref())?;
+            let mut url = self
+                .upstream
+                .join(if below_service { path } else { "" }, base);
+            url.path_segments_mut()
+                .map_err(|()| refused(UpstreamErrorClass::Server))?
+                .pop_if_empty()
+                .extend(segments);
+            if !target.query.is_empty() {
+                url.query_pairs_mut().extend_pairs(target.query);
+            }
+            url
+        };
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(target.accept));
         match &body {
@@ -1867,7 +1873,25 @@ pub fn build_builtin(
 #[derive(Clone, Copy)]
 pub(crate) enum ResourcePath<'a> {
     Under(&'a [&'a str]),
-    Content { id: &'a str },
+    Content {
+        id: &'a str,
+    },
+    /// A URL the upstream named: sent to only when it is in the deployment's own origin.
+    Vendor(&'a Url),
+}
+
+/// `vendor` itself when it is in the origin of `base` and carries no userinfo: the key is sent to
+/// no other host.
+fn own_origin(vendor: &Url, base: &Url) -> Result<Url, UpstreamError> {
+    let own = vendor.origin().is_tuple()
+        && vendor.origin() == base.origin()
+        && vendor.username().is_empty()
+        && vendor.password().is_none();
+    if !own {
+        tracing::warn!("compat_vendor_url_outside_the_deployment_origin");
+        return Err(refused(UpstreamErrorClass::Server));
+    }
+    Ok(vendor.clone())
 }
 
 const CONTENT_SEGMENT: &str = "content";
@@ -1904,6 +1928,7 @@ impl ResourcePath<'_> {
                     None => Ok((true, vec![(*id).to_owned(), CONTENT_SEGMENT.to_owned()])),
                 }
             }
+            ResourcePath::Vendor(_) => Err(refused(UpstreamErrorClass::Server)),
         }
     }
 }

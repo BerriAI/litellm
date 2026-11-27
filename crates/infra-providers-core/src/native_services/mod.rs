@@ -1,6 +1,7 @@
 //! The compiled-in implementations of declared services whose upstream wire is not OpenAI or
 //! Cohere shaped (design §7.4.2). A built-in spec names one in `[services.*] native`.
 
+mod black_forest_labs_images;
 mod dataforseo_search;
 mod deepseek_search;
 mod fireworks_rerank;
@@ -16,6 +17,8 @@ use json_search::{GetSearch, JsonSearch};
 
 use crate::services::ServiceRegistry;
 
+static BLACK_FOREST_LABS_IMAGES: black_forest_labs_images::BlackForestLabsImages =
+    black_forest_labs_images::BlackForestLabsImages;
 static DATAFORSEO_SEARCH: dataforseo_search::DataforseoSearch = dataforseo_search::DataforseoSearch;
 static DEEPSEEK_SEARCH: deepseek_search::DeepseekSearch = deepseek_search::DeepseekSearch;
 static FIREWORKS_RERANK: fireworks_rerank::FireworksRerank = fireworks_rerank::FireworksRerank;
@@ -235,6 +238,7 @@ static APISERPENT_SEARCH: GetSearch = GetSearch(JsonSearch {
 });
 
 pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
+    "black_forest_labs_images" => &BLACK_FOREST_LABS_IMAGES,
     "dataforseo_search" => &DATAFORSEO_SEARCH,
     "deepseek_search" => &DEEPSEEK_SEARCH,
     "fireworks_ai_rerank" => &FIREWORKS_RERANK,
