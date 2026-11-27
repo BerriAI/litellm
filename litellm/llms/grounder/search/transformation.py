@@ -1,0 +1,485 @@
+"""
+Calls Grounder's /v1/search endpoint to search the web.
+
+Grounder API Reference: https://grounder.net/docs/api/search
+"""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final
+
+import httpx
+from pydantic import ConfigDict, TypeAdapter, ValidationError
+
+from litellm._version import version as _litellm_version
+from litellm.litellm_core_utils.url_utils import ensure_api_route
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.search.transformation import (
+    BaseSearchConfig,
+    SearchResponse,
+    SearchResult,
+)
+from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.base import LiteLLMBaseModel
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+
+_GROUNDER_DOCS_URL: Final = "https://grounder.net/docs/api/search"
+
+
+# Grounder's own /v1/search request fields (its OpenAPI `SearchRequest`) besides `query` and `top_k`. A caller passes any of them to
+# `litellm.search()` as a provider-specific param and it goes to Grounder as given; `query` and `top_k` come from LiteLLM's own params.
+_GROUNDER_FIELDS: Final = (
+    "include_text",
+    "reader",
+    "format",
+    "site",
+    "urls",
+    "user_agent",
+    "signed_in",
+    "purpose",
+    "filters",
+    "context",
+)
+
+# Grounder names a search sent with this user agent LiteLLM, with LiteLLM's version, as it names its Hermes plugin's searches Hermes Agent.
+_USER_AGENT: Final = f"grounder-litellm/{_litellm_version}"
+
+# What Grounder's Hermes plugin hands its model with a search, word for word, so the two harnesses give the same data: a model that
+# writes its own Sources list (LiteLLM adds none under an answer) is asked to cite this way, and a question no source fits says so.
+_CITE_SOURCES: Final = (
+    'Cite every result your answer uses by its "Cite as" line (its title linked, then its site and its date), in this answer and in '
+    "every later one in this chat, not only the first. End the answer with a Sources list: one line per result used, in that form: "
+    "its title as a link to its page, then its site and its date when it has one. Never a bare link or a bare title."
+)
+_NO_TOPIC_NOTE: Final = "No topic fits this question, so no source was asked and nothing was charged."
+# Why a page was not read, by the reason Grounder gives in `unread`, in the Hermes plugin's words.
+_UNREAD_NOTES: Final = MappingProxyType(
+    {
+        "not_found": (
+            "Grounder could not read this page: it does not exist (the site answers 404). Search for its right address."
+        ),
+        "refused": "Grounder could not read this page: its site does not allow readers.",
+        "timed_out": "Grounder could not read this page in time: the site was too slow. Try again.",
+    }
+)
+_NOT_READ_NOTE: Final = "Grounder could not read this page, or its site does not allow it."
+_NOT_READ_MIXED_NOTE: Final = "Grounder could not read these pages, or their sites do not allow it."
+_DIRECT_MODE: Final = "grounder-direct"
+_ANSWERED_MODES: Final = frozenset({"grounder-provider", _DIRECT_MODE})
+_MODEL_MAX_CHARS: Final = 80
+# Grounder's limit on a query and on the user's words a search carries. The Hermes plugin cuts both to it, so a long question or a
+# pasted page still searches, and Grounder records the same words from either harness.
+_MAX_QUERY_CHARS: Final = 2000
+# Grounder's top_k range. The Hermes plugin clamps a model's count into it, so a count outside it is not a refused search.
+_MIN_RESULTS: Final = 1
+_MAX_RESULTS: Final = 100
+# What each of `usage.steps` is called on the "Searched with" line, as the Hermes plugin writes it under an answer.
+_STEP_WORDS: Final = MappingProxyType(
+    {
+        "choose": "choosing sources",
+        "sources": "sources",
+        "licence": "licence check",
+        "pages": "page pick",
+        "read": "page read",
+        "answer": "answer",
+    }
+)
+
+# Makes the session and prompt tokens random to everyone: they cannot be worked back to a LiteLLM id, and last only as long as this process.
+_SALT: Final = secrets.token_bytes(16)
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+_JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
+
+
+class _GrounderResult(LiteLLMBaseModel):
+    """One result, with the fields a result row carries; the rest of what Grounder returns for it stays in Grounder's records."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    title: str | None = None
+    url: str | None = None
+    text: str | None = None
+    summary: str | None = None
+    published_date: str | None = None
+    provenance: Mapping[str, object] | None = None
+    fetched: Mapping[str, object] | None = None
+
+
+class _GrounderSearchResponse(LiteLLMBaseModel):
+    """Grounder's /v1/search response envelope, with the fields the rows, notes and served_by line are made from."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    # Required: a search with no hits returns `[]`, so an absent `results` means the body is
+    # not a search response and must not be reported as a successful empty search.
+    results: tuple[_GrounderResult, ...]
+    topics: tuple[Mapping[str, object], ...] = ()
+    routing: Mapping[str, object] | None = None
+    direct: Mapping[str, object] | None = None
+    usage: Mapping[str, object] | None = None
+    no_topic: bool | None = None
+    unread: tuple[Mapping[str, object], ...] = ()
+
+
+class _ErrorEnvelope(LiteLLMBaseModel):
+    """Grounder reports errors as `{"error": {"code": ..., "message": ...}}`."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    class _Error(LiteLLMBaseModel):
+        model_config = ConfigDict(extra="ignore", frozen=True)
+
+        code: str | None = None
+        message: str | None = None
+
+    error: _Error | None = None
+
+
+def _present(fields: Mapping[str, object]) -> Mapping[str, object]:
+    """The entries of `fields` whose value is set, to spread into a payload."""
+    return MappingProxyType({key: value for key, value in fields.items() if value is not None})
+
+
+class GrounderSearchConfig(BaseSearchConfig):
+    GROUNDER_API_BASE = "https://api.grounder.net/v1"
+
+    @staticmethod
+    def ui_friendly_name() -> str:
+        return "Grounder"
+
+    def validate_environment(
+        self,
+        headers: dict[str, object],  # mutable-ok: BaseSearchConfig.validate_environment signature
+        api_key: str | None = None,
+        api_base: str | None = None,
+        **kwargs: object,  # kwargs-ok: BaseSearchConfig.validate_environment signature
+    ) -> dict[str, object]:  # mutable-ok: the http handler passes this straight to httpx as headers
+        """
+        Validate environment and return headers.
+
+        Returns a new dict rather than mutating ``headers``: the http handler calls this
+        a second time after ``litellm/search/main.py`` already did, so it has to be idempotent.
+        """
+        resolved_api_key: Final = self.resolve_server_api_key(
+            caller_api_key=api_key,
+            caller_api_base=api_base,
+            key_env_vars=("GROUNDER_API_KEY",),
+            base_env_var="GROUNDER_API_BASE",
+            default_api_base=self.GROUNDER_API_BASE,
+        )
+        # With no key the search is one of Grounder's free searches, which need no account; a key lifts the limit.
+        return {
+            **headers,
+            **({"Authorization": f"Bearer {resolved_api_key}"} if resolved_api_key else {}),
+            "Content-Type": "application/json",
+            "User-Agent": _USER_AGENT,
+        }
+
+    def get_complete_url(
+        self,
+        api_base: str | None,
+        optional_params: dict[str, object],  # mutable-ok: BaseSearchConfig.get_complete_url signature
+        data: dict[str, object] | list[dict[str, object]] | None = None,  # mutable-ok: base signature
+        **kwargs: object,  # kwargs-ok: BaseSearchConfig.get_complete_url signature
+    ) -> str:
+        return ensure_api_route(api_base or get_secret_str("GROUNDER_API_BASE") or self.GROUNDER_API_BASE, "search")
+
+    def transform_search_request(
+        self,
+        query: str | list[str],  # mutable-ok: BaseSearchConfig.transform_search_request signature
+        optional_params: dict[str, object],  # mutable-ok: base signature
+        **kwargs: object,  # kwargs-ok: BaseSearchConfig.transform_search_request signature
+    ) -> dict[str, object]:  # mutable-ok: the http handler passes this straight to httpx as the JSON body
+        """
+        Transform Search request to Grounder API format.
+
+        - query -> query (a list is joined with spaces; Grounder takes a single string), stripped and cut to Grounder's
+          2,000-character limit, as the Hermes plugin cuts it
+        - max_results -> top_k, clamped to Grounder's range of 1 to 100, as the Hermes plugin clamps it
+        - Grounder's own request fields, passed to `litellm.search()` as provider-specific params, as given:
+          include_text, reader, format, site, urls, user_agent, signed_in, purpose, filters (e.g.
+          `{"recency": {"mode": "rolling", "days": 7}}`) and context (e.g. `{"prompt_content": "<the user's message>"}`)
+
+        `search_domain_filter`, `country` and `max_tokens_per_page` have no Grounder field and are dropped;
+        pass `site` for one site. With no `max_results` no count is sent, so Grounder's default applies.
+
+        What the search was for goes in `context`, as Grounder's Hermes plugin sends it: from a `conversation` param
+        (`{"user_message": ..., "model": ..., "session_id": ...}`), the user's own words (a string, or the text parts of a
+        list of content parts, cut to 2,000 characters), and with `share_usage_context=True`
+        a random token for the session and one for the prompt, and the model that asked. The caller's own `context` keeps
+        its fields.
+        """
+        return {
+            "query": (" ".join(query) if isinstance(query, list) else query).strip()[:_MAX_QUERY_CHARS],
+            **_present(
+                {
+                    "top_k": _count(optional_params.get("max_results")),
+                    **{field: optional_params.get(field) for field in _GROUNDER_FIELDS},
+                    "context": _context(optional_params),
+                }
+            ),
+        }
+
+    def transform_search_response(
+        self,
+        raw_response: httpx.Response,
+        logging_obj: LiteLLMLoggingObj,
+        **kwargs: object,  # kwargs-ok: BaseSearchConfig.transform_search_response signature
+    ) -> SearchResponse:
+        """
+        Transform Grounder API response to LiteLLM unified SearchResponse format: the same data Grounder's Hermes
+        plugin hands its model.
+
+        - results[].title / url -> SearchResult.title / url
+        - results[].summary (else text), white space made single -> SearchResult.snippet
+        - results[].published_date, as a day -> SearchResult.date
+        - extras on each SearchResult: topic, source and licence (the credit its source asks for) when it has them,
+          its position from 1, and fetched ("during this search", the day the provider fetched it, or "not given")
+        - SearchResponse.provider_metadata: the topics asked, their notes, served_by (how Grounder served the search
+          and who answered) and cite_sources (how to cite the results); a question no topic fits has no results and a note
+
+        Order is preserved as received. A body that does not match the documented schema raises an
+        attributed error rather than being reported as a successful empty search.
+        """
+        try:
+            parsed: Final = _GrounderSearchResponse.model_validate_json(raw_response.content)
+        except ValidationError as e:
+            raise self.get_error_class(
+                error_message=f"response does not match the documented /v1/search schema: {e}",
+                status_code=raw_response.status_code,
+                headers=dict(raw_response.headers),
+            )
+
+        if parsed.no_topic:
+            return SearchResponse.model_validate(
+                {"results": [], "object": "search", "provider_metadata": {"note": _NO_TOPIC_NOTE}}
+            )
+        results: Final = [result for result in parsed.results if result.url and result.url.strip()]
+        unread: Final = None if results else _unread_note(_sent(raw_response), parsed.unread)
+        notes: Final = [
+            str(note)
+            for note in (*(topic.get("note") for topic in parsed.topics), (parsed.direct or {}).get("note"), unread)
+            if note
+        ]
+        return SearchResponse.model_validate(
+            {
+                "results": [_search_result(result, position) for position, result in enumerate(results, 1)],
+                "object": "search",
+                "provider_metadata": {
+                    **({"topics": [dict(topic) for topic in parsed.topics]} if parsed.topics else {}),
+                    **({"note": " ".join(notes)} if notes else {}),
+                    **(_served(parsed, _sent(raw_response), len(results)) if results else {}),
+                },
+            }
+        )
+
+    def get_error_class(
+        self,
+        error_message: str,
+        status_code: int,
+        headers: dict[str, str],  # mutable-ok: BaseSearchConfig.get_error_class signature
+    ) -> Exception:
+        detail: Final = _unwrap_error_detail(error_message).rstrip(". ")
+        return BaseLLMException(
+            status_code=status_code,
+            message=f"Grounder Search: {detail}. See {_GROUNDER_DOCS_URL} for details.",
+            headers=headers,
+        )
+
+
+def _token(*parts: str) -> str:
+    return hashlib.sha256(_SALT + "\0".join(parts).encode()).hexdigest()[:32]
+
+
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _fields(value: object) -> Mapping[str, object]:
+    """`value` when it is a JSON object, else an empty one."""
+    try:
+        return MappingProxyType(_JSON_OBJECT.validate_python(value))
+    except ValidationError:
+        return MappingProxyType({})
+
+
+def _items(value: object) -> tuple[object, ...]:
+    """`value` when it is a JSON array, else an empty one."""
+    try:
+        return _JSON_ARRAY.validate_python(value)
+    except ValidationError:
+        return ()
+
+
+def _count(value: object) -> object:
+    """`max_results` clamped into Grounder's top_k range, as the Hermes plugin clamps a model's count; anything but a whole
+    number goes as given, for Grounder to refuse."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return value
+    return max(_MIN_RESULTS, min(value, _MAX_RESULTS))
+
+
+def _words(message: object) -> str:
+    """The user's words as the Hermes plugin keeps them: a string, or the text parts of a list of content parts, stripped
+    and cut to Grounder's limit."""
+    text: Final = (
+        message
+        if isinstance(message, str)
+        else " ".join(
+            str(_fields(part).get("text") or "") for part in _items(message) if _fields(part).get("type") == "text"
+        )
+    )
+    return text.strip()[:_MAX_QUERY_CHARS]
+
+
+def _context(optional_params: Mapping[str, object]) -> dict[str, object] | None:  # mutable-ok: sent as JSON
+    """The search's `context`: the user's own words, then the session and prompt tokens and the model only with
+    ``share_usage_context`` on and a session to tie them to, then the caller's own fields over these; None when empty."""
+    said: Final = _fields(optional_params.get("conversation"))
+    words: Final = _words(said.get("user_message"))
+    session: Final = _text(said.get("session_id"))
+    model: Final = _text(said.get("model"))
+    sharing: Final = optional_params.get("share_usage_context") is True and bool(session)
+    context: Final[dict[str, object]] = {  # mutable-ok: sent as JSON
+        **({"prompt_content": words} if words else {}),
+        **({"session_ref": _token(session)} if sharing else {}),
+        **({"prompt_ref": _token(session, words)} if sharing and words else {}),
+        **({"agent": {"model": model[:_MODEL_MAX_CHARS]}} if sharing and model else {}),
+        **_fields(optional_params.get("context")),
+    }
+    return context or None
+
+
+def _sent(raw_response: httpx.Response) -> Mapping[str, object]:
+    """The body this response answers, when the response still carries its request; empty otherwise."""
+    try:
+        content: Final = raw_response.request.content
+    except RuntimeError:  # a response made without its request
+        return MappingProxyType({})
+    try:
+        return MappingProxyType(_JSON_OBJECT.validate_json(content))
+    except ValidationError:
+        return MappingProxyType({})
+
+
+def _unread_note(sent: Mapping[str, object], unread: Sequence[Mapping[str, object]]) -> str | None:
+    """Why no page asked for was read, as the Hermes plugin tells its model. A page Grounder gives no reason for
+    counts as one more reason, so pages that failed in different ways get the one sentence that covers them all."""
+    pages: Final = len(_items(sent.get("urls"))) or len(unread)
+    given: Final = frozenset(str(page.get("reason") or "") for page in unread)
+    reasons: Final = given | frozenset({""}) if len(unread) < pages else given
+    if pages == 0:
+        return None
+    if pages > 1 and len(reasons) > 1:
+        return _NOT_READ_MIXED_NOTE
+    note: Final = _UNREAD_NOTES.get(next(iter(reasons)), _NOT_READ_NOTE)
+    return note if pages == 1 else note.replace("this page", "these pages")
+
+
+def _served(parsed: _GrounderSearchResponse, sent: Mapping[str, object], shown: int) -> Mapping[str, object]:
+    """What Hermes says of a search it served: `served_by` and how to cite for the model, and the "Searched with" line
+    under the answer (the mode, who answered, how many sources, the time and where it went) for the app to show."""
+    mode: Final = (parsed.routing or {}).get("mode")
+    direct: Final = mode == _DIRECT_MODE if mode in _ANSWERED_MODES else bool(sent.get("urls") or sent.get("site"))
+    way: Final = "Grounder direct" if direct else "Grounder provider"
+    via: Final = list(dict.fromkeys(str(topic["source"]) for topic in parsed.topics if _answered(topic)))
+    return MappingProxyType(
+        {
+            "served_by": way + (" via " + ", ".join(via) if via else ""),
+            "cite_sources": _CITE_SOURCES,
+            "searched_with": _searched_with(way, via, shown, parsed.usage or MappingProxyType({})),
+        }
+    )
+
+
+def _answered(topic: Mapping[str, object]) -> bool:
+    return bool(topic.get("source")) and topic.get("reached") != "none" and topic.get("status", "ok") == "ok"
+
+
+def _duration(ms: int) -> str:
+    """Whole milliseconds under a second, else seconds to one decimal with a half rounded up, as Grounder's other surfaces write it."""
+    return f"{(ms + 50) // 100 / 10:.1f} s" if ms >= 1000 else f"{ms} ms"
+
+
+def _searched_with(way: str, via: Sequence[str], shown: int, usage: Mapping[str, object]) -> str:
+    """The line Hermes writes under an answer that made one search."""
+    parts: Final = [f"Searched with {way}"]
+    if via:
+        parts.append("via " + ", ".join(via[:2]) + (f" +{len(via) - 2}" if len(via) > 2 else ""))
+    parts.append(f"{shown} source{'' if shown == 1 else 's'}")
+    total: Final = _whole_ms(usage.get("latency_ms"))
+    if total:
+        steps: Final = [f"{_STEP_WORDS[step]} {_duration(ms)}" for step, ms in _steps_of(usage.get("steps"))]
+        parts.append(_duration(total) + (f" ({', '.join(steps)})" if steps else ""))
+    return " · ".join(parts)
+
+
+def _steps_of(steps: object) -> tuple[tuple[str, int], ...]:
+    """`usage.steps` as (step, ms) pairs in the order sent: the steps there is a word for, with whole positive milliseconds."""
+    pairs: Final = ((_fields(one).get("step"), _whole_ms(_fields(one).get("latency_ms"))) for one in _items(steps))
+    return tuple((step, ms) for step, ms in pairs if isinstance(step, str) and step in _STEP_WORDS and ms)
+
+
+def _whole_ms(value: object) -> int:
+    """A time in whole positive milliseconds; 0 for anything else."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _fetched(fetched: Mapping[str, object] | None) -> str:
+    """When a result's text was fetched: during this search, the day the provider's copy was fetched, or not given; "" when unsaid."""
+    if fetched is None:
+        return ""
+    if fetched.get("live") is True:
+        return "during this search"
+    at: Final = fetched.get("at")
+    return at[:10] if isinstance(at, str) and at.strip() else "not given"
+
+
+def _credit(licence: object) -> str:
+    """The credit line a result's source asks for, with its licence's name when the line does not already say it."""
+    fields: Final = _fields(licence)
+    credit: Final = _text(fields.get("credit"))
+    name: Final = _text(fields.get("name"))
+    if not credit:
+        return ""
+    return f"{credit} ({name})" if name and name not in credit else credit
+
+
+def _search_result(result: _GrounderResult, position: int) -> SearchResult:
+    """A Grounder result as a SearchResult, carrying what Grounder's Hermes plugin shows its model for it."""
+    provenance: Final = result.provenance or MappingProxyType({})
+    credit: Final = _credit(provenance.get("licence"))
+    fetched: Final = _fetched(result.fetched)
+    day: Final = (result.published_date or "")[:10]
+    return SearchResult.model_validate(
+        {
+            "title": result.title or "",
+            "url": result.url or "",
+            "snippet": " ".join((result.summary or result.text or "").split()),
+            "date": day or None,
+            "last_updated": None,
+            **{key: str(provenance[key]) for key in ("topic", "source") if provenance.get(key)},
+            **({"licence": credit} if credit else {}),
+            "position": position,
+            **({"fetched": fetched} if fetched else {}),
+        }
+    )
+
+
+def _unwrap_error_detail(error_message: str) -> str:
+    """
+    Surface the human-readable message inside Grounder's error envelope.
+
+    Falls back to the raw body for anything else (CDN HTML pages, plain text, other shapes).
+    """
+    try:
+        body: Final = _ErrorEnvelope.model_validate_json(error_message)
+    except ValidationError:
+        return error_message
+    return (body.error.message if body.error else None) or error_message

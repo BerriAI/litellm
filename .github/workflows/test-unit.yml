@@ -294,6 +294,7 @@ jobs:
               tests/unit/llms/gnani
               tests/unit/llms/gradient_ai
               tests/unit/llms/gradium
+              tests/unit/llms/grounder
               tests/unit/llms/groq
               tests/unit/llms/heroku
               tests/unit/llms/hosted_vllm

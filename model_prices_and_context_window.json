@@ -26509,6 +26509,14 @@
             "notes": "Nimble Search API pay-as-you-go list price: $5 per 1,000 searches, up to 100 results per search. Volume plans price differently."
         }
     },
+    "grounder/search": {
+        "input_cost_per_query": 0.00922,
+        "litellm_provider": "grounder",
+        "mode": "search",
+        "metadata": {
+            "notes": "Grounder pay-as-you-go price: $9.22 per 1,000 searches, one price per search. See https://grounder.net/pricing."
+        }
+    },
     "gnani/prisma-v2.5": {
         "litellm_provider": "gnani",
         "mode": "audio_transcription",

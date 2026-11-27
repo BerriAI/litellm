@@ -5013,6 +5013,7 @@ class SearchProviders(str, Enum):
     TINYFISH = "tinyfish"
     AGENTCORE = "agentcore"
     NIMBLE = "nimble"
+    GROUNDER = "grounder"
     BING_GROUNDING = "bing_grounding"
     WEBIQ = "webiq"
     DEEPSEEK = "deepseek"
