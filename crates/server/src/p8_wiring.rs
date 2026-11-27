@@ -16,9 +16,9 @@ use litellm_app::alerting::{
     AlertAdmin, AlertAdminParts, AlertPipelineWatchdog, AlertRouter, AlertSidecar, ChannelEnv,
     ChannelSender, DeprecationDetector, DetectorSettings, EgressChannelEnv,
     EmailInvitationDelivery, FallbackReport, HangingDetector, JobFailureWatch, OutageDetector,
-    ProjectedLimitDetector, ROUTER_NAME, RetryPolicy, SettlementFailureCounter, SidecarTargets,
-    SlowDetector, SpendCaptureCheck, SpendReports, SpendSettings, StateAlertSweeper,
-    TrackingDetector, UserSpendDetector,
+    ProjectedLimitDetector, ProviderBill, ROUTER_NAME, RetryPolicy, SettlementFailureCounter,
+    SidecarTargets, SlowDetector, SpendCaptureCheck, SpendReports, SpendSettings,
+    StateAlertSweeper, TrackingDetector, UserSpendDetector,
 };
 use litellm_app::config::SnapshotHandle;
 use litellm_app::guardrails::admin::{
@@ -49,8 +49,8 @@ use litellm_domain::ids::InstanceId;
 use litellm_domain::integrations::IntegrationKind;
 use litellm_domain::license::feature::FeatureId;
 use litellm_infra_alerting::{
-    PagerDutyChannel, ResendChannel, SendGridChannel, SlackChannel, SmtpChannel, SmtpSender,
-    SmtpSettings, TeamsChannel, WebhookChannel, smtp::SmtpConfig,
+    OpenAiCosts, PagerDutyChannel, ResendChannel, SendGridChannel, SlackChannel, SmtpChannel,
+    SmtpSender, SmtpSettings, TeamsChannel, WebhookChannel, smtp::SmtpConfig,
 };
 use litellm_infra_guardrails_local::content_filter::data::BuiltinCatalog;
 use litellm_infra_http::HttpClients;
@@ -75,9 +75,10 @@ use litellm_infra_redis::{
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_ports::alerting::{
-    AlertAdminExtraRepo, AlertAdminRepo, AlertChannel, AlertRepo, AlertWindows, ChannelKind,
-    ConsumerLag, CoreChannelRepo, EmailError, EmailEventSettings, EmailSender, FailedJobs, Mail,
-    OpsAlertWriter, ProblemCursors, RecipientRepo, SettlementObserver, SpendAlertSource,
+    AlertAdminExtraRepo, AlertAdminRepo, AlertChannel, AlertRepo, AlertWindows, BillingSource,
+    ChannelKind, ConsumerLag, CoreChannelRepo, EmailError, EmailEventSettings, EmailSender,
+    FailedJobs, Mail, OpsAlertWriter, ProblemCursors, RecipientRepo, SettlementObserver,
+    SpendAlertSource,
 };
 use litellm_ports::clock::{Clock, IdGen, RandomDraw};
 use litellm_ports::egress::{DriverRegistry, EgressProvider, EndpointPolicy, GuardrailRegistry};
@@ -90,6 +91,7 @@ use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::ops::Role;
 use litellm_ports::telemetry::ServiceMetrics;
 use litellm_util::redaction::{DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH, SecretRedactor};
+use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -108,6 +110,9 @@ const WATCHDOG_JOB: JobName = JobName("alert_pipeline_watchdog");
 const GUARDRAIL_PIN_TTL: Duration = Duration::from_secs(3600);
 const STREAM_HOLD_LIMIT: usize = 1 << 20;
 const SPEND_CAPTURE_THRESHOLD: Decimal = Decimal::from_parts(9, 0, 0, false, 1);
+
+/// The provider name the spend rollups carry for OpenAI, which the capture check reads back.
+const OPENAI_PROVIDER: &str = "openai";
 
 type PgSecretOpener = SecretOpener<PgCredentialRepo, Arc<KeyRing>, Arc<Resolver>, SnapshotHandle>;
 type PgDelivery = DeliveryWorker<PgEventLog, PgIntegrations, PgIntegrations, PgIntegrations>;
@@ -300,6 +305,7 @@ pub(crate) struct P8Parts<'a> {
     pub(crate) instance: InstanceId,
     pub(crate) identity_headers: Vec<String>,
     pub(crate) webhook_headers: Vec<String>,
+    pub(crate) openai_bill_key: Option<SecretValue>,
 }
 
 /// The P8 services of one instance.
@@ -328,6 +334,7 @@ pub(crate) struct P8 {
     windows: Arc<RedisAlertWindows>,
     detectors: DetectorSettings,
     spend: SpendSettings,
+    openai_bill: Option<Arc<dyn BillingSource>>,
     binder: Arc<SnapshotGuardrailBinder>,
     resolver: Arc<GuardrailResolver>,
     runner: Arc<GuardrailRunner>,
@@ -615,6 +622,19 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
             DetectorSettings::default()
         }
     };
+    let openai_bill = match (&cfg.alerting.spend_capture.openai, parts.openai_bill_key) {
+        (Some(section), Some(key)) => {
+            let endpoint = section.endpoint().map_err(fail(
+                STEP,
+                Exit::Config,
+                "spend_capture_endpoint_invalid",
+            ))?;
+            let source = OpenAiCosts::open(egress_provider.as_ref(), endpoint, key)
+                .map_err(fail(STEP, Exit::Config, "spend_capture_source_refused"))?;
+            Some(Arc::new(source) as Arc<dyn BillingSource>)
+        }
+        _ => None,
+    };
     tracing::info!(
         drivers = drivers.integrations.len(),
         export_drivers = drivers.exports.len(),
@@ -645,6 +665,7 @@ pub(crate) async fn build(parts: P8Parts<'_>, core: Core) -> Result<P8, StartupE
         windows,
         detectors,
         spend: SpendSettings::default(),
+        openai_bill,
         binder,
         resolver,
         runner,
@@ -794,7 +815,13 @@ impl P8 {
             )),
             Box::new(SpendCaptureCheck::new(
                 spend(),
-                Vec::new(),
+                self.openai_bill
+                    .iter()
+                    .map(|source| ProviderBill {
+                        provider: OPENAI_PROVIDER.to_owned(),
+                        source: Some(Arc::clone(source)),
+                    })
+                    .collect(),
                 ops(),
                 Arc::clone(&self.metrics),
                 clock(),

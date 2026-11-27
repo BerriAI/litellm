@@ -472,6 +472,15 @@ sidecar_queue = 1000
 # The cooldown recovery notice is not implemented; true is refused.
 notify_recovery = false
 
+# [alerting.spend_capture.openai]
+# The daily capture check compares the spend the gateway captured for OpenAI with the OpenAI
+# organization bill of the previous UTC day (USD only; a paged or non-USD answer is unreadable and
+# raises an alert). admin_key is an OpenAI admin key of its own, never an inference key (inline or
+# a secret:// reference). endpoint must be https (http only on a loopback host) with no userinfo,
+# query or fragment. A provider without this section is not checked.
+# admin_key = "secret://env/OPENAI_ADMIN_KEY"
+# endpoint = "https://api.openai.com/v1/organization/costs"
+
 [guardrails]
 # The bound on one vendor call of a guardrail that sets no timeout of its own.
 default_timeout = "10s"

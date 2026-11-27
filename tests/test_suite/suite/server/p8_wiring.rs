@@ -348,3 +348,37 @@ async fn all_destinations_down_does_not_change_request_latency_or_readiness() {
     assert_eq!(status, 200);
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn spend_capture_endpoint_that_could_leak_the_admin_key_exits_2() {
+    let fx = Fixture::new("server_p8_spend_capture");
+    let admin_key = "sk-admin-marker-must-not-appear";
+    for (index, endpoint) in [
+        "http://api.example.com/v1/organization/costs",
+        "https://user:pass@api.example.com/costs",
+        "https://api.example.com/costs?next=1",
+        "not a url",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut config = fx.config();
+        set(
+            &mut config,
+            "alerting.spend_capture.openai.admin_key",
+            admin_key.into(),
+        );
+        set(
+            &mut config,
+            "alerting.spend_capture.openai.endpoint",
+            endpoint.into(),
+        );
+        let (code, stderr) = check(&format!("server_p8_spend_capture_{index}"), &config);
+        assert_eq!(code, Some(2), "{endpoint}: {stderr}");
+        assert!(
+            stderr.contains("alerting.spend_capture.openai.endpoint"),
+            "{endpoint}: {stderr}"
+        );
+        assert!(!stderr.contains(admin_key), "{stderr}");
+    }
+}

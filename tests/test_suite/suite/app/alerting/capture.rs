@@ -9,7 +9,7 @@ use futures_util::future::BoxFuture;
 use jiff::civil::Date;
 use litellm_app::alerting::{ProviderBill, SpendCaptureCheck};
 use litellm_infra_alerting::OpenAiCosts;
-use litellm_infra_alerting::openai_costs::parse_total;
+use litellm_infra_alerting::openai_costs::{COSTS_URL, check_endpoint, parse_total};
 use litellm_infra_postgres::alerting::PgAlerts;
 use litellm_infra_postgres::integrations::PgOpsAlertWriter;
 use litellm_infra_postgres::spend_alerts::PgSpendAlerts;
@@ -17,9 +17,13 @@ use litellm_ports::alerting::{BillingSource, BillingSourceError};
 use litellm_ports::clock::Clock;
 use litellm_ports::egress::{Egress, EgressError, EgressResponse};
 use litellm_ports::telemetry::ServiceMetrics;
+use litellm_test_suite::fake_guardrail_vendor::{
+    Behavior, FakeGuardrailVendor, LoopbackEgressProvider,
+};
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
-use serde_json::Value;
+use serde_json::{Value, json};
+use url::Url;
 
 use crate::infra_alerting::basic::Db;
 use crate::support::bounded;
@@ -347,9 +351,14 @@ async fn billing_source_request_construction_uses_credential_reference_only() {
     let egress = Arc::new(Canned(
         Mutex::new(Vec::new()),
         200,
-        r#"{"data":[{"results":[{"amount":{"value":1.25}},{"amount":{"value":0.5}}]},{"results":[]}]}"#,
+        r#"{"data":[{"results":[{"amount":{"value":1.25,"currency":"usd"}},{"amount":{"value":0.5,"currency":"USD"}}]},{"results":[]}],"has_more":false}"#,
     ));
-    let source = OpenAiCosts::new(egress.clone(), SecretValue::new("sk-admin-secret"));
+    let source = OpenAiCosts::new(
+        egress.clone(),
+        costs_url(),
+        SecretValue::new("sk-admin-secret"),
+    )
+    .unwrap();
     let day: Date = "2026-11-20".parse().unwrap();
     let total = source.billed(day).await.unwrap();
     assert_eq!(total, dec("1.75"));
@@ -374,16 +383,153 @@ async fn billing_source_failures_are_classified() {
     let day: Date = "2026-11-20".parse().unwrap();
     let down = OpenAiCosts::new(
         Arc::new(Canned(Mutex::new(Vec::new()), 503, "")),
+        costs_url(),
         SecretValue::new("k"),
-    );
+    )
+    .unwrap();
     assert_eq!(down.billed(day).await, Err(BillingSourceError::Unavailable));
     let garbled = OpenAiCosts::new(
         Arc::new(Canned(Mutex::new(Vec::new()), 200, "not json")),
+        costs_url(),
         SecretValue::new("k"),
-    );
+    )
+    .unwrap();
     assert_eq!(
         garbled.billed(day).await,
         Err(BillingSourceError::Unreadable)
     );
-    assert_eq!(parse_total(br#"{"data":[]}"#), Ok(Decimal::ZERO));
+    assert_eq!(
+        parse_total(br#"{"data":[],"has_more":false}"#),
+        Ok(Decimal::ZERO)
+    );
+}
+
+fn costs_url() -> Url {
+    Url::parse(COSTS_URL).unwrap()
+}
+
+#[test]
+fn bill_that_is_paged_or_not_in_usd_is_unreadable() {
+    let usd = r#"{"amount":{"value":1,"currency":"usd"}}"#;
+    let eur = r#"{"amount":{"value":1,"currency":"eur"}}"#;
+    let page = |results: &str, more: bool| {
+        format!(r#"{{"data":[{{"results":[{results}]}}],"has_more":{more}}}"#)
+    };
+    assert_eq!(parse_total(page(usd, false).as_bytes()), Ok(dec("1")));
+    assert_eq!(
+        parse_total(page(usd, true).as_bytes()),
+        Err(BillingSourceError::Unreadable),
+        "a page with more behind it is a partial bill"
+    );
+    assert_eq!(
+        parse_total(page(&format!("{usd},{eur}"), false).as_bytes()),
+        Err(BillingSourceError::Unreadable),
+        "one foreign currency result poisons the total"
+    );
+    assert_eq!(
+        parse_total(br#"{"data":[{"results":[]}]}"#),
+        Err(BillingSourceError::Unreadable),
+        "an answer that does not say whether more follows is not trusted"
+    );
+}
+
+#[test]
+fn admin_key_is_only_sent_to_endpoints_that_cannot_leak_it() {
+    for refused in [
+        "http://api.example.com/v1/organization/costs",
+        "http://10.0.0.5/v1/organization/costs",
+        "ftp://api.example.com/costs",
+        "https://user:pass@api.example.com/costs",
+        "https://user@api.example.com/costs",
+        "https://:pass@api.example.com/costs",
+        "https://api.example.com/costs?redirect=https://evil.example",
+        "https://api.example.com/costs#frag",
+    ] {
+        let url = Url::parse(refused).unwrap();
+        assert!(check_endpoint(&url).is_err(), "{refused}");
+        let egress = Arc::new(Canned(Mutex::new(Vec::new()), 200, "{}"));
+        assert!(OpenAiCosts::new(egress, url, SecretValue::new("k")).is_err());
+    }
+    for accepted in [
+        COSTS_URL,
+        "https://openai-proxy.example.com/v1/organization/costs",
+        "http://127.0.0.1:9/costs",
+        "http://localhost:9/costs",
+    ] {
+        assert!(
+            check_endpoint(&Url::parse(accepted).unwrap()).is_ok(),
+            "{accepted}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn costs_are_read_from_a_configured_endpoint_through_the_platform_egress() {
+    bounded(async {
+        let vendor = FakeGuardrailVendor::start().await.unwrap();
+        let provider = LoopbackEgressProvider::new();
+        let source = OpenAiCosts::open(
+            &provider,
+            vendor.base().unwrap(),
+            SecretValue::new("sk-admin-loopback"),
+        )
+        .unwrap();
+        assert_eq!(
+            provider.provided(),
+            1,
+            "the bill goes out through egress_for"
+        );
+        let day: Date = "2026-11-20".parse().unwrap();
+
+        vendor
+            .then(Behavior::Json(json!({
+                "data": [{ "results": [
+                    { "amount": { "value": 2.5, "currency": "usd" } },
+                    { "amount": { "value": 0.25, "currency": "usd" } }
+                ] }],
+                "has_more": false
+            })))
+            .then(Behavior::Json(json!({
+                "data": [{ "results": [{ "amount": { "value": 1, "currency": "usd" } }] }],
+                "has_more": true
+            })))
+            .then(Behavior::Json(json!({
+                "data": [{ "results": [{ "amount": { "value": 1, "currency": "eur" } }] }],
+                "has_more": false
+            })))
+            .then(Behavior::Status(503))
+            .then(Behavior::Redirect(
+                "http://127.0.0.1:9/elsewhere".to_owned(),
+            ));
+
+        assert_eq!(source.billed(day).await, Ok(dec("2.75")));
+        assert_eq!(
+            source.billed(day).await,
+            Err(BillingSourceError::Unreadable)
+        );
+        assert_eq!(
+            source.billed(day).await,
+            Err(BillingSourceError::Unreadable)
+        );
+        assert_eq!(
+            source.billed(day).await,
+            Err(BillingSourceError::Unavailable)
+        );
+        assert_eq!(
+            source.billed(day).await,
+            Err(BillingSourceError::Unavailable)
+        );
+
+        let seen = vendor.requests();
+        assert_eq!(seen.len(), 5, "a redirect is not followed");
+        let first = &seen[0];
+        assert_eq!(first.path, "/api");
+        let query = first.query.clone().unwrap();
+        assert!(query.contains("start_time=1795132800"), "{query}");
+        assert!(query.contains("end_time=1795219200"), "{query}");
+        assert!(query.contains("bucket_width=1d"), "{query}");
+        assert_eq!(first.headers["authorization"], "Bearer sk-admin-loopback");
+        assert!(!query.contains("sk-admin-loopback"));
+    })
+    .await;
 }
