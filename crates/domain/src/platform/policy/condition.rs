@@ -59,6 +59,10 @@ pub enum ConditionInvalid {
 pub enum CelFailure {
     #[error("no CEL evaluator is available")]
     Unavailable,
+    #[error("the expression does not parse")]
+    Parse,
+    #[error("the expression failed while running")]
+    Execution,
     #[error("the expression ran over its time or memory limit")]
     OverLimit,
     #[error("the expression did not give true or false")]

@@ -4,6 +4,7 @@
 //! evaluation the interpreter cannot interrupt.
 
 mod functions;
+mod policy;
 mod pool;
 
 use std::collections::{BTreeMap, HashMap};
@@ -35,6 +36,7 @@ use litellm_ports::integration::ConfigError;
 use serde::{Deserialize, Serialize};
 
 use functions::{Library, RANGE_GUARD, register};
+pub use policy::{ParseRefused, Parsed, PolicyCelConfig, PolicyCelRunner};
 pub use pool::{EvalPool, PoolConfig, PoolError, PoolStats};
 
 const NAME: &str = "cel_rule";
