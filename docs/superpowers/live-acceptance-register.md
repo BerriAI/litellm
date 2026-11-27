@@ -1022,3 +1022,7 @@ black_forest_labs 来自仓库当前 Python 实现（black_forest_labs/image_gen
 ## 82. P5 跟进批 C-10（2026-11-27，Python 参考，未录制）
 
 fal_ai 来自仓库当前 Python 实现（fal_ai/image_generation），没有对厂商页或实机的核对。Python 调同步的 fal.run，这里改走 queue.fal.run：提交后读 `status_url` 到 COMPLETED，再读 `response_url` 取图。作业引擎的轮询应答多了"转到另一个地址"一步，两个地址都必须与 deployment 的 base_url 同源，三个地址（含 `cancel_url`）必须同源，否则在带凭证之前拒绝。只声明 flux/dev、flux/schnell、flux-pro/v1.1、flux-pro/v1.1-ultra，其余模型拒绝；Python 对未知尺寸回退到 landscape_4_3 或 16:9、把 b64_json 当 url 返回，这里拒绝；各模型族只收文档里写明的额外字段（seed、enable_safety_checker、num_inference_steps、guidance_scale、safety_tolerance、enhance_prompt、raw），这些字段表来自厂商模型页的记忆而非本次抓取。按张数计量，fal 对 flux 按百万像素计价，宽高不在网关侧限制，这里会低估，需要核价。超时放弃时 queue 作业不会被取消（`cancel_url` 只校验不调用），厂商可能继续计费。需要实机核对的点：COMPLETED 状态应答是否带 `response_url`、失败作业在状态应答里的 `error` 形状、`status_url` 的子路径与提交路径不同时的授权行为。imgedit、video 与 chat 不声明。
+
+## 83. P5 跟进批 C-11（2026-11-27，Python 参考，未录制）
+
+runwayml 来自仓库当前 Python 实现（runwayml/image_generation），没有读过厂商页，台账里原先的"没有可用官方文档"理由仍然成立，所以这一行只是照 Python 的形状实现，没有核对实机。提交到 `/v1/text_to_image`，用任务 id 轮询 `/v1/tasks/{id}`，两者都建在 deployment 自己的服务路径之下，不使用厂商给出的地址，任务 id 只收字母、数字、短横与下划线且不超过 128 个字符。作业引擎因此多了一种轮询目标（服务路径之下的片段）。只声明 gen4_image 与 gemini_2.5_flash，一次一张，Python 对未知尺寸回退 1920:1080 这里拒绝，尺寸表沿用 Python 的五项（1792:1024 与 1024:1792 是否被厂商接受未核对），只转发 seed。`X-Runway-Version` 固定为 Python 当前默认的 2024-11-06。按张数计量，厂商按 credits 计价，需要价格覆盖才能通过准入。需要实机核对的点：状态词表（PENDING、RUNNING、THROTTLED、SUCCEEDED、FAILED、CANCELLED），output 数组元素的形状，轮询头是否还需要版本号以外的头。video 与 tts 不声明，视频端点需要另走 VideoProvider 的作业流。

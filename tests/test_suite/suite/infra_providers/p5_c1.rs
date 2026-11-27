@@ -4487,3 +4487,207 @@ async fn fal_ai_refuses_what_its_wire_cannot_carry_before_sending() {
         assert!(rig.server.requests().is_empty(), "{model} {request}");
     }
 }
+
+struct RunwayRig {
+    server: RecordingServer,
+    target: Target,
+    adapter: CompatAdapter,
+    creds: ResolvedCredentials,
+}
+
+impl RunwayRig {
+    async fn new(model: &str) -> RunwayRig {
+        let server = RecordingServer::start().await.unwrap();
+        let adapter = adapter(spec_text("runwayml"));
+        let creds = adapter
+            .credentials_for(None, &SecretValue::new(SECRET))
+            .unwrap();
+        RunwayRig {
+            target: Target::new("runwayml", &server.base_url(), model),
+            server,
+            adapter,
+            creds,
+        }
+    }
+
+    fn submitted(&self, id: &str) {
+        self.server
+            .queue(Reply::json(200, &json!({"id": id, "status": "PENDING"})));
+    }
+
+    fn task(&self, answer: Value) {
+        self.server.queue(Reply::json(200, &answer));
+    }
+
+    async fn generate(&self, request: Value) -> Result<(images::Response, Usage), UpstreamError> {
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        let request: images::GenerateRequest = serde_json::from_value(request).unwrap();
+        match self
+            .adapter
+            .generate(call(request, &view, &self.creds, &span))
+            .await?
+        {
+            Outcome::Complete(response, usage) => Ok((response, usage)),
+            Outcome::Stream(_) => panic!("a response, not a stream"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn runwayml_submits_then_polls_the_task_below_its_own_path_with_the_version_header() {
+    let rig = RunwayRig::new("gen4_image").await;
+    rig.submitted("task-1");
+    rig.task(json!({"status": "RUNNING"}));
+    rig.task(
+        json!({"status": "SUCCEEDED", "output": ["https://dnznrvs05pmza.cloudfront.net/a.png"]}),
+    );
+    let (response, usage) = rig
+        .generate(json!({"model": "client", "prompt": "a cat", "size": "1024x1024", "seed": 4}))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.data[0].url.as_deref(),
+        Some("https://dnznrvs05pmza.cloudfront.net/a.png")
+    );
+    let produced: Decimal = usage
+        .service
+        .iter()
+        .filter(|(unit, _)| matches!(unit, ServiceUnit::ImageCount { .. }))
+        .map(|(_, quantity)| quantity.value())
+        .sum();
+    assert_eq!(produced, Decimal::ONE);
+    let sent = rig.server.requests();
+    let seen: Vec<(&str, &str)> = sent
+        .iter()
+        .map(|r| (r.method.as_str(), r.path.as_str()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("POST", "/v1/text_to_image"),
+            ("GET", "/v1/tasks/task-1"),
+            ("GET", "/v1/tasks/task-1"),
+        ]
+    );
+    assert_eq!(
+        sent[0].json(),
+        json!({"model": "gen4_image", "promptText": "a cat", "ratio": "1024:1024", "seed": 4})
+    );
+    for request in &sent {
+        assert_eq!(
+            request.header("authorization"),
+            Some(format!("Bearer {SECRET}").as_str())
+        );
+        assert!(request.header("x-runway-version").is_some());
+    }
+}
+
+#[tokio::test]
+async fn runwayml_defaults_the_ratio_and_takes_object_outputs() {
+    let rig = RunwayRig::new("gemini_2.5_flash").await;
+    rig.submitted("task-1");
+    rig.task(json!({"status": "SUCCEEDED", "output": [{"url": "https://cdn.test/a.png"}]}));
+    let (response, _) = rig
+        .generate(json!({"model": "m", "prompt": "a cat"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.data[0].url.as_deref(),
+        Some("https://cdn.test/a.png")
+    );
+    assert_eq!(
+        rig.server.requests()[0].json(),
+        json!({"model": "gemini_2.5_flash", "promptText": "a cat", "ratio": "1920:1080"})
+    );
+}
+
+#[tokio::test]
+async fn runwayml_never_polls_for_a_task_id_that_is_not_a_plain_token() {
+    let long = "a".repeat(129);
+    for id in ["", "../tasks", "a/b", "a?b", "a b", long.as_str()] {
+        let rig = RunwayRig::new("gen4_image").await;
+        rig.submitted(id);
+        let error = rig
+            .generate(json!({"model": "m", "prompt": "a cat"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{id}"
+        );
+        assert_eq!(rig.server.requests().len(), 1, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn runwayml_fails_closed_on_every_task_answer_but_a_good_success() {
+    for answer in [
+        json!({"status": "FAILED", "failure": "bad"}),
+        json!({"status": "CANCELLED"}),
+        json!({"status": "MYSTERY"}),
+        json!({"status": "SUCCEEDED"}),
+        json!({"status": "SUCCEEDED", "output": []}),
+        json!({"status": "SUCCEEDED", "output": ["http://plain.test/a.png"]}),
+        json!({"status": "SUCCEEDED", "output": [3]}),
+        json!({"status": "SUCCEEDED", "output": [{"b64_json": "AAAA"}]}),
+    ] {
+        let rig = RunwayRig::new("gen4_image").await;
+        rig.submitted("task-1");
+        rig.task(answer.clone());
+        let error = rig
+            .generate(json!({"model": "m", "prompt": "a cat"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{answer}"
+        );
+        assert_eq!(rig.server.requests().len(), 2, "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn runwayml_more_images_than_asked_fail_closed() {
+    let rig = RunwayRig::new("gen4_image").await;
+    rig.submitted("task-1");
+    rig.task(json!({"status": "SUCCEEDED", "output": ["https://cdn.test/a.png", "https://cdn.test/b.png"]}));
+    let error = rig
+        .generate(json!({"model": "m", "prompt": "a cat"}))
+        .await
+        .unwrap_err();
+    assert!(error.sent);
+}
+
+#[tokio::test]
+async fn runwayml_refuses_what_its_wire_cannot_carry_before_sending() {
+    let refused = [
+        ("gen4_image", json!({"n": 2})),
+        ("gen4_image", json!({"stream": true})),
+        ("gen4_image", json!({"response_format": "b64_json"})),
+        ("gen4_image", json!({"quality": "hd"})),
+        ("gen4_image", json!({"size": "512x512"})),
+        ("gen4_image", json!({"output_format": "png"})),
+        ("gen4_image", json!({"seed": "4"})),
+        ("gen4_image", json!({"referenceImages": []})),
+        ("gen4_image_turbo", json!({})),
+        ("gen3a_turbo", json!({})),
+    ];
+    for (model, extra) in refused {
+        let rig = RunwayRig::new(model).await;
+        let mut request = json!({"model": "m", "prompt": "a cat"});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let error = rig.generate(request.clone()).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{model} {request}"
+        );
+        assert!(rig.server.requests().is_empty(), "{model} {request}");
+    }
+}

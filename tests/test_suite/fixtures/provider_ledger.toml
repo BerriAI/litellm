@@ -1936,15 +1936,15 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 
 [[row]]
 id = "runwayml"
-family = "媒体与工具类"
-crate = "infra-providers-media"
-mode = "media"
+family = "OpenAI 兼容·纯配置"
+crate = "infra-providers-compat"
+mode = "spec"
 task = "Task 39（G2）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "no usable official documentation and async tasks"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "s3_vectors"
