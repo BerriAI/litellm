@@ -39,6 +39,8 @@ mod infra_documents;
 
 mod infra_prompt_sources;
 
+mod infra_a2a;
+
 mod infra_telemetry;
 
 mod infra_secrets;

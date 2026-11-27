@@ -113,3 +113,30 @@ pub fn rewrite_url(card: &Value, gateway_url: &str) -> Value {
     }
     Value::Object(out)
 }
+
+fn declared_endpoint(card: &Value) -> Option<&str> {
+    card.get("url").and_then(Value::as_str).or_else(|| {
+        card.get("supportedInterfaces")?
+            .as_array()?
+            .first()?
+            .get("url")?
+            .as_str()
+    })
+}
+
+fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// The address JSON-RPC calls go to: the endpoint the card declares when it is on the origin of
+/// the registered backend, else the registered backend address. A card is data fetched from the
+/// agent, so it can name a localhost development address or another host, and the gateway's
+/// credential for the agent only ever goes to the registered origin.
+pub fn rpc_endpoint(backend: &url::Url, card: &Value) -> url::Url {
+    declared_endpoint(card)
+        .and_then(|declared| url::Url::parse(declared).ok())
+        .filter(|declared| same_origin(declared, backend))
+        .unwrap_or_else(|| backend.clone())
+}

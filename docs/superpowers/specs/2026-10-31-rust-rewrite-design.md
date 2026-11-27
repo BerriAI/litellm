@@ -5552,6 +5552,12 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 
 **[用户裁定，实现回写]** agent 的向量只保存在实例内（键为 agent id、版本与 embedding 模型，缓存没有的在搜索时嵌入），不写入 `agents` 表，因此不是“写入时计算并持久化”；agent 文本的嵌入以其所有者的 system team（全局 agent 为 platform-system）计费，查询的嵌入计入调用者，两者都使用搜索方组织的 `skill_search_embedding_model`（全局 agent 没有自己的组织）。skills 的向量持久化在 `skills.embedding`，并与计算它的模型 `skills.embedding_model` 一起保存，模型变更后下一次搜索重新嵌入。agent 的 `static_headers` 与 kill switch 一起用所有者 system team 的数据密钥封存在 `agents.secrets`，所用团队记在 `agents.secrets_team`。
 
+
+**实现回写（E-P9T29，infra-a2a 客户端）**
+- 客户端 `ports::a2a::A2aClient`（fetch_card、send、stream、forward）由 `infra_a2a::HttpA2aClient` 实现，全部出站经 `infra_http::HttpClients`。每个请求绑定已登记 backend 的 origin（`PoolKey.credential` 置位，`ConnectionReuse::OneShot`，每次连接重新解析并过 `UrlPolicy`）；组织私有 agent（`PublicOnly`）走 `org_egress`，平台 agent（`PrivateAllowed`）走配置的出口与私网白名单。RPC 地址在 origin 之外一律 `Refused`，不发起连接。
+- card 探测顺序为标准路径、旧路径、Foundry 路径。策略拒绝与超限立即终止探测；其余失败报告第一个非 404 状态，全是 404 才报 404。card 声明的地址只在与已登记 origin 相同时才采用（`domain::platform::agent::card::rpc_endpoint`），否则用登记地址，这就是 localhost card 的重试规则，网关凭证不会发往 card 指定的其他地址。
+- 超时默认 6000 s（`DEFAULT_AGENT_TIMEOUT`，以数值为准），`forward` 使用调用方给定的超时。card、响应体与每个 SSE 事件有上限，超限的 SSE 事件以 `Err(TooLarge)` 结束流。
+- 与计划的偏差：不另写 `databricks_oauth.rs`，Databricks M2M 令牌由已有的 `infra_cloud_auth::client_credentials::DatabricksM2mAuth` 提供（缓存、提前 60 s 刷新、单飞），Task 30 把令牌放进 `AgentBackend.headers`；测试复用 `RecordingServer` 而不新建 `fake_a2a_agent.rs`。
 ---
 
 #### 8.23.8 RAG
