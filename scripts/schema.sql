@@ -408,6 +408,7 @@ CREATE TABLE provider_budgets (
 CREATE TABLE mcp_stdio_specs (
   id uuid PRIMARY KEY, name text NOT NULL CHECK (name ~ '^[a-z0-9_]+$'), version integer NOT NULL CHECK (version >= 1),
   spec jsonb NOT NULL, created_by_user_id uuid NOT NULL REFERENCES users (id), created_at timestamptz NOT NULL DEFAULT now(),
+  deprecated_at timestamptz,
   UNIQUE (name, version)
 );
 CREATE TABLE mcp_openapi_specs (

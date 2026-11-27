@@ -18,8 +18,8 @@ use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderName};
 use jiff::Timestamp;
 use litellm_domain::ids::{
-    AgentId, ApiKeyId, EndUserId, IdentityProviderId, InstanceId, McpServerId, McpToolId, OrgId,
-    TeamId, UserId,
+    AgentId, ApiKeyId, EndUserId, IdentityProviderId, InstanceId, McpServerId, McpStdioSpecId,
+    McpToolId, OrgId, TeamId, UserId,
 };
 use litellm_domain::mcp::ServerEvent;
 use litellm_domain::mcp::event_id::EventId;
@@ -30,12 +30,14 @@ use litellm_domain::mcp::session::{
     McpSessionRecord, OwnedSession, OwnerFp, SessionCaps, SessionId, UpstreamRef,
 };
 use litellm_domain::mcp::variable::Resolved;
+use litellm_domain::sandbox::wire::WireSpec;
 use litellm_domain::usage::event::UsageEvent;
 use litellm_util::secret::SecretValue;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::identity::IdpTokens;
+use crate::tenancy::AuditEntry;
 
 /// Why a session-store or event-bus operation failed. Never carries payloads or session ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -1097,6 +1099,59 @@ pub trait UpstreamTokens: Send + Sync {
         subject: &SubjectToken,
         client: &OAuthClientSecret,
     ) -> impl Future<Output = Result<SecretValue, UpstreamTokenError>> + Send;
+}
+
+/// One immutable version of a stdio spec. A version is never changed, only deprecated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredStdioSpec {
+    pub id: McpStdioSpecId,
+    pub version: u32,
+    pub spec: WireSpec,
+    pub created_by: UserId,
+    pub created_at: Timestamp,
+    pub deprecated_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewStdioSpec {
+    pub id: McpStdioSpecId,
+    pub spec: WireSpec,
+    pub created_by: UserId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StdioSpecRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("another version of this spec was created at the same time")]
+    Conflict,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+pub trait StdioSpecRepo: Send + Sync {
+    /// Stores `new` as the next version of its name (the version in `new.spec` is replaced) and
+    /// audits it in the same transaction.
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        new: &NewStdioSpec,
+    ) -> impl Future<Output = Result<StoredStdioSpec, StdioSpecRepoError>> + Send;
+
+    fn get(
+        &self,
+        id: McpStdioSpecId,
+    ) -> impl Future<Output = Result<Option<StoredStdioSpec>, StdioSpecRepoError>> + Send;
+
+    /// Every version, by name and version.
+    fn list(&self) -> impl Future<Output = Result<Vec<StoredStdioSpec>, StdioSpecRepoError>> + Send;
+
+    /// Marks a version deprecated and audits it. Deprecating twice keeps the first time.
+    fn deprecate(
+        &self,
+        audit: &AuditEntry,
+        id: McpStdioSpecId,
+    ) -> impl Future<Output = Result<StoredStdioSpec, StdioSpecRepoError>> + Send;
 }
 
 const _: Option<&dyn UpstreamClient> = None;

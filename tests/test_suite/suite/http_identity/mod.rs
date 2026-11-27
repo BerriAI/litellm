@@ -6,6 +6,7 @@ mod admin_agents;
 mod admin_diagnostics;
 mod admin_identity;
 mod admin_invitations;
+mod admin_mcp_stdio;
 pub(crate) mod admin_license;
 mod admin_policies;
 mod admin_prompts;
