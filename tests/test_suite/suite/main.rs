@@ -61,5 +61,7 @@ mod sdk;
 
 mod sdk_p4;
 
+mod sandbox_runner;
+
 #[path = "../support/mod.rs"]
 mod support;

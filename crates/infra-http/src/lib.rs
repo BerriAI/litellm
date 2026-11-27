@@ -16,6 +16,7 @@ pub mod passthrough_socket;
 mod policy;
 pub mod record;
 mod resolver;
+pub mod runner;
 mod stream;
 mod txt;
 mod upload;

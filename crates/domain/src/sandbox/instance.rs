@@ -21,6 +21,18 @@ impl InstanceState {
             Self::Gone => "gone",
         }
     }
+
+    pub fn parse(name: &str) -> Option<InstanceState> {
+        [
+            Self::Starting,
+            Self::Running,
+            Self::Failed,
+            Self::Recycling,
+            Self::Gone,
+        ]
+        .into_iter()
+        .find(|s| s.name() == name)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
