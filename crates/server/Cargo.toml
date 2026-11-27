@@ -39,6 +39,7 @@ litellm-infra-cache-memory.workspace = true
 litellm-infra-tokenizer.workspace = true
 litellm-infra-license.workspace = true
 litellm-infra-identity.workspace = true
+litellm-infra-prompt-sources.workspace = true
 futures-util.workspace = true
 clap.workspace = true
 humantime.workspace = true
