@@ -1018,3 +1018,7 @@ aws_polly 来自仓库当前 Python 实现（aws_polly/text_to_speech/transforma
 ## 81. P5 跟进批 C-9（2026-11-27，Python 参考，未录制）
 
 black_forest_labs 来自仓库当前 Python 实现（black_forest_labs/image_generation），没有对厂商页或实机的核对，是第一个走作业轮询引擎的行：创建作业后读 `polling_url`，用同一把 key 轮询到 Ready，最多 200 次且受本次尝试的窗口约束。需要实机核对的点：轮询地址必须与 deployment 的 base_url 同源，Python 只要求 bfl.ai 域名内，所以 `api.bfl.ai` 返回其他区域主机的轮询地址时会被拒绝，需要把 deployment 的 base_url 设成返回轮询地址的那个区域主机（传输层本来就只连 deployment 自己的源）；状态词只认 Pending、Ready、Content Moderated、Request Moderated、Error、Failed、Task not found，其他一律失败关闭；按张数计量，宽高不在网关侧限制，厂商若按百万像素计价则此处低估，需要核价；结果图片地址只原样返回不抓取，且必须是 https；`image_url`、`image_prompt_strength` 与图片编辑不声明。
+
+## 82. P5 跟进批 C-10（2026-11-27，Python 参考，未录制）
+
+fal_ai 来自仓库当前 Python 实现（fal_ai/image_generation），没有对厂商页或实机的核对。Python 调同步的 fal.run，这里改走 queue.fal.run：提交后读 `status_url` 到 COMPLETED，再读 `response_url` 取图。作业引擎的轮询应答多了"转到另一个地址"一步，两个地址都必须与 deployment 的 base_url 同源，三个地址（含 `cancel_url`）必须同源，否则在带凭证之前拒绝。只声明 flux/dev、flux/schnell、flux-pro/v1.1、flux-pro/v1.1-ultra，其余模型拒绝；Python 对未知尺寸回退到 landscape_4_3 或 16:9、把 b64_json 当 url 返回，这里拒绝；各模型族只收文档里写明的额外字段（seed、enable_safety_checker、num_inference_steps、guidance_scale、safety_tolerance、enhance_prompt、raw），这些字段表来自厂商模型页的记忆而非本次抓取。按张数计量，fal 对 flux 按百万像素计价，宽高不在网关侧限制，这里会低估，需要核价。超时放弃时 queue 作业不会被取消（`cancel_url` 只校验不调用），厂商可能继续计费。需要实机核对的点：COMPLETED 状态应答是否带 `response_url`、失败作业在状态应答里的 `error` 形状、`status_url` 的子路径与提交路径不同时的授权行为。imgedit、video 与 chat 不声明。

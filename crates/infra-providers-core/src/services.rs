@@ -95,8 +95,8 @@ pub trait ServiceImpl: Send + Sync {
 
     /// Whether the submit answer starts a job the call polls to its end. `polling_url` reads the
     /// URL of the job from the submit answer and `poll_result` reads one poll answer: the
-    /// canonical response when the job is done, `None` while it runs, an error when it failed or
-    /// the answer is not one it knows. The URL must lie in the deployment's origin or the call is
+    /// `PollStep` the answer says, an error when the job failed or the answer is not one it knows.
+    /// A URL, the first or a later one, must lie in the deployment's origin or the call is
     /// refused, so the key never leaves it. `submit_path` names the segments the job is created
     /// below, from the deployment's model.
     fn polls(&self) -> bool {
@@ -111,9 +111,18 @@ pub trait ServiceImpl: Send + Sync {
         Err(refusal(UpstreamErrorClass::Server))
     }
 
-    fn poll_result(&self, _polled: Bytes) -> Result<Option<Bytes>, UpstreamError> {
+    fn poll_result(&self, _polled: Bytes) -> Result<PollStep, UpstreamError> {
         Err(refusal(UpstreamErrorClass::Server))
     }
+}
+
+/// What one poll answer says: the job still runs, its result lives at another URL the next poll
+/// reads (held to the deployment's origin like the first), or it is done with the canonical
+/// response.
+pub enum PollStep {
+    Running,
+    Next(String),
+    Done(Bytes),
 }
 
 /// One page of a paginated batch result listing: its rows in the OpenAI batch row shape and the
@@ -562,7 +571,7 @@ impl CompatAdapter {
         native: &dyn ServiceImpl,
         submitted: Bytes,
     ) -> Result<Bytes, UpstreamError> {
-        let url = Url::parse(&native.polling_url(submitted)?).map_err(|_| malformed())?;
+        let mut url = Url::parse(&native.polling_url(submitted)?).map_err(|_| malformed())?;
         let deadline = attempt_deadline(Instant::now(), env.timeouts.total_non_stream, env.budget);
         let polling = async {
             for _ in 0..MAX_POLLS {
@@ -587,10 +596,17 @@ impl CompatAdapter {
                     .exchange(out, service.protocol(), &env.timeouts, env.budget)
                     .await
                     .map_err(sent)?;
-                if let Some(done) = native.poll_result(wire)? {
-                    return Ok(done);
+                match native.poll_result(wire)? {
+                    PollStep::Done(done) => return Ok(done),
+                    PollStep::Next(next) => {
+                        let next = Url::parse(&next).map_err(|_| malformed())?;
+                        if next == url {
+                            return Err(malformed());
+                        }
+                        url = next;
+                    }
+                    PollStep::Running => tokio::time::sleep(POLL_INTERVAL).await,
                 }
-                tokio::time::sleep(POLL_INTERVAL).await;
             }
             Err(sent_failure(UpstreamErrorClass::Timeout))
         };

@@ -4,6 +4,7 @@
 mod black_forest_labs_images;
 mod dataforseo_search;
 mod deepseek_search;
+mod fal_ai_images;
 mod fireworks_rerank;
 mod json_search;
 mod list_rerank;
@@ -21,6 +22,7 @@ static BLACK_FOREST_LABS_IMAGES: black_forest_labs_images::BlackForestLabsImages
     black_forest_labs_images::BlackForestLabsImages;
 static DATAFORSEO_SEARCH: dataforseo_search::DataforseoSearch = dataforseo_search::DataforseoSearch;
 static DEEPSEEK_SEARCH: deepseek_search::DeepseekSearch = deepseek_search::DeepseekSearch;
+static FAL_AI_IMAGES: fal_ai_images::FalAiImages = fal_ai_images::FalAiImages;
 static FIREWORKS_RERANK: fireworks_rerank::FireworksRerank = fireworks_rerank::FireworksRerank;
 static MISTRAL_BATCHES: mistral_batches::MistralBatches = mistral_batches::MistralBatches;
 static MISTRAL_MODERATIONS: mistral_moderations::MistralModerations =
@@ -241,6 +243,7 @@ pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "black_forest_labs_images" => &BLACK_FOREST_LABS_IMAGES,
     "dataforseo_search" => &DATAFORSEO_SEARCH,
     "deepseek_search" => &DEEPSEEK_SEARCH,
+    "fal_ai_images" => &FAL_AI_IMAGES,
     "fireworks_ai_rerank" => &FIREWORKS_RERANK,
     "mistral_batches" => &MISTRAL_BATCHES,
     "mistral_moderations" => &MISTRAL_MODERATIONS,
