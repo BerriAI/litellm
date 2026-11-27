@@ -490,6 +490,9 @@ fn usage_event() -> UsageEvent {
         timeline: None,
         error: None,
         adjusts_event_id: None,
+        agent_actor_id: None,
+        agent_target_id: None,
+        agent_billing_id: None,
     }
 }
 

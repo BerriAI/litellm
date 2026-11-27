@@ -722,6 +722,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`session_budget_denial_is_402_session_budget_exceeded`（D-S1，改坏版本：沿用 `budget_exceeded` 必须失败）、`session_iterations_over_max_are_429_and_failed_requests_also_count`、`iteration_counters_are_isolated_per_org_for_the_same_session_id`（D-I1 跨租户）、`session_budget_account_closes_after_the_idle_ttl`、`usage_event_carries_actor_target_and_billing_agent_ids`、`non_agent_requests_without_session_add_no_session_scope`、`attribution_columns_are_null_for_non_agent_events`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::agents::session::`，P2 `app::admission::` 与 P3 `api_http::admission_http::` 回归集。
 - [ ] **Step 5: 提交** `feat(a2a): agent session budget and iteration limits with attribution columns`。
+- 实现回写（E-P9T30b）：见设计 8.23.7。顺延：会话预算账户的空闲 `session_ttl` 关闭、actor 归因（待 `Principal` 带 agent key，P9 Task 31）；`iteration_counters_are_isolated_per_org_for_the_same_session_id` 由 `infra_redis::limiter_diff::d_i1` 覆盖。
 
 
 ### Task 31: 托管 agent 身份（Entra）、`verified_subjects` 与 agent key（§8.23.7 托管身份），依赖 P6 Task 20、23 落地

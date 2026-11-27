@@ -811,7 +811,10 @@ fn a_served_card_names_the_gateway_and_no_backend_address_in_either_version() {
     let gateway = "https://gw.example.com/a2a/planner";
     for version in [CardVersion::V0_3, CardVersion::V1_0] {
         let card = served(&backend_card(), gateway, version);
-        assert!(!card.to_string().contains("backend.internal"), "{version:?}: {card}");
+        assert!(
+            !card.to_string().contains("backend.internal"),
+            "{version:?}: {card}"
+        );
         assert_eq!(card["skills"][0]["id"], "plan", "other fields stay");
     }
     let v03 = served(&backend_card(), gateway, CardVersion::V0_3);
@@ -827,14 +830,19 @@ fn a_served_card_names_the_gateway_and_no_backend_address_in_either_version() {
 
 #[test]
 fn rpc_requests_are_read_with_their_method_aliases_and_refused_with_the_rpc_codes() {
-    let ok = parse_request(&json!({"jsonrpc": "2.0", "id": "a", "method": "SendMessage",
-        "params": {"message": {"role": "user"}}}))
+    let ok = parse_request(
+        &json!({"jsonrpc": "2.0", "id": "a", "method": "SendMessage",
+        "params": {"message": {"role": "user"}}}),
+    )
     .unwrap();
     assert_eq!((ok.method, ok.id), (Method::MessageSend, json!("a")));
 
     let refusal = |body: serde_json::Value| parse_request(&body).unwrap_err();
     let wrong_version = refusal(json!({"jsonrpc": "1.0", "id": 3, "method": "message/send"}));
-    assert_eq!((wrong_version.code, wrong_version.id), (ErrorCode::InvalidRequest, json!(3)));
+    assert_eq!(
+        (wrong_version.code, wrong_version.id),
+        (ErrorCode::InvalidRequest, json!(3))
+    );
     assert_eq!(refusal(json!([1])).code, ErrorCode::InvalidRequest);
     let unknown = refusal(json!({"jsonrpc": "2.0", "id": 1, "method": "no/such\nname"}));
     assert_eq!(unknown.code, ErrorCode::MethodNotFound);
@@ -863,7 +871,7 @@ fn push_configuration_urls_must_be_https_and_public_wherever_they_sit() {
     for params in [
         json!({"pushNotificationConfig": {"url": "http://hooks.example.com/x"}}),
         json!({"url": "http://hooks.example.com/x"}),
-        json!({"config": {"pushNotificationConfig": {"url": "https://127.0.0.1/x"}}}),
+        json!({"taskPushNotificationConfig": {"url": "https://127.0.0.1/x"}}),
         json!({"pushNotificationConfig": {"url": "https://localhost/x"}}),
         json!({"pushNotificationConfig": {"url": 7}}),
         json!({"pushNotificationConfig": "https://hooks.example.com/x"}),
@@ -874,7 +882,10 @@ fn push_configuration_urls_must_be_https_and_public_wherever_they_sit() {
     }
     let other = parse_request(&json!({"jsonrpc": "2.0", "id": 1, "method": "tasks/get",
         "params": {"url": "http://not-checked.example.com"}}));
-    assert!(other.is_ok(), "only a push configuration carries callback urls");
+    assert!(
+        other.is_ok(),
+        "only a push configuration carries callback urls"
+    );
 }
 
 #[test]
@@ -893,13 +904,20 @@ fn the_upper_bound_of_a_call_is_its_flat_price_or_its_token_prices_at_the_output
         ..AgentPrice::default()
     };
     assert_eq!(upper_bound(&tokens, 100, Some(10)), Ok(Some(money("0.12"))));
-    assert_eq!(upper_bound(&tokens, 100, None), Ok(None), "no cap, no bound");
+    assert_eq!(
+        upper_bound(&tokens, 100, None),
+        Ok(None),
+        "no cap, no bound"
+    );
     let input_only = AgentPrice {
         input_cost_per_token: Some(unit("0.001")),
         ..AgentPrice::default()
     };
     assert_eq!(upper_bound(&input_only, 100, None), Ok(Some(money("0.1"))));
-    assert_eq!(upper_bound(&AgentPrice::default(), 100, None), Ok(Some(Money::ZERO)));
+    assert_eq!(
+        upper_bound(&AgentPrice::default(), 100, None),
+        Ok(Some(Money::ZERO))
+    );
 }
 
 #[test]
@@ -907,5 +925,68 @@ fn token_estimates_count_characters_four_to_a_token() {
     assert_eq!(estimate_tokens(""), 0);
     assert_eq!(estimate_tokens("abcd"), 1);
     assert_eq!(estimate_tokens("abcde"), 2);
-    assert_eq!(estimate_tokens("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"), 3, "characters, not bytes");
+    assert_eq!(
+        estimate_tokens("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"),
+        3,
+        "characters, not bytes"
+    );
+}
+
+#[test]
+fn a_push_configuration_inside_a_message_request_is_checked_and_message_urls_are_not() {
+    let send = |method: &str, params: serde_json::Value| {
+        parse_request(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+    };
+    let message = |extra: serde_json::Value| {
+        let mut params = json!({"message": {"role": "user", "parts": [
+            {"kind": "file", "file": {"uri": "http://files.example.com/a.png", "url": "http://x.example.com/"}},
+            {"kind": "data", "data": {"url": "http://data.example.com/"}}]}});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        params
+    };
+    for method in ["message/send", "message/stream"] {
+        assert!(
+            send(method, message(json!({}))).is_ok(),
+            "urls in message parts are data"
+        );
+        let ok = json!({"configuration": {"pushNotificationConfig": {"url": "https://hooks.example.com/x"}}});
+        assert!(send(method, message(ok)).is_ok());
+        for bad in [
+            json!({"configuration": {"pushNotificationConfig": {"url": "http://hooks.example.com/x"}}}),
+            json!({"configuration": {"pushNotificationConfig": {"url": "https://169.254.169.254/x"}}}),
+            json!({"configuration": {"taskPushNotificationConfig": {"url": "https://localhost/x"}}}),
+            json!({"configuration": {"pushNotificationConfig": {"url": 5}}}),
+            json!({"configuration": {"pushNotificationConfig": "https://hooks.example.com/x"}}),
+            json!({"pushNotificationConfig": {"url": "http://hooks.example.com/x"}}),
+        ] {
+            let failure = send(method, message(bad.clone())).unwrap_err();
+            assert_eq!(failure.code, ErrorCode::InvalidParams, "{method} {bad}");
+        }
+    }
+}
+
+#[test]
+fn the_billing_agent_is_the_actor_when_there_is_one_else_the_target() {
+    use litellm_domain::usage::event::AgentAttribution;
+    let (a, b) = (agent_id(1), agent_id(2));
+    assert_eq!(
+        AgentAttribution {
+            actor: Some(a),
+            target: Some(b)
+        }
+        .billing(),
+        Some(a)
+    );
+    assert_eq!(
+        AgentAttribution {
+            actor: None,
+            target: Some(b)
+        }
+        .billing(),
+        Some(b)
+    );
+    assert_eq!(AgentAttribution::default().billing(), None);
 }

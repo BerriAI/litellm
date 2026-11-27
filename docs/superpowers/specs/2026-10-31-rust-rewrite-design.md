@@ -5567,6 +5567,16 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - 流式提交点：首个事件读到之前的任何失败都是 JSON 错误响应（502、504），提交后的错误以一个 JSON-RPC -32603 错误事件结束流；流在结算完成后才结束。可选 keepalive 为 `: ping` 注释行。
 - 出站头：沿用 `headers::outbound`，客户端 `authorization`、`cookie`、`x-litellm-*` 不会出站，agent 自己的凭证头最后写入并覆盖同名头。
 - 顺延与拒绝（fail closed）：`backend_kind` 非 `a2a`（completion 桥接）返回 501，`model=a2a/<agent>` 入口，二者依赖 P5 Task 40；agent 配置了 `guardrails` 时返回 503，因为 §8.20 流式 hook 尚未接入 agent 路径；Databricks OAuth 后端认证（`databricks_oauth` 凭证类型）未接入，凭证只支持头注入。`agent/getAuthenticatedExtendedCard` 与 tasks 方法按 agent 登记地址转发。
+
+**实现回写（E-P9T30b，session 限额与 agent 归因）**
+- session 取自请求头 `x-litellm-session-id`，否则 `params.metadata.session_id`（最长 128 字符、无控制字符，否则视为没有）。agent 的 `limit_policy.max_budget_per_session` 与 `max_iterations`（无法解析的值使调用被拒，500，不放行）决定会话限额；没有 session id 或 agent 未设会话限额的调用不增加 session 作用域。准入新增 `AdmissionService::admit_session` 与 `SessionLimits`：先对 `{org}:{session}` 计一次迭代（`RateLimiter::incr_iterations`，失败的请求也计，第 max+1 次 429，限流器不可用时 503 拒绝），再把 `agent_session` 硬预算（周期 `Total`，账户键 `{org}:{session}`）并入预占作用域，预算无法计界时按硬预算拒绝。会话预算拒绝仍是 402，错误码由 `AdmissionFailure::code()` 按作用域种类给出 `session_budget_exceeded`。
+- 归因：`UsageEvent` 增加 `agent_actor_id`、`agent_target_id`、`agent_billing_id`（`serde(default)`），`EventMeta.agent` 经 `settle.rs` 写入 `spend_events` 同名列（DDL 列早已存在，未改 `schema.sql`），`billing` 为 actor，没有时为 target。当前 `Principal` 不带 agent key 的 agent id，所以 actor 为空，`target` 与 `billing` 为被调用的 agent；agent key 随 P9 Task 31。
+- 顺延：会话预算账户在空闲 `session_ttl` 后关闭（账户为 `Total` 周期，没有清理任务，需要 budget 账户回收机制），迭代计数键的 TTL 沿用限流器的实现。
+
+**实现回写（E-P9T30，安全复审后的修正）**
+- push 回调检查改为只读固定位置：`params` 与 `params.configuration` 下的 `pushNotificationConfig` 与 `taskPushNotificationConfig`，配置集合时再检查 `params` 自身的 `url`；`message/send` 与 `message/stream` 同样检查，消息 part 里的 `url` 是数据，不检查。配置不是对象或 `url` 不是字符串一律拒绝，不再按深度静默跳过。
+- `message/stream` 在打开流时客户端离开，按 `PartialEvidence` 结算并计入输入 token（请求可能已到达 agent），只有策略拒绝等确定未发出的情况才是 `NotInvoked`。
+- `tasks/resubscribe` 只是接着已计费的任务读事件，不再按 token 计费，但流打开期间持有并发许可（`AGENT_STREAM_SHAPE`，不预占预算），其余转发方法只计 rpm。已知限制：原连接断开后才送达的输出不计量，对 token 计价的 agent 不计费，原因是计费以发起任务的那次调用为准；转发方法不预占预算，所以已耗尽预算不会拦住它们（它们本身不产生费用）。
 ---
 
 #### 8.23.8 RAG

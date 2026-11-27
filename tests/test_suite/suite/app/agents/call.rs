@@ -13,10 +13,10 @@ use axum::Router;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
+use litellm_app::admission::AdmissionFailure;
 use litellm_app::agents::{
     AgentBody, AgentCallConfig, AgentCallParts, AgentCaller, AgentRequest, AgentResponse,
 };
-use litellm_app::admission::AdmissionFailure;
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_domain::billing::{BillingEvent, SettlementBasis};
@@ -34,9 +34,7 @@ use litellm_ports::billing::SettleItem;
 use litellm_ports::config::Grantee;
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::passthrough::{CredentialRefusal, PassthroughCredentials};
-use litellm_ports::platform::{
-    AgentGrant, AgentRepo, AgentRepoError, AgentScope, Created,
-};
+use litellm_ports::platform::{AgentGrant, AgentRepo, AgentRepoError, AgentScope, Created};
 use litellm_ports::provider::ResolvedCredentials;
 use litellm_ports::tenancy::AuditEntry;
 use litellm_test_suite::recording_server::{RecordingServer, Reply};
@@ -46,7 +44,9 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
-use super::service::{Env, Repo, audit_entry, credential, env_with, insert_direct, principal, spec};
+use super::service::{
+    Env, Repo, audit_entry, credential, env_with, insert_direct, principal, spec,
+};
 use crate::app::admission::e2e::{Setup, policy};
 use crate::support::bounded;
 
@@ -54,7 +54,7 @@ const AGENT_SECRET: &str = "agent-held-credential-91c4";
 const CLIENT_SECRET: &str = "client-presented-token-5d20";
 const GATEWAY: &str = "https://gw.example.com/a2a/planner";
 
-fn dec(text: &str) -> Decimal {
+pub(super) fn dec(text: &str) -> Decimal {
     text.parse().unwrap()
 }
 
@@ -80,11 +80,11 @@ impl PassthroughCredentials for Creds {
     }
 }
 
-struct World {
-    env: Env,
-    server: RecordingServer,
-    caller: AgentCaller<Repo>,
-    principal: Arc<Principal>,
+pub(super) struct World {
+    pub(super) env: Env,
+    pub(super) server: RecordingServer,
+    pub(super) caller: AgentCaller<Repo>,
+    pub(super) principal: Arc<Principal>,
     creds: Arc<Creds>,
 }
 
@@ -97,7 +97,11 @@ fn client(limits: A2aLimits) -> Arc<HttpA2aClient> {
     ))
 }
 
-fn parts_of(env: &Env, limits: A2aLimits, forward_timeout: Duration) -> (AgentCallParts<Repo>, Arc<Creds>) {
+fn parts_of(
+    env: &Env,
+    limits: A2aLimits,
+    forward_timeout: Duration,
+) -> (AgentCallParts<Repo>, Arc<Creds>) {
     let creds = Arc::new(Creds {
         owners: Mutex::new(Vec::new()),
     });
@@ -118,10 +122,16 @@ fn parts_of(env: &Env, limits: A2aLimits, forward_timeout: Duration) -> (AgentCa
 }
 
 async fn world(case: &str) -> World {
-    world_with(case, Setup::default(), A2aLimits::default(), Duration::from_secs(60)).await
+    world_with(
+        case,
+        Setup::default(),
+        A2aLimits::default(),
+        Duration::from_secs(60),
+    )
+    .await
 }
 
-async fn world_with(
+pub(super) async fn world_with(
     case: &str,
     setup: Setup,
     limits: A2aLimits,
@@ -142,7 +152,7 @@ async fn world_with(
 }
 
 impl World {
-    fn spec_of(&self, name: &str) -> AgentSpec {
+    pub(super) fn spec_of(&self, name: &str) -> AgentSpec {
         let url = format!("{}/", self.server.base_url());
         AgentSpec {
             backend_url: Some(url.clone()),
@@ -166,19 +176,28 @@ impl World {
             .unwrap();
     }
 
-    async fn add(&self, spec: AgentSpec) -> AgentId {
+    pub(super) async fn add(&self, spec: AgentSpec) -> AgentId {
         let id = insert_direct(&self.env, &spec).await;
         self.grant(id).await;
         id
     }
 
-    async fn call(&self, agent: &str, body: &Value, headers: &[(&str, &str)]) -> Result<AgentResponse, AppError> {
+    pub(super) async fn call(
+        &self,
+        agent: &str,
+        body: &Value,
+        headers: &[(&str, &str)],
+    ) -> Result<AgentResponse, AppError> {
         self.caller
-            .call(&self.principal, agent, request(body, headers, CancellationToken::new()))
+            .call(
+                &self.principal,
+                agent,
+                request(body, headers, CancellationToken::new()),
+            )
             .await
     }
 
-    fn settled(&self) -> Vec<SettleItem> {
+    pub(super) fn settled(&self) -> Vec<SettleItem> {
         self.env
             .rig
             .settled
@@ -187,7 +206,7 @@ impl World {
             .clone()
     }
 
-    async fn settled_count(&self, count: usize) -> Vec<SettleItem> {
+    pub(super) async fn settled_count(&self, count: usize) -> Vec<SettleItem> {
         for _ in 0..500 {
             let items = self.settled();
             if items.len() >= count {
@@ -198,12 +217,16 @@ impl World {
         panic!("the call did not settle");
     }
 
-    async fn close(self) {
+    pub(super) async fn close(self) {
         self.env.rig.close().await;
     }
 }
 
-fn request(body: &Value, headers: &[(&str, &str)], cancel: CancellationToken) -> AgentRequest {
+pub(super) fn request(
+    body: &Value,
+    headers: &[(&str, &str)],
+    cancel: CancellationToken,
+) -> AgentRequest {
     AgentRequest {
         headers: headers
             .iter()
@@ -216,30 +239,30 @@ fn request(body: &Value, headers: &[(&str, &str)], cancel: CancellationToken) ->
     }
 }
 
-fn rpc(method: &str, params: Value) -> Value {
+pub(super) fn rpc(method: &str, params: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 }
 
-fn message(method: &str) -> Value {
+pub(super) fn message(method: &str) -> Value {
     rpc(
         method,
         json!({"message": {"role": "user", "messageId": "m1", "parts": [{"kind": "text", "text": "hello agent"}]}}),
     )
 }
 
-fn answer() -> Value {
+pub(super) fn answer() -> Value {
     json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "message", "messageId": "a1", "role": "agent",
         "parts": [{"kind": "text", "text": "hello caller"}]}})
 }
 
-fn flat(price: &str) -> AgentPrice {
+pub(super) fn flat(price: &str) -> AgentPrice {
     AgentPrice {
         cost_per_query: Some(UnitPrice::new(dec(price)).unwrap()),
         ..AgentPrice::default()
     }
 }
 
-fn json_body(response: AgentResponse) -> (u16, Value) {
+pub(super) fn json_body(response: AgentResponse) -> (u16, Value) {
     match response.body {
         AgentBody::Json { status, value } => (status, value),
         AgentBody::Sse(_) => panic!("an event stream where a JSON answer was expected"),
@@ -259,7 +282,7 @@ async fn frames(response: AgentResponse) -> Vec<Value> {
     out
 }
 
-fn basis(item: &SettleItem) -> Option<SettlementBasis> {
+pub(super) fn basis(item: &SettleItem) -> Option<SettlementBasis> {
     match &item.event {
         BillingEvent::Settle { basis } => Some(*basis),
         _ => None,
@@ -307,7 +330,9 @@ async fn message_send_goes_to_the_agent_and_is_billed_at_its_flat_price_as_contr
         }
 
         w.server.queue(Reply::json(200, &answer()));
-        w.call("modern", &message("message/send"), &[]).await.unwrap();
+        w.call("modern", &message("message/send"), &[])
+            .await
+            .unwrap();
         assert_eq!(
             w.server.requests()[1].json()["method"],
             "SendMessage",
@@ -372,7 +397,11 @@ async fn an_agent_the_caller_cannot_reach_is_not_found_and_never_called() {
                 (_, other) => panic!("{key}: {other:?}"),
             }
         }
-        assert_eq!(w.server.requests().len(), 2, "only the granted agent was called");
+        assert_eq!(
+            w.server.requests().len(),
+            2,
+            "only the granted agent was called"
+        );
         for key in ["ungranted", "disabled"] {
             let card = w.caller.card(&w.principal, key, GATEWAY, &[]).await;
             assert!(matches!(card, Err(AppError::NotFound)), "{key}");
@@ -408,7 +437,13 @@ impl AgentRepo for Down {
     async fn list_visible(&self, _: AgentScope) -> Result<Vec<Agent>, AgentRepoError> {
         Err(down())
     }
-    async fn update(&self, _: &AuditEntry, _: AgentId, _: u64, _: &AgentSpec) -> Result<u64, AgentRepoError> {
+    async fn update(
+        &self,
+        _: &AuditEntry,
+        _: AgentId,
+        _: u64,
+        _: &AgentSpec,
+    ) -> Result<u64, AgentRepoError> {
         Err(down())
     }
     async fn make_public(&self, _: &AuditEntry, _: AgentId, _: u64) -> Result<u64, AgentRepoError> {
@@ -436,7 +471,12 @@ impl AgentRepo for Down {
     ) -> Result<(), AgentRepoError> {
         Err(down())
     }
-    async fn revoke_grant(&self, _: &AuditEntry, _: AgentId, _: GrantId) -> Result<(), AgentRepoError> {
+    async fn revoke_grant(
+        &self,
+        _: &AuditEntry,
+        _: AgentId,
+        _: GrantId,
+    ) -> Result<(), AgentRepoError> {
         Err(down())
     }
     async fn grants(&self, _: AgentId) -> Result<Vec<AgentGrant>, AgentRepoError> {
@@ -465,14 +505,18 @@ async fn a_registry_that_cannot_answer_is_a_503_and_nothing_is_sent() {
         assert!(
             matches!(
                 result,
-                Err(AppError::Admission(AdmissionFailure::PersistenceUnavailable))
+                Err(AppError::Admission(
+                    AdmissionFailure::PersistenceUnavailable
+                ))
             ),
             "{result:?}"
         );
         let card = blind.card(&w.principal, "planner", GATEWAY, &[]).await;
         assert!(matches!(
             card,
-            Err(AppError::Admission(AdmissionFailure::PersistenceUnavailable))
+            Err(AppError::Admission(
+                AdmissionFailure::PersistenceUnavailable
+            ))
         ));
         assert!(w.server.requests().is_empty());
         w.close().await;
@@ -493,7 +537,13 @@ async fn a_hard_budget_denies_before_dispatch_and_an_unbounded_token_price_is_re
             team_policy: Some(policy(Some(budget), None)),
             ..Setup::default()
         };
-        let w = world_with("a2a_budget", setup, A2aLimits::default(), Duration::from_secs(60)).await;
+        let w = world_with(
+            "a2a_budget",
+            setup,
+            A2aLimits::default(),
+            Duration::from_secs(60),
+        )
+        .await;
         let mut dear = w.spec_of("dear");
         dear.price = Some(flat("6"));
         w.add(dear).await;
@@ -505,20 +555,36 @@ async fn a_hard_budget_denies_before_dispatch_and_an_unbounded_token_price_is_re
         capped.limit_policy = Some(json!({"max_output_tokens": 1000}));
         w.add(capped).await;
 
-        let denied = w.call("dear", &message("message/send"), &[]).await.unwrap_err();
+        let denied = w
+            .call("dear", &message("message/send"), &[])
+            .await
+            .unwrap_err();
         assert!(
-            matches!(denied, AppError::Admission(AdmissionFailure::BudgetExceeded { .. })),
+            matches!(
+                denied,
+                AppError::Admission(AdmissionFailure::BudgetExceeded { .. })
+            ),
             "{denied:?}"
         );
-        let unbounded = w.call("metered", &message("message/send"), &[]).await.unwrap_err();
+        let unbounded = w
+            .call("metered", &message("message/send"), &[])
+            .await
+            .unwrap_err();
         assert!(
-            matches!(unbounded, AppError::Admission(AdmissionFailure::Unboundable(_))),
+            matches!(
+                unbounded,
+                AppError::Admission(AdmissionFailure::Unboundable(_))
+            ),
             "{unbounded:?}"
         );
         assert!(w.server.requests().is_empty(), "nothing was dispatched");
 
         w.server.queue(Reply::json(200, &answer()));
-        let (status, _) = json_body(w.call("capped", &message("message/send"), &[]).await.unwrap());
+        let (status, _) = json_body(
+            w.call("capped", &message("message/send"), &[])
+                .await
+                .unwrap(),
+        );
         assert_eq!(status, 200);
         let items = w.settled();
         let capped_bound = Money::new(dec("0.001"));
@@ -559,19 +625,29 @@ async fn client_headers_never_reach_the_agent_and_its_own_credential_wins() {
             ("x-forward-me", "yes"),
             ("x-not-declared", "nope"),
         ];
-        w.call("planner", &message("message/send"), &headers).await.unwrap();
+        w.call("planner", &message("message/send"), &headers)
+            .await
+            .unwrap();
 
         let seen = &w.server.requests()[0];
         assert_eq!(seen.header("x-agent-key"), Some(AGENT_SECRET));
         assert_eq!(seen.header("x-static"), Some("static-value"));
         assert_eq!(seen.header("x-forward-me"), Some("yes"));
-        for name in ["authorization", "cookie", "x-litellm-spoof", "x-not-declared"] {
+        for name in [
+            "authorization",
+            "cookie",
+            "x-litellm-spoof",
+            "x-not-declared",
+        ] {
             assert_eq!(seen.header(name), None, "{name}");
         }
         assert_ne!(seen.header("x-litellm-user-id"), Some("spoofed-user"));
         assert!(seen.header("x-litellm-team-id").is_some());
         let text = format!("{:?}", seen.headers);
-        assert!(!text.contains(CLIENT_SECRET) && !text.contains("static-loses"), "{text}");
+        assert!(
+            !text.contains(CLIENT_SECRET) && !text.contains("static-loses"),
+            "{text}"
+        );
         assert_eq!(
             *w.creds.owners.lock().unwrap(),
             vec![None],
@@ -590,10 +666,16 @@ async fn message_stream_relays_events_and_settles_when_the_stream_has_ended() {
         let mut priced = w.spec_of("planner");
         priced.price = Some(flat("0.5"));
         w.add(priced).await;
-        let first = json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "task", "id": "t1"}}).to_string();
-        let last = json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "status-update", "final": true}}).to_string();
+        let first =
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "task", "id": "t1"}}).to_string();
+        let last =
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "status-update", "final": true}})
+                .to_string();
         w.server.queue(Reply::sse(&[&first, &last]));
-        let response = w.call("planner", &message("message/stream"), &[]).await.unwrap();
+        let response = w
+            .call("planner", &message("message/stream"), &[])
+            .await
+            .unwrap();
         let events = frames(response).await;
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["result"]["id"], "t1");
@@ -614,14 +696,25 @@ async fn an_error_after_the_first_event_ends_the_stream_with_an_error_event_and_
             sse_event_bytes: 200,
             ..A2aLimits::default()
         };
-        let w = world_with("a2a_stream_cut", Setup::default(), limits, Duration::from_secs(60)).await;
+        let w = world_with(
+            "a2a_stream_cut",
+            Setup::default(),
+            limits,
+            Duration::from_secs(60),
+        )
+        .await;
         let mut priced = w.spec_of("planner");
         priced.price = Some(flat("0.5"));
         w.add(priced).await;
-        let small = json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "task", "id": "t1"}}).to_string();
-        let huge = json!({"jsonrpc": "2.0", "id": 1, "result": {"text": "x".repeat(400)}}).to_string();
+        let small =
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "task", "id": "t1"}}).to_string();
+        let huge =
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"text": "x".repeat(400)}}).to_string();
         w.server.queue(Reply::sse(&[&small, &huge]));
-        let response = w.call("planner", &message("message/stream"), &[]).await.unwrap();
+        let response = w
+            .call("planner", &message("message/stream"), &[])
+            .await
+            .unwrap();
         let events = frames(response).await;
         assert_eq!(events.len(), 2, "{events:?}");
         assert_eq!(events[0]["result"]["id"], "t1");
@@ -642,7 +735,11 @@ async fn a_stream_that_fails_before_its_first_event_is_an_error_response_and_bil
         priced.price = Some(flat("0.5"));
         w.add(priced).await;
         w.server.queue(Reply::json(500, &json!({})));
-        let (status, value) = json_body(w.call("planner", &message("message/stream"), &[]).await.unwrap());
+        let (status, value) = json_body(
+            w.call("planner", &message("message/stream"), &[])
+                .await
+                .unwrap(),
+        );
         assert_eq!(status, 502);
         assert_eq!(value["error"]["code"], -32603);
         let items = w.settled();
@@ -661,9 +758,13 @@ async fn a_client_that_leaves_mid_stream_settles_partial_evidence() {
         let mut priced = w.spec_of("planner");
         priced.price = Some(flat("0.5"));
         w.add(priced).await;
-        let event = json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "task", "id": "t1"}}).to_string();
+        let event =
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "task", "id": "t1"}}).to_string();
         w.server.queue(Reply::sse(&[&event, &event, &event]));
-        let response = w.call("planner", &message("message/stream"), &[]).await.unwrap();
+        let response = w
+            .call("planner", &message("message/stream"), &[])
+            .await
+            .unwrap();
         let AgentBody::Sse(mut stream) = response.body else {
             panic!("an event stream was expected");
         };
@@ -697,14 +798,31 @@ async fn forwarded_methods_are_not_billed_and_push_urls_must_be_https_and_public
             "not a url",
         ] {
             let (status, value) = json_body(w.call("planner", &set(url), &[]).await.unwrap());
-            assert_eq!((status, value["error"]["code"].clone()), (400, json!(-32602)), "{url}");
+            assert_eq!(
+                (status, value["error"]["code"].clone()),
+                (400, json!(-32602)),
+                "{url}"
+            );
         }
-        assert!(w.server.requests().is_empty(), "no refused url reached the agent");
+        assert!(
+            w.server.requests().is_empty(),
+            "no refused url reached the agent"
+        );
 
-        w.server.queue(Reply::json(200, &json!({"jsonrpc": "2.0", "id": 1, "result": {}})));
-        let (status, _) = json_body(w.call("planner", &set("https://hooks.example.com/x"), &[]).await.unwrap());
+        w.server.queue(Reply::json(
+            200,
+            &json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        ));
+        let (status, _) = json_body(
+            w.call("planner", &set("https://hooks.example.com/x"), &[])
+                .await
+                .unwrap(),
+        );
         assert_eq!(status, 200);
-        assert_eq!(w.server.requests()[0].json()["method"], "tasks/pushNotificationConfig/set");
+        assert_eq!(
+            w.server.requests()[0].json()["method"],
+            "tasks/pushNotificationConfig/set"
+        );
         assert!(w.settled().is_empty(), "a forwarded method is not billed");
         w.close().await;
     })
@@ -715,7 +833,10 @@ async fn forwarded_methods_are_not_billed_and_push_urls_must_be_https_and_public
 #[serial_test::serial(pg_heavy)]
 async fn a_forwarded_method_that_outlasts_the_forward_timeout_is_a_504() {
     bounded(async {
-        assert_eq!(AgentCallConfig::default().forward_timeout, Duration::from_secs(60));
+        assert_eq!(
+            AgentCallConfig::default().forward_timeout,
+            Duration::from_secs(60)
+        );
         let w = world_with(
             "a2a_forward_timeout",
             Setup::default(),
@@ -797,19 +918,27 @@ async fn agents_the_gateway_cannot_serve_faithfully_are_refused_before_any_call(
         w.add(traced).await;
 
         for (name, status) in [("bridged", 501), ("guarded", 503), ("traced", 400)] {
-            let (got, value) = json_body(w.call(name, &message("message/send"), &[]).await.unwrap());
+            let (got, value) =
+                json_body(w.call(name, &message("message/send"), &[]).await.unwrap());
             assert_eq!(got, status, "{name}");
             assert!(value["error"]["code"].is_i64());
         }
         assert!(w.server.requests().is_empty());
         w.server.queue(Reply::json(200, &answer()));
         let (status, _) = json_body(
-            w.call("traced", &message("message/send"), &[("x-litellm-trace-id", "trace-1")])
-                .await
-                .unwrap(),
+            w.call(
+                "traced",
+                &message("message/send"),
+                &[("x-litellm-trace-id", "trace-1")],
+            )
+            .await
+            .unwrap(),
         );
         assert_eq!(status, 200);
-        assert_eq!(w.server.requests()[0].header("x-litellm-trace-id"), Some("trace-1"));
+        assert_eq!(
+            w.server.requests()[0].header("x-litellm-trace-id"),
+            Some("trace-1")
+        );
         w.close().await;
     })
     .await;
@@ -822,10 +951,22 @@ async fn malformed_json_rpc_requests_are_refused_with_the_rpc_error_codes() {
         let w = world("a2a_malformed").await;
         w.add(w.spec_of("planner")).await;
         let cases = [
-            (json!({"jsonrpc": "1.0", "id": 4, "method": "message/send", "params": {}}), -32600),
-            (json!({"jsonrpc": "2.0", "id": 4, "method": "no/such", "params": {}}), -32601),
-            (json!({"jsonrpc": "2.0", "id": 4, "method": "message/send", "params": []}), -32602),
-            (json!({"jsonrpc": "2.0", "id": 4, "method": "message/send", "params": {}}), -32602),
+            (
+                json!({"jsonrpc": "1.0", "id": 4, "method": "message/send", "params": {}}),
+                -32600,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 4, "method": "no/such", "params": {}}),
+                -32601,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 4, "method": "message/send", "params": []}),
+                -32602,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 4, "method": "message/send", "params": {}}),
+                -32602,
+            ),
         ];
         for (body, code) in cases {
             let (status, value) = json_body(w.call("planner", &body, &[]).await.unwrap());
@@ -837,9 +978,113 @@ async fn malformed_json_rpc_requests_are_refused_with_the_rpc_error_codes() {
             body: Bytes::from_static(b"{"),
             ..request(&Value::Null, &[], CancellationToken::new())
         };
-        let response = w.caller.call(&w.principal, "planner", not_json).await.unwrap();
+        let response = w
+            .caller
+            .call(&w.principal, "planner", not_json)
+            .await
+            .unwrap();
         assert_eq!(json_body(response).0, 400);
         assert!(w.server.requests().is_empty());
+        w.close().await;
+    })
+    .await;
+}
+
+async fn slow_agent(w: &World, name: &str) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let app = Router::new().fallback(|| async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            "late"
+        });
+        if let Err(error) = axum::serve(listener, app).await {
+            eprintln!("slow agent stopped: {error}");
+        }
+    });
+    let mut agent = w.spec_of(name);
+    let url = format!("http://{addr}/");
+    agent.backend_url = Some(url.clone());
+    agent.card = json!({"name": name, "url": url});
+    agent.price = Some(flat("0.5"));
+    w.add(agent).await;
+    task
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_client_that_leaves_while_the_stream_opens_settles_partial_evidence_not_unsent() {
+    bounded(async {
+        let w = world("a2a_stream_open_cancel").await;
+        let slow = slow_agent(&w, "slow").await;
+        let cancel = CancellationToken::new();
+        let later = cancel.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            later.cancel();
+        });
+        let request = request(&message("message/stream"), &[], cancel);
+        let response = w.caller.call(&w.principal, "slow", request).await.unwrap();
+        assert_eq!(json_body(response).0, 499);
+        let items = w.settled_count(1).await;
+        assert_eq!(basis(&items[0]), Some(SettlementBasis::PartialEvidence));
+        assert!(
+            items[0].cost.total != Money::ZERO,
+            "the request may have reached the agent"
+        );
+        canceller.abort();
+        slow.abort();
+        w.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_relayed_resubscribe_stream_holds_a_concurrency_permit_until_it_ends() {
+    bounded(async {
+        let rate = litellm_domain::limits::RateLimits {
+            max_concurrency: Some(1),
+            ..crate::app::admission::e2e::rates(None, None, Some(1))
+        };
+        let setup = Setup {
+            key_policy: Some(policy(None, Some(rate))),
+            ..Setup::default()
+        };
+        let w = world_with(
+            "a2a_resubscribe_permit",
+            setup,
+            A2aLimits::default(),
+            Duration::from_secs(60),
+        )
+        .await;
+        w.add(w.spec_of("planner")).await;
+        let event =
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"kind": "task", "id": "t1"}}).to_string();
+        w.server.queue(Reply::sse(&[&event, &event]));
+        let resubscribe = rpc("tasks/resubscribe", json!({"id": "t1"}));
+        let first = w.call("planner", &resubscribe, &[]).await.unwrap();
+        let AgentBody::Sse(mut stream) = first.body else {
+            panic!("an event stream was expected");
+        };
+        assert!(stream.next().await.is_some());
+        let refused = w.call("planner", &resubscribe, &[]).await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                AppError::Admission(AdmissionFailure::RateLimited(_))
+            ),
+            "{refused:?}"
+        );
+        while stream.next().await.is_some() {}
+        drop(stream);
+        w.server.queue(Reply::sse(&[&event]));
+        let again = w.call("planner", &resubscribe, &[]).await;
+        assert!(
+            again.is_ok(),
+            "the permit came back when the stream ended: {again:?}"
+        );
+        assert!(w.settled().is_empty(), "a resubscribe is not billed");
         w.close().await;
     })
     .await;

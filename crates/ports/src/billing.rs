@@ -414,6 +414,9 @@ pub struct EventMeta {
     /// The sealed body of the event, written in the settlement transaction and referenced by
     /// the event's outbox row.
     pub payload: Option<crate::event_payloads::SealedPayload>,
+    /// The agents the call is attributed to (design §8.23.7); `None` for a call that is not an
+    /// agent call.
+    pub agent: Option<litellm_domain::usage::event::AgentAttribution>,
 }
 
 /// One operation's settlement event with the metered usage and its priced cost.

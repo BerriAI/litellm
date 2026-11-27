@@ -1552,6 +1552,9 @@ fn tool_usage(org: OrgId, team: TeamId, cost: Money, resource: ResourceRef) -> U
         timeline: None,
         error: None,
         adjusts_event_id: None,
+        agent_actor_id: None,
+        agent_target_id: None,
+        agent_billing_id: None,
     }
 }
 
