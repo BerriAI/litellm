@@ -14,16 +14,19 @@ use sha2::{Digest, Sha256};
 use crate::CloudAuthError;
 use crate::aws::{AwsAuth, AwsAuthConfig};
 use crate::azure::AzureAuth;
+use crate::gdch::GdchAuth;
+use crate::token_http::TokenEgress;
 
 const CAPACITY: u64 = 1024;
 const IDLE: Duration = Duration::from_secs(3600);
 const NO_OWN_AWS_IDENTITY: &str = "an organization's aws credential carries no keys of its own";
 
-/// The AWS and Azure identities of the stored credentials in use.
+/// The AWS, Azure and GDCH identities of the stored credentials in use.
 #[derive(Clone)]
 pub struct CloudIdentities {
     aws: Cache<[u8; 32], Arc<AwsAuth>>,
     azure: Cache<[u8; 32], Arc<AzureAuth>>,
+    gdch: Cache<[u8; 32], Arc<GdchAuth>>,
 }
 
 impl Default for CloudIdentities {
@@ -79,6 +82,7 @@ impl CloudIdentities {
         Self {
             aws: cache(),
             azure: cache(),
+            gdch: cache(),
         }
     }
 
@@ -110,6 +114,22 @@ impl CloudIdentities {
         self.azure
             .try_get_with(key, || {
                 AzureAuth::client_secret(tenant, client_id, secret).map(Arc::new)
+            })
+            .map_err(|error| (*error).clone())
+    }
+
+    /// The GDCH service account bound to `audience`.
+    pub fn gdch(
+        &self,
+        egress: &TokenEgress,
+        service_account_json: &SecretValue,
+        audience: &str,
+    ) -> Result<Arc<GdchAuth>, CloudAuthError> {
+        let key = digest(&[service_account_json.expose(), audience]);
+        self.gdch
+            .try_get_with(key, || {
+                GdchAuth::new(egress.clone(), service_account_json, audience.to_owned())
+                    .map(Arc::new)
             })
             .map_err(|error| (*error).clone())
     }

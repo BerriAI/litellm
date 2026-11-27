@@ -18,6 +18,8 @@ use litellm_domain::ids::{CredentialId, OrgId};
 use litellm_domain::secret_ref::SecretField;
 use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_cloud_auth::aws::AwsAuthConfig;
+use litellm_infra_cloud_auth::token_http::TokenEgress;
+use litellm_infra_http::Egress;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
 use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, PROVIDER_ID as BEDROCK_ID};
@@ -40,6 +42,7 @@ use litellm_ports::secrets::SecretResolver;
 use litellm_util::secret::SecretValue;
 
 const AWS_REGION_PARAM: &str = "region";
+const GDC_ID: &str = "gdc";
 const DEFAULT_AWS_REGION: &str = "us-east-1";
 
 /// Why the provider registry cannot be assembled.
@@ -76,6 +79,7 @@ pub(crate) struct NativeDeps {
 pub(crate) struct Providers {
     pub(crate) registry: Arc<ProviderRegistry>,
     vertex: VertexAdapter,
+    token_egress: TokenEgress,
 }
 
 fn cohere_deps(deps: &CompatDeps) -> CohereDeps {
@@ -162,6 +166,11 @@ pub(crate) fn build(
     Ok(Providers {
         registry: Arc::new(ProviderRegistry::new(ports)?.with_aliases(aliases.providers())?),
         vertex: VertexAdapter::new(google),
+        token_egress: TokenEgress::new(
+            deps.http.clone(),
+            deps.global_policy.clone(),
+            Egress::Direct,
+        ),
     })
 }
 
@@ -191,7 +200,15 @@ impl Providers {
                 CredentialKind::AzureClientSecret,
                 Arc::new(AzureAdSource {
                     store: Arc::clone(&store),
+                    identities: identities.clone(),
+                }),
+            ),
+            (
+                CredentialKind::GdchServiceAccount,
+                Arc::new(GdchSource {
+                    store: Arc::clone(&store),
                     identities,
+                    egress: self.token_egress,
                 }),
             ),
             (
@@ -370,6 +387,53 @@ impl TokenSource for AzureAdSource {
                 .azure_client_secret(&principal.tenant_id, &principal.client_id, &secret)
                 .map_err(token_failed)?;
             azure::ad_credentials(&auth).await.map_err(token_failed)
+        })
+    }
+}
+
+/// GDC: the credential's service account is exchanged for an access token of the credential's own
+/// audience. The account is the credential's own for every owner, so there is no host fallback.
+struct GdchSource {
+    store: Arc<StoredCredentials>,
+    identities: CloudIdentities,
+    egress: TokenEgress,
+}
+
+impl TokenSource for GdchSource {
+    fn resolve<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+        d: &'a DeploymentRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
+        Box::pin(async move {
+            if d.provider != GDC_ID {
+                return Err(refused(row));
+            }
+            let CredentialPayload::GdchServiceAccount(account) =
+                self.store.open(row).await.map_err(failed)?
+            else {
+                return Err(refused(row));
+            };
+            let json = self
+                .store
+                .secret(row, account.service_account_json)
+                .await
+                .map_err(failed)?;
+            let token_failed = |error: litellm_infra_cloud_auth::CloudAuthError| {
+                tracing::error!(credential = %row.id, %error, "a gdch access token cannot be obtained");
+                TokenSourceError("a gdch access token cannot be obtained")
+            };
+            let token = self
+                .identities
+                .gdch(&self.egress, &json, &account.audience)
+                .map_err(token_failed)?
+                .token()
+                .await
+                .map_err(token_failed)?;
+            Ok(ResolvedCredentials::Header {
+                name: HeaderName::from_static("authorization"),
+                value: SecretValue::new(format!("Bearer {}", token.expose())),
+            })
         })
     }
 }
