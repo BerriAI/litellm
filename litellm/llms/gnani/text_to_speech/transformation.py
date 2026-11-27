@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, TypeAlias
+from typing import TYPE_CHECKING, ClassVar, Final, TypeAlias
 
 import httpx
 
@@ -116,6 +116,8 @@ def _media_type(raw_response: httpx.Response) -> str:
 
 
 class GnaniTextToSpeechConfig(BaseTextToSpeechConfig):
+    endpoint: ClassVar[str] = "inference"
+
     def get_supported_openai_params(self, model: str) -> list[str]:  # mutable-ok: BaseTextToSpeechConfig declares list
         return ["voice", "response_format", "speed"]
 
@@ -193,7 +195,7 @@ class GnaniTextToSpeechConfig(BaseTextToSpeechConfig):
         litellm_params: dict[str, object],  # mutable-ok: signature fixed by BaseTextToSpeechConfig
     ) -> str:
         return join_api_base(
-            api_base or get_secret_str("GNANI_API_BASE") or "https://api.vachana.ai", "api/v1/tts/inference"
+            api_base or get_secret_str("GNANI_API_BASE") or "https://api.vachana.ai", f"api/v1/tts/{self.endpoint}"
         )
 
     def transform_text_to_speech_request(
