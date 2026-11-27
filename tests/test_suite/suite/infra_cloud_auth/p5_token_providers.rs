@@ -12,6 +12,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use jiff::Timestamp;
 use litellm_infra_cloud_auth::CloudAuthError;
+use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_cloud_auth::client_credentials::{ClientCredentialsAuth, DatabricksM2mAuth};
 use litellm_infra_cloud_auth::gdch::GdchAuth;
 use litellm_infra_cloud_auth::ibm_iam::{IBM_IAM_ENDPOINT, IbmIamAuth};
@@ -557,4 +558,32 @@ async fn workload_identity_debug_carries_no_jwt() {
     let path = identity_file("secret.jwt", jwt);
     let auth = WorkloadIdentityAuth::new(public(), anthropic_target(None), path).unwrap();
     assert!(!format!("{auth:?}").contains("JWTMARKER"));
+}
+
+#[tokio::test]
+async fn a_gdch_identity_is_shared_per_account_and_audience_so_its_token_is_fetched_once() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(token_reply("gdch-token", 3600));
+    let account = service_account(&test_key(), &format!("{}/authenticate", server.base_url()));
+    let identities = CloudIdentities::new();
+    let egress = local();
+    let first = identities
+        .gdch(&egress, &account, "https://api.acme.test")
+        .unwrap();
+    let again = identities
+        .gdch(&egress, &account, "https://api.acme.test")
+        .unwrap();
+    let other_audience = identities
+        .gdch(&egress, &account, "https://other.acme.test")
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    assert!(!Arc::ptr_eq(&first, &other_audience));
+    assert_eq!(first.token().await.unwrap().expose(), "gdch-token");
+    assert_eq!(again.token().await.unwrap().expose(), "gdch-token");
+    assert_eq!(server.requests().len(), 1);
+    assert!(
+        identities
+            .gdch(&egress, &SecretValue::new("{}"), "https://api.acme.test")
+            .is_err()
+    );
 }
