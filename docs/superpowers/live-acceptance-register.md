@@ -994,3 +994,7 @@ infinity、serper、nimble、brave、searchapi、searxng、tinyfish、apiserpent
 ## 75. P5 跟进批 C-3（2026-11-27，Python 参考，未录制）
 
 dataforseo 来自仓库当前 Python 实现，没有对厂商页或实机的核对。需要实机核对的点：部署密钥是 login:password 的 base64，网关只发 `Basic {key}`（Python 由 login 与 password 现算）；depth 上限 10 是网关取值，对应厂商按每十条结果计价；body 里 status_code 的错误表没有读，除 20000 外一律按服务端失败并带上该码，不做细分。
+
+## 76. P5 跟进批 C-4（2026-11-27，Python 参考，未录制）
+
+databricks 来自仓库当前 Python 实现，没有对厂商页或实机的核对，第 905 行的未实现说明由本节取代。需要实机核对的点：Authorization Bearer 对 PAT 与 OAuth M2M 令牌都成立；流式每块带的 usage 是累计值（这里按最后一块计，若是增量会少计）；`/oidc/v1/token` 的 Basic 认证与 all-apis 范围；`databricks_oauth` 凭证只发给其工作区即部署基址的部署，基址不一致时拒绝。未做的部分：response_format 转工具、thinking、reasoning_effort、service_tier、AI gateway 路径、messages 与 embeddings 路由、messages 的空内容与并行工具调用改写，这些参数发送前被拒。gdc 的 `GdchSource` 已接入服务端的 TokenSources，但 gdc 适配器仍未实现，所以该来源在 provider 为 gdc 的部署出现之前不会被调用，真实 GDCH 令牌交换没有实机核对。

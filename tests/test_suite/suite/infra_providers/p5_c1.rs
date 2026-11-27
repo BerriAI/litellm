@@ -1634,7 +1634,7 @@ async fn xinference_forwards_what_its_pages_show_and_refuses_the_rest() {
     }
 }
 
-const F: [&str; 7] = [
+const F: [&str; 8] = [
     "aiml",
     "clarifai",
     "cometapi",
@@ -1642,6 +1642,7 @@ const F: [&str; 7] = [
     "nvidia_nim",
     "sail",
     "codestral",
+    "databricks",
 ];
 
 const D3: [&str; 3] = ["openrouter", "vercel_ai_gateway", "cloudflare"];
@@ -3711,4 +3712,76 @@ async fn infinity_posts_embeddings_with_dimensions_renamed_and_the_modality_pass
         (UpstreamErrorClass::BadRequest, false)
     );
     assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn databricks_settles_a_stream_whose_every_chunk_carries_usage_on_the_last_one() {
+    let usage_frame = |content: &str, completion_tokens: u64| {
+        json!({
+            "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+            "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}],
+            "usage": {
+                "prompt_tokens": 4, "completion_tokens": completion_tokens,
+                "total_tokens": 4 + completion_tokens
+            }
+        })
+        .to_string()
+    };
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::sse(&[
+        &usage_frame("a", 1),
+        &usage_frame("b", 3),
+        &usage_frame("c", 6),
+        "[DONE]",
+    ]));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new("databricks", &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text("databricks"));
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let Outcome::Stream(stream) = adapter
+        .chat(call(request(json!({"stream": true})), &view, &creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("a stream was expected");
+    };
+    let items = futures_util::StreamExt::collect::<Vec<_>>(stream).await;
+    let usages: Vec<_> = items
+        .into_iter()
+        .filter_map(|item| match item.unwrap() {
+            litellm_ports::provider::StreamItem::Usage(usage) => Some(usage),
+            litellm_ports::provider::StreamItem::Event(_) => None,
+        })
+        .collect();
+    assert_eq!(usages.len(), 1);
+    assert_eq!(
+        (
+            usages[0].input_uncached,
+            usages[0].output_text,
+            usages[0].usage_source
+        ),
+        (4, 6, UsageSource::Upstream)
+    );
+    assert_eq!(server.requests()[0].json().get("stream_options"), None);
+}
+
+#[tokio::test]
+async fn databricks_refuses_what_the_reference_maps_and_this_spec_does_not_before_sending() {
+    for extra in [
+        json!({"response_format": {"type": "json_object"}}),
+        json!({"reasoning_effort": "low"}),
+        json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}),
+        json!({"service_tier": "auto"}),
+    ] {
+        refused_before_sending("databricks", extra).await;
+    }
+    let (result, server) = send("databricks", json!({"max_completion_tokens": 7, "n": 1})).await;
+    result.unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/v1/chat/completions");
+    assert_eq!(sent.json()["max_tokens"], 7);
 }

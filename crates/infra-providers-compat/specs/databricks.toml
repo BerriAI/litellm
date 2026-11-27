@@ -1,0 +1,50 @@
+# Databricks chat (plan P5 follow-up to Task 33). Evidence: litellm/llms/databricks/chat/transformation.py, common_utils.py and streaming_utils.py (reference gateway, read 2026-11-27, not recorded) for POST {workspace}/serving-endpoints/chat/completions, Authorization: Bearer with a personal access token or an OAuth M2M access token (client credentials at {workspace}/oidc/v1/token, scope all-apis), and the supported parameter list.
+# The base is the deployment's, the workspace URL followed by /serving-endpoints, set by an administrator and never taken from a client. An OAuth credential (kind databricks_oauth) is only used for a deployment whose base is that credential's workspace. Every stream chunk carries usage, so streamed usage is read as reported and a later chunk's values replace an earlier one's. The reference treats a chunk with usage as cumulative, the vendor page was not read. NOT implemented: the reference's response_format-to-tool mapping, thinking and reasoning_effort, service_tier, the AI gateway route (/ai-gateway/mlflow/v1) selected by a model name with two dots, the Anthropic Messages and embeddings routes, and the message rewrites (empty content, parallel tool calls split). Those parameters are refused before sending. The cap is not treated as enforced.
+schema_version = 1
+id = "databricks"
+display_name = "Databricks"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url_override = "required"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "always"
+
+[params.chat]
+output_cap = "max_tokens"
+supported = ["max_tokens", "temperature", "top_p", "stop", "stream", "n", "tools", "tool_choice"]
+renames = { max_completion_tokens = "max_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

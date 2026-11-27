@@ -587,3 +587,21 @@ async fn a_gdch_identity_is_shared_per_account_and_audience_so_its_token_is_fetc
             .is_err()
     );
 }
+
+#[test]
+fn a_databricks_token_serves_only_the_workspace_it_is_minted_for() {
+    let host = Url::parse("https://adb-1.acme.test").unwrap();
+    let auth = CloudIdentities::new()
+        .databricks_m2m(&public(), &host, "client-1", &SecretValue::new(SECRET))
+        .unwrap();
+    for (base, serves) in [
+        ("https://adb-1.acme.test/serving-endpoints", true),
+        ("https://adb-1.acme.test:443/serving-endpoints/", true),
+        ("https://adb-2.acme.test/serving-endpoints", false),
+        ("http://adb-1.acme.test/serving-endpoints", false),
+        ("https://adb-1.acme.test:8443/serving-endpoints", false),
+        ("https://adb-1.acme.test.evil.test/serving-endpoints", false),
+    ] {
+        assert_eq!(auth.serves(&Url::parse(base).unwrap()), serves, "{base}");
+    }
+}

@@ -112,6 +112,11 @@ impl DatabricksM2mAuth {
         })
     }
 
+    /// Whether `base_url` is the workspace the token is minted for.
+    pub fn serves(&self, base_url: &Url) -> bool {
+        self.endpoint.origin() == base_url.origin()
+    }
+
     pub fn request(&self) -> Result<http::Request<bytes::Bytes>, CloudAuthError> {
         let basic = STANDARD.encode(format!(
             "{}:{}",
