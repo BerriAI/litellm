@@ -439,6 +439,7 @@ fn responses_ids() -> impl Iterator<Item = &'static str> {
     C4_CHAT_RESPONSES_MESSAGES
         .into_iter()
         .chain(C4_CHAT_RESPONSES)
+        .chain(["perplexity"])
 }
 
 async fn send_responses(id: &str, extra: Value) -> RecordingServer {
@@ -3784,4 +3785,74 @@ async fn databricks_refuses_what_the_reference_maps_and_this_spec_does_not_befor
     let sent = &server.requests()[0];
     assert_eq!(sent.path, "/v1/chat/completions");
     assert_eq!(sent.json()["max_tokens"], 7);
+}
+
+#[tokio::test]
+async fn perplexity_serves_the_agent_api_only_and_fails_a_200_answer_whose_status_is_failed() {
+    let spec = ProviderSpec::from_toml(spec_text("perplexity")).unwrap();
+    assert!(spec.endpoint.paths.chat.is_none() && spec.protocols.chat.is_none());
+    let server = send_responses(
+        "perplexity",
+        json!({"models": ["a", "b"], "instructions": "be brief", "max_output_tokens": 9}),
+    )
+    .await;
+    let body = server.requests()[0].json();
+    assert_eq!(body["models"], json!(["a", "b"]));
+    assert_eq!(body["instructions"], "be brief");
+
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({
+            "id": "resp_1", "object": "response", "model": "m", "status": "failed",
+            "output": [], "error": {"code": "x", "message": "boom"},
+            "usage": {"input_tokens": 3, "output_tokens": 4, "total_tokens": 7}
+        }),
+    ));
+    let base = format!("{}/v1", server.base_url());
+    let target = Target::new("perplexity", &base, "upstream-model");
+    let view = target.view();
+    let adapter = adapter(spec_text("perplexity"));
+    let creds = adapter
+        .credentials_for(Some(SpecProtocol::Responses), &SecretValue::new(SECRET))
+        .unwrap();
+    let span = tracing::Span::none();
+    let error = adapter
+        .responses(call(responses_request(json!({})), &view, &creds, &span))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
+    );
+}
+
+#[tokio::test]
+async fn perplexity_refuses_a_preset_and_a_chat_only_field_before_sending() {
+    for extra in [json!({"preset": "pro-search"}), json!({"top_logprobs": 1})] {
+        let server = RecordingServer::start().await.unwrap();
+        let base = format!("{}/v1", server.base_url());
+        let target = Target::new("perplexity", &base, "upstream-model");
+        let view = target.view();
+        let adapter = adapter(spec_text("perplexity"));
+        let creds = adapter
+            .credentials_for(Some(SpecProtocol::Responses), &SecretValue::new(SECRET))
+            .unwrap();
+        let span = tracing::Span::none();
+        let error = adapter
+            .responses(call(responses_request(extra.clone()), &view, &creds, &span))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.class, UpstreamErrorClass::BadRequest, "{extra}");
+        assert!(server.requests().is_empty(), "{extra}");
+    }
+}
+
+#[test]
+fn meta_is_served_by_the_llama_api_spec_as_an_alias() {
+    assert!(BUILTIN_SPECS.iter().all(|(id, _)| *id != "meta"));
+    let spec = ProviderSpec::from_toml(spec_text("meta_llama")).unwrap();
+    assert!(spec.aliases.contains("meta"));
 }

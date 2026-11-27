@@ -998,3 +998,7 @@ dataforseo 来自仓库当前 Python 实现，没有对厂商页或实机的核�
 ## 76. P5 跟进批 C-4（2026-11-27，Python 参考，未录制）
 
 databricks 来自仓库当前 Python 实现，没有对厂商页或实机的核对，第 905 行的未实现说明由本节取代。需要实机核对的点：Authorization Bearer 对 PAT 与 OAuth M2M 令牌都成立；流式每块带的 usage 是累计值（这里按最后一块计，若是增量会少计）；`/oidc/v1/token` 的 Basic 认证与 all-apis 范围；`databricks_oauth` 凭证只发给其工作区即部署基址的部署，基址不一致时拒绝。未做的部分：response_format 转工具、thinking、reasoning_effort、service_tier、AI gateway 路径、messages 与 embeddings 路由、messages 的空内容与并行工具调用改写，这些参数发送前被拒。gdc 的 `GdchSource` 已接入服务端的 TokenSources，但 gdc 适配器仍未实现，所以该来源在 provider 为 gdc 的部署出现之前不会被调用，真实 GDCH 令牌交换没有实机核对。
+
+## 77. P5 跟进批 C-5（2026-11-27，Python 参考，未录制）
+
+meta 作为 meta_llama 的别名，按裁定取 Llama API，没有单独的 spec。api.meta.ai 的 Model API（providers.json 里的 meta 条目，dev.meta.ai 文档描述的是它）与 meta realtime 没有实现；meta_llama 的 api.llama.com 主机是否仍在服务是 meta_llama 既有的实机核对点。perplexity 来自仓库当前 Python 实现，没有对厂商页或实机的核对，只声明 Agent API 的 `/v1/responses`（Sonar chat 已停），需要核对：HTTP 200 且 status 为 failed 的应答形状，usage 里的 cost 对象（只当附加字段保留，不读），`models` 数组参数，preset/ 模型前缀（Python 改发 preset 字段，这里不改写，模型名原样发出，厂商会拒；客户端自带的 preset 字段在发送前被拒）。
