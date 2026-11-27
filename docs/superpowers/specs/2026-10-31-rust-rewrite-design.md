@@ -7086,7 +7086,7 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 
 生成方法见 §7.3.1：四个来源的并集共 232 个名称，其中 215 个 provider 逐行列出，17 个非 provider 条目列在本节末尾。"原生端点"只列代码中存在的 provider 侧实现；JSON 中带 `bridges_to_chat_completion` 的 a2a、messages、generateContent、interactions、responses、text_completion 是网关桥接，可达性由 §7.5 矩阵推导，不在此重复。
 
-家族统计：OpenAI 兼容·纯配置 98，OpenAI 兼容·有差异 43，原生协议 18，云鉴权 17，媒体与工具类 39。
+家族统计：OpenAI 兼容·纯配置 99，OpenAI 兼容·有差异 42，原生协议 18，云鉴权 17，媒体与工具类 39。
 
 **A.1 状态列取值（P5 Task 44 回写，按"取推荐项"的常设裁定）**：`实现中`（本机请求构造与桩用例已交付，真实录制与 live 待凭证，已验收端点：无）、`未实现（理由）`（台账状态 `not_implemented`，理由必填，表示按当前证据或引擎能力不实现，与"以后会做"无关）、`推迟（理由）`（台账状态 `deferred`，理由必填，表示以后要做，目前缺一块证据或前置）、`不适用`（台账状态 `n/a`，由其他阶段承接）。`not_started` 在阶段退出时不得存在，`ledger_has_no_not_started_rows_at_phase_exit` 在台账层核对这一点，并要求 `not_implemented` 与 `deferred` 行带非空 `reason`、其他行不带；每个 `implemented` 行带 `live`（对应的 `e2e::p5_<b>_live::*` 用例名，或以 `exception: ` 开头的登记例外，P5 末全部是"等凭证"的例外，见路线图 live 验收欠账），`ledger_family_counts_match_the_design_statistics_line` 核对家族统计行与台账一致。
 
@@ -7205,7 +7205,7 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `lm_studio` | OpenAI 兼容·纯配置 | chat, emb, dec | 无 / Bearer | 参数映射（`lm_studio/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `manus` | OpenAI 兼容·有差异 | resp, files | Bearer | Manus agent responses（`manus/responses/transformation.py`） | infra-providers-compat | 否 | 未实现（usage is absent in the answer (the reference defaults it to 0, fail-open billing) and there is no price unit for an agent task） |
 | `maritalk` | OpenAI 兼容·纯配置 | chat | Bearer | `main.py:3375` 走 openai_like，基址 `chat.maritaca.ai/api` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `meta` | OpenAI 兼容·有差异 | chat, resp, msg, rt | Bearer | providers.json 条目 + `meta/realtime/transformation.py`；JSON 所标 img/imgedit/stt 无专门实现，仅属 OpenAI 形通用转发 | infra-providers-compat | 否 | 未实现（two different APIs (api.meta.ai and the Llama API) and the vendor page was not read） |
+| `meta` | OpenAI 兼容·纯配置 | chat | Bearer | 作为 `meta_llama` spec 的别名（Llama API，裁定取 Llama API；api.meta.ai 的 Model API 与 meta realtime 未做） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `meta_llama` | OpenAI 兼容·纯配置 | chat, tc | Bearer | 参数表（`meta_llama/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `microsoft_365_copilot` | 媒体与工具类 | chat（Graph conversation，fake stream） | Azure AD（Graph） | `microsoft_365_copilot/chat/*` | infra-providers-agents | 否 | 未实现（delegated-only beta Graph API, application credentials cannot call it） |
 | `milvus` | 媒体与工具类 | vs | Bearer | `milvus/vector_stores/transformation.py` | infra-providers-vector | 否 | 未实现（vector port shape unverified, ruled not implemented） |
@@ -7241,7 +7241,7 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `ovhcloud` | OpenAI 兼容·有差异 | chat, emb, stt | Bearer | 自定义流解析（`ovhcloud/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `parallel_ai` | OpenAI 兼容·纯配置 | search | x-api-key | `parallel_ai/search/transformation.py` | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `parasail` | OpenAI 兼容·纯配置 | chat, resp | Bearer | providers.json：force_store_false | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
-| `perplexity` | OpenAI 兼容·有差异 | chat, resp, emb, search, dec | Bearer | citations→annotations、搜索计费字段（`perplexity/chat/transformation.py`） | infra-providers-compat | 否 | 未实现（Sonar chat support ended 2026-09-27 and moved to an Agent API with unverified usage fields, awaiting a ruling） |
+| `perplexity` | OpenAI 兼容·有差异 | resp（Agent API） | Bearer | `perplexity/responses/transformation.py`，200 且 status failed 按失败，preset/ 模型前缀不改写；chat、emb、search、dec 未声明（Sonar chat 已停） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `petals` | 原生协议 | tc / chat（prompt 渲染） | 无 | 仅 HTTP `api_base` 模式；本地 `petals` Python 库模式不适用（零 Python，`petals/completion/handler.py:90`） | infra-providers-native | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `pg_vector` | 媒体与工具类 | vs | Bearer（sidecar） | `pg_vector/vector_stores/transformation.py` | infra-providers-vector | 否 | 未实现（SQL only） |
 | `pinstripes` | OpenAI 兼容·纯配置 | chat, resp | Bearer | providers.json：max_completion_tokens→max_tokens | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |

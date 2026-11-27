@@ -1,0 +1,53 @@
+# Perplexity Agent API (plan P5 follow-up to Task 32). Evidence: litellm/llms/perplexity/responses/transformation.py (reference gateway, read 2026-11-27, not recorded) for POST https://api.perplexity.ai/v1/responses, Authorization: Bearer, the supported fields and the 200 answer whose status is failed. The ledger note says Sonar chat support ended 2026-09-27, so chat, embeddings, search and decisions are not declared.
+# The supported fields are the reference's list: max_output_tokens, stream, temperature, top_p, tools, reasoning, instructions and models. The gateway always calls responses with store = false. An answer with status failed arrives as HTTP 200 and fails closed as a server failure. The usage fields were not read beyond the OpenAI shape, the vendor adds a cost object that is kept as an extra and never read. The reference's preset/ model prefix (sent as a preset field instead of a model) is not rewritten, the model name goes out as it is, and a preset field from the client is refused. Nothing settles at zero and the cap is not treated as enforced.
+schema_version = 1
+id = "perplexity"
+display_name = "Perplexity"
+family = "compat_quirks"
+quirks = "perplexity"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.perplexity.ai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+responses = "/responses"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.responses]
+stream = true
+
+[params.responses]
+output_cap = "max_output_tokens"
+supported = ["max_output_tokens", "stream", "temperature", "top_p", "tools", "reasoning", "instructions", "store"]
+
+[params.responses.extra.models]
+type = "array"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

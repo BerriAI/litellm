@@ -1303,15 +1303,15 @@ live = "exception: live acceptance pending until credentials are provided (Task 
 
 [[row]]
 id = "meta"
-family = "OpenAI 兼容·有差异"
+family = "OpenAI 兼容·纯配置"
 crate = "infra-providers-compat"
-mode = "spec_quirks"
+mode = "spec"
 task = "Task 33（D4）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "two different APIs (api.meta.ai and the Llama API) and the vendor page was not read"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "meta_llama"
@@ -1738,10 +1738,10 @@ crate = "infra-providers-compat"
 mode = "spec_quirks"
 task = "Task 32（D3）"
 tier = "T1"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "Sonar chat support ended 2026-09-27 and moved to an Agent API with unverified usage fields, awaiting a ruling"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "petals"

@@ -2,6 +2,7 @@
 # The reference keeps response_format only when its type is json_schema, so only that type is accepted and any other is refused.
 schema_version = 1
 id = "meta_llama"
+aliases = ["meta"]
 display_name = "Meta Llama API"
 family = "compat_config"
 trust = "builtin"
