@@ -15,6 +15,7 @@ use litellm_app::providers::{CredentialStore, ProviderCredentials, TokenSources}
 use litellm_app::secrets::CredentialService;
 use litellm_domain::credential::{CredentialKind, CredentialPayload};
 use litellm_domain::ids::{CredentialId, OrgId};
+use litellm_domain::router::policy::Endpoint;
 use litellm_domain::secret_ref::SecretField;
 use litellm_infra_cloud_auth::CloudIdentities;
 use litellm_infra_cloud_auth::aws::AwsAuthConfig;
@@ -43,6 +44,7 @@ use litellm_util::secret::SecretValue;
 
 const AWS_REGION_PARAM: &str = "region";
 const GDC_ID: &str = "gdc";
+const DATABRICKS_ID: &str = "databricks";
 const DEFAULT_AWS_REGION: &str = "us-east-1";
 
 /// Why the provider registry cannot be assembled.
@@ -206,6 +208,14 @@ impl Providers {
             (
                 CredentialKind::GdchServiceAccount,
                 Arc::new(GdchSource {
+                    store: Arc::clone(&store),
+                    identities: identities.clone(),
+                    egress: self.token_egress.clone(),
+                }),
+            ),
+            (
+                CredentialKind::DatabricksOauth,
+                Arc::new(DatabricksSource {
                     store: Arc::clone(&store),
                     identities,
                     egress: self.token_egress,
@@ -430,6 +440,60 @@ impl TokenSource for GdchSource {
                 .token()
                 .await
                 .map_err(token_failed)?;
+            Ok(ResolvedCredentials::Header {
+                name: HeaderName::from_static("authorization"),
+                value: SecretValue::new(format!("Bearer {}", token.expose())),
+            })
+        })
+    }
+}
+
+/// Databricks: the access token of the credential's service principal. The token is minted for the
+/// credential's workspace, so it is only sent to a deployment whose base URL is that workspace.
+struct DatabricksSource {
+    store: Arc<StoredCredentials>,
+    identities: CloudIdentities,
+    egress: TokenEgress,
+}
+
+impl TokenSource for DatabricksSource {
+    fn resolve<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+        d: &'a DeploymentRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
+        Box::pin(async move {
+            if d.provider != DATABRICKS_ID {
+                return Err(refused(row));
+            }
+            let CredentialPayload::DatabricksOauth(principal) =
+                self.store.open(row).await.map_err(failed)?
+            else {
+                return Err(refused(row));
+            };
+            let Endpoint::Url { base_url } = &d.endpoint else {
+                return Err(refused(row));
+            };
+            let secret = self
+                .store
+                .secret(row, principal.client_secret)
+                .await
+                .map_err(failed)?;
+            let token_failed = |error: litellm_infra_cloud_auth::CloudAuthError| {
+                tracing::error!(credential = %row.id, %error, "a databricks access token cannot be obtained");
+                TokenSourceError("a databricks access token cannot be obtained")
+            };
+            let auth = self
+                .identities
+                .databricks_m2m(&self.egress, &principal.host, &principal.client_id, &secret)
+                .map_err(token_failed)?;
+            if !auth.serves(base_url) {
+                tracing::error!(credential = %row.id, "a databricks credential is bound to another workspace than the deployment's");
+                return Err(TokenSourceError(
+                    "the credential is bound to another workspace",
+                ));
+            }
+            let token = auth.token().await.map_err(token_failed)?;
             Ok(ResolvedCredentials::Header {
                 name: HeaderName::from_static("authorization"),
                 value: SecretValue::new(format!("Bearer {}", token.expose())),

@@ -10,10 +10,12 @@ use std::time::Duration;
 use litellm_util::secret::SecretValue;
 use moka::sync::Cache;
 use sha2::{Digest, Sha256};
+use url::Url;
 
 use crate::CloudAuthError;
 use crate::aws::{AwsAuth, AwsAuthConfig};
 use crate::azure::AzureAuth;
+use crate::client_credentials::DatabricksM2mAuth;
 use crate::gdch::GdchAuth;
 use crate::token_http::TokenEgress;
 
@@ -21,12 +23,13 @@ const CAPACITY: u64 = 1024;
 const IDLE: Duration = Duration::from_secs(3600);
 const NO_OWN_AWS_IDENTITY: &str = "an organization's aws credential carries no keys of its own";
 
-/// The AWS, Azure and GDCH identities of the stored credentials in use.
+/// The AWS, Azure, GDCH and Databricks identities of the stored credentials in use.
 #[derive(Clone)]
 pub struct CloudIdentities {
     aws: Cache<[u8; 32], Arc<AwsAuth>>,
     azure: Cache<[u8; 32], Arc<AzureAuth>>,
     gdch: Cache<[u8; 32], Arc<GdchAuth>>,
+    databricks: Cache<[u8; 32], Arc<DatabricksM2mAuth>>,
 }
 
 impl Default for CloudIdentities {
@@ -83,6 +86,7 @@ impl CloudIdentities {
             aws: cache(),
             azure: cache(),
             gdch: cache(),
+            databricks: cache(),
         }
     }
 
@@ -130,6 +134,28 @@ impl CloudIdentities {
             .try_get_with(key, || {
                 GdchAuth::new(egress.clone(), service_account_json, audience.to_owned())
                     .map(Arc::new)
+            })
+            .map_err(|error| (*error).clone())
+    }
+
+    /// The Databricks service principal `client_id` of the workspace `host`.
+    pub fn databricks_m2m(
+        &self,
+        egress: &TokenEgress,
+        host: &Url,
+        client_id: &str,
+        client_secret: &SecretValue,
+    ) -> Result<Arc<DatabricksM2mAuth>, CloudAuthError> {
+        let key = digest(&[host.as_str(), client_id, client_secret.expose()]);
+        self.databricks
+            .try_get_with(key, || {
+                DatabricksM2mAuth::new(
+                    egress.clone(),
+                    host,
+                    client_id.to_owned(),
+                    client_secret.clone(),
+                )
+                .map(Arc::new)
             })
             .map_err(|error| (*error).clone())
     }

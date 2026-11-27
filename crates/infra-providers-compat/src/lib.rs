@@ -136,6 +136,7 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("volcengine", include_str!("../specs/volcengine.toml")),
     ("bytez", include_str!("../specs/bytez.toml")),
     ("snowflake", include_str!("../specs/snowflake.toml")),
+    ("databricks", include_str!("../specs/databricks.toml")),
     (
         "bedrock_mantle",
         include_str!("../specs/bedrock_mantle.toml"),
