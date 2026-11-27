@@ -53,6 +53,19 @@ def has_hidden_params(obj: object) -> bool:
     return hasattr(obj, "_hidden_params")
 
 
+def resolve_model_provider_for_cost(model: str, custom_llm_provider: str | None = None) -> tuple[str, str]:
+    """Resolve model and provider without running OAuth device login for declared providers."""
+    from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+
+    declared: Final = declared_authenticating_provider(model, custom_llm_provider)
+    if declared is not None:
+        return model.removeprefix(f"{declared}/"), declared
+    resolved_model, resolved_provider, _, _ = litellm.get_llm_provider(
+        model=model, custom_llm_provider=custom_llm_provider
+    )
+    return resolved_model, resolved_provider
+
+
 def get_provider_for_cost_calc(
     model: str | None,
     custom_llm_provider: str | None = None,
@@ -62,14 +75,14 @@ def get_provider_for_cost_calc(
     if model is None:
         return None
     try:
-        _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=model)
+        _, resolved_provider = resolve_model_provider_for_cost(model=model)
     except Exception as e:
         verbose_logger.debug(
             "litellm.cost.dispatch.py::_get_provider_for_cost_calc() - Error inferring custom_llm_provider - %s", e
         )
         return None
 
-    return custom_llm_provider
+    return resolved_provider
 
 
 def get_hidden_str_for_cost_calc(hidden_params: object, key: str) -> str | None:

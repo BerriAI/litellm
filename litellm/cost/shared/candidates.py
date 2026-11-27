@@ -3,11 +3,13 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Final
 
-import litellm
 from litellm import verbose_logger
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE, NO_HIDDEN_VALUE, SupportsGetWithDefault
 from litellm.cost.shared.cost_request import Candidate, CostRequest, ResolvedCandidate
-from litellm.cost.shared.model_resolution import ai21_catalog_candidates
+from litellm.cost.shared.model_resolution import (
+    ai21_catalog_candidates,
+    resolve_model_provider_for_cost,
+)
 from litellm.cost.shared.response_costs import model_is_none_error
 from litellm.cost.shared.response_usage import ResponseTokenCounts, response_token_counts
 from litellm.litellm_core_utils.core_helpers import require_attributes
@@ -111,7 +113,7 @@ def _response_stated_region(hidden_params: object, region_name: str | None) -> s
 
 def _inferred_model_and_provider(model: str) -> tuple[str, str | None]:
     try:
-        stripped_model, provider, _, _ = litellm.get_llm_provider(model=model)
+        stripped_model, provider = resolve_model_provider_for_cost(model=model)
     except Exception as e:  # noqa: BLE001  # a model name with no known provider is still priced by its name
         verbose_logger.debug("completion_cost() - Error inferring custom_llm_provider - %s", e)
         return model, None
