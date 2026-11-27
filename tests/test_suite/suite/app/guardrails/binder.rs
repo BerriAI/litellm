@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_app::auth::AuthError;
@@ -22,6 +23,7 @@ use litellm_app::guardrails::resolver::{
 use litellm_app::guardrails::runner::GuardrailRunner;
 use litellm_app::guardrails::stream::StreamLimits;
 use litellm_app::guardrails::verdicts::VerdictSink;
+use litellm_app::inference::ResponseBody;
 use litellm_app::plugins::PluginRejection;
 use litellm_app::{OsRandom, SystemClock};
 use litellm_domain::admission::models::ModelGroupKind;
@@ -56,7 +58,9 @@ use url::Url;
 
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::attached::call;
-use crate::app::inference::rig::{Edit, Rig, STUB, base_of, binding, closed_base, closed_port};
+use crate::app::inference::rig::{
+    Edit, Rig, STUB, base_of, binding, closed_base, closed_port, delta,
+};
 use crate::app::inference::success::PRICED_MODEL;
 use crate::app::integrations::delivery::Recorder;
 use crate::support::bounded;
@@ -1395,6 +1399,39 @@ async fn a_reversible_instance_not_mounted_for_both_pre_and_post_call_refuses_th
             );
             rig.close().await;
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_streamed_response_of_a_reversible_instance_reaches_the_client_restored() {
+    bounded(async {
+        let (rig, _seen) = vault_rig("binder_vault_stream", &["pre_call", "post_call"]).await;
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            delta(json!({ "role": "assistant", "content": "" })),
+            delta(json!({ "content": "contact <PRO" })),
+            delta(json!({ "content": "BE_1> today" })),
+        ]);
+        let streamed = json!({
+            "model": "home-vault",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hi" }],
+        });
+        let (_request, outcome) = call(&rig, streamed).await;
+        let ResponseBody::Stream(mut body) = outcome.unwrap().body else {
+            panic!("a stream was expected");
+        };
+        let mut wire = String::new();
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(20), body.next())
+            .await
+            .expect("the stream stalled")
+        {
+            wire.push_str(&String::from_utf8_lossy(&frame));
+        }
+        assert!(wire.contains("original value"), "{wire}");
+        assert!(!wire.contains("PROBE_1"), "{wire}");
+        rig.close().await;
     })
     .await;
 }
