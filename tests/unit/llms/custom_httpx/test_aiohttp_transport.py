@@ -76,13 +76,12 @@ class MockAiohttpResponse:
     def __init__(
         self,
         status=200,
-        headers=None,
         content_chunks=None,
         exception_to_raise=None,
         exception_at_chunk=None,
     ):
         self.status = status
-        self.headers = headers or {}
+        self.raw_headers = ()
         self.closed = False
         self.connection = None
         self.content = MockContent(
@@ -404,7 +403,7 @@ async def test_handle_async_request_uses_env_proxy(monkeypatch):
 
             class Resp:
                 status = 200
-                headers = {}
+                raw_headers = ()
 
                 async def __aenter__(self):
                     return self
@@ -452,7 +451,7 @@ async def test_handle_async_request_empty_body_sends_no_data():
 
             class Resp:
                 status = 200
-                headers = {}
+                raw_headers = ()
 
                 async def __aenter__(self):
                     return self
@@ -516,7 +515,7 @@ async def test_handle_async_request_uses_env_proxy_per_url(monkeypatch):
 
             class Resp:
                 status = 200
-                headers = {}
+                raw_headers = ()
 
                 async def __aenter__(self):
                     return self
@@ -574,7 +573,7 @@ def _make_mock_response(should_fail=False, fail_count={"count": 0}):
 
     class MockResp:
         status = 200
-        headers = {}
+        raw_headers = ()
 
         async def __aenter__(self):
             if should_fail and fail_count["count"] < 1:
@@ -1362,6 +1361,39 @@ async def test_reset_after_request_is_not_replayed(monkeypatch: pytest.MonkeyPat
             assert len(received_requests) == 1
     finally:
         await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_a_non_ascii_response_header_reaches_the_caller_intact(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiohttp import web
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    expiration: Final = 'expiry-date="Wed, 26 May 2027 16:00:00 GMT", rule-id="180day自动清理"'
+
+    async def signed_video(_request: web.Request) -> web.Response:
+        return web.Response(body=b"mp4 bytes", headers={"x-tos-expiration": expiration})
+
+    app: Final = web.Application()
+    app.router.add_get("/video.mp4", signed_video)
+    runner: Final = web.AppRunner(app)
+    await runner.setup()
+    sock: Final = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port: Final[int] = sock.getsockname()[1]
+    await web.SockSite(runner, sock).start()
+    client: Final = httpx.AsyncClient(transport=LiteLLMAiohttpTransport(client=aiohttp.ClientSession))
+    try:
+        response: Final = await client.get(f"http://127.0.0.1:{port}/video.mp4")
+
+        assert (response.status_code, response.content, response.headers["x-tos-expiration"]) == (
+            200,
+            b"mp4 bytes",
+            expiration,
+        ), response.headers
+    finally:
+        await client.aclose()
+        await runner.cleanup()
 
 
 async def _new_session() -> aiohttp.ClientSession:
