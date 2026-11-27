@@ -747,3 +747,118 @@ async fn a_get_search_runs_without_a_key_only_where_the_spec_makes_it_optional()
         }
     }
 }
+
+fn dataforseo_answer(items: Value) -> Value {
+    json!({
+        "status_code": 20000,
+        "tasks": [{"status_code": 20000, "result": [{"items": items}]}]
+    })
+}
+
+#[tokio::test]
+async fn dataforseo_sends_one_task_with_defaults_and_keeps_the_organic_items_only() {
+    let rig = rig_for("dataforseo").await;
+    rig.server.queue(Reply::json(
+        200,
+        &dataforseo_answer(json!([
+            {"type": "organic", "title": "a", "url": "https://a.test", "description": "d"},
+            {"type": "people_also_ask", "items": []},
+            {"type": "organic", "title": "b", "url": "https://b.test", "description": "e"}
+        ])),
+    ));
+    let (response, usage) = rig
+        .search(json!({"query": "rust", "max_results": 4, "device": "mobile"}))
+        .await
+        .unwrap();
+    assert_eq!(queries(&usage), Some(Decimal::ONE));
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.method, "POST");
+    assert_eq!(sent.path, "/v3/serp/google/organic/live/advanced");
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Basic {SECRET}").as_str())
+    );
+    assert_eq!(
+        sent.json(),
+        json!([{
+            "keyword": "rust", "depth": 4, "language_code": "en", "location_code": 2250,
+            "device": "mobile"
+        }])
+    );
+    let results = serde_json::from_str::<Vec<Value>>(response.results.get()).unwrap();
+    let urls: Vec<&str> = results
+        .iter()
+        .map(|row| row["url"].as_str().unwrap())
+        .collect();
+    assert_eq!(urls, ["https://a.test", "https://b.test"]);
+
+    rig.server
+        .queue(Reply::json(200, &dataforseo_answer(json!([]))));
+    rig.search(json!({"query": "q", "language_code": "de", "location_code": 2276}))
+        .await
+        .unwrap();
+    let body = rig.server.requests()[1].json();
+    assert_eq!(body[0]["language_code"], "de");
+    assert_eq!(body[0]["location_code"], 2276);
+}
+
+#[tokio::test]
+async fn dataforseo_refuses_what_moves_its_price_or_its_wire_cannot_carry_before_sending() {
+    for request in [
+        json!({"query": "q", "max_results": 11}),
+        json!({"query": "q", "country": "us"}),
+        json!({"query": "q", "search_domain_filter": ["a.test"]}),
+        json!({"query": "q", "search_recency_filter": "day"}),
+        json!({"query": "q", "max_tokens": 5}),
+        json!({"query": "q", "domain": "a.test"}),
+        json!({"query": "q", "language_code": 1}),
+        json!({"query": "q", "location_code": "2250"}),
+        json!({"query": "q", "device": 1}),
+        json!({"query": ["a", "b"]}),
+    ] {
+        let rig = rig_for("dataforseo").await;
+        let error = rig.search(request.clone()).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{request}"
+        );
+        assert!(rig.server.requests().is_empty(), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn dataforseo_fails_closed_on_every_body_status_but_the_success_code() {
+    for answer in [
+        json!({"status_code": 40101, "tasks": []}),
+        json!({"status_code": 20000, "tasks": [{"status_code": 40501, "result": null}]}),
+        json!({"status_code": 20000, "tasks": [{"status_code": 20100, "result": []}]}),
+    ] {
+        let rig = rig_for("dataforseo").await;
+        rig.server.queue(Reply::json(200, &answer));
+        let error = rig.search(json!({"query": "q"})).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{answer}"
+        );
+        assert!(error.provider_code.is_some(), "{answer}");
+    }
+    for answer in [
+        json!({"status_code": 20000, "tasks": []}),
+        json!({"status_code": 20000, "tasks": [
+            {"status_code": 20000, "result": []}, {"status_code": 20000, "result": []}
+        ]}),
+        json!({"status_code": 20000, "tasks": [{"status_code": 20000, "result": null}]}),
+        json!({"unexpected": true}),
+    ] {
+        let rig = rig_for("dataforseo").await;
+        rig.server.queue(Reply::json(200, &answer));
+        let error = rig.search(json!({"query": "q"})).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent, error.provider_code),
+            (UpstreamErrorClass::Server, true, None),
+            "{answer}"
+        );
+    }
+}

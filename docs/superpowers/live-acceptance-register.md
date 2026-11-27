@@ -990,3 +990,7 @@ azure 的模型级端点（images generations 与 edits、audio transcriptions�
 ## 74. P5 跟进批 C-2（2026-11-25，Python 参考，未录制）
 
 infinity、serper、nimble、brave、searchapi、searxng、tinyfish、apiserpent 来自仓库当前 Python 实现，没有对厂商页或实机的核对。需要实机核对的点：searchapi 是否接受 `Authorization: Bearer` 取代查询串里的 `api_key`（这里只发头，Python 发查询串）；nimble 的字段只来自 Python 示例，数量上限 10 是网关取值；apiserpent 的计费未读，quick 端点的数量上限 10 是网关取值；searxng 要自建实例，`format=json` 必须被该实例启用，带 `max_results` 的请求被拒绝；tinyfish 同样拒绝 `max_results`；brave 只读 `web.results`。infinity 与 searxng 是内置本机 spec，部署仍需 platform_admin 的私网放行。别名接线的五个变体行（aiohttp_openai、text-completion-openai、azure_text、cohere_chat、ollama_chat）只做名字解析，真实调用在各自父适配器的录制里覆盖。
+
+## 75. P5 跟进批 C-3（2026-11-27，Python 参考，未录制）
+
+dataforseo 来自仓库当前 Python 实现，没有对厂商页或实机的核对。需要实机核对的点：部署密钥是 login:password 的 base64，网关只发 `Basic {key}`（Python 由 login 与 password 现算）；depth 上限 10 是网关取值，对应厂商按每十条结果计价；body 里 status_code 的错误表没有读，除 20000 外一律按服务端失败并带上该码，不做细分。
