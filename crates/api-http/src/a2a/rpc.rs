@@ -36,7 +36,10 @@ fn json(status: u16, value: &Value) -> Response {
     json_response(status, value)
 }
 
-fn event_stream(events: BoxStream<'static, Result<Bytes, io::Error>>, keepalive: Option<Duration>) -> Response {
+fn event_stream(
+    events: BoxStream<'static, Result<Bytes, io::Error>>,
+    keepalive: Option<Duration>,
+) -> Response {
     let events = match keepalive {
         Some(every) => with_keepalive(events, every),
         None => events,

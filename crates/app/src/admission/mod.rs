@@ -52,10 +52,11 @@ use litellm_domain::billing::{
 use litellm_domain::cost::bound::{Unboundable, UpperBound, output_cap};
 use litellm_domain::error::DomainError;
 use litellm_domain::ids::{
-    DeploymentId, EndUserId, InstanceId, McpServerId, McpToolId, ModelGroupId, OperationId, TagId,
+    DeploymentId, EndUserId, InstanceId, McpServerId, McpToolId, ModelGroupId, OperationId, OrgId,
+    TagId,
 };
 use litellm_domain::license::feature::FeatureId;
-use litellm_domain::limits::{LimitScope, RateLimits, ScopeKind, TpmBasis};
+use litellm_domain::limits::{Budget, BudgetPeriod, LimitScope, RateLimits, ScopeKind, TpmBasis};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::mcp::server::ApprovalStatus;
 use litellm_domain::money::Money;
@@ -197,6 +198,31 @@ impl AdmissionShape {
         billable: false,
         checks_model_access: false,
     };
+}
+
+/// The limits of an agent session that apply to one call (design §8.23.7): the session budget the
+/// operations reserve against and the number of iterations the session may make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLimits {
+    pub id: String,
+    pub max_budget: Option<Money>,
+    pub max_iterations: Option<u64>,
+}
+
+/// The budget scope of a session: one account for the life of the session, kept per organization so
+/// that two organizations using the same session id never share it.
+fn session_scope(org: OrgId, session: &SessionLimits) -> Option<EffectiveScope> {
+    let hard_limit = session.max_budget?;
+    Some(EffectiveScope {
+        scope: LimitScope::owner(ScopeKind::AgentSession, format!("{org}:{}", session.id)),
+        budget: Some(Budget {
+            hard_limit: Some(hard_limit),
+            soft_limit: None,
+            period: BudgetPeriod::Total,
+        }),
+        rate: None,
+        policy_version: 0,
+    })
 }
 
 /// One operation of a call plan (§8.18.8: the main call, its attached operations, fan-out parts).
@@ -420,6 +446,9 @@ impl AdmissionFailure {
         match self {
             AdmissionFailure::RateLimited(r) if r.limit_is_zero => "limit_is_zero",
             AdmissionFailure::RateLimited(_) => "rate_limited",
+            AdmissionFailure::BudgetExceeded { scope } if scope.kind == ScopeKind::AgentSession => {
+                "session_budget_exceeded"
+            }
             AdmissionFailure::BudgetExceeded { .. } => "budget_exceeded",
             AdmissionFailure::ModelNotAllowed => "model_not_allowed",
             AdmissionFailure::Blocked(_) => "blocked",
@@ -1098,7 +1127,21 @@ where
         shape: AdmissionShape,
         plan: CallPlan,
     ) -> Result<Ticket, AdmissionFailure> {
-        let pending = self.pending(p, shape, plan).await?;
+        let pending = self.pending(p, shape, plan, None).await?;
+        self.write(pending).await
+    }
+
+    /// [`admit`](Self::admit) for a call of an agent session: its iteration is counted first (a call
+    /// that is refused later counts too), and its budget is one more scope the operations reserve
+    /// against.
+    pub async fn admit_session(
+        &self,
+        p: &Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        session: &SessionLimits,
+    ) -> Result<Ticket, AdmissionFailure> {
+        let pending = self.pending(p, shape, plan, Some(session)).await?;
         self.write(pending).await
     }
 
@@ -1185,16 +1228,27 @@ where
         p: &Principal,
         shape: AdmissionShape,
         plan: CallPlan,
+        session: Option<&SessionLimits>,
     ) -> Result<Pending, AdmissionFailure> {
         let snap = self.ready(p, &Action::Inference)?;
         let (org, team) = chain(&snap, p)?;
+        if let Some(session) = session {
+            self.count_iteration(p, session).await?;
+        }
         let team_scope = p.facts.team.scope.clone();
         let (mut facts, tags) = with_tags(&p.facts, org, team, &p.key_admission, &plan.tags)?;
         scopes_of(shape, &facts, plan.served_group).map_err(rejected)?;
         let end_user = self
             .bind_end_user(p, org, team, &plan.end_user, &mut facts)
             .await?;
-        let scopes = scopes_of(shape, &facts, plan.served_group).map_err(rejected)?;
+        let scopes = [
+            scopes_of(shape, &facts, plan.served_group).map_err(rejected)?,
+            session
+                .and_then(|session| session_scope(p.org, session))
+                .into_iter()
+                .collect(),
+        ]
+        .concat();
         if let Some(reason) = &plan.unboundable
             && scopes
                 .iter()
@@ -1248,6 +1302,39 @@ where
             batch: to_port_batch(p, end_user, tags, &budgets, ops, plan.admit_effects),
             team_scope,
         })
+    }
+
+    /// Counts one iteration of the session (a call that fails later counts too); the call after the
+    /// last allowed one is refused. A limiter that cannot answer refuses the call.
+    async fn count_iteration(
+        &self,
+        p: &Principal,
+        session: &SessionLimits,
+    ) -> Result<(), AdmissionFailure> {
+        let Some(max) = session.max_iterations else {
+            return Ok(());
+        };
+        let rejected = || {
+            let scope =
+                LimitScope::owner(ScopeKind::AgentSession, format!("{}:{}", p.org, session.id));
+            AdmissionFailure::RateLimited(Box::new(RateLimitRejection {
+                message: format!("Max iterations limit exceeded for {scope}. Limit: {max}"),
+                headers: RateLimitHeaders::default(),
+                kind: LimitKind::IterationCap,
+                retry_after: None,
+                reset_at: None,
+                limit_is_zero: max == 0,
+                scope,
+            }))
+        };
+        match self.limiter.incr_iterations(p.org, &session.id, max).await {
+            Ok(litellm_domain::ratelimit::LimitCheck::Admit) => Ok(()),
+            Ok(_) => Err(rejected()),
+            Err(error) => {
+                tracing::warn!(event = "iteration_counter_unavailable", %error);
+                Err(AdmissionFailure::RateLimiterUnavailable)
+            }
+        }
     }
 
     /// The end user the request's identities resolve to; its scopes join `facts`.
@@ -1337,7 +1424,7 @@ where
         shape: AdmissionShape,
         plan: CallPlan,
     ) -> Result<Ticket, AdmissionFailure> {
-        let pending = self.pending(p, shape, plan).await?;
+        let pending = self.pending(p, shape, plan, None).await?;
         let Some(batch) = pending.batch.clone() else {
             return Err(AdmissionFailure::InvalidPlan(
                 "a turn to arm has billable operations".to_owned(),
@@ -1373,7 +1460,7 @@ where
         next: CallPlan,
         actual_tokens: u64,
     ) -> Result<Ticket, Box<NotArmed>> {
-        let pending = match self.pending(p, shape, next).await {
+        let pending = match self.pending(p, shape, next, None).await {
             Ok(pending) => pending,
             Err(failure) => return Err(Box::new(NotArmed { prev, failure })),
         };

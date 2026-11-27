@@ -35,7 +35,10 @@ use crate::support::bounded;
 enum Next {
     Json(u16, Value),
     NotFound,
-    Events { frames: Vec<&'static str>, stall: Duration },
+    Events {
+        frames: Vec<&'static str>,
+        stall: Duration,
+    },
 }
 
 struct Stub {
@@ -44,7 +47,10 @@ struct Stub {
     calls: Mutex<Vec<(String, String, Vec<u8>)>>,
 }
 
-fn stream_of(frames: Vec<&'static str>, stall: Duration) -> BoxStream<'static, Result<Bytes, io::Error>> {
+fn stream_of(
+    frames: Vec<&'static str>,
+    stall: Duration,
+) -> BoxStream<'static, Result<Bytes, io::Error>> {
     stream::iter(frames)
         .map(|frame| Ok(Bytes::from_static(frame.as_bytes())))
         .chain(stream::once(async move {
@@ -66,7 +72,12 @@ impl AgentCalls for Stub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((agent.to_owned(), gateway_url.to_owned()));
-        match self.next.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+        match self
+            .next
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
             Next::NotFound => Err(AppError::NotFound),
             _ => Ok(json!({"name": "planner", "url": gateway_url})),
         }
@@ -81,8 +92,16 @@ impl AgentCalls for Stub {
         self.calls
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((agent.to_owned(), request.gateway_url.clone(), request.body.to_vec()));
-        let next = self.next.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            .push((
+                agent.to_owned(),
+                request.gateway_url.clone(),
+                request.body.to_vec(),
+            ));
+        let next = self
+            .next
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let body = match next {
             Next::NotFound => return Err(AppError::NotFound),
             Next::Json(status, value) => AgentBody::Json { status, value },
@@ -103,7 +122,12 @@ fn stub(next: Next) -> Arc<Stub> {
     })
 }
 
-fn app(site: &Site, service: &Arc<Stub>, keepalive: Option<Duration>, max_body: usize) -> axum::Router {
+fn app(
+    site: &Site,
+    service: &Arc<Stub>,
+    keepalive: Option<Duration>,
+    max_body: usize,
+) -> axum::Router {
     router(A2aApi {
         auth: Arc::new(ViaServices(site.rig.services())),
         service: Arc::clone(service),
@@ -128,14 +152,21 @@ const RPC: &str = r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{}
 async fn every_route_authenticates_and_the_card_names_the_gateway() {
     bounded(async {
         let site = Site::open("http_a2a_routes", Setup::default(), 100).await;
-        let service = stub(Next::Json(200, json!({"jsonrpc": "2.0", "id": 1, "result": {}})));
+        let service = stub(Next::Json(
+            200,
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        ));
         let app = app(&site, &service, None, 1024);
         let key = site.key().to_owned();
         let card_paths = [
             "/a2a/planner/.well-known/agent-card.json",
             "/a2a/planner/.well-known/agent.json",
         ];
-        let invoke_paths = ["/a2a/planner", "/a2a/planner/message/send", "/v1/a2a/planner/message/send"];
+        let invoke_paths = [
+            "/a2a/planner",
+            "/a2a/planner/message/send",
+            "/v1/a2a/planner/message/send",
+        ];
 
         for path in card_paths {
             let (status, _, _) = send(&app, request("GET", path, None, Body::empty())).await;
@@ -145,33 +176,47 @@ async fn every_route_authenticates_and_the_card_names_the_gateway() {
             let (status, _, _) = send(&app, request("POST", path, None, Body::from(RPC))).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
         }
-        assert!(service.cards.lock().unwrap().is_empty() && service.calls.lock().unwrap().is_empty());
+        assert!(
+            service.cards.lock().unwrap().is_empty() && service.calls.lock().unwrap().is_empty()
+        );
 
         for path in card_paths {
-            let (status, _, body) = send(&app, request("GET", path, Some(&key), Body::empty())).await;
+            let (status, _, body) =
+                send(&app, request("GET", path, Some(&key), Body::empty())).await;
             assert_eq!(status, StatusCode::OK, "{path}");
             assert_eq!(json_of(&body)["url"], "https://gw.example.com/a2a/planner");
         }
         for path in invoke_paths {
-            let (status, _, body) = send(&app, request("POST", path, Some(&key), Body::from(RPC))).await;
+            let (status, _, body) =
+                send(&app, request("POST", path, Some(&key), Body::from(RPC))).await;
             assert_eq!(status, StatusCode::OK, "{path}");
             assert_eq!(json_of(&body)["jsonrpc"], "2.0");
         }
         let calls = service.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 3);
         assert!(calls.iter().all(|(agent, url, body)| {
-            agent == "planner" && url == "https://gw.example.com/a2a/planner" && body == RPC.as_bytes()
+            agent == "planner"
+                && url == "https://gw.example.com/a2a/planner"
+                && body == RPC.as_bytes()
         }));
 
         let (status, _, _) = send(
             &app,
-            request("GET", "/a2a/my%20agent/.well-known/agent.json", Some(&key), Body::empty()),
+            request(
+                "GET",
+                "/a2a/my%20agent/.well-known/agent.json",
+                Some(&key),
+                Body::empty(),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         let cards = service.cards.lock().unwrap().clone();
         assert_eq!(cards.last().unwrap().0, "my agent");
-        assert_eq!(cards.last().unwrap().1, "https://gw.example.com/a2a/my%20agent");
+        assert_eq!(
+            cards.last().unwrap().1,
+            "https://gw.example.com/a2a/my%20agent"
+        );
         site.close().await;
     })
     .await;
@@ -179,19 +224,29 @@ async fn every_route_authenticates_and_the_card_names_the_gateway() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn an_unknown_agent_is_a_json_rpc_404_on_the_invoke_routes_and_the_error_envelope_on_the_card() {
+async fn an_unknown_agent_is_a_json_rpc_404_on_the_invoke_routes_and_the_error_envelope_on_the_card()
+ {
     bounded(async {
         let site = Site::open("http_a2a_not_found", Setup::default(), 100).await;
         let service = stub(Next::NotFound);
         let app = app(&site, &service, None, 1024);
         let key = site.key().to_owned();
-        let (status, _, body) = send(&app, request("POST", "/a2a/ghost", Some(&key), Body::from(RPC))).await;
+        let (status, _, body) = send(
+            &app,
+            request("POST", "/a2a/ghost", Some(&key), Body::from(RPC)),
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(json_of(&body)["error"]["code"], -32000);
         assert_eq!(json_of(&body)["jsonrpc"], "2.0");
         let (status, _, body) = send(
             &app,
-            request("GET", "/a2a/ghost/.well-known/agent.json", Some(&key), Body::empty()),
+            request(
+                "GET",
+                "/a2a/ghost/.well-known/agent.json",
+                Some(&key),
+                Body::empty(),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -214,7 +269,11 @@ async fn event_streams_are_served_as_sse_and_idle_ones_get_keepalive_comments() 
         let key = site.key().to_owned();
 
         let plain = app(&site, &service, None, 1024);
-        let (status, headers, body) = send(&plain, request("POST", "/a2a/planner", Some(&key), Body::from(RPC))).await;
+        let (status, headers, body) = send(
+            &plain,
+            request("POST", "/a2a/planner", Some(&key), Body::from(RPC)),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(header_of(&headers, "content-type"), "text/event-stream");
         assert!(headers.get("x-accel-buffering").is_none());
@@ -222,12 +281,23 @@ async fn event_streams_are_served_as_sse_and_idle_ones_get_keepalive_comments() 
         assert!(text.contains("first") && !text.contains(": ping"), "{text}");
 
         let pinged = app(&site, &service, Some(Duration::from_millis(50)), 1024);
-        let (_, headers, body) = send(&pinged, request("POST", "/a2a/planner", Some(&key), Body::from(RPC))).await;
+        let (_, headers, body) = send(
+            &pinged,
+            request("POST", "/a2a/planner", Some(&key), Body::from(RPC)),
+        )
+        .await;
         assert_eq!(header_of(&headers, "x-accel-buffering"), "no");
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains(": ping"), "{text}");
-        let data: Vec<&str> = text.lines().filter(|line| line.starts_with("data: ")).collect();
-        assert_eq!(data, ["data: {\"first\":true}", "data: {\"end\":true}"], "the real events are not lost or reordered: {text}");
+        let data: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("data: "))
+            .collect();
+        assert_eq!(
+            data,
+            ["data: {\"first\":true}", "data: {\"end\":true}"],
+            "the real events are not lost or reordered: {text}"
+        );
         site.close().await;
     })
     .await;
@@ -241,7 +311,11 @@ async fn a_body_over_the_limit_is_413_and_never_reaches_the_service() {
         let service = stub(Next::Json(200, json!({})));
         let app = app(&site, &service, None, 16);
         let key = site.key().to_owned();
-        let (status, _, _) = send(&app, request("POST", "/a2a/planner", Some(&key), Body::from(RPC))).await;
+        let (status, _, _) = send(
+            &app,
+            request("POST", "/a2a/planner", Some(&key), Body::from(RPC)),
+        )
+        .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert!(service.calls.lock().unwrap().is_empty());
         site.close().await;

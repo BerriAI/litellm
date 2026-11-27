@@ -32,7 +32,9 @@ fn headers_of(parts: &http::request::Parts) -> Vec<(String, String)> {
     parts
         .headers
         .iter()
-        .filter_map(|(name, value)| Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned())))
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+        })
         .collect()
 }
 
@@ -66,7 +68,10 @@ where
         &api.identity_header_names,
         &api.webhook_header_names,
     );
-    Ok(api.auth.authenticate_inference(creds.as_ref(), &ctx).await?)
+    Ok(api
+        .auth
+        .authenticate_inference(creds.as_ref(), &ctx)
+        .await?)
 }
 
 pub(super) async fn card<A, S>(

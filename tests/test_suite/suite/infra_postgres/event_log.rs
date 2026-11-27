@@ -244,6 +244,9 @@ pub(super) fn usage_event(n: u64, org: Ulid, team: Ulid, key: Option<Ulid>) -> U
         timeline: None,
         error: None,
         adjusts_event_id: None,
+        agent_actor_id: None,
+        agent_target_id: None,
+        agent_billing_id: None,
     }
 }
 

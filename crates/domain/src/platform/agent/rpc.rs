@@ -105,8 +105,6 @@ pub fn push_url_ok(url: &Url) -> bool {
 
 /// The longest method name echoed back in a refusal.
 const METHOD_ECHO_MAX: usize = 64;
-/// How deep a push configuration is searched for callback urls.
-const PUSH_SEARCH_DEPTH: usize = 8;
 
 /// A JSON-RPC 2.0 request that names a method the gateway serves.
 #[derive(Debug, Clone, PartialEq)]
@@ -157,35 +155,35 @@ fn needs_message(method: Method) -> bool {
     matches!(method, Method::MessageSend | Method::MessageStream)
 }
 
-fn push_url_values(value: &Value, depth: usize, found: &mut Vec<Value>) {
-    if depth > PUSH_SEARCH_DEPTH {
-        return;
-    }
-    if let Value::Object(map) = value {
-        for (key, inner) in map {
-            if key == "url" {
-                found.push(inner.clone());
-            }
-            push_url_values(inner, depth + 1, found);
-        }
-    }
+const PUSH_KEYS: [&str; 2] = ["pushNotificationConfig", "taskPushNotificationConfig"];
+
+/// The push configurations a request carries: under `pushNotificationConfig` (or the 1.0 name) of
+/// the params and of their `configuration`, and for a configuration set the params themselves.
+/// Only these places are read, so a `url` in a message part is never taken for a callback.
+fn push_configs(params: &Value, is_set: bool) -> Vec<&Value> {
+    let containers = [Some(params), params.get("configuration")];
+    let keyed = containers
+        .into_iter()
+        .flatten()
+        .flat_map(|container| PUSH_KEYS.iter().filter_map(|key| container.get(*key)));
+    is_set.then_some(params).into_iter().chain(keyed).collect()
 }
 
-/// Every callback url of a push notification configuration must be https and not an internal
-/// address. A `url` that is not a string, or a `pushNotificationConfig` that is not an object, is
-/// refused, so a shape the gateway cannot read never reaches the agent.
-fn check_push_params(id: &Value, params: &Value) -> Result<(), RpcFailure> {
+/// Every callback url of a push configuration must be https and not an internal address. A
+/// configuration that is not an object, or a `url` that is not a string, is refused, so a shape
+/// the gateway cannot read never reaches the agent.
+fn check_push_params(id: &Value, params: &Value, is_set: bool) -> Result<(), RpcFailure> {
     let invalid = |message: &str| RpcFailure::new(id, ErrorCode::InvalidParams, message);
-    if params
-        .get("pushNotificationConfig")
-        .is_some_and(|config| !config.is_object())
-    {
-        return Err(invalid("pushNotificationConfig must be an object"));
-    }
-    let mut urls = Vec::new();
-    push_url_values(params, 0, &mut urls);
-    for value in urls {
-        let Some(text) = value.as_str() else {
+    for config in push_configs(params, is_set) {
+        let Some(fields) = config.as_object() else {
+            return Err(invalid(
+                "a push notification configuration must be an object",
+            ));
+        };
+        let Some(url) = fields.get("url") else {
+            continue;
+        };
+        let Some(text) = url.as_str() else {
             return Err(invalid("Push notification URL must be a string"));
         };
         let url = Url::parse(text).map_err(|_| invalid("Push notification URL is not valid"))?;
@@ -243,8 +241,11 @@ pub fn parse_request(body: &Value) -> Result<RpcRequest, RpcFailure> {
             "Invalid params: message is required",
         ));
     }
-    if method == Method::PushConfigSet {
-        check_push_params(&id, &params)?;
+    if matches!(
+        method,
+        Method::PushConfigSet | Method::MessageSend | Method::MessageStream
+    ) {
+        check_push_params(&id, &params, method == Method::PushConfigSet)?;
     }
     Ok(RpcRequest { id, method, params })
 }

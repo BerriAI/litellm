@@ -168,7 +168,10 @@ pub fn served(card: &Value, gateway_url: &str, version: CardVersion) -> Value {
                 .and_then(Value::as_object);
             let binding = first.and_then(|entry| entry.get("protocolBinding"));
             let gateway = interface(gateway_url, binding, "1.0");
-            map.insert("supportedInterfaces".to_owned(), Value::Array(vec![gateway]));
+            map.insert(
+                "supportedInterfaces".to_owned(),
+                Value::Array(vec![gateway]),
+            );
         }
     }
     Value::Object(map)

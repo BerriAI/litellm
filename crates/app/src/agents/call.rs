@@ -38,6 +38,7 @@ use litellm_domain::platform::agent::rpc::{
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::{ResourceRef, TargetRef};
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
+use litellm_domain::usage::event::AgentAttribution;
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::a2a::{
     A2aClient, A2aError, AgentBackend, DEFAULT_AGENT_TIMEOUT, RpcCall, SseEvent,
@@ -53,6 +54,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use url::Url;
 
+use super::session;
 use crate::admission::{AdmissionShape, CallPlan, PlannedOp, Ticket};
 use crate::auth::Principal;
 use crate::config::SnapshotHandle;
@@ -78,6 +80,16 @@ pub const AGENT_SHAPE: AdmissionShape = AdmissionShape {
     counts_tpm: true,
     counts_concurrency: true,
     billable: true,
+    checks_model_access: false,
+};
+
+/// A stream the gateway relays and does not bill (`tasks/resubscribe`): the task was billed when it
+/// started, but the stream holds a concurrency permit while it is open.
+pub const AGENT_STREAM_SHAPE: AdmissionShape = AdmissionShape {
+    counts_rpm: true,
+    counts_tpm: false,
+    counts_concurrency: true,
+    billable: false,
     checks_model_access: false,
 };
 
@@ -127,7 +139,10 @@ pub struct AgentRequest {
 
 pub enum AgentBody {
     /// A JSON-RPC answer, or a JSON-RPC refusal with the status it travels under.
-    Json { status: u16, value: Value },
+    Json {
+        status: u16,
+        value: Value,
+    },
     Sse(BoxStream<'static, Result<Bytes, io::Error>>),
 }
 
@@ -298,7 +313,12 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         };
         let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
             let message = "Invalid Request: the body must be JSON";
-            return Ok(plain(rpc(400, &Value::Null, ErrorCode::InvalidRequest, message)));
+            return Ok(plain(rpc(
+                400,
+                &Value::Null,
+                ErrorCode::InvalidRequest,
+                message,
+            )));
         };
         let rpc_request = match parse_request(&body) {
             Ok(parsed) => parsed,
@@ -311,7 +331,10 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             return Ok(plain(refusal));
         }
         let backend = self.prepare(principal, &agent, &request).await?;
-        if matches!(rpc_request.method, Method::MessageSend | Method::MessageStream) {
+        if matches!(
+            rpc_request.method,
+            Method::MessageSend | Method::MessageStream
+        ) {
             return self
                 .billed(principal, &agent, &request, rpc_request, backend)
                 .await;
@@ -360,7 +383,9 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             .backend_url
             .as_deref()
             .and_then(|text| Url::parse(text).ok())
-            .ok_or(AppError::Internal("the agent has no usable backend address"))?;
+            .ok_or(AppError::Internal(
+                "the agent has no usable backend address",
+            ))?;
         let cfg = AgentCfg {
             id: agent.id,
             name: agent.spec.name.clone(),
@@ -431,19 +456,27 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         rpc_request: RpcRequest,
         backend: AgentBackend,
     ) -> Result<AgentResponse, AppError> {
-        self.p
-            .admission
-            .count_request(principal, AGENT_FORWARD_SHAPE)
-            .await?;
         let id = rpc_request.id.clone();
         let endpoint = endpoint_of(agent, &backend);
         let call = self.call_for(agent, &rpc_request);
         let body = if rpc_request.method == Method::TasksResubscribe {
-            self.resubscribe(&backend, &endpoint, &call, &id, request)
+            let permit = self.permit(principal, agent, request).await?;
+            self.resubscribe(permit, &backend, &endpoint, &call, &id, request)
                 .await
         } else {
-            self.forward_once(agent, &backend, &endpoint, &call, rpc_request.method, request)
-                .await
+            self.p
+                .admission
+                .count_request(principal, AGENT_FORWARD_SHAPE)
+                .await?;
+            self.forward_once(
+                agent,
+                &backend,
+                &endpoint,
+                &call,
+                rpc_request.method,
+                request,
+            )
+            .await
         };
         Ok(AgentResponse {
             ratelimit: None,
@@ -487,8 +520,40 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         *card = served(card, &request.gateway_url, version);
     }
 
+    /// The concurrency permit a relayed stream holds, taken by an admission that reserves nothing.
+    async fn permit(
+        &self,
+        principal: &Principal,
+        agent: &Agent,
+        request: &AgentRequest,
+    ) -> Result<Permit, AppError> {
+        let version = self.price_version()?;
+        let key = OperationKey {
+            request_id: request.request_id,
+            attempt_index: 0,
+            part_index: 0,
+            slot: Slot::PRIMARY,
+        };
+        let plan = CallPlan {
+            ops: Vec::new(),
+            unboundable: None,
+            ..self.plan(agent, key, version, 0, None, None)
+        };
+        let ticket = self
+            .p
+            .admission
+            .admit(principal, AGENT_STREAM_SHAPE, plan)
+            .await?;
+        Ok(Permit {
+            admission: Arc::clone(&self.p.admission),
+            ticket,
+            retries: self.p.cfg.settle_retries,
+        })
+    }
+
     async fn resubscribe(
         &self,
+        permit: Permit,
         backend: &AgentBackend,
         endpoint: &Url,
         call: &RpcCall,
@@ -496,22 +561,33 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         request: &AgentRequest,
     ) -> AgentBody {
         let opened = tokio::select! {
-            () = request.cancel.cancelled() => return rpc(499, id, ErrorCode::Internal, "the client went away"),
+            () = request.cancel.cancelled() => {
+                permit.release().await;
+                return rpc(499, id, ErrorCode::Internal, "the client went away");
+            }
             result = self.p.client.stream(backend, endpoint, call) => result,
         };
         let mut upstream = match opened {
             Ok(stream) => stream,
-            Err(error) => return upstream_failure(id, &error),
+            Err(error) => {
+                permit.release().await;
+                return upstream_failure(id, &error);
+            }
         };
         let first = upstream.next().await;
         let (head, rest) = match first {
             Some(Ok(event)) => (event, upstream),
-            Some(Err(error)) => return upstream_failure(id, &error),
+            Some(Err(error)) => {
+                permit.release().await;
+                return upstream_failure(id, &error);
+            }
             None => {
+                permit.release().await;
                 return rpc(502, id, ErrorCode::Internal, "the agent sent no event");
             }
         };
-        let stream = Relay::new(rest, Some(head), id.clone(), None, self.p.tasks.clone());
+        let stream =
+            Relay::new(rest, Some(head), id.clone(), None, self.p.tasks.clone()).holding(permit);
         AgentBody::Sse(stream.boxed())
     }
 }
@@ -523,12 +599,22 @@ fn endpoint_of(agent: &Agent, backend: &AgentBackend) -> Url {
 fn upstream_failure(id: &Value, error: &A2aError) -> AgentBody {
     tracing::warn!(event = "a2a_upstream_failed", %error);
     match error {
-        A2aError::Timeout => rpc(504, id, ErrorCode::Internal, "the agent did not answer in time"),
+        A2aError::Timeout => rpc(
+            504,
+            id,
+            ErrorCode::Internal,
+            "the agent did not answer in time",
+        ),
         A2aError::Refused
         | A2aError::Unreachable
         | A2aError::Status { .. }
         | A2aError::TooLarge
-        | A2aError::Malformed => rpc(502, id, ErrorCode::Internal, "the agent could not be reached"),
+        | A2aError::Malformed => rpc(
+            502,
+            id,
+            ErrorCode::Internal,
+            "the agent could not be reached",
+        ),
     }
 }
 
@@ -670,7 +756,13 @@ impl Ledger {
             },
             cost: breakdown(self.version, amount),
             evidence,
-            meta: EventMeta::default(),
+            meta: EventMeta {
+                agent: Some(AgentAttribution {
+                    actor: None,
+                    target: Some(self.agent),
+                }),
+                ..EventMeta::default()
+            },
             free_quota: None,
         }
     }
@@ -772,12 +864,25 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             tracing::error!(event = "a2a_bound_overflow", %error);
             AppError::Internal("the agent price cannot be bounded")
         })?;
+        let session = session::limits(
+            agent.spec.limit_policy.as_ref(),
+            &request.headers,
+            &rpc_request.params,
+        )
+        .map_err(|error| {
+            tracing::error!(event = "a2a_session_policy_invalid", agent = %agent.id, %error);
+            AppError::Internal("the session limits of the agent are not valid")
+        })?;
         let plan = self.plan(agent, key, version, input_tokens, max_output, bound);
-        let mut ticket = self
-            .p
-            .admission
-            .admit(principal, AGENT_SHAPE, plan)
-            .await?;
+        let mut ticket = match &session {
+            Some(session) => {
+                self.p
+                    .admission
+                    .admit_session(principal, AGENT_SHAPE, plan, session)
+                    .await?
+            }
+            None => self.p.admission.admit(principal, AGENT_SHAPE, plan).await?,
+        };
         let op = ticket
             .operations()
             .iter()
@@ -821,7 +926,8 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         let endpoint = endpoint_of(agent, &backend);
         let call = self.call_for(agent, &rpc_request);
         let body = if rpc_request.method == Method::MessageStream {
-            self.streamed(ledger, &backend, &endpoint, &call, request).await
+            self.streamed(ledger, &backend, &endpoint, &call, request)
+                .await
         } else {
             self.sent(ledger, &backend, &endpoint, &call, request).await
         };
@@ -850,7 +956,9 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
                     input_tokens,
                     output_tokens: 0,
                 };
-                ledger.settle(End::Cut(PartialReason::ClientCancelled), tally).await;
+                ledger
+                    .settle(End::Cut(PartialReason::ClientCancelled), tally)
+                    .await;
                 rpc(499, &call.id, ErrorCode::Internal, "the client went away")
             }
             Some(Ok(answer)) => {
@@ -893,7 +1001,13 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         };
         let mut upstream = match opened {
             None => {
-                ledger.settle(End::NotInvoked, Tally::default()).await;
+                let tally = Tally {
+                    input_tokens: ledger.input_tokens,
+                    output_tokens: 0,
+                };
+                ledger
+                    .settle(End::Cut(PartialReason::ClientCancelled), tally)
+                    .await;
                 return rpc(499, &call.id, ErrorCode::Internal, "the client went away");
             }
             Some(Err(error)) => {
@@ -908,7 +1022,13 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
         };
         match first {
             None => {
-                ledger.settle(End::Cut(PartialReason::ClientCancelled), Tally::default()).await;
+                let tally = Tally {
+                    input_tokens: ledger.input_tokens,
+                    output_tokens: 0,
+                };
+                ledger
+                    .settle(End::Cut(PartialReason::ClientCancelled), tally)
+                    .await;
                 rpc(499, &call.id, ErrorCode::Internal, "the client went away")
             }
             Some(Some(Ok(head))) => {
@@ -927,8 +1047,31 @@ impl<R: AgentRepo + 'static> AgentCaller<R> {
             }
             Some(None) => {
                 ledger.settle(End::Unknown, Tally::default()).await;
-                rpc(502, &call.id, ErrorCode::Internal, "the agent sent no event")
+                rpc(
+                    502,
+                    &call.id,
+                    ErrorCode::Internal,
+                    "the agent sent no event",
+                )
             }
+        }
+    }
+}
+
+/// The concurrency permit of a relayed stream that is not billed; releasing it counts the request
+/// and gives the permit back.
+struct Permit {
+    admission: Arc<dyn CallAdmission>,
+    ticket: Ticket,
+    retries: u32,
+}
+
+impl Permit {
+    async fn release(self) {
+        let result =
+            settle_with_retries(&*self.admission, self.retries, self.ticket, Vec::new(), 0).await;
+        if let Err(error) = result {
+            tracing::error!(event = "a2a_permit_release_failed", %error);
         }
     }
 }
@@ -946,6 +1089,7 @@ struct Relay {
     out: VecDeque<Bytes>,
     id: Value,
     ledger: Option<Ledger>,
+    permit: Option<Permit>,
     tally: Tally,
     settling: Option<JoinHandle<()>>,
     tasks: TaskTracker,
@@ -970,11 +1114,17 @@ impl Relay {
             out: VecDeque::new(),
             id,
             ledger,
+            permit: None,
             tally,
             settling: None,
             tasks,
             answered: false,
         }
+    }
+
+    fn holding(mut self, permit: Permit) -> Relay {
+        self.permit = Some(permit);
+        self
     }
 
     fn accept(&mut self, event: &SseEvent) {
@@ -997,6 +1147,8 @@ impl Relay {
         if let Some(ledger) = self.ledger.take() {
             let tally = self.tally;
             self.settling = Some(self.tasks.spawn(ledger.settle(end, tally)));
+        } else if let Some(permit) = self.permit.take() {
+            self.settling = Some(self.tasks.spawn(permit.release()));
         }
     }
 
@@ -1048,13 +1200,15 @@ impl futures_util::Stream for Relay {
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        let Some(ledger) = self.ledger.take() else {
+        if tokio::runtime::Handle::try_current().is_err() {
             return;
-        };
-        let tally = self.tally;
-        if tokio::runtime::Handle::try_current().is_ok() {
+        }
+        if let Some(ledger) = self.ledger.take() {
+            let tally = self.tally;
             self.tasks
                 .spawn(ledger.settle(End::Cut(PartialReason::ClientCancelled), tally));
+        } else if let Some(permit) = self.permit.take() {
+            self.tasks.spawn(permit.release());
         }
     }
 }

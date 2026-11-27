@@ -1600,6 +1600,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             timeline: None,
             error: None,
             payload: None,
+            agent: None,
         }
     }
 }

@@ -5,6 +5,7 @@ pub mod flows;
 pub mod kill_switch;
 pub mod sealer;
 pub mod service;
+pub mod session;
 
 pub use call::{
     AGENT_FORWARD_SHAPE, AGENT_SHAPE, AgentBody, AgentCallConfig, AgentCallParts, AgentCaller,
