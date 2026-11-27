@@ -68,6 +68,8 @@ pub(crate) type PgGate = Gate<PgLicenseRepo, UlidGen>;
 type Secrets = ProviderSecrets<PgCredentialRepo, Arc<KeyRing>, Arc<Resolver>>;
 type Webhooks = HttpWebhookClient<Secrets>;
 type PgSessions = Sessions<PgLoginRepo, RedisSessionStore, SystemClock, PgIdentityRepo>;
+
+pub(crate) type PgAdminAuth = AdminAuth<Api, PgSessions>;
 type Orchestrator = LoginOrchestrator<
     PgLoginRepo,
     RedisSessionStore,
@@ -142,6 +144,8 @@ pub(crate) struct Identity {
     pub(crate) api: Arc<Api>,
     pub(crate) gate: PgGate,
     surfaces: Router,
+    admin_auth: PgAdminAuth,
+    edge: PublicEdge,
     directory: IdentityDirectory<PgIdentityRepo>,
     evaluator: Arc<LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>>,
     service: Arc<LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>>,
@@ -344,8 +348,9 @@ pub(crate) async fn build(
         Exit::Other,
         "dns_resolver_invalid",
     ))?;
+    let admin_auth = AdminAuth::new(Arc::clone(&api), Arc::clone(&sessions), edge.clone());
     let admin = AdminState {
-        auth: AdminAuth::new(Arc::clone(&api), Arc::clone(&sessions), edge.clone()),
+        auth: admin_auth.clone(),
         bootstrap: Arc::new(Bootstrapper::new(
             Arc::clone(parts.authenticator),
             Argon2Hasher::new(),
@@ -387,6 +392,7 @@ pub(crate) async fn build(
         invitation_creation: InvitationCreation::Withheld,
         edge: edge.clone(),
     };
+    let public_edge = edge.clone();
     let surfaces = auth_v1::router(AuthV1State {
         sso: Arc::new(sso),
         local,
@@ -408,6 +414,8 @@ pub(crate) async fn build(
         api,
         gate,
         surfaces,
+        admin_auth,
+        edge: public_edge,
         directory,
         evaluator,
         service,
@@ -427,6 +435,15 @@ impl Identity {
     /// The public and management routes; mounted on the roles that serve them (§4.1).
     pub(crate) fn surfaces(&self) -> Router {
         self.surfaces.clone()
+    }
+
+    /// The authentication of the management routes, for the groups other phases mount.
+    pub(crate) fn admin_auth(&self) -> PgAdminAuth {
+        self.admin_auth.clone()
+    }
+
+    pub(crate) fn edge(&self) -> PublicEdge {
+        self.edge.clone()
     }
 
     /// The leader-elected jobs of the license and the identity domain claims (§8.16, D35), on
