@@ -1,0 +1,51 @@
+# ElevenLabs text to speech and speech to text (plan P5 follow-up to Task 39). Evidence: litellm/llms/elevenlabs (reference gateway, read 2026-11-28, not recorded), no vendor page was read. Speech is POST {base}/v1/text-to-speech/{voice_id}?output_format=.. with a JSON body of text and model_id and answers the audio bytes, transcription is a multipart POST {base}/v1/speech-to-text with model_id, language_code and temperature. Both authenticate with the xi-api-key header. The voice is one of the reference's ten OpenAI names or a plain voice id of letters, digits, dash and underscore (a voice object may name it as voice_id, id or name), and it is one escaped path segment. The output format is the reference's four mapped names or a vendor name of codec and numbers. Speed becomes voice_settings.speed and only inside 0.7 to 1.2, a request that sets both is refused. Only voice_settings, language_code, seed, previous_text, next_text and apply_text_normalization are forwarded on speech. Instructions, streaming and every other field are refused on speech, and on transcription everything but language and temperature is refused because each vendor option is priced or behaves differently. An empty audio answer and a transcription answer without readable text or word times fail closed. Speech is metered by characters. Transcription answers no duration, so it settles at the admission bound.
+schema_version = 1
+id = "elevenlabs"
+display_name = "ElevenLabs"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.elevenlabs.io"
+base_url_override = "deployment"
+
+[endpoint.paths]
+audio_speech = "/v1/text-to-speech"
+audio_transcriptions = "/v1/speech-to-text"
+
+[auth]
+kind = "header"
+header = "xi-api-key"
+format = "{key}"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+unreadable = "estimated"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[settlement]
+proven_zero = []
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+[services.audio_speech]
+units = "characters"
+native = "elevenlabs_speech"
+
+[services.audio_transcription]
+units = "seconds"
+native = "elevenlabs_transcription"
+
+[capabilities]
+tools = false
