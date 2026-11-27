@@ -280,6 +280,71 @@ async fn publish_price(
     profile: SandboxProfileId,
     price: Option<&SandboxPrice>,
 ) -> Result<(), SandboxRepoError> {
+    let entry = price.map(|p| p.override_entry().map_err(db)).transpose()?;
+    edit_overrides(conn, |models| match entry {
+        Some(entry) => {
+            models.insert(price_entry_name(profile), Value::Object(entry));
+        }
+        None => {
+            models.remove(&price_entry_name(profile));
+        }
+    })
+    .await
+}
+
+/// Retires an organization's sandbox profiles with their tools, grants and price entries. A tool
+/// of another owner bound to one of the profiles goes too, so none keeps a deleted profile.
+pub(crate) async fn retire_org_sandbox(
+    conn: &mut PgConnection,
+    org: Uuid,
+) -> Result<(), SandboxRepoError> {
+    let profiles = sqlx::query_scalar!(
+        "SELECT id FROM sandbox_profiles WHERE owner_org = $1 AND deleted_at IS NULL
+          ORDER BY id FOR UPDATE",
+        org
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db)?;
+    sqlx::query!(
+        "UPDATE sandbox_tools SET deleted_at = now(), updated_at = now(), version = version + 1
+          WHERE deleted_at IS NULL AND (owner_org = $1 OR profile_id = ANY($2))",
+        org,
+        &profiles
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    if profiles.is_empty() {
+        return Ok(());
+    }
+    sqlx::query!(
+        "DELETE FROM grants WHERE sandbox_profile_id = ANY($1)",
+        &profiles
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    sqlx::query!(
+        "UPDATE sandbox_profiles SET deleted_at = now(), updated_at = now(), version = version + 1
+          WHERE id = ANY($1)",
+        &profiles
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    edit_overrides(conn, |models| {
+        profiles.iter().for_each(|id| {
+            models.remove(&price_entry_name(SandboxProfileId::new(from_uuid(*id))));
+        });
+    })
+    .await
+}
+
+async fn edit_overrides(
+    conn: &mut PgConnection,
+    edit: impl FnOnce(&mut Map<String, Value>),
+) -> Result<(), SandboxRepoError> {
     sqlx::query!(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         PRICE_LOCK
@@ -297,15 +362,7 @@ async fn publish_price(
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or(SandboxRepoError::PriceOverride)?;
-    match price {
-        Some(price) => {
-            let entry = price.override_entry().map_err(db)?;
-            models.insert(price_entry_name(profile), Value::Object(entry));
-        }
-        None => {
-            models.remove(&price_entry_name(profile));
-        }
-    }
+    edit(models);
     let next = newest
         .revision
         .checked_add(1)
