@@ -38,8 +38,8 @@ use litellm_app::end_users::EndUserCache;
 use litellm_app::guardrails::binder::NoGuardrails;
 use litellm_app::inference::models::Models;
 use litellm_app::inference::{
-    BoundedCache, CredentialResolver, NoAttached, NoPrompts, PipelineServices,
-    PlatformCapabilities, Tokenizers,
+    BoundedCache, CredentialResolver, NoAttached, PipelineServices, PlatformCapabilities,
+    Tokenizers,
 };
 use litellm_app::integrations::{ContentRecorder, PayloadStore, SnapshotPolicies};
 use litellm_app::jobs::{
@@ -158,6 +158,7 @@ use crate::config::{
 use crate::hot_reload::ConfigWatcher;
 use crate::identity_wiring::{self, Api, IdentityParts, PgGate};
 use crate::p4_wiring::{self, Draining, Families, Surface, SurfaceParts};
+use crate::p9_wiring;
 use crate::providers::{self, NativeDeps, ProductionCredentials};
 use crate::signals::ShutdownSignals;
 
@@ -1032,7 +1033,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             snapshot: snapshot.clone(),
             clock: SystemClock,
             ids: UlidGen,
-            gate,
+            gate: Arc::clone(&gate),
         },
         AdmissionConfig {
             config_deadline: cfg.config_sync.deadline,
@@ -1094,7 +1095,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         cache: Arc::new(cache),
         plugins: Arc::from(Vec::new()),
         guardrails: Arc::new(NoGuardrails),
-        prompts: Arc::new(NoPrompts),
+        prompts: p9_wiring::prompt_expander(pools, gate, cfg.prompts.engine_limits()),
         attached: Arc::new(NoAttached),
         providers: registry,
         snapshot: snapshot.clone(),

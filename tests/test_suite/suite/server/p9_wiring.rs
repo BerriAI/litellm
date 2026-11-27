@@ -108,3 +108,51 @@ async fn startup_logs_the_effective_pdf_extraction_settings() {
     assert_eq!(fields["pdf_max_concurrent_per_org"], 1, "{line}");
     assert_eq!(fields["pdf_buffer_limit_bytes"], 64 << 20, "{line}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn prompts_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
+    let fx = Fixture::new("server_p9_prompts_check");
+    let cases: [(&str, toml::Value); 4] = [
+        ("prompts.max_instructions", 999.into()),
+        ("prompts.max_instructions", 10_000_001.into()),
+        ("prompts.max_output_bytes", 1023.into()),
+        (
+            "prompts.max_output_bytes",
+            (16_i64 * 1024 * 1024 + 1).into(),
+        ),
+    ];
+    for (n, (key, value)) in cases.into_iter().enumerate() {
+        let (code, stderr) = check_config(
+            &format!("server_p9_prompts_range_{n}"),
+            &rag_config(&fx, key, value),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+    }
+    let (code, stderr) = check_config(
+        "server_p9_prompts_unknown",
+        &rag_config(&fx, "prompts.max_depth", 2.into()),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("max_depth"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn prompts_boundary_values_are_accepted() {
+    let fx = Fixture::new("server_p9_prompts_ok");
+    let mut config = fx.config();
+    set(&mut config, "prompts.max_instructions", 1_000.into());
+    set(&mut config, "prompts.max_output_bytes", 1024.into());
+    let (code, stderr) = check_config("server_p9_prompts_low", &toml::to_string(&config).unwrap());
+    assert_eq!(code, Some(0), "{stderr}");
+    set(&mut config, "prompts.max_instructions", 10_000_000.into());
+    set(
+        &mut config,
+        "prompts.max_output_bytes",
+        (16_i64 * 1024 * 1024).into(),
+    );
+    let (code, stderr) = check_config("server_p9_prompts_high", &toml::to_string(&config).unwrap());
+    assert_eq!(code, Some(0), "{stderr}");
+}

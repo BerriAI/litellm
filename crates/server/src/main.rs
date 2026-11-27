@@ -8,6 +8,7 @@ mod config;
 mod hot_reload;
 mod identity_wiring;
 mod p4_wiring;
+mod p9_wiring;
 mod providers;
 mod signals;
 mod startup;

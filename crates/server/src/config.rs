@@ -52,6 +52,7 @@ use litellm_infra_postgres::billing::BillingConfig;
 use litellm_infra_postgres::durability::Durability;
 use litellm_infra_postgres::partitions::DEFAULT_LOCK_TIMEOUT;
 use litellm_infra_postgres::pools::{self, PoolSizes, PoolsConfig};
+use litellm_infra_prompt_sources::EngineLimits;
 use litellm_infra_redis::{RedisConfig, RedisMode, check_url as check_redis_url};
 use litellm_infra_secrets::{
     AwsSecretsConfig, AzureSecretsConfig, CyberArkConfig, GcpSecretsConfig, KekConfig,
@@ -237,6 +238,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) rag: RagSection,
     #[serde(default)]
+    pub(crate) prompts: PromptsSection,
+    #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
     #[serde(default)]
     pub(crate) telemetry: TelemetrySection,
@@ -346,6 +349,7 @@ impl BootstrapConfig {
         self.license.check()?;
         self.uploads.body_limits()?;
         self.rag.check()?;
+        self.prompts.check()?;
         if self.http.record.is_some() {
             return Err(invalid(
                 "http.record",
@@ -2076,6 +2080,53 @@ impl Default for PlatformRetentionSection {
         }
     }
 }
+
+/// `[prompts]` (plan P9 Task 54, design §8.23.1): the bounds of one template render.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct PromptsSection {
+    pub(crate) max_instructions: u64,
+    pub(crate) max_output_bytes: usize,
+}
+
+impl Default for PromptsSection {
+    fn default() -> Self {
+        let limits = EngineLimits::default();
+        PromptsSection {
+            max_instructions: limits.max_instructions,
+            max_output_bytes: limits.max_output_bytes,
+        }
+    }
+}
+
+impl PromptsSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "prompts.max_instructions",
+            self.max_instructions,
+            MIN_PROMPT_INSTRUCTIONS,
+            MAX_PROMPT_INSTRUCTIONS,
+        )?;
+        within(
+            "prompts.max_output_bytes",
+            self.max_output_bytes,
+            MIN_PROMPT_OUTPUT_BYTES,
+            MAX_PROMPT_OUTPUT_BYTES,
+        )
+    }
+
+    pub(crate) fn engine_limits(&self) -> EngineLimits {
+        EngineLimits {
+            max_instructions: self.max_instructions,
+            max_output_bytes: self.max_output_bytes,
+        }
+    }
+}
+
+const MIN_PROMPT_INSTRUCTIONS: u64 = 1_000;
+const MAX_PROMPT_INSTRUCTIONS: u64 = 10_000_000;
+const MIN_PROMPT_OUTPUT_BYTES: usize = 1024;
+const MAX_PROMPT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// `[rag]` (plan P9 Task 54, design §8.23.8): how PDF text is extracted for a RAG ingest.
 /// `pdf_worker_path` names the `litellm-pdf-worker` program; with it a parse runs in a child that

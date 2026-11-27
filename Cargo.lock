@@ -4580,6 +4580,7 @@ dependencies = [
  "litellm-infra-identity",
  "litellm-infra-license",
  "litellm-infra-postgres",
+ "litellm-infra-prompt-sources",
  "litellm-infra-providers-anthropic",
  "litellm-infra-providers-aws",
  "litellm-infra-providers-azure-ai",

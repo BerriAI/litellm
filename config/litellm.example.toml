@@ -496,3 +496,9 @@ total_timeout = "1h"
 # file system sandbox.
 # pdf_worker_memory_mib = 1024
 # pdf_worker_cpu_seconds = 30
+
+[prompts]
+# The bounds of one prompt template render. A render that needs more instructions (1000 to
+# 10000000) or writes more bytes (1024 to 16 MiB) than these is refused.
+# max_instructions = 100000
+# max_output_bytes = 262144
