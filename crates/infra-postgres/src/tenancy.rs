@@ -1334,7 +1334,7 @@ async fn retire_team(
 /// that sits in them are soft-deleted, every grant to it, its teams or projects or of its groups
 /// and its memberships are deleted, its data key is deleted (crypto-shred of the per-user MCP
 /// credentials sealed under it), and the organization is soft-deleted. Credentials, ledger
-/// and audit rows stay.
+/// and audit rows stay. Its sandbox profiles go with their tools, grants and price entries.
 async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), TenancyError> {
     sqlx::query_scalar!(
         "SELECT id FROM model_groups WHERE owner_org = $1 AND deleted_at IS NULL
@@ -1382,6 +1382,9 @@ async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), 
     .execute(&mut *conn)
     .await
     .map_err(persistence)?;
+    crate::sandbox_profiles::retire_org_sandbox(&mut *conn, org)
+        .await
+        .map_err(persistence)?;
     sqlx::query!("DELETE FROM memberships WHERE org_id = $1", org)
         .execute(&mut *conn)
         .await

@@ -10,7 +10,7 @@ use litellm_app::license::LicenseHandle;
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, DeploymentId, EventId, GrantId, MembershipId, ModelGroupId, OrgId,
-    ServiceAccountId, TeamId, UserId,
+    SandboxProfileId, ServiceAccountId, TeamId, UserId,
 };
 use litellm_infra_postgres::ids::{from_uuid, to_uuid};
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
@@ -1808,6 +1808,111 @@ async fn delete_org_removes_the_organizations_private_search_tools() {
         .await
         .unwrap();
         assert_eq!(live, vec![to_uuid(theirs)]);
+    })
+    .await;
+}
+
+/// An organization's sandbox profiles go with it: the profile, its tool, the grants of it to other
+/// organizations and its price entry, while another organization's profile stays untouched.
+#[tokio::test]
+async fn delete_org_retires_the_organizations_sandbox_profiles() {
+    bounded(async {
+        let h = harness("cascade_org_sandbox_profiles").await;
+        let org = h.org("acme").await;
+        let other = h.org("other").await;
+        let grantor = h.user("grantor@example.com", None).await;
+        let (mine, theirs, tool) = (Ulid::new(), Ulid::new(), Ulid::new());
+        for (id, owner) in [(mine, org), (theirs, other)] {
+            sqlx::query!(
+                "INSERT INTO sandbox_profiles (id, owner_org, name, backend, max_session_seconds, max_turn_seconds)
+                 VALUES ($1, $2, 'dev', 'docker', 60, 30)",
+                to_uuid(id),
+                to_uuid(owner.ulid())
+            )
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query!(
+            "INSERT INTO sandbox_tools (id, owner_org, name, backend, profile_id)
+             VALUES ($1, $2, 'run', 'docker', $3)",
+            to_uuid(tool),
+            to_uuid(org.ulid()),
+            to_uuid(mine)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO sandbox_tools (id, owner_org, name, backend, profile_id)
+             VALUES ($1, NULL, 'shared', 'docker', $2)",
+            to_uuid(Ulid::new()),
+            to_uuid(mine)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO grants (id, sandbox_profile_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+            to_uuid(Ulid::new()),
+            to_uuid(mine),
+            to_uuid(other.ulid()),
+            to_uuid(grantor.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let entries = serde_json::json!({
+            "model_price_overrides": {
+                format!("sandbox_profile/{}", SandboxProfileId::new(mine)): {"input_cost_per_token": 1},
+                format!("sandbox_profile/{}", SandboxProfileId::new(theirs)): {"input_cost_per_token": 1},
+            }
+        });
+        sqlx::query!(
+            "INSERT INTO price_override_versions (revision, content)
+             SELECT COALESCE(max(revision), 0) + 1, $1 FROM price_override_versions",
+            entries
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+        h.tenancy.delete_org(&h.root, org).await.unwrap();
+
+        let live = sqlx::query_scalar!("SELECT id FROM sandbox_profiles WHERE deleted_at IS NULL")
+            .fetch_all(&h.pool)
+            .await
+            .unwrap();
+        let tools = sqlx::query_scalar!("SELECT id FROM sandbox_tools WHERE deleted_at IS NULL")
+            .fetch_all(&h.pool)
+            .await
+            .unwrap();
+        let grants = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM grants WHERE sandbox_profile_id = $1"#,
+            to_uuid(mine)
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        let newest = sqlx::query_scalar!(
+            "SELECT content FROM price_override_versions ORDER BY revision DESC LIMIT 1"
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        let priced: BTreeSet<String> = newest["model_price_overrides"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(live, vec![to_uuid(theirs)]);
+        assert!(tools.is_empty());
+        assert_eq!(grants, 0);
+        assert_eq!(
+            priced,
+            BTreeSet::from([format!("sandbox_profile/{}", SandboxProfileId::new(theirs))])
+        );
     })
     .await;
 }
