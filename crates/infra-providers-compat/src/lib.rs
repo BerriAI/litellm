@@ -165,6 +165,7 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("searxng", include_str!("../specs/searxng.toml")),
     ("tinyfish", include_str!("../specs/tinyfish.toml")),
     ("apiserpent", include_str!("../specs/apiserpent.toml")),
+    ("dataforseo", include_str!("../specs/dataforseo.toml")),
     (
         "openai",
         include_str!("../../infra-providers-openai/specs/openai.toml"),

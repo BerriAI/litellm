@@ -7086,7 +7086,7 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 
 生成方法见 §7.3.1：四个来源的并集共 232 个名称，其中 215 个 provider 逐行列出，17 个非 provider 条目列在本节末尾。"原生端点"只列代码中存在的 provider 侧实现；JSON 中带 `bridges_to_chat_completion` 的 a2a、messages、generateContent、interactions、responses、text_completion 是网关桥接，可达性由 §7.5 矩阵推导，不在此重复。
 
-家族统计：OpenAI 兼容·纯配置 96，OpenAI 兼容·有差异 44，原生协议 18，云鉴权 17，媒体与工具类 40。
+家族统计：OpenAI 兼容·纯配置 97，OpenAI 兼容·有差异 44，原生协议 18，云鉴权 17，媒体与工具类 39。
 
 **A.1 状态列取值（P5 Task 44 回写，按"取推荐项"的常设裁定）**：`实现中`（本机请求构造与桩用例已交付，真实录制与 live 待凭证，已验收端点：无）、`未实现（理由）`（台账状态 `not_implemented`，理由必填，表示按当前证据或引擎能力不实现，与"以后会做"无关）、`推迟（理由）`（台账状态 `deferred`，理由必填，表示以后要做，目前缺一块证据或前置）、`不适用`（台账状态 `n/a`，由其他阶段承接）。`not_started` 在阶段退出时不得存在，`ledger_has_no_not_started_rows_at_phase_exit` 在台账层核对这一点，并要求 `not_implemented` 与 `deferred` 行带非空 `reason`、其他行不带；每个 `implemented` 行带 `live`（对应的 `e2e::p5_<b>_live::*` 用例名，或以 `exception: ` 开头的登记例外，P5 末全部是"等凭证"的例外，见路线图 live 验收欠账），`ledger_family_counts_match_the_design_statistics_line` 核对家族统计行与台账一致。
 
@@ -7151,7 +7151,7 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `dashscope` | OpenAI 兼容·有差异 | chat, msg, emb, rerank, img, imgedit, tts, video | Bearer | 国际/国内基址、异步任务头 `X-DashScope-Async`（`dashscope/*`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `databricks` | OpenAI 兼容·有差异 | chat, msg（Claude 原生）, resp, emb, dec | PAT / OAuth M2M（client secret） | Anthropic thinking 参数、json_mode→tool、cache_control 移入内容（`databricks/chat/transformation.py` 986 行） | infra-providers-compat | 否 | 未实现（auth header unverified, usage reported in every stream chunk, no spec-level credential kind） |
 | `databricks_agent` | 媒体与工具类 | chat（agent responses） | PAT / OAuth M2M | databricks agent 变体（`databricks/agent/`） | infra-providers-agents | 否 | 未实现（no usage field documentation and Apps agents are OAuth only） |
-| `dataforseo` | 媒体与工具类 | search | Basic | `dataforseo/search/transformation.py` | infra-providers-search | 否 | 未实现（failures arrive in the body status_code and the error table was not read） |
+| `dataforseo` | OpenAI 兼容·纯配置 | search | Basic | `dataforseo/search/transformation.py`，depth 上限 10 | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `datarobot` | OpenAI 兼容·纯配置 | chat | Bearer | 基址补路径（`datarobot/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `deepgram` | 媒体与工具类 | stt | Bearer（`Token`） | `deepgram/audio_transcription/transformation.py` | infra-providers-media | 否 | 未实现（speech-to-text shape and streaming are outside the engine） |
 | `deepinfra` | OpenAI 兼容·有差异 | chat, rerank | Bearer | tool message 内容转换（`deepinfra/chat/transformation.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
