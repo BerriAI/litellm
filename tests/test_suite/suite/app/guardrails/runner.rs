@@ -394,6 +394,7 @@ fn vendor_instance(
         scan,
         models: RequestModels(Arc::new(NoModels)),
         request: RequestFacts::default(),
+        vault: litellm_ports::guardrail::PiiVault::default(),
     }
 }
 
@@ -416,6 +417,7 @@ fn local_instance(
         scan: ScanScope::default(),
         models: RequestModels(Arc::new(NoModels)),
         request: RequestFacts::default(),
+        vault: litellm_ports::guardrail::PiiVault::default(),
     }
 }
 

@@ -186,6 +186,7 @@ async fn run_with(
         egress,
         models: &NoModels,
         units: &UnitMeter::default(),
+        vault: &litellm_ports::guardrail::PiiVault::default(),
     };
     bounded(driver.check(&cx)).await
 }

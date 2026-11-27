@@ -158,6 +158,7 @@ async fn check(
         request: &RequestFacts::default(),
         now: jiff::Timestamp::now(),
         units: &UnitMeter::default(),
+        vault: &litellm_ports::guardrail::PiiVault::default(),
     };
     driver.check(&cx).await
 }

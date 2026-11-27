@@ -1237,12 +1237,7 @@ async fn recorded_call(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    (
-        verdicts,
-        metrics.outcomes(),
-        installed.ids[0],
-        org,
-    )
+    (verdicts, metrics.outcomes(), installed.ids[0], org)
 }
 
 #[tokio::test]
@@ -1269,6 +1264,137 @@ async fn failed_verdict_write_leaves_the_request_alone_and_is_counted() {
         let (verdicts, failures, _, _) = recorded_call(true).await;
         assert!(verdicts.is_empty());
         assert_eq!(failures, vec![DeliveryOutcome::PermanentEvent]);
+    })
+    .await;
+}
+
+struct VaultProbe {
+    seen: Arc<Mutex<Vec<(Mode, bool)>>>,
+}
+
+impl GuardrailDriver for VaultProbe {
+    fn name(&self) -> &'static str {
+        "vault_probe"
+    }
+
+    fn supported_modes(&self) -> ModeSet {
+        ModeSet::of(&[Mode::PreCall, Mode::PostCall])
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn restores(&self, _cfg: &ResolvedGuardrail) -> bool {
+        true
+    }
+
+    fn check<'a>(
+        &'a self,
+        cx: &'a GuardrailCx<'a>,
+    ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
+        Box::pin(async move {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((cx.mode, cx.vault.is_empty()));
+            if cx.mode == Mode::PreCall {
+                cx.vault
+                    .token_for("PROBE", "original value")
+                    .map_err(|_| DriverFailure::Error)?;
+            }
+            Ok(Verdict::Allow)
+        })
+    }
+
+    fn validate<'a>(
+        &'a self,
+        _cfg: &'a ResolvedGuardrail,
+    ) -> BoxFuture<'a, Result<(), ConfigError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn vault_rig(name: &str, modes: &[&str]) -> (Rig, Arc<Mutex<Vec<(Mode, bool)>>>) {
+    let mut rig = Rig::open(name, Setup::default()).await;
+    let group = rig
+        .group_granted(
+            "home-vault",
+            ModelGroupKind::Exact,
+            GroupPolicy::default(),
+            true,
+        )
+        .await;
+    rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+        .await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let registry = StaticGuardrailRegistry::new()
+        .register(
+            &["vault_probe"],
+            Arc::new(VaultProbe {
+                seen: Arc::clone(&seen),
+            }),
+        )
+        .unwrap();
+    let id = GuardrailFixture::instance(
+        rig.pg(),
+        &InstanceSpec {
+            modes: modes.iter().map(|mode| (*mode).to_owned()).collect(),
+            ..InstanceSpec::new("vault-probe", "vault_probe", Some(rig.stack.fx.org))
+        },
+    )
+    .await
+    .unwrap();
+    GuardrailFixture::mount(rig.pg(), "model_group", group.ulid(), id)
+        .await
+        .unwrap();
+    publish_all(&mut rig).await;
+    wire_with(
+        &rig,
+        (registry, Arc::new(LoopbackEgressProvider::new())),
+        (Arc::new(NoModelCalls), None),
+    );
+    (rig, seen)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_request_has_one_vault_for_its_pre_and_post_checks_and_no_other_request_sees_it() {
+    bounded(async {
+        let (rig, seen) = vault_rig("binder_vault", &["pre_call", "post_call"]).await;
+        for _ in 0..2 {
+            let outcome = rig.call(body("home-vault", "hi", None), &[]).await;
+            assert!(outcome.is_ok(), "{outcome:?}");
+        }
+        assert_eq!(
+            *seen.lock().unwrap_or_else(PoisonError::into_inner),
+            [
+                (Mode::PreCall, true),
+                (Mode::PostCall, false),
+                (Mode::PreCall, true),
+                (Mode::PostCall, false)
+            ]
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_reversible_instance_not_mounted_for_both_pre_and_post_call_refuses_the_request() {
+    bounded(async {
+        for modes in [&["pre_call"][..], &["post_call"][..]] {
+            let (rig, seen) = vault_rig("binder_vault_modes", modes).await;
+            let outcome = rig.call(body("home-vault", "hi", None), &[]).await;
+            assert!(outcome.is_err(), "{modes:?}: {outcome:?}");
+            assert!(
+                seen.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_empty()
+            );
+            rig.close().await;
+        }
     })
     .await;
 }

@@ -147,6 +147,7 @@ pub(super) async fn run_as(
         request,
         now: jiff::Timestamp::now(),
         units,
+        vault: &litellm_ports::guardrail::PiiVault::default(),
     };
     driver.check(&cx).await
 }
