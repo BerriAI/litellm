@@ -563,4 +563,5 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | `straiker` | `guardrail_hooks/straiker/straiker.py` | v1 信封接受精简内容（无 identity、无 tools）；v3 key（`sk_agt_`）被拒 |
 | `aim`、`cato_networks` | `guardrail_hooks/aim/aim.py`、`cato_networks/cato_networks.py` | 仍为 `not_implemented`：守卫出口没有 WebSocket 能力 |
 | `llm_shield_proxy` | `guardrail_hooks/llm_shield_proxy/` | 仍为 `not_implemented`：请求级 vault 与流式还原已存在（presidio 可逆脱敏用它），但没有厂商线格式文档 |
+| realtime 输入转写护栏 | `guardrail_hooks`（realtime 钩子） | 真实 OpenAI realtime 会话里关闭自动回复后，转写完成事件带文本的时序与 `response.create` 推迟的行为；会话必须开启 `input_audio_transcription`；无 `on_violation`、`end_session_after_n_fails` |
 | presidio `output_parse_pii` | `guardrail_hooks/presidio.py` | 真实 analyzer 上的多块文本 token 编号、客户端对还原后响应的处理；工具调用参数不还原，无截断 token 回退 |
