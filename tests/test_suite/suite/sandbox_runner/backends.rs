@@ -424,7 +424,19 @@ async fn client_ensure_list_bridge_delete_roundtrip_and_error_mapping() {
         }
         other => panic!("expected quota error, got {other:?}"),
     }
-    client.delete_instance(&ensured.instance_id).await.unwrap();
+    let restarted = client_for(&rig, &rig.base, wire.clone());
+    assert!(
+        restarted
+            .delete_instance(&ensured.instance_id)
+            .await
+            .is_err(),
+        "a client that never saw the instance cannot name its key"
+    );
+    restarted.list_instances(Some(rig.org)).await.unwrap();
+    restarted
+        .delete_instance(&ensured.instance_id)
+        .await
+        .unwrap();
     assert!(client.delete_instance(&ensured.instance_id).await.is_err());
 
     let down = client_for(&rig, "https://127.0.0.1:9", wire);

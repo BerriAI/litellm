@@ -250,7 +250,7 @@ impl SandboxRunner for SandboxClient {
             .await?;
         let replies: Vec<InstanceReply> =
             serde_json::from_slice(&bytes).map_err(|_| RunnerError::Unavailable)?;
-        replies
+        let infos = replies
             .into_iter()
             .map(|reply| {
                 Ok(InstanceInfo {
@@ -260,7 +260,20 @@ impl SandboxRunner for SandboxClient {
                     state: InstanceState::parse(&reply.state).ok_or(RunnerError::Unavailable)?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, RunnerError>>()?;
+        self.known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(infos.iter().map(|info| {
+                (
+                    info.instance_id,
+                    Known {
+                        key: info.key.clone(),
+                        org: info.org,
+                    },
+                )
+            }));
+        Ok(infos)
     }
 
     async fn bridge_client(&self, instance: &InstanceId) -> Result<BridgeEndpoint, RunnerError> {
