@@ -562,4 +562,5 @@ P8 的 live 欠账汇总。代码与用例已写全的行缺环境变量时 skip
 | `rubrik` | `integrations/rubrik.py` | 阻断由"应答与请求文本不同"推断，真实 webhook 的行为需 live；工具调用审核未实现 |
 | `straiker` | `guardrail_hooks/straiker/straiker.py` | v1 信封接受精简内容（无 identity、无 tools）；v3 key（`sk_agt_`）被拒 |
 | `aim`、`cato_networks` | `guardrail_hooks/aim/aim.py`、`cato_networks/cato_networks.py` | 仍为 `not_implemented`：守卫出口没有 WebSocket 能力 |
-| `llm_shield_proxy` | `guardrail_hooks/llm_shield_proxy/` | 仍为 `not_implemented`：可逆脱敏需要请求级状态与增量流还原，与 presidio 可逆脱敏同一能力 |
+| `llm_shield_proxy` | `guardrail_hooks/llm_shield_proxy/` | 仍为 `not_implemented`：请求级 vault 与流式还原已存在（presidio 可逆脱敏用它），但没有厂商线格式文档 |
+| presidio `output_parse_pii` | `guardrail_hooks/presidio.py` | 真实 analyzer 上的多块文本 token 编号、客户端对还原后响应的处理；工具调用参数不还原，无截断 token 回退 |
