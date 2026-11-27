@@ -29,6 +29,7 @@ use litellm_domain::ids::{
 };
 use litellm_domain::limits::{LimitScope, ScopeKind};
 use litellm_domain::platform::prompt::allowance::PromptAllowance;
+use litellm_domain::platform::search::SearchToolAllowance;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::affinity::AffinityKey;
 use litellm_domain::router::health::HealthState;
@@ -611,6 +612,7 @@ impl World {
                 end_user_default_policy: None,
                 logging_policy: None,
                 request_log_retention_days: None,
+                search_tool_deny_by_default: false,
                 is_system: false,
             },
             teams: Vec::new(),
@@ -674,6 +676,7 @@ impl World {
             scopes: BTreeSet::from([KeyScope::Inference]),
             key_admission: KeyAdmission::default(),
             prompts: PromptAllowance::default(),
+            search_tools: SearchToolAllowance::deny_all(),
             policies: Vec::new(),
             key_alias: None,
             network: KeyNetwork::default(),

@@ -40,6 +40,8 @@ pub struct KeyRecord {
     pub allowed_models: Vec<String>,
     /// Prompt names the key may reference; empty = none (fail closed).
     pub allowed_prompts: Vec<String>,
+    /// Search tool names the key lists; empty = the key lists none (§8.23.9).
+    pub allowed_search_tools: Vec<String>,
     /// Policy names attached directly to the key (§8.23.2).
     pub policies: Vec<String>,
     /// The key's alias, which a policy attachment may match (§8.23.2).
@@ -90,6 +92,8 @@ pub enum OwnerRecord {
         memberships: Vec<MembershipRecord>,
         /// Policy names attached directly to the user (§8.23.2).
         policies: Vec<String>,
+        /// Search tool names the user lists; empty = the user lists none (§8.23.9).
+        allowed_search_tools: Vec<String>,
     },
     ServiceAccount {
         id: ServiceAccountId,
@@ -119,6 +123,8 @@ pub struct ExternalUser {
     pub platform_role: Option<Role>,
     /// Policy names attached directly to the user (§8.23.2).
     pub policies: Vec<String>,
+    /// Search tool names the user lists (§8.23.9).
+    pub allowed_search_tools: Vec<String>,
     pub memberships: Vec<(OrgId, MembershipRecord)>,
 }
 

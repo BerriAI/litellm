@@ -29,6 +29,7 @@ pub mod ocr;
 mod pipeline;
 pub mod prompt;
 pub mod rerank;
+pub mod search;
 mod responses;
 mod services;
 mod settle;

@@ -1778,3 +1778,36 @@ async fn delete_org_retires_the_organizations_private_agents() {
     })
     .await;
 }
+
+/// An organization's private search tools are soft-deleted with it, so the name is free again and
+/// no caller resolves one.
+#[tokio::test]
+async fn delete_org_removes_the_organizations_private_search_tools() {
+    bounded(async {
+        let h = harness("cascade_org_search_tools").await;
+        let org = h.org("acme").await;
+        let other = h.org("other").await;
+        let (mine, theirs) = (Ulid::new(), Ulid::new());
+        for (id, owner) in [(mine, org), (theirs, other)] {
+            sqlx::query!(
+                "INSERT INTO search_tools (id, owner_org, name, provider) VALUES ($1, $2, 'web', 'brave')",
+                to_uuid(id),
+                to_uuid(owner.ulid())
+            )
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        }
+
+        h.tenancy.delete_org(&h.root, org).await.unwrap();
+
+        let live = sqlx::query_scalar!(
+            r#"SELECT id FROM search_tools WHERE deleted_at IS NULL"#
+        )
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(live, vec![to_uuid(theirs)]);
+    })
+    .await;
+}

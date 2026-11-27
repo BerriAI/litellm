@@ -50,6 +50,7 @@ pub mod sandbox_profiles;
 pub mod sandbox_view;
 pub mod schema;
 pub mod scrape_stats;
+pub mod search_tools;
 pub mod scim;
 pub mod seed;
 pub mod skills;

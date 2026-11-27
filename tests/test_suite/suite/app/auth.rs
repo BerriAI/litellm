@@ -1263,3 +1263,108 @@ fn the_local_failure_counters_are_bounded_and_fail_closed() {
         "a tracked scope keeps counting"
     );
 }
+
+fn names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn search_tool_layers_of_key_team_and_user_intersect() {
+    bounded(async {
+        let fx = fixture("auth_search_layers").await;
+        let issued = fx.issue("k-1").await;
+        sqlx::query!(
+            "UPDATE api_keys SET allowed_search_tools = $2 WHERE id = $1",
+            to_uuid(issued.key.ulid()),
+            &names(&["web", "news"])
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE teams SET allowed_search_tools = $2 WHERE id = $1",
+            to_uuid(fx.team.ulid()),
+            &names(&["web", "news", "images"])
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE users SET allowed_search_tools = $2 WHERE id = $1",
+            to_uuid(fx.owner.ulid()),
+            &names(&["web", "images"])
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let run = start(&fx, "auth_search_layers", AuthConfig::default()).await;
+        let p = run.auth(&issued.secret).await.unwrap();
+        assert!(p.search_tools.permits("web"));
+        assert!(
+            !p.search_tools.permits("news"),
+            "the user layer does not list it"
+        );
+        assert!(
+            !p.search_tools.permits("images"),
+            "the key layer does not list it"
+        );
+        assert!(!p.search_tools.permits("unlisted"));
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn deny_by_default_needs_every_layer_to_list_the_search_tool() {
+    bounded(async {
+        let fx = fixture("auth_search_deny").await;
+        let issued = fx.issue("k-1").await;
+        sqlx::query!(
+            "UPDATE organizations SET search_tool_deny_by_default = true WHERE id = $1",
+            to_uuid(fx.org.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE api_keys SET allowed_search_tools = $2 WHERE id = $1",
+            to_uuid(issued.key.ulid()),
+            &names(&["web"])
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE teams SET allowed_search_tools = $2 WHERE id = $1",
+            to_uuid(fx.team.ulid()),
+            &names(&["web"])
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let run = start(&fx, "auth_search_deny", AuthConfig::default()).await;
+        let p = run.auth(&issued.secret).await.unwrap();
+        assert!(
+            !p.search_tools.permits("web"),
+            "the user layer lists nothing"
+        );
+        run.stop().await;
+
+        sqlx::query!(
+            "UPDATE users SET allowed_search_tools = $2 WHERE id = $1",
+            to_uuid(fx.owner.ulid()),
+            &names(&["web"])
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let run = start(&fx, "auth_search_deny_listed", AuthConfig::default()).await;
+        let p = run.auth(&issued.secret).await.unwrap();
+        assert!(p.search_tools.permits("web"));
+        assert!(!p.search_tools.permits("news"));
+        run.stop().await;
+    })
+    .await;
+}

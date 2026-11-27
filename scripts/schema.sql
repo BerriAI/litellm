@@ -12,6 +12,7 @@ CREATE TABLE organizations (
   allowed_cidrs cidr[], auth_policy jsonb NOT NULL DEFAULT '{}',   -- P6：allowed_cidrs 为 NULL = 未配置该层
   logging_policy jsonb,   -- P8：NULL = 不覆盖上层的日志策略（§8.19.8）
   public_skills_index boolean NOT NULL DEFAULT false, skill_search_embedding_model text,   -- P9（§8.23.4、§8.23.7）
+  search_tool_deny_by_default boolean NOT NULL DEFAULT false,   -- P9 Task 32：true = key、project、team、user 每层都必须显式列出 search tool（§8.23.9）
   request_log_retention_days integer CHECK (request_log_retention_days >= 0),   -- P9：NULL 取平台默认，0 为不保留
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz

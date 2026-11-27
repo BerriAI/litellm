@@ -5630,6 +5630,13 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - 重载：搜索工具属于配置快照（§8.12），不再需要 `reload_search_tools_from_db` 任务。
 - **实现期回写（P5 Task 17，E-P5T17-1、E-P5T17-2）**：① 端口是 `ports::search::SearchProvider::search(Call<search::Request>) -> UnaryResult<search::Response>`，挂在 `FamilyPorts.search`（与 rerank、ocr 等其余家族端口同处，计划原文写作 `ProviderPorts.search`），并入 `port_ids` 与 `join`，`RegistryError::MixedPorts` 同样检查。路由、`search_tools` 资源与 grants 仍归 P9。② 线格式 `protocol::search`：`query` 是字符串或字符串数组（`Query::{One, Many}`），`max_results`、`max_tokens`、`max_tokens_per_page`、`country`、`search_domain_filter`、`search_recency_filter` 为已知字段，其余（如 `search_type`、日期过滤）进 `extra`；响应的 `results` 作 `Box<RawValue>` 原样转发，因为多 query 时的嵌套形态在厂商文档里没有示例。计量单位是请求里的 query 条数（`Request::query_count`，数组按元素数），不是结果条数，适配器据此填 `ServiceUnit::SearchQueries`。字段清单取自 Perplexity API 参考页（2026-11-11 核对），示例体不是录制样本。
 
+**实现回写（E-P9T32，第 1 部分：资源、授权与管理）**
+- 组织开关 `organizations.search_tool_deny_by_default`（默认 false）。`Principal.search_tools` 由 key、project、team、owner user 四层的 `allowed_search_tools` 组成，各层取交集，空列表的层在开关关闭时不限制（DDL 默认空数组无法区分"未配置"与"显式为空"），开关开启时每层都必须列出，服务账号没有 user 层。
+- 解析：`/v1/search/{name}` 的名称由 `SearchToolService::resolve_for_caller` 取，本组织私有工具先于同名且已授权的全局工具，名称不被调用者的 allowance 允许时为 404。
+- 凭证：工具只引用 `credential_id`，必须是工具所属组织自己的 `api_key` 类凭证（全局工具只能引用平台凭证，用户个人凭证不可用），且凭证的 `allowed_provider` 为空或等于工具的 provider。`params` 与 `info` 拒绝任何名称含 key、secret、token、password、authorization、credential、bearer、cookie 的键，`api_base` 只接受不含凭据、查询与片段的 https URL，其 SSRF 防护在数据面连接时由 `UrlPolicy` 承担。provider 必须在服务注入的 search 协议 provider 集合内，空集合不注册任何工具。
+- 写入与审计、revision 与 sandbox 资源一致，组织删除时软删除其私有工具。
+- 顺延 D-P9T32-A：见计划 Task 32 的回写。
+
 ---
 
 #### 8.23.10 压缩（compression、native compaction）
