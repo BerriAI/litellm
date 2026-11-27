@@ -290,18 +290,26 @@ pub struct Sampling<'a> {
 pub struct Generation {
     pub text: String,
     pub tokens: Option<(u64, u64)>,
+    /// The upstream's finish reason; a plain stop when it names none.
+    pub finish_reason: Option<&'static str>,
 }
 
 impl Generation {
     pub fn text(text: String) -> Generation {
-        Generation { text, tokens: None }
+        Generation {
+            text,
+            tokens: None,
+            finish_reason: None,
+        }
     }
 }
 
-/// One prompt to answer.
+/// One prompt to answer. `messages` is the chat the prompt was rendered from, empty for a text
+/// completion.
 pub struct Job<'a> {
     pub model: &'a str,
     pub prompt: &'a str,
+    pub messages: &'a [chat::Message],
     pub sampling: Sampling<'a>,
 }
 
@@ -318,6 +326,17 @@ pub trait Backend: Send + Sync {
     /// The backend answers chat calls (by the deployment's prompt template); text completion is
     /// always served.
     fn serves_chat(&self) -> bool {
+        true
+    }
+
+    /// Text completion is served.
+    fn serves_completions(&self) -> bool {
+        true
+    }
+
+    /// A chat is rendered into a prompt by the deployment's template; a backend that takes the
+    /// messages as they are says no.
+    fn renders_prompt(&self) -> bool {
         true
     }
 
@@ -446,7 +465,10 @@ impl PromptAdapter {
                 .then(|| Arc::clone(&adapter) as Arc<dyn ChatProvider>),
             messages: None,
             responses: None,
-            completions: Some(Arc::clone(&adapter) as Arc<dyn CompletionProvider>),
+            completions: adapter
+                .backend
+                .serves_completions()
+                .then(|| Arc::clone(&adapter) as Arc<dyn CompletionProvider>),
             embeddings: None,
             count_tokens: None,
             models: None,
@@ -498,6 +520,7 @@ impl PromptAdapter {
         &self,
         attempt: Attempt<'_>,
         prompt: &str,
+        messages: &[chat::Message],
         sampling: Sampling<'_>,
         model: &str,
     ) -> Result<(Generation, Meta), UpstreamError> {
@@ -505,6 +528,7 @@ impl PromptAdapter {
         let job = Job {
             model,
             prompt,
+            messages,
             sampling,
         };
         let generation = self.backend.generate(&self.rest, &attempt, job).await?;
@@ -521,14 +545,18 @@ impl PromptAdapter {
             return Err(unexpressible(id, "chat_or_stream"));
         }
         self.check_params(&chat_params(&call.request), d)?;
-        let template = d
-            .row
-            .params
-            .prompt_template
-            .as_ref()
-            .ok_or_else(|| unexpressible(id, "chat_without_prompt_template"))?;
-        let prompt = render(template, &call.request.messages)
-            .map_err(|_| unexpressible(id, "message_not_renderable"))?;
+        let prompt = if self.backend.renders_prompt() {
+            let template = d
+                .row
+                .params
+                .prompt_template
+                .as_ref()
+                .ok_or_else(|| unexpressible(id, "chat_without_prompt_template"))?;
+            render(template, &call.request.messages)
+                .map_err(|_| unexpressible(id, "message_not_renderable"))?
+        } else {
+            String::new()
+        };
         let requested = smaller(call.request.max_completion_tokens, call.request.max_tokens);
         let sampling = Sampling {
             cap: self.cap(requested, d)?,
@@ -540,10 +568,13 @@ impl PromptAdapter {
         };
         let model = upstream_model_of(d.row, d.captured_model);
         let attempt = Attempt::of(&call);
-        let (generation, meta) = self.answer(attempt, &prompt, sampling, &model).await?;
+        let (generation, meta) = self
+            .answer(attempt, &prompt, &call.request.messages, sampling, &model)
+            .await?;
         let (usage, wire) = usage_of(&generation);
+        let finish = generation.finish_reason.unwrap_or("stop");
         Ok(Outcome::Complete(
-            chat_response(generation.text, wire, &meta),
+            chat_response(generation.text, finish, wire, &meta),
             usage,
         ))
     }
@@ -576,7 +607,7 @@ impl PromptAdapter {
         };
         let model = upstream_model_of(d.row, d.captured_model);
         let attempt = Attempt::of(&call);
-        let (generation, meta) = self.answer(attempt, prompt, sampling, &model).await?;
+        let (generation, meta) = self.answer(attempt, prompt, &[], sampling, &model).await?;
         let (usage, wire) = usage_of(&generation);
         Ok(Outcome::Complete(
             completion_response(generation.text, wire, &meta),
@@ -602,8 +633,12 @@ impl Meta {
     }
 }
 
-/// The upstream gives no finish reason, so the reply is a plain stop.
-fn chat_response(text: String, usage: Option<chat::Usage>, meta: &Meta) -> chat::Response {
+fn chat_response(
+    text: String,
+    finish_reason: &str,
+    usage: Option<chat::Usage>,
+    meta: &Meta,
+) -> chat::Response {
     chat::Response {
         id: format!("chatcmpl-{}", meta.id),
         object: OBJECT_COMPLETION.to_owned(),
@@ -620,7 +655,7 @@ fn chat_response(text: String, usage: Option<chat::Usage>, meta: &Meta) -> chat:
                 thinking_blocks: None,
                 extra: Extra::new(),
             },
-            finish_reason: Nullable::Value("stop".to_owned()),
+            finish_reason: Nullable::Value(finish_reason.to_owned()),
             logprobs: Nullable::Absent,
             extra: Extra::new(),
         }],
@@ -704,12 +739,16 @@ impl Provider for PromptAdapter {
         } else {
             UsageSource::Estimated
         };
-        let native = if self.backend.serves_chat() {
+        let chat = if self.backend.serves_chat() {
             ProtocolSet::EMPTY.with(Protocol::Chat)
         } else {
             ProtocolSet::EMPTY
-        }
-        .with(Protocol::TextCompletion);
+        };
+        let native = if self.backend.serves_completions() {
+            chat.with(Protocol::TextCompletion)
+        } else {
+            chat
+        };
         Capabilities {
             native,
             params: self.matrix(),

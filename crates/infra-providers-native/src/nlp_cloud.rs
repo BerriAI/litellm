@@ -141,8 +141,8 @@ impl Backend for NlpCloud {
             }
             let text = reply.generated_text.ok_or_else(malformed)?;
             Ok(Generation {
-                text,
                 tokens: reply.nb_input_tokens.zip(reply.nb_generated_tokens),
+                ..Generation::text(text)
             })
         })
     }
