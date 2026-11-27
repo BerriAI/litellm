@@ -3046,6 +3046,7 @@ class MCPServerManager:
                     "subject_token_type",
                     DEFAULT_SUBJECT_TOKEN_TYPE,
                 ),
+                requested_token_type=server_config.get("requested_token_type", None),
                 upstream_resource=server_config.get("upstream_resource", None),
                 upstream_token_header=server_config.get("upstream_token_header", None),
                 # ID-JAG fields

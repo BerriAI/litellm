@@ -5455,6 +5455,7 @@ class TestMCPServerManager:
                 "token_exchange_endpoint": "https://idp.example.com/oauth2/token",
                 "audience": "api://upstream",
                 "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+                "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
                 "token_exchange_profile": "entra_obo",
                 "client_id": "cid",
                 "client_secret": "csec",
@@ -5492,11 +5493,13 @@ class TestMCPServerManager:
         assert spec is not None
         assert spec.config.token_exchange_endpoint == "https://idp.example.com/oauth2/token"
         assert spec.config.profile == "entra_obo"
+        assert spec.config.requested_token_type == "urn:ietf:params:oauth:token-type:access_token"
 
         minimal_spec = to_server_spec(minimal)
         assert minimal_spec is not None
         assert minimal_spec.config.subject_token_type == DEFAULT_SUBJECT_TOKEN_TYPE
         assert minimal_spec.config.profile == "rfc8693"
+        assert minimal_spec.config.requested_token_type is None
 
     @pytest.mark.asyncio
     async def test_config_oauth_initialize_tool_name_to_mcp_server_name_mapping(self):

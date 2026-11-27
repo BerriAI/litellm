@@ -216,6 +216,7 @@ class MCPServer(LiteLLMBaseModel):
     token_exchange_endpoint: str | None = None
     audience: str | None = None
     subject_token_type: str = DEFAULT_SUBJECT_TOKEN_TYPE
+    requested_token_type: str | None = None
     # ID-JAG fields (draft-ietf-oauth-identity-assertion-authz-grant).
     # Leg 1 reuses token_exchange_endpoint (IdP org-AS), audience (resource-AS
     # identifier), scopes, subject_token_type, client_id/client_secret. Leg 2
