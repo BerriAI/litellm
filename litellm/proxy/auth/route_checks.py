@@ -118,6 +118,9 @@ _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "co
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
 
 
+_PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse")
+
+
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
     return (metadata or {}).get("allowed_passthrough_routes")
 
@@ -776,7 +779,8 @@ class RouteChecks:
     @staticmethod
     def is_auth_enforced_pass_through_route(route: str, method: str | None = None) -> bool:
         """
-        True for config/DB pass-through endpoints registered with auth=true.
+        True for config/DB pass-through endpoints registered with auth=true, and for the built-in
+        ``/watsonx`` and ``/langfuse`` routes, which forward with the proxy's own provider credentials.
 
         These routes are injected into ``openai_routes`` for spend/budget hooks but
         must not inherit blanket ``openai_routes`` RBAC; access is gated by
@@ -786,6 +790,8 @@ class RouteChecks:
             InitPassThroughEndpointHelpers,
         )
 
+        if any(route == prefix or route.startswith(prefix + "/") for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES):
+            return True
         route_info: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route, method=method)
         if route_info is None:
             return False
