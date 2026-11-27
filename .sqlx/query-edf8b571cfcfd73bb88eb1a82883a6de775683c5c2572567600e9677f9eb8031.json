@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT email, status, platform_role, policies FROM users WHERE id = $1 AND deleted_at IS NULL",
+  "query": "SELECT email, status, platform_role, policies, allowed_search_tools FROM users WHERE id = $1 AND deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -22,6 +22,11 @@
         "ordinal": 3,
         "name": "policies",
         "type_info": "TextArray"
+      },
+      {
+        "ordinal": 4,
+        "name": "allowed_search_tools",
+        "type_info": "TextArray"
       }
     ],
     "parameters": {
@@ -33,8 +38,9 @@
       false,
       false,
       true,
+      false,
       false
     ]
   },
-  "hash": "c838c986533b01e49ef841bfeb9f126b567fcbebc0c4c87ae3bcb3a9d0f49e29"
+  "hash": "edf8b571cfcfd73bb88eb1a82883a6de775683c5c2572567600e9677f9eb8031"
 }

@@ -52,6 +52,7 @@ mod resource;
 mod responses;
 mod sandbox;
 mod sandbox_profile;
+mod search_tool;
 pub(crate) mod router;
 mod session;
 mod smart_routing_profile;

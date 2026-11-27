@@ -50,6 +50,7 @@ use litellm_domain::keys::{KeyHash, KeyPrefix, ParsedKey, hash_matches, hash_tok
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::{LimitPolicy, LimitScope, ScopeKind};
 use litellm_domain::platform::prompt::allowance::PromptAllowance;
+use litellm_domain::platform::search::SearchToolAllowance;
 use litellm_domain::ratelimit::{LimitCheck, RetryAfter};
 use litellm_domain::state::api_key::ApiKeyState;
 use litellm_ports::auth::{
@@ -107,6 +108,9 @@ pub struct Principal {
     /// The prompts the principal may reference: a prompt must be listed by its key, its project and
     /// its team, and a layer that lists none allows none (§8.23.1).
     pub prompts: PromptAllowance,
+    /// The search tools the principal may use: its key, project, team and user each narrow the
+    /// set, and the organization may require every layer to list a tool (§8.23.9).
+    pub search_tools: SearchToolAllowance,
     /// The policies attached directly to the principal's key, project, team and user (§8.23.2).
     pub policies: Vec<String>,
     /// The key's alias, which a policy attachment may match (§8.23.2); none without a key.
@@ -638,6 +642,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
                         platform_role: found.platform_role,
                         memberships: Vec::new(),
                         policies: found.policies,
+                        allowed_search_tools: found.allowed_search_tools,
                     },
                 })
             }
@@ -1006,6 +1011,17 @@ fn owner_audit_id(owner: &OwnerRecord) -> String {
     }
 }
 
+/// The owner user.s search tool layer; a ServiceAccount has no user layer to narrow with.
+fn owner_user_search_tools(owner: &OwnerRecord) -> Option<Vec<String>> {
+    match owner {
+        OwnerRecord::User {
+            allowed_search_tools,
+            ..
+        } => Some(allowed_search_tools.clone()),
+        OwnerRecord::ServiceAccount { .. } => None,
+    }
+}
+
 /// The policy names attached to the owner user; a ServiceAccount has none.
 fn owner_policies(owner: &OwnerRecord) -> &[String] {
     match owner {
@@ -1097,6 +1113,13 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
                 .chain(project.map(|p| p.allowed_prompts.clone()))
                 .chain(std::iter::once(team.allowed_prompts.clone())),
         ),
+        search_tools: SearchToolAllowance::from_layers(
+            std::iter::once(key.allowed_search_tools.clone())
+                .chain(project.map(|p| p.allowed_search_tools.clone()))
+                .chain(std::iter::once(team.allowed_search_tools.clone()))
+                .chain(owner_user_search_tools(&record.owner)),
+            org.org.search_tool_deny_by_default,
+        ),
         policies: direct_policies([
             key.policies.as_slice(),
             project.map_or(&[][..], |p| p.policies.as_slice()),
@@ -1155,6 +1178,11 @@ fn assemble_keyless(
         facts,
         subject,
         prompts: PromptAllowance::from_layers([team.allowed_prompts.clone()]),
+        search_tools: SearchToolAllowance::from_layers(
+            std::iter::once(team.allowed_search_tools.clone())
+                .chain(owner_user_search_tools(owner)),
+            org.org.search_tool_deny_by_default,
+        ),
         policies: direct_policies([team.policies.as_slice(), owner_policies(owner)]),
         key_alias: None,
         snapshot_generation: snap.generation,
@@ -1203,6 +1231,10 @@ pub fn system_principal(snap: &Snapshot, org: Option<OrgId>) -> Result<Principal
         scopes: scopes.clone(),
         key_admission: KeyAdmission::default(),
         prompts: PromptAllowance::from_layers([team.allowed_prompts.clone()]),
+        search_tools: SearchToolAllowance::from_layers(
+            [team.allowed_search_tools.clone()],
+            config.org.search_tool_deny_by_default,
+        ),
         policies: direct_policies([team.policies.as_slice()]),
         key_alias: None,
         network: KeyNetwork::default(),
@@ -1250,6 +1282,7 @@ fn member_of(
             platform_role: found.platform_role,
             memberships,
             policies: found.policies,
+            allowed_search_tools: found.allowed_search_tools,
         },
     })
 }

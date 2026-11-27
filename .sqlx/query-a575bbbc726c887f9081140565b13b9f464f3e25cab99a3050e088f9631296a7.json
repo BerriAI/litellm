@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO search_tools (id, owner_org, name, provider) VALUES ($1, $2, 'web', 'brave')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a575bbbc726c887f9081140565b13b9f464f3e25cab99a3050e088f9631296a7"
+}

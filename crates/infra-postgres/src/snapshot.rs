@@ -348,7 +348,7 @@ async fn fetch_orgs(
     let rows = sqlx::query!(
         "SELECT id, name, limit_policy, version, allowed_models, end_user_auto_create, \
          end_user_cap, end_user_default_policy, logging_policy, request_log_retention_days, \
-         is_system FROM organizations \
+         search_tool_deny_by_default, is_system FROM organizations \
          WHERE deleted_at IS NULL AND id = ANY($1) ORDER BY id",
         ids
     )
@@ -376,6 +376,7 @@ async fn fetch_orgs(
                 .request_log_retention_days
                 .map(|days| unsigned("organizations", r.id, "request_log_retention_days", days))
                 .transpose()?,
+            search_tool_deny_by_default: r.search_tool_deny_by_default,
             is_system: r.is_system,
         };
         out.insert(row.id, row);
@@ -442,7 +443,7 @@ async fn fetch_teams(
     org_ids: &[Uuid],
 ) -> Result<BTreeMap<OrgId, Vec<TeamRow>>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, org_id, name, limit_policy, version, allowed_models, allowed_prompts, policies, \
+        "SELECT id, org_id, name, limit_policy, version, allowed_models, allowed_prompts, allowed_search_tools, policies, \
          model_aliases, blocked, allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, \
          store_policy, body_retention_days, is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
@@ -461,6 +462,7 @@ async fn fetch_teams(
             version: version("teams", r.id, r.version)?,
             allowed_models: r.allowed_models,
             allowed_prompts: r.allowed_prompts,
+            allowed_search_tools: r.allowed_search_tools,
             policies: r.policies,
             model_aliases: team_aliases(r.id, r.model_aliases)?,
             blocked: r.blocked,
@@ -490,7 +492,7 @@ async fn fetch_projects(
     org_ids: &[Uuid],
 ) -> Result<BTreeMap<OrgId, Vec<ProjectRow>>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, org_id, team_id, name, limit_policy, allowed_models, allowed_prompts, policies, \
+        "SELECT id, org_id, team_id, name, limit_policy, allowed_models, allowed_prompts, allowed_search_tools, policies, \
          priority_class, version \
          FROM projects WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
@@ -507,6 +509,7 @@ async fn fetch_projects(
             limit_policy: policy("projects", r.id, "limit_policy", r.limit_policy)?,
             allowed_models: r.allowed_models,
             allowed_prompts: r.allowed_prompts,
+            allowed_search_tools: r.allowed_search_tools,
             policies: r.policies,
             priority_class: r.priority_class,
             version: version("projects", r.id, r.version)?,

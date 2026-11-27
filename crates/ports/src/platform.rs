@@ -6,8 +6,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_domain::ids::{
-    AgentId, EventId, GrantId, MemoryId, OrgId, ProjectId, SandboxProfileId, SandboxToolId, TeamId,
-    UserId, WorkflowRunId,
+    AgentId, CredentialId, EventId, GrantId, MemoryId, OrgId, ProjectId, SandboxProfileId,
+    SandboxToolId, SearchToolId, TeamId, UserId, WorkflowRunId,
 };
 use litellm_domain::platform::agent::record::{Agent, AgentSpec};
 use litellm_domain::platform::workflow::RunStatus;
@@ -1418,4 +1418,125 @@ pub trait SandboxProfileRepo: Send + Sync {
         audit: &AuditEntry,
         id: SandboxToolId,
     ) -> impl Future<Output = Result<(), SandboxRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SearchRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("a search tool of this owner already uses the name")]
+    DuplicateName,
+    #[error("the search tool changed since it was read")]
+    VersionConflict,
+    #[error("a referenced row does not exist")]
+    DanglingReference,
+    #[error("the credential cannot be used by this tool")]
+    CredentialNotUsable,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSearchTool {
+    pub id: SearchToolId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub provider: String,
+    pub credential: Option<CredentialId>,
+    pub params: serde_json::Map<String, serde_json::Value>,
+    pub info: serde_json::Map<String, serde_json::Value>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSearchTool {
+    pub id: SearchToolId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub provider: String,
+    pub credential: Option<CredentialId>,
+    pub params: serde_json::Map<String, serde_json::Value>,
+    pub info: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The mutable settings of a search tool; its name and owner never change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchToolSettings {
+    pub provider: String,
+    pub credential: Option<CredentialId>,
+    pub params: serde_json::Map<String, serde_json::Value>,
+    pub info: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchToolGrant {
+    pub id: GrantId,
+    pub grantee: Grantee,
+    pub org: OrgId,
+}
+
+/// Search tools and their grants. A write is one transaction that writes the row, bumps the
+/// configuration revision of its scope and records the audit entry with its outbox event. A tool
+/// of an organization may use only a credential of that organization, a global tool only a
+/// platform credential, and the credential must allow the tool's provider.
+pub trait SearchToolRepo: Send + Sync {
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        new: &NewSearchTool,
+    ) -> impl Future<Output = Result<StoredSearchTool, SearchRepoError>> + Send;
+
+    fn get(
+        &self,
+        id: SearchToolId,
+    ) -> impl Future<Output = Result<Option<StoredSearchTool>, SearchRepoError>> + Send;
+
+    fn list_all(
+        &self,
+    ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchRepoError>> + Send;
+
+    /// The organization's own tools and the global ones granted to its organization, team or
+    /// project.
+    fn list_visible(
+        &self,
+        scope: AgentScope,
+    ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchRepoError>> + Send;
+
+    fn update(
+        &self,
+        audit: &AuditEntry,
+        id: SearchToolId,
+        expected_version: u64,
+        settings: &SearchToolSettings,
+    ) -> impl Future<Output = Result<u64, SearchRepoError>> + Send;
+
+    /// Soft-deletes `id` with its grants.
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: SearchToolId,
+    ) -> impl Future<Output = Result<(), SearchRepoError>> + Send;
+
+    fn grant(
+        &self,
+        audit: &AuditEntry,
+        id: GrantId,
+        tool: SearchToolId,
+        grantee: Grantee,
+        created_by: UserId,
+    ) -> impl Future<Output = Result<(), SearchRepoError>> + Send;
+
+    fn revoke_grant(
+        &self,
+        audit: &AuditEntry,
+        tool: SearchToolId,
+        id: GrantId,
+    ) -> impl Future<Output = Result<(), SearchRepoError>> + Send;
+
+    fn grants(
+        &self,
+        tool: SearchToolId,
+    ) -> impl Future<Output = Result<Vec<SearchToolGrant>, SearchRepoError>> + Send;
 }

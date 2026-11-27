@@ -1374,6 +1374,14 @@ async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), 
     .await
     .map_err(persistence)?;
     retire_org_agents(&mut *conn, org).await?;
+    sqlx::query!(
+        "UPDATE search_tools SET deleted_at = now(), updated_at = now(), version = version + 1
+          WHERE owner_org = $1 AND deleted_at IS NULL",
+        org
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?;
     sqlx::query!("DELETE FROM memberships WHERE org_id = $1", org)
         .execute(&mut *conn)
         .await

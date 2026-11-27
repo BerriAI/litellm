@@ -1,0 +1,291 @@
+//! `/admin/v1/search-tools` (plan P9 Task 32): the HTTP edge over the real service on real
+//! PostgreSQL. The authority is a fixed actor; what is checked is request parsing, preconditions,
+//! error mapping and what a reply shows, above all that no credential is ever shown.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use http::{Method, StatusCode};
+use litellm_api_http::admin::error::AdminError;
+use litellm_api_http::admin::extract::{AdminAuthority, AdminCaller};
+use litellm_api_http::admin::search_tools;
+use litellm_app::UlidGen;
+use litellm_app::inference::search::SearchToolService;
+use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::ids::{OrgId, UserId};
+use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_infra_postgres::search_tools::PgSearchToolRepo;
+use litellm_ports::tenancy::Actor;
+use litellm_test_suite::pg::{TestDb, test_pool_sizes};
+use litellm_test_suite::tenant::{FixtureIds, TenantFixture};
+use litellm_util::secret::SecretValue;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use ulid::Ulid;
+
+use super::{Req, body_json, ctx, edge};
+use crate::support::bounded;
+
+#[derive(Clone)]
+struct Fixed(Actor);
+
+impl AdminAuthority for Fixed {
+    async fn authenticate(&self, _: &http::request::Parts) -> Result<AdminCaller, AdminError> {
+        Ok(AdminCaller {
+            actor: self.0.clone(),
+            ctx: ctx(),
+        })
+    }
+}
+
+struct Env {
+    _db: TestDb,
+    pool: PgPool,
+    pools: PgPools,
+    ids: FixtureIds,
+    admin: axum::Router,
+    platform: axum::Router,
+}
+
+fn router(user: Ulid, grant: RoleGrant, pools: &PgPools) -> axum::Router {
+    let actor = Actor {
+        subject: Subject {
+            caller: Caller::Session {
+                user: UserId::new(user),
+            },
+            grants: vec![grant],
+        },
+        audit_id: "test".to_owned(),
+    };
+    let providers = BTreeSet::from(["brave", "perplexity"].map(str::to_owned));
+    let service = SearchToolService::new(PgSearchToolRepo::new(pools), UlidGen, providers);
+    search_tools::router(Fixed(actor), Arc::new(service), edge(&[], false, None))
+}
+
+async fn env(case: &str) -> Env {
+    let db = TestDb::fresh(case).unwrap();
+    let pool = db.pool().await.unwrap();
+    let pools = PgPools::connect(&PoolsConfig {
+        url: SecretValue::new(db.url()),
+        read_replica_url: None,
+        sizes: test_pool_sizes(),
+        acquire_timeout: Duration::from_secs(5),
+        analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
+        application_name: "litellm-test-search-tools-http".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    })
+    .await
+    .unwrap();
+    let ids = TenantFixture::insert_org_team_key(&pool).await.unwrap();
+    let admin = router(
+        ids.user,
+        RoleGrant {
+            role: Role::OrgAdmin,
+            scope: RoleScope::Org(OrgId::new(ids.org)),
+        },
+        &pools,
+    );
+    let platform = router(
+        ids.user,
+        RoleGrant {
+            role: Role::PlatformAdmin,
+            scope: RoleScope::Platform,
+        },
+        &pools,
+    );
+    Env {
+        _db: db,
+        pool,
+        pools,
+        ids,
+        admin,
+        platform,
+    }
+}
+
+impl Env {
+    async fn close(self) {
+        self.pool.close().await;
+        self.pools.close().await.unwrap();
+    }
+}
+
+async fn code_of(reply: axum::response::Response) -> String {
+    body_json(reply).await["error"]["code"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn tools_are_created_granted_updated_and_shown_without_a_credential() {
+    bounded(async {
+        let env = env("search_http_lifecycle").await;
+        let org = OrgId::new(env.ids.org);
+        let credential = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO credentials (id, owner_org, name, credential_kind, ciphertext,
+                                      wrapped_dek, kek_id)
+             VALUES ($1, NULL, 'platform-search', 'api_key', $2, $3, 'kek')",
+            to_uuid(credential),
+            b"canary-ciphertext".as_slice(),
+            b"w".as_slice()
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+        let denied = Req::post("/admin/v1/search-tools")
+            .json(&json!({"name": "web", "provider": "brave"}))
+            .send(&env.admin)
+            .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        let created = Req::post("/admin/v1/search-tools")
+            .json(
+                &json!({"name": "web", "provider": "brave", "credential_id": credential,
+                          "params": {"country": "us"}}),
+            )
+            .send(&env.platform)
+            .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = body_json(created).await;
+        let id = created["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["owner_org_id"], Value::Null);
+        assert_eq!(created["credential_id"], json!(credential));
+        assert_eq!(created["params"], json!({"country": "us"}));
+        assert_eq!(created["version"], 1);
+        assert!(!created.to_string().contains("canary-ciphertext"));
+
+        let hidden = Req::get(&format!("/admin/v1/search-tools/{id}"))
+            .send(&env.admin)
+            .await;
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+
+        let grant = Req::post(&format!("/admin/v1/search-tools/{id}/grants"))
+            .json(&json!({"kind": "org", "id": org}))
+            .send(&env.platform)
+            .await;
+        assert_eq!(grant.status(), StatusCode::CREATED);
+        let grant_id = body_json(grant).await["id"].as_str().unwrap().to_owned();
+        let shown = Req::get(&format!("/admin/v1/search-tools/{id}"))
+            .send(&env.admin)
+            .await;
+        assert_eq!(shown.status(), StatusCode::OK);
+        let listed = body_json(Req::get("/admin/v1/search-tools").send(&env.admin).await).await;
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+        assert!(!listed.to_string().contains("canary-ciphertext"));
+        let grants = body_json(
+            Req::get(&format!("/admin/v1/search-tools/{id}/grants"))
+                .send(&env.platform)
+                .await,
+        )
+        .await;
+        assert_eq!(grants["items"].as_array().unwrap().len(), 1);
+
+        let no_precondition = Req::new(Method::PUT, &format!("/admin/v1/search-tools/{id}"))
+            .json(&json!({"provider": "brave"}))
+            .send(&env.platform)
+            .await;
+        assert_eq!(no_precondition.status(), StatusCode::PRECONDITION_REQUIRED);
+        let updated = Req::new(Method::PUT, &format!("/admin/v1/search-tools/{id}"))
+            .header("if-match", "1")
+            .json(&json!({"provider": "brave", "params": {"country": "de"}}))
+            .send(&env.platform)
+            .await;
+        assert_eq!(updated.status(), StatusCode::OK);
+        let updated = body_json(updated).await;
+        assert_eq!(updated["version"], 2);
+        assert_eq!(updated["credential_id"], Value::Null);
+        let stale = Req::new(Method::PUT, &format!("/admin/v1/search-tools/{id}"))
+            .header("if-match", "1")
+            .json(&json!({"provider": "brave"}))
+            .send(&env.platform)
+            .await;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+        let revoked = Req::new(
+            Method::DELETE,
+            &format!("/admin/v1/search-tools/{id}/grants/{grant_id}"),
+        )
+        .send(&env.platform)
+        .await;
+        assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+        let removed = Req::new(Method::DELETE, &format!("/admin/v1/search-tools/{id}"))
+            .send(&env.platform)
+            .await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let gone = Req::get(&format!("/admin/v1/search-tools/{id}"))
+            .send(&env.platform)
+            .await;
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn refusals_are_mapped_and_the_provider_list_names_the_served_providers() {
+    bounded(async {
+        let env = env("search_http_refusals").await;
+        let org = OrgId::new(env.ids.org);
+        let providers = body_json(
+            Req::get("/admin/v1/search-tools/providers")
+                .send(&env.admin)
+                .await,
+        )
+        .await;
+        assert_eq!(providers["items"], json!(["brave", "perplexity"]));
+
+        let unknown = Req::post("/admin/v1/search-tools")
+            .json(&json!({"name": "web", "owner_org_id": org, "provider": "nope"}))
+            .send(&env.admin)
+            .await;
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(code_of(unknown).await, "unknown_provider");
+
+        let secret = Req::post("/admin/v1/search-tools")
+            .json(
+                &json!({"name": "web", "owner_org_id": org, "provider": "brave",
+                          "params": {"api_key": "sk-live"}}),
+            )
+            .send(&env.admin)
+            .await;
+        assert_eq!(secret.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(code_of(secret).await, "invalid_params");
+
+        let bad_name = Req::post("/admin/v1/search-tools")
+            .json(&json!({"name": "a/b", "owner_org_id": org, "provider": "brave"}))
+            .send(&env.admin)
+            .await;
+        assert_eq!(bad_name.status(), StatusCode::BAD_REQUEST);
+
+        let extra_field = Req::post("/admin/v1/search-tools")
+            .json(
+                &json!({"name": "web", "owner_org_id": org, "provider": "brave",
+                          "api_key": "sk-live"}),
+            )
+            .send(&env.admin)
+            .await;
+        assert!(extra_field.status().is_client_error());
+
+        let first = Req::post("/admin/v1/search-tools")
+            .json(&json!({"name": "web", "owner_org_id": org, "provider": "brave"}))
+            .send(&env.admin)
+            .await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let again = Req::post("/admin/v1/search-tools")
+            .json(&json!({"name": "web", "owner_org_id": org, "provider": "brave"}))
+            .send(&env.admin)
+            .await;
+        assert_eq!(again.status(), StatusCode::CONFLICT);
+        assert_eq!(code_of(again).await, "duplicate");
+        env.close().await;
+    })
+    .await;
+}

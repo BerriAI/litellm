@@ -152,6 +152,9 @@ pub struct OrgRow {
     /// How long request logs may be kept, in days; `None` takes the platform default and `0`
     /// keeps nothing (§8.26.4).
     pub request_log_retention_days: Option<u32>,
+    /// With this on, a search tool is allowed only when its key, project, team and user each list it
+    /// (§8.23.9).
+    pub search_tool_deny_by_default: bool,
     /// The platform system organization (D30).
     pub is_system: bool,
 }
@@ -168,6 +171,8 @@ pub struct TeamRow {
     pub allowed_models: Vec<String>,
     /// Prompt names the team may reference; empty = none (fail closed).
     pub allowed_prompts: Vec<String>,
+    /// Search tool names the team lists; empty = the team lists none (§8.23.9).
+    pub allowed_search_tools: Vec<String>,
     /// Policy names attached directly to the team (§8.23.2).
     pub policies: Vec<String>,
     /// Requested model name to model group name (§6.3 resolution step 1).
@@ -296,6 +301,8 @@ pub struct ProjectRow {
     pub allowed_models: Vec<String>,
     /// Prompt names the project may reference; empty = none (fail closed).
     pub allowed_prompts: Vec<String>,
+    /// Search tool names the project lists; empty = the project lists none (§8.23.9).
+    pub allowed_search_tools: Vec<String>,
     /// Policy names attached directly to the project (§8.23.2).
     pub policies: Vec<String>,
     pub priority_class: Option<String>,
