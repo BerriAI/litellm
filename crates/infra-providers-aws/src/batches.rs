@@ -409,6 +409,7 @@ impl BedrockAdapter {
             method,
             content_type: (!body.is_empty()).then_some(JSON),
             accept: JSON,
+            target: None,
         };
         let out = self
             .outbound_wire(attempt, &url, SERVICE, "", body, wire)

@@ -23,7 +23,9 @@ use litellm_infra_cloud_auth::token_http::TokenEgress;
 use litellm_infra_http::Egress;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_providers_anthropic::{AnthropicDeps, BetaPolicy, SkillsDeps};
-use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, PROVIDER_ID as BEDROCK_ID};
+use litellm_infra_providers_aws::{
+    BedrockAdapter, BedrockDeps, POLLY_ID, PROVIDER_ID as BEDROCK_ID, TEXTRACT_ID,
+};
 use litellm_infra_providers_azure_ai::PROVIDER_ID as AZURE_AI_ID;
 use litellm_infra_providers_compat::adapter::{CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::validate::SpecSet;
@@ -330,7 +332,7 @@ impl TokenSource for AwsSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if d.provider != BEDROCK_ID && d.provider != SAGEMAKER_ID {
+            if ![BEDROCK_ID, SAGEMAKER_ID, POLLY_ID, TEXTRACT_ID].contains(&d.provider.as_str()) {
                 return Err(refused(row));
             }
             let CredentialPayload::Aws(payload) = self.store.open(row).await.map_err(failed)?

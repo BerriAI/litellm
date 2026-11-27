@@ -40,7 +40,7 @@ const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
 const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
 pub(crate) const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
-const NATIVE_PROVIDERS: [&str; 16] = [
+const NATIVE_PROVIDERS: [&str; 18] = [
     "ollama",
     "anthropic",
     "openai",
@@ -48,6 +48,8 @@ const NATIVE_PROVIDERS: [&str; 16] = [
     "gemini",
     "vertex_ai",
     "bedrock",
+    "aws_polly",
+    "aws_textract",
     "azure_ai",
     "cohere",
     "petals",

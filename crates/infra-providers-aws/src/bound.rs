@@ -20,7 +20,7 @@ use litellm_protocol::messages;
 
 use crate::{BedrockAdapter, default_max_tokens, images, is_claude, rerank, responses, smaller};
 
-const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
+pub(crate) const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
     Unboundable { unit, reason }
 }
 
