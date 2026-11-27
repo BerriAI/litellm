@@ -31,7 +31,7 @@ use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::ResourceRef;
 use litellm_ports::billing::{OperationKey, SettleItem};
 use litellm_ports::clock::{Clock, IdGen};
-use litellm_ports::guardrail::Metering;
+use litellm_ports::guardrail::{Metering, PiiVault};
 
 use super::billing::{priced_bound, settled};
 use super::binder::{CallerFacts, RequestModelsFactory, facts_of, instance_of, params_of};
@@ -326,7 +326,7 @@ impl GuardrailApplier {
         Ok(instance_of(
             &named.row,
             params,
-            (models, facts),
+            (models, facts, PiiVault::default()),
             self.p.default_timeout,
         )?)
     }

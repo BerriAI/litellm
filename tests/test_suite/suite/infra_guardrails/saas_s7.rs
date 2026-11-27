@@ -260,6 +260,7 @@ async fn conduct(
         request: facts,
         now: jiff::Timestamp::now(),
         units: &UnitMeter::default(),
+        vault: &litellm_ports::guardrail::PiiVault::default(),
     };
     ConductDriver::new().check(&cx).await
 }

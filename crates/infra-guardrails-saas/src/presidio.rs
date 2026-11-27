@@ -14,8 +14,14 @@
 //!
 //! The call and the answer are from the vendor's OpenAPI document
 //! (https://github.com/microsoft/presidio, `docs/api-docs/api-docs.yml`, read 2026-11-21). The
-//! analyzer has no authentication, so none is sent. Not implemented: reversible masking
-//! (`output_parse_pii`), ad hoc recognizers, the anonymizer's other operators. Unverified: the
+//! analyzer has no authentication, so none is sent.
+//!
+//! `output_parse_pii` makes the masking reversible: a `pre_call` finding becomes the token
+//! `<ENTITY_N>` and the request's [`PiiVault`] keeps the original, a `post_call` check restores
+//! the tokens in the response without calling the analyzer (the response is not analyzed in that
+//! mode), and a stream restores them through the vault stage of its guard. The instance must be
+//! mounted for both `pre_call` and `post_call`. Tool call arguments are not restored. Not
+//! implemented: ad hoc recognizers, the anonymizer's other operators. Unverified: the
 //! error body of the analyzer, the body size limit (the text is cut at `max_chunk_chars`
 //! characters and each piece is its own call, so a PII entity that straddles a cut can be
 //! missed), whether `score_threshold` is inclusive, the behaviour for a language the analyzer
@@ -28,7 +34,7 @@ use http::header::HeaderName;
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::guardrails::input::TextRef;
-use litellm_domain::guardrails::verdict::Verdict;
+use litellm_domain::guardrails::verdict::{GuardrailEdits, TextEdit, Verdict};
 use litellm_infra_guardrails_core::config::{invalid, parse};
 use litellm_infra_guardrails_core::native::{
     Piece, blocked, checked_base, json_answer, max_calls, pieces, rewritten, send_json,
@@ -36,7 +42,7 @@ use litellm_infra_guardrails_core::native::{
 };
 use litellm_infra_guardrails_core::vendor_http::endpoint;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ResolvedGuardrail,
+    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, PiiVault, ResolvedGuardrail, VaultError,
 };
 use litellm_ports::integration::ConfigError;
 use serde::Deserialize;
@@ -68,6 +74,8 @@ struct Config {
     score_thresholds: BTreeMap<String, f64>,
     #[serde(default)]
     allow_insecure_http: bool,
+    #[serde(default)]
+    output_parse_pii: bool,
     max_chunk_chars: Option<usize>,
     max_calls_per_request: Option<usize>,
 }
@@ -79,6 +87,7 @@ struct Settings {
     default_threshold: f64,
     thresholds: BTreeMap<String, f64>,
     max_chunk_chars: usize,
+    reversible: bool,
     max_calls: usize,
 }
 
@@ -128,6 +137,7 @@ fn settings(cfg: &ResolvedGuardrail) -> Result<Settings, ConfigError> {
         default_threshold,
         thresholds: wire.score_thresholds,
         max_chunk_chars,
+        reversible: wire.output_parse_pii,
         max_calls: max_calls(wire.max_calls_per_request)?,
     })
 }
@@ -180,17 +190,48 @@ fn merged(mut found: Vec<Finding>) -> Vec<Finding> {
     out
 }
 
-fn masked(text: &str, spans: &[Finding]) -> String {
+fn masked(text: &str, spans: &[Finding], vault: Option<&PiiVault>) -> Result<String, VaultError> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     for span in spans {
         out.extend(chars.get(at..span.start).unwrap_or_default());
-        out.push_str(&format!("<{}>", span.entity));
+        match vault {
+            Some(vault) => {
+                let original: String = chars
+                    .get(span.start..span.end)
+                    .unwrap_or_default()
+                    .iter()
+                    .collect();
+                out.push_str(&vault.token_for(&span.entity, &original)?);
+            }
+            None => out.push_str(&format!("<{}>", span.entity)),
+        }
         at = span.end;
     }
     out.extend(chars.get(at..).unwrap_or_default());
-    out
+    Ok(out)
+}
+
+fn restored(texts: &[&TextRef], vault: &PiiVault) -> Verdict {
+    let edits: Vec<TextEdit> = texts
+        .iter()
+        .filter_map(|text| {
+            let replacement = vault.restore(&text.text);
+            (replacement != text.text).then(|| TextEdit {
+                path: text.path.clone(),
+                span: None,
+                replacement,
+            })
+        })
+        .collect();
+    if edits.is_empty() {
+        return Verdict::Allow;
+    }
+    Verdict::Modify(GuardrailEdits {
+        texts: edits,
+        ..GuardrailEdits::default()
+    })
 }
 
 #[derive(Debug, Default)]
@@ -242,8 +283,13 @@ impl GuardrailDriver for PresidioDriver {
             mask: true,
             modify: true,
             flag: true,
+            reversible_mask: true,
             ..Capabilities::default()
         }
+    }
+
+    fn restores(&self, cfg: &ResolvedGuardrail) -> bool {
+        settings(cfg).is_ok_and(|s| s.reversible)
     }
 
     fn check<'a>(
@@ -252,6 +298,11 @@ impl GuardrailDriver for PresidioDriver {
     ) -> BoxFuture<'a, Result<Verdict, DriverFailure>> {
         Box::pin(async move {
             let s = settings(cx.cfg).map_err(|_| DriverFailure::Error)?;
+            let tokenize = s.reversible && cx.mode == Mode::PreCall;
+            if s.reversible && cx.mode == Mode::PostCall {
+                let texts: Vec<&TextRef> = cx.input.texts.iter().collect();
+                return Ok(restored(&texts, cx.vault));
+            }
             let forced = s.entities.values().any(|a| *a == Action::Block);
             let failed = |failure: DriverFailure| {
                 if forced {
@@ -287,7 +338,11 @@ impl GuardrailDriver for PresidioDriver {
                     return Ok(blocked(self.name(), CATEGORY));
                 }
                 if !kept.is_empty() {
-                    *slot = Some(masked(&piece.body, &merged(kept)));
+                    let vault = tokenize.then_some(cx.vault);
+                    *slot = Some(
+                        masked(&piece.body, &merged(kept), vault)
+                            .map_err(|_| failed(DriverFailure::Error))?,
+                    );
                 }
             }
             if replaced.iter().all(Option::is_none) {

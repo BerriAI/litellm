@@ -17,6 +17,7 @@ use litellm_domain::guardrails::verdict::{
     AppliedEdits, BlockPresentation, BlockStatus, Blocked, Verdict,
 };
 use litellm_domain::ids::{GuardrailId, ModelGroupId};
+use litellm_ports::guardrail::PiiVault;
 use tokio::task::JoinHandle;
 
 use super::runner::{
@@ -29,9 +30,6 @@ pub const TOOL_EDIT_REASON: &str =
     "the guardrail asked to change tool call arguments, which a stream cannot rewrite";
 
 const WINDOW_PATH: &str = "/stream";
-
-/// Replacement text for each token a request was masked with.
-pub type TokenMap = BTreeMap<String, String>;
 
 /// Why a guard stopped the stream.
 #[derive(Debug, Clone, PartialEq)]
@@ -269,7 +267,7 @@ pub(super) enum Plan {
     },
     Restore {
         keep: usize,
-        tokens: Arc<TokenMap>,
+        vault: PiiVault,
     },
 }
 
@@ -324,9 +322,9 @@ impl Plan {
                 held: String::new(),
                 released: false,
             }),
-            Plan::Restore { keep, tokens } => Stage::Restore(Restore {
+            Plan::Restore { keep, vault } => Stage::Restore(Restore {
                 keep: *keep,
-                tokens: Arc::clone(tokens),
+                vault: vault.clone(),
                 tail: String::new(),
             }),
         }
@@ -636,15 +634,15 @@ impl Full {
 /// Puts back what a request was masked with, across chunk boundaries.
 pub(super) struct Restore {
     keep: usize,
-    tokens: Arc<TokenMap>,
+    vault: PiiVault,
     tail: String,
 }
 
 impl Restore {
     fn push(&mut self, delta: &str, flush: bool) -> String {
         let window = [self.tail.as_str(), delta].concat();
-        let spans = self.spans(&window);
-        let mut cut = if flush {
+        let spans = self.vault.spans(&window);
+        let mut cut = if flush || self.vault.is_empty() {
             window.len()
         } else {
             window
@@ -659,43 +657,11 @@ impl Restore {
         let mut at = 0;
         for span in spans.iter().filter(|s| s.end <= cut) {
             out.push_str(window.get(at..span.start).unwrap_or_default());
-            out.push_str(span.original);
+            out.push_str(&span.original);
             at = span.end;
         }
         out.push_str(window.get(at..cut).unwrap_or_default());
         self.tail = window.get(cut..).unwrap_or_default().to_owned();
         out
     }
-
-    fn spans<'a>(&'a self, window: &str) -> Vec<Span<'a>> {
-        let mut found: Vec<Span<'a>> = self
-            .tokens
-            .iter()
-            .flat_map(|(token, original)| {
-                window
-                    .match_indices(token.as_str())
-                    .map(|(start, hit)| Span {
-                        start,
-                        end: start + hit.len(),
-                        original: original.as_str(),
-                    })
-            })
-            .collect();
-        found.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
-        let mut last_end = 0;
-        found.retain(|s| {
-            let keep = s.start >= last_end;
-            if keep {
-                last_end = s.end;
-            }
-            keep
-        });
-        found
-    }
-}
-
-struct Span<'a> {
-    start: usize,
-    end: usize,
-    original: &'a str,
 }

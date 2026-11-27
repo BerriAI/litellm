@@ -13,12 +13,12 @@ use litellm_infra_guardrails_saas::guardrails_ai::GuardrailsAiDriver;
 use litellm_infra_guardrails_saas::ibm::IbmGuardrailsDriver;
 use litellm_infra_guardrails_saas::llm_guard::LlmGuardDriver;
 use litellm_infra_guardrails_saas::presidio::PresidioDriver;
-use litellm_ports::guardrail::{GuardrailDriver, ResolvedGuardrail};
+use litellm_ports::guardrail::{GuardrailDriver, PiiVault, ResolvedGuardrail};
 use litellm_test_suite::fake_guardrail_vendor::{Behavior, FakeGuardrailVendor};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 
-use super::saas_s1::{at, base, body, instance, run, run_with, with_extra};
+use super::saas_s1::{at, base, body, instance, run, run_in, run_with, with_extra};
 
 const TOKEN: &str = "test-only-bearer-token";
 
@@ -201,6 +201,186 @@ async fn presidio_offsets_are_characters_not_bytes() {
     assert_eq!(
         edits.texts[0].replacement,
         "\u{4e2d}\u{6587}: <PHONE_NUMBER> ok"
+    );
+}
+
+const REVERSIBLE_TEXT: &str = "mail me at a@b.example or call 555-0100 now";
+
+fn reversible_findings() -> Value {
+    json!([
+        finding(11, 22, 0.9, "EMAIL_ADDRESS"),
+        finding(31, 39, 0.8, "PHONE_NUMBER"),
+    ])
+}
+
+async fn masked_into(
+    vendor: &FakeGuardrailVendor,
+    cfg: &ResolvedGuardrail,
+    vault: &PiiVault,
+    mode: Mode,
+) -> Result<Verdict, DriverFailure> {
+    run_in(
+        &PresidioDriver::new(),
+        vendor,
+        cfg,
+        vault,
+        (Direction::Request, mode),
+        &[REVERSIBLE_TEXT],
+        None,
+    )
+    .await
+}
+
+fn replacement(verdict: Result<Verdict, DriverFailure>) -> String {
+    let Ok(Verdict::Modify(edits)) = verdict else {
+        panic!("expected a rewrite, got {verdict:?}");
+    };
+    edits.texts[0].replacement.clone()
+}
+
+async fn restored_from(
+    vault: &PiiVault,
+    vendor: &FakeGuardrailVendor,
+    cfg: &ResolvedGuardrail,
+    text: &str,
+) -> Result<Verdict, DriverFailure> {
+    run_in(
+        &PresidioDriver::new(),
+        vendor,
+        cfg,
+        vault,
+        (Direction::Response, Mode::PostCall),
+        &[text],
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn presidio_reversible_masks_into_numbered_tokens_and_restores_the_response() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let cfg = open(presidio_config(
+        &vendor,
+        &json!({ "output_parse_pii": true }),
+    ));
+    let vault = PiiVault::default();
+    vendor.always(Behavior::Json(reversible_findings()));
+    let sent = replacement(masked_into(&vendor, &cfg, &vault, Mode::PreCall).await);
+    assert_eq!(
+        sent,
+        "mail me at <EMAIL_ADDRESS_1> or call <PHONE_NUMBER_2> now"
+    );
+    let calls = vendor.requests().len();
+
+    let reply =
+        "I wrote to <EMAIL_ADDRESS_1>, then dialled <PHONE_NUMBER_2>. Again: <EMAIL_ADDRESS_1>";
+    let restored = replacement(restored_from(&vault, &vendor, &cfg, reply).await);
+    assert_eq!(
+        restored,
+        "I wrote to a@b.example, then dialled 555-0100. Again: a@b.example"
+    );
+    assert_eq!(
+        vendor.requests().len(),
+        calls,
+        "restoring calls no analyzer"
+    );
+    assert!(matches!(
+        restored_from(&vault, &vendor, &cfg, "nothing to put back").await,
+        Ok(Verdict::Allow)
+    ));
+}
+
+#[tokio::test]
+async fn presidio_reversible_gives_one_value_one_token() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let cfg = open(presidio_config(
+        &vendor,
+        &json!({ "output_parse_pii": true }),
+    ));
+    let vault = PiiVault::default();
+    vendor.always(Behavior::Json(reversible_findings()));
+    let first = replacement(masked_into(&vendor, &cfg, &vault, Mode::PreCall).await);
+    let second = replacement(masked_into(&vendor, &cfg, &vault, Mode::PreCall).await);
+    assert_eq!(first, second);
+}
+
+#[tokio::test]
+async fn presidio_reversible_never_restores_from_another_requests_vault() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let cfg = open(presidio_config(
+        &vendor,
+        &json!({ "output_parse_pii": true }),
+    ));
+    let mine = PiiVault::default();
+    let theirs = PiiVault::default();
+    vendor.always(Behavior::Json(reversible_findings()));
+    masked_into(&vendor, &cfg, &mine, Mode::PreCall)
+        .await
+        .unwrap();
+    let verdict = restored_from(&theirs, &vendor, &cfg, "<EMAIL_ADDRESS_1>").await;
+    assert!(matches!(verdict, Ok(Verdict::Allow)), "{verdict:?}");
+    assert!(!format!("{mine:?}{theirs:?}").contains("b.example"));
+}
+
+#[tokio::test]
+async fn presidio_masks_irreversibly_and_keeps_the_vault_empty_without_output_parse_pii() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let cfg = open(presidio_config(&vendor, &json!({})));
+    let vault = PiiVault::default();
+    vendor.always(Behavior::Json(reversible_findings()));
+    let sent = replacement(masked_into(&vendor, &cfg, &vault, Mode::PreCall).await);
+    assert_eq!(
+        sent,
+        "mail me at <EMAIL_ADDRESS> or call <PHONE_NUMBER> now"
+    );
+    assert!(vault.is_empty());
+    assert!(!PresidioDriver::new().restores(&cfg));
+    assert!(PresidioDriver::new().restores(&open(presidio_config(
+        &vendor,
+        &json!({ "output_parse_pii": true })
+    ))));
+}
+
+#[tokio::test]
+async fn presidio_reversible_only_a_pre_call_check_fills_the_vault() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let cfg = open(presidio_config(
+        &vendor,
+        &json!({ "output_parse_pii": true }),
+    ));
+    let vault = PiiVault::default();
+    vendor.always(Behavior::Json(reversible_findings()));
+    let during = masked_into(&vendor, &cfg, &vault, Mode::DuringCall).await;
+    assert!(vault.is_empty(), "{during:?}");
+}
+
+#[tokio::test]
+async fn presidio_reversible_fails_closed_when_the_vault_cannot_take_another_token() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let vault = PiiVault::default();
+    let mut filled = 0usize;
+    while vault.token_for("FILLER", &filled.to_string()).is_ok() {
+        filled += 1;
+    }
+    vendor.always(Behavior::Json(reversible_findings()));
+    let mask_only = open(presidio_config(
+        &vendor,
+        &json!({ "output_parse_pii": true }),
+    ));
+    assert_eq!(
+        masked_into(&vendor, &mask_only, &vault, Mode::PreCall).await,
+        Err(DriverFailure::Error)
+    );
+    let with_block = open(presidio_config(
+        &vendor,
+        &json!({
+            "output_parse_pii": true,
+            "pii_entities_config": { "CREDIT_CARD": "BLOCK", "EMAIL_ADDRESS": "MASK" },
+        }),
+    ));
+    assert_eq!(
+        masked_into(&vendor, &with_block, &vault, Mode::PreCall).await,
+        Err(DriverFailure::ForcedClosed)
     );
 }
 

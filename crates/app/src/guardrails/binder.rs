@@ -25,8 +25,8 @@ use litellm_domain::ids::{GuardrailId, ModelGroupId, OrgId, RequestId};
 use litellm_domain::integrations::IntegrationScope;
 use litellm_ports::config::{GuardrailConfigRow, ModelGroupRow};
 use litellm_ports::guardrail::{
-    GuardrailVerdict, Metering, ModelCallError, ModelCallReply, ModelCallRequest, ModelCaller,
-    ResolveCtx, ResolvedGuardrail, RoutePins,
+    GuardrailVerdict, MAX_TOKEN_CHARS, Metering, ModelCallError, ModelCallReply, ModelCallRequest,
+    ModelCaller, PiiVault, ResolveCtx, ResolvedGuardrail, RoutePins,
 };
 use litellm_ports::provider::Protocol;
 use serde_json::{Map, Value};
@@ -92,6 +92,8 @@ struct Bound {
     metering: Option<Metering>,
     /// How the guardrail checks the response of a stream; `None` when it does not.
     stream: Option<StreamPolicy>,
+    /// The guardrail masks into the request's vault: its response is restored, not checked.
+    restores: bool,
 }
 
 /// A guardrail that costs money, with how it is metered.
@@ -495,7 +497,7 @@ fn sticky_of(params: &Value) -> bool {
 pub(super) fn instance_of(
     row: &GuardrailConfigRow,
     params: Value,
-    (models, request): (RequestModels, RequestFacts),
+    (models, request, vault): (RequestModels, RequestFacts, PiiVault),
     default_timeout: Duration,
 ) -> Result<GuardrailInstance, GuardrailBindError> {
     let invalid = |_| GuardrailBindError::InvalidInstance { guardrail: row.id };
@@ -510,6 +512,7 @@ pub(super) fn instance_of(
         scan,
         models,
         request,
+        vault,
         cfg: ResolvedGuardrail {
             id: row.id,
             driver: row.driver.clone(),
@@ -524,7 +527,7 @@ impl SnapshotGuardrailBinder {
         &self,
         ctx: &BindCtx<'_>,
         resolved: &ResolvedGuardrails,
-        models: &RequestModels,
+        (models, vault): (&RequestModels, &PiiVault),
         id: GuardrailId,
     ) -> Result<Option<Bound>, GuardrailBindError> {
         let row = resolved
@@ -544,13 +547,22 @@ impl SnapshotGuardrailBinder {
             .ok_or(GuardrailBindError::InvalidInstance { guardrail: id })?;
         let params = params_of(row, resolved.overrides.get(&id));
         let sticky = sticky_of(&params);
-        let stream = (ctx.stream && modes.contains(&Mode::PostCall))
-            .then(|| stream_policy_of(row, &params))
-            .transpose()?;
         let in_spend = params.get("in_spend").and_then(Value::as_bool);
         let open = resolved.disclosure.get(&id).copied().unwrap_or_default();
         let facts = facts_of(ctx.principal, (ctx.caller, &ctx.controls.tags), open);
-        let instance = instance_of(row, params, (models.clone(), facts), self.default_timeout)?;
+        let instance = instance_of(
+            row,
+            params.clone(),
+            (models.clone(), facts, vault.clone()),
+            self.default_timeout,
+        )?;
+        let restores = self.runner.restores(&instance);
+        if restores && !(modes.contains(&Mode::PreCall) && modes.contains(&Mode::PostCall)) {
+            return Err(GuardrailBindError::InvalidInstance { guardrail: id });
+        }
+        let stream = (ctx.stream && modes.contains(&Mode::PostCall) && !restores)
+            .then(|| stream_policy_of(row, &params))
+            .transpose()?;
         let metering = self.runner.metering(&instance).map(|metering| Metering {
             in_spend: in_spend.unwrap_or(metering.in_spend),
             ..metering
@@ -572,6 +584,7 @@ impl SnapshotGuardrailBinder {
         )?;
         Ok(Some(Bound {
             stream: stream.filter(|_| plugin.checks_stream()),
+            restores,
             plugin: Arc::new(plugin),
             sticky,
             metering,
@@ -582,12 +595,14 @@ impl SnapshotGuardrailBinder {
         &self,
         ctx: &BindCtx<'_>,
         plugins: &[Bound],
+        vault: &PiiVault,
     ) -> Result<Option<StreamGuard>, GuardrailBindError> {
         let checked: Vec<(&Bound, StreamPolicy)> = plugins
             .iter()
             .filter_map(|bound| bound.stream.map(|policy| (bound, policy)))
             .collect();
-        if checked.is_empty() {
+        let restores = ctx.stream && plugins.iter().any(|bound| bound.restores);
+        if checked.is_empty() && !restores {
             return Ok(None);
         }
         let instances: BTreeMap<GuardrailId, GuardrailInstance> = checked
@@ -607,6 +622,10 @@ impl SnapshotGuardrailBinder {
                 requires_full_response: false,
                 full_buffer_limit: None,
             })
+            .chain(restores.then(|| StageSpec::Reversible {
+                holdback_chars: u32::try_from(MAX_TOKEN_CHARS).unwrap_or(u32::MAX),
+                vault: vault.clone(),
+            }))
             .collect();
         StreamGuard::new(StreamGuardConfig {
             protocol: ctx.protocol,
@@ -633,11 +652,12 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
                 return Ok(BoundGuardrails::none());
             }
             let models = self.models.for_request(ctx.principal, ctx.request_id);
+            let vault = PiiVault::default();
             let plugins = resolved
                 .set
                 .members()
                 .iter()
-                .map(|member| self.plugin_for(ctx, &resolved, &models, member.guardrail))
+                .map(|member| self.plugin_for(ctx, &resolved, (&models, &vault), member.guardrail))
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
                 .flatten()
@@ -658,7 +678,7 @@ impl GuardrailBinder for SnapshotGuardrailBinder {
                 ttl: self.pin_ttl,
             });
             let pinned = self.pinned(session.as_ref()).await;
-            let stream = Mutex::new(self.stream_guard(ctx, &plugins)?);
+            let stream = Mutex::new(self.stream_guard(ctx, &plugins, &vault)?);
             let recorder = self
                 .verdicts
                 .as_ref()

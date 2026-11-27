@@ -81,6 +81,7 @@ async fn run(driver: &dyn GuardrailDriver, config: Value, texts: &[&str]) -> Ver
         request: &RequestFacts::default(),
         now: jiff::Timestamp::UNIX_EPOCH,
         units: &UnitMeter::default(),
+        vault: &litellm_ports::guardrail::PiiVault::default(),
     };
     driver.check(&cx).await.unwrap()
 }

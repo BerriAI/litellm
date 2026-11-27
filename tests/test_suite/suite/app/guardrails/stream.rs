@@ -10,7 +10,7 @@ use litellm_app::guardrails::chunk::{ChunkClass, ToolFragment, classify_chunk};
 use litellm_app::guardrails::runner::{GuardrailInstance, GuardrailRunner, RequestModels};
 use litellm_app::guardrails::stream::{
     AbortCause, LATE_EDIT_REASON, StageSpec, StreamGuard, StreamGuardConfig, StreamGuardError,
-    StreamLimits, TOOL_EDIT_REASON, TokenMap, UNKNOWN_CHUNK_REASON,
+    StreamLimits, TOOL_EDIT_REASON, UNKNOWN_CHUNK_REASON,
 };
 use litellm_app::guardrails::view::view_for;
 use litellm_domain::detect::{mask, secrets};
@@ -34,8 +34,8 @@ use litellm_infra_guardrails_core::StaticGuardrailRegistry;
 use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
 use litellm_ports::clock::Clock;
 use litellm_ports::guardrail::{
-    Capabilities, GuardrailCx, GuardrailDriver, ModeSet, ModelCallError, ModelCallReply,
-    ModelCallRequest, ModelCaller, ResolvedGuardrail,
+    Capabilities, GuardrailCx, GuardrailDriver, MAX_TOKEN_CHARS, ModeSet, ModelCallError,
+    ModelCallReply, ModelCallRequest, ModelCaller, PiiVault, ResolvedGuardrail,
 };
 use litellm_ports::integration::ConfigError;
 use litellm_ports::plugin::VendorCall;
@@ -261,6 +261,7 @@ fn instance(id: GuardrailId, scan: ScanScope) -> GuardrailInstance {
         scan,
         models: RequestModels(Arc::new(NoModels)),
         request: RequestFacts::default(),
+        vault: PiiVault::default(),
     }
 }
 
@@ -557,25 +558,28 @@ fn rig_mask() -> Rig {
 #[tokio::test]
 async fn reversible_restores_tokens_across_chunk_boundaries() {
     let rig = rig(Probe::Observe);
-    let tokens: TokenMap = BTreeMap::from([
-        ("[EMAIL_1]".to_owned(), "ann@example.com".to_owned()),
-        ("[PHONE_22]".to_owned(), "555-0100".to_owned()),
-    ]);
+    let vault = PiiVault::default();
+    let email = vault.token_for("EMAIL_ADDRESS", "ann@example.com").unwrap();
+    let phone = vault.token_for("PHONE_NUMBER", "555-0100").unwrap();
     let Built { mut guard, .. } = build(
         &rig,
         Protocol::Chat,
         vec![StageSpec::Reversible {
-            holdback_chars: 12,
-            tokens,
+            holdback_chars: u32::try_from(MAX_TOKEN_CHARS).unwrap(),
+            vault,
         }],
         ScanScope::default(),
         4096,
     )
     .unwrap();
+    let (email_head, email_tail) = email.split_at(8);
+    let (phone_head, phone_tail) = phone.split_at(9);
     let chunks = [
-        chat_text("Mail me at [EMA"),
-        chat_text("IL_1] or call [PHONE"),
-        chat_text("_22] now, thanks a lot for your time and care"),
+        chat_text(&format!("Mail me at {email_head}")),
+        chat_text(&format!("{email_tail} or call {phone_head}")),
+        chat_text(&format!(
+            "{phone_tail} now, thanks a lot for your time and care"
+        )),
         chat_end(),
     ];
     let mut frames = push_all(&mut guard, &chunks).await;
@@ -586,10 +590,54 @@ async fn reversible_restores_tokens_across_chunk_boundaries() {
     );
     let wire = joined(&frames);
     assert!(
-        !wire.contains("[EMA") && !wire.contains("IL_1]") && !wire.contains("[PHONE"),
+        !wire.contains("<EMAIL") && !wire.contains("_1>") && !wire.contains("<PHONE"),
         "{wire}"
     );
     assert!(rig.seen().is_empty(), "restoring needs no guardrail call");
+}
+
+#[tokio::test]
+async fn reversible_never_restores_a_token_of_another_requests_vault() {
+    let rig = rig(Probe::Observe);
+    let other_request = PiiVault::default();
+    let foreign = other_request
+        .token_for("EMAIL_ADDRESS", "bob@example.com")
+        .unwrap();
+    let Built { mut guard, .. } = build(
+        &rig,
+        Protocol::Chat,
+        vec![StageSpec::Reversible {
+            holdback_chars: u32::try_from(MAX_TOKEN_CHARS).unwrap(),
+            vault: PiiVault::default(),
+        }],
+        ScanScope::default(),
+        4096,
+    )
+    .unwrap();
+    let chunks = [chat_text(&format!("write to {foreign} today")), chat_end()];
+    let mut frames = push_all(&mut guard, &chunks).await;
+    frames.extend(guard.finish().await.unwrap());
+    let text = delta_text(Protocol::Chat, &frames);
+    assert_eq!(text, format!("write to {foreign} today"));
+    assert!(!joined(&frames).contains("bob@example.com"));
+}
+
+#[tokio::test]
+async fn reversible_sends_text_at_once_while_the_vault_is_empty() {
+    let rig = rig(Probe::Observe);
+    let Built { mut guard, .. } = build(
+        &rig,
+        Protocol::Chat,
+        vec![StageSpec::Reversible {
+            holdback_chars: u32::try_from(MAX_TOKEN_CHARS).unwrap(),
+            vault: PiiVault::default(),
+        }],
+        ScanScope::default(),
+        4096,
+    )
+    .unwrap();
+    let frames = guard.push(chat_text("plain words")).await.unwrap();
+    assert_eq!(delta_text(Protocol::Chat, &frames), "plain words");
 }
 
 #[tokio::test]
@@ -597,12 +645,13 @@ async fn reversible_holdback_shorter_than_longest_token_is_rejected_at_config() 
     let rig = rig(Probe::Observe);
     let stage = |holdback_chars| StageSpec::Reversible {
         holdback_chars,
-        tokens: BTreeMap::from([("[EMAIL_1]".to_owned(), "ann@example.com".to_owned())]),
+        vault: PiiVault::default(),
     };
+    let short = u32::try_from(MAX_TOKEN_CHARS).unwrap() - 1;
     let rejected = build(
         &rig,
         Protocol::Chat,
-        vec![stage(5)],
+        vec![stage(short)],
         ScanScope::default(),
         4096,
     )
@@ -610,15 +659,15 @@ async fn reversible_holdback_shorter_than_longest_token_is_rejected_at_config() 
     assert_eq!(
         rejected,
         Some(StreamGuardError::HoldbackShorterThanToken {
-            holdback: 5,
-            longest: 9
+            holdback: MAX_TOKEN_CHARS - 1,
+            longest: MAX_TOKEN_CHARS
         })
     );
     assert!(
         build(
             &rig,
             Protocol::Chat,
-            vec![stage(9)],
+            vec![stage(short + 1)],
             ScanScope::default(),
             4096
         )
@@ -1397,13 +1446,10 @@ async fn invalid_stream_configuration_is_rejected() {
     );
     assert_eq!(
         with(
-            vec![StageSpec::Reversible {
-                holdback_chars: 12,
-                tokens: BTreeMap::new()
-            }],
+            vec![checked(StreamPolicy::Reversible { holdback_chars: 12 })],
             4096
         ),
-        Some(StreamGuardError::InvalidTokens)
+        Some(StreamGuardError::ReversibleNeedsVault)
     );
     let unsupported = build(
         &rig,

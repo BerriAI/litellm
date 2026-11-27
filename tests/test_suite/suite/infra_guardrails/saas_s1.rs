@@ -21,7 +21,7 @@ use litellm_infra_guardrails_saas::grayswan::GraySwanDriver;
 use litellm_infra_guardrails_saas::lakera_v2::LakeraV2Driver;
 use litellm_ports::guardrail::{
     GuardrailCx, GuardrailDriver, ModelCallError, ModelCallReply, ModelCallRequest, ModelCaller,
-    ResolvedGuardrail, UnitMeter,
+    PiiVault, ResolvedGuardrail, UnitMeter,
 };
 use litellm_test_suite::fake_guardrail_vendor::{Behavior, FakeGuardrailVendor, Received};
 use litellm_util::secret::SecretValue;
@@ -84,12 +84,12 @@ pub(super) fn keyed(config: Value) -> ResolvedGuardrail {
     instance(config, Some(("api_key", KEY)))
 }
 
-pub(super) async fn run_with(
+pub(super) async fn run_in(
     driver: &dyn GuardrailDriver,
     vendor: &FakeGuardrailVendor,
     cfg: &ResolvedGuardrail,
-    direction: Direction,
-    mode: Mode,
+    vault: &PiiVault,
+    (direction, mode): (Direction, Mode),
     texts: &[&str],
     structured: Option<Vec<Message>>,
 ) -> Result<Verdict, DriverFailure> {
@@ -122,8 +122,30 @@ pub(super) async fn run_with(
         request: &RequestFacts::default(),
         now: jiff::Timestamp::now(),
         units: &UnitMeter::default(),
+        vault,
     };
     driver.check(&cx).await
+}
+
+pub(super) async fn run_with(
+    driver: &dyn GuardrailDriver,
+    vendor: &FakeGuardrailVendor,
+    cfg: &ResolvedGuardrail,
+    direction: Direction,
+    mode: Mode,
+    texts: &[&str],
+    structured: Option<Vec<Message>>,
+) -> Result<Verdict, DriverFailure> {
+    run_in(
+        driver,
+        vendor,
+        cfg,
+        &PiiVault::default(),
+        (direction, mode),
+        texts,
+        structured,
+    )
+    .await
 }
 
 pub(super) async fn run(
@@ -873,6 +895,7 @@ async fn an_oversized_structured_conversation_reaches_no_vendor_beyond_the_chara
             request: &RequestFacts::default(),
             now: jiff::Timestamp::now(),
             units: &UnitMeter::default(),
+            vault: &litellm_ports::guardrail::PiiVault::default(),
         };
         driver.check(&cx).await.unwrap();
         let sent: usize = vendor

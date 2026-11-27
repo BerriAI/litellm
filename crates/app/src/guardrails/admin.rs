@@ -33,7 +33,7 @@ use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{GatedConfig, WriteClass};
 use litellm_ports::clock::IdGen;
 use litellm_ports::egress::GuardrailRegistry;
-use litellm_ports::guardrail::ResolvedGuardrail;
+use litellm_ports::guardrail::{PiiVault, ResolvedGuardrail};
 use litellm_ports::integration::{IntegrationRecord, RepoError, Visibility};
 use serde_json::Value;
 
@@ -824,6 +824,7 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
                 org: row.owner_org,
                 ..RequestFacts::default()
             },
+            vault: PiiVault::default(),
         }
     }
 

@@ -125,6 +125,7 @@ async fn call_vendor(
         scan: ScanScope::default(),
         models: RequestModels(Arc::new(NoModels)),
         request: RequestFacts::default(),
+        vault: litellm_ports::guardrail::PiiVault::default(),
     };
     let set = resolve(
         &MountCandidates {

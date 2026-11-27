@@ -661,6 +661,7 @@ async fn an_oversized_structured_conversation_reaches_no_driver_of_the_batch_bey
             request: &RequestFacts::default(),
             now: jiff::Timestamp::now(),
             units: &UnitMeter::default(),
+            vault: &litellm_ports::guardrail::PiiVault::default(),
         };
         driver.check(&cx).await.unwrap();
         let sent: usize = vendor

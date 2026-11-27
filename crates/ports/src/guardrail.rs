@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -170,6 +170,128 @@ impl UnitMeter {
     }
 }
 
+/// The longest token a [`PiiVault`] hands out, so a stream that holds this many characters back
+/// can always find a token split across chunks.
+pub const MAX_TOKEN_CHARS: usize = 72;
+const VAULT_MAX_ENTRIES: usize = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VaultError {
+    #[error("the vault holds as many tokens as one request may have")]
+    Full,
+    #[error("the entity name does not make a token the stream can hold back")]
+    TokenTooLong,
+}
+
+/// A stretch of text that is a vault token, and the value the request had there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultSpan {
+    pub start: usize,
+    pub end: usize,
+    pub original: String,
+}
+
+#[derive(Default)]
+struct VaultState {
+    by_token: BTreeMap<String, String>,
+    by_entity: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// What a request was masked with, so its response can be restored: token to the original text.
+/// One vault belongs to one request and is shared by its pre call, post call and stream
+/// checks. It lives in memory only: `Debug` prints a count, and nothing in it reaches a log, a
+/// verdict row or a metric.
+#[derive(Clone, Default)]
+pub struct PiiVault(Arc<Mutex<VaultState>>);
+
+impl fmt::Debug for PiiVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PiiVault")
+            .field("tokens", &self.state().by_token.len())
+            .finish()
+    }
+}
+
+impl PiiVault {
+    fn state(&self) -> std::sync::MutexGuard<'_, VaultState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The token for `original` found as `entity`: the same text under the same entity always
+    /// gets the same token, a new one gets the next number.
+    pub fn token_for(&self, entity: &str, original: &str) -> Result<String, VaultError> {
+        let mut state = self.state();
+        if let Some(token) = state
+            .by_entity
+            .get(entity)
+            .and_then(|originals| originals.get(original))
+        {
+            return Ok(token.clone());
+        }
+        if state.by_token.len() >= VAULT_MAX_ENTRIES {
+            return Err(VaultError::Full);
+        }
+        let token = format!("<{entity}_{}>", state.by_token.len() + 1);
+        if entity.is_empty() || token.chars().count() > MAX_TOKEN_CHARS {
+            return Err(VaultError::TokenTooLong);
+        }
+        state.by_token.insert(token.clone(), original.to_owned());
+        state
+            .by_entity
+            .entry(entity.to_owned())
+            .or_default()
+            .insert(original.to_owned(), token.clone());
+        Ok(token)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.state().by_token.is_empty()
+    }
+
+    /// The tokens in `window`, leftmost first and the longest where several start together;
+    /// a token that overlaps an earlier one is dropped.
+    pub fn spans(&self, window: &str) -> Vec<VaultSpan> {
+        let state = self.state();
+        let mut found: Vec<VaultSpan> = state
+            .by_token
+            .iter()
+            .flat_map(|(token, original)| {
+                window
+                    .match_indices(token.as_str())
+                    .map(|(start, hit)| VaultSpan {
+                        start,
+                        end: start + hit.len(),
+                        original: original.clone(),
+                    })
+            })
+            .collect();
+        drop(state);
+        found.sort_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
+        let mut last_end = 0;
+        found.retain(|span| {
+            let keep = span.start >= last_end;
+            if keep {
+                last_end = span.end;
+            }
+            keep
+        });
+        found
+    }
+
+    /// `text` with every token put back to the value the request had.
+    pub fn restore(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        for span in self.spans(text) {
+            out.push_str(text.get(at..span.start).unwrap_or_default());
+            out.push_str(&span.original);
+            at = span.end;
+        }
+        out.push_str(text.get(at..).unwrap_or_default());
+        out
+    }
+}
+
 pub struct GuardrailCx<'a> {
     pub cfg: &'a ResolvedGuardrail,
     pub mode: Mode,
@@ -179,6 +301,7 @@ pub struct GuardrailCx<'a> {
     pub egress: &'a dyn Egress,
     pub models: &'a dyn ModelCaller,
     pub units: &'a UnitMeter,
+    pub vault: &'a PiiVault,
 }
 
 pub trait GuardrailDriver: Send + Sync {
@@ -198,6 +321,12 @@ pub trait GuardrailDriver: Send + Sync {
     /// `None` for a driver that costs nothing.
     fn metering(&self, _cfg: &ResolvedGuardrail) -> Option<Metering> {
         None
+    }
+
+    /// Whether the instance masks the request into the request's [`PiiVault`] and puts the values
+    /// back in the response, instead of checking the response.
+    fn restores(&self, _cfg: &ResolvedGuardrail) -> bool {
+        false
     }
 
     fn check<'a>(

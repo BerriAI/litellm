@@ -36,7 +36,7 @@ use litellm_ports::egress::{
     Egress, EgressError, EgressProvider, EgressResponse, GuardrailRegistry,
 };
 use litellm_ports::guardrail::{
-    GuardrailCx, GuardrailDriver, Metering, ModelCaller, ResolvedGuardrail, UnitMeter,
+    GuardrailCx, GuardrailDriver, Metering, ModelCaller, PiiVault, ResolvedGuardrail, UnitMeter,
 };
 use litellm_ports::integration::IntegrationRecord;
 use litellm_ports::plugin::VendorCall;
@@ -61,6 +61,8 @@ pub struct GuardrailInstance {
     pub scan: ScanScope,
     pub models: RequestModels,
     pub request: RequestFacts,
+    /// What the request was masked with, shared by every instance of the request.
+    pub vault: PiiVault,
 }
 
 /// How the drivers of one request reach a model: a caller that bills to the request's own scope.
@@ -357,6 +359,13 @@ impl GuardrailRunner {
             .and_then(|driver| driver.metering(&instance.cfg))
     }
 
+    /// Whether `instance` masks into the request's vault and restores the response from it.
+    pub fn restores(&self, instance: &GuardrailInstance) -> bool {
+        self.registry
+            .driver(&instance.cfg.driver)
+            .is_some_and(|driver| driver.restores(&instance.cfg))
+    }
+
     fn skips(
         &self,
         driver: &dyn GuardrailDriver,
@@ -495,6 +504,7 @@ impl GuardrailRunner {
                 egress: egress.as_ref(),
                 models: instance.models.0.as_ref(),
                 units,
+                vault: &instance.vault,
             };
             units.mark_called();
             let result = tokio::time::timeout(instance.failure.timeout(), driver.check(&cx))
