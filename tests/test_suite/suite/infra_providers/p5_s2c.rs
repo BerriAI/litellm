@@ -694,7 +694,10 @@ async fn the_get_search_providers_refuse_what_their_table_does_not_name_before_s
         }));
         match case.count {
             Some((_, cap)) => refused.push(json!({"query": "q", "max_results": cap + 1})),
-            None => refused.push(json!({"query": "q", "max_results": 1})),
+            None => refused.extend([
+                json!({"query": "q", "max_results": 0}),
+                json!({"query": "q", "max_results": 1}),
+            ]),
         }
         for request in refused {
             let rig = rig_for(case.id).await;
