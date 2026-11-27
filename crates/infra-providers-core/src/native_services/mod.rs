@@ -1,6 +1,7 @@
 //! The compiled-in implementations of declared services whose upstream wire is not OpenAI or
 //! Cohere shaped (design §7.4.2). A built-in spec names one in `[services.*] native`.
 
+mod azure_speech;
 mod black_forest_labs_images;
 mod dataforseo_search;
 mod deepgram_transcription;
@@ -25,6 +26,7 @@ use crate::services::ServiceRegistry;
 static BLACK_FOREST_LABS_IMAGES: black_forest_labs_images::BlackForestLabsImages =
     black_forest_labs_images::BlackForestLabsImages;
 static DATAFORSEO_SEARCH: dataforseo_search::DataforseoSearch = dataforseo_search::DataforseoSearch;
+static AZURE_SPEECH: azure_speech::AzureSpeech = azure_speech::AzureSpeech;
 static DEEPGRAM_TRANSCRIPTION: deepgram_transcription::DeepgramTranscription =
     deepgram_transcription::DeepgramTranscription;
 static ELEVENLABS_SPEECH: elevenlabs_speech::ElevenLabsSpeech = elevenlabs_speech::ElevenLabsSpeech;
@@ -250,6 +252,7 @@ static APISERPENT_SEARCH: GetSearch = GetSearch(JsonSearch {
 });
 
 pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
+    "azure_speech" => &AZURE_SPEECH,
     "black_forest_labs_images" => &BLACK_FOREST_LABS_IMAGES,
     "dataforseo_search" => &DATAFORSEO_SEARCH,
     "deepgram_transcription" => &DEEPGRAM_TRANSCRIPTION,

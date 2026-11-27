@@ -77,6 +77,11 @@ const MEDIA_GATE: &str = "compat";
 /// The payload of a service call: JSON, or a multipart form with its `Content-Type`.
 pub(crate) enum ServiceBody {
     Json(Bytes),
+    Raw {
+        content_type: HeaderValue,
+        body: Bytes,
+        headers: Vec<(HeaderName, HeaderValue)>,
+    },
     Upload {
         content_type: HeaderValue,
         source: UploadSource,
@@ -391,12 +396,22 @@ impl CompatAdapter {
             ServiceBody::Upload { content_type, .. } => {
                 headers.insert(CONTENT_TYPE, content_type.clone());
             }
+            ServiceBody::Raw {
+                content_type,
+                headers: extra,
+                ..
+            } => {
+                headers.insert(CONTENT_TYPE, content_type.clone());
+                headers.extend(extra.iter().cloned());
+            }
             ServiceBody::Empty => {}
         }
         self.authorize(&mut headers, &mut url, credentials, None)?;
         let method = target.method.clone();
         let request = match body {
-            ServiceBody::Json(bytes) => Outgoing::from(build(method, &url, headers, bytes)?),
+            ServiceBody::Json(bytes) | ServiceBody::Raw { body: bytes, .. } => {
+                Outgoing::from(build(method, &url, headers, bytes)?)
+            }
             ServiceBody::Empty => Outgoing::from(build(method, &url, headers, Bytes::new())?),
             ServiceBody::Upload { source, cancel, .. } => {
                 let upload = UploadBody::new(source, MAX_UPLOAD_BYTES as u64, cancel);

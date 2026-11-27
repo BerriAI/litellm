@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
-use http::{HeaderValue, Method};
+use http::{HeaderName, HeaderValue, Method};
 use litellm_domain::money::Quantity;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
@@ -129,10 +129,22 @@ pub trait ServiceImpl: Send + Sync {
         false
     }
 
+    /// A request body that is not JSON, with its content type and the extra headers it needs
+    /// (lowercase names), read from the canonical request. `None` sends `request` as JSON.
+    fn raw_request(&self, _request: &Value) -> Result<Option<RawBody>, UpstreamError> {
+        Ok(None)
+    }
+
     /// The text fields of a multipart transcription, from the canonical fields.
     fn form_fields(&self, fields: Value) -> Result<Value, UpstreamError> {
         Ok(fields)
     }
+}
+
+pub struct RawBody {
+    pub content_type: &'static str,
+    pub body: Bytes,
+    pub headers: Vec<(&'static str, String)>,
 }
 
 /// The segments below the service's declared path and the query of one call.
@@ -498,6 +510,25 @@ fn json_body<T: Serialize>(request: &T) -> Result<ServiceBody, UpstreamError> {
         .map_err(|_| refusal(UpstreamErrorClass::Server))
 }
 
+fn raw_body(raw: RawBody) -> Result<ServiceBody, UpstreamError> {
+    let invalid = || refusal(UpstreamErrorClass::Server);
+    let headers = raw
+        .headers
+        .into_iter()
+        .map(|(name, value)| {
+            Ok((
+                HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?,
+                HeaderValue::from_str(&value).map_err(|_| invalid())?,
+            ))
+        })
+        .collect::<Result<Vec<_>, UpstreamError>>()?;
+    Ok(ServiceBody::Raw {
+        content_type: HeaderValue::from_static(raw.content_type),
+        body: raw.body,
+        headers,
+    })
+}
+
 impl CompatAdapter {
     pub(crate) fn unserved_error(&self, service: SpecService) -> UpstreamError {
         tracing::error!(
@@ -532,7 +563,10 @@ impl CompatAdapter {
         };
         let canonical =
             serde_json::to_value(request).map_err(|_| refusal(UpstreamErrorClass::Server))?;
-        json_body(&native.request(canonical)?)
+        match native.raw_request(&canonical)? {
+            Some(raw) => raw_body(raw),
+            None => json_body(&native.request(canonical)?),
+        }
     }
 
     fn service_target<T: Serialize>(

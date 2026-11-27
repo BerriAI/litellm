@@ -7086,7 +7086,7 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 
 生成方法见 §7.3.1：四个来源的并集共 232 个名称，其中 215 个 provider 逐行列出，17 个非 provider 条目列在本节末尾。"原生端点"只列代码中存在的 provider 侧实现；JSON 中带 `bridges_to_chat_completion` 的 a2a、messages、generateContent、interactions、responses、text_completion 是网关桥接，可达性由 §7.5 矩阵推导，不在此重复。
 
-家族统计：OpenAI 兼容·纯配置 104，OpenAI 兼容·有差异 42，原生协议 18，云鉴权 17，媒体与工具类 34。
+家族统计：OpenAI 兼容·纯配置 105，OpenAI 兼容·有差异 42，原生协议 18，云鉴权 16，媒体与工具类 34。
 
 **A.1 状态列取值（P5 Task 44 回写，按"取推荐项"的常设裁定）**：`实现中`（本机请求构造与桩用例已交付，真实录制与 live 待凭证，已验收端点：无）、`未实现（理由）`（台账状态 `not_implemented`，理由必填，表示按当前证据或引擎能力不实现，与"以后会做"无关）、`推迟（理由）`（台账状态 `deferred`，理由必填，表示以后要做，目前缺一块证据或前置）、`不适用`（台账状态 `n/a`，由其他阶段承接）。`not_started` 在阶段退出时不得存在，`ledger_has_no_not_started_rows_at_phase_exit` 在台账层核对这一点，并要求 `not_implemented` 与 `deferred` 行带非空 `reason`、其他行不带；每个 `implemented` 行带 `live`（对应的 `e2e::p5_<b>_live::*` 用例名，或以 `exception: ` 开头的登记例外，P5 末全部是"等凭证"的例外，见路线图 live 验收欠账），`ledger_family_counts_match_the_design_statistics_line` 核对家族统计行与台账一致。
 
@@ -7118,7 +7118,7 @@ P5 已写入的正式 ADR（实现期回写（P5），计划 Task 44；均无设
 | `azure_ai` | 云鉴权 | chat, msg（Claude）, ct（Claude）, resp, emb（含 Cohere）, img, imgedit, rerank, ocr, vs, agent, dec, pt, model_router | api-key / Azure AD | Foundry：按模型选 OpenAI 形/Anthropic 形；OCR 在官方 Rust `llms/src/azure_ai/ocr` | infra-providers-azure-ai | 否 | 实现中（适配器与 doc 示例用例已随 Task 32 至 38 交付，真实录制与 live 待 Part B，见路线图 live 验收欠账；P3 范围 = 原生端点 ∩ Call 端点：chat、msg（Claude）、ct（Claude）、emb（含 Cohere）；已验收端点：无） |
 | `azure_ai/agents` | 云鉴权 | resp（`AzureAIAgentResponsesAPIConfig`）, agent | Azure AD | azure_ai 子路由（`azure_ai/agents/`） | infra-providers-azure-ai | 否 | 未实现（the agent protocol belongs to P9） |
 | `azure_ai/doc-intelligence` | 云鉴权 | ocr | api-key | azure_ai 子路由（官方 Rust `azure_ai/ocr/document_intelligence`） | infra-providers-azure-ai | 否 | 未实现（async analyze job answers 202 with an Operation-Location header, outside the engine job shape） |
-| `azure_speech` | 云鉴权 | tts（AVA）, pt（`/azure_speech/*`） | Ocp-Apim-Subscription-Key | 透传路由（`proxy/pass_through_endpoints/llm_passthrough_endpoints.py:1836`）与 AVA TTS | infra-providers-openai | 否 | 未实现（request body is SSML XML, a native service maps JSON only） |
+| `azure_speech` | OpenAI 兼容·纯配置 | tts（AVA，SSML 请求体，输出格式在 X-Microsoft-OutputFormat 头里；pt 不声明） | Ocp-Apim-Subscription-Key | 透传路由（`proxy/pass_through_endpoints/llm_passthrough_endpoints.py:1836`）与 AVA TTS | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `azure_text` | 云鉴权 | tc, cont | api-key / Azure AD | azure legacy completions 变体 | infra-providers-openai | 否 | 实现中（本机别名解析已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `baseten` | OpenAI 兼容·有差异 | chat, model_info | Bearer（`Api-Key`） | 按 model id 选择 dedicated deployment URL（`baseten/chat.py`） | infra-providers-compat | 否 | 实现中（本机请求构造与桩用例已交付，真实录制待凭证，见 live 登记；已验收端点：无） |
 | `bedrock` | 云鉴权 | chat（Converse/Invoke/agentcore/invoke_agent）, msg（Invoke Claude、Claude Platform）, resp, ct, emb, img, imgedit, rerank, rt, stt, batch, files, vs, search（agentcore）, pt, ragi/ragq（KB） | SigV4 / Bedrock API key（`AWS_BEARER_TOKEN_BEDROCK`） | 多协议、多模型族 invoke 转换（`bedrock/chat/invoke_transformations/*`）；官方 Rust `llms/src/bedrock` 可移植 | infra-providers-aws | 否 | 实现中（适配器与 doc 示例用例已随 Task 32 至 38 交付，真实录制与 live 待 Part B，见路线图 live 验收欠账；P3 范围 = 原生端点 ∩ Call 端点：chat、msg（Invoke Claude）、ct、emb；已验收端点：无） |
