@@ -172,6 +172,7 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("runwayml", include_str!("../specs/runwayml.toml")),
     ("deepgram", include_str!("../specs/deepgram.toml")),
     ("elevenlabs", include_str!("../specs/elevenlabs.toml")),
+    ("azure_speech", include_str!("../specs/azure_speech.toml")),
     (
         "black_forest_labs",
         include_str!("../specs/black_forest_labs.toml"),

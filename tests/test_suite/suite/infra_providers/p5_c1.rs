@@ -5227,3 +5227,181 @@ async fn elevenlabs_transcription_fails_closed_on_an_unreadable_answer() {
         );
     }
 }
+
+struct AzureRig {
+    server: RecordingServer,
+    target: Target,
+    adapter: CompatAdapter,
+    creds: ResolvedCredentials,
+}
+
+impl AzureRig {
+    async fn new() -> AzureRig {
+        let server = RecordingServer::start().await.unwrap();
+        let adapter = adapter(spec_text("azure_speech"));
+        let creds = adapter
+            .credentials_for(None, &SecretValue::new(SECRET))
+            .unwrap();
+        AzureRig {
+            target: Target::new("azure_speech", &server.base_url(), "neural"),
+            server,
+            adapter,
+            creds,
+        }
+    }
+
+    async fn speak(&self, extra: Value) -> Result<(Bytes, Usage), UpstreamError> {
+        let mut fields = json!({"model": "client", "input": "hello", "voice": "alloy"});
+        fields
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let request: audio::SpeechRequest = serde_json::from_value(fields).unwrap();
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        match self
+            .adapter
+            .speech(call(request, &view, &self.creds, &span))
+            .await?
+        {
+            Outcome::Complete(audio, usage) => Ok((audio, usage)),
+            Outcome::Stream(_) => panic!("audio, not a stream"),
+        }
+    }
+}
+
+fn ssml(voice: &str, rate: &str, text: &str) -> String {
+    format!(
+        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'><voice name='{voice}'><prosody rate='{rate}'>{text}</prosody></voice></speak>"
+    )
+}
+
+#[tokio::test]
+async fn azure_speech_posts_escaped_ssml_with_the_output_format_header() {
+    let rig = AzureRig::new().await;
+    rig.server.queue(Reply::bytes("audio/mpeg", b"ID3"));
+    let (audio, _) = rig
+        .speak(json!({"input": "a<b & \"c\" 'd'>", "speed": 1.5}))
+        .await
+        .unwrap();
+    assert_eq!(audio.as_ref(), b"ID3");
+    let sent = rig.server.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].method.as_str(), sent[0].path.as_str()),
+        ("POST", "/cognitiveservices/v1")
+    );
+    assert_eq!(
+        sent[0].text(),
+        ssml(
+            "en-US-JennyNeural",
+            "+50%",
+            "a&lt;b &amp; &quot;c&quot; &apos;d&apos;&gt;"
+        )
+    );
+    assert_eq!(sent[0].header("content-type"), Some("application/ssml+xml"));
+    assert_eq!(
+        sent[0].header("x-microsoft-outputformat"),
+        Some("audio-24khz-48kbitrate-mono-mp3")
+    );
+    assert_eq!(sent[0].header("ocp-apim-subscription-key"), Some(SECRET));
+    assert_eq!(sent[0].header("authorization"), None);
+}
+
+#[tokio::test]
+async fn azure_speech_resolves_voice_format_and_rate() {
+    let cases = [
+        (
+            json!({}),
+            "en-US-JennyNeural",
+            "audio-24khz-48kbitrate-mono-mp3",
+            "+0%",
+        ),
+        (
+            json!({"voice": "shimmer"}),
+            "en-US-AriaNeural",
+            "audio-24khz-48kbitrate-mono-mp3",
+            "+0%",
+        ),
+        (
+            json!({"voice": "en-US-AvaMultilingualNeural", "response_format": "wav", "speed": 0.5}),
+            "en-US-AvaMultilingualNeural",
+            "riff-24khz-16bit-mono-pcm",
+            "-50%",
+        ),
+        (
+            json!({"response_format": "pcm", "speed": 1.1}),
+            "en-US-JennyNeural",
+            "raw-24khz-16bit-mono-pcm",
+            "+10%",
+        ),
+        (
+            json!({"response_format": "opus", "speed": 3.0}),
+            "en-US-JennyNeural",
+            "ogg-48khz-16bit-mono-opus",
+            "+200%",
+        ),
+        (
+            json!({"response_format": "audio-16khz-128kbitrate-mono-mp3"}),
+            "en-US-JennyNeural",
+            "audio-16khz-128kbitrate-mono-mp3",
+            "+0%",
+        ),
+    ];
+    for (extra, voice, format, rate) in cases {
+        let rig = AzureRig::new().await;
+        rig.server.queue(Reply::bytes("audio/mpeg", b"a"));
+        rig.speak(extra.clone()).await.unwrap();
+        let sent = &rig.server.requests()[0];
+        assert_eq!(sent.text(), ssml(voice, rate, "hello"), "{extra}");
+        assert_eq!(
+            sent.header("x-microsoft-outputformat"),
+            Some(format),
+            "{extra}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn azure_speech_refuses_what_its_wire_cannot_carry_before_sending() {
+    let refused = [
+        json!({"instructions": "cheerful"}),
+        json!({"stream_format": "sse"}),
+        json!({"style": "cheerful"}),
+        json!({"input": "<speak>hi</speak>"}),
+        json!({"input": "x <speak version='1.0'>"}),
+        json!({"voice": "a'b"}),
+        json!({"voice": "a b"}),
+        json!({"voice": ""}),
+        json!({"voice": 3}),
+        json!({"voice": {"name": "x"}}),
+        json!({"voice": "a".repeat(65)}),
+        json!({"response_format": "aac"}),
+        json!({"response_format": "flac"}),
+        json!({"response_format": "audio-x'y"}),
+        json!({"response_format": "mp3-24khz"}),
+        json!({"speed": 0.4}),
+        json!({"speed": 3.5}),
+    ];
+    for extra in refused {
+        let rig = AzureRig::new().await;
+        let error = rig.speak(extra.clone()).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
+        assert!(rig.server.requests().is_empty(), "{extra}");
+    }
+}
+
+#[tokio::test]
+async fn azure_speech_fails_closed_on_an_empty_answer() {
+    let rig = AzureRig::new().await;
+    rig.server.queue(Reply::bytes("audio/mpeg", b""));
+    let error = rig.speak(json!({})).await.unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
+    );
+}
