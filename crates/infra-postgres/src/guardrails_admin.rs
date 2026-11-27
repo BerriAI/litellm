@@ -4,7 +4,8 @@
 use futures_util::future::BoxFuture;
 use litellm_domain::ids::{GuardrailId, OrgId};
 use litellm_ports::config::{ConfigScope, GuardrailConfigRow, MountScope};
-use litellm_ports::guardrail::GuardrailAdminRepo;
+use litellm_ports::guardrail::{GuardrailAdminRepo, GuardrailCreateOutcome};
+use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::integration::{RepoError, Visibility};
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::json;
@@ -14,6 +15,7 @@ use uuid::Uuid;
 use crate::guardrails::{InstanceRecord, instance_row};
 use crate::ids::{from_uuid, to_uuid};
 use crate::integrations::{repo_db, write_error};
+use crate::integrations_admin::{Slot, take_slot};
 use crate::pools::PgPools;
 use crate::revision::bump;
 use crate::tenancy::{Audited, write_audit_details};
@@ -166,8 +168,18 @@ impl PgGuardrailAdmin {
         .collect()
     }
 
-    async fn insert(&self, entry: &AuditEntry, row: &GuardrailConfigRow) -> Result<(), RepoError> {
+    async fn insert(
+        &self,
+        entry: &AuditEntry,
+        row: &GuardrailConfigRow,
+        idem: Option<&IdempotencyKey>,
+    ) -> Result<GuardrailCreateOutcome, RepoError> {
         let mut tx = self.admin.begin().await.map_err(repo_db)?;
+        if let Some(idem) = idem
+            && let Slot::Replayed(id) = take_slot(&mut tx, idem, row.id).await?
+        {
+            return Ok(GuardrailCreateOutcome::Replayed(id));
+        }
         sqlx::query!(
             "INSERT INTO guardrail_configs (id, name, driver, group_name, modes, params, \
              credential_id, default_on, enforced, priority, weight, run_in_parallel, \
@@ -201,7 +213,8 @@ impl PgGuardrailAdmin {
         .map_err(write_error)?;
         audit(&mut tx, entry, "guardrail.create", row).await?;
         bump_scope(&mut tx, row).await?;
-        tx.commit().await.map_err(repo_db)
+        tx.commit().await.map_err(repo_db)?;
+        Ok(GuardrailCreateOutcome::Created)
     }
 
     async fn replace(
@@ -408,8 +421,9 @@ impl GuardrailAdminRepo for PgGuardrailAdmin {
         &'a self,
         entry: &'a AuditEntry,
         row: &'a GuardrailConfigRow,
-    ) -> BoxFuture<'a, Result<(), RepoError>> {
-        Box::pin(self.insert(entry, row))
+        idem: Option<&'a IdempotencyKey>,
+    ) -> BoxFuture<'a, Result<GuardrailCreateOutcome, RepoError>> {
+        Box::pin(self.insert(entry, row, idem))
     }
 
     fn update_audited<'a>(

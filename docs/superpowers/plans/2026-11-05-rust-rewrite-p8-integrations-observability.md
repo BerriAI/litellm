@@ -1134,6 +1134,8 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 
 - **E-T44-8（guardrail 用量写入，协调方 2026-11-26，按推荐，设计 §8.22.6 已回写）**：`guardrail_results` 与 `guardrail_rollups` 现有写入方。请求结束后由 `BoundGuardrails` 的 Drop 在后台经 `GuardrailVerdictWriter` 写 `guardrail_verdict` 行到 `event_outbox`（非事务、尽力而为，失败计入 `guardrail_verdict` / `PermanentEvent` 并 WARN，请求不受影响），`guardrail_logging` 内置消费者经 `GuardrailResultSink` 在一个事务内写结果行与 rollup，重投不重复累加。5 个变异（丢 sources、不计失败指标、重投非幂等、Drop 不写、模式写错）均由具名测试杀死。欠账：流式 guard 的结果不记录；`logging_only` 内容检查消费者未建；`guardrail_results.cost` 仍为 0。
 
+- **E-T44-9（E-T44-6 三项欠账的处理，协调方 2026-11-28，按推荐，设计 §8.22.6 与路由表已回写）**：① 创建的 `Idempotency-Key` 已做，沿用集成的做法：`GuardrailAdminRepo::create_audited` 增加 `idem` 参数并返回 `GuardrailCreateOutcome`，`idempotency_keys` 的记录在创建事务内占位（`take_slot` 与集成共用），同一请求重放返回 200 与 `idempotent-replayed: true` 且不写任何行，同一键配不同请求体返回 409 `idempotency`，空键或不可见字符的键返回 422，重放前仍要求调用者对该行有管理权限。请求摘要含 `op=guardrail.create`，不会与集成的摘要相撞，无 DDL 变更；② `guardrails:review` scope 已建：`KeyScope::GuardrailsReview` 与 `Action::ReviewGuardrail`，批准与驳回对 key 与 external 调用者要求该 scope（不再由 `admin:write` 顶替），同时仍要求 `platform_admin` 角色（scope 与角色取交集，deny by default），JWT 的 `scopes` claim 不得携带它（与 `guardrails:apply` 一致）；③ `guardrails/test` 的 CEL cost 估算 **named deferral**，依赖 Track A 的 `PolicyCelRunner`（本分支未合并），合并后在 `guardrails/test` 编译草稿 CEL 时接入，届时删除本项。
+
 ### Task 45: webhook guardrail 与协议族（generic_guardrail_api、deepkeep、qostodian_nexus、reco、wingback，§8.20.9）
 
 **Files:**

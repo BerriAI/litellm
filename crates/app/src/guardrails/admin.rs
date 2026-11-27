@@ -33,9 +33,11 @@ use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{GatedConfig, WriteClass};
 use litellm_ports::clock::IdGen;
 use litellm_ports::egress::GuardrailRegistry;
-use litellm_ports::guardrail::{PiiVault, ResolvedGuardrail};
+use litellm_ports::guardrail::{GuardrailCreateOutcome, PiiVault, ResolvedGuardrail};
+use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::integration::{IntegrationRecord, RepoError, Visibility};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 pub use litellm_ports::config::{GuardrailConfigRow, MountScope};
 pub use litellm_ports::guardrail::GuardrailAdminRepo;
@@ -44,7 +46,7 @@ pub use litellm_ports::tenancy::Actor;
 use super::resolver::{DriverFacts, scope_key};
 use super::runner::{GuardrailInstance, GuardrailRunner, RequestModels, RunCtx};
 use crate::admin::tenancy::audit_entry;
-use crate::integrations::{IntegrationSecrets, SecretOpenError};
+use crate::integrations::{IntegrationSecrets, SecretOpenError, canonical};
 use crate::license::{Gate, GatedObject};
 
 pub const PAGE_DEFAULT: u32 = 50;
@@ -53,6 +55,7 @@ const NAME_MAX_CHARS: usize = 128;
 const FIELD_MAX_CHARS: usize = 256;
 const MAX_MOUNTS: usize = 1_000;
 const MAX_TRIAL_BYTES: usize = 262_144;
+const IDEMPOTENCY_KEY_MAX: usize = 255;
 
 /// Why a management call failed; every variant maps to one fixed public code.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -135,6 +138,56 @@ pub struct AdminServices {
     pub models: RequestModels,
     pub ids: Arc<dyn IdGen>,
     pub default_timeout: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatedGuardrail {
+    pub row: GuardrailConfigRow,
+    pub replayed: bool,
+}
+
+fn request_digest(req: &NewGuardrail) -> [u8; 32] {
+    let body = canonical(&json!({
+        "op": "guardrail.create",
+        "owner": req.owner.map(|o| o.to_string()),
+        "name": req.name,
+        "driver": req.driver,
+        "group_name": req.group_name,
+        "modes": req.modes,
+        "params": req.params,
+        "credential_id": req.credential_id.map(|c| c.to_string()),
+        "default_on": req.default_on,
+        "enforced": req.enforced,
+        "priority": req.priority,
+        "weight": req.weight,
+        "run_in_parallel": req.run_in_parallel,
+        "scan_raw_request": req.scan_raw_request,
+        "stream_policy": req.stream_policy,
+        "on_unreachable": req.on_unreachable,
+        "on_error": req.on_error,
+        "timeout_ms": req.timeout_ms,
+        "num_retries": req.num_retries,
+    }));
+    Sha256::digest(body.to_string().as_bytes()).into()
+}
+
+fn idempotency(
+    actor: &Actor,
+    key: Option<&str>,
+    req: &NewGuardrail,
+) -> Result<Option<IdempotencyKey>, GuardrailAdminError> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let visible = key.chars().all(|c| c.is_ascii_graphic());
+    if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX || !visible {
+        return Err(invalid("Idempotency-Key", "invalid_idempotency_key"));
+    }
+    Ok(Some(IdempotencyKey {
+        principal_id: actor.audit_id.clone(),
+        key: key.to_owned(),
+        request_sha256: request_digest(req),
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -536,7 +589,9 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
         &self,
         actor: &Actor,
         req: NewGuardrail,
-    ) -> Result<GuardrailConfigRow, GuardrailAdminError> {
+        idempotency_key: Option<&str>,
+    ) -> Result<CreatedGuardrail, GuardrailAdminError> {
+        let idem = idempotency(actor, idempotency_key, &req)?;
         manageable(actor, req.owner)?;
         let status = if platform_wide(actor) {
             InstanceStatus::Active
@@ -545,11 +600,21 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
         };
         let row = self.row_of(req, status)?;
         self.check(actor, &row, None).await?;
-        self.store
-            .create_audited(&self.audit(actor), &row)
+        let outcome = self
+            .store
+            .create_audited(&self.audit(actor), &row, idem.as_ref())
             .await
             .map_err(store_failure)?;
-        self.load(row.id).await
+        match outcome {
+            GuardrailCreateOutcome::Created => Ok(CreatedGuardrail {
+                row: self.load(row.id).await?,
+                replayed: false,
+            }),
+            GuardrailCreateOutcome::Replayed(id) => Ok(CreatedGuardrail {
+                row: self.managed_row(actor, id).await?,
+                replayed: true,
+            }),
+        }
     }
 
     pub async fn update(
@@ -626,7 +691,12 @@ impl<S: GuardrailAdminRepo> GuardrailAdmin<S> {
         approve: bool,
     ) -> Result<GuardrailConfigRow, GuardrailAdminError> {
         let mut row = self.visible_row(actor, id).await?;
-        if !platform_wide(actor) {
+        let allowed = authorize(
+            &actor.subject,
+            &Action::ReviewGuardrail,
+            &target_of(row.owner_org),
+        );
+        if allowed != Decision::Allow {
             return Err(GuardrailAdminError::Forbidden);
         }
         if row.status != InstanceStatus::PendingReview {

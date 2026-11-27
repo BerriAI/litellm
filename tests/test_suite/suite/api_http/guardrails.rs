@@ -612,6 +612,66 @@ async fn writes_are_validated_audited_and_published() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
+async fn create_with_an_idempotency_key_replays_the_same_request_and_refuses_another() {
+    bounded(async {
+        let site = Site::open("gr_admin_idem").await;
+        let draft = |name: &str| {
+            json!({ "owner_org": site.a.org.to_string(), "name": name, "driver": PLAIN,
+                    "modes": ["pre_call"], "params": {} })
+        };
+        let send = |name: &str, key: &str| {
+            let body = draft(name);
+            let key = key.to_owned();
+            let site = &site;
+            async move {
+                site.call(
+                    Some(ORG_A),
+                    "POST",
+                    "/admin/v1/guardrails",
+                    Some(body),
+                    &[("idempotency-key", key.as_str())],
+                )
+                .await
+            }
+        };
+        let (status, headers, first) = send("idem-one", "key-1").await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        assert!(headers.get("idempotent-replayed").is_none());
+
+        let (status, headers, again) = send("idem-one", "key-1").await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(headers["idempotent-replayed"], "true");
+        assert_eq!(id_of(&again), id_of(&first), "the replay answers the first row");
+
+        let (status, headers, other) = send("idem-two", "key-1").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{other}");
+        assert!(headers.get("idempotent-replayed").is_none());
+
+        let audited = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM audit_log WHERE target_kind = 'guardrail' AND action = 'guardrail.create'"#
+        )
+        .fetch_one(&site.pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, 1, "a replay or a refused key writes nothing");
+
+        let (status, _, _) = site
+            .call(
+                Some(ORG_A),
+                "POST",
+                "/admin/v1/guardrails",
+                Some(draft("idem-bad")),
+                &[("idempotency-key", "")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn test_endpoint_does_not_bill_and_runs_the_draft_once() {
     bounded(async {
         let site = Site::open("gr_admin_trial").await;
