@@ -523,3 +523,22 @@ async fn list_is_scoped_to_the_org_of_the_token() {
     assert!(json_of(theirs).await.as_array().unwrap().is_empty());
     rig.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn envelope_with_a_duplicated_name_is_refused() {
+    let rig = rig("sbx_envelope_duplicate").await;
+    let key = instance_key(&user_isolation(), 1, 16);
+    let duplicated = vec![
+        ("USER_SECRET".to_owned(), SecretValue::new("first")),
+        ("USER_SECRET".to_owned(), SecretValue::new("second")),
+    ];
+    let body = with_variable(rig.ensure_body(&secret_spec(), &key, &duplicated));
+    let response = rig
+        .ensure_with(&rig.http, Some(&rig.fresh_token(rig.org, &key)), &body)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(json_of(response).await["error"], "envelope_names_mismatch");
+    assert_eq!(live_instances(&rig).await, 0);
+    rig.stop().await;
+}
