@@ -122,6 +122,10 @@ impl ClientIdentity {
     }
 
     /// sha256 over the certificate chain PEM and the key PEM, computed at construction.
+    pub(crate) fn reqwest_identity(&self) -> reqwest::Identity {
+        self.identity.clone()
+    }
+
     pub fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
     }

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sandbox.instances SET last_used_at = now() WHERE id = $1 AND state <> 'gone'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b7bfbe0e6af555cf8e6f98740966f86d5396a6cf784c7df429655b746c8f7337"
+}

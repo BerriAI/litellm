@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO sandbox.leases (instance_id, holder, expires_at)\n               VALUES ($1, $2, now() + make_interval(secs => $3::double precision))\n               ON CONFLICT (instance_id)\n               DO UPDATE SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5d743275f3e37348e99323ee265fbd551880f083003c822f254a04b8a02b1beb"
+}
