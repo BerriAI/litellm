@@ -4762,6 +4762,8 @@ PG 不可用时无法写 outbox。实例内 `AlertSidecar` 维护有界队列（
 
 数据面：`POST /v1/guardrails/{name}/apply`，§8.20.7。
 
+**guardrail 用量的写入 [实现期回写，P8 Task 44 收尾；按推荐]**：请求结束后（绑定对象释放时）在后台把每个检查的结局写一行 `kind = 'guardrail_verdict'` 的 `event_outbox`，写入器不在任何请求事务内，是尽力而为：写失败不使请求失败也不延迟请求，计入既有集成投递指标（`guardrail_verdict` / `PermanentEvent`）并以 WARN 记日志，日志不含内容；结算与写入之间崩溃会丢这一行，计费仍是原子的权威记录。行只带 id、状态、计费单位、挂载来源、组织与团队，不带任何文本。去重键为 `guardrail_verdict:{request}:{guardrail}:{mode}`，重复写入不变。`guardrail_logging` 内置消费者读取这些行写 `guardrail_results` 与 `guardrail_rollups`，同一事务内；结果行已存在（事件重投）的 verdict 不再累加 rollup。已知限度：流式 guard 的结果不记录；`logging_only` 的内容检查消费者（读 `event_payloads`）未建；`guardrail_results.cost` 仍为 0。
+
 ### 8.23 平台功能
 
 > 旧系统行为均由读源码核实，引用路径以 `litellm/` 为根（`P/` = `litellm/proxy/`），行号以 2026-10-31 的旧仓库为准。`enterprise/` 下的代码只用于识别行为，不复制（§2.4）。
