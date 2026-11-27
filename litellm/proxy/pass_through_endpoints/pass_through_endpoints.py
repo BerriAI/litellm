@@ -668,7 +668,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         _parsed_body: Mapping[str, object] | None = None,
         forward_multipart: bool = False,
         validate_redirects: bool = False,
-        raw_body: str | bytes | None = None,
+        raw_body: str | bytes | AsyncIterator[bytes] | None = None,
         raw_response: bool = False,
     ) -> httpx.Response:
         """
@@ -1933,6 +1933,7 @@ async def pass_through_request(
     response_owner: AsyncExitStack | None = None,
     *,
     preserve_trace_context: bool = False,
+    raw_request_body: AsyncIterator[bytes] | None = None,
     follow_redirects: bool | None = None,
     strip_litellm_params: bool = True,
 ) -> Response:
@@ -1964,6 +1965,7 @@ async def pass_through_request(
         raw_response: Relay opaque response bytes without parsing, buffering or following redirects
         response_owner: Request-scoped owner that closes the upstream even if streaming never starts
         preserve_trace_context: Relay the caller trace context without injecting the proxy span
+        raw_request_body: Stream the supplied request bytes upstream without re-encoding them
         follow_redirects: Override the HTTP client's redirect behavior
         strip_litellm_params: Remove body keys named like LiteLLM params from the upstream request, else send
             the client's own values for them
@@ -2019,7 +2021,7 @@ async def pass_through_request(
             str(url), custom_llm_provider
         )
 
-        state_raw_body: Final = _raw_pass_through_body(request)
+        state_raw_body: Final = raw_request_body if raw_request_body is not None else _raw_pass_through_body(request)
 
         # Skip body parsing for multipart requests - make_multipart_http_request will handle it
         # But if custom_body is provided (e.g., JSON parsed despite multipart content-type), use it
@@ -2027,7 +2029,7 @@ async def pass_through_request(
 
         if custom_body:
             _parsed_body = dict(custom_body)
-        elif is_multipart:
+        elif is_multipart or raw_request_body is not None:
             # Don't parse multipart body here - it will be handled by make_multipart_http_request
             _parsed_body = {}
         else:
