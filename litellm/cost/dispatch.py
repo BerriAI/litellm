@@ -23,7 +23,12 @@ from litellm.cost.shared.duration import (
 from litellm.cost.shared.duration import (
     per_second_pricing_cost_from_info as _per_second_pricing_cost_from_info,
 )
-from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
+from litellm.cost.shared.model_resolution import (
+    bedrock_pricing_info as _bedrock_pricing_info,
+)
+from litellm.cost.shared.model_resolution import (
+    resolve_model_provider_for_cost as _resolve_model_provider_for_cost,
+)
 from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.cost.speech.calculator import speech_cost
 from litellm.cost.transcription.calculator import calculate_transcription_cost
@@ -241,7 +246,10 @@ def cost_per_token(
             if model_with_provider_and_region in model_cost_ref:  # use region based pricing, if it's available
                 model_with_provider = model_with_provider_and_region
     else:
-        _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=model)
+        if model_is_str:
+            _, custom_llm_provider = _resolve_model_provider_for_cost(model=model)
+        else:
+            _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=model)
 
     assert custom_llm_provider is not None  # caller-supplied or get_llm_provider
 
