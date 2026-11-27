@@ -390,6 +390,8 @@ struct Secrets {
     otlp: Option<OtlpConfig>,
     /// `[telemetry.sentry]` with its DSN resolved, when one is set.
     sentry: Option<SentryConfig>,
+    /// `alerting.spend_capture.openai.admin_key`, when the provider is configured.
+    openai_bill_key: Option<SecretValue>,
 }
 
 /// Products of the `bootstrap_config` step.
@@ -562,6 +564,7 @@ async fn start(
             instance,
             identity_headers: auth_headers.identity(),
             webhook_headers: auth_headers.webhook(),
+            openai_bill_key: secrets.openai_bill_key.clone(),
         },
         p8_core,
     )
@@ -1381,6 +1384,10 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
     let metrics_tls = resolve_metrics_tls(&cfg.telemetry.metrics, &resolver).await?;
     let otlp = resolve_otlp(&cfg.telemetry.otlp, &resolver).await?;
     let sentry = resolve_sentry(&cfg.telemetry.sentry, &resolver).await?;
+    let openai_bill_key = match &cfg.alerting.spend_capture.openai {
+        Some(section) => Some(resolve_field(&section.admin_key, &resolver).await?),
+        None => None,
+    };
     Ok(Secrets {
         keyring,
         resolver: Arc::new(resolver),
@@ -1394,6 +1401,7 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         metrics_tls,
         otlp,
         sentry,
+        openai_bill_key,
     })
 }
 

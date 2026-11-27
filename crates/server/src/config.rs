@@ -2141,6 +2141,7 @@ impl IntegrationsSection {
 pub(crate) struct AlertingSection {
     pub(crate) sidecar_queue: NonZeroUsize,
     pub(crate) notify_recovery: bool,
+    pub(crate) spend_capture: SpendCaptureSection,
 }
 
 impl Default for AlertingSection {
@@ -2149,6 +2150,7 @@ impl Default for AlertingSection {
             sidecar_queue: NonZeroUsize::new(litellm_app::alerting::SIDECAR_QUEUE)
                 .unwrap_or(NonZeroUsize::MIN),
             notify_recovery: false,
+            spend_capture: SpendCaptureSection::default(),
         }
     }
 }
@@ -2161,6 +2163,59 @@ impl AlertingSection {
             return Err(invalid(
                 "alerting.sidecar_queue",
                 format!("must be at most {MAX_SIDECAR_QUEUE}"),
+            ));
+        }
+        self.spend_capture.check()
+    }
+}
+
+/// `[alerting.spend_capture]`: the providers whose own bill the daily capture check compares the
+/// gateway's captured spend with. A provider without a section is not checked.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SpendCaptureSection {
+    pub(crate) openai: Option<OpenAiBillSection>,
+}
+
+/// `[alerting.spend_capture.openai]`: the organization costs endpoint and its admin key. The
+/// admin key is a credential of its own, never an inference key.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpenAiBillSection {
+    pub(crate) admin_key: SecretField,
+    #[serde(default = "default_costs_endpoint")]
+    endpoint: String,
+}
+
+fn default_costs_endpoint() -> String {
+    litellm_infra_alerting::openai_costs::COSTS_URL.to_owned()
+}
+
+impl OpenAiBillSection {
+    const ENDPOINT_KEY: &'static str = "alerting.spend_capture.openai.endpoint";
+
+    /// The costs endpoint, checked to be one the admin key may be sent to.
+    pub(crate) fn endpoint(&self) -> Result<Url, ConfigError> {
+        let url = Url::parse(&self.endpoint)
+            .map_err(|_| invalid(Self::ENDPOINT_KEY, "must be an absolute URL"))?;
+        litellm_infra_alerting::openai_costs::check_endpoint(&url)
+            .map_err(|error| invalid(Self::ENDPOINT_KEY, error))?;
+        Ok(url)
+    }
+}
+
+impl SpendCaptureSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        let Some(openai) = &self.openai else {
+            return Ok(());
+        };
+        openai.endpoint()?;
+        if let SecretField::Inline(key) = &openai.admin_key
+            && key.expose().trim().is_empty()
+        {
+            return Err(invalid(
+                "alerting.spend_capture.openai.admin_key",
+                "must not be empty",
             ));
         }
         Ok(())
