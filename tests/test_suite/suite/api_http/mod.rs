@@ -37,6 +37,7 @@ use ulid::Ulid;
 
 use crate::support::{LogBuf, bounded};
 
+mod a2a_routes;
 mod admission_http;
 mod agents_list_routes;
 mod decisions;

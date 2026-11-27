@@ -1,10 +1,15 @@
 //! The agent registry (design §8.23.7).
 
+pub mod call;
 pub mod flows;
 pub mod kill_switch;
 pub mod sealer;
 pub mod service;
 
+pub use call::{
+    AGENT_FORWARD_SHAPE, AGENT_SHAPE, AgentBody, AgentCallConfig, AgentCallParts, AgentCaller,
+    AgentCalls, AgentRequest, AgentResponse,
+};
 pub use flows::AgentFlows;
 pub use kill_switch::{AgentCredentials, CredentialOwner, CredentialsUnavailable, Fired};
 pub use litellm_ports::config::Grantee;

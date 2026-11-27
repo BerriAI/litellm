@@ -708,6 +708,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写失败测试**：`well_known_card_url_points_at_the_gateway_for_both_card_versions`、`message_send_is_denied_for_an_agent_outside_the_key_and_team_intersection`、`agent_authorization_failure_to_load_the_snapshot_is_503_never_allow`、`admission_reserves_cost_per_query_and_hard_budget_denies_before_dispatch`、`estimated_usage_is_flagged_contract_estimated`、`settlement_total_equals_the_sum_of_events_for_a_bridged_agent`、`message_stream_follows_the_commit_point_rules_and_ends_with_an_error_event_after_commit`、`client_disconnect_cancels_the_upstream_stream_and_settles_partial_evidence`、`push_notification_url_must_be_https_and_is_checked_per_connection`、`tasks_forwarding_has_a_60s_timeout`、`model_a2a_route_enters_the_same_agent_path`、`agent_guardrails_apply_to_agent_requests`。
 - [ ] **Step 2: CP 红灯。** [ ] **Step 3: 实现。** [ ] **Step 4: 过滤测试** `app::agents::call:: api_http::a2a::`。
 - [ ] **Step 5: 提交** `feat(a2a): a2a server routes, json-rpc and agent routing`。
+- 实现回写（E-P9T30）：见设计 8.23.7。顺延：`custom_llm_provider` 桥接与 `model=a2a/<agent>`（依赖 P5 Task 40，当前 501）、agent 级 guardrails（当前 503）、Databricks OAuth 后端认证、key 与 team 的 `agent_access` 交集（待授权列）。测试按行为命名，`model_a2a_route_enters_the_same_agent_path`、`agent_guardrails_apply_to_agent_requests`、`settlement_total_equals_the_sum_of_events_for_a_bridged_agent` 随顺延项。
 
 ### Task 30b: agent session 限额与 agent 归因列（A.3.3.1 D-S1 与 max_iterations_limiter，路线图 P2 转来项，§8.23.7 计费归因，D10）
 

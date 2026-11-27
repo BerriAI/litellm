@@ -28,6 +28,7 @@ pub enum EndpointFamily {
     RagQuery,
     RagIngest,
     Passthrough,
+    A2a,
     Containers,
     Realtime,
     WsResponses,

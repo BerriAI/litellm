@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! HTTP surface: axum routers and inbound protection over `litellm-app` (design §4.1).
 
+pub mod a2a;
 pub mod admin;
 pub mod agents_list;
 pub mod auth;

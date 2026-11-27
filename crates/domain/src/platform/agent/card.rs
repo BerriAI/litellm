@@ -8,6 +8,8 @@
 
 use serde_json::{Map, Value, json};
 
+use super::record::CardVersion;
+
 const DEFAULT_BINDING: &str = "JSONRPC";
 
 fn interface(url: &str, binding: Option<&Value>, protocol_version: &str) -> Value {
@@ -139,4 +141,35 @@ pub fn rpc_endpoint(backend: &url::Url, card: &Value) -> url::Url {
         .and_then(|declared| url::Url::parse(declared).ok())
         .filter(|declared| same_origin(declared, backend))
         .unwrap_or_else(|| backend.clone())
+}
+
+/// The card a caller reads: its endpoint is the gateway in the served `version` and no other
+/// address of the backend is left in it. `additionalInterfaces` and every supported interface but
+/// the first (which now names the gateway) are dropped, since each could name the backend.
+pub fn served(card: &Value, gateway_url: &str, version: CardVersion) -> Value {
+    let rewritten = rewrite_url(card, gateway_url);
+    let converted = match version {
+        CardVersion::V0_3 => convert_1_0_to_0_3(&rewritten),
+        CardVersion::V1_0 => convert_0_3_to_1_0(&rewritten),
+    };
+    let Value::Object(mut map) = converted else {
+        return converted;
+    };
+    map.remove("additionalInterfaces");
+    match version {
+        CardVersion::V0_3 => {
+            map.insert("url".to_owned(), Value::String(gateway_url.to_owned()));
+        }
+        CardVersion::V1_0 => {
+            let first = map
+                .get("supportedInterfaces")
+                .and_then(Value::as_array)
+                .and_then(|interfaces| interfaces.first())
+                .and_then(Value::as_object);
+            let binding = first.and_then(|entry| entry.get("protocolBinding"));
+            let gateway = interface(gateway_url, binding, "1.0");
+            map.insert("supportedInterfaces".to_owned(), Value::Array(vec![gateway]));
+        }
+    }
+    Value::Object(map)
 }

@@ -7,15 +7,18 @@ use litellm_domain::platform::agent::access::{
     managed_agent_allowed,
 };
 use litellm_domain::platform::agent::card::{
-    convert_0_3_to_1_0, convert_1_0_to_0_3, rewrite_url, rpc_endpoint,
+    convert_0_3_to_1_0, convert_1_0_to_0_3, rewrite_url, rpc_endpoint, served,
 };
 use litellm_domain::platform::agent::headers::{AgentCfg, CallerFacts, outbound};
 use litellm_domain::platform::agent::kill_switch::{
     KillOutcome, RESPONSE_BODY_MAX_CHARS, outcome, truncate,
 };
-use litellm_domain::platform::agent::price::{AgentPrice, Estimate, cost};
+use litellm_domain::platform::agent::price::{
+    AgentPrice, Estimate, cost, estimate_tokens, upper_bound,
+};
+use litellm_domain::platform::agent::record::CardVersion;
 use litellm_domain::platform::agent::rpc::{
-    ALL_METHODS, ErrorCode, Method, from_wire, push_url_ok,
+    ALL_METHODS, ErrorCode, Method, error_body, from_wire, parse_request, push_url_ok,
 };
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -786,4 +789,123 @@ fn rpc_endpoint_ignores_a_card_that_names_another_origin() {
         assert_eq!(rpc_endpoint(&backend, &card), backend, "{declared}");
     }
     assert_eq!(rpc_endpoint(&backend, &json!({})), backend);
+}
+
+fn backend_card() -> serde_json::Value {
+    json!({
+        "name": "planner",
+        "url": "http://backend.internal/rpc",
+        "preferredTransport": "JSONRPC",
+        "additionalInterfaces": [{"url": "http://backend.internal/grpc", "transport": "GRPC"}],
+        "supportedInterfaces": [
+            {"url": "http://backend.internal/rpc", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"},
+            {"url": "http://backend.internal/other", "protocolBinding": "HTTP+JSON", "protocolVersion": "1.0"}
+        ],
+        "supportsAuthenticatedExtendedCard": true,
+        "skills": [{"id": "plan", "name": "Plan"}]
+    })
+}
+
+#[test]
+fn a_served_card_names_the_gateway_and_no_backend_address_in_either_version() {
+    let gateway = "https://gw.example.com/a2a/planner";
+    for version in [CardVersion::V0_3, CardVersion::V1_0] {
+        let card = served(&backend_card(), gateway, version);
+        assert!(!card.to_string().contains("backend.internal"), "{version:?}: {card}");
+        assert_eq!(card["skills"][0]["id"], "plan", "other fields stay");
+    }
+    let v03 = served(&backend_card(), gateway, CardVersion::V0_3);
+    assert_eq!(v03["url"], gateway);
+    assert_eq!(v03["protocolVersion"], "0.3");
+    let v10 = served(&backend_card(), gateway, CardVersion::V1_0);
+    assert_eq!(v10["supportedInterfaces"].as_array().unwrap().len(), 1);
+    assert_eq!(v10["supportedInterfaces"][0]["url"], gateway);
+    assert_eq!(v10["protocolVersion"], "1.0");
+    let bare = served(&json!({"name": "x"}), gateway, CardVersion::V1_0);
+    assert_eq!(bare["supportedInterfaces"][0]["url"], gateway);
+}
+
+#[test]
+fn rpc_requests_are_read_with_their_method_aliases_and_refused_with_the_rpc_codes() {
+    let ok = parse_request(&json!({"jsonrpc": "2.0", "id": "a", "method": "SendMessage",
+        "params": {"message": {"role": "user"}}}))
+    .unwrap();
+    assert_eq!((ok.method, ok.id), (Method::MessageSend, json!("a")));
+
+    let refusal = |body: serde_json::Value| parse_request(&body).unwrap_err();
+    let wrong_version = refusal(json!({"jsonrpc": "1.0", "id": 3, "method": "message/send"}));
+    assert_eq!((wrong_version.code, wrong_version.id), (ErrorCode::InvalidRequest, json!(3)));
+    assert_eq!(refusal(json!([1])).code, ErrorCode::InvalidRequest);
+    let unknown = refusal(json!({"jsonrpc": "2.0", "id": 1, "method": "no/such\nname"}));
+    assert_eq!(unknown.code, ErrorCode::MethodNotFound);
+    assert!(!unknown.message.contains('\n'));
+    let missing = refusal(json!({"jsonrpc": "2.0", "id": 1}));
+    assert_eq!(missing.code, ErrorCode::MethodNotFound);
+    for params in [json!([]), json!("x"), json!({})] {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "message/stream", "params": params});
+        assert_eq!(refusal(body).code, ErrorCode::InvalidParams);
+    }
+    let odd_id = refusal(json!({"jsonrpc": "2.0", "id": {"a": 1}, "method": "x"}));
+    assert_eq!(odd_id.id, json!(null));
+    let rendered = error_body(&json!(9), ErrorCode::Server, "Agent not found");
+    assert_eq!(rendered["error"]["code"], -32000);
+    assert_eq!(rendered["jsonrpc"], "2.0");
+}
+
+#[test]
+fn push_configuration_urls_must_be_https_and_public_wherever_they_sit() {
+    let set = |params: serde_json::Value| {
+        parse_request(&json!({"jsonrpc": "2.0", "id": 1,
+            "method": "tasks/pushNotificationConfig/set", "params": params}))
+    };
+    assert!(set(json!({"pushNotificationConfig": {"url": "https://hooks.example.com/x"}})).is_ok());
+    assert!(set(json!({"taskId": "t"})).is_ok());
+    for params in [
+        json!({"pushNotificationConfig": {"url": "http://hooks.example.com/x"}}),
+        json!({"url": "http://hooks.example.com/x"}),
+        json!({"config": {"pushNotificationConfig": {"url": "https://127.0.0.1/x"}}}),
+        json!({"pushNotificationConfig": {"url": "https://localhost/x"}}),
+        json!({"pushNotificationConfig": {"url": 7}}),
+        json!({"pushNotificationConfig": "https://hooks.example.com/x"}),
+        json!({"pushNotificationConfig": {"url": "nonsense"}}),
+    ] {
+        let failure = set(params.clone()).unwrap_err();
+        assert_eq!(failure.code, ErrorCode::InvalidParams, "{params}");
+    }
+    let other = parse_request(&json!({"jsonrpc": "2.0", "id": 1, "method": "tasks/get",
+        "params": {"url": "http://not-checked.example.com"}}));
+    assert!(other.is_ok(), "only a push configuration carries callback urls");
+}
+
+#[test]
+fn the_upper_bound_of_a_call_is_its_flat_price_or_its_token_prices_at_the_output_cap() {
+    let unit = |text: &str| UnitPrice::new(text.parse::<Decimal>().unwrap()).unwrap();
+    let money = |text: &str| Money::new(text.parse::<Decimal>().unwrap());
+    let flat = AgentPrice {
+        cost_per_query: Some(unit("0.25")),
+        output_cost_per_token: Some(unit("0.5")),
+        ..AgentPrice::default()
+    };
+    assert_eq!(upper_bound(&flat, 100, None), Ok(Some(money("0.25"))));
+    let tokens = AgentPrice {
+        input_cost_per_token: Some(unit("0.001")),
+        output_cost_per_token: Some(unit("0.002")),
+        ..AgentPrice::default()
+    };
+    assert_eq!(upper_bound(&tokens, 100, Some(10)), Ok(Some(money("0.12"))));
+    assert_eq!(upper_bound(&tokens, 100, None), Ok(None), "no cap, no bound");
+    let input_only = AgentPrice {
+        input_cost_per_token: Some(unit("0.001")),
+        ..AgentPrice::default()
+    };
+    assert_eq!(upper_bound(&input_only, 100, None), Ok(Some(money("0.1"))));
+    assert_eq!(upper_bound(&AgentPrice::default(), 100, None), Ok(Some(Money::ZERO)));
+}
+
+#[test]
+fn token_estimates_count_characters_four_to_a_token() {
+    assert_eq!(estimate_tokens(""), 0);
+    assert_eq!(estimate_tokens("abcd"), 1);
+    assert_eq!(estimate_tokens("abcde"), 2);
+    assert_eq!(estimate_tokens("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"), 3, "characters, not bytes");
 }
