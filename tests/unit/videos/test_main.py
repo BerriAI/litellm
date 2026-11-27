@@ -30,6 +30,7 @@ helper runs for real against genuinely-encoded ids, so the provider assertions
 reflect production.
 """
 
+import datetime
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -39,13 +40,17 @@ from unittest.mock import MagicMock, patch
 from litellm.types.videos.main import VideoCreateOptionalRequestParams
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from pydantic import BaseModel
 
-
 import litellm
+from litellm import Router
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.types.videos.main import CharacterObject, VideoObject
 from litellm.types.videos.utils import encode_video_id_with_provider
+from litellm.utils import Rules, function_setup
 from litellm.videos import main as videos_main
 
 # A real model-encoded video id: decodes (for real) to provider "azure". Used to
@@ -565,3 +570,83 @@ def test_a_json_string_mock_response_is_parsed_into_the_typed_result(
     operation: Callable[..., object], arguments: Mapping[str, object], mock_response: str, expected: object
 ) -> None:
     assert _fields(operation(**arguments, mock_response=mock_response)) == _fields(expected)
+
+
+def _proxy_logging_obj(route_type: str, data: dict[str, object]) -> Logging:
+    logging_obj, _ = function_setup(
+        original_function=route_type,
+        rules_obj=Rules(),
+        start_time=datetime.datetime(2026, 11, 27),
+        litellm_call_id="proxy-call",
+        **data,
+    )
+    return logging_obj
+
+
+def _upstream_answering(body: dict[str, object]) -> TestServer:
+    async def answer(_request: web.Request) -> web.Response:
+        return web.json_response(body)
+
+    app: Final = web.Application()
+    app.router.add_route("POST", "/{path:.*}", answer)
+    return TestServer(app, host="127.0.0.1")
+
+
+@pytest.mark.parametrize(("size", "tier_rate"), [("854x480", 0.103), ("1280x720", 0.231)])
+async def test_a_video_created_through_the_proxy_bills_the_deployment_price_for_its_tier(
+    size: str, tier_rate: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    data: Final[dict[str, object]] = {"model": "seedance", "prompt": "a cup", "seconds": "4", "size": size}
+
+    async with _upstream_answering({"id": "cgt-task"}) as ark:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "seedance",
+                    "litellm_params": {
+                        "model": "volcengine/ep-seedance",
+                        "api_key": "fake",
+                        "api_base": str(ark.make_url("")),
+                        "output_cost_per_second_480p": 0.103,
+                        "output_cost_per_second_720p": 0.231,
+                    },
+                    "model_info": {"id": "seedance-deployment", "mode": "video_generation"},
+                }
+            ]
+        )
+        video: Final = await router.avideo_generation(
+            **data, litellm_logging_obj=_proxy_logging_obj("avideo_generation", data)
+        )
+
+    assert video._hidden_params["response_cost"] == pytest.approx(4 * tier_rate), video._hidden_params
+
+
+async def test_a_video_remixed_through_the_proxy_bills_the_deployment_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    data: Final[dict[str, object]] = {
+        "model": "sora",
+        "video_id": encode_video_id_with_provider("video_source", "openai", "sora"),
+        "prompt": "brighter",
+    }
+
+    async with _upstream_answering(
+        {"id": "video_remixed", "object": "video", "status": "queued", "seconds": "8"}
+    ) as openai:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "sora",
+                    "litellm_params": {
+                        "model": "openai/sora-2",
+                        "api_key": "fake",
+                        "api_base": str(openai.make_url("/v1")),
+                        "output_cost_per_second": 0.37,
+                    },
+                    "model_info": {"id": "sora-deployment", "mode": "video_generation"},
+                }
+            ]
+        )
+        video: Final = await router.avideo_remix(**data, litellm_logging_obj=_proxy_logging_obj("avideo_remix", data))
+
+    assert video._hidden_params["response_cost"] == pytest.approx(8 * 0.37), video._hidden_params
