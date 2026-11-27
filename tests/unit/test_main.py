@@ -4707,6 +4707,35 @@ def test_maritalk_stream_sends_the_stream_timeout_to_the_upstream_request(respx_
     assert route.calls[0].request.extensions["timeout"]["read"] == 8.0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["maritalk", "amazon_nova"])
+async def test_openai_like_provider_streams_through_acompletion(
+    provider: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    chunk_header: Final = {"id": "chatcmpl-stream", "object": "chat.completion.chunk", "created": 1, "model": "m"}
+    events: Final = (
+        {**chunk_header, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "oi"}}]},
+        {**chunk_header, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {**chunk_header, "choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}},
+    )
+    body: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+    respx_mock.post("https://openai-like.example/api/chat/completions").respond(200, content=body.encode())
+
+    response: Final = await litellm.acompletion(
+        model=f"{provider}/some-model",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        stream_options={"include_usage": True},
+        api_key="fake-key",
+        api_base="https://openai-like.example/api",
+    )
+    chunks: Final = [chunk async for chunk in response]
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "oi"
+    assert [chunk.usage.prompt_tokens for chunk in chunks if getattr(chunk, "usage", None)] == [5]
+
+
 _FOUNDRY_RESPONSES_FUNCTION_CALL_BODY: Final = {
     "id": "resp_foundry",
     "object": "response",
