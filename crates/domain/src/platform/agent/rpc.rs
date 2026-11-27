@@ -155,44 +155,80 @@ fn needs_message(method: Method) -> bool {
     matches!(method, Method::MessageSend | Method::MessageStream)
 }
 
-const PUSH_KEYS: [&str; 2] = ["pushNotificationConfig", "taskPushNotificationConfig"];
+const PUSH_KEYS: [&str; 3] = [
+    "pushNotificationConfig",
+    "taskPushNotificationConfig",
+    "pushNotification",
+];
 
-/// The push configurations a request carries: under `pushNotificationConfig` (or the 1.0 name) of
-/// the params and of their `configuration`, and for a configuration set the params themselves.
-/// Only these places are read, so a `url` in a message part is never taken for a callback.
-fn push_configs(params: &Value, is_set: bool) -> Vec<&Value> {
-    let containers = [Some(params), params.get("configuration")];
-    let keyed = containers
+const PUSH_MAX_DEPTH: usize = 16;
+
+/// The push configurations a message request carries: under a push key of the params and of their
+/// `configuration`. Only these places are read, so a `url` in a message part is never taken for a
+/// callback.
+fn message_push_configs(params: &Value) -> Vec<&Value> {
+    [Some(params), params.get("configuration")]
         .into_iter()
         .flatten()
-        .flat_map(|container| PUSH_KEYS.iter().filter_map(|key| container.get(*key)));
-    is_set.then_some(params).into_iter().chain(keyed).collect()
+        .flat_map(|container| PUSH_KEYS.iter().filter_map(|key| container.get(*key)))
+        .collect()
+}
+
+fn check_callback_url(id: &Value, url: &Value) -> Result<(), RpcFailure> {
+    let invalid = |message: &str| RpcFailure::new(id, ErrorCode::InvalidParams, message);
+    let Some(text) = url.as_str() else {
+        return Err(invalid("Push notification URL must be a string"));
+    };
+    let url = Url::parse(text).map_err(|_| invalid("Push notification URL is not valid"))?;
+    if url.scheme() != "https" {
+        return Err(invalid("Push notification URL must use HTTPS"));
+    }
+    if !push_url_ok(&url) {
+        return Err(invalid("Push notification URL is not allowed"));
+    }
+    Ok(())
+}
+
+/// All of the params of a configuration set are push configuration, so every `url` key at any
+/// depth is a callback. Nesting past the limit is refused, never skipped.
+fn check_every_url(id: &Value, value: &Value, depth: usize) -> Result<(), RpcFailure> {
+    if depth > PUSH_MAX_DEPTH {
+        return Err(RpcFailure::new(
+            id,
+            ErrorCode::InvalidParams,
+            "the push notification configuration is nested too deeply",
+        ));
+    }
+    match value {
+        Value::Object(fields) => fields.iter().try_for_each(|(key, child)| {
+            if key == "url" {
+                check_callback_url(id, child)?;
+            }
+            check_every_url(id, child, depth + 1)
+        }),
+        Value::Array(items) => items
+            .iter()
+            .try_for_each(|child| check_every_url(id, child, depth + 1)),
+        _ => Ok(()),
+    }
 }
 
 /// Every callback url of a push configuration must be https and not an internal address. A
 /// configuration that is not an object, or a `url` that is not a string, is refused, so a shape
 /// the gateway cannot read never reaches the agent.
 fn check_push_params(id: &Value, params: &Value, is_set: bool) -> Result<(), RpcFailure> {
-    let invalid = |message: &str| RpcFailure::new(id, ErrorCode::InvalidParams, message);
-    for config in push_configs(params, is_set) {
-        let Some(fields) = config.as_object() else {
-            return Err(invalid(
+    for config in message_push_configs(params) {
+        if !config.is_object() {
+            return Err(RpcFailure::new(
+                id,
+                ErrorCode::InvalidParams,
                 "a push notification configuration must be an object",
             ));
-        };
-        let Some(url) = fields.get("url") else {
-            continue;
-        };
-        let Some(text) = url.as_str() else {
-            return Err(invalid("Push notification URL must be a string"));
-        };
-        let url = Url::parse(text).map_err(|_| invalid("Push notification URL is not valid"))?;
-        if url.scheme() != "https" {
-            return Err(invalid("Push notification URL must use HTTPS"));
         }
-        if !push_url_ok(&url) {
-            return Err(invalid("Push notification URL is not allowed"));
-        }
+        check_every_url(id, config, 0)?;
+    }
+    if is_set {
+        return check_every_url(id, params, 0);
     }
     Ok(())
 }

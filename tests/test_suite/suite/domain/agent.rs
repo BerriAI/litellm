@@ -876,10 +876,26 @@ fn push_configuration_urls_must_be_https_and_public_wherever_they_sit() {
         json!({"pushNotificationConfig": {"url": 7}}),
         json!({"pushNotificationConfig": "https://hooks.example.com/x"}),
         json!({"pushNotificationConfig": {"url": "nonsense"}}),
+        json!({"config": {"url": "http://hooks.example.com/x"}}),
+        json!({"config": {"pushNotificationConfig": {"url": "http://hooks.example.com/x"}}}),
+        json!({"config": {"pushNotificationConfig": {"url": "https://169.254.169.254/x"}}}),
+        json!({"configs": [{"url": "https://localhost/x"}]}),
+        json!({"a": {"authentication": {"url": 3}}}),
     ] {
         let failure = set(params.clone()).unwrap_err();
         assert_eq!(failure.code, ErrorCode::InvalidParams, "{params}");
     }
+    assert!(set(json!({"config": {"pushNotificationConfig": {"url": "https://hooks.example.com/x"}}})).is_ok());
+    let nest = |levels: usize| {
+        (0..levels).fold(json!({"url": "https://hooks.example.com/x"}), |inner, _| json!({"n": inner}))
+    };
+    assert!(set(nest(10)).is_ok());
+    let too_deep = set(nest(40)).unwrap_err();
+    assert_eq!(
+        too_deep.code,
+        ErrorCode::InvalidParams,
+        "a configuration nested past the limit is refused, not skipped"
+    );
     let other = parse_request(&json!({"jsonrpc": "2.0", "id": 1, "method": "tasks/get",
         "params": {"url": "http://not-checked.example.com"}}));
     assert!(
@@ -961,6 +977,8 @@ fn a_push_configuration_inside_a_message_request_is_checked_and_message_urls_are
             json!({"configuration": {"pushNotificationConfig": {"url": 5}}}),
             json!({"configuration": {"pushNotificationConfig": "https://hooks.example.com/x"}}),
             json!({"pushNotificationConfig": {"url": "http://hooks.example.com/x"}}),
+            json!({"configuration": {"pushNotification": {"url": "http://hooks.example.com/x"}}}),
+            json!({"configuration": {"pushNotificationConfig": {"authentication": {"url": "http://hooks.example.com/x"}}}}),
         ] {
             let failure = send(method, message(bad.clone())).unwrap_err();
             assert_eq!(failure.code, ErrorCode::InvalidParams, "{method} {bad}");
