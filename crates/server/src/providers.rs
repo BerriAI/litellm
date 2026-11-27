@@ -46,6 +46,7 @@ const AWS_REGION_PARAM: &str = "region";
 const GDC_ID: &str = "gdc";
 const DATABRICKS_ID: &str = "databricks";
 const SAP_ID: &str = "sap";
+const SAGEMAKER_ID: &str = litellm_infra_providers_native::sagemaker::PROVIDER_ID;
 const DEFAULT_AWS_REGION: &str = "us-east-1";
 
 /// Why the provider registry cannot be assembled.
@@ -329,7 +330,7 @@ impl TokenSource for AwsSource {
         d: &'a DeploymentRow,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
         Box::pin(async move {
-            if d.provider != BEDROCK_ID {
+            if d.provider != BEDROCK_ID && d.provider != SAGEMAKER_ID {
                 return Err(refused(row));
             }
             let CredentialPayload::Aws(payload) = self.store.open(row).await.map_err(failed)?

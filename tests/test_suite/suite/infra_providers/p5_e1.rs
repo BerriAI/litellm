@@ -15,7 +15,9 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::UsageSource;
 use litellm_infra_http::{HttpClients, HttpConfig};
 use litellm_infra_providers_native::rest::{PromptAdapter, RestDeps};
-use litellm_infra_providers_native::{nlp_cloud, petals, predibase, replicate, sap, triton};
+use litellm_infra_providers_native::{
+    nlp_cloud, petals, predibase, replicate, sagemaker, sap, triton,
+};
 use litellm_ports::provider::{
     ChatProvider, CompletionProvider, CostBoundProvider, FrozenBody, Outcome, Provider,
     ResolvedCredentials, UpstreamError,
@@ -1504,5 +1506,298 @@ async fn sap_reads_an_answer_it_cannot_express_as_a_failure() {
             .unwrap_err();
         assert_eq!((error.class, error.sent), (class, sent));
         assert!(!format!("{error:?}").contains("bad token"));
+    }
+}
+
+struct RecordingSigner(std::sync::Mutex<Vec<(String, String, String, String)>>);
+
+impl litellm_ports::provider::AwsCredentials for RecordingSigner {
+    fn sign<'a>(
+        &'a self,
+        req: &'a mut http::Request<bytes::Bytes>,
+        service: &'a str,
+        region: &'a str,
+        _: std::time::SystemTime,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), litellm_ports::provider::SigningError>>
+    {
+        Box::pin(async move {
+            self.0.lock().unwrap().push((
+                service.to_owned(),
+                region.to_owned(),
+                req.uri().path().to_owned(),
+                req.headers()
+                    .get("content-type")
+                    .map(|value| value.to_str().unwrap().to_owned())
+                    .unwrap_or_default(),
+            ));
+            req.headers_mut()
+                .insert("authorization", "AWS4-TEST".parse().unwrap());
+            Ok(())
+        })
+    }
+}
+
+async fn sagemaker_chat(
+    base: &str,
+    org_owned: bool,
+    pairs: &[(&str, &str)],
+    credentials: ResolvedCredentials,
+    request: chat::Request,
+) -> Result<String, UpstreamError> {
+    let adapter = sagemaker::adapter(deps());
+    let mut row = deployment_row(
+        "sagemaker",
+        base,
+        "my-endpoint",
+        params(
+            Some(PromptTemplate {
+                bos_token: "<s>".to_owned(),
+                ..template()
+            }),
+            pairs,
+        ),
+    );
+    if org_owned {
+        row.owner_org = Some(litellm_domain::ids::OrgId::new(ulid::Ulid::new()));
+    }
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let span = tracing::Span::none();
+    match adapter
+        .chat(call(request, &view, &credentials, &span))
+        .await?
+    {
+        Outcome::Complete(response, _) => Ok(response.choices[0]
+            .message
+            .content
+            .value()
+            .cloned()
+            .unwrap_or_default()),
+        Outcome::Stream(_) => panic!("a complete answer was expected"),
+    }
+}
+
+fn signer() -> (Arc<RecordingSigner>, ResolvedCredentials) {
+    let signer = Arc::new(RecordingSigner(Default::default()));
+    let credentials = ResolvedCredentials::AwsSigV4(signer.clone());
+    (signer, credentials)
+}
+
+#[tokio::test]
+async fn sagemaker_signs_and_posts_the_rendered_prompt_to_the_endpoints_invocations() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!([{"generated_text": "<s>I:[U]hi[/U]F:answer"}]),
+    ));
+    let (signer, credentials) = signer();
+    let text = sagemaker_chat(
+        &server.base_url(),
+        false,
+        &[("region", "eu-west-1")],
+        credentials,
+        chat_request(json!({"max_tokens": 9, "temperature": 0.4, "top_p": 0.8, "stop": ["x"]})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(text, "answer");
+    let sent = &server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/endpoints/my-endpoint/invocations")
+    );
+    assert_eq!(sent.header("authorization"), Some("AWS4-TEST"));
+    assert_eq!(
+        sent.json(),
+        json!({"inputs": "<s>I:[U]hi[/U]F:", "parameters": {
+            "max_new_tokens": 9, "temperature": 0.4, "top_p": 0.8, "stop": ["x"]
+        }})
+    );
+    assert_eq!(
+        *signer.0.lock().unwrap(),
+        vec![(
+            "sagemaker".to_owned(),
+            "eu-west-1".to_owned(),
+            "/endpoints/my-endpoint/invocations".to_owned(),
+            "application/json".to_owned()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn sagemaker_reads_generation_and_keeps_an_echo_that_is_not_a_template_prefix() {
+    for (reply, expected) in [
+        (json!({"generation": "plain"}), "plain"),
+        (json!({"generated_text": "<s>I:[U]hi[/U]F:tail"}), "tail"),
+        (
+            json!({"generated_text": "I:[U]hi[/U]F:kept"}),
+            "I:[U]hi[/U]F:kept",
+        ),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(Reply::json(200, &reply));
+        let (_, credentials) = signer();
+        let text = sagemaker_chat(
+            &server.base_url(),
+            false,
+            &[("region", "us-east-1")],
+            credentials,
+            chat_request(json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(text, expected);
+    }
+}
+
+#[tokio::test]
+async fn sagemaker_fails_closed_on_answers_it_cannot_read_and_on_what_it_cannot_express() {
+    for reply in [
+        json!({"other": 1}),
+        json!([]),
+        json!({"generation": 5}),
+        json!("x"),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(Reply::json(200, &reply));
+        let (_, credentials) = signer();
+        let error = sagemaker_chat(
+            &server.base_url(),
+            false,
+            &[("region", "us-east-1")],
+            credentials,
+            chat_request(json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true)
+        );
+    }
+    for extra in [
+        json!({"temperature": 0}),
+        json!({"max_tokens": 0}),
+        json!({"n": 2}),
+        json!({"stream": true}),
+        json!({"tools": [{"type": "function", "function": {"name": "f"}}]}),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        let (_, credentials) = signer();
+        let error = sagemaker_chat(
+            &server.base_url(),
+            false,
+            &[("region", "us-east-1")],
+            credentials,
+            chat_request(extra.clone()),
+        )
+        .await
+        .unwrap_err();
+        refused(&error);
+        assert!(server.requests().is_empty(), "{extra}");
+    }
+}
+
+#[tokio::test]
+async fn sagemaker_only_sends_under_an_aws_identity_and_a_resolvable_region() {
+    let server = RecordingServer::start().await.unwrap();
+    for credentials in [
+        ResolvedCredentials::None,
+        ResolvedCredentials::Header {
+            name: http::HeaderName::from_static("authorization"),
+            value: SecretValue::new("Bearer x"),
+        },
+    ] {
+        let error = sagemaker_chat(
+            &server.base_url(),
+            false,
+            &[("region", "us-east-1")],
+            credentials,
+            chat_request(json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((error.class, error.sent), (UpstreamErrorClass::Auth, false));
+    }
+    for region in ["", "US-EAST-1", "us east", "../x"] {
+        let (signer, credentials) = signer();
+        let error = sagemaker_chat(
+            &server.base_url(),
+            false,
+            &[("region", region)],
+            credentials,
+            chat_request(json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, false)
+        );
+        assert!(signer.0.lock().unwrap().is_empty());
+    }
+    let (_, credentials) = signer();
+    let error = sagemaker_chat(
+        &server.base_url(),
+        false,
+        &[],
+        credentials,
+        chat_request(json!({})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, false)
+    );
+    assert!(server.requests().is_empty());
+    assert!(
+        sagemaker::adapter(deps())
+            .credentials_for(&SecretValue::new(KEY))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn an_organizations_sagemaker_endpoint_must_be_an_official_runtime_host_in_its_region() {
+    for (base, region) in [
+        ("http://runtime.sagemaker.us-east-1.amazonaws.com", None),
+        (
+            "https://runtime.sagemaker.us-east-1.amazonaws.com:8443",
+            None,
+        ),
+        (
+            "https://user@runtime.sagemaker.us-east-1.amazonaws.com",
+            None,
+        ),
+        (
+            "https://runtime.sagemaker.us-east-1.amazonaws.com",
+            Some("us-west-2"),
+        ),
+        (
+            "https://runtime.sagemaker.us-east-1.amazonaws.com.evil.test",
+            None,
+        ),
+        (
+            "https://evil.test/runtime.sagemaker.us-east-1.amazonaws.com",
+            None,
+        ),
+        ("https://sagemaker.us-east-1.amazonaws.com", None),
+        ("https://other.sagemaker.us-east-1.amazonaws.com", None),
+        ("https://bedrock-runtime.us-east-1.amazonaws.com", None),
+        ("https://runtime.sagemaker.us-east-1.amazonaws.org", None),
+        ("https://127.0.0.1", Some("us-east-1")),
+    ] {
+        let (signer, credentials) = signer();
+        let pairs: Vec<(&str, &str)> = region.map(|r| ("region", r)).into_iter().collect();
+        let error = sagemaker_chat(base, true, &pairs, credentials, chat_request(json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, false),
+            "{base}"
+        );
+        assert!(signer.0.lock().unwrap().is_empty(), "{base}");
     }
 }
