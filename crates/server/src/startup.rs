@@ -637,7 +637,9 @@ async fn start(
             role,
             readiness.handle.clone(),
             serving,
-            identity.surfaces(),
+            identity
+                .surfaces()
+                .merge(p9_wiring::admin_routes(&identity, &pools)),
         )
         .await?,
     );

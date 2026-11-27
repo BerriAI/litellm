@@ -4,6 +4,7 @@
 use serial_test::serial;
 
 use super::config::check_config;
+use super::p6_wiring::{ADMIN_EMAIL, MASTER, http, with_master_key};
 use super::{Fixture, STARTUP, set};
 
 fn rag_config(fx: &Fixture, key: &str, value: toml::Value) -> String {
@@ -155,4 +156,45 @@ async fn prompts_boundary_values_are_accepted() {
     );
     let (code, stderr) = check_config("server_p9_prompts_high", &toml::to_string(&config).unwrap());
     assert_eq!(code, Some(0), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn search_tools_admin_route_answers_the_platform_admin_and_refuses_everyone_else() {
+    let fx = Fixture::new("server_p9_search_tools_admin");
+    let server = fx.spawn("server_p9_search_tools_admin", &with_master_key(&fx), &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    let bearer = format!("Bearer {MASTER}");
+    let auth = [("Authorization", bearer.as_str())];
+    let json_auth = [
+        ("Authorization", bearer.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let (status, body) = http(
+        &server,
+        "POST",
+        "/admin/v1/bootstrap",
+        &json_auth,
+        &serde_json::json!({"email": ADMIN_EMAIL, "password": "initial-admin-password"})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+
+    for path in ["/admin/v1/search-tools", "/admin/v1/search-tools/providers"] {
+        let (status, body) = http(&server, "GET", path, &auth, "").await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(listed["items"], serde_json::json!([]), "{path}: {body}");
+    }
+
+    let (status, body) = http(&server, "GET", "/admin/v1/search-tools", &[], "").await;
+    assert_eq!(status, 401, "{body}");
+    let wrong = [(
+        "Authorization",
+        "Bearer p6-wiring-not-the-master-key-000000",
+    )];
+    let (status, body) = http(&server, "GET", "/admin/v1/search-tools", &wrong, "").await;
+    assert_eq!(status, 401, "{body}");
+    assert!(!server.output_text().contains(MASTER));
 }
