@@ -170,6 +170,7 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("dataforseo", include_str!("../specs/dataforseo.toml")),
     ("fal_ai", include_str!("../specs/fal_ai.toml")),
     ("runwayml", include_str!("../specs/runwayml.toml")),
+    ("deepgram", include_str!("../specs/deepgram.toml")),
     (
         "black_forest_labs",
         include_str!("../specs/black_forest_labs.toml"),

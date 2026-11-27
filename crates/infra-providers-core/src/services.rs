@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
-use http::Method;
+use http::{HeaderValue, Method};
 use litellm_domain::money::Quantity;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
@@ -43,6 +43,7 @@ use crate::transport::PodRoute;
 const IMAGE_EDIT_FIELDS: [&str; 3] = ["image", "image[]", MASK];
 const IMAGE_VARIATION_FIELDS: [&str; 1] = ["image"];
 const AUDIO_FIELDS: [&str; 1] = ["file"];
+const OCTET_STREAM: &str = "application/octet-stream";
 const MASK: &str = "mask";
 const SSE: &str = "sse";
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
@@ -114,6 +115,31 @@ pub trait ServiceImpl: Send + Sync {
     fn poll_result(&self, _polled: Bytes) -> Result<PollStep, UpstreamError> {
         Err(refusal(UpstreamErrorClass::Server))
     }
+
+    /// Where an unpolled call goes below the service's declared path, and its query, read from
+    /// the canonical request. A request the upstream cannot carry is refused here, before any
+    /// send.
+    fn target(&self, _request: &Value) -> Result<ServiceTarget, UpstreamError> {
+        Ok(ServiceTarget::default())
+    }
+
+    /// Whether a transcription sends its one audio part as the whole request body, with the
+    /// query `target` names, instead of as a multipart form.
+    fn raw_audio(&self) -> bool {
+        false
+    }
+
+    /// The text fields of a multipart transcription, from the canonical fields.
+    fn form_fields(&self, fields: Value) -> Result<Value, UpstreamError> {
+        Ok(fields)
+    }
+}
+
+/// The segments below the service's declared path and the query of one call.
+#[derive(Default)]
+pub struct ServiceTarget {
+    pub segments: Vec<String>,
+    pub query: Vec<(String, String)>,
 }
 
 /// Where the first poll reads: a URL the upstream named, or segments below the service path of the
@@ -509,6 +535,46 @@ impl CompatAdapter {
         json_body(&native.request(canonical)?)
     }
 
+    fn service_target<T: Serialize>(
+        &self,
+        service: SpecService,
+        request: &T,
+    ) -> Result<ServiceTarget, UpstreamError> {
+        let Some(native) = self.native(service)? else {
+            return Ok(ServiceTarget::default());
+        };
+        let canonical =
+            serde_json::to_value(request).map_err(|_| refusal(UpstreamErrorClass::Server))?;
+        native.target(&canonical)
+    }
+
+    fn form_fields<T: Serialize>(
+        &self,
+        service: SpecService,
+        fields: &T,
+    ) -> Result<Value, UpstreamError> {
+        let canonical =
+            serde_json::to_value(fields).map_err(|_| refusal(UpstreamErrorClass::Server))?;
+        match self.native(service)? {
+            Some(native) => native.form_fields(canonical),
+            None => Ok(canonical),
+        }
+    }
+
+    fn audio_body(env: &Env<'_>, files: Vec<UploadPart>) -> Result<ServiceBody, UpstreamError> {
+        let Ok([part]) = <[UploadPart; 1]>::try_from(files) else {
+            return Err(refusal(UpstreamErrorClass::BadRequest));
+        };
+        if !AUDIO_FIELDS.contains(&part.field.as_str()) {
+            return Err(refusal(UpstreamErrorClass::BadRequest));
+        }
+        Ok(ServiceBody::Upload {
+            content_type: HeaderValue::from_static(OCTET_STREAM),
+            source: part.body,
+            cancel: env.cancel.clone(),
+        })
+    }
+
     fn units(&self, service: SpecService) -> Option<ServiceUnits> {
         self.spec()
             .spec()
@@ -540,6 +606,7 @@ impl CompatAdapter {
         env: &Env<'_>,
         service: SpecService,
         body: ServiceBody,
+        target: &ServiceTarget,
     ) -> Result<Bytes, UpstreamError> {
         let native = self.native(service)?;
         let out = match native.filter(|native| native.polls()) {
@@ -556,7 +623,24 @@ impl CompatAdapter {
                 self.resource_outbound(env.d, env.credentials, env.route, service, &target, body)?
             }
             None => {
-                self.service_outbound(env.d, env.credentials, env.route, service, body, false)?
+                let segments: Vec<&str> = target.segments.iter().map(String::as_str).collect();
+                let query: Vec<(&str, &str)> = target
+                    .query
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                let accept = match service {
+                    SpecService::AudioSpeech => ANY_CONTENT,
+                    _ => JSON,
+                };
+                let request = ResourceRequest {
+                    method: Method::POST,
+                    path: ResourcePath::Under(&segments),
+                    query: &query,
+                    accept,
+                    streaming: false,
+                };
+                self.resource_outbound(env.d, env.credentials, env.route, service, &request, body)?
             }
         };
         let wire = self
@@ -671,7 +755,9 @@ impl CompatAdapter {
                 self.events(env, service, body, wire::image_event).await?,
             ));
         }
-        let bytes = self.unary(env, service, body).await?;
+        let bytes = self
+            .unary(env, service, body, &ServiceTarget::default())
+            .await?;
         let response: images::Response = parse_json(&bytes)?;
         let units = self.units(service).unwrap_or(ServiceUnits::Count);
         let usage = image_usage(units, &tier, &response, input_images);
@@ -841,7 +927,9 @@ impl ImagesProvider for CompatAdapter {
             };
             let body = self.upload(&env, &fields, files, &IMAGE_VARIATION_FIELDS)?;
             let service = SpecService::ImagesVariation;
-            let bytes = self.unary(&env, service, body).await?;
+            let bytes = self
+                .unary(&env, service, body, &ServiceTarget::default())
+                .await?;
             let response: images::Response = parse_json(&bytes)?;
             let units = self.units(service).unwrap_or(ServiceUnits::Count);
             let usage = image_usage(units, &tier, &response, Some(1));
@@ -863,14 +951,23 @@ impl AudioProvider for CompatAdapter {
             }
             fields.model = model_of(env.d).into_owned();
             let service = SpecService::AudioTranscription;
-            let body = self.upload(&env, &fields, files, &AUDIO_FIELDS)?;
+            let target = self.service_target(service, &fields)?;
+            let raw = self
+                .native(service)?
+                .is_some_and(|native| native.raw_audio());
+            let body = if raw {
+                Self::audio_body(&env, files)?
+            } else {
+                let form = self.form_fields(service, &fields)?;
+                self.upload(&env, &form, files, &AUDIO_FIELDS)?
+            };
             if fields.stream == Some(true) {
                 return Ok(Outcome::Stream(
                     self.events(&env, service, body, wire::transcript_event)
                         .await?,
                 ));
             }
-            let bytes = self.unary(&env, service, body).await?;
+            let bytes = self.unary(&env, service, body, &target).await?;
             let response: audio::TranscriptionResponse = parse_json(&bytes)?;
             let units = self.units(service).unwrap_or(ServiceUnits::Seconds);
             let usage = transcript_usage(units, &response);
@@ -893,13 +990,14 @@ impl AudioProvider for CompatAdapter {
             let mut request = call.request;
             request.model = model_of(env.d).into_owned();
             let service = SpecService::AudioSpeech;
+            let target = self.service_target(service, &request)?;
             let body = self.service_body(service, &request)?;
             if request.stream_format.as_deref() == Some(SSE) {
                 return Ok(Outcome::Stream(
                     self.events(&env, service, body, wire::speech_event).await?,
                 ));
             }
-            let audio = self.unary(&env, service, body).await?;
+            let audio = self.unary(&env, service, body, &target).await?;
             Ok(Outcome::Complete(audio, wire::requested()))
         })
     }
@@ -993,7 +1091,9 @@ impl CompatAdapter {
         request: &Req,
     ) -> Result<Resp, UpstreamError> {
         let body = self.service_body(service, request)?;
-        let bytes = self.unary(env, service, body).await?;
+        let bytes = self
+            .unary(env, service, body, &ServiceTarget::default())
+            .await?;
         parse_json(&bytes)
     }
 }

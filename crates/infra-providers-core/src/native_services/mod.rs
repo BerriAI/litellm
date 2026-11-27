@@ -3,6 +3,7 @@
 
 mod black_forest_labs_images;
 mod dataforseo_search;
+mod deepgram_transcription;
 mod deepseek_search;
 mod fal_ai_images;
 mod fireworks_rerank;
@@ -22,7 +23,9 @@ use crate::services::ServiceRegistry;
 static BLACK_FOREST_LABS_IMAGES: black_forest_labs_images::BlackForestLabsImages =
     black_forest_labs_images::BlackForestLabsImages;
 static DATAFORSEO_SEARCH: dataforseo_search::DataforseoSearch = dataforseo_search::DataforseoSearch;
-static DEEPSEEK_SEARCH: deepseek_search::DeepseekSearch = deepseek_search::DeepseekSearch;
+static DEEPGRAM_TRANSCRIPTION: deepgram_transcription::DeepgramTranscription =
+    deepgram_transcription::DeepgramTranscription;
+static DEEPSEEK_SEARCH:deepseek_search::DeepseekSearch = deepseek_search::DeepseekSearch;
 static FAL_AI_IMAGES: fal_ai_images::FalAiImages = fal_ai_images::FalAiImages;
 static FIREWORKS_RERANK: fireworks_rerank::FireworksRerank = fireworks_rerank::FireworksRerank;
 static MISTRAL_BATCHES: mistral_batches::MistralBatches = mistral_batches::MistralBatches;
@@ -244,6 +247,7 @@ static APISERPENT_SEARCH: GetSearch = GetSearch(JsonSearch {
 pub static SERVICE_IMPLS: ServiceRegistry = phf::phf_map! {
     "black_forest_labs_images" => &BLACK_FOREST_LABS_IMAGES,
     "dataforseo_search" => &DATAFORSEO_SEARCH,
+    "deepgram_transcription" => &DEEPGRAM_TRANSCRIPTION,
     "deepseek_search" => &DEEPSEEK_SEARCH,
     "fal_ai_images" => &FAL_AI_IMAGES,
     "fireworks_ai_rerank" => &FIREWORKS_RERANK,

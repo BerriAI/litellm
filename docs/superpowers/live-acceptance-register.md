@@ -1026,3 +1026,7 @@ fal_ai 来自仓库当前 Python 实现（fal_ai/image_generation），没有对
 ## 83. P5 跟进批 C-11（2026-11-27，Python 参考，未录制）
 
 runwayml 来自仓库当前 Python 实现（runwayml/image_generation），没有读过厂商页，台账里原先的"没有可用官方文档"理由仍然成立，所以这一行只是照 Python 的形状实现，没有核对实机。提交到 `/v1/text_to_image`，用任务 id 轮询 `/v1/tasks/{id}`，两者都建在 deployment 自己的服务路径之下，不使用厂商给出的地址，任务 id 只收字母、数字、短横与下划线且不超过 128 个字符。作业引擎因此多了一种轮询目标（服务路径之下的片段）。只声明 gen4_image 与 gemini_2.5_flash，一次一张，Python 对未知尺寸回退 1920:1080 这里拒绝，尺寸表沿用 Python 的五项（1792:1024 与 1024:1792 是否被厂商接受未核对），只转发 seed。`X-Runway-Version` 固定为 Python 当前默认的 2024-11-06。按张数计量，厂商按 credits 计价，需要价格覆盖才能通过准入。需要实机核对的点：状态词表（PENDING、RUNNING、THROTTLED、SUCCEEDED、FAILED、CANCELLED），output 数组元素的形状，轮询头是否还需要版本号以外的头。video 与 tts 不声明，视频端点需要另走 VideoProvider 的作业流。
+
+## 84. P5 跟进批 C-12（2026-11-28，Python 参考，未录制）
+
+deepgram 来自仓库当前 Python 实现（deepgram/audio_transcription），没有读过厂商页。`POST {base}/listen?model=..&language=..`，音频作为整个请求体（`application/octet-stream`，流式、有大小上限），`Authorization: Token {key}`。引擎多了三个服务钩子：`target`（调用落在服务路径之下的片段与查询串）、`raw_audio`（转写把唯一的音频部分当整个请求体）与 `form_fields`（多部分转写的文本字段映射）。只发 model 与 language，其余转写字段（prompt、temperature、include、时间戳粒度、分块、说话人、流式、任何额外选项）一律拒绝，因为 Deepgram 的每个功能开关单独计价，response_format 只收 json 与 verbose_json。应答只读第一个声道的第一个候选及其 words，Python 的说话人分离分支因永远不发 diarize 而不可达，应答没有可读的 duration 时 fail closed。按应答 `metadata.duration` 的秒数计量，需要价格覆盖才能通过准入。需要实机核对的点：不带 Content-Type 与带 octet-stream 时对容器格式的自动识别，多声道音频的计费与 channels 数量，`detected_language` 是否只在 `detect_language` 打开时出现，错误体形状。翻译、流式与 tts 不声明。

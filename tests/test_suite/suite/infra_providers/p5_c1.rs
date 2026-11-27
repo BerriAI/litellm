@@ -4691,3 +4691,250 @@ async fn runwayml_refuses_what_its_wire_cannot_carry_before_sending() {
         assert!(rig.server.requests().is_empty(), "{model} {request}");
     }
 }
+
+fn audio_part(field: &str, data: &'static [u8]) -> UploadPart {
+    UploadPart {
+        field: field.to_owned(),
+        filename: Some("clip.wav".to_owned()),
+        content_type: Some("audio/wav".to_owned()),
+        body: futures_util::stream::once(std::future::ready(Ok(Bytes::from_static(data)))).boxed(),
+    }
+}
+
+fn transcription_of(extra: Value, parts: Vec<UploadPart>) -> Upload<audio::TranscriptionRequest> {
+    let mut fields = json!({"model": "client"});
+    fields
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    Upload {
+        fields: serde_json::from_value(fields).unwrap(),
+        files: parts,
+    }
+}
+
+fn seconds_of(usage: &Usage) -> Decimal {
+    usage
+        .service
+        .get(&ServiceUnit::AudioInSeconds)
+        .unwrap()
+        .value()
+}
+
+struct DeepgramRig {
+    server: RecordingServer,
+    target: Target,
+    adapter: CompatAdapter,
+    creds: ResolvedCredentials,
+}
+
+impl DeepgramRig {
+    async fn new(model: &str) -> DeepgramRig {
+        let server = RecordingServer::start().await.unwrap();
+        let adapter = adapter(spec_text("deepgram"));
+        let creds = adapter
+            .credentials_for(None, &SecretValue::new(SECRET))
+            .unwrap();
+        DeepgramRig {
+            target: Target::new("deepgram", &server.base_url(), model),
+            server,
+            adapter,
+            creds,
+        }
+    }
+
+    fn answer(&self, body: Value) {
+        self.server.queue(Reply::json(200, &body));
+    }
+
+    async fn transcribe(
+        &self,
+        extra: Value,
+        parts: Vec<UploadPart>,
+    ) -> Result<(audio::TranscriptionResponse, Usage), UpstreamError> {
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        match self
+            .adapter
+            .transcribe(call(
+                transcription_of(extra, parts),
+                &view,
+                &self.creds,
+                &span,
+            ))
+            .await?
+        {
+            Outcome::Complete(response, usage) => Ok((response, usage)),
+            Outcome::Stream(_) => panic!("a response, not a stream"),
+        }
+    }
+}
+
+fn deepgram_answer() -> Value {
+    json!({
+        "metadata": {"duration": 12.5, "channels": 1},
+        "results": {"channels": [{
+            "alternatives": [{
+                "transcript": "hello world",
+                "confidence": 0.99,
+                "words": [
+                    {"word": "hello", "start": 0.1, "end": 0.5, "confidence": 0.9},
+                    {"word": "world", "start": 0.6, "end": 1.0, "confidence": 0.9}
+                ]
+            }]
+        }]}
+    })
+}
+
+#[tokio::test]
+async fn deepgram_sends_the_audio_as_the_body_with_model_and_language_in_the_query() {
+    let rig = DeepgramRig::new("nova-3").await;
+    rig.answer(deepgram_answer());
+    let (response, usage) = rig
+        .transcribe(
+            json!({"language": "en-US"}),
+            vec![audio_part("file", b"RIFFaudio")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.text, "hello world");
+    assert_eq!(response.duration, Some(12.5));
+    assert_eq!(seconds_of(&usage), Decimal::new(125, 1));
+    let words: Value = serde_json::from_str(response.words.as_ref().unwrap().get()).unwrap();
+    assert_eq!(
+        words,
+        json!([
+            {"word": "hello", "start": 0.1, "end": 0.5},
+            {"word": "world", "start": 0.6, "end": 1.0}
+        ])
+    );
+    assert_eq!(response.extra.get("task"), Some(&json!("transcribe")));
+    assert_eq!(response.extra.get("language"), None);
+    let sent = rig.server.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].method.as_str(), sent[0].path.as_str()),
+        ("POST", "/listen")
+    );
+    assert_eq!(
+        sent[0].query.as_deref(),
+        Some("model=nova-3&language=en-US")
+    );
+    assert_eq!(&sent[0].body[..], b"RIFFaudio");
+    assert_eq!(
+        sent[0].header("authorization"),
+        Some(format!("Token {SECRET}").as_str())
+    );
+    assert_eq!(
+        sent[0].header("content-type"),
+        Some("application/octet-stream")
+    );
+}
+
+#[tokio::test]
+async fn deepgram_takes_the_detected_language_and_omits_the_language_query_when_none_is_asked() {
+    let rig = DeepgramRig::new("nova-2").await;
+    let mut answer = deepgram_answer();
+    answer["results"]["channels"][0]["detected_language"] = json!("fr");
+    rig.answer(answer);
+    let (response, _) = rig
+        .transcribe(json!({}), vec![audio_part("file", b"a")])
+        .await
+        .unwrap();
+    assert_eq!(response.extra.get("language"), Some(&json!("fr")));
+    assert_eq!(
+        rig.server.requests()[0].query.as_deref(),
+        Some("model=nova-2")
+    );
+}
+
+#[tokio::test]
+async fn deepgram_refuses_what_its_wire_cannot_carry_before_sending() {
+    let refused = [
+        json!({"prompt": "names"}),
+        json!({"temperature": 0.2}),
+        json!({"stream": true}),
+        json!({"response_format": "text"}),
+        json!({"response_format": "srt"}),
+        json!({"include": ["logprobs"]}),
+        json!({"timestamp_granularities": ["word"]}),
+        json!({"chunking_strategy": "auto"}),
+        json!({"known_speaker_names": ["a"]}),
+        json!({"diarize": true}),
+        json!({"language": "en&diarize=true"}),
+        json!({"language": ""}),
+    ];
+    for extra in refused {
+        let rig = DeepgramRig::new("nova-3").await;
+        let error = rig
+            .transcribe(extra.clone(), vec![audio_part("file", b"a")])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{extra}"
+        );
+        assert!(rig.server.requests().is_empty(), "{extra}");
+    }
+    let long = "m".repeat(65);
+    for model in ["", "nova 3", "nova-3&diarize=true", long.as_str()] {
+        let rig = DeepgramRig::new(model).await;
+        let error = rig
+            .transcribe(json!({}), vec![audio_part("file", b"a")])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{model}"
+        );
+        assert!(rig.server.requests().is_empty(), "{model}");
+    }
+}
+
+#[tokio::test]
+async fn deepgram_takes_exactly_one_audio_file_named_file() {
+    let cases: [Vec<UploadPart>; 3] = [
+        Vec::new(),
+        vec![audio_part("file", b"a"), audio_part("file", b"b")],
+        vec![audio_part("audio", b"a")],
+    ];
+    for parts in cases {
+        let rig = DeepgramRig::new("nova-3").await;
+        let error = rig.transcribe(json!({}), parts).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false)
+        );
+        assert!(rig.server.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn deepgram_fails_closed_on_an_answer_it_cannot_read_a_duration_from() {
+    let mut no_duration = deepgram_answer();
+    no_duration["metadata"] = json!({});
+    let mut negative = deepgram_answer();
+    negative["metadata"]["duration"] = json!(-1.0);
+    for answer in [
+        json!({}),
+        json!({"metadata": {"duration": 1.0}, "results": {"channels": []}}),
+        json!({"metadata": {"duration": 1.0}, "results": {"channels": [{"alternatives": []}]}}),
+        json!({"metadata": {"duration": 1.0}, "results": {"channels": [{"alternatives": [{}]}]}}),
+        no_duration,
+        negative,
+    ] {
+        let rig = DeepgramRig::new("nova-3").await;
+        rig.answer(answer.clone());
+        let error = rig
+            .transcribe(json!({}), vec![audio_part("file", b"a")])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{answer}"
+        );
+    }
+}
