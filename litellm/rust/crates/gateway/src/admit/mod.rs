@@ -16,7 +16,7 @@ use axum::{body::Body, extract::Request, http::request::Parts};
 use litellm_config::{Config, Environment};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_gateway_auth::{Auth, Authenticated, Preauthenticated};
-use litellm_gateway_auth_core::{Allowlists, Caller, Model, authz::ModelList};
+use litellm_gateway_auth_core::{Allowlists, Caller, Credential, Model, authz::ModelList};
 use litellm_gateway_inference::{JsonObject, MAX_BODY_BYTES, routing};
 use litellm_router_core::{Router, registry::DeploymentFilter};
 use serde_json::Value;
@@ -246,8 +246,9 @@ impl Admit {
         }
         let model = fields.get("model")?.as_str()?;
         let inference = self.inference.as_ref()?;
+        let team_id = caller.affiliation.holder.team().map(|team| team.id());
         self.router
-            .reach(model)?
+            .reach_for_team(model, team_id)?
             .iter()
             .flat_map(|reached| {
                 self.router.registry().deployments(&DeploymentFilter {
@@ -346,10 +347,27 @@ impl Admit {
                 Reason::new(Refused::Body, "unreadable"),
             ));
         };
-        if let Some(reason) = checks::BODY.iter().find_map(|check| check(&self, &fields)) {
+        if let Some(reason) = checks::body_fields(&self, &fields) {
             return Err(refused(parts, body, reason));
         }
-        let over_its_caller = authenticated.as_ref().ok().and_then(|caller| {
+        let caller = authenticated.as_ref().ok();
+        let team_id =
+            caller.and_then(|caller| caller.affiliation.holder.team().map(|team| team.id()));
+        if let Some(team_id) = team_id
+            && caller.is_some_and(|caller| matches!(caller.credential, Credential::Jwt { .. }))
+            && let Model::Named(Some(model)) = named(&fields)
+            && host::auth::resolved_by_team(&self.router, team_id, model)
+        {
+            return Err(refused(
+                parts,
+                body,
+                Reason::new(Refused::Credential, "team_owned_deployment"),
+            ));
+        }
+        if let Some(reason) = checks::model(&self, &fields, team_id) {
+            return Err(refused(parts, body, reason));
+        }
+        let over_its_caller = caller.and_then(|caller| {
             self.model_access(caller, &fields)
                 .or_else(|| self.access_group_budget(caller))
                 .or_else(|| self.unpriced(caller, &fields))

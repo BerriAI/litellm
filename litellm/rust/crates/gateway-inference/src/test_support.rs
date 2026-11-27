@@ -6,6 +6,7 @@ use std::sync::Arc;
 use litellm_config::LitellmRole;
 use litellm_gateway_auth_core::{
     Affiliation, Caller, Credential, JwtActor, JwtStamp, KeyHash, Rows, Via, authn::key::KeyRecord,
+    record::TeamRecord,
 };
 use litellm_router_core::{Deployment, DeploymentSpec, RouterConfig};
 use litellm_router_types::RouterSettings;
@@ -17,7 +18,7 @@ pub(crate) struct Held;
 impl Rows for Held {
     type Key = KeyRecord;
     type User = ();
-    type Team = ();
+    type Team = TeamRecord;
     type EndUser = ();
     type ObjectPermission = ();
     type Project = ();
