@@ -5,7 +5,7 @@
 //! sent. Usage is the gateway's estimate, none of these upstreams reports token counts.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -184,6 +184,12 @@ pub struct Request {
     pub body: Bytes,
 }
 
+/// How an AWS-signed request is scoped: the SigV4 service and the region of its credential scope.
+pub struct Signing {
+    pub service: &'static str,
+    pub region: String,
+}
+
 /// The transport plumbing of one gateway's native REST adapters.
 #[derive(Clone)]
 pub struct Rest {
@@ -207,6 +213,19 @@ impl Rest {
         request: Request,
         max_bytes: usize,
     ) -> Result<Bytes, UpstreamError> {
+        self.send_signed(attempt, request, None, max_bytes).await
+    }
+
+    /// `send`, with the request signed by the call's AWS credentials when `signing` is given. AWS
+    /// credentials without a `signing` scope are refused, so a signature is never made for a host the
+    /// adapter did not scope.
+    pub async fn send_signed(
+        &self,
+        attempt: &Attempt<'_>,
+        request: Request,
+        signing: Option<Signing>,
+        max_bytes: usize,
+    ) -> Result<Bytes, UpstreamError> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         if let Some(content_type) = request.content_type {
@@ -218,13 +237,29 @@ impl Rest {
                 HeaderValue::from_str(&value).map_err(|_| refused(UpstreamErrorClass::Server))?,
             );
         }
-        authorize(&mut headers, attempt.credentials)?;
+        let signer = match (&signing, attempt.credentials) {
+            (Some(_), ResolvedCredentials::AwsSigV4(signer)) => Some(signer),
+            _ => {
+                authorize(&mut headers, attempt.credentials)?;
+                None
+            }
+        };
         let mut outgoing = http::Request::builder()
             .method(request.method)
             .uri(request.url.as_str())
             .body(request.body)
             .map_err(|_| refused(UpstreamErrorClass::Server))?;
         *outgoing.headers_mut() = headers;
+        if let (Some(signer), Some(scope)) = (signer, &signing) {
+            let at = SystemTime::from(self.deps.clock.now());
+            signer
+                .sign(&mut outgoing, scope.service, &scope.region, at)
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, "native_request_signing_failed");
+                    refused(UpstreamErrorClass::Auth)
+                })?;
+        }
         let transport = Transport::new(
             self.deps.http.clone(),
             self.deps.global_policy.clone(),
@@ -250,6 +285,21 @@ impl Rest {
         max_bytes: usize,
     ) -> Result<Bytes, UpstreamError> {
         complete_by(self.send(attempt, request, max_bytes), attempt.deadline()).await
+    }
+
+    /// `send_signed` within the attempt's window.
+    pub async fn exchange_signed(
+        &self,
+        attempt: &Attempt<'_>,
+        request: Request,
+        signing: Signing,
+        max_bytes: usize,
+    ) -> Result<Bytes, UpstreamError> {
+        complete_by(
+            self.send_signed(attempt, request, Some(signing), max_bytes),
+            attempt.deadline(),
+        )
+        .await
     }
 
     async fn success(&self, response: OutboundResponse) -> Result<OutboundResponse, UpstreamError> {

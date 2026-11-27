@@ -1961,14 +1961,14 @@ reason = "vector port shape unverified, ruled not implemented"
 [[row]]
 id = "sagemaker"
 family = "云鉴权"
-crate = "infra-providers-aws"
-mode = "cloud"
+crate = "infra-providers-native"
+mode = "native"
 task = "Task 36（F1）"
 tier = "T2"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "invocation body is container specific and no official payload evidence exists"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "sagemaker_chat"
@@ -1980,7 +1980,7 @@ tier = "T2"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "the sagemaker parent adapter is not implemented"
+reason = "the sagemaker adapter serves the TGI payload only and this variant is not implemented"
 
 [[row]]
 id = "sagemaker_nova"
@@ -1992,7 +1992,7 @@ tier = "T2"
 status = "not_implemented"
 deferred_to = ""
 note = ""
-reason = "the sagemaker parent adapter is not implemented"
+reason = "the sagemaker adapter serves the TGI payload only and this variant is not implemented"
 
 [[row]]
 id = "sail"
