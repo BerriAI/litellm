@@ -15,7 +15,7 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::UsageSource;
 use litellm_infra_http::{HttpClients, HttpConfig};
 use litellm_infra_providers_native::rest::{PromptAdapter, RestDeps};
-use litellm_infra_providers_native::{nlp_cloud, petals, predibase, replicate, triton};
+use litellm_infra_providers_native::{nlp_cloud, petals, predibase, replicate, sap, triton};
 use litellm_ports::provider::{
     ChatProvider, CompletionProvider, CostBoundProvider, FrozenBody, Outcome, Provider,
     ResolvedCredentials, UpstreamError,
@@ -1291,4 +1291,218 @@ async fn the_estimated_usage_adapters_never_read_counts_the_answer_happens_to_ca
     .unwrap();
     assert_eq!(usage.usage_source, UsageSource::Estimated);
     assert_eq!(usage.input_uncached, 0);
+}
+
+fn sap_reply(content: Value, finish: Value, usage: Value) -> Reply {
+    Reply::json(
+        200,
+        &json!({"request_id": "r1", "final_result": {
+            "id": "x", "object": "chat.completion", "model": "m",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": finish}],
+            "usage": usage
+        }}),
+    )
+}
+
+async fn sap_chat(
+    server: &RecordingServer,
+    pairs: &[(&str, &str)],
+    request: chat::Request,
+) -> Result<(chat::Response, litellm_domain::usage::Usage), UpstreamError> {
+    let adapter = sap::adapter(deps());
+    let row = deployment_row(
+        "sap",
+        &format!("{}/v2/inference/deployments/d1", server.base_url()),
+        "upstream-model",
+        with_provider_params(pairs),
+    );
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let creds = credentials(&adapter);
+    let span = tracing::Span::none();
+    match adapter.chat(call(request, &view, &creds, &span)).await? {
+        Outcome::Complete(response, usage) => Ok((response, usage)),
+        Outcome::Stream(_) => panic!("a complete answer was expected"),
+    }
+}
+
+#[tokio::test]
+async fn sap_posts_the_messages_to_the_orchestration_deployment_and_settles_on_its_counts() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(sap_reply(
+        json!("fine"),
+        json!("length"),
+        json!({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}),
+    ));
+    let (response, usage) = sap_chat(
+        &server,
+        &[("resource_group", "team-a")],
+        chat_request(json!({
+            "max_tokens": 20, "temperature": 0.5, "top_p": 0.9, "stop": ["x"],
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": [{"type": "text", "text": "h"}, {"type": "text", "text": "i"}]},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "again"}
+            ]
+        })),
+    )
+    .await
+    .unwrap();
+    let message = &response.choices[0];
+    assert_eq!(
+        message.message.content.value().map(String::as_str),
+        Some("fine")
+    );
+    assert_eq!(
+        message.finish_reason.value().map(String::as_str),
+        Some("length")
+    );
+    assert_eq!(
+        (usage.input_uncached, usage.output_text, usage.usage_source),
+        (7, 3, UsageSource::Upstream)
+    );
+    let sent = &server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/v2/inference/deployments/d1/v2/completion")
+    );
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    assert_eq!(sent.header("ai-resource-group"), Some("team-a"));
+    assert_eq!(sent.header("ai-client-type"), Some("LiteLLM"));
+    assert_eq!(
+        sent.json(),
+        json!({"config": {"modules": {"prompt_templating": {
+            "prompt": {"template": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "again"}
+            ]},
+            "model": {
+                "name": "upstream-model",
+                "params": {"max_tokens": 20, "temperature": 0.5, "top_p": 0.9, "stop": ["x"]},
+                "version": "latest"
+            }
+        }}}})
+    );
+}
+
+#[tokio::test]
+async fn sap_uses_the_default_resource_group_and_settles_on_an_estimate_without_counts() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(sap_reply(
+        json!("x"),
+        Value::Null,
+        json!({"prompt_tokens": 7}),
+    ));
+    let (response, usage) = sap_chat(&server, &[], chat_request(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.choices[0]
+            .finish_reason
+            .value()
+            .map(String::as_str),
+        Some("stop")
+    );
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    assert_eq!(
+        server.requests()[0].header("ai-resource-group"),
+        Some("default")
+    );
+    assert_eq!(
+        server.requests()[0].json()["config"]["modules"]["prompt_templating"]["model"]["params"],
+        json!({})
+    );
+}
+
+#[tokio::test]
+async fn sap_refuses_before_sending_what_the_orchestration_template_here_cannot_carry() {
+    for (case, request) in [
+        chat_request(json!({"tools": [{"type": "function", "function": {"name": "f"}}]})),
+        chat_request(json!({"response_format": {"type": "json_object"}})),
+        chat_request(json!({"n": 2})),
+        chat_request(json!({"seed": 1})),
+        chat_request(json!({"stream": true})),
+        chat_request(json!({"messages": [{"role": "developer", "content": "d"}]})),
+        chat_request(json!({"messages": [{"role": "tool", "tool_call_id": "c", "content": "t"}]})),
+        chat_request(json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+        ]}]})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let server = RecordingServer::start().await.unwrap();
+        refused(&sap_chat(&server, &[], request).await.unwrap_err());
+        assert!(server.requests().is_empty(), "case {case}");
+    }
+    let server = RecordingServer::start().await.unwrap();
+    let error = sap_chat(&server, &[("resource_group", "")], chat_request(json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, false)
+    );
+    assert!(server.requests().is_empty());
+    assert!(sap::adapter(deps()).ports().completions.is_none());
+}
+
+#[tokio::test]
+async fn sap_reads_an_answer_it_cannot_express_as_a_failure() {
+    let call_one =
+        json!([{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]);
+    let two_choices = json!({"final_result": {"choices": [
+        {"message": {"content": "a"}}, {"message": {"content": "b"}}
+    ]}});
+    for (reply, class, sent) in [
+        (
+            Reply::json(
+                200,
+                &json!({"final_result": {"choices": [
+                    {"message": {"content": null, "tool_calls": call_one}, "finish_reason": "tool_calls"}
+                ]}}),
+            ),
+            UpstreamErrorClass::Server,
+            true,
+        ),
+        (
+            Reply::json(200, &two_choices),
+            UpstreamErrorClass::Server,
+            true,
+        ),
+        (
+            sap_reply(Value::Null, json!("stop"), Value::Null),
+            UpstreamErrorClass::Server,
+            true,
+        ),
+        (
+            sap_reply(json!("x"), json!("something_new"), Value::Null),
+            UpstreamErrorClass::Server,
+            true,
+        ),
+        (
+            Reply::json(200, &json!({"request_id": "r"})),
+            UpstreamErrorClass::Server,
+            true,
+        ),
+        (
+            Reply::json(401, &json!({"code": 401, "message": "bad token"})),
+            UpstreamErrorClass::Auth,
+            true,
+        ),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(reply);
+        let error = sap_chat(&server, &[], chat_request(json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!((error.class, error.sent), (class, sent));
+        assert!(!format!("{error:?}").contains("bad token"));
+    }
 }

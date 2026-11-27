@@ -2025,10 +2025,10 @@ crate = "infra-providers-native"
 mode = "native"
 task = "Task 35（E2）"
 tier = "T3"
-status = "not_implemented"
+status = "implemented"
 deferred_to = ""
 note = ""
-reason = "no official response, orchestration path or usage evidence"
+live = "exception: live acceptance pending until credentials are provided (Task 45)"
 
 [[row]]
 id = "sarvam"

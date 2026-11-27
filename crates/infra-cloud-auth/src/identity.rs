@@ -15,7 +15,7 @@ use url::Url;
 use crate::CloudAuthError;
 use crate::aws::{AwsAuth, AwsAuthConfig};
 use crate::azure::AzureAuth;
-use crate::client_credentials::DatabricksM2mAuth;
+use crate::client_credentials::{ClientCredentialsAuth, DatabricksM2mAuth};
 use crate::gdch::GdchAuth;
 use crate::token_http::TokenEgress;
 
@@ -30,6 +30,7 @@ pub struct CloudIdentities {
     azure: Cache<[u8; 32], Arc<AzureAuth>>,
     gdch: Cache<[u8; 32], Arc<GdchAuth>>,
     databricks: Cache<[u8; 32], Arc<DatabricksM2mAuth>>,
+    client_credentials: Cache<[u8; 32], Arc<ClientCredentialsAuth>>,
 }
 
 impl Default for CloudIdentities {
@@ -87,6 +88,7 @@ impl CloudIdentities {
             azure: cache(),
             gdch: cache(),
             databricks: cache(),
+            client_credentials: cache(),
         }
     }
 
@@ -154,6 +156,35 @@ impl CloudIdentities {
                     host,
                     client_id.to_owned(),
                     client_secret.clone(),
+                )
+                .map(Arc::new)
+            })
+            .map_err(|error| (*error).clone())
+    }
+
+    /// The OAuth client `client_id` of `endpoint`.
+    pub fn client_credentials(
+        &self,
+        egress: &TokenEgress,
+        endpoint: &Url,
+        client_id: &str,
+        client_secret: &SecretValue,
+        scope: Option<&str>,
+    ) -> Result<Arc<ClientCredentialsAuth>, CloudAuthError> {
+        let key = digest(&[
+            endpoint.as_str(),
+            client_id,
+            client_secret.expose(),
+            scope.unwrap_or(""),
+        ]);
+        self.client_credentials
+            .try_get_with(key, || {
+                ClientCredentialsAuth::new(
+                    egress.clone(),
+                    endpoint.clone(),
+                    client_id.to_owned(),
+                    client_secret.clone(),
+                    scope.map(str::to_owned),
                 )
                 .map(Arc::new)
             })

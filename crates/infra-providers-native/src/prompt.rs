@@ -43,7 +43,7 @@ pub(crate) fn render(
     Ok(prompt)
 }
 
-fn text_of(message: &chat::Message) -> Result<String, Unrenderable> {
+pub(crate) fn text_of(message: &chat::Message) -> Result<String, Unrenderable> {
     match message.parsed_content().map_err(|_| Unrenderable)? {
         None => Ok(String::new()),
         Some(Content::Text(text)) => Ok(text),

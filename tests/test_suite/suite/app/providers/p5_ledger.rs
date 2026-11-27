@@ -233,6 +233,7 @@ fn implemented_native_rows_are_exactly_the_adapters_the_crates_register() {
         litellm_infra_providers_native::triton::PROVIDER_ID,
         litellm_infra_providers_native::nlp_cloud::PROVIDER_ID,
         litellm_infra_providers_native::predibase::PROVIDER_ID,
+        litellm_infra_providers_native::sap::PROVIDER_ID,
     ]);
     let registered: BTreeSet<&str> = registered
         .into_iter()

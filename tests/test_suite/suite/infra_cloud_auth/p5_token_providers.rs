@@ -605,3 +605,33 @@ fn a_databricks_token_serves_only_the_workspace_it_is_minted_for() {
         assert_eq!(auth.serves(&Url::parse(base).unwrap()), serves, "{base}");
     }
 }
+
+#[tokio::test]
+async fn an_oauth_client_identity_is_shared_per_endpoint_client_secret_and_scope() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(token_reply("client-token", 3600));
+    let endpoint = Url::parse(&format!("{}/oauth/token", server.base_url())).unwrap();
+    let identities = CloudIdentities::new();
+    let egress = local();
+    let secret = SecretValue::new(SECRET);
+    let make = |client: &str, secret: &SecretValue, scope: Option<&str>| {
+        identities
+            .client_credentials(&egress, &endpoint, client, secret, scope)
+            .unwrap()
+    };
+    let first = make("client-1", &secret, Some("read"));
+    let again = make("client-1", &secret, Some("read"));
+    assert!(Arc::ptr_eq(&first, &again));
+    assert!(!Arc::ptr_eq(
+        &first,
+        &make("client-2", &secret, Some("read"))
+    ));
+    assert!(!Arc::ptr_eq(&first, &make("client-1", &secret, None)));
+    assert!(!Arc::ptr_eq(
+        &first,
+        &make("client-1", &SecretValue::new("another"), Some("read"))
+    ));
+    assert_eq!(first.token().await.unwrap().expose(), "client-token");
+    assert_eq!(again.token().await.unwrap().expose(), "client-token");
+    assert_eq!(server.requests().len(), 1);
+}

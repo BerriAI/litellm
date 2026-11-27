@@ -1002,3 +1002,7 @@ databricks 来自仓库当前 Python 实现，没有对厂商页或实机的核�
 ## 77. P5 跟进批 C-5（2026-11-27，Python 参考，未录制）
 
 meta 作为 meta_llama 的别名，按裁定取 Llama API，没有单独的 spec。api.meta.ai 的 Model API（providers.json 里的 meta 条目，dev.meta.ai 文档描述的是它）与 meta realtime 没有实现；meta_llama 的 api.llama.com 主机是否仍在服务是 meta_llama 既有的实机核对点。perplexity 来自仓库当前 Python 实现，没有对厂商页或实机的核对，只声明 Agent API 的 `/v1/responses`（Sonar chat 已停），需要核对：HTTP 200 且 status 为 failed 的应答形状，usage 里的 cost 对象（只当附加字段保留，不读），`models` 数组参数，preset/ 模型前缀（Python 改发 preset 字段，这里不改写，模型名原样发出，厂商会拒；客户端自带的 preset 字段在发送前被拒）。
+
+## 78. P5 跟进批 C-6（2026-11-27，Python 参考，未录制）
+
+sap 来自仓库当前 Python 实现（chat/transformation.py 与 credentials.py），没有对厂商页或实机的核对，第 67 节的未实现说明由本节取代。部署基址由管理员填 orchestration 部署地址（含部署路径），网关只追加 `/v2/completion`，不做 `/lm/deployments` 发现，Python 的服务密钥文件、VCAP 与环境变量读取方式不做，凭证用 `oauth_client_credentials`（token 端点、client id、secret、可选 scope），只在 provider 为 sap 的部署上换令牌，没有主机身份回退，客户端自带的 key 按 Bearer 令牌直接使用。资源组取部署参数 `resource_group`，缺省 `default`。需要实机核对的点：`final_result` 的 choices 与 usage 形状、finish_reason 取值集合（这里只认 stop、length、content_filter，其他值按失败）、`max_tokens` 是否被所有底层模型强制（这里按未强制处理，所以带预算的调用会在准入时因无法给出上界而被拒）、错误体形状与 content filter 的 400、model.version 的 latest。未做的部分：tools、response_format、n、seed、logprobs、penalties、流式、fallback_sap_modules、grounding、masking、filtering、translation、placeholder_values、非文本消息、emb，这些在发送前被拒。

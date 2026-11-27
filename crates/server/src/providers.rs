@@ -45,6 +45,7 @@ use litellm_util::secret::SecretValue;
 const AWS_REGION_PARAM: &str = "region";
 const GDC_ID: &str = "gdc";
 const DATABRICKS_ID: &str = "databricks";
+const SAP_ID: &str = "sap";
 const DEFAULT_AWS_REGION: &str = "us-east-1";
 
 /// Why the provider registry cannot be assembled.
@@ -208,6 +209,14 @@ impl Providers {
             (
                 CredentialKind::GdchServiceAccount,
                 Arc::new(GdchSource {
+                    store: Arc::clone(&store),
+                    identities: identities.clone(),
+                    egress: self.token_egress.clone(),
+                }),
+            ),
+            (
+                CredentialKind::OauthClientCredentials,
+                Arc::new(ClientCredentialsSource {
                     store: Arc::clone(&store),
                     identities: identities.clone(),
                     egress: self.token_egress.clone(),
@@ -436,6 +445,60 @@ impl TokenSource for GdchSource {
             let token = self
                 .identities
                 .gdch(&self.egress, &json, &account.audience)
+                .map_err(token_failed)?
+                .token()
+                .await
+                .map_err(token_failed)?;
+            Ok(ResolvedCredentials::Header {
+                name: HeaderName::from_static("authorization"),
+                value: SecretValue::new(format!("Bearer {}", token.expose())),
+            })
+        })
+    }
+}
+
+/// OAuth client credentials: the access token of the credential's client, for the providers that
+/// take one (SAP AI Core). The credential carries its own token endpoint and secret for every
+/// owner, so there is no host fallback.
+struct ClientCredentialsSource {
+    store: Arc<StoredCredentials>,
+    identities: CloudIdentities,
+    egress: TokenEgress,
+}
+
+impl TokenSource for ClientCredentialsSource {
+    fn resolve<'a>(
+        &'a self,
+        row: &'a CredentialRow,
+        d: &'a DeploymentRow,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, TokenSourceError>> {
+        Box::pin(async move {
+            if d.provider != SAP_ID {
+                return Err(refused(row));
+            }
+            let CredentialPayload::OauthClientCredentials(client) =
+                self.store.open(row).await.map_err(failed)?
+            else {
+                return Err(refused(row));
+            };
+            let secret = self
+                .store
+                .secret(row, client.client_secret)
+                .await
+                .map_err(failed)?;
+            let token_failed = |error: litellm_infra_cloud_auth::CloudAuthError| {
+                tracing::error!(credential = %row.id, %error, "an oauth access token cannot be obtained");
+                TokenSourceError("an oauth access token cannot be obtained")
+            };
+            let token = self
+                .identities
+                .client_credentials(
+                    &self.egress,
+                    &client.token_endpoint,
+                    &client.client_id,
+                    &secret,
+                    client.scope.as_deref(),
+                )
                 .map_err(token_failed)?
                 .token()
                 .await
