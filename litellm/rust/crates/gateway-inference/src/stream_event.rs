@@ -42,13 +42,12 @@ impl Counts {
         )
     }
 
-    /// These counts with the output tokens the route counted itself when it priced, through `cost`, a stream that
-    /// ended before its final usage, in place of the placeholder the stream reported.
+    /// These counts with the output tokens the route priced the stream at through `cost`, in place of what the
+    /// stream's blocks told: the placeholder of a stream that ended before its final usage, or the output a client
+    /// that dropped the stream had not read up to yet, though its meter read it in the same chunk.
     pub(crate) fn recounted(self, cost: Option<&Cost>) -> Self {
         let recounted = match cost {
-            Some(Cost::Metered(meter)) => meter
-                .settled()
-                .and_then(|priced| priced.recounted_output_tokens),
+            Some(Cost::Metered(meter)) => meter.settled().and_then(|priced| priced.output_tokens),
             _ => None,
         };
         Self {
@@ -106,13 +105,13 @@ mod tests {
 
     use super::*;
 
-    fn metered(recounted_output_tokens: Option<u64>) -> Cost {
+    fn metered(output_tokens: Option<u64>) -> Cost {
         let meter = StreamMeter::default();
         meter.settle(PricedCost {
             receipt: Receipt::of_total(1.0),
             service_tier: None,
             data_residency: None,
-            recounted_output_tokens,
+            output_tokens,
         });
         Cost::Metered(meter)
     }
@@ -121,7 +120,7 @@ mod tests {
     /// output its meter counted replaces, so the spend log and the limits count what was billed.
     #[rstest]
     #[case::a_meter_that_counted_the_output(Some(metered(Some(11))), Some(11))]
-    #[case::a_meter_priced_on_the_streams_own_usage(Some(metered(None)), Some(2))]
+    #[case::a_meter_that_names_no_output(Some(metered(None)), Some(2))]
     #[case::a_meter_that_never_settled(Some(Cost::Metered(StreamMeter::default())), Some(2))]
     #[case::no_meter(None, Some(2))]
     fn the_output_a_meter_counted_replaces_the_streams_placeholder(

@@ -155,7 +155,7 @@ impl CallPricing {
             receipt,
             service_tier,
             data_residency: self.identity.data_residency.clone(),
-            recounted_output_tokens: None,
+            output_tokens: None,
         })
     }
 
@@ -474,15 +474,14 @@ impl StreamWatch {
             .chain([("output_tokens".to_owned(), Value::from(output_tokens))])
             .collect();
         if let Some(priced) = self.priced(usage) {
-            self.meter.settle(PricedCost {
-                recounted_output_tokens: Some(output_tokens),
-                ..priced
-            });
+            self.meter.settle(priced);
         }
     }
 
+    /// The price of the stream's `usage`, with the output tokens it was priced at
     fn priced(&self, usage: Map<String, Value>) -> Option<PricedCost> {
-        serde_json::from_value::<MessagesUsage>(Value::Object(usage))
+        let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
+        let priced = serde_json::from_value::<MessagesUsage>(Value::Object(usage))
             .ok()
             .and_then(|usage| metered(&usage, self.pricing.context(self.thinking)))
             .and_then(|metered| {
@@ -493,7 +492,11 @@ impl StreamWatch {
                     },
                     self.response_model.clone(),
                 )
-            })
+            })?;
+        Some(PricedCost {
+            output_tokens,
+            ..priced
+        })
     }
 
     /// `process_chunk_with_cost_injection` for a chunk of whole SSE frames: the first `message_delta` line whose own
@@ -988,7 +991,7 @@ mod tests {
     const WHOLE: [&str; 6] = [STARTED, TEXT_BLOCK, HELLO, WORLD, FINAL_USAGE, STOPPED];
 
     /// The meter of a stream of `frames`, one chunk each, that its reader drops after `read` chunks, or reads to its
-    /// end, with the output tokens a settled price recounted
+    /// end, with the output tokens a settled price was priced at
     async fn settled_after(
         pricing: Arc<dyn Pricing>,
         frames: Vec<Result<&'static str, Error>>,
@@ -1013,7 +1016,7 @@ mod tests {
         drop(delivered);
         meter
             .settled()
-            .map(|priced| (priced.receipt.total, priced.recounted_output_tokens))
+            .map(|priced| (priced.receipt.total, priced.output_tokens))
     }
 
     fn frames(frames: &[&'static str]) -> Vec<Result<&'static str, Error>> {
@@ -1026,12 +1029,12 @@ mod tests {
     #[case::dropped_after_content(frames(&WHOLE), 4, Some((1_022e-6, Some(11))))]
     #[case::dropped_after_message_start(frames(&WHOLE), 1, Some((1_000e-6, Some(0))))]
     #[case::ended_by_its_provider_after_content(frames(&WHOLE[..4]), usize::MAX, Some((1_022e-6, Some(11))))]
-    #[case::dropped_after_its_final_usage_before_message_stop(frames(&WHOLE), 5, Some((1_100e-6, None)))]
-    #[case::read_to_its_end(frames(&WHOLE), usize::MAX, Some((1_100e-6, None)))]
+    #[case::dropped_after_its_final_usage_before_message_stop(frames(&WHOLE), 5, Some((1_100e-6, Some(50))))]
+    #[case::read_to_its_end(frames(&WHOLE), usize::MAX, Some((1_100e-6, Some(50))))]
     #[case::more_content_after_its_final_usage_keeps_the_reported_output(
         frames(&[STARTED, TEXT_BLOCK, HELLO, FINAL_USAGE, WORLD]),
         usize::MAX,
-        Some((1_100e-6, None))
+        Some((1_100e-6, Some(50)))
     )]
     #[case::a_ping_without_usage_bills_nothing(frames(&[PING]), usize::MAX, Some((0.0, Some(0))))]
     #[case::dropped_before_anything_was_read(frames(&WHOLE), 0, None)]

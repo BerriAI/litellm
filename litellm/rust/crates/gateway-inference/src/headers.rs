@@ -939,7 +939,7 @@ mod tests {
             },
             service_tier: None,
             data_residency: None,
-            recounted_output_tokens: None,
+            output_tokens: None,
         }))
     }
 
