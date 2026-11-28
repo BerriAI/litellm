@@ -114,12 +114,18 @@ class _Base(BaseModel):
     supported: bool = True
 
 
+CostCheck = Literal["calculation", "attribution", "reconciliation"]
+CostPricing = Literal["default", "custom"]
+
+
 class LlmCell(_Base):
     module: Literal["llm"]
     subject_endpoint: LlmEndpoint
     route: LlmRoute
     capability: LlmCapability
     streaming: Literal["stream", "nonstream", "na"]
+    cost_check: CostCheck | None = None
+    pricing: CostPricing | None = None
 
 
 class MgmtCell(_Base):

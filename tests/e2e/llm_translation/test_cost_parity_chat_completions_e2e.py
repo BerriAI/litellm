@@ -11,14 +11,15 @@ x-litellm-call-id and x-litellm-response-cost headers.
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Iterator
+from itertools import chain
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
 import pytest
+from coverage_registry.schema import LlmCapability
 from e2e_config import unique_marker
-from e2e_metadata import Capability, Provider
-from lifecycle import ResourceManager
+from e2e_metadata import Capability
 from llm_translation.cost_parity import (
     Clients,
     Deployment,
@@ -31,14 +32,48 @@ from llm_translation.cost_parity import (
     assert_rollups_reconcile,
     assert_turns_attributed,
     assert_turns_billed_at_rates,
+    cache_read_tokens,
+    cache_write_tokens,
     chat_billed_usage,
-    observe,
-    scenario_of,
     scenario_params,
     turn_rows,
+    until_cache_read,
 )
-from llm_translation.sdk_clients import SdkClients
+from llm_translation.cost_parity_backends import (
+    AZURE_NANO,
+    BEDROCK_FABLE_CONVERSE,
+    BEDROCK_GPT_6_SOL,
+    BEDROCK_HAIKU,
+    BEDROCK_HAIKU_BATCH_DEPLOYMENT,
+    BEDROCK_INVOKE_HAIKU,
+    BEDROCK_INVOKE_HAIKU_IN_REGION,
+    BEDROCK_INVOKE_SONNET_5_IN_REGION,
+    BEDROCK_NOVA_LITE,
+    BEDROCK_OPUS_4_6_INVOKE,
+    BEDROCK_SONNET_4_6,
+    BEDROCK_SONNET_5_5,
+    FOUNDRY_FABLE,
+    FOUNDRY_HAIKU,
+    FOUNDRY_HAIKU_CACHE_INJECTION,
+    FOUNDRY_HAIKU_CACHE_MARKS,
+    GEMINI_FLASH,
+    GEMINI_FLASH_DROP_PARAMS,
+    GEMINI_FLASH_GATEWAY_CONFIG,
+    GEMINI_FLASH_LITE,
+    GEMINI_FLASH_SHORT_TOOL_IDS,
+    MANTLE_GPT_6_2_SOL,
+    MANTLE_GPT_6_2_SOL_SKIP,
+    MANTLE_OUTPUT_LIMIT_TOKENS,
+    MANTLE_TERRA,
+    MANTLE_TERRA_DEPLOYMENT_LIMIT,
+    REPORTS_REASONING_SPLIT,
+    VERTEX_FLASH,
+    VERTEX_FLASH_DROP_PARAMS,
+)
+from llm_translation.cost_parity_bridge import BRIDGE, QUESTIONS, STORES, system_prompt
+from llm_translation.cost_parity_bridge import CHAT_TOOL as BRIDGE_CHAT_TOOL
 from models import (
+    CacheControl,
     ChatAssistantTurn,
     ChatBody,
     ChatMessage,
@@ -50,16 +85,15 @@ from models import (
     ChatTurn,
     ImageContentPart,
     ImageUrl,
-    LiteLLMParamsBody,
-    ModelInfoBody,
     TextContentPart,
     ThinkingParam,
+    ToolCall,
+    ToolCallFunction,
     Usage,
 )
-from coverage_registry.schema import LlmCapability
 from proxy_client import ProxyClient
 from pydantic import BaseModel
-from quota_management.spend_tracking.spend_e2e_client import SpendClient, build_client
+from quota_management.spend_tracking.spend_e2e_client import SpendClient
 
 pytestmark = pytest.mark.e2e
 
@@ -69,6 +103,20 @@ TOOL_ID_LENGTH: Final = "llm_translation/test_gemini_tool_call_id_length_e2e.py:
 TOOL_ROUND_TRIP: Final = "llm_translation/test_chat_tool_round_trip_e2e.py::TestChatToolResultRoundTrip"
 MANTLE_OUTPUT_LIMIT: Final = "llm_translation/test_bedrock_mantle_output_limit_e2e.py::TestBedrockMantleChatOutputLimit"
 BEDROCK_NATIVE: Final = "llm_translation/test_bedrock_native_e2e.py::TestBedrockNative"
+CACHE_CONTROL: Final = "llm_translation/test_cache_control.py::TestCacheControl"
+CACHE_INJECTION: Final = (
+    "llm_translation/test_cache_control_injection_tool_calls_e2e.py::TestCacheControlInjectionToolCalls"
+)
+MID_CONVERSATION: Final = (
+    "llm_translation/test_chat_mid_conversation_system_e2e.py::TestBedrockInvokeChatMidConversationSystem"
+)
+VALIDATED_TOOL_CHOICE: Final = (
+    "llm_translation/test_gemini_validated_tool_choice_e2e.py::TestGeminiValidatedToolChoice"
+    "::test_gemini_validated_tool_choice_permits_text_and_required_calls_a_tool"
+)
+REASONING_EFFORT: Final = (
+    "llm_translation/test_reasoning_effort_e2e.py::TestReasoningEffort::test_chat_completion_returns_reasoning"
+)
 
 CAT_IMAGE: Final = Path(__file__).parent / "fixtures" / "cat.jpg"
 PDF_DOCUMENT_URL: Final = (
@@ -77,6 +125,7 @@ PDF_DOCUMENT_URL: Final = (
     "/tests/llm_translation/fixtures/dummy.pdf"
 )
 SHORT_OUTPUT: Final = 64
+REGRESSION_OUTPUT: Final = 512
 TOOL_OUTPUT: Final = 2048
 THINKING: Final = ThinkingParam(type="enabled", budget_tokens=1024)
 WEATHER_PROMPT: Final = "What is the weather in Paris? Use the get_weather tool."
@@ -89,6 +138,20 @@ WEATHER_TOOL: Final = ChatTool(
         name="get_weather",
         description="Get the current weather for a city",
         parameters={"type": "object", "properties": {"location": {"type": "string"}}, "required": ["location"]},
+    )
+)
+CITY_WEATHER_TOOL: Final = ChatTool(
+    function=ChatToolFunction(
+        name="get_weather",
+        description="Return the weather for a city",
+        parameters={"type": "object", "properties": {"city": {"type": "string"}}},
+    )
+)
+LOOKUP_WEATHER_TOOL: Final = ChatTool(
+    function=ChatToolFunction(
+        name="lookup_weather",
+        description="Look up the weather in a city.",
+        parameters={"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
     )
 )
 EVENTS_SCHEMA: Final[dict[str, object]] = {
@@ -120,9 +183,18 @@ EVENTS_SCHEMA: Final[dict[str, object]] = {
 }
 
 
+class _ChunkDelta(BaseModel):
+    content: str | None = None
+
+
+class _ChunkChoice(BaseModel):
+    delta: _ChunkDelta = _ChunkDelta()
+
+
 class _ChatChunk(BaseModel):
     id: str | None = None
     usage: Usage | None = None
+    choices: list[_ChunkChoice] = []
 
 
 def _one_word() -> list[ChatTurn]:
@@ -170,7 +242,7 @@ def _chat_turn(clients: Clients, key: str, body: ChatBody) -> tuple[Turn, ChatRe
     return turn, response
 
 
-def _streamed_turn(clients: Clients, key: str, body: ChatBody) -> Turn:
+def _streamed_turn_and_text(clients: Clients, key: str, body: ChatBody) -> tuple[Turn, str]:
     sent: Final = clients.proxy.chat_stream(
         key, body.model_copy(update={"stream": True, "stream_options": ChatStreamOptions(include_usage=True)})
     )
@@ -182,12 +254,18 @@ def _streamed_turn(clients: Clients, key: str, body: ChatBody) -> Turn:
     ids: Final = frozenset(chunk.id for chunk in chunks if chunk.id)
     assert len(ids) == 1, f"stream to {body.model} carried {len(ids)} completion ids: {sorted(ids)}"
     usages: Final = tuple(chunk.usage for chunk in chunks if chunk.usage is not None)
-    return Turn(
+    turn: Final = Turn(
         request_id=next(iter(ids)),
         call_id=sent.call_id,
         usage=chat_billed_usage(usages[-1] if usages else None),
         header_cost=None,
     )
+    text: Final = "".join(choice.delta.content or "" for choice in chain.from_iterable(c.choices for c in chunks))
+    return turn, text
+
+
+def _streamed_turn(clients: Clients, key: str, body: ChatBody) -> Turn:
+    return _streamed_turn_and_text(clients, key, body)[0]
 
 
 BodyFor = Callable[[str], ChatBody]
@@ -209,6 +287,10 @@ def _streamed(body_for: BodyFor) -> Driver:
 
 def _one_word_body(model: str) -> ChatBody:
     return ChatBody(model=model, messages=_one_word(), max_tokens=SHORT_OUTPUT)
+
+
+def _long_one_word_body(model: str) -> ChatBody:
+    return ChatBody(model=model, messages=_one_word(), max_tokens=REGRESSION_OUTPUT)
 
 
 def _weather_body(model: str) -> ChatBody:
@@ -309,6 +391,235 @@ def _tool_round_trip(
     return drive
 
 
+MarkedBody = Callable[[str, str], ChatBody]
+
+
+def _cache_write_then_read(opening: MarkedBody, reading: MarkedBody) -> Driver:
+    def drive(clients: Clients, key: str, model: str) -> tuple[Turn, ...]:
+        marker: Final = unique_marker()
+        first, _ = _chat_turn(clients, key, opening(model, marker))
+        assert cache_write_tokens(first) > 0, f"{model}: the cache-marked opening turn wrote no cache: {first.usage}"
+        return (first, *until_cache_read(lambda: _chat_turn(clients, key, reading(model, marker))[0]))
+
+    return drive
+
+
+def _cached_prefix(marker: str, paragraphs: int) -> str:
+    return " ".join(f"Reference paragraph {index} for run {marker}." for index in range(paragraphs))
+
+
+def _bedrock_cache_body(model: str, marker: str) -> ChatBody:
+    return ChatBody(
+        model=model,
+        messages=[
+            ChatMessage(
+                role="system",
+                content=[TextContentPart(text=_cached_prefix(marker, 600), cache_control=CacheControl())],
+            ),
+            ChatMessage(role="user", content=[TextContentPart(text="Reply with one word.")]),
+        ],
+        max_tokens=SHORT_OUTPUT,
+    )
+
+
+def _reminder_system(marker: str) -> ChatMessage:
+    return ChatMessage(
+        role="system", content=[TextContentPart(text=_cached_prefix(marker, 300), cache_control=CacheControl())]
+    )
+
+
+def _first_user_turn(marker: str) -> ChatMessage:
+    notes: Final = " ".join(f"Session note {index} for attempt {marker}." for index in range(100))
+    return ChatMessage(
+        role="user", content=[TextContentPart(text=f"Reply with one word.\n{notes}", cache_control=CacheControl())]
+    )
+
+
+def _mid_conversation_opening(model: str, marker: str) -> ChatBody:
+    return ChatBody(model=model, messages=[_reminder_system(marker), _first_user_turn(marker)], max_tokens=SHORT_OUTPUT)
+
+
+def _mid_conversation_reminder(model: str, marker: str) -> ChatBody:
+    return ChatBody(
+        model=model,
+        messages=[
+            _reminder_system(marker),
+            _first_user_turn(marker),
+            ChatMessage(role="assistant", content=[TextContentPart(text="OK.")]),
+            ChatMessage(
+                role="system",
+                content=[TextContentPart(text="<system-reminder>Answer with exactly one word.</system-reminder>")],
+            ),
+            ChatMessage(
+                role="user",
+                content=[TextContentPart(text="Reply with one word again.", cache_control=CacheControl())],
+            ),
+        ],
+        max_tokens=SHORT_OUTPUT,
+    )
+
+
+def _validated_then_required(*, stream: bool) -> Driver:
+    def drive(clients: Clients, key: str, model: str) -> tuple[Turn, ...]:
+        prompt: Final = f"Reply with {unique_marker()}. No weather information is needed."
+        bodies: Final = tuple(
+            ChatBody(
+                model=model,
+                messages=[ChatMessage(role="user", content=prompt)],
+                tools=[CITY_WEATHER_TOOL],
+                tool_choice=choice,
+            )
+            for choice in ("validated", "required")
+        )
+        if stream:
+            return tuple(_streamed_turn(clients, key, body) for body in bodies)
+        return tuple(_chat_turn(clients, key, body)[0] for body in bodies)
+
+    return drive
+
+
+def _reasoning_effort_body(model: str) -> ChatBody:
+    return ChatBody(
+        model=model,
+        messages=[ChatMessage(role="user", content="Step by step, calculate 47 * 53. Show your work.")],
+        max_tokens=1024,
+        reasoning_effort="high",
+    )
+
+
+def _cache_marked_tool_history_body(model: str) -> ChatBody:
+    cities: Final = (("london", "London", "sunny"), ("paris", "Paris", "cloudy"), ("tokyo", "Tokyo", "rainy"))
+    return ChatBody(
+        model=model,
+        messages=[
+            ChatMessage(role="system", content="Use the provided tool results to answer the user."),
+            ChatMessage(
+                role="user",
+                content=[
+                    TextContentPart(
+                        text="Look up the weather in London, Paris, and Tokyo.", cache_control=CacheControl()
+                    )
+                ],
+            ),
+            ChatAssistantTurn(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id=f"call_weather_{slug}",
+                        type="function",
+                        function=ToolCallFunction(name="lookup_weather", arguments=f'{{"city":"{city}"}}'),
+                        cache_control=CacheControl(),
+                    )
+                    for slug, city, _ in cities
+                ],
+            ),
+            *(
+                ChatToolResultTurn(tool_call_id=f"call_weather_{slug}", content=f"{city} is {weather}.")
+                for slug, city, weather in cities
+            ),
+            ChatMessage(
+                role="user",
+                content=f"Summarize the results in one word and do not call another tool. {unique_marker()}",
+            ),
+        ],
+        tools=[LOOKUP_WEATHER_TOOL],
+        max_tokens=SHORT_OUTPUT,
+    )
+
+
+def _bridge_body(model: str, prompt: str, answers: tuple[str, ...], store: bool | None) -> ChatBody:
+    earlier: Final = chain.from_iterable(
+        (ChatMessage(role="user", content=question), ChatMessage(role="assistant", content=answer))
+        for question, answer in zip(QUESTIONS, answers, strict=False)
+    )
+    return ChatBody(
+        model=model,
+        messages=[
+            ChatMessage(role="system", content=prompt),
+            *earlier,
+            ChatMessage(role="user", content=QUESTIONS[len(answers)]),
+        ],
+        tools=[BRIDGE_CHAT_TOOL],
+        tool_choice="none",
+        reasoning_effort="low",
+        store=store,
+    )
+
+
+def _bridge_turn(
+    clients: Clients, key: str, model: str, prompt: str, answers: tuple[str, ...], store: bool | None, stream: bool
+) -> tuple[Turn, str]:
+    body: Final = _bridge_body(model, prompt, answers, store)
+    if stream:
+        return _streamed_turn_and_text(clients, key, body)
+    turn, response = _chat_turn(clients, key, body)
+    message: Final = response.choices[0].message if response.choices else None
+    return turn, (message.content or "") if message else ""
+
+
+def _bridged_conversation(*, store: bool | None, stream: bool) -> Driver:
+    def drive(clients: Clients, key: str, model: str) -> tuple[Turn, ...]:
+        prompt: Final = system_prompt(unique_marker())
+
+        def continue_from(so_far: tuple[tuple[Turn, str], ...]) -> tuple[tuple[Turn, str], ...]:
+            if len(so_far) == len(QUESTIONS):
+                return so_far
+            answers: Final = tuple(text for _, text in so_far)
+            return continue_from((*so_far, _bridge_turn(clients, key, model, prompt, answers, store, stream)))
+
+        turns: Final = tuple(turn for turn, _ in continue_from(()))
+        assert any(cache_read_tokens(turn) > 0 for turn in turns[1:]), (
+            f"{model}: no continued turn read the cached system prompt: {[turn.usage for turn in turns]}"
+        )
+        return turns
+
+    return drive
+
+
+def _bridge(streaming: Streaming, test: str) -> tuple[Scenario, ...]:
+    return tuple(
+        chain.from_iterable(
+            _both(
+                MANTLE_GPT_6_2_SOL,
+                "prompt_cache_5m",
+                streaming,
+                (f"{BRIDGE}::{test}[{store_id}-bedrock_mantle]",),
+                _bridged_conversation(store=store, stream=streaming == "stream"),
+                capabilities=(Capability.PROMPT_CACHING,),
+                variant=f"bridge_{store_id}",
+                skip_reason=MANTLE_GPT_6_2_SOL_SKIP,
+            )
+            for store, store_id in STORES
+        )
+    )
+
+
+def _scenario(
+    pricing: Pricing,
+    deployment: Deployment,
+    capability: LlmCapability,
+    streaming: Streaming,
+    sources: tuple[str, ...],
+    drive: Driver,
+    capabilities: tuple[Capability, ...],
+    variant: str,
+    skip_reason: str | None = None,
+) -> Scenario:
+    return Scenario(
+        endpoint="chat_completions",
+        deployment=deployment,
+        capability=capability,
+        streaming=streaming,
+        pricing=pricing,
+        sources=sources,
+        drive=drive,
+        capabilities=capabilities,
+        variant=variant,
+        reasoning_split=deployment.provider in REPORTS_REASONING_SPLIT,
+        skip_reason=skip_reason,
+    )
+
+
 def _both(
     deployment: Deployment,
     capability: LlmCapability,
@@ -318,23 +629,18 @@ def _both(
     *,
     capabilities: tuple[Capability, ...] = (),
     variant: str = "",
+    skip_reason: str | None = None,
 ) -> tuple[Scenario, Scenario]:
-    def build(pricing: Pricing) -> Scenario:
-        return Scenario(
-            endpoint="chat_completions",
-            deployment=deployment,
-            capability=capability,
-            streaming=streaming,
-            pricing=pricing,
-            sources=sources,
-            drive=drive,
-            capabilities=capabilities,
-            variant=variant,
-            reasoning_split=deployment.provider in REPORTS_REASONING_SPLIT,
-        )
+    return (
+        _scenario("default", deployment, capability, streaming, sources, drive, capabilities, variant, skip_reason),
+        _scenario("custom", deployment, capability, streaming, sources, drive, capabilities, variant, skip_reason),
+    )
 
-    return build("default"), build("custom")
 
+def _gateway_config(
+    deployment: Deployment, capability: LlmCapability, sources: tuple[str, ...], drive: Driver, *, variant: str
+) -> tuple[Scenario]:
+    return (_scenario("default", deployment, capability, "nonstream", sources, drive, (), variant),)
 
 
 TOOLS: Final = (Capability.FUNCTION_CALLING,)
@@ -344,11 +650,15 @@ SCENARIOS: Final = (
         GEMINI_FLASH,
         "basic",
         "nonstream",
-        (
-            f"{REGRESSION}::TestGeminiChatCompletions::test_gemini_chat_returns_content_and_logs_cost",
-            f"{REGRESSION}::TestChatCompletionsRegression::test_chat_returns_real_completion[gemini-3.8-flash-gemini]",
-        ),
+        (f"{REGRESSION}::TestGeminiChatCompletions::test_gemini_chat_returns_content_and_logs_cost",),
         _single(_one_word_body),
+    ),
+    *_gateway_config(
+        GEMINI_FLASH_GATEWAY_CONFIG,
+        "basic",
+        (f"{REGRESSION}::TestChatCompletionsRegression::test_chat_returns_real_completion[gemini-3.8-flash-gemini]",),
+        _single(_long_one_word_body),
+        variant="gateway_config",
     ),
     *_both(
         GEMINI_FLASH_SHORT_TOOL_IDS,
@@ -568,23 +878,117 @@ SCENARIOS: Final = (
         capabilities=(Capability.FUNCTION_CALLING, Capability.TOOL_CHOICE),
         variant="deployment_max_tokens",
     ),
+
+    *_both(
+        BEDROCK_HAIKU,
+        "prompt_cache_5m",
+        "nonstream",
+        (f"{CACHE_CONTROL}::test_bedrock_prompt_caching_reads_cache",),
+        _cache_write_then_read(_bedrock_cache_body, _bedrock_cache_body),
+        capabilities=(Capability.PROMPT_CACHING,),
+    ),
+    *_both(
+        BEDROCK_INVOKE_SONNET_5_IN_REGION,
+        "mid_conversation_system",
+        "nonstream",
+        (f"{MID_CONVERSATION}::test_flagged_model_keeps_prompt_cache_across_system_reminder",),
+        _cache_write_then_read(_mid_conversation_opening, _mid_conversation_reminder),
+        capabilities=(Capability.MID_CONVERSATION_SYSTEM, Capability.PROMPT_CACHING),
+        variant="flagged",
+    ),
+    *_both(
+        BEDROCK_INVOKE_HAIKU_IN_REGION,
+        "mid_conversation_system",
+        "nonstream",
+        (f"{MID_CONVERSATION}::test_unflagged_model_converts_system_reminder_and_succeeds",),
+        _cache_write_then_read(_mid_conversation_opening, _mid_conversation_reminder),
+        capabilities=(Capability.MID_CONVERSATION_SYSTEM, Capability.PROMPT_CACHING),
+        variant="unflagged",
+    ),
+    *_both(
+        FOUNDRY_HAIKU_CACHE_MARKS,
+        "tool_use",
+        "nonstream",
+        (f"{CACHE_INJECTION}::test_client_tool_call_marks_work_without_injection_points[azure-foundry]",),
+        _single(_cache_marked_tool_history_body),
+        capabilities=(Capability.FUNCTION_CALLING, Capability.PROMPT_CACHING),
+        variant="client_cache_marks",
+    ),
+    *_both(
+        FOUNDRY_HAIKU_CACHE_INJECTION,
+        "tool_use",
+        "nonstream",
+        (f"{CACHE_INJECTION}::test_injection_points_respect_cap_with_tool_call_marks[azure-foundry]",),
+        _single(_cache_marked_tool_history_body),
+        capabilities=(Capability.FUNCTION_CALLING, Capability.PROMPT_CACHING),
+        variant="cache_injection_points",
+    ),
+    *_both(
+        GEMINI_FLASH_DROP_PARAMS,
+        "tool_use",
+        "nonstream",
+        (f"{VALIDATED_TOOL_CHOICE}[gemini-nonstream]",),
+        _validated_then_required(stream=False),
+        capabilities=(Capability.FUNCTION_CALLING, Capability.TOOL_CHOICE),
+        variant="validated_tool_choice",
+    ),
+    *_both(
+        GEMINI_FLASH_DROP_PARAMS,
+        "tool_use",
+        "stream",
+        (f"{VALIDATED_TOOL_CHOICE}[gemini-stream]",),
+        _validated_then_required(stream=True),
+        capabilities=(Capability.FUNCTION_CALLING, Capability.TOOL_CHOICE),
+        variant="validated_tool_choice",
+    ),
+    *_both(
+        VERTEX_FLASH_DROP_PARAMS,
+        "tool_use",
+        "nonstream",
+        (f"{VALIDATED_TOOL_CHOICE}[vertex-nonstream]",),
+        _validated_then_required(stream=False),
+        capabilities=(Capability.FUNCTION_CALLING, Capability.TOOL_CHOICE),
+        variant="validated_tool_choice",
+    ),
+    *_both(
+        VERTEX_FLASH_DROP_PARAMS,
+        "tool_use",
+        "stream",
+        (f"{VALIDATED_TOOL_CHOICE}[vertex-stream]",),
+        _validated_then_required(stream=True),
+        capabilities=(Capability.FUNCTION_CALLING, Capability.TOOL_CHOICE),
+        variant="validated_tool_choice",
+    ),
+    *_both(
+        FOUNDRY_FABLE,
+        "thinking",
+        "nonstream",
+        (f"{REASONING_EFFORT}[azure-ai]",),
+        _single(_reasoning_effort_body),
+        capabilities=(Capability.REASONING,),
+        variant="reasoning_effort",
+    ),
+    *_both(
+        BEDROCK_FABLE_CONVERSE,
+        "thinking",
+        "nonstream",
+        (f"{REASONING_EFFORT}[bedrock-converse]",),
+        _single(_reasoning_effort_body),
+        capabilities=(Capability.REASONING,),
+        variant="reasoning_effort",
+    ),
+    *_both(
+        BEDROCK_OPUS_4_6_INVOKE,
+        "thinking",
+        "nonstream",
+        (f"{REASONING_EFFORT}[bedrock-invoke-chat]",),
+        _single(_reasoning_effort_body),
+        capabilities=(Capability.REASONING,),
+        variant="reasoning_effort",
+    ),
+    *_bridge("nonstream", "test_chat_conversation_caches_the_system_prompt_on_every_continued_turn"),
+    *_bridge("stream", "test_streamed_chat_conversation_caches_the_system_prompt_on_every_continued_turn"),
 )
-
-
-@pytest.fixture(scope="module")
-def observed(
-    request: pytest.FixtureRequest, proxy: ProxyClient, sdk: SdkClients, spend: SpendClient
-) -> Iterator[Observation]:
-    resources: Final = ResourceManager(client=proxy)
-    try:
-        yield observe(Clients(sdk=sdk, proxy=proxy), spend, resources, scenario_of(request))
-    finally:
-        resources.teardown()
-
-
-@pytest.fixture(scope="session")
-def spend(proxy: ProxyClient) -> SpendClient:
-    return build_client(proxy)
 
 
 class TestChatCompletionsCostParity:
