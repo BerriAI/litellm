@@ -87,12 +87,25 @@ fn unserved_key_holder(holder: &Holder<RustRows>) -> Option<&'static str> {
 /// The first column the holder's team, then its user and membership, holds that nothing Rust
 /// reads yet.
 fn unserved_held(holder: &Holder<RustRows>) -> Option<&'static str> {
+    let team = holder.team();
     let user = holder.user().and_then(Named::as_stored);
-    holder
-        .team()
+    team
         .and_then(unserved_team_column)
         .or_else(|| user.and_then(|user| unserved_user(&user.record)))
         .or_else(|| holder.membership().and_then(unserved_membership))
+        .or_else(|| match (team, user) {
+            (Some(Team::Row(team)), Some(_))
+                if team.member_max_budget.is_some()
+                    || holder
+                        .membership()
+                        .is_some_and(|member| member.budget.max.is_some()) =>
+            {
+                None
+            }
+            (Some(_), _) => Some("team"),
+            (None, Some(user)) if user.record.budget.max.is_some() => None,
+            (None, _) => user.map(|_| "user"),
+        })
 }
 
 /// The column of the caller's team that keeps the caller with Python. A team no row stands behind
@@ -161,8 +174,9 @@ fn maps_customer_claims(general: &GeneralSettings) -> bool {
 pub(super) fn budgets(admit: &Admit, authentication: &Authentication) -> Option<Reason> {
     let caller = authentication.as_ref().ok()?;
     let reserves = !admit.config.general_settings.disable_budget_reservation
-        && !budgets::counters(caller, budgets::Settings::default(), jiff::Timestamp::now())
-            .is_empty();
+        && budgets::counters(caller, budgets::Settings::default(), jiff::Timestamp::now())
+            .iter()
+            .any(|counter| !matches!(counter.entity_type.as_str(), "User" | "TeamMember"));
     reserves.then(|| {
         Reason::new(
             Refused::Settings,
