@@ -69055,7 +69055,7 @@
             },
             {
                 "name": "gemini-implicit-caching-only",
-                "pattern": "^gemini/gemini-(?:[4-9]|[1-9][0-9]+)(?:[.-]|$)",
+                "pattern": "^gemini/gemini-(?!.*(?:-tts|-image|-live|-audio|-embedding|-computer-use|-robotics|-transcribe|-translate))(?:[4-9]|[1-9][0-9]+)(?:[.-]|$)",
                 "fill_missing_for_providers": ["gemini", "vertex_ai", "vertex_ai_beta", "vertex_ai-language-models"],
                 "description": "Gemini 4 and later cache prompts implicitly and answer 400 to cachedContents creation on Vertex AI and Google AI Studio, so no explicit cache is created for them. Source check 2026-11-28: gemini-4-argon, gemini-4-carbon, gemini-4-hydrogen and gemini-4-neon return INVALID_ARGUMENT 'does not support explicit context caching' on both, while gemini-3.8-flash and gemini-3.5-flash-lite create one. An exact entry that sets the flag wins over this rule.",
                 "model_info": {
