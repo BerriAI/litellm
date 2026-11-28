@@ -953,6 +953,10 @@ pub trait McpPermissionRepo: Send + Sync {
 pub enum EmbeddingIndexError {
     #[error("embedding index unavailable")]
     Unavailable,
+    #[error("an index key is `<scope>/<id>`")]
+    InvalidKey,
+    #[error("a vector is empty or holds a non-finite value")]
+    InvalidVector,
 }
 
 pub trait EmbeddingIndex: Send + Sync {
@@ -1210,3 +1214,38 @@ pub trait StdioSpecRepo: Send + Sync {
 const _: Option<&dyn UpstreamClient> = None;
 const _: Option<&dyn UpstreamConnector> = None;
 const _: Option<&dyn LoginCaptureSink> = None;
+
+/// One settings document and the version it was read at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMcpSettings {
+    pub value: Value,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum McpSettingsRepoError {
+    #[error("the settings changed since they were read")]
+    VersionConflict,
+    #[error("the organization does not exist")]
+    UnknownOrg,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// The platform document (`owner = None`) and the document of each organization.
+pub trait McpSettingsRepo: Send + Sync {
+    fn get(
+        &self,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<Option<StoredMcpSettings>, McpSettingsRepoError>> + Send;
+
+    /// Creates the document (`expected = None`) or replaces it when its version is `expected`.
+    /// Bumps the configuration revision of the owner's scope and audits in the same transaction.
+    fn put(
+        &self,
+        audit: &AuditEntry,
+        owner: Option<OrgId>,
+        value: &Value,
+        expected: Option<u64>,
+    ) -> impl Future<Output = Result<StoredMcpSettings, McpSettingsRepoError>> + Send;
+}

@@ -14,6 +14,7 @@ pub mod permission;
 pub mod pin;
 pub mod price;
 pub mod server;
+pub mod semantic;
 pub mod session;
 pub mod stdio;
 pub mod variable;
