@@ -108,6 +108,11 @@ impl Routing {
         Some(&self.served.as_ref()?.counted_group)
     }
 
+    /// The serving attempt's requested name, including an alias or fallback target.
+    pub fn served_name(&self) -> Option<&str> {
+        Some(&self.served.as_ref()?.model_group)
+    }
+
     /// For a call that ended on a failed attempt on `deployment_id`.
     pub(crate) fn failed_on(deployment_id: &str) -> Self {
         Self {

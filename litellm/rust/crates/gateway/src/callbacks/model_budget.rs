@@ -324,6 +324,7 @@ impl ModelBudget {
                 .as_ref()
                 .and_then(|deployment| deployment.model_info.team_public_model_name.as_deref())
                 .filter(|name| !name.is_empty() && !name.contains('*'))
+                .or_else(|| entries.routing().and_then(|routing| routing.served_name()))
                 .unwrap_or(&served.model_group);
             let Scalar::Float(cost) = fields::cost(entries)?.response_cost? else {
                 return None;
