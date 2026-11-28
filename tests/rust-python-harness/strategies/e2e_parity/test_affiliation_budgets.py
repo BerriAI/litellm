@@ -225,6 +225,7 @@ def proxies(tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureReq
             else ""
         )
         pre_call_checks: Final = "  enable_pre_call_checks: true\n" if variant == "region" else ""
+        router_retries: Final = "  num_retries: 0\n" if variant == "router-fallback" else ""
         rollover: Final = "" if variant == "rollover-reload" else "  budget_rollover: true"
         config.write_text(
             f"""model_list:
@@ -248,7 +249,7 @@ def proxies(tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureReq
     model_info:
       id: budget-secondary-id
 {regional_models}router_settings:
-{pre_call_checks}  model_group_alias:
+{pre_call_checks}{router_retries}  model_group_alias:
     metered-alias: metered
     budget-secondary-alias: budget-secondary
   fallbacks:
@@ -1293,6 +1294,28 @@ def test_per_model_budget_fallback_validates_target(
         return response.status_code, response.headers.get("x-litellm-model-id")
 
     assert outcome(proxies.rust) == outcome(proxies.python)
+
+
+@pytest.mark.parametrize("proxies", ["router-fallback"], indirect=True)
+@pytest.mark.parametrize("entry", ["budget-secondary-alias", "budget-secondary"])
+@pytest.mark.parametrize("capped", [False, True], ids=["under-cap", "at-cap"])
+def test_router_fallback_checks_member_model_budget(
+    proxies: Proxies, actual_cost: float, entry: str, capped: bool
+) -> None:
+    def outcome(client: httpx.Client) -> tuple[int, int]:
+        identity, _, counter = _model_budget_identity(proxies, actual_cost, "member", entry)
+        if capped:
+            proxies.redis.set(counter, actual_cost)
+        _provider_response(proxies, identity)
+        proxies.upstream.enqueue(
+            ResponseSpec({"type": "error", "error": {"type": "api_error", "message": "primary failed"}}, status=500)
+        )
+        start: Final = len(proxies.upstream.requests)
+        response: Final = _send(client, identity, model="budget-primary")
+        assert response.status_code == (500 if capped else 200), response.text
+        return response.status_code, len(proxies.upstream.requests) - start
+
+    assert outcome(proxies.python) == outcome(proxies.rust) == ((500, 1) if capped else (200, 2))
 
 
 def _outcome(client: httpx.Client, proxies: Proxies, case: Case, actual_cost: float) -> tuple[int, float | None, float]:

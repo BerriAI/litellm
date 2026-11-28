@@ -14,6 +14,7 @@ use tokio::sync::OnceCell;
 use super::precall::{self, ContextWindows};
 use crate::{
     Gateway,
+    callbacks::model_budget::ModelBudget,
     host::{RustHost, RustRows},
 };
 
@@ -44,6 +45,7 @@ pub struct RustRouterHost<'a, A> {
     pub(super) route: &'a A,
     pub(super) prompt: Option<Prompt<'a>>,
     pub(super) windows: &'a ContextWindows,
+    pub(super) model_budget: Option<&'a ModelBudget>,
     pub(super) prompt_tokens: OnceCell<Option<i64>>,
 }
 
@@ -87,7 +89,13 @@ impl<A: RouteAttempt> RouterHost for RustRouterHost<'_, A> {
     }
 
     async fn allow_fallback(&self, target: &str) -> Result<bool, AttemptError> {
-        Ok(routing::allows(self.gateway, self.identity, target))
+        if !routing::allows(self.gateway, self.identity, target) {
+            return Ok(false);
+        }
+        let Some(model_budget) = self.model_budget else {
+            return Ok(true);
+        };
+        Ok(model_budget.allows_fallback(target, self.identity).await)
     }
 
     fn cache(&self) -> &RoutingCache {

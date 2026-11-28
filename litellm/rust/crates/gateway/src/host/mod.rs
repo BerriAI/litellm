@@ -97,6 +97,7 @@ impl Host for RustHost {
             route,
             prompt: route.prompt(),
             windows: &self.windows,
+            model_budget: self.model_budget.as_deref(),
             prompt_tokens: OnceCell::new(),
         }
     }

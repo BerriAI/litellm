@@ -197,6 +197,28 @@ impl ModelBudget {
         }
     }
 
+    pub(crate) async fn allows_fallback(
+        &self,
+        target: &str,
+        identity: &Authenticated<NativeRows>,
+    ) -> bool {
+        if member_entries(&identity.affiliation.holder).is_none() {
+            return true;
+        }
+        let registry = self.router.registry();
+        let alias = registry.alias_of(target).filter(|alias| *alias != target);
+        for model in std::iter::once(target).chain(alias) {
+            if !matches!(
+                self.exceeded(model, identity, Some(Scope::TeamMember))
+                    .await,
+                Ok(None)
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) async fn exceeded(
         &self,
         model: &str,
