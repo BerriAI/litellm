@@ -4,6 +4,7 @@ import json
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
+from datetime import date
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
 from typing import Final
@@ -20,6 +21,7 @@ from litellm.llms.azure.ptu_capacity import AZURE_PTU_CAPACITY
 from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, LitellmUserRoles, Member, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.csv_export import csv_cell
+from litellm.proxy.management_endpoints.common_daily_activity import DailyActivityJSONResponse
 from litellm.proxy.management_endpoints.daily_activity_routes import (
     get_daily_activity_llm_router,
     get_daily_activity_prisma_client,
@@ -28,7 +30,10 @@ from litellm.proxy.management_endpoints.daily_activity_routes import (
 )
 from litellm.router import Router
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
+    BreakdownMetrics,
+    DailySpendData,
     KeySpendMetrics,
+    MetricWithMetadata,
     SpendAnalyticsPaginatedResponse,
     SpendMetrics,
 )
@@ -1950,16 +1955,23 @@ def test_user_aggregate_rejects_non_canonical_dates(
     repository.aggregated.assert_not_awaited()
 
 
-def test_user_aggregate_still_accepts_ranges_wider_than_the_team_limit(
-    daily_activity_client: tuple[TestClient, _FakeRepository],
-) -> None:
-    client, repository = daily_activity_client
-    response: Final = client.get(
-        "/user/daily/activity/aggregated",
-        params={"start_date": "2020-01-01", "end_date": "2026-12-31", "user_id": "user-a"},
+def test_buffered_user_report_preserves_legacy_trace_values_for_every_day() -> None:
+    days: Final = tuple(
+        DailySpendData(
+            date=date(2025, 1, d),
+            metrics=SpendMetrics(spend=d),
+            breakdown=BreakdownMetrics(
+                models={"modèle": MetricWithMetadata(metrics=SpendMetrics(spend=d), metadata={})}
+            ),
+        )
+        for d in (2, 1)
     )
-    assert response.status_code == 200, response.text
-    repository.aggregated.assert_awaited_once()
+    report: Final = SpendAnalyticsPaginatedResponse(results=list(days))
+    body: Final = report.model_dump_json().encode()
+    response: Final = DailyActivityJSONResponse(
+        body, tuple(len(day.model_dump_json().encode()) for day in days), report.metadata
+    )
+    assert {key: str(value) for key, value in response} == {key: str(value) for key, value in report}
 
 
 @pytest.mark.parametrize(("start_date", "end_date"), _NON_CANONICAL_DATE_RANGES)

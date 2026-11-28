@@ -1,3 +1,4 @@
+import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator, Mapping
@@ -9,8 +10,10 @@ from types import MappingProxyType
 from typing import Final, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import httpx
 import psycopg
 import pytest
+from fastapi import FastAPI
 from integration.spend._daily_activity_fixtures import (
     seed_daily_activity_fixture,
     seed_daily_tag_activity_fixture,
@@ -20,13 +23,26 @@ from integration.spend._daily_activity_fixtures import (
     seed_daily_user_page_fixture,
 )
 from prisma import Prisma
+from prisma.types import HttpConfig
 from psycopg import sql
 from pydantic import TypeAdapter
 
 from litellm import constants
-from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity_aggregated
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.management_endpoints.common_daily_activity import (
+    get_daily_activity_aggregated,
+    get_user_daily_report,
+)
+from litellm.proxy.management_endpoints.daily_activity_routes import (
+    get_daily_activity_llm_router,
+    get_daily_activity_prisma_client,
+    get_daily_activity_repository,
+    router,
+)
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.daily_activity_repository import DailyActivityDatabase, DailyActivityRepository
+from litellm.types.proxy.management_endpoints.common_daily_activity import SpendAnalyticsPaginatedResponse
 from litellm.types.repositories.daily_activity import (
     DailyActivityProxyReads,
     DailyActivityScope,
@@ -90,6 +106,7 @@ def _scoped_url(url: str, schema: str) -> str:
 @asynccontextmanager
 async def _daily_activity_database(
     *,
+    http: HttpConfig | None = None,
     include_tag_activity: bool = False,
     include_tag_float_tie_activity: bool = False,
     include_team_unassigned_activity: bool = False,
@@ -119,7 +136,7 @@ async def _daily_activity_database(
                     seed_daily_team_exclusion_fixture(connection, schema=schema)
                 if include_user_page_activity:
                     seed_daily_user_page_fixture(connection, schema=schema)
-            database: Final = Prisma(datasource={"url": _scoped_url(url, schema)})
+            database: Final = Prisma(datasource={"url": _scoped_url(url, schema)}, http=http)
             await database.connect()
             try:
                 yield database
@@ -132,6 +149,10 @@ async def _daily_activity_database(
 @dataclass(frozen=True, slots=True)
 class _PrismaDatabase:
     db: Prisma
+
+    @property
+    def read_db(self) -> Prisma:
+        return self.db
 
 
 @dataclass(frozen=True, slots=True)
@@ -729,3 +750,106 @@ async def test_user_page_ranks_users_and_folds_null_ids() -> None:
         assert empty_page.total_users == 5
         assert tuple(row.user_id for row in scoped_page.rows) == ("user-alpha",)
         assert scoped_page.total_users == 1
+
+
+@pytest.mark.asyncio
+async def test_long_user_report_fits_bounded_database_responses() -> None:
+    spend_updated: Final = asyncio.Event()
+    interrupt_report: Final = asyncio.Event()
+    first_page_received: Final = asyncio.Event()
+
+    async def enforce_transfer_budget(response: httpx.Response) -> None:
+        received: Final = len(await response.aread())
+        if received > 512 * 1024:
+            raise ValueError("Database response exceeded the test transfer budget")
+        if interrupt_report.is_set() and received > 32 * 1024:
+            if first_page_received.is_set():
+                raise RuntimeError("Interrupted database read")
+            first_page_received.set()
+        if received > 32 * 1024 and not spend_updated.is_set():
+            spend_updated.set()
+            with psycopg.connect(os.environ["DATABASE_URL"]) as writer:
+                writer.execute(
+                    sql.SQL("UPDATE {} SET spend = spend + 1 WHERE user_id = %s").format(
+                        sql.Identifier(schema, "LiteLLM_DailyUserSpend")
+                    ),
+                    ("reader",),
+                )
+
+    http: Final = cast(HttpConfig, {"event_hooks": {"response": [enforce_transfer_budget]}})
+    async with _daily_activity_database(http=http) as database:
+        schema_row: Final = await database.query_first("SELECT current_schema() AS name")
+        assert schema_row is not None
+        schema: Final = TypeAdapter(str).validate_python(schema_row["name"])
+        await database.execute_raw(
+            """INSERT INTO "LiteLLM_DailyUserSpend" (id, date, user_id, api_key, model, spend, updated_at)
+            SELECT concat_ws('-', d, k, m), to_char(DATE '2025-01-01' + d, 'YYYY-MM-DD'), 'reader',
+                'key-' || k, 'model-' || m, k + d + CASE WHEN k = 1 AND d = 0 THEN 300 ELSE 0 END, now()
+            FROM generate_series(0, 60, 5) d, generate_series(1, 20) k, generate_series(1, 5) m"""
+        )
+        repository: Final = _repository(database)
+        app: Final = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[get_daily_activity_repository] = lambda: repository
+        app.dependency_overrides[get_daily_activity_prisma_client] = lambda: _PrismaDatabase(database)
+        app.dependency_overrides[get_daily_activity_llm_router] = lambda: None
+        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+            user_role=LitellmUserRoles.INTERNAL_USER, user_id="reader"
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            path: Final = "/user/daily/activity/aggregated"
+            params: Final = {"start_date": "2025-01-01", "end_date": "2026-12-31", "api_key_limit": 15}
+            response: Final = await client.get(path, params=params)
+            interrupt_report.set()
+            interrupted: Final = await client.get(path, params=params)
+            assert interrupted.status_code == 500
+            assert interrupted.json()["detail"] == {"error": "Failed to fetch analytics: Interrupted database read"}
+        assert response.status_code == 200, response.text
+        report: Final = SpendAnalyticsPaginatedResponse.model_validate_json(response.content)
+        assert report.metadata.total_spend == 1500 + sum(sum(k + d for k in range(1, 21)) * 5 for d in range(0, 61, 5))
+        assert spend_updated.is_set()
+        assert (
+            sum(day.breakdown.entities["reader"].metrics.spend for day in report.results) == report.metadata.total_spend
+        )
+        assert report.metadata.total_api_keys == 20
+        assert report.metadata.entity_total_api_keys == {"reader": 20}
+        assert len(report.results) == 13
+        assert all(
+            set(day.breakdown.api_keys) == {"key-1", *(f"key-{k}" for k in range(7, 21))} for day in report.results
+        )
+
+
+@pytest.mark.asyncio
+async def test_buffered_user_report_matches_the_full_aggregate() -> None:
+    async with _daily_activity_database() as database:
+        await database.execute_raw(
+            'CREATE TABLE "LiteLLM_DailyGuardrailUsageUnits" '
+            '(LIKE public."LiteLLM_DailyGuardrailUsageUnits" INCLUDING DEFAULTS)'
+        )
+        await database.execute_raw(
+            'CREATE TABLE "LiteLLM_GuardrailsTable" (LIKE public."LiteLLM_GuardrailsTable" INCLUDING DEFAULTS)'
+        )
+        await database.execute_raw(
+            """INSERT INTO "LiteLLM_DailyGuardrailUsageUnits"
+            (guardrail_id, date, team_id, api_key, usage_unit, cost, updated_at)
+            VALUES ('demo', '2026-06-01', '', 'key-a', 'unit', 0.75, now())"""
+        )
+        repository: Final = _repository(database)
+        scope: Final = replace(_scope(DailyActivityTable.USER, "user_id", "user-1"), end_date="2026-12-31")
+        for user_scope, entities in ((scope, True), (replace(scope, entity_ids=()), False)):
+            reference = await get_daily_activity_aggregated(
+                repository,
+                user_scope,
+                api_key_limit=2,
+                include_entity_breakdown=entities,
+                include_guardrail_breakdown=True,
+            )
+            buffered = await get_user_daily_report(
+                repository,
+                user_scope,
+                api_key_limit=2,
+                include_entity_breakdown=entities,
+                include_guardrail_breakdown=True,
+                entity_metadata_field=None,
+            )
+            assert SpendAnalyticsPaginatedResponse.model_validate_json(bytes(buffered.body)) == reference
