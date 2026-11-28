@@ -2547,7 +2547,7 @@ class TestNomaRawFramesInAStream:
 
         parsed = [self._streamed_text("Hello"), self._streamed_text(" world")]
 
-        delivered = await self._scan([*parsed[:position], b"data: [DONE]\n\n", *parsed[position:]], verdict_for_text)
+        delivered = await self._scan([*parsed[:position], b": keepalive\n\n", *parsed[position:]], verdict_for_text)
 
         assert scanned == ["Hello world"]
         assert "".join(chunk.choices[0].delta.content or "" for chunk in delivered) == "Hello world"
@@ -2558,6 +2558,6 @@ class TestNomaRawFramesInAStream:
 
         with pytest.raises(NomaBlockedMessage):
             await self._scan(
-                [parsed[0], b"data: [DONE]\n\n", parsed[1]],
+                [parsed[0], b": keepalive\n\n", parsed[1]],
                 lambda text: {"aggregatedScanResult": "launch code" in text, "scanResult": []},
             )

@@ -3115,8 +3115,6 @@ def _streamed_text(content: str) -> ModelResponseStream:
 
 
 _RAW_FRAMES_CARRYING_NO_CHUNK: Final = (
-    pytest.param(b"data: [DONE]\n\n", id="done_bytes"),
-    pytest.param("data: [DONE]\n\n", id="done_str"),
     pytest.param(b": keepalive\n\n", id="comment"),
     pytest.param(b"event: ping\n\n", id="event_only"),
 )
@@ -3133,9 +3131,30 @@ def test_stream_chunk_builder_assembles_the_parsed_chunks_beside_a_raw_frame(fra
     assert built.choices[0].message.content == "Hello world"
 
 
+@pytest.mark.parametrize("frames", [[b"data: [DONE]\n\n"], ["data: [DONE]\n\n"], [b"data: [DONE]\n\n", "data: [DONE]\n\n"]])
+def test_stream_chunk_builder_assembles_the_parsed_chunks_before_the_end_marker(frames: list[str | bytes]) -> None:
+    built: Final = stream_chunk_builder(chunks=[_streamed_text("Hello"), _streamed_text(" world"), *frames])
+
+    assert built is not None
+    assert built.choices[0].message.content == "Hello world"
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param([b"data: [DONE]\n\n", _streamed_text("0")], id="parsed_chunk"),
+        pytest.param([b"data: [DONE]\n\n", b'data: {"choices":[{"index":0,"delta":{"content":"0"}}]}\n\n'], id="frame"),
+        pytest.param([b'data: [DONE]\n\ndata: {"choices":[{"index":0,"delta":{"content":"0"}}]}\n\n'], id="same_frame"),
+    ],
+)
+def test_stream_chunk_builder_fails_on_output_after_the_end_marker(tail: list[object]) -> None:
+    with pytest.raises(litellm.APIError):
+        stream_chunk_builder(chunks=[_streamed_text("SSN: 123-45-6789"), *tail])
+
+
 def test_stream_chunk_builder_reads_the_chunk_a_raw_frame_carries() -> None:
-    carried: Final = _openai_sse(
-        {"model": "gpt-5.4-mini", "choices": [{"index": 0, "delta": {"content": " there"}, "finish_reason": None}]}
+    carried: Final = _data_line(
+        {**_SECRET_CHUNK, "choices": [{"index": 0, "delta": {"content": " there"}, "finish_reason": None}]}
     )
 
     built: Final = stream_chunk_builder(chunks=[_streamed_text("Hello"), carried.encode(), _streamed_text(" world")])
@@ -3325,7 +3344,7 @@ def test_stream_chunk_builder_still_fails_on_a_stream_of_raw_frames_only(frames:
 def test_stream_chunk_builder_warns_with_the_number_of_raw_frames_it_unpacks(
     frames: int, caplog: pytest.LogCaptureFixture
 ) -> None:
-    stream: Final = [_streamed_text("Hello"), *[b"data: [DONE]\n\n"] * frames, _streamed_text(" world")]
+    stream: Final = [_streamed_text("Hello"), *[b": keepalive\n\n"] * frames, _streamed_text(" world")]
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
         built: Final = stream_chunk_builder(chunks=stream)

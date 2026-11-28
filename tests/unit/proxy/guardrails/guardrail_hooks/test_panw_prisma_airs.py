@@ -6697,18 +6697,18 @@ class TestRawFramesInAStreamedResponse:
         parsed = [self._streamed_text("Hello"), self._streamed_text(" world")]
 
         delivered, scan = await self._scan(
-            [*parsed[:position], b"data: [DONE]\n\n", *parsed[position:]], {"action": "allow", "category": "safe"}
+            [*parsed[:position], b": keepalive\n\n", *parsed[position:]], {"action": "allow", "category": "safe"}
         )
 
         assert [call.kwargs["content"] for call in scan.call_args_list] == ["Hello world"]
-        assert delivered == [*parsed[:position], b"data: [DONE]\n\n", *parsed[position:]]
+        assert delivered == [*parsed[:position], b": keepalive\n\n", *parsed[position:]]
 
     @pytest.mark.asyncio
     async def test_a_blocked_response_is_not_delivered_when_a_raw_frame_sits_beside_it(self):
         parsed = [self._streamed_text("Hello"), self._streamed_text(" world")]
 
         delivered, scan = await self._scan(
-            [parsed[0], b"data: [DONE]\n\n", parsed[1]], {"action": "block", "category": "malicious"}
+            [parsed[0], b": keepalive\n\n", parsed[1]], {"action": "block", "category": "malicious"}
         )
 
         assert scan.call_count == 1

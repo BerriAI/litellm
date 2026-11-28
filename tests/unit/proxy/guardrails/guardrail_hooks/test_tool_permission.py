@@ -5464,13 +5464,13 @@ class TestToolPermissionGuardrailRawFramesInAChatStream:
         parsed: Final = self._tool_call_stream("Read")
 
         with pytest.raises(GuardrailRaisedException, match="denied by rule 'deny_read'"):
-            await self._drain([*parsed[:position], b"data: [DONE]\n\n", *parsed[position:]])
+            await self._drain([*parsed[:position], b": keepalive\n\n", *parsed[position:]])
 
     @pytest.mark.asyncio
     async def test_allowed_tool_call_is_delivered_when_a_raw_frame_sits_in_the_stream(self):
         parsed: Final = self._tool_call_stream("Bash")
 
-        delivered: Final = await self._drain([parsed[0], b"data: [DONE]\n\n", parsed[1]])
+        delivered: Final = await self._drain([parsed[0], b": keepalive\n\n", parsed[1]])
 
         names: Final = [
             call.function.name

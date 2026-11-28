@@ -6792,7 +6792,7 @@ async def test_streaming_hook_scans_the_parsed_chunks_beside_a_raw_frame(positio
     guardrail.make_model_armor_request = AsyncMock(return_value=_clean_scan_response())
     guardrail.should_run_guardrail = Mock(return_value=True)
     parsed = [_streamed_text("Hello"), _streamed_text(" world")]
-    stream = [*parsed[:position], b"data: [DONE]\n\n", *parsed[position:]]
+    stream = [*parsed[:position], b": keepalive\n\n", *parsed[position:]]
 
     delivered = await _drain_surface_hook(guardrail, stream)
 
@@ -6829,7 +6829,7 @@ async def test_streaming_hook_blocks_a_flagged_response_that_carries_a_raw_frame
     guardrail.should_run_guardrail = Mock(return_value=True)
     parsed = [_streamed_text("My password is "), _streamed_text("hunter2")]
 
-    delivered = await _drain_surface_hook(guardrail, [parsed[0], b"data: [DONE]\n\n", parsed[1]])
+    delivered = await _drain_surface_hook(guardrail, [parsed[0], b": keepalive\n\n", parsed[1]])
 
     assert guardrail.make_model_armor_request.call_count == 1
     assert len(delivered) == 1

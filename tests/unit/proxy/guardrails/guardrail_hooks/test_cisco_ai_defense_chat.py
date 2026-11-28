@@ -3150,7 +3150,7 @@ class TestCiscoAIDefenseRawFramesInAStream:
     async def test_the_parsed_chunks_are_inspected_and_delivered_beside_a_raw_frame(self, position):
         g = _make_guardrail(event_hook=["pre_call", "post_call"])
         parsed = _make_streaming_chunks(["Hello", " world"])
-        stream = [*parsed[:position], b"data: [DONE]\n\n", *parsed[position:]]
+        stream = [*parsed[:position], b": keepalive\n\n", *parsed[position:]]
 
         received, post_mock = await _streaming_setup(g, stream, cisco_response=_safe_response())
 
@@ -3164,12 +3164,30 @@ class TestCiscoAIDefenseRawFramesInAStream:
         parsed = _make_streaming_chunks(["Here is your SSN: ", "123-45-6789."])
 
         received, post_mock = await _streaming_setup(
-            g, [parsed[0], b"data: [DONE]\n\n", parsed[1]], cisco_response=_violation_response()
+            g, [parsed[0], b": keepalive\n\n", parsed[1]], cisco_response=_violation_response()
         )
 
         assert post_mock.called
         assert all(isinstance(chunk, str) and chunk.startswith("data: ") for chunk in received)
         assert any('"error"' in chunk and "Cisco AI Defense" in chunk for chunk in received)
+
+    @pytest.mark.asyncio
+    async def test_output_after_the_end_marker_is_not_inspected_or_delivered(self):
+        g = _make_guardrail(event_hook=["pre_call", "post_call"])
+        parsed = _make_streaming_chunks(["SSN: 123-45-6789", "0"])
+        post_mock = AsyncMock(return_value=_safe_response())
+        delivered: list = []
+
+        with _patch_inspection_post(g, post_mock), pytest.raises(litellm.APIError):
+            async for chunk in g.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=_aiter([parsed[0], b"data: [DONE]\n\n", parsed[1]]),
+                request_data={"messages": [{"role": "user", "content": "hi"}]},
+            ):
+                delivered.append(chunk)
+
+        assert delivered == []
+        post_mock.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_a_data_line_after_a_carriage_return_is_inspected_and_delivered(self):

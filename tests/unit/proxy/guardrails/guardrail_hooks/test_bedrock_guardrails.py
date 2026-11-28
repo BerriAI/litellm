@@ -8950,7 +8950,7 @@ async def _streamed(items: list[object]):
 async def test_streaming_post_call_scans_the_parsed_chunks_beside_a_raw_frame(position: int):
     guardrail: Final = _post_call_guardrail()
     parsed: Final = [_streamed_text("Hello"), _streamed_text(" world")]
-    stream: Final = [*parsed[:position], b"data: [DONE]\n\n", *parsed[position:]]
+    stream: Final = [*parsed[:position], b": keepalive\n\n", *parsed[position:]]
 
     clean_scan: Final = {"action": "NONE", "assessments": [], "outputs": []}
 
@@ -8975,7 +8975,7 @@ async def test_streaming_post_call_scans_the_parsed_chunks_beside_a_raw_frame(po
 async def test_streaming_post_call_still_blocks_a_violating_response_that_carries_a_raw_frame():
     guardrail: Final = _post_call_guardrail()
     violation: Final = HTTPException(status_code=400, detail={"error": "Violated guardrail policy"})
-    stream: Final = [_streamed_text("Hello"), b"data: [DONE]\n\n", _streamed_text(" world")]
+    stream: Final = [_streamed_text("Hello"), b": keepalive\n\n", _streamed_text(" world")]
 
     with patch.object(guardrail, "make_bedrock_api_request", AsyncMock(side_effect=violation)):
         with pytest.raises(HTTPException) as blocked:

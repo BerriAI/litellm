@@ -2982,7 +2982,7 @@ class TestRawFramesInAStreamedResponse:
         parsed: Final = [self._streamed_text("Hello"), self._streamed_text(" world")]
         check: Final = AsyncMock(return_value={"policyActions": []})
 
-        delivered: Final = await self._scan([*parsed[:position], b"data: [DONE]\n\n", *parsed[position:]], check)
+        delivered: Final = await self._scan([*parsed[:position], b": keepalive\n\n", *parsed[position:]], check)
 
         assert [call.kwargs["text"] for call in check.call_args_list] == ["Hello world"]
         assert "".join(chunk.choices[0].delta.content or "" for chunk in delivered) == "Hello world"
@@ -2993,6 +2993,6 @@ class TestRawFramesInAStreamedResponse:
         blocked: Final = HTTPException(status_code=400, detail={"error": "Content blocked by policy"})
 
         with pytest.raises(HTTPException) as raised:
-            await self._scan([parsed[0], b"data: [DONE]\n\n", parsed[1]], AsyncMock(side_effect=blocked))
+            await self._scan([parsed[0], b": keepalive\n\n", parsed[1]], AsyncMock(side_effect=blocked))
 
         assert raised.value is blocked

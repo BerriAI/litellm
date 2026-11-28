@@ -3,7 +3,7 @@ import builtins
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from itertools import chain, groupby, takewhile
+from itertools import chain, dropwhile, groupby, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, TypedDict, TypeVar, Union, cast
 
@@ -1873,6 +1873,7 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
 
 
 _RAW_FRAME_TYPES: Final = (str, bytes)
+_STREAM_END: Final = "[DONE]"
 _FRAME_LINE_STARTS: Final = (":", "data:", "event:", "id:", "retry:")
 # SSE ends a line at CR or LF only, but str.splitlines() readers also break at these.
 _FRAME_READER_DEPENDENT_BREAKS: Final = frozenset("\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
@@ -1896,7 +1897,7 @@ def _is_chat_chunk(payload: Mapping[str, object]) -> bool:
     )
 
 
-def _frame_chunks(frame: str | bytes) -> tuple[Mapping[str, object], ...]:
+def _frame_items(frame: str | bytes) -> tuple[Mapping[str, object] | str, ...]:
     text: Final = frame if isinstance(frame, str) else frame.decode("utf-8")
     if not _FRAME_READER_DEPENDENT_BREAKS.isdisjoint(text):
         raise ValueError("a raw frame beside parsed chunks carries a line break that SSE readers do not agree on")
@@ -1904,14 +1905,14 @@ def _frame_chunks(frame: str | bytes) -> tuple[Mapping[str, object], ...]:
     if not all(line.startswith(_FRAME_LINE_STARTS) for line in lines):
         raise ValueError("a raw frame beside parsed chunks carries a line that is not an SSE comment or field")
     payloads: Final = (
-        payload
-        for line in lines
-        if line.startswith("data:") and (payload := line.removeprefix("data:").strip(" ")) not in ("", "[DONE]")
+        payload for line in lines if line.startswith("data:") and (payload := line.removeprefix("data:").strip(" "))
     )
-    chunks: Final = tuple(map(_FRAME_PAYLOAD.validate_json, payloads))
-    if not all(map(_is_chat_chunk, chunks)):
+    items: Final = tuple(
+        payload if payload == _STREAM_END else _FRAME_PAYLOAD.validate_json(payload) for payload in payloads
+    )
+    if not all(isinstance(item, str) or _is_chat_chunk(item) for item in items):
         raise ValueError("a raw frame beside parsed chunks carries data that is not a chat completion chunk")
-    return chunks
+    return items
 
 
 def _with_raw_frames_unpacked(chunks: Sequence[object]) -> Sequence[object]:
@@ -1919,11 +1920,16 @@ def _with_raw_frames_unpacked(chunks: Sequence[object]) -> Sequence[object]:
     if frames in (0, len(chunks)):
         return chunks
     verbose_logger.warning("stream_chunk_builder: unpacking %d raw SSE frame(s) found among parsed chunks", frames)
-    return tuple(
+    items: Final = tuple(
         chain.from_iterable(
-            _frame_chunks(chunk) if isinstance(chunk, _RAW_FRAME_TYPES) else (chunk,) for chunk in chunks
+            _frame_items(chunk) if isinstance(chunk, _RAW_FRAME_TYPES) else (chunk,) for chunk in chunks
         )
     )
+    # A client stops reading at [DONE], so output after it would change the scanned text but not the delivered one.
+    after_end: Final = tuple(dropwhile(lambda item: item != _STREAM_END, items))
+    if any(item != _STREAM_END for item in after_end):
+        raise ValueError("a raw frame beside parsed chunks ends the stream before further chunks")
+    return items[: len(items) - len(after_end)]
 
 
 def stream_chunk_builder(

@@ -1127,7 +1127,7 @@ class TestRepelloAIStreaming:
 
         monkeypatch.setattr(guardrail.async_handler, "post", capture)
         stream = list(self._stream_items("unsafe ", "answer"))
-        items = [*stream[:position], b"data: [DONE]\n\n", *stream[position:]]
+        items = [*stream[:position], b": keepalive\n\n", *stream[position:]]
 
         async def upstream():
             for item in items:
@@ -1156,7 +1156,7 @@ class TestRepelloAIStreaming:
         stream = list(self._stream_items("unsafe ", "answer"))
 
         async def upstream():
-            for item in (stream[0], b"data: [DONE]\n\n", stream[1]):
+            for item in (stream[0], b": keepalive\n\n", stream[1]):
                 yield item
 
         with pytest.raises(StreamingCallbackError):
