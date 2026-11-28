@@ -16,7 +16,7 @@ use litellm_domain::usage::UsageSource;
 use litellm_infra_http::{HttpClients, HttpConfig};
 use litellm_infra_providers_native::rest::{PromptAdapter, RestDeps};
 use litellm_infra_providers_native::{
-    nlp_cloud, oci, petals, predibase, replicate, sagemaker, sap, triton,
+    nlp_cloud, oci, petals, predibase, replicate, sagemaker, sap, triton, watsonx,
 };
 use litellm_ports::provider::{
     ChatProvider, CompletionProvider, CostBoundProvider, FrozenBody, Outcome, Provider,
@@ -2309,4 +2309,489 @@ async fn an_organizations_oci_endpoint_must_be_an_official_inference_host_in_its
         );
         assert!(signer.0.lock().unwrap().is_empty(), "{base}");
     }
+}
+
+async fn watsonx_chat(
+    adapter: &PromptAdapter,
+    server: &RecordingServer,
+    model: &str,
+    deployment: DeploymentParams,
+    request: chat::Request,
+) -> Result<(chat::Response, litellm_domain::usage::Usage), UpstreamError> {
+    let row = deployment_row("watsonx", &server.base_url(), model, deployment);
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let creds = credentials(adapter);
+    let span = tracing::Span::none();
+    match adapter.chat(call(request, &view, &creds, &span)).await? {
+        Outcome::Complete(response, usage) => Ok((response, usage)),
+        Outcome::Stream(_) => panic!("a complete answer was expected"),
+    }
+}
+
+fn watsonx_reply(content: Value, finish: Value, usage: Value) -> Reply {
+    Reply::json(
+        200,
+        &json!({"id": "x", "model_id": "m", "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": finish}
+        ], "usage": usage}),
+    )
+}
+
+fn generation_reply(text: &str, reason: &str) -> Reply {
+    Reply::json(
+        200,
+        &json!({"model_id": "m", "results": [{
+            "generated_text": text, "generated_token_count": 3, "input_token_count": 6,
+            "stop_reason": reason
+        }]}),
+    )
+}
+
+#[tokio::test]
+async fn watsonx_posts_the_messages_under_the_project_and_settles_on_its_counts() {
+    let adapter = watsonx::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(watsonx_reply(
+        json!("fine"),
+        json!("length"),
+        json!({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}),
+    ));
+    let (response, usage) = watsonx_chat(
+        &adapter,
+        &server,
+        "ibm/granite",
+        params(None, &[("project_id", "p1"), ("space_id", "s1")]),
+        chat_request(json!({
+            "max_tokens": 20, "temperature": 0.5, "top_p": 0.9, "stop": ["x"], "seed": 7,
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": [{"type": "text", "text": "h"}, {"type": "text", "text": "i"}]},
+                {"role": "assistant", "content": "ok"}
+            ]
+        })),
+    )
+    .await
+    .unwrap();
+    let choice = &response.choices[0];
+    assert_eq!(
+        choice.message.content.value().map(String::as_str),
+        Some("fine")
+    );
+    assert_eq!(
+        choice.finish_reason.value().map(String::as_str),
+        Some("length")
+    );
+    assert_eq!(
+        (usage.input_uncached, usage.output_text, usage.usage_source),
+        (7, 3, UsageSource::Upstream)
+    );
+    let sent = &server.requests()[0];
+    assert_eq!(
+        (
+            sent.method.as_str(),
+            sent.path.as_str(),
+            sent.query.as_deref()
+        ),
+        ("POST", "/ml/v1/text/chat", Some("version=2024-03-13"))
+    );
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model_id": "ibm/granite", "project_id": "p1",
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"}
+            ],
+            "max_tokens": 20, "temperature": 0.5, "top_p": 0.9, "stop": ["x"], "seed": 7
+        })
+    );
+}
+
+#[tokio::test]
+async fn watsonx_falls_back_to_the_space_and_honours_the_api_version() {
+    let adapter = watsonx::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(watsonx_reply(
+        json!("x"),
+        Value::Null,
+        json!({"prompt_tokens": 7}),
+    ));
+    let (response, usage) = watsonx_chat(
+        &adapter,
+        &server,
+        "m",
+        params(None, &[("space_id", "s1"), ("api_version", "2025-01-01")]),
+        chat_request(json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response.choices[0]
+            .finish_reason
+            .value()
+            .map(String::as_str),
+        Some("stop")
+    );
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    let sent = &server.requests()[0];
+    assert_eq!(sent.query.as_deref(), Some("version=2025-01-01"));
+    let body = sent.json();
+    assert_eq!(
+        (&body["space_id"], body.get("project_id"), &body["model_id"]),
+        (&json!("s1"), None, &json!("m"))
+    );
+}
+
+#[tokio::test]
+async fn watsonx_sends_a_deployment_model_to_its_own_endpoint_without_scope_fields() {
+    let adapter = watsonx::adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(watsonx_reply(json!("x"), json!("stop"), Value::Null));
+    watsonx_chat(
+        &adapter,
+        &server,
+        "deployment/dep-1",
+        params(None, &[]),
+        chat_request(json!({})),
+    )
+    .await
+    .unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/ml/v1/deployments/dep-1/text/chat");
+    let body = sent.json();
+    assert_eq!(
+        (
+            body.get("model_id"),
+            body.get("project_id"),
+            body.get("space_id")
+        ),
+        (None, None, None)
+    );
+
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(watsonx_reply(json!("x"), json!("stop"), Value::Null));
+    watsonx_chat(
+        &adapter,
+        &server,
+        "deployment/a/b",
+        params(None, &[]),
+        chat_request(json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        server.requests()[0].path,
+        "/ml/v1/deployments/a%2Fb/text/chat"
+    );
+
+    let server = RecordingServer::start().await.unwrap();
+    for model in ["deployment/", "deployment/.."] {
+        refused(
+            &watsonx_chat(
+                &adapter,
+                &server,
+                model,
+                params(None, &[]),
+                chat_request(json!({})),
+            )
+            .await
+            .unwrap_err(),
+        );
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn watsonx_refuses_before_sending_what_it_cannot_express_or_is_not_configured_for() {
+    let adapter = watsonx::adapter(deps());
+    for (case, request) in [
+        chat_request(json!({"tools": [{"type": "function", "function": {"name": "f"}}]})),
+        chat_request(json!({"response_format": {"type": "json_object"}})),
+        chat_request(json!({"n": 2})),
+        chat_request(json!({"frequency_penalty": 0.5})),
+        chat_request(json!({"stream": true})),
+        chat_request(json!({"messages": [{"role": "developer", "content": "d"}]})),
+        chat_request(json!({"messages": [{"role": "tool", "tool_call_id": "c", "content": "t"}]})),
+        chat_request(json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+        ]}]})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let server = RecordingServer::start().await.unwrap();
+        refused(
+            &watsonx_chat(
+                &adapter,
+                &server,
+                "m",
+                params(None, &[("project_id", "p")]),
+                request,
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert!(server.requests().is_empty(), "case {case}");
+    }
+    for pairs in [
+        vec![],
+        vec![("project_id", "")],
+        vec![("space_id", "")],
+        vec![("project_id", "p"), ("api_version", "")],
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        let error = watsonx_chat(
+            &adapter,
+            &server,
+            "m",
+            params(None, &pairs),
+            chat_request(json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, false),
+            "{pairs:?}"
+        );
+        assert!(server.requests().is_empty());
+    }
+    assert!(adapter.ports().completions.is_none());
+}
+
+#[tokio::test]
+async fn watsonx_reads_an_answer_it_cannot_express_as_a_failure() {
+    let adapter = watsonx::adapter(deps());
+    let call_one =
+        json!([{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]);
+    for (reply, class) in [
+        (
+            Reply::json(
+                200,
+                &json!({"choices": [
+                    {"message": {"content": "text", "tool_calls": call_one}, "finish_reason": "stop"}
+                ]}),
+            ),
+            UpstreamErrorClass::Server,
+        ),
+        (
+            Reply::json(
+                200,
+                &json!({"choices": [{"message": {"content": "a"}}, {"message": {"content": "b"}}]}),
+            ),
+            UpstreamErrorClass::Server,
+        ),
+        (
+            watsonx_reply(Value::Null, json!("stop"), Value::Null),
+            UpstreamErrorClass::Server,
+        ),
+        (
+            watsonx_reply(json!("x"), json!("tool_calls"), Value::Null),
+            UpstreamErrorClass::Server,
+        ),
+        (
+            Reply::json(200, &json!({"model_id": "m"})),
+            UpstreamErrorClass::Server,
+        ),
+        (
+            Reply::json(401, &json!({"errors": [{"message": "bad token"}]})),
+            UpstreamErrorClass::Auth,
+        ),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(reply);
+        let error = watsonx_chat(
+            &adapter,
+            &server,
+            "m",
+            params(None, &[("project_id", "p")]),
+            chat_request(json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((error.class, error.sent), (class, true));
+        assert!(!format!("{error:?}").contains("bad token"));
+    }
+}
+
+#[tokio::test]
+async fn watsonx_text_posts_the_rendered_prompt_with_its_parameter_names() {
+    let adapter = watsonx::text_adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(generation_reply("hello", "max_tokens"));
+    let (response, usage) = watsonx_chat(
+        &adapter,
+        &server,
+        "ibm/granite",
+        params(Some(template()), &[("project_id", "p1")]),
+        chat_request(
+            json!({"max_tokens": 12, "temperature": 0.3, "top_p": 0.8, "stop": ["x"], "seed": 5}),
+        ),
+    )
+    .await
+    .unwrap();
+    let choice = &response.choices[0];
+    assert_eq!(
+        choice.message.content.value().map(String::as_str),
+        Some("hello")
+    );
+    assert_eq!(
+        choice.finish_reason.value().map(String::as_str),
+        Some("length")
+    );
+    assert_eq!(
+        (usage.input_uncached, usage.output_text, usage.usage_source),
+        (6, 3, UsageSource::Upstream)
+    );
+    let sent = &server.requests()[0];
+    assert_eq!(
+        (
+            sent.method.as_str(),
+            sent.path.as_str(),
+            sent.query.as_deref()
+        ),
+        ("POST", "/ml/v1/text/generation", Some("version=2024-03-13"))
+    );
+    assert_eq!(
+        sent.header("authorization"),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model_id": "ibm/granite", "project_id": "p1", "input": "<b>I:[U]hi[/U]F:",
+            "parameters": {
+                "max_new_tokens": 12, "temperature": 0.3, "top_p": 0.8,
+                "stop_sequences": ["x"], "random_seed": 5
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn watsonx_text_serves_text_completion_and_a_deployment_model() {
+    let adapter = watsonx::text_adapter(deps());
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(generation_reply("done", "eos_token"));
+    let row = deployment_row(
+        "watsonx_text",
+        &server.base_url(),
+        "deployment/dep-2",
+        params(None, &[]),
+    );
+    let base = base_of(&row);
+    let view = deployment_view(&row, &base);
+    let creds = credentials(&adapter);
+    let span = tracing::Span::none();
+    let request: completions::Request =
+        serde_json::from_value(json!({"model": "client", "prompt": "raw prompt"})).unwrap();
+    let Outcome::Complete(response, usage) = adapter
+        .complete(call(request, &view, &creds, &span))
+        .await
+        .unwrap()
+    else {
+        panic!("a complete answer was expected");
+    };
+    assert_eq!(response.choices[0].text, "done");
+    assert_eq!(usage.usage_source, UsageSource::Upstream);
+    let sent = &server.requests()[0];
+    assert_eq!(sent.path, "/ml/v1/deployments/dep-2/text/generation");
+    assert_eq!(
+        sent.json(),
+        json!({"input": "raw prompt", "parameters": {}})
+    );
+}
+
+#[tokio::test]
+async fn watsonx_text_maps_stop_reasons_and_fails_closed_on_the_rest() {
+    let adapter = watsonx::text_adapter(deps());
+    for (reason, expected) in [
+        ("eos_token", "stop"),
+        ("stop_sequence", "stop"),
+        ("max_tokens", "length"),
+        ("token_limit", "length"),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(generation_reply("t", reason));
+        let (response, _) = watsonx_chat(
+            &adapter,
+            &server,
+            "m",
+            params(Some(template()), &[("project_id", "p")]),
+            chat_request(json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.choices[0]
+                .finish_reason
+                .value()
+                .map(String::as_str),
+            Some(expected),
+            "{reason}"
+        );
+    }
+    for reply in [
+        generation_reply("t", "not_finished"),
+        generation_reply("t", "error"),
+        Reply::json(200, &json!({"results": []})),
+        Reply::json(
+            200,
+            &json!({"results": [
+                {"generated_text": "a", "stop_reason": "eos_token"},
+                {"generated_text": "b", "stop_reason": "eos_token"}
+            ]}),
+        ),
+        Reply::json(200, &json!({"model_id": "m"})),
+    ] {
+        let server = RecordingServer::start().await.unwrap();
+        server.queue(reply);
+        let error = watsonx_chat(
+            &adapter,
+            &server,
+            "m",
+            params(Some(template()), &[("project_id", "p")]),
+            chat_request(json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true)
+        );
+    }
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({"results": [{"generated_text": "a", "stop_reason": "eos_token"}]}),
+    ));
+    let (_, usage) = watsonx_chat(
+        &adapter,
+        &server,
+        "m",
+        params(Some(template()), &[("project_id", "p")]),
+        chat_request(json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    let server = RecordingServer::start().await.unwrap();
+    refused(
+        &watsonx_chat(
+            &adapter,
+            &server,
+            "m",
+            params(Some(template()), &[("project_id", "p")]),
+            chat_request(json!({"n": 2})),
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert!(server.requests().is_empty());
 }
