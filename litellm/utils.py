@@ -10334,9 +10334,8 @@ def validate_chat_completion_user_messages(
 
     Args:
         messages: List of message dictionaries
-        model: Model named on the error raised for a message without a role
+        model: Model named on the error raised for a malformed message
         request_kwargs: The request's provider settings, read to name the provider on that error
-        message_content_type: Type to validate content against
 
     Returns:
         List[dict]: The validated messages
