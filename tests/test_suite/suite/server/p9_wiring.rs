@@ -4,6 +4,7 @@
 use serial_test::serial;
 
 use super::config::check_config;
+use super::p3_wiring::{Live, Setup, post_request, send};
 use super::p6_wiring::{ADMIN_EMAIL, MASTER, http, with_master_key};
 use super::{Fixture, STARTUP, set};
 
@@ -183,7 +184,6 @@ async fn p9_admin_routes_answer_the_platform_admin_and_refuse_everyone_else() {
 
     let paths = [
         "/admin/v1/search-tools",
-        "/admin/v1/search-tools/providers",
         "/admin/v1/prompts",
         "/admin/v1/sandbox-profiles",
         "/admin/v1/policies",
@@ -194,6 +194,22 @@ async fn p9_admin_routes_answer_the_platform_admin_and_refuse_everyone_else() {
         let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(listed["items"], serde_json::json!([]), "{path}: {body}");
     }
+
+    let (status, body) = http(
+        &server,
+        "GET",
+        "/admin/v1/search-tools/providers",
+        &auth,
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let providers: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        providers["items"],
+        serde_json::json!(["deepseek"]),
+        "{body}"
+    );
 
     let wrong = [(
         "Authorization",
@@ -206,4 +222,46 @@ async fn p9_admin_routes_answer_the_platform_admin_and_refuse_everyone_else() {
         assert_eq!(status, 401, "{path}: {body}");
     }
     assert!(!server.output_text().contains(MASTER));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn search_routes_refuse_a_caller_without_a_valid_key() {
+    let live = Live::open("server_p9_search_auth", Setup::default()).await;
+    let port = live.server().port();
+    let body = r#"{"query":"a"}"#;
+    for path in ["/v1/search", "/search", "/v1/search/web", "/search/web"] {
+        let reply = send(port, &post_request(path, None, &[], body)).await;
+        assert_eq!(reply.status, 401, "{path}: {}", reply.body);
+        let reply = send(
+            port,
+            &post_request(path, Some("sk-not-a-gateway-key"), &[], body),
+        )
+        .await;
+        assert_eq!(reply.status, 401, "{path}: {}", reply.body);
+    }
+    let listing = "GET /v1/search/tools HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    let reply = send(port, listing).await;
+    assert_eq!(reply.status, 401, "{}", reply.body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_virtual_key_reaches_the_search_routes_and_sees_only_registered_tools() {
+    let live = Live::open("server_p9_search_key", Setup::default()).await;
+    let port = live.server().port();
+    let key = live.key().to_owned();
+    let listing = format!(
+        "GET /v1/search/tools HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer {key}\r\n\r\n"
+    );
+    let reply = send(port, &listing).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let listed: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(listed["data"], serde_json::json!([]), "{}", reply.body);
+
+    let body = r#"{"query":"a"}"#;
+    let reply = send(port, &post_request("/v1/search/web", Some(&key), &[], body)).await;
+    assert_eq!(reply.status, 404, "{}", reply.body);
+    let reply = send(port, &post_request("/v1/search", Some(&key), &[], body)).await;
+    assert_eq!(reply.status, 400, "{}", reply.body);
 }

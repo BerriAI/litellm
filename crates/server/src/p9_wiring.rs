@@ -6,10 +6,17 @@ use std::sync::Arc;
 
 use axum::Router;
 use litellm_api_http::admin::{policies, prompts, sandbox, search_tools};
+use litellm_api_http::inference::Edge;
+use litellm_api_http::search::{self, SearchApi};
 use litellm_app::UlidGen;
 use litellm_app::agents::SnapshotAgentCredentials;
+use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::SnapshotHandle;
-use litellm_app::inference::search::SearchToolService;
+use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::inference::PipelineServices;
+use litellm_app::inference::search::{
+    SearchCallConfig, SearchCallParts, SearchCaller, SearchToolService,
+};
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 
 use futures_util::future::BoxFuture;
@@ -29,6 +36,7 @@ use litellm_infra_postgres::sandbox_profiles::PgSandboxProfileRepo;
 use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::platform::PromptVersion;
+use litellm_ports::provider::ProviderRegistry;
 
 use crate::identity_wiring::Identity;
 
@@ -59,6 +67,58 @@ pub(crate) fn prompt_expander(
     ))
 }
 
+/// The providers that serve the search protocol: the only ones a search tool may name.
+pub(crate) fn search_providers(registry: &ProviderRegistry) -> BTreeSet<String> {
+    registry
+        .ids()
+        .filter(|id| {
+            registry
+                .get(id)
+                .is_some_and(|ports| ports.families.search.is_some())
+        })
+        .map(|id| id.0.clone())
+        .collect()
+}
+
+/// The search data plane: `/v1/search`, `/v1/search/{name}` and `GET /v1/search/tools`, over the
+/// inference authentication and the services of the model pipeline it shares admission,
+/// credentials and the catalog with.
+pub(crate) fn search_routes<A>(
+    pools: &PgPools,
+    services: &PipelineServices<A>,
+    edge: &Edge,
+    providers: BTreeSet<String>,
+) -> Router
+where
+    A: ApiAuthentication + Clone + 'static,
+{
+    let caller = SearchCaller::new(SearchCallParts {
+        tools: Arc::new(SearchToolService::new(
+            PgSearchToolRepo::new(pools),
+            UlidGen,
+            providers,
+        )),
+        providers: Arc::clone(&services.providers),
+        credentials: Arc::clone(&services.credentials),
+        prices: Arc::new(SnapshotPrices::new(services.snapshot.clone())),
+        admission: Arc::clone(&services.admission),
+        snapshot: services.snapshot.clone(),
+        clock: Arc::clone(&services.clock),
+        tasks: services.tasks.clone(),
+        cfg: SearchCallConfig::default(),
+    });
+    search::router(SearchApi {
+        auth: Arc::new(services.auth.clone()),
+        service: Arc::new(caller),
+        trusted_proxies: edge.trusted_proxies.clone(),
+        identity_header_names: edge.auth_headers.identity(),
+        webhook_header_names: edge.auth_headers.webhook(),
+        max_body_bytes: edge.max_body_bytes,
+        tasks: services.tasks.clone(),
+        shutdown: edge.shutdown.clone(),
+    })
+}
+
 /// What the P9 management routes are assembled from.
 pub(crate) struct AdminParts<'a> {
     pub(crate) identity: &'a Identity,
@@ -67,11 +127,11 @@ pub(crate) struct AdminParts<'a> {
     pub(crate) resolver: &'a Arc<Resolver>,
     pub(crate) snapshot: &'a SnapshotHandle,
     pub(crate) prompt_limits: EngineLimits,
+    pub(crate) search_providers: BTreeSet<String>,
 }
 
-/// The P9 management routes, behind the authentication of the identity side. No provider serves
-/// the search protocol yet, so the set of providers a search tool may name is empty and a create
-/// is refused as an unknown provider.
+/// The P9 management routes, behind the authentication of the identity side. A search tool may
+/// only name a provider in `search_providers`.
 pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
     let AdminParts {
         identity,
@@ -80,13 +140,14 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         resolver,
         snapshot,
         prompt_limits,
+        search_providers,
     } = parts;
     let search = search_tools::router(
         identity.admin_auth(),
         Arc::new(SearchToolService::new(
             PgSearchToolRepo::new(pools),
             UlidGen,
-            BTreeSet::new(),
+            search_providers,
         )),
         identity.edge(),
     );
