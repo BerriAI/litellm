@@ -97,14 +97,6 @@ def _parse_scopes(raw: object) -> tuple[str, ...] | None:
     return tuple(raw.split()) if isinstance(raw, str) else None
 
 
-def _identity_binding_detail(detail: object) -> str:
-    if isinstance(detail, Mapping):
-        description: Final[object] = detail.get("error_description")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]  # HTTPException.detail is untyped
-        if isinstance(description, str) and description:
-            return description
-    return "OAuth identity binding verification failed."
-
-
 class AuthorizationCodeRefresher:
     """``TokenRefresher`` for authorization_code: refresh_token grant against the server, then persist.
 
@@ -138,7 +130,7 @@ class AuthorizationCodeRefresher:
         except HTTPException as exc:
             if exc.status_code != 403:
                 raise
-            return Error(CredError.of_precondition_required(_identity_binding_detail(exc.detail)))
+            return Error(CredError.of_precondition_required("OAuth identity binding verification failed."))
 
     async def _refresh(self, user_id: str, server_id: str, token: OAuthToken) -> Result[OAuthToken, CredError]:
         if token.refresh_token is None:
