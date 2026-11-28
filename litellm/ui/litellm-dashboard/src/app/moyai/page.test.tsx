@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { screen } from "@testing-library/react";
+import { fireEvent, screen } from "@testing-library/react";
 import { renderWithProviders as render } from "@/../tests/test-utils";
 import MoyaiPage from "./page";
 
-const { mockReplace, state } = vi.hoisted(() => ({
+const { mockRefetch, mockReplace, state } = vi.hoisted(() => ({
+  mockRefetch: vi.fn(),
   mockReplace: vi.fn(),
   state: {
     values: {} as Record<string, unknown>,
     isLoading: false,
+    hasData: true,
+    isError: false,
   },
 }));
 
@@ -18,7 +21,12 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
   default: () => ({ accessToken: "token-123", userRole: "Admin" }),
 }));
 vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
-  useUISettings: () => ({ data: { values: state.values }, isLoading: state.isLoading, refetch: vi.fn() }),
+  useUISettings: () => ({
+    data: state.hasData ? { values: state.values } : undefined,
+    isLoading: state.isLoading,
+    isError: state.isError,
+    refetch: mockRefetch,
+  }),
 }));
 vi.mock("@/utils/uiHref", () => ({ uiHref: (segment: string) => `/mocked-ui/${segment}` }));
 vi.mock("@/components/navbar", () => ({ default: () => <div data-testid="navbar" /> }));
@@ -34,6 +42,9 @@ describe("MoyaiPage", () => {
   afterEach(() => {
     state.values = {};
     state.isLoading = false;
+    state.hasData = true;
+    state.isError = false;
+    mockRefetch.mockClear();
     mockReplace.mockClear();
     vi.unstubAllGlobals();
   });
@@ -58,6 +69,17 @@ describe("MoyaiPage", () => {
     render(<MoyaiPage />);
     expect(replace).not.toHaveBeenCalled();
     expect(mockReplace).toHaveBeenCalledWith("/mocked-ui/");
+  });
+
+  it("offers a retry if the initial settings lookup fails", () => {
+    state.hasData = false;
+    state.isError = true;
+    render(<MoyaiPage />);
+
+    expect(screen.queryByTestId("moyai-landing")).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load UI settings");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(mockRefetch).toHaveBeenCalledOnce();
   });
 
   it("should not redirect while UI settings are loading", () => {
