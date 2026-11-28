@@ -61,6 +61,7 @@ pub(crate) use affiliation::{
 pub(crate) use end_user::{find_end_user, unserved_end_user};
 pub use jwt_io::{JwtIo, client_config as jwt_client_config};
 pub use key::Key;
+pub(crate) use key::key_budget_windows;
 pub(crate) use models::{allowed_models, layers};
 use sign_in::Owed;
 pub use sign_in::UserRow;
