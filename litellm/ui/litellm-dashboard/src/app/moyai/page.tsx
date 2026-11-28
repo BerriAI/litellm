@@ -49,13 +49,14 @@ function MoyaiPageContent() {
   }, [connectedParams, refetch]);
 
   const moyaiUrl = (uiSettings?.values?.moyai_url as string | undefined) ?? null;
-  const blocked = !isLoading && uiSettings?.values?.enable_moyai_ui === false;
+  const hasSettings = !isLoading && uiSettings !== undefined;
+  const blocked = hasSettings && uiSettings.values?.enable_moyai_ui === false;
 
   useEffect(() => {
     if (blocked) router.replace(uiHref(""));
   }, [blocked, router]);
 
-  const settingsReady = parsed && !isLoading && uiSettings !== undefined && !blocked;
+  const settingsReady = parsed && hasSettings && !blocked;
   const shouldOpenMoyai = settingsReady && !connectedParams && moyaiUrl;
   useEffect(() => {
     if (shouldOpenMoyai) {
