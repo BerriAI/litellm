@@ -1587,6 +1587,10 @@ impl BatchesProvider for CompatAdapter {
 }
 
 impl SearchProvider for CompatAdapter {
+    fn default_base_url(&self) -> Option<url::Url> {
+        self.spec().deployment_base_url(None).ok()
+    }
+
     fn search<'a>(&'a self, call: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {
         Box::pin(async move {
             let env = Env::of(&call);

@@ -1,0 +1,583 @@
+//! Serving a search request (design §8.23.9): the tool a name means for the caller, its price,
+//! the admission of the billed queries and the call to the provider that serves the tool. The
+//! call is judged by the tool, not by a model group, so it never enters the model pipeline.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use litellm_domain::admission::end_user::RequestIdentities;
+use litellm_domain::admission::headers::RateLimitHeaders;
+use litellm_domain::billing::{
+    CallEnd, ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin,
+};
+use litellm_domain::cost::apply::PricingContext;
+use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
+use litellm_domain::money::Quantity;
+use litellm_domain::ratelimit::InputTokens;
+use litellm_domain::resource::{ResourceRef, TargetRef};
+use litellm_domain::router::policy::{DeploymentParams, Endpoint};
+use litellm_domain::router::timeouts::Timeouts;
+use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
+use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
+use litellm_ports::billing::OperationKey;
+use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::config::DeploymentRow;
+use litellm_ports::platform::{AgentScope, SearchToolRepo, StoredSearchTool};
+use litellm_ports::provider::{
+    Call, ClientHeaders, DeploymentView, PriceLookup, ProviderId, ProviderRegistry,
+};
+use litellm_protocol::search::{Request, Response};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use url::Url;
+
+use super::SearchToolError;
+use super::service::SearchToolService;
+use crate::admission::{AdmissionShape, CallPlan, PlannedOp};
+use crate::auth::Principal;
+use crate::config::SnapshotHandle;
+use crate::error::AppError;
+use crate::inference::media::refuse_references;
+use crate::inference::settle::{OwnedPricing, completed, failed_item, settle_with_retries};
+use crate::inference::{CallAdmission, CredentialResolver};
+
+/// The catalog model a search provider's per-query price is filed under.
+pub const SEARCH_PRICE_MODEL: &str = "search";
+/// The most queries one request may carry; a request above it is refused, never trimmed.
+pub const MAX_QUERIES: u64 = 5;
+/// The most results one request may ask for; a request above it is refused, never trimmed.
+pub const MAX_RESULTS: u32 = 20;
+
+const TOOL_NAME_FIELD: &str = "search_tool_name";
+const OVERRIDE_FIELDS: [&str; 3] = ["search_provider", "api_key", "api_base"];
+const PROSE_FIELDS: [&str; 2] = ["query", "search_domain_filter"];
+const API_BASE: &str = "api_base";
+
+pub const SEARCH_SHAPE: AdmissionShape = AdmissionShape {
+    counts_rpm: true,
+    counts_tpm: false,
+    counts_concurrency: true,
+    billable: true,
+    checks_model_access: false,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchCallConfig {
+    pub settle_retries: u32,
+    pub timeout: Duration,
+}
+
+impl Default for SearchCallConfig {
+    fn default() -> SearchCallConfig {
+        SearchCallConfig {
+            settle_retries: 3,
+            timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+pub struct SearchCallParts<R, G> {
+    pub tools: Arc<SearchToolService<R, G>>,
+    pub providers: Arc<ProviderRegistry>,
+    pub credentials: Arc<dyn CredentialResolver>,
+    pub prices: Arc<dyn PriceLookup>,
+    pub admission: Arc<dyn CallAdmission>,
+    pub snapshot: SnapshotHandle,
+    pub clock: Arc<dyn Clock>,
+    pub tasks: TaskTracker,
+    pub cfg: SearchCallConfig,
+}
+
+pub struct SearchRequest {
+    pub name: Option<String>,
+    pub request: Request,
+    pub request_id: RequestId,
+    pub cancel: CancellationToken,
+}
+
+pub struct SearchReply {
+    pub ratelimit: Option<RateLimitHeaders>,
+    pub response: Response,
+}
+
+impl std::fmt::Debug for SearchReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchReply").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolListing {
+    pub name: String,
+    pub provider: String,
+    pub info: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What the HTTP edge of the search routes calls, behind one trait so that a route group holds
+/// one service type.
+pub trait SearchCalls: Send + Sync + 'static {
+    fn search(
+        &self,
+        principal: &Principal,
+        request: SearchRequest,
+    ) -> impl Future<Output = Result<SearchReply, AppError>> + Send;
+
+    fn tools(
+        &self,
+        principal: &Principal,
+    ) -> impl Future<Output = Result<Vec<ToolListing>, AppError>> + Send;
+}
+
+pub struct SearchCaller<R, G> {
+    p: Arc<SearchCallParts<R, G>>,
+}
+
+fn invalid(reason: &str) -> AppError {
+    AppError::InvalidRequest {
+        reason: reason.to_owned(),
+    }
+}
+
+fn unavailable(event: &'static str) -> AppError {
+    tracing::error!(event);
+    AppError::Internal("search is unavailable")
+}
+
+fn scope_of(principal: &Principal) -> AgentScope {
+    AgentScope {
+        org: principal.org,
+        team: Some(principal.team),
+        project: principal.project,
+    }
+}
+
+fn tool_error(error: SearchToolError) -> AppError {
+    match error {
+        SearchToolError::NotFound => AppError::NotFound,
+        other => {
+            tracing::error!(event = "search_tool_lookup_failed", %other);
+            AppError::Internal("search is unavailable")
+        }
+    }
+}
+
+fn units_of(queries: u64) -> Usage {
+    let mut usage = Usage {
+        requests: 1,
+        usage_source: UsageSource::Estimated,
+        ..Usage::default()
+    };
+    usage.service.insert(
+        ServiceUnit::SearchQueries { tier: None },
+        Quantity::from_u64(queries),
+    );
+    usage
+}
+
+fn api_base(tool: &StoredSearchTool) -> Option<Url> {
+    tool.params
+        .get(API_BASE)
+        .and_then(serde_json::Value::as_str)
+        .and_then(|text| Url::parse(text).ok())
+}
+
+/// The one deployment a tool stands for: never stored, built for the call from the tool, so a
+/// tool cannot be reached as a model and carries no host identity of an organization.
+fn deployment_of(tool: &StoredSearchTool, base_url: Url) -> DeploymentRow {
+    DeploymentRow {
+        id: DeploymentId::new(tool.id.ulid()),
+        model_group_id: ModelGroupId::new(tool.id.ulid()),
+        owner_org: tool.owner_org,
+        provider: tool.provider.clone(),
+        endpoint: Endpoint::Url { base_url },
+        upstream_model: SEARCH_PRICE_MODEL.to_owned(),
+        protocol: None,
+        weight: 1,
+        region: None,
+        tags: Vec::new(),
+        params: DeploymentParams::default(),
+        credential_id: tool.credential,
+        enabled: true,
+        version: tool.version,
+        rpm: None,
+        tpm: None,
+        ptu_count: None,
+        cost_per_ptu_per_hour: None,
+    }
+}
+
+/// Why `request` may not be sent: a caller never chooses the provider, key or base, a count above
+/// the caps is refused, and nothing but the query and the domain filter may point at something
+/// the upstream would fetch under the tool's credential.
+fn check(request: &Request) -> Result<(), AppError> {
+    if request
+        .extra
+        .keys()
+        .any(|key| OVERRIDE_FIELDS.contains(&key.as_str()))
+    {
+        return Err(invalid(
+            "the provider, key and base of a search tool cannot be set by the caller",
+        ));
+    }
+    let queries = request.query_count();
+    if queries == 0 || queries > MAX_QUERIES {
+        return Err(invalid("a search carries from 1 to 5 queries"));
+    }
+    if request
+        .max_results
+        .is_some_and(|results| results > MAX_RESULTS)
+    {
+        return Err(invalid("`max_results` is above the limit"));
+    }
+    refuse_references(request, &PROSE_FIELDS).map_err(|reason| AppError::InvalidRequest { reason })
+}
+
+impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCaller<R, G> {
+    pub fn new(p: SearchCallParts<R, G>) -> SearchCaller<R, G> {
+        SearchCaller { p: Arc::new(p) }
+    }
+
+    fn price_version(&self) -> Result<PriceVersion, AppError> {
+        let snapshot = self.p.snapshot.load();
+        let catalog = snapshot
+            .global
+            .active_catalog
+            .as_ref()
+            .ok_or(AppError::Admission(
+                crate::admission::AdmissionFailure::NotReady,
+            ))?;
+        Ok(PriceVersion {
+            catalog: catalog.id,
+            overrides: OverridesRevision(snapshot.global.overrides_revision),
+        })
+    }
+
+    async fn tool_for(
+        &self,
+        principal: &Principal,
+        name: &str,
+    ) -> Result<StoredSearchTool, AppError> {
+        self.p
+            .tools
+            .resolve_for_caller(scope_of(principal), &principal.search_tools, name)
+            .await
+            .map_err(tool_error)
+    }
+
+    /// The upper bound of `queries` under the tool's catalog price. A provider the catalog does
+    /// not price, or prices in bands the request cannot select, is refused before any
+    /// reservation: the data plane is never reachable unpriced.
+    fn priced(
+        &self,
+        tool: &StoredSearchTool,
+        version: &PriceVersion,
+        queries: u64,
+        at: jiff::Timestamp,
+    ) -> Result<(UpperBound, OwnedPricing), AppError> {
+        let unpriced = |reason: &'static str| {
+            AppError::Admission(crate::admission::AdmissionFailure::Unboundable(
+                Unboundable {
+                    unit: "search_queries",
+                    reason,
+                },
+            ))
+        };
+        let entry = self
+            .p
+            .prices
+            .model(
+                version,
+                &ProviderId(tool.provider.clone()),
+                SEARCH_PRICE_MODEL,
+            )
+            .ok_or_else(|| unpriced("price_missing"))?;
+        let ctx = PricingContext {
+            at,
+            explicit_cache: false,
+            price_version: *version,
+        };
+        let bound = price_upper_bound(
+            &entry.lowered.prices,
+            &entry.lowered.adjustments,
+            &units_of(queries),
+            &ctx,
+        )
+        .map_err(|error| unpriced(error.reason))?;
+        Ok((bound, OwnedPricing::new(Some(entry.as_ref()), at, *version)))
+    }
+
+    fn plan(&self, tool: &StoredSearchTool, key: OperationKey, bound: UpperBound) -> CallPlan {
+        CallPlan {
+            captured_model: None,
+            admit_effects: Vec::new(),
+            served_group: ModelGroupId::new(tool.id.ulid()),
+            deployment: None,
+            provider: Some(tool.provider.clone()),
+            tags: Vec::new(),
+            requested_class: None,
+            end_user: RequestIdentities {
+                header: None,
+                body_user: None,
+                anthropic_user_id: None,
+                safety_identifier: None,
+            },
+            input: InputTokens {
+                uncached: 0,
+                cache_read: 0,
+            },
+            max_output: 0,
+            unboundable: None,
+            n: 1,
+            ops: vec![PlannedOp {
+                key,
+                role: OperationRole::Primary,
+                parent: None,
+                origin: UsageOrigin::User,
+                resource: ResourceRef::SearchTool(tool.id),
+                contract: SettlementContract::Metered,
+                charge: ChargePolicy::Billable,
+                bound,
+            }],
+        }
+    }
+
+    async fn run(
+        &self,
+        principal: &Principal,
+        call: SearchRequest,
+    ) -> Result<SearchReply, AppError> {
+        let SearchRequest {
+            name,
+            mut request,
+            request_id,
+            cancel,
+        } = call;
+        let named = request.extra.remove(TOOL_NAME_FIELD);
+        let name = match (name, named) {
+            (Some(name), None) => name,
+            (None, Some(serde_json::Value::String(name))) => name,
+            (None, _) => return Err(invalid("`search_tool_name` is required")),
+            (Some(_), Some(_)) => {
+                return Err(invalid(
+                    "the tool is named once, in the path or in the body",
+                ));
+            }
+        };
+        check(&request)?;
+        let tool = self.tool_for(principal, &name).await?;
+        let port = self
+            .p
+            .providers
+            .get(&ProviderId(tool.provider.clone()))
+            .and_then(|ports| ports.families.search.clone())
+            .ok_or_else(|| unavailable("search_tool_provider_not_serving"))?;
+        let Some(base_url) = api_base(&tool).or_else(|| port.default_base_url()) else {
+            return Err(unavailable("search_tool_without_base_url"));
+        };
+        let row = deployment_of(&tool, base_url.clone());
+        if row.endpoint.validate(tool.owner_org.is_none()).is_err() {
+            return Err(unavailable("search_tool_base_refused"));
+        }
+        let version = self.price_version()?;
+        let queries = request.query_count();
+        let (bound, pricing) = self.priced(&tool, &version, queries, self.p.clock.now())?;
+        let key = OperationKey {
+            request_id,
+            attempt_index: 0,
+            part_index: 0,
+            slot: Slot::PRIMARY,
+        };
+        let mut ticket = self
+            .p
+            .admission
+            .admit(principal, SEARCH_SHAPE, self.plan(&tool, key, bound))
+            .await?;
+        let op = ticket
+            .operations()
+            .iter()
+            .find(|op| op.key == key)
+            .cloned()
+            .ok_or(AppError::Internal("the search operation was not admitted"))?;
+        if cancel.is_cancelled() {
+            self.p.admission.abandon(ticket).await;
+            return Err(AppError::Cancelled);
+        }
+        if let Err(error) = self.p.admission.dispatch(&mut ticket, &[key]).await {
+            self.p.admission.abandon(ticket).await;
+            return Err(error.into());
+        }
+        let headers = ticket.headers().clone();
+        let credentials = match self.p.credentials.resolve(&row, None).await {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                self.settle_unsent(ticket, &tool, op.id, &pricing).await;
+                return Err(error);
+            }
+        };
+        let p = Arc::clone(&self.p);
+        let tool_id = tool.id;
+        let provider = tool.provider.clone();
+        let settled = self.p.tasks.spawn(async move {
+            let view = DeploymentView {
+                row: &row,
+                captured_model: None,
+                base_url: &base_url,
+                provider_params: &row.params.provider,
+            };
+            let proven_zero: BTreeSet<u16> = port.proven_zero_statuses(&view);
+            let span = tracing::Span::current();
+            let started = std::time::Instant::now();
+            let attempt = Call {
+                request,
+                deployment: &view,
+                credentials: &credentials,
+                timeouts: Timeouts {
+                    total_non_stream: p.cfg.timeout,
+                    ..Timeouts::default()
+                },
+                request_budget: started + p.cfg.timeout,
+                cancel,
+                span: &span,
+                attempt_index: 0,
+                session_id: None,
+                client_headers: ClientHeaders::default(),
+            };
+            let answer = port.search(attempt).await;
+            let detail = |usage: Usage| UsageDetail::Service {
+                family: EndpointFamily::Search,
+                target: TargetRef::SearchTool(tool_id),
+                deployment: None,
+                provider: provider.clone(),
+                usage,
+            };
+            let (item, response) = match answer {
+                Ok((response, usage)) => {
+                    let usage = billed(usage, queries);
+                    let end = completed(&usage);
+                    let item = crate::billing::settle_item_for_end(
+                        op.id,
+                        end,
+                        detail(usage),
+                        &pricing.view(),
+                    );
+                    (
+                        item.map_err(|_| AppError::Internal("the search cannot be settled")),
+                        Ok(response),
+                    )
+                }
+                Err(error) => {
+                    let item = failed_item(
+                        op.id,
+                        &error,
+                        &proven_zero,
+                        detail(units_of(queries)),
+                        &pricing.view(),
+                    );
+                    (item, Err(AppError::Upstream(error)))
+                }
+            };
+            let settle = match item {
+                Ok(item) => {
+                    settle_with_retries(&*p.admission, p.cfg.settle_retries, ticket, vec![item], 0)
+                        .await
+                        .map(|_| ())
+                }
+                Err(error) => {
+                    tracing::error!(event = "search_item_failed", %error);
+                    p.admission.abandon(ticket).await;
+                    Err(error)
+                }
+            };
+            (response, settle)
+        });
+        let (response, settle) = settled
+            .await
+            .map_err(|_| AppError::Internal("the search task ended"))?;
+        settle?;
+        Ok(SearchReply {
+            ratelimit: Some(headers),
+            response: response?,
+        })
+    }
+
+    async fn settle_unsent(
+        &self,
+        ticket: crate::admission::Ticket,
+        tool: &StoredSearchTool,
+        op: litellm_domain::ids::OperationId,
+        pricing: &OwnedPricing,
+    ) {
+        let detail = UsageDetail::Service {
+            family: EndpointFamily::Search,
+            target: TargetRef::SearchTool(tool.id),
+            deployment: None,
+            provider: tool.provider.clone(),
+            usage: Usage::default(),
+        };
+        match crate::billing::settle_item_for_end(op, CallEnd::NotInvoked, detail, &pricing.view())
+        {
+            Ok(item) => {
+                if let Err(error) = settle_with_retries(
+                    &*self.p.admission,
+                    self.p.cfg.settle_retries,
+                    ticket,
+                    vec![item],
+                    0,
+                )
+                .await
+                {
+                    tracing::error!(event = "search_settlement_failed", %error);
+                }
+            }
+            Err(error) => {
+                tracing::error!(event = "search_item_failed", %error);
+                self.p.admission.abandon(ticket).await;
+            }
+        }
+    }
+}
+
+/// The usage a completed search settles at: the adapter's figures, and the queries the request
+/// carried when the adapter reported none, so an answer never settles free.
+fn billed(usage: Usage, queries: u64) -> Usage {
+    if usage
+        .service
+        .contains_key(&ServiceUnit::SearchQueries { tier: None })
+    {
+        return usage;
+    }
+    let mut estimated = units_of(queries);
+    estimated.service.extend(usage.service);
+    estimated
+}
+
+impl<R: SearchToolRepo + 'static, G: IdGen + 'static> SearchCalls for SearchCaller<R, G> {
+    async fn search(
+        &self,
+        principal: &Principal,
+        request: SearchRequest,
+    ) -> Result<SearchReply, AppError> {
+        self.run(principal, request).await
+    }
+
+    async fn tools(&self, principal: &Principal) -> Result<Vec<ToolListing>, AppError> {
+        let tools = self
+            .p
+            .tools
+            .list_for_caller(scope_of(principal), &principal.search_tools)
+            .await
+            .map_err(tool_error)?;
+        Ok(tools
+            .into_iter()
+            .map(|tool| ToolListing {
+                name: tool.name,
+                provider: tool.provider,
+                info: tool.info,
+            })
+            .collect())
+    }
+}
