@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use super::{Admit, Refused};
 use crate::host::RustRows;
 
-pub(super) use body::{end_user_id, fields as body_fields};
+pub(super) use body::{end_user_id, fields as body_fields, references_provider_resource};
 pub(super) use model::model;
 
 /// Why one request goes to Python: the reason the client is told, and the setting or trait behind
