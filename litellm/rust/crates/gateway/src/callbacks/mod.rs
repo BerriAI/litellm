@@ -22,6 +22,7 @@ pub mod s3_log;
 pub mod spend_log;
 mod spend_log_input;
 pub mod standard_logging;
+pub(crate) mod windows;
 
 use std::{sync::Arc, time::Instant};
 

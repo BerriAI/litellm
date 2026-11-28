@@ -488,7 +488,13 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     )
     .chain(other(
         "litellm_settings.",
-        additional_fields.keys(),
+        additional_fields.keys().filter(|key| {
+            key.as_str() != "budget_rollover"
+                || additional_fields
+                    .get(key)
+                    .and_then(Value::as_bool)
+                    .is_none()
+        }),
         &[s3_log::PARAMS],
     ))
     .map(|key| to_origin_name(config, key))
