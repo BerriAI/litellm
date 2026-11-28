@@ -19,6 +19,7 @@ use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inbound::{BodyLimitExemption, InboundConfig};
 use litellm_api_http::session::CookieConfig;
 use litellm_app::admission::backlog::BacklogConfig;
+use litellm_app::agents::AgentCallConfig;
 use litellm_app::auth::{AuthConfig, MASTER_KEY_MIN_CHARS};
 use litellm_app::billing::{
     ConfigError as LeaseConfigError, LeaseSettings, RecoveryConfig, validate as validate_lease,
@@ -46,6 +47,7 @@ use litellm_domain::keys::RotationPolicy;
 use litellm_domain::platform::limits::{DEFAULT_PDF_BUFFER_BYTES, DEFAULT_PDF_EXTRACTIONS};
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_domain::session::limits::SessionLimits;
+use litellm_infra_a2a::A2aLimits;
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
 use litellm_infra_http::{HttpClients, HttpConfig, OrgHostnameTargets, UrlPolicy};
 use litellm_infra_postgres::billing::BillingConfig;
@@ -240,6 +242,8 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) prompts: PromptsSection,
     #[serde(default)]
+    pub(crate) a2a: A2aSection,
+    #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
     #[serde(default)]
     pub(crate) telemetry: TelemetrySection,
@@ -350,6 +354,7 @@ impl BootstrapConfig {
         self.uploads.body_limits()?;
         self.rag.check()?;
         self.prompts.check()?;
+        self.a2a.check()?;
         if self.http.record.is_some() {
             return Err(invalid(
                 "http.record",
@@ -1694,13 +1699,16 @@ impl HttpSection {
     /// The URL policy of gateway-wide deployments: public addresses plus the configured internal
     /// networks.
     pub(crate) fn global_url_policy(&self) -> UrlPolicy {
-        UrlPolicy::with_allowed(
-            self.egress
-                .allow_private_cidrs
-                .iter()
-                .map(|cidr| cidr.0)
-                .collect(),
-        )
+        UrlPolicy::with_allowed(self.private_networks())
+    }
+
+    /// The internal networks `[http.egress]` allows gateway-wide targets to reach.
+    pub(crate) fn private_networks(&self) -> Vec<IpNet> {
+        self.egress
+            .allow_private_cidrs
+            .iter()
+            .map(|cidr| cidr.0)
+            .collect()
     }
 }
 
@@ -2127,6 +2135,71 @@ const MIN_PROMPT_INSTRUCTIONS: u64 = 1_000;
 const MAX_PROMPT_INSTRUCTIONS: u64 = 10_000_000;
 const MIN_PROMPT_OUTPUT_BYTES: usize = 1024;
 const MAX_PROMPT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// `[a2a]` (plan P9 Task 54, design §8.23.7): the bounds of the agent-to-agent routes. The routes
+/// need `server.public_base_url`, which the agent cards name; without it they are not mounted.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct A2aSection {
+    #[serde(deserialize_with = "de_duration")]
+    forward_timeout: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) sse_keepalive: Duration,
+    response_max_bytes: usize,
+}
+
+impl Default for A2aSection {
+    fn default() -> Self {
+        A2aSection {
+            forward_timeout: AgentCallConfig::default().forward_timeout,
+            sse_keepalive: Duration::from_secs(15),
+            response_max_bytes: A2aLimits::default().response_bytes,
+        }
+    }
+}
+
+impl A2aSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        within(
+            "a2a.forward_timeout",
+            self.forward_timeout.as_secs(),
+            MIN_A2A_SECONDS,
+            MAX_A2A_FORWARD_SECONDS,
+        )?;
+        within(
+            "a2a.sse_keepalive",
+            self.sse_keepalive.as_secs(),
+            MIN_A2A_SECONDS,
+            MAX_A2A_KEEPALIVE_SECONDS,
+        )?;
+        within(
+            "a2a.response_max_bytes",
+            self.response_max_bytes,
+            MIN_A2A_RESPONSE_BYTES,
+            MAX_A2A_RESPONSE_BYTES,
+        )
+    }
+
+    pub(crate) fn call_config(&self) -> AgentCallConfig {
+        AgentCallConfig {
+            forward_timeout: self.forward_timeout,
+            ..AgentCallConfig::default()
+        }
+    }
+
+    pub(crate) fn limits(&self) -> A2aLimits {
+        A2aLimits {
+            response_bytes: self.response_max_bytes,
+            ..A2aLimits::default()
+        }
+    }
+}
+
+const MIN_A2A_SECONDS: u64 = 1;
+const MAX_A2A_FORWARD_SECONDS: u64 = 3600;
+const MAX_A2A_KEEPALIVE_SECONDS: u64 = 300;
+const MIN_A2A_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_A2A_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 
 /// `[rag]` (plan P9 Task 54, design §8.23.8): how PDF text is extracted for a RAG ingest.
 /// `pdf_worker_path` names the `litellm-pdf-worker` program; with it a parse runs in a child that
