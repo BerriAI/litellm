@@ -7,6 +7,7 @@ pub mod binder;
 pub mod chunk;
 pub mod content_lists;
 pub mod errors;
+pub mod mcp_hooks;
 pub mod model_caller;
 pub mod plugin;
 pub mod resolver;
