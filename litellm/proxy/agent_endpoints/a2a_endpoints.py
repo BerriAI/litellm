@@ -251,8 +251,8 @@ def _exchanged_backend_auth(litellm_params: Mapping[str, object], exchanged: Exc
     return AgentBackendAuth(litellm_params=without_token_exchange(litellm_params), header=exchanged.header)
 
 
-_Reply: Final = TypeVar("_Reply")
-_Event: Final = TypeVar("_Event")
+_Reply = TypeVar("_Reply")
+_Event = TypeVar("_Event")
 
 
 async def _relaying_rejection(call: Awaitable[_Reply], exchanged: ExchangedAgentToken | None) -> _Reply:
