@@ -5997,7 +5997,7 @@ def test_tool_response_without_matching_tool_call_is_rejected(model):
         {"role": "tool", "content": "ok"},
     ]
 
-    with pytest.raises(Exception, match="Missing corresponding tool call"):
+    with pytest.raises(litellm.BadRequestError, match="Missing corresponding tool call"):
         gemini_convert_messages_with_history(
             messages=messages,
             model=model,

@@ -1407,5 +1407,5 @@ def test_tool_result_cannot_answer_a_call_from_an_earlier_assistant_turn() -> No
         {"role": "tool", "tool_call_id": "call_a", "content": "noon"},
     ]
 
-    with pytest.raises(Exception, match="Missing corresponding tool call"):
+    with pytest.raises(litellm.BadRequestError, match="Missing corresponding tool call"):
         transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-3.8-flash")
