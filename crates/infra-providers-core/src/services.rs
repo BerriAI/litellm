@@ -135,6 +135,12 @@ pub trait ServiceImpl: Send + Sync {
         Ok(None)
     }
 
+    /// The text fields of a multipart body that carries the whole request, read from the
+    /// canonical request. `None` sends the request as JSON.
+    fn form_request(&self, _request: &Value) -> Result<Option<Value>, UpstreamError> {
+        Ok(None)
+    }
+
     /// Whether the answer is the bytes of a file, not JSON.
     fn binary_answer(&self) -> bool {
         false
@@ -568,6 +574,17 @@ impl CompatAdapter {
         };
         let canonical =
             serde_json::to_value(request).map_err(|_| refusal(UpstreamErrorClass::Server))?;
+        if let Some(fields) = native.form_request(&canonical)? {
+            let form = Form::new(&format!("litellm-{}", self.ids.ulid()))
+                .fields(&fields)
+                .map_err(|_| refusal(UpstreamErrorClass::Server))?;
+            let (content_type, body) = form.finish()?;
+            return Ok(ServiceBody::Raw {
+                content_type,
+                body,
+                headers: Vec::new(),
+            });
+        }
         match native.raw_request(&canonical)? {
             Some(raw) => raw_body(raw),
             None => json_body(&native.request(canonical)?),
@@ -789,20 +806,18 @@ impl CompatAdapter {
         service: SpecService,
         body: ServiceBody,
         tier: ImageTier,
-        input_images: Option<u64>,
         streaming: bool,
+        target: &ServiceTarget,
     ) -> Result<Outcome<images::Response, ImageStreamEvent>, UpstreamError> {
         if streaming {
             return Ok(Outcome::Stream(
                 self.events(env, service, body, wire::image_event).await?,
             ));
         }
-        let bytes = self
-            .unary(env, service, body, &ServiceTarget::default())
-            .await?;
+        let bytes = self.unary(env, service, body, target).await?;
         let response: images::Response = parse_json(&bytes)?;
         let units = self.units(service).unwrap_or(ServiceUnits::Count);
-        let usage = image_usage(units, &tier, &response, input_images);
+        let usage = image_usage(units, &tier, &response, tier.input_images);
         Ok(Outcome::Complete(response, usage))
     }
 }
@@ -810,6 +825,7 @@ impl CompatAdapter {
 struct ImageTier {
     size: Option<String>,
     quality: Option<String>,
+    input_images: Option<u64>,
 }
 
 /// The usage of an image response: the tokens it reports, else the images it carries in the
@@ -893,7 +909,9 @@ impl ImagesProvider for CompatAdapter {
             let tier = ImageTier {
                 size: request.size.clone(),
                 quality: request.quality.clone(),
+                input_images: None,
             };
+            let target = self.service_target(SpecService::ImagesGenerate, &request)?;
             let body = self.service_body(SpecService::ImagesGenerate, &request)?;
             let outcome = self
                 .image_call(
@@ -901,8 +919,8 @@ impl ImagesProvider for CompatAdapter {
                     SpecService::ImagesGenerate,
                     body,
                     tier,
-                    None,
                     streaming,
+                    &target,
                 )
                 .await?;
             let polled = self
@@ -936,6 +954,7 @@ impl ImagesProvider for CompatAdapter {
             let tier = ImageTier {
                 size: fields.size.clone(),
                 quality: fields.quality.clone(),
+                input_images: u64::try_from(inputs).ok(),
             };
             let body = self.upload(&env, &fields, files, &IMAGE_EDIT_FIELDS)?;
             self.image_call(
@@ -943,8 +962,8 @@ impl ImagesProvider for CompatAdapter {
                 SpecService::ImagesEdit,
                 body,
                 tier,
-                u64::try_from(inputs).ok(),
                 streaming,
+                &ServiceTarget::default(),
             )
             .await
         })
@@ -966,6 +985,7 @@ impl ImagesProvider for CompatAdapter {
             let tier = ImageTier {
                 size: fields.size.clone(),
                 quality: None,
+                input_images: Some(1),
             };
             let service = SpecService::ImagesVariation;
             let form = self.form_fields(service, &fields)?;
@@ -975,7 +995,7 @@ impl ImagesProvider for CompatAdapter {
                 .await?;
             let response: images::Response = parse_json(&bytes)?;
             let units = self.units(service).unwrap_or(ServiceUnits::Count);
-            let usage = image_usage(units, &tier, &response, Some(1));
+            let usage = image_usage(units, &tier, &response, tier.input_images);
             Ok((response, usage))
         })
     }

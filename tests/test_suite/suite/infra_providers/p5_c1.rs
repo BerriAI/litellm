@@ -5621,3 +5621,279 @@ async fn topaz_variation_answers_exactly_the_size_limit() {
     let (response, _) = rig.vary(json!({})).await.unwrap();
     assert_eq!(response.data.len(), 1);
 }
+
+struct StabilityRig {
+    server: RecordingServer,
+    target: Target,
+    adapter: CompatAdapter,
+    creds: ResolvedCredentials,
+}
+
+impl StabilityRig {
+    async fn new(model: &str) -> StabilityRig {
+        let server = RecordingServer::start().await.unwrap();
+        let adapter = adapter(spec_text("stability"));
+        let creds = adapter
+            .credentials_for(None, &SecretValue::new(SECRET))
+            .unwrap();
+        StabilityRig {
+            target: Target::new("stability", &server.base_url(), model),
+            server,
+            adapter,
+            creds,
+        }
+    }
+
+    fn answer(&self, body: Value) {
+        self.server.queue(Reply::json(200, &body));
+    }
+
+    fn answer_image(&self, bytes: &[u8]) {
+        use base64::Engine;
+        self.answer(json!({
+            "image": base64::engine::general_purpose::STANDARD.encode(bytes),
+            "finish_reason": "SUCCESS",
+            "seed": 7
+        }));
+    }
+
+    async fn generate(&self, extra: Value) -> Result<(images::Response, Usage), UpstreamError> {
+        let mut fields = json!({"model": "client", "prompt": "a cat"});
+        fields
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let request: images::GenerateRequest = serde_json::from_value(fields).unwrap();
+        let span = tracing::Span::none();
+        let view = self.target.view();
+        match self
+            .adapter
+            .generate(call(request, &view, &self.creds, &span))
+            .await?
+        {
+            Outcome::Complete(response, usage) => Ok((response, usage)),
+            Outcome::Stream(_) => panic!("a response, not a stream"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn stability_generate_posts_text_fields_and_answers_the_image() {
+    use base64::Engine;
+    let rig = StabilityRig::new("stable-image-ultra").await;
+    let image = [PNG_HEAD, b"pixels"].concat();
+    rig.answer_image(&image);
+    let (response, usage) = rig
+        .generate(json!({
+            "size": "1792x1024", "response_format": "b64_json", "n": 1, "output_format": "webp",
+            "negative_prompt": "blur", "seed": 4294967294u64, "style_preset": "anime"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(response.data.len(), 1);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(response.data[0].b64_json.as_ref().unwrap())
+            .unwrap(),
+        image
+    );
+    assert!(
+        usage
+            .service
+            .values()
+            .any(|quantity| quantity.value() == Decimal::ONE)
+    );
+    let sent = rig.server.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].method.as_str(), sent[0].path.as_str()),
+        ("POST", "/v2beta/stable-image/generate/ultra")
+    );
+    assert_eq!(
+        sent[0].header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
+    assert_eq!(sent[0].header("accept"), Some("application/json"));
+    assert!(
+        sent[0]
+            .header("content-type")
+            .is_some_and(|ct| ct.starts_with("multipart/form-data; boundary="))
+    );
+    let body = sent[0].text();
+    for expected in [
+        "name=\"prompt\"\r\n\r\na cat\r\n",
+        "name=\"output_format\"\r\n\r\nwebp\r\n",
+        "name=\"aspect_ratio\"\r\n\r\n16:9\r\n",
+        "name=\"negative_prompt\"\r\n\r\nblur\r\n",
+        "name=\"seed\"\r\n\r\n4294967294\r\n",
+        "name=\"style_preset\"\r\n\r\nanime\r\n",
+    ] {
+        assert!(body.contains(expected), "{expected}");
+    }
+    for absent in [
+        "name=\"model\"",
+        "name=\"size\"",
+        "name=\"n\"",
+        "name=\"response_format\"",
+    ] {
+        assert!(!body.contains(absent), "{absent}");
+    }
+}
+
+#[tokio::test]
+async fn stability_generate_routes_each_model_to_its_endpoint() {
+    let cases = [
+        ("sd3", "sd3", None),
+        ("SD3", "sd3", None),
+        ("sd3.5-large", "sd3", Some("sd3.5-large")),
+        ("sd3.5-large-turbo", "sd3", Some("sd3.5-large-turbo")),
+        ("sd3.5-medium", "sd3", Some("sd3.5-medium")),
+        ("sd3-large", "sd3", Some("sd3-large")),
+        ("sd3-large-turbo", "sd3", Some("sd3-large-turbo")),
+        ("sd3-medium", "sd3", Some("sd3-medium")),
+        ("stable-image-ultra", "ultra", None),
+        ("stable-image-core", "core", None),
+    ];
+    for (model, endpoint, named) in cases {
+        let rig = StabilityRig::new(model).await;
+        rig.answer_image(PNG_HEAD);
+        rig.generate(json!({})).await.unwrap();
+        let sent = rig.server.requests();
+        assert_eq!(
+            sent[0].path,
+            format!("/v2beta/stable-image/generate/{endpoint}"),
+            "{model}"
+        );
+        let body = sent[0].text();
+        match named {
+            Some(name) => assert!(
+                body.contains(&format!("name=\"model\"\r\n\r\n{name}\r\n")),
+                "{model}"
+            ),
+            None => assert!(!body.contains("name=\"model\""), "{model}"),
+        }
+        assert!(
+            body.contains("name=\"output_format\"\r\n\r\npng\r\n"),
+            "{model}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stability_generate_refuses_what_its_form_cannot_carry_before_sending() {
+    let refused: [(&str, Value); 22] = [
+        ("stable-image-core", json!({"n": 2})),
+        ("stable-image-core", json!({"stream": true})),
+        ("stable-image-core", json!({"response_format": "url"})),
+        ("stable-image-core", json!({"size": "1536x1024"})),
+        ("stable-image-core", json!({"size": "auto"})),
+        (
+            "stable-image-core",
+            json!({"size": "1024x1024", "aspect_ratio": "1:1"}),
+        ),
+        ("stable-image-core", json!({"aspect_ratio": "7:3"})),
+        ("stable-image-core", json!({"aspect_ratio": 1})),
+        ("stable-image-core", json!({"output_format": "gif"})),
+        ("stable-image-core", json!({"seed": 4294967295u64})),
+        ("stable-image-core", json!({"seed": -1})),
+        ("stable-image-core", json!({"seed": "1"})),
+        ("stable-image-core", json!({"style_preset": "Anime"})),
+        ("stable-image-core", json!({"style_preset": ""})),
+        ("stable-image-core", json!({"negative_prompt": 3})),
+        (
+            "stable-image-core",
+            json!({"negative_prompt": "x".repeat(10_001)}),
+        ),
+        ("stable-image-core", json!({"quality": "hd"})),
+        ("stable-image-core", json!({"mode": "image-to-image"})),
+        ("stable-image-core", json!({"strength": 0.5})),
+        ("stability-unknown", json!({})),
+        ("sd3.5-large-x", json!({})),
+        ("stable-image-core-v2", json!({})),
+    ];
+    for (model, extra) in refused {
+        let rig = StabilityRig::new(model).await;
+        let error = rig.generate(extra.clone()).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::BadRequest, false),
+            "{model} {extra}"
+        );
+        assert!(rig.server.requests().is_empty(), "{model} {extra}");
+    }
+}
+
+#[tokio::test]
+async fn stability_generate_accepts_the_largest_seed_and_the_longest_negative_prompt() {
+    let rig = StabilityRig::new("stable-image-core").await;
+    rig.answer_image(PNG_HEAD);
+    rig.generate(json!({"seed": 0, "negative_prompt": "x".repeat(10_000)}))
+        .await
+        .unwrap();
+    let rig = StabilityRig::new("stable-image-core").await;
+    rig.answer_image(b"\xff\xd8\xffjpeg");
+    rig.generate(json!({"seed": 4294967294u64, "size": "256x256"}))
+        .await
+        .unwrap();
+    assert!(
+        rig.server.requests()[0]
+            .text()
+            .contains("name=\"aspect_ratio\"\r\n\r\n1:1\r\n")
+    );
+}
+
+#[tokio::test]
+async fn stability_generate_fails_closed_unless_the_answer_is_a_successful_bounded_image() {
+    use base64::Engine;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let oversized = encode(&[PNG_HEAD, &vec![0u8; 32 * 1024 * 1024]].concat());
+    let valid = encode(PNG_HEAD);
+    let answers = [
+        json!({"image": valid}),
+        json!({"image": valid, "finish_reason": "ERROR"}),
+        json!({"image": valid, "finish_reason": "success"}),
+        json!({"image": valid, "finish_reason": "SUCCESS", "errors": ["bad"]}),
+        json!({"finish_reason": "SUCCESS"}),
+        json!({"image": "", "finish_reason": "SUCCESS"}),
+        json!({"image": "***", "finish_reason": "SUCCESS"}),
+        json!({"image": encode(b"GIF89a"), "finish_reason": "SUCCESS"}),
+        json!({"image": oversized, "finish_reason": "SUCCESS"}),
+        json!({"errors": ["quota"]}),
+        json!([]),
+    ];
+    for answer in answers {
+        let rig = StabilityRig::new("stable-image-core").await;
+        rig.answer(answer.clone());
+        let error = rig.generate(json!({})).await.unwrap_err();
+        assert_eq!(
+            (error.class, error.sent),
+            (UpstreamErrorClass::Server, true),
+            "{}",
+            answer.to_string().chars().take(80).collect::<String>()
+        );
+    }
+}
+
+#[tokio::test]
+async fn stability_generate_answers_a_filtered_image_as_a_refused_request() {
+    let rig = StabilityRig::new("stable-image-core").await;
+    rig.answer(json!({"finish_reason": "CONTENT_FILTERED", "image": "AAAA"}));
+    let error = rig.generate(json!({})).await.unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::BadRequest, true)
+    );
+}
+
+#[tokio::test]
+async fn stability_generate_accepts_a_webp_answer_at_the_size_limit() {
+    let rig = StabilityRig::new("stable-image-core").await;
+    let mut image = b"RIFF\0\0\0\0WEBP".to_vec();
+    image.resize(32 * 1024 * 1024, 0);
+    rig.answer_image(&image);
+    let (response, _) = rig
+        .generate(json!({"output_format": "webp"}))
+        .await
+        .unwrap();
+    assert_eq!(response.data.len(), 1);
+}
