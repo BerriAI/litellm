@@ -12,7 +12,9 @@ pub use call::{
     AgentCalls, AgentRequest, AgentResponse,
 };
 pub use flows::AgentFlows;
-pub use kill_switch::{AgentCredentials, CredentialOwner, CredentialsUnavailable, Fired};
+pub use kill_switch::{
+    AgentCredentials, CredentialOwner, CredentialsUnavailable, Fired, SnapshotAgentCredentials,
+};
 pub use litellm_ports::config::Grantee;
 pub use litellm_ports::platform::{AgentGrant, Created};
 pub use sealer::SystemTeamSealer;

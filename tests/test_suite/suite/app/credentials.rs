@@ -867,3 +867,90 @@ async fn oidc_and_saml_credentials_open_through_the_same_provider_secrets() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn agent_credentials_report_the_owner_and_open_only_api_key_secrets() {
+    use litellm_app::agents::{AgentCredentials, CredentialsUnavailable, SnapshotAgentCredentials};
+
+    bounded(async {
+        let h = harness("cred_agent_credentials").await;
+        let org = h.org("acme").await;
+        let org_key = random_key();
+        let org_id = h
+            .create_api_key(ConfigScope::Org(org), "org-key", &org_key)
+            .await
+            .unwrap();
+        let global_key = random_key();
+        let global_id = h
+            .create_api_key(ConfigScope::Global, "global-key", &global_key)
+            .await
+            .unwrap();
+        let identity = h
+            .service
+            .create(
+                ConfigScope::Global,
+                None,
+                "hook-secret",
+                CredentialKind::IdentitySecret,
+                br#"{"secret":"signing-secret-1"}"#,
+                Vec::new(),
+                &kek(),
+            )
+            .await
+            .unwrap();
+        let reference = h
+            .create_api_key(ConfigScope::Global, "ref", "secret://env/OPENAI_API_KEY")
+            .await
+            .unwrap();
+
+        let (mut reloader, handle) = litellm_app::config::Reloader::new(
+            PgSnapshotSource::new(
+                &h.pools,
+                SecretValue::new(h._db.url()),
+                format!("litellm-test-agent-credentials-{}", Ulid::new()),
+            ),
+            litellm_infra_postgres::catalog::PgCatalogStore::new(
+                &h.pools,
+                Arc::new(litellm_app::UlidGen),
+            ),
+            litellm_app::SystemClock,
+            litellm_app::config::ReloadConfig {
+                check_interval: Duration::from_secs(3600),
+                deadline: Duration::from_secs(120),
+            },
+        );
+        reloader.start().await.unwrap();
+        let credentials =
+            SnapshotAgentCredentials::new(Arc::clone(&h.service), NoReferences, handle);
+
+        let owner = credentials.owner(org_id).await.unwrap().unwrap();
+        assert_eq!((owner.org, owner.user), (Some(org), None));
+        let owner = credentials.owner(global_id).await.unwrap().unwrap();
+        assert_eq!((owner.org, owner.user), (None, None));
+        assert!(
+            credentials
+                .owner(CredentialId::new(Ulid::new()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(
+            credentials.open_secret(org_id).await.unwrap().expose(),
+            org_key
+        );
+        assert_eq!(
+            credentials.open_secret(global_id).await.unwrap().expose(),
+            global_key
+        );
+        for unusable in [identity, reference, CredentialId::new(Ulid::new())] {
+            assert!(matches!(
+                credentials.open_secret(unusable).await,
+                Err(CredentialsUnavailable)
+            ));
+        }
+        h.close().await;
+    })
+    .await;
+}

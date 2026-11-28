@@ -160,9 +160,9 @@ async fn prompts_boundary_values_are_accepted() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
-async fn search_tools_admin_route_answers_the_platform_admin_and_refuses_everyone_else() {
-    let fx = Fixture::new("server_p9_search_tools_admin");
-    let server = fx.spawn("server_p9_search_tools_admin", &with_master_key(&fx), &[]);
+async fn p9_admin_routes_answer_the_platform_admin_and_refuse_everyone_else() {
+    let fx = Fixture::new("server_p9_admin_routes");
+    let server = fx.spawn("server_p9_admin_routes", &with_master_key(&fx), &[]);
     server.wait_ready(STARTUP).await.unwrap();
     let bearer = format!("Bearer {MASTER}");
     let auth = [("Authorization", bearer.as_str())];
@@ -181,20 +181,27 @@ async fn search_tools_admin_route_answers_the_platform_admin_and_refuses_everyon
     .await;
     assert_eq!(status, 201, "{body}");
 
-    for path in ["/admin/v1/search-tools", "/admin/v1/search-tools/providers"] {
+    let paths = [
+        "/admin/v1/search-tools",
+        "/admin/v1/search-tools/providers",
+        "/admin/v1/prompts",
+    ];
+    for path in paths {
         let (status, body) = http(&server, "GET", path, &auth, "").await;
         assert_eq!(status, 200, "{path}: {body}");
         let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(listed["items"], serde_json::json!([]), "{path}: {body}");
     }
 
-    let (status, body) = http(&server, "GET", "/admin/v1/search-tools", &[], "").await;
-    assert_eq!(status, 401, "{body}");
     let wrong = [(
         "Authorization",
         "Bearer p6-wiring-not-the-master-key-000000",
     )];
-    let (status, body) = http(&server, "GET", "/admin/v1/search-tools", &wrong, "").await;
-    assert_eq!(status, 401, "{body}");
+    for path in paths {
+        let (status, body) = http(&server, "GET", path, &[], "").await;
+        assert_eq!(status, 401, "{path}: {body}");
+        let (status, body) = http(&server, "GET", path, &wrong, "").await;
+        assert_eq!(status, 401, "{path}: {body}");
+    }
     assert!(!server.output_text().contains(MASTER));
 }
