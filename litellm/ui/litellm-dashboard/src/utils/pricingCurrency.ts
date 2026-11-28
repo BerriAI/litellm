@@ -37,33 +37,63 @@ export const formatEnteredPerMillion = (perToken: unknown): string | null => {
   return (Number(perToken) * 1_000_000).toFixed(2);
 };
 
-// Mirrors _PRICE_LIKE_NAME, _NESTED_PRICES and the table settings in
-// litellm/litellm_core_utils/deployment_pricing_currency.py
+// Mirrors the price families in litellm/litellm_core_utils/deployment_pricing_currency.py: only rate leaves
+// convert, so tier ranges, off-peak schedules and clip labels stay as they are.
 const PRICE_LIKE_KEY = /(?:^|_)cost(?:_|$)/;
-const PRICE_TABLE_KEYS = new Set([
-  "tiered_pricing",
-  "off_peak_pricing",
-  "search_context_cost_per_query",
-  "search_queries_cost_per_query",
-  "output_cost_per_video_clip",
+const TIERED_PRICING = "tiered_pricing";
+const OFF_PEAK_PRICING = "off_peak_pricing";
+const VIDEO_CLIP_PRICING = "output_cost_per_video_clip";
+const SEARCH_PRICE_TABLES = new Set(["search_context_cost_per_query", "search_queries_cost_per_query"]);
+const PRICE_TABLE_KEYS = new Set([TIERED_PRICING, OFF_PEAK_PRICING, VIDEO_CLIP_PRICING, ...SEARCH_PRICE_TABLES]);
+const TIER_BOUNDS = new Set(["range", "max_results_range"]);
+const OFF_PEAK_RATES = new Set([
+  "input_cost_per_token",
+  "output_cost_per_token",
+  "output_cost_per_reasoning_token",
+  "cache_read_input_token_cost",
+  "explicit_cache_read_input_token_cost",
+  "cache_creation_input_token_cost",
 ]);
-const UNPRICED_TABLE_KEYS = new Set(["range", "max_results_range", "hours_utc", "windows", "weekday_timezone"]);
-export const MODEL_INFO_PRICE_KEYS = new Set(["off_peak_pricing", "cost_per_ptu_per_hour"]);
+const SEARCH_CONTEXT_SIZES = new Set([
+  "search_context_size_low",
+  "search_context_size_medium",
+  "search_context_size_high",
+]);
+export const DEPLOYMENT_MODEL_INFO_PRICE_KEYS = new Set([OFF_PEAK_PRICING, "cost_per_ptu_per_hour"]);
 
 export const isPriceKey = (key: string): boolean => PRICE_LIKE_KEY.test(key) || PRICE_TABLE_KEYS.has(key);
 
-const inCurrency = (value: unknown, usdPerUnit: number): unknown => {
-  if (typeof value === "number") return value / usdPerUnit;
-  if (Array.isArray(value)) return value.map((entry) => inCurrency(entry, usdPerUnit));
-  if (value !== null && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, entry]) => [
-        key,
-        UNPRICED_TABLE_KEYS.has(key) ? entry : inCurrency(entry, usdPerUnit),
-      ]),
-    );
+const isTable = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+const amount = (value: unknown, usdPerUnit: number): unknown =>
+  typeof value === "number" ? value / usdPerUnit : value;
+
+const rateTable = (value: unknown, isRate: (key: string) => boolean, usdPerUnit: number): unknown =>
+  isTable(value)
+    ? Object.fromEntries(
+        Object.entries(value).map(([key, entry]) => [key, isRate(key) ? amount(entry, usdPerUnit) : entry]),
+      )
+    : value;
+
+const isTierRate = (key: string): boolean => !TIER_BOUNDS.has(key) && PRICE_LIKE_KEY.test(key);
+
+const priceInCurrency = (key: string, value: unknown, usdPerUnit: number): unknown => {
+  if (key === TIERED_PRICING) {
+    return Array.isArray(value) ? value.map((tier) => rateTable(tier, isTierRate, usdPerUnit)) : value;
   }
-  return value;
+  if (key === OFF_PEAK_PRICING) return rateTable(value, (rate) => OFF_PEAK_RATES.has(rate), usdPerUnit);
+  if (key === VIDEO_CLIP_PRICING) {
+    return isTable(value)
+      ? Object.fromEntries(
+          Object.entries(value).map(([duration, rates]) => [duration, rateTable(rates, () => true, usdPerUnit)]),
+        )
+      : value;
+  }
+  if (SEARCH_PRICE_TABLES.has(key) && isTable(value)) {
+    return rateTable(value, (size) => SEARCH_CONTEXT_SIZES.has(size), usdPerUnit);
+  }
+  return amount(value, usdPerUnit);
 };
 
 export const pricesInSourceCurrency = (
@@ -76,7 +106,7 @@ export const pricesInSourceCurrency = (
   return Object.fromEntries(
     Object.entries(section).map(([key, value]) => [
       key,
-      !isPriceKey(key) ? value : key in entered ? entered[key] : inCurrency(value, usdPerUnit),
+      !isPriceKey(key) ? value : key in entered ? entered[key] : priceInCurrency(key, value, usdPerUnit),
     ]),
   );
 };

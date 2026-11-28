@@ -489,6 +489,7 @@ def cost_per_token(
     custom_cost_per_token: CostPerToken | None = None,
     custom_cost_per_second: float | None = None,
     requested_model_info_override: ModelInfo | None = None,
+    override_priced_by_call_type: bool = False,
     ### NUMBER OF QUERIES ###
     number_of_queries: int | None = None,
     ### USAGE OBJECT ###
@@ -602,11 +603,11 @@ def cost_per_token(
     if response_cost is not None:
         return response_cost[0], response_cost[1]
 
-    if (
-        requested_model_info_override is not None
-        and call_type not in _CALL_TYPES_PRICED_BY_THEIR_OWN_BRANCH
-        and not is_decisions_call_type(call_type)
-    ):
+    priced_by_call_type: Final = override_priced_by_call_type and (
+        call_type in _CALL_TYPES_PRICED_BY_THEIR_OWN_BRANCH or is_decisions_call_type(call_type)
+    )
+    branch_model_info: Final = requested_model_info_override if priced_by_call_type else None
+    if requested_model_info_override is not None and not priced_by_call_type:
         per_second: Final = _per_second_pricing_cost_from_info(
             requested_model_info_override, response_time_ms, audio_transcription_file_duration
         )
@@ -715,7 +716,7 @@ def cost_per_token(
             lyria_generation_cost: Final = get_vertex_ai_lyria_generation_cost(model=model_without_prefix)
             if lyria_generation_cost is not None:
                 return 0.0, lyria_generation_cost
-        speech_model_info: Final = requested_model_info_override or cached_get_model_info_helper(
+        speech_model_info: Final = branch_model_info or cached_get_model_info_helper(
             model=model_without_prefix,
             custom_llm_provider=custom_llm_provider,
             preserve_unset_costs=True,
@@ -734,7 +735,7 @@ def cost_per_token(
                 prompt_characters=prompt_characters,
                 completion_characters=0,
                 custom_prompt_cost=(
-                    speech_model_info.get("input_cost_per_character") if requested_model_info_override else None
+                    speech_model_info.get("input_cost_per_character") if branch_model_info else None
                 ),
                 custom_completion_cost=0,
             )
@@ -751,7 +752,7 @@ def cost_per_token(
                 custom_llm_provider=custom_llm_provider,
                 service_tier=service_tier,
                 data_residency=data_residency,
-                model_info=requested_model_info_override,
+                model_info=branch_model_info,
             )
 
         return prompt_cost, completion_cost
@@ -760,7 +761,7 @@ def cost_per_token(
             model=model,
             custom_llm_provider=custom_llm_provider,
             billed_units=rerank_billed_units,
-            model_info=requested_model_info_override,
+            model_info=branch_model_info,
         )
     elif call_type == "avector_store_search" or call_type == "vector_store_search":
         return vector_store_search_cost(
@@ -785,7 +786,7 @@ def cost_per_token(
             usage=usage_block,
             model=model,
             custom_llm_provider=custom_llm_provider,
-            model_info=requested_model_info_override,
+            model_info=branch_model_info,
             data_residency=data_residency,
             vertex_location=vertex_location,
         )
@@ -2171,6 +2172,7 @@ def completion_cost(
     custom_cost_per_token: CostPerToken | None = None,
     custom_cost_per_second: float | None = None,
     requested_model_info_override: ModelInfo | None = None,
+    override_priced_by_call_type: bool = False,
     optional_params: dict[str, object] | None = None,
     custom_pricing: bool | None = None,
     base_model: str | None = None,
@@ -2229,6 +2231,7 @@ def completion_cost(
                         n=n,
                         custom_cost_per_token=custom_cost_per_token,
                         requested_model_info_override=requested_model_info_override,
+                        override_priced_by_call_type=override_priced_by_call_type,
                         custom_cost_per_second=custom_cost_per_second,
                         optional_params=optional_params,
                         custom_pricing=custom_pricing,
@@ -2729,6 +2732,7 @@ def completion_cost(
                     custom_cost_per_second=custom_cost_per_second,
                     custom_cost_per_token=custom_cost_per_token,
                     requested_model_info_override=requested_model_info_override,
+                    override_priced_by_call_type=override_priced_by_call_type,
                     prompt_characters=prompt_characters,
                     completion_characters=completion_characters,
                     cache_creation_input_tokens=cache_creation_input_tokens,
@@ -2913,6 +2917,7 @@ def response_cost_calculator(
     custom_cost_per_token: CostPerToken | None = None,
     custom_cost_per_second: float | None = None,
     requested_model_info_override: ModelInfo | None = None,
+    override_priced_by_call_type: bool = False,
 ) -> float:
     """
     Returns
@@ -2970,6 +2975,7 @@ def response_cost_calculator(
                 base_model=base_model,
                 custom_cost_per_token=custom_cost_per_token,
                 requested_model_info_override=requested_model_info_override,
+                override_priced_by_call_type=override_priced_by_call_type,
                 custom_cost_per_second=custom_cost_per_second,
                 prompt=prompt,
                 standard_built_in_tools_params=standard_built_in_tools_params,

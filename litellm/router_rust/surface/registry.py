@@ -646,7 +646,7 @@ def _selected_catalog_entry(
         return _backend_model_info(host, backend_model, custom_llm_provider)
     except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped backend model
         return MappingProxyType(
-            {"key": backend_model, "litellm_provider": custom_llm_provider, "max_tokens": None, "mode": None}
+            {"key": backend_model, **({} if custom_llm_provider is None else {"litellm_provider": custom_llm_provider})}
         )
 
 

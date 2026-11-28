@@ -20573,9 +20573,7 @@
       "deleteSuccess": "模型已删除",
       "deleteFailed": "模型删除失败。",
       "pricing": {
-        "price_outside_pricing_fields": "Model Info 中的 {{fields}} 仅供参考。请在 LiteLLM Params 中以部署的货币设置部署自己的价格。",
-        "entries_outside_pricing_fields": "更改货币需要为 {{fields}} 提供值，但表单中没有该字段。请以新货币将其添加到 LiteLLM Params 或 Model Info，或将其清除。",
-        "prices_edited_with_first_currency": "请先保存新货币，再编辑 {{fields}}，这样这些价格会按该货币读取。"
+        "entries_outside_pricing_fields": "更改货币需要在 Model Info 中为 {{fields}} 提供值。请以新货币在其中添加，或通过 API 将其清除。"
       }
     }
   },

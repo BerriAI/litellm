@@ -20573,9 +20573,7 @@
       "deleteSuccess": "Model deleted successfully",
       "deleteFailed": "Failed to delete model",
       "pricing": {
-        "price_outside_pricing_fields": "{{fields}} in Model Info is shown for reference. Set the deployment's own price in LiteLLM Params, in the deployment's currency.",
-        "entries_outside_pricing_fields": "Changing the currency needs a value for {{fields}}, which is not in the form. Add it to LiteLLM Params or Model Info in the new currency, or clear it.",
-        "prices_edited_with_first_currency": "Save the new currency first, then edit {{fields}}, so those prices are read in that currency."
+        "entries_outside_pricing_fields": "Changing the currency needs a value for {{fields}} in Model Info. Add it there in the new currency, or clear it through the API."
       }
     }
   },

@@ -13692,25 +13692,37 @@ def test_completion_cost_leaves_to_python_a_claude_call_main_prices_another_way(
     assert _rust_priced(response, tools_params, reported_cost_applies) is None
 
 
-def test_speech_is_priced_per_character_from_a_call_price_entry():
+@pytest.mark.parametrize(
+    ("held", "expected"),
+    [(True, (pytest.approx(0.01), 0.0)), (False, (0.0, 0.0))],
+    ids=["held-deployment-prices", "plain-override"],
+)
+def test_speech_reads_per_character_prices_from_held_deployment_prices_only(held, expected):
     prompt_cost, completion_cost = cost_per_token(
         model="tts-1",
         custom_llm_provider="openai",
         call_type="speech",
         prompt_characters=100,
         requested_model_info_override={"input_cost_per_character": 1e-04},
+        override_priced_by_call_type=held,
     )
 
-    assert (prompt_cost, completion_cost) == (pytest.approx(0.01), 0.0)
+    assert (prompt_cost, completion_cost) == expected
 
 
-def test_rerank_is_priced_per_query_from_a_call_price_entry():
+@pytest.mark.parametrize(
+    ("held", "expected"),
+    [(True, (1.0, 0.0)), (False, (0.0, 0.0))],
+    ids=["held-deployment-prices", "plain-override"],
+)
+def test_rerank_reads_per_query_prices_from_held_deployment_prices_only(held, expected):
     prompt_cost, completion_cost = cost_per_token(
         model="rerank-v3.5",
         custom_llm_provider="cohere",
         call_type="rerank",
         rerank_billed_units={"search_units": 2},
         requested_model_info_override={"input_cost_per_query": 0.5},
+        override_priced_by_call_type=held,
     )
 
-    assert (prompt_cost, completion_cost) == (1.0, 0.0)
+    assert (prompt_cost, completion_cost) == expected

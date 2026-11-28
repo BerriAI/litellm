@@ -2863,6 +2863,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 "custom_cost_per_token": self.custom_cost_per_token if custom_pricing else None,
                 "custom_cost_per_second": self.custom_cost_per_second if custom_pricing else None,
                 "requested_model_info_override": self.deployment_price_entry() if custom_pricing else None,
+                "override_priced_by_call_type": bool(custom_pricing) and self.holds_deployment_prices(),
                 "prompt": prompt,
                 "standard_built_in_tools_params": self.standard_built_in_tools_params,
                 "router_model_id": router_model_id,
@@ -3133,6 +3134,13 @@ class Logging(LiteLLMLoggingBaseClass):
     def set_per_call_pricing(self, custom_model_info: ModelInfo | None) -> None:
         """Price this call from its own full price entry instead of ``litellm.model_cost``."""
         self.custom_model_info = custom_model_info
+
+    def holds_deployment_prices(self) -> bool:
+        """Whether the router held the routed deployment's prices for this attempt."""
+        from litellm.litellm_core_utils.per_call_pricing import held_price_entry
+
+        params: Final = _LITELLM_PARAMS.validate_python(getattr(self, "litellm_params", None) or {})
+        return held_price_entry(params) is not None
 
     def deployment_price_entry(self) -> ModelInfo | None:
         """The call's own full price entry: the one its custom pricing set, else the USD prices the router held for

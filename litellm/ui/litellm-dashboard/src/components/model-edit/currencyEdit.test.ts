@@ -119,15 +119,6 @@ describe("currencyEdit", () => {
     expect(result.litellmParams).not.toHaveProperty("pricing_currency");
   });
 
-  it("refuses an edit of a price Model Info only shows for reference", () => {
-    expect(
-      edit(eurForm, [], {
-        modelInfo: { id: "m1", cost_per_ptu_per_hour: 5, input_cost_per_token: 0.000004 },
-        modelInfoEdited: true,
-      }),
-    ).toEqual({ kind: "refused", reason: "price_outside_pricing_fields", keys: ["input_cost_per_token"] });
-  });
-
   it("sends every price shown again when the currency changes", () => {
     const result = declared(
       edit({ ...eurForm, pricing_currency: "HUF", usd_per_currency_unit: "0.003" }, ["pricing_currency"]),
@@ -152,20 +143,6 @@ describe("currencyEdit", () => {
     expect(result.litellmParams).not.toHaveProperty("usd_per_currency_unit");
   });
 
-  it("refuses a currency change when an entered price is missing from the form", () => {
-    const withClipRates: PricingSource = {
-      ...eurSource,
-      litellm_params: { ...eurSource.litellm_params, output_cost_per_video_clip: { "5s": { "720p": 0.5 } } },
-    };
-
-    expect(
-      edit({ ...eurForm, pricing_currency: "HUF", usd_per_currency_unit: "0.003" }, ["pricing_currency"], {
-        source: withClipRates,
-        litellmParams: displayedLitellmParams(storedLitellmParams, eurSource),
-      }),
-    ).toEqual({ kind: "refused", reason: "entries_outside_pricing_fields", keys: ["output_cost_per_video_clip"] });
-  });
-
   it("gives a USD deployment a currency with every price shown, entered in that currency", () => {
     const usdDeployment = { source: null, storedModelInfo: { id: "m1" }, modelInfo: { id: "m1" } };
 
@@ -177,19 +154,78 @@ describe("currencyEdit", () => {
     });
   });
 
-  it("asks for the first currency to be saved before LiteLLM Params prices are edited", () => {
-    const usdDeployment = {
-      source: null,
-      storedModelInfo: { id: "m1" },
-      modelInfo: { id: "m1" },
-      litellmParams: { ...storedLitellmParams, tiered_pricing: [] },
+  it("sends a deliberately edited threshold price in Model Info as entered, marked in Model Info", () => {
+    const result = declared(
+      edit(eurForm, [], {
+        modelInfo: { id: "m1", cost_per_ptu_per_hour: 5, input_cost_per_token_above_200k_tokens: 0.000004 },
+        modelInfoEdited: true,
+      }),
+    );
+
+    expect(result.modelInfo).toEqual({
+      id: "m1",
+      input_cost_per_token_above_200k_tokens: 0.000004,
+      pricing_currency: "EUR",
+      usd_per_currency_unit: 1.2,
+    });
+  });
+
+  it("gives a USD deployment a currency with its tier and cache prices from LiteLLM Params as entered", () => {
+    const usdParams = { ...storedLitellmParams, cache_read_input_token_cost: 0.0000005 };
+    const result = declared(
+      edit(eurForm, ["pricing_currency"], {
+        source: null,
+        storedLitellmParams: usdParams,
+        litellmParams: usdParams,
+        storedModelInfo: { id: "m1" },
+        modelInfo: { id: "m1" },
+      }),
+    );
+
+    expect(result.litellmParams).toMatchObject({
+      tiered_pricing: [{ range: [0, 1000], input_cost_per_token: 0.0000012 }],
+      cache_read_input_token_cost: 0.0000005,
+      input_cost_per_token: 0.0000018,
+      pricing_currency: "EUR",
+      usd_per_currency_unit: 1.2,
+    });
+  });
+
+  it("resends an entered tier table with its ranges when a currency deployment switches to USD", () => {
+    const withTier: PricingSource = {
+      ...eurSource,
+      litellm_params: {
+        ...eurSource.litellm_params,
+        tiered_pricing: [{ range: [0, 1000], input_cost_per_token: 0.000001 }],
+      },
     };
 
-    expect(edit(eurForm, ["pricing_currency"], usdDeployment)).toEqual({
-      kind: "refused",
-      reason: "prices_edited_with_first_currency",
-      keys: ["tiered_pricing"],
+    const result = declared(
+      edit({ ...eurForm, pricing_currency: "USD" }, ["pricing_currency"], {
+        source: withTier,
+        litellmParams: displayedLitellmParams(storedLitellmParams, withTier),
+      }),
+    );
+
+    expect(result.litellmParams).toMatchObject({
+      tiered_pricing: [{ range: [0, 1000], input_cost_per_token: 0.000001 }],
+      pricing_currency: "USD",
     });
+  });
+
+  it("refuses a currency change when an entered Model Info price is missing from Model Info", () => {
+    const withOffPeak: PricingSource = {
+      ...eurSource,
+      model_info: { off_peak_pricing: { hours_utc: "00:00-06:00", input_cost_per_token: 0.000001 } },
+    };
+
+    expect(
+      edit({ ...eurForm, pricing_currency: "HUF", usd_per_currency_unit: "0.003" }, ["pricing_currency"], {
+        source: withOffPeak,
+        modelInfo: { id: "m1" },
+        modelInfoEdited: true,
+      }),
+    ).toEqual({ kind: "refused", reason: "entries_outside_pricing_fields", keys: ["off_peak_pricing"] });
   });
 
   it("keeps today's payload for a USD deployment that stays in USD", () => {

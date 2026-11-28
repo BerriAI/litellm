@@ -1,6 +1,6 @@
 import {
   isPriceKey,
-  MODEL_INFO_PRICE_KEYS,
+  DEPLOYMENT_MODEL_INFO_PRICE_KEYS,
   type PricingCurrency,
   type PricingSource,
 } from "@/utils/pricingCurrency";
@@ -10,14 +10,10 @@ import type { ModelEditSubmitValues, TouchedField, TouchedPricingField } from ".
 type Section = Record<string, unknown>;
 
 const PRICE_FIELDS = Object.keys(PRICE_KEYS) as TouchedPricingField[];
-const MAIN_PRICE_KEYS = new Set<string>(Object.values(PRICE_KEYS));
 const PTU_RATE_KEY = "cost_per_ptu_per_hour";
 const CONTROL_KEYS = new Set(["pricing_currency", "usd_per_currency_unit", "pricing_source"]);
 
-export type CurrencyEditRefusal =
-  | "price_outside_pricing_fields"
-  | "entries_outside_pricing_fields"
-  | "prices_edited_with_first_currency";
+export type CurrencyEditRefusal = "entries_outside_pricing_fields";
 
 export type CurrencyEdit =
   | { kind: "unchanged" }
@@ -109,15 +105,7 @@ export const currencyEdit = ({
     ...(sameJson(modelInfo[PTU_RATE_KEY], shownPtuRate) ? {} : { [PTU_RATE_KEY]: modelInfo[PTU_RATE_KEY] ?? null }),
   };
 
-  const displayOnly = Object.keys(infoPrices).filter((key) => !MODEL_INFO_PRICE_KEYS.has(key));
-  if (displayOnly.length > 0) {
-    return { kind: "refused", reason: "price_outside_pricing_fields", keys: displayOnly };
-  }
-  const editedOutsideFields = [...Object.keys(jsonPrices), ...Object.keys(infoPrices)];
-  if (source === null && editedOutsideFields.length > 0) {
-    return { kind: "refused", reason: "prices_edited_with_first_currency", keys: editedOutsideFields };
-  }
-  const sendsPrices = Object.keys(mainPrices).length + editedOutsideFields.length > 0;
+  const sendsPrices = [mainPrices, jsonPrices, infoPrices].some((prices) => Object.keys(prices).length > 0);
   if (!currencyChanged && !rateChanged && !sendsPrices) {
     return { kind: "declared", litellmParams: withoutPrices(litellmParams), modelInfo: withoutPrices(modelInfo) };
   }
@@ -126,26 +114,28 @@ export const currencyEdit = ({
   const recordedInfo = Object.keys(source?.model_info ?? {});
   const shownInfoNow = modelInfoEdited ? modelInfo : displayedModelInfo(storedModelInfo, source);
   const hidden = currencyChanged
-    ? [
-        ...recordedParams.filter((key) => !MAIN_PRICE_KEYS.has(key) && !(key in litellmParams)),
-        ...recordedInfo.filter((key) => key !== PTU_RATE_KEY && !(key in shownInfoNow)),
-      ]
+    ? recordedInfo.filter((key) => key !== PTU_RATE_KEY && !(key in shownInfoNow))
     : [];
   if (hidden.length > 0) return { kind: "refused", reason: "entries_outside_pricing_fields", keys: hidden };
 
+  const configuredInfo = [
+    ...new Set([
+      ...recordedInfo,
+      ...Object.keys(shownInfoNow).filter((key) => DEPLOYMENT_MODEL_INFO_PRICE_KEYS.has(key)),
+    ]),
+  ];
   const resentParams: Section = currencyChanged
     ? {
+        ...pick(litellmParams, Object.keys(litellmParams).filter(isPriceKey)),
         ...shownPrices(values, recordedParams),
-        ...pick(
-          litellmParams,
-          recordedParams.filter((key) => !MAIN_PRICE_KEYS.has(key)),
-        ),
       }
     : {};
   const resentInfo: Section = currencyChanged
     ? {
-        ...pick(shownInfoNow, recordedInfo),
-        ...(recordedInfo.includes(PTU_RATE_KEY) ? { [PTU_RATE_KEY]: modelInfo[PTU_RATE_KEY] ?? null } : {}),
+        ...pick(shownInfoNow, configuredInfo.filter((key) => key !== PTU_RATE_KEY)),
+        ...(configuredInfo.includes(PTU_RATE_KEY) || modelInfo[PTU_RATE_KEY] != null
+          ? { [PTU_RATE_KEY]: modelInfo[PTU_RATE_KEY] ?? null }
+          : {}),
       }
     : {};
   const paramsPrices = { ...resentParams, ...jsonPrices, ...mainPrices };

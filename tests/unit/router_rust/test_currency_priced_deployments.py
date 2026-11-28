@@ -199,3 +199,18 @@ def test_a_call_keeps_the_maintained_rate_it_was_routed_with_for_the_direction_i
     changed_in_place()
 
     assert _billed(logging_obj) == pytest.approx(10 * 1.2e-06 + 5 * routed_output_rate)
+
+
+def test_a_backend_missing_from_the_catalog_without_a_declared_provider_still_prices_the_call():
+    router: Final = Router(model_list=[_huf_entry()])
+    kwargs: Final[dict[str, object]] = {"metadata": {}}
+
+    logging_obj: Final = _shaped_logging(router, ("huf-deployment",), kwargs)
+    metadata: Final = kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    held: Final = metadata[DEPLOYMENT_PRICE_ENTRY_METADATA]
+    entry: Final = logging_obj.deployment_price_entry()
+
+    assert held.get("litellm_provider", "unset") is not None
+    assert entry is not None and entry["litellm_provider"] == "openai"
+    assert _billed(logging_obj) == pytest.approx(10 * 3e-06 + 5 * 6e-06)

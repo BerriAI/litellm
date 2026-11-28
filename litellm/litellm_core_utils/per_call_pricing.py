@@ -83,7 +83,9 @@ def per_call_model_info(
         "supported_openai_params": None,
     }
     catalog: Final = (
-        {**unmapped, **held} if held is not None else _live_catalog(model, custom_llm_provider, unmapped, registered)
+        {**unmapped, **_set_fields(held)}
+        if held is not None
+        else _live_catalog(model, custom_llm_provider, unmapped, registered)
     )
     zeroed: Final = zeroed_ptu_pricing(deployment, custom) if deployment is not None else None
     return _MODEL_INFO.validate_python(
@@ -122,6 +124,11 @@ def _tiers_with_flat_overrides(catalog: Mapping[str, object], custom: Mapping[st
     if not overrides or not isinstance(tiers, (list, tuple)) or not tiers:
         return {}
     return {"tiered_pricing": [{**tier, **overrides} for tier in _TIERS.validate_python(tiers)]}
+
+
+def _set_fields(held: Mapping[str, object]) -> Mapping[str, object]:
+    """The held entry, without an unknown provider or key that would hide the call's own."""
+    return {key: value for key, value in held.items() if value is not None or key not in ("litellm_provider", "key")}
 
 
 def _live_catalog(

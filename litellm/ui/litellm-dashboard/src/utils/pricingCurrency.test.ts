@@ -1,0 +1,67 @@
+import { describe, expect, it } from "vitest";
+import { pricesInSourceCurrency, type PricingSource } from "./pricingCurrency";
+
+const halfRateSource: PricingSource = {
+  currency: "EUR",
+  usd_per_currency_unit: "2",
+  litellm_params: { input_cost_per_token: 0.0000015 },
+  model_info: {},
+  revision: "r1",
+};
+
+describe("pricesInSourceCurrency", () => {
+  it("shows a recorded price exactly as it was entered", () => {
+    const shown = pricesInSourceCurrency(
+      { input_cost_per_token: 0.000003 },
+      halfRateSource.litellm_params,
+      halfRateSource,
+    );
+
+    expect(shown).toEqual({ input_cost_per_token: 0.0000015 });
+  });
+
+  it("converts only the rates of an off-peak block and keeps its schedule, weekdays included", () => {
+    const offPeak = {
+      hours_utc: "00:00-06:00",
+      weekday_timezone: "Europe/Budapest",
+      windows: [{ hours_utc: "00:00-23:59", weekdays: [6, 7] }],
+      input_cost_per_token: 0.000004,
+    };
+
+    expect(pricesInSourceCurrency({ off_peak_pricing: offPeak }, {}, halfRateSource)).toEqual({
+      off_peak_pricing: { ...offPeak, input_cost_per_token: 0.000002 },
+    });
+  });
+
+  it("converts the rates of each tier and keeps its token and result ranges", () => {
+    const tiers = [{ range: [0, 128000], max_results_range: [0, 10], input_cost_per_token: 0.000004 }];
+
+    expect(pricesInSourceCurrency({ tiered_pricing: tiers }, {}, halfRateSource)).toEqual({
+      tiered_pricing: [{ range: [0, 128000], max_results_range: [0, 10], input_cost_per_token: 0.000002 }],
+    });
+  });
+
+  it("converts search context sizes and clip rates and leaves other settings alone", () => {
+    expect(
+      pricesInSourceCurrency(
+        {
+          search_context_cost_per_query: { search_context_size_low: 0.02, note: 3 },
+          output_cost_per_video_clip: { "5s": { "720p": 0.5 } },
+          max_tokens: 4096,
+        },
+        {},
+        halfRateSource,
+      ),
+    ).toEqual({
+      search_context_cost_per_query: { search_context_size_low: 0.01, note: 3 },
+      output_cost_per_video_clip: { "5s": { "720p": 0.25 } },
+      max_tokens: 4096,
+    });
+  });
+
+  it("leaves every value as it is for a deployment priced in USD", () => {
+    const section = { input_cost_per_token: 0.000004, tiered_pricing: [] };
+
+    expect(pricesInSourceCurrency(section, {}, null)).toBe(section);
+  });
+});
