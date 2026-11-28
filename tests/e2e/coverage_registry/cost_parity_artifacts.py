@@ -19,9 +19,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -36,6 +38,7 @@ from coverage_registry.schema import (
     CostParitySources,
     LlmCell,
 )
+from e2e_config import PROVIDER_EDGE_HOST_OPT_IN_ENV
 from junit_properties import covers_from_item
 from llm_translation import test_cost_parity_chat_completions_e2e as chat_suite
 from llm_translation import test_cost_parity_google_e2e as google_suite
@@ -63,7 +66,16 @@ SUITES: Final = (
     realtime_suite,
     redacted_thinking_suite,
 )
-SCENARIOS: Final[tuple[Scenario, ...]] = tuple(scenario for suite in SUITES for scenario in suite.SCENARIOS)
+SCENARIOS: Final[tuple[Scenario, ...]] = (
+    *chat_suite.SCENARIOS,
+    *responses_suite.SCENARIOS,
+    *messages_suite.SCENARIOS,
+    *native_suite.SCENARIOS,
+    *google_suite.SCENARIOS,
+    *units_suite.SCENARIOS,
+    *realtime_suite.SCENARIOS,
+    *redacted_thinking_suite.SCENARIOS,
+)
 SUITE_FILES: Final = tuple(str(Path(suite.__file__ or "").resolve()) for suite in SUITES)
 REGISTRY_HEADER: Final = (
     "# Cost parity cells for the existing Gemini, Vertex Gemini, Bedrock and Azure translation scenarios.\n"
@@ -100,17 +112,39 @@ def registry_text() -> str:
     return REGISTRY_HEADER + "\n".join(_registry_row(scenario, check) for scenario, check in _cells()) + "\n"
 
 
+@dataclass(frozen=True, slots=True)
+class CollectedNode:
+    """A collected test node, the cells it covers, and whether the suite conftest
+    deselected it because an opt-in it needs (provider_edge_host) is unset."""
+
+    nodeid: str
+    cells: tuple[str, ...]
+    deselected: bool
+
+
 class _CollectedNodes:
-    """Pytest plugin: every collected node with the registry cells it declares."""
+    """Pytest plugin over a --collect-only run: the selected nodes, and the nodes the
+    conftest deselects for an unset opt-in, since the node map is the static
+    denominator whichever opt-ins this process happens to have."""
 
     def __init__(self) -> None:
-        self.nodes: tuple[tuple[str, tuple[str, ...]], ...] = ()
+        self.deselected: tuple[CollectedNode, ...] = ()
+        self.selected: tuple[CollectedNode, ...] = ()
+
+    def pytest_deselected(self, items: Sequence[pytest.Item]) -> None:
+        self.deselected = (
+            *self.deselected,
+            *(CollectedNode(item.nodeid, covers_from_item(item), deselected=True) for item in items),
+        )
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
-        self.nodes = tuple((item.nodeid, covers_from_item(item)) for item in session.items)
+        self.selected = tuple(
+            CollectedNode(item.nodeid, covers_from_item(item), deselected=False) for item in session.items
+        )
 
 
-def collected_nodes() -> tuple[tuple[str, tuple[str, ...]], ...]:
+def collected_nodes() -> tuple[CollectedNode, ...]:
+    """Collects the suites without running a test: --collect-only never calls a test or fixture."""
     sink: Final = _CollectedNodes()
     with contextlib.redirect_stdout(io.StringIO()):
         exit_code: Final = pytest.main(
@@ -118,15 +152,31 @@ def collected_nodes() -> tuple[tuple[str, tuple[str, ...]], ...]:
             plugins=[sink],
         )
     assert exit_code == pytest.ExitCode.OK, f"collecting the cost parity suites exited {exit_code}"
-    return sink.nodes
+    return (*sink.selected, *sink.deselected)
 
 
-def node_map(collected: Sequence[tuple[str, tuple[str, ...]]]) -> CostParityNodeMap:
+def edge_host_opted_in() -> bool:
+    return bool(os.environ.get(PROVIDER_EDGE_HOST_OPT_IN_ENV))
+
+
+def node_map(collected: Sequence[CollectedNode], *, edge_opt_in: bool) -> CostParityNodeMap:
     """Every cost check node in registry order, read off a real collection, so a node the
-    suites do not collect, or a cell no node covers, fails here instead of in status."""
-    single: Final = tuple((nodeid, cells) for nodeid, cells in collected if len(cells) != 1)
+    suites do not collect, or a cell no node covers, fails here instead of in status.
+    Without the edge opt-in the conftest deselects exactly the edge scenarios' nodes,
+    and with it none, so the map is the same either way."""
+    nodeids: Final = tuple(node.nodeid for node in collected)
+    repeated: Final = sorted(nodeid for nodeid, count in Counter(nodeids).items() if count > 1)
+    assert not repeated, f"nodes collected more than once: {repeated}"
+    single: Final = tuple((node.nodeid, node.cells) for node in collected if len(node.cells) != 1)
     assert not single, f"cost parity nodes covering other than one cell: {single}"
-    nodes_by_cell: Final = {cells[0]: nodeid for nodeid, cells in collected}
+    edge_cells: Final = frozenset(scenario.cell_id(check) for scenario, check in _cells() if scenario.edge_host)
+    deselected: Final = frozenset(node.cells[0] for node in collected if node.deselected)
+    expected_deselected: Final = frozenset() if edge_opt_in else edge_cells
+    assert deselected == expected_deselected, (
+        f"deselected cells {sorted(deselected ^ expected_deselected)} differ from the edge opt-in "
+        f"({'set' if edge_opt_in else 'unset'})"
+    )
+    nodes_by_cell: Final = {node.cells[0]: node.nodeid for node in collected}
     assert len(nodes_by_cell) == len(collected), "two collected nodes cover the same cell"
     wanted: Final = tuple(scenario.cell_id(check) for scenario, check in _cells())
     missing: Final = sorted(frozenset(wanted) ^ frozenset(nodes_by_cell))
@@ -216,7 +266,9 @@ def drift() -> tuple[str, ...]:
     """What a regeneration would change, empty when every committed artifact is current."""
     inventory: Final = sources(_committed_sources())
     registry: Final = _registry_drift()
-    nodes: Final = CostParityNodeMap.model_validate_json(NODES_FILE.read_text()) != node_map(collected_nodes())
+    nodes: Final = CostParityNodeMap.model_validate_json(NODES_FILE.read_text()) != node_map(
+        collected_nodes(), edge_opt_in=edge_host_opted_in()
+    )
     return tuple(
         problem
         for problem, stale in (
@@ -233,7 +285,9 @@ def drift() -> tuple[str, ...]:
 def write() -> None:
     inventory: Final = sources(_committed_sources())
     REGISTRY_FILE.write_text(registry_text())
-    NODES_FILE.write_text(node_map(collected_nodes()).model_dump_json(indent=1) + "\n")
+    NODES_FILE.write_text(
+        node_map(collected_nodes(), edge_opt_in=edge_host_opted_in()).model_dump_json(indent=1) + "\n"
+    )
     SOURCES_FILE.write_text(inventory.model_dump_json(indent=1, exclude_defaults=True) + "\n")
     COVERAGE_DOC.write_text(coverage_doc(inventory))
 

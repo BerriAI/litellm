@@ -271,14 +271,14 @@ class Scenario:
         )
 
     def subject(self) -> Subject:
-        """Every deployment a turn reaches, in order and deduplicated: the scenario's own
-        and its legs, except legs kept off the key, which are decoys no turn reaches."""
+        """Every deployment a turn reaches: the scenario's own and its legs, except legs
+        kept off the key, which are decoys no turn reaches. Subject dedupes and sorts them."""
         exercised: Final = (self.deployment, *(self.legs if self.legs_on_key else ()))
         return Subject(
             domain=Domain.SPEND_BUDGETS,
             route=self.subject_route or _ROUTES[self.endpoint],
-            providers=tuple(dict.fromkeys(deployment.provider for deployment in exercised)),
-            models=tuple(dict.fromkeys(deployment.backend for deployment in exercised)),
+            providers=tuple(deployment.provider for deployment in exercised),
+            models=tuple(deployment.backend for deployment in exercised),
             capabilities=self.capabilities,
             mode=self.subject_mode or (Mode.STREAM if self.streaming == "stream" else Mode.NONSTREAM),
         )

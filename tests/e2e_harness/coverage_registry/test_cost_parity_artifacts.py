@@ -1,10 +1,20 @@
 from __future__ import annotations
 
+from itertools import product
 from pathlib import Path
 from typing import Final
 
 import pytest
-from coverage_registry.cost_parity_artifacts import E2E_DIR, SOURCES_FILE, drift, sources
+from coverage_registry.cost_parity_artifacts import (
+    E2E_DIR,
+    SCENARIOS,
+    SOURCES_FILE,
+    CollectedNode,
+    drift,
+    node_map,
+    sources,
+)
+from llm_translation.cost_parity import CHECKS
 from coverage_registry.schema import CostParitySource, CostParitySources
 
 COMMITTED: Final = CostParitySources.model_validate_json(SOURCES_FILE.read_text())
@@ -75,3 +85,55 @@ def test_every_inventoried_source_names_a_baseline_test_that_exists() -> None:
     missing: Final = sorted(entry.nodeid for entry in COMMITTED.sources if not _defines_test(entry.nodeid))
 
     assert not missing, f"source inventory nodes that name no test in their file: {missing}"
+
+
+PAIRS: Final = tuple(product(SCENARIOS, CHECKS))
+CELLS: Final = tuple(scenario.cell_id(check) for scenario, check in PAIRS)
+EDGE_CELLS: Final = frozenset(scenario.cell_id(check) for scenario, check in PAIRS if scenario.edge_host)
+
+
+def _collected(*, deselect: frozenset[str]) -> tuple[CollectedNode, ...]:
+    return tuple(CollectedNode(f"node[{cell}]", (cell,), deselected=cell in deselect) for cell in CELLS)
+
+
+def test_the_node_map_is_the_same_whether_or_not_the_edge_opt_in_is_set() -> None:
+    by_default: Final = node_map(_collected(deselect=EDGE_CELLS), edge_opt_in=False)
+    opted_in: Final = node_map(_collected(deselect=frozenset()), edge_opt_in=True)
+
+    assert EDGE_CELLS
+    assert by_default == opted_in
+    assert tuple(node.cell for node in by_default.nodes) == CELLS
+
+
+@pytest.mark.parametrize(
+    ("collected", "edge_opt_in", "failure"),
+    [
+        pytest.param(
+            tuple(node for node in _collected(deselect=EDGE_CELLS) if not node.deselected),
+            True,
+            "disagree on",
+            id="deselected_nodes_dropped",
+        ),
+        pytest.param(_collected(deselect=frozenset()), False, "differ from the edge opt-in", id="edge_nodes_selected"),
+        pytest.param(
+            _collected(deselect=EDGE_CELLS | {CELLS[0]}),
+            False,
+            "differ from the edge opt-in",
+            id="other_node_deselected",
+        ),
+        pytest.param(
+            _collected(deselect=EDGE_CELLS), True, "differ from the edge opt-in", id="opted_in_but_deselected"
+        ),
+        pytest.param(
+            (*_collected(deselect=EDGE_CELLS), _collected(deselect=EDGE_CELLS)[0]),
+            False,
+            "more than once",
+            id="node_collected_twice",
+        ),
+    ],
+)
+def test_a_collection_that_misses_or_misplaces_a_cost_node_is_rejected(
+    collected: tuple[CollectedNode, ...], edge_opt_in: bool, failure: str
+) -> None:
+    with pytest.raises(AssertionError, match=failure):
+        node_map(collected, edge_opt_in=edge_opt_in)

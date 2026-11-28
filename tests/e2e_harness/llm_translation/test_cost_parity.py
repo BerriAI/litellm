@@ -950,10 +950,11 @@ def _legged(*legs: Deployment, legs_on_key: bool = True) -> Scenario:
 
 
 def test_a_mixed_route_subject_names_every_provider_and_model_its_turns_reach() -> None:
+    """Subject holds its providers and models deduped and sorted, whichever leg came first."""
     subject: Final = _legged(BEDROCK_HAIKU).subject()
 
-    assert subject.providers == (Provider.GEMINI, Provider.BEDROCK)
-    assert subject.models == (GEMINI_FLASH.backend, BEDROCK_HAIKU.backend)
+    assert subject.providers == (Provider.BEDROCK, Provider.GEMINI)
+    assert subject.models == (BEDROCK_HAIKU.backend, GEMINI_FLASH.backend)
 
 
 def test_a_leg_on_the_scenarios_own_route_adds_no_duplicate_provider_or_model() -> None:
