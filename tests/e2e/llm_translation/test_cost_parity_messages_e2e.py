@@ -16,7 +16,7 @@ import io
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.resources import files
-from itertools import chain
+from itertools import chain, groupby
 from typing import Final
 
 import anthropic
@@ -265,10 +265,50 @@ class FrameMessage(BaseModel):
     usage: FrameUsage | None = None
 
 
+class FrameDelta(BaseModel):
+    text: str | None = None
+
+
 class StreamFrame(BaseModel):
     type: str = ""
     message: FrameMessage | None = None
     usage: FrameUsage | None = None
+    delta: FrameDelta | None = None
+
+
+COUNTING_TEXT: Final = frozenset("0123456789 \n")
+TRACE_TEXT_LIMIT: Final = 300
+
+
+def _counts(usage: FrameUsage | None) -> str:
+    if usage is None:
+        return "none"
+    return (
+        f"in={usage.input_tokens} out={usage.output_tokens} "
+        f"cache_read={usage.cache_read_input_tokens} cache_write={usage.cache_creation_input_tokens}"
+    )
+
+
+def _runs(types: Sequence[str]) -> str:
+    groups: Final = tuple((kind, len(tuple(run))) for kind, run in groupby(types))
+    return ", ".join(kind if count == 1 else f"{kind}*{count}" for kind, count in groups)
+
+
+def usage_trace(frames: Sequence[StreamFrame], *, unparsed: int = 0) -> str:
+    """A sanitized account of a cut counting stream for its failure message: the event
+    types in order, the usage counts on message_start and every message_delta, how
+    many frames did not parse, and the delivered text reduced to the digits, spaces
+    and newlines the count-to-100 fixture answers with. Nothing else of the stream is
+    kept, so no key, header, error payload or free text reaches a log."""
+    starts: Final = tuple(frame.message.usage for frame in frames if frame.type == "message_start" and frame.message)
+    deltas: Final = tuple(_counts(frame.usage) for frame in frames if frame.type == "message_delta")
+    text: Final = "".join(frame.delta.text or "" for frame in frames if frame.delta is not None)
+    counting: Final = "".join(char for char in text if char in COUNTING_TEXT)[:TRACE_TEXT_LIMIT]
+    return (
+        f"types=[{_runs(tuple(frame.type for frame in frames))}] unparsed={unparsed} "
+        f"message_start=[{', '.join(_counts(usage) for usage in starts)}] message_delta=[{', '.join(deltas)}] "
+        f"text={counting!r}"
+    )
 
 
 def _frame(data: str) -> StreamFrame | None:
@@ -320,7 +360,7 @@ def _cut_after_content_in_the_sdk(clients: Clients, key: str, model: str) -> tup
     assert cut is not None, "the edge cut the upstream, yet the SDK stream ended without raising"
     assert call_id, f"/v1/messages stream for {model} answered without x-litellm-call-id"
     frames: Final = tuple(StreamFrame.model_validate_json(event.model_dump_json()) for event in events)
-    return (Interrupted(call_id=call_id, usage=_delivered_usage(frames)),)
+    return (Interrupted(call_id=call_id, usage=_delivered_usage(frames), trace=usage_trace(frames)),)
 
 
 def _cut_after_content_as_sse(clients: Clients, key: str, model: str) -> tuple[Sent, ...]:
@@ -334,8 +374,10 @@ def _cut_after_content_as_sse(clients: Clients, key: str, model: str) -> tuple[S
         f"the cut stream was not an SSE stream ending in an error event: {outcome.status_code} {outcome.stream_error}"
     )
     assert outcome.call_id, f"/v1/messages stream for {model} answered without x-litellm-call-id"
-    frames: Final = tuple(frame for frame in map(_frame, outcome.stream_events) if frame is not None)
-    return (Interrupted(call_id=outcome.call_id, usage=_delivered_usage(frames)),)
+    parsed: Final = tuple(map(_frame, outcome.stream_events))
+    frames: Final = tuple(frame for frame in parsed if frame is not None)
+    trace: Final = usage_trace(frames, unparsed=len(parsed) - len(frames))
+    return (Interrupted(call_id=outcome.call_id, usage=_delivered_usage(frames), trace=trace),)
 
 
 def _refused_before_the_first_byte(error: anthropic.APIStatusError) -> Rejected:

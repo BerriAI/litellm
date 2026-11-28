@@ -2288,7 +2288,8 @@
     "llm.responses.azure_openai.basic.nonstream.calculation_default_rates_background_cancelled",
     "llm.responses.azure_openai.basic.nonstream.reconciliation_custom_rates_background_cancelled",
     "llm.responses.azure_openai.basic.nonstream.reconciliation_default_rates_background_cancelled"
-   ]
+   ],
+   "verification_gap": "calculation is skipped as blocked: the cancelled background response reports no usage, so no independent price exists for its partial work; attribution and reconciliation run, so this node is not fully verified"
   },
   {
    "nodeid": "llm_translation/test_token_counter_gemini_contents_e2e.py::TestGeminiContentsTokenCounting::test_contents_are_counted_by_the_provider_endpoint[gemini-3.8-flash]",

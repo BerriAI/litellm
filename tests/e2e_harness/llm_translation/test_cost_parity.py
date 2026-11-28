@@ -36,9 +36,10 @@ from e2e_http import (
     Success,
     UnknownApiError,
 )
-from llm_translation.cost_oracle import BilledUsage, MissingUsage, Rates, unit_usage
+from llm_translation.cost_oracle import BilledUsage, InconsistentUsage, MissingUsage, Rates, unit_usage
 from llm_translation.cost_parity import (
     CHECKS,
+    CUSTOM_GROUNDING_RATE,
     CUSTOM_INPUT_RATE,
     CUSTOM_OUTPUT_RATE,
     CUSTOM_UNIT_RATE,
@@ -60,7 +61,9 @@ from llm_translation.cost_parity import (
     assert_rollups_reconcile,
     assert_turns_attributed,
     assert_turns_billed_at_rates,
+    caller_issued,
     chat_billed_usage,
+    custom_rates,
     observe,
     scenario_params,
     turn_rows,
@@ -68,6 +71,7 @@ from llm_translation.cost_parity import (
 )
 from e2e_metadata import Provider
 from llm_translation.cost_parity_backends import BEDROCK_HAIKU, GEMINI_FLASH
+from llm_translation.test_cost_parity_messages_e2e import FrameDelta, FrameMessage, FrameUsage, StreamFrame, usage_trace
 from llm_translation.test_cost_parity_native_e2e import converse_stream_usage, invoke_stream_usage
 from llm_translation.test_cost_parity_responses_e2e import StoredResponses, stored_then_deleted
 from botocore.eventstream import ChecksumMismatch
@@ -649,7 +653,7 @@ def test_a_zero_spend_scenario_reconciles_against_counters_that_stayed_at_zero()
     [
         pytest.param(
             _proxy((TURN_ROW, AUDIT_ROW), export=(1, TOTAL), poll_timeout=0.0),
-            "counts 1 requests for the 2 spend rows",
+            "counts 1 requests for the 2 caller-issued",
             id="export_skips_a_row",
         ),
         pytest.param(_proxy((TURN_ROW,), export=(1, TOTAL * 2)), "aggregated spend", id="export_spend_drifts"),
@@ -690,6 +694,7 @@ class FakeStoredResponses:
     fail_at: Literal["create_before_id", "create_after_id", "retrieve", "none"] = "none"
     still_there_after_delete: bool = False
     deleted: list[str] = field(default_factory=list)  # mutable-ok: the fake's record of the deletes it received
+    retrieved: list[str] = field(default_factory=list)  # mutable-ok: the fake's record of the ids it was asked for
 
     def create(self, record: Callable[[str], None]) -> Turn:
         if self.fail_at == "create_before_id":
@@ -697,9 +702,10 @@ class FakeStoredResponses:
         record("resp_stored")
         if self.fail_at == "create_after_id":
             raise AssertionError("the create answered without x-litellm-call-id")
-        return Turn(request_id="resp_stored", call_id="call-create", usage=USAGE, header_cost=None)
+        return Turn(request_id="call-create", call_id="call-create", usage=USAGE, header_cost=None)
 
     def retrieve(self, response_id: str) -> tuple[str, str | None]:
+        self.retrieved.append(response_id)
         if self.fail_at == "retrieve":
             raise ConnectionError(f"retrieving {response_id} failed")
         return "completed", "call-retrieve"
@@ -709,6 +715,7 @@ class FakeStoredResponses:
         return "call-delete"
 
     def retrieve_missing(self, response_id: str) -> tuple[int, str | None]:
+        self.retrieved.append(response_id)
         return (200, None) if self.still_there_after_delete else (404, "call-gone")
 
     def calls(self) -> StoredResponses:
@@ -724,6 +731,16 @@ def test_a_stored_response_lifecycle_deletes_what_it_created_and_reports_each_fo
 
     assert provider.deleted == ["resp_stored"]
     assert turn.audit_call_ids == ("call-retrieve", "call-delete", "call-gone")
+
+
+def test_a_stored_response_is_billed_by_its_call_id_and_read_back_by_the_id_the_client_holds() -> None:
+    provider: Final = FakeStoredResponses()
+
+    turn: Final = stored_then_deleted(provider.calls())
+
+    assert (turn.request_id, turn.call_id) == ("call-create", "call-create")
+    assert provider.retrieved == ["resp_stored", "resp_stored"]
+    assert provider.deleted == ["resp_stored"]
 
 
 @pytest.mark.parametrize(
@@ -1042,14 +1059,31 @@ def test_only_the_four_container_calculation_checks_are_deferred_with_the_missin
     assert all(
         "code_interpreter_cost_per_session" in (scenario.calculation_deferred_reason or "") for scenario in containers
     )
-    assert tuple(deferral for deferral in _skipped("calculation") if deferral[0] not in source_skips) == tuple(
-        (scenario.id, scenario.calculation_deferred_reason or "") for scenario in containers
+    narrowed: Final = tuple(
+        scenario
+        for scenario in SCENARIOS
+        if scenario.calculation_deferred_reason or scenario.calculation_blocked_reason
     )
+    assert tuple(deferral for deferral in _skipped("calculation") if deferral[0] not in source_skips) == tuple(
+        (scenario.id, scenario.calculation_deferred_reason or scenario.calculation_blocked_reason or "")
+        for scenario in narrowed
+    )
+
+
+def test_only_the_cancelled_background_calculations_are_blocked_on_its_missing_usage() -> None:
+    blocked: Final = tuple(scenario for scenario in SCENARIOS if scenario.calculation_blocked_reason)
+
+    assert sorted(scenario.variant for scenario in blocked) == ["background_cancelled"] * 2
+    assert all("reports no usage" in (scenario.calculation_blocked_reason or "") for scenario in blocked)
 
 
 @pytest.mark.parametrize("check", ["attribution", "reconciliation"])
 def test_a_deferred_calculation_leaves_its_attribution_and_reconciliation_running(check: Check) -> None:
-    deferred: Final = frozenset(scenario.id for scenario in SCENARIOS if scenario.calculation_deferred_reason)
+    deferred: Final = frozenset(
+        scenario.id
+        for scenario in SCENARIOS
+        if scenario.calculation_deferred_reason or scenario.calculation_blocked_reason
+    )
 
     assert deferred
     assert not deferred & frozenset(param_id for param_id, _ in _skipped(check))
@@ -1255,9 +1289,7 @@ def test_legs_register_before_the_scenario_deployment_and_join_the_key_only_when
 
 
 def _registered_params(run: Lifecycle) -> LiteLLMParamsBody:
-    (body,) = run.bodies("/model/new")
-    assert isinstance(body, ModelNewBody), body
-    return body.litellm_params
+    return _registration(run).litellm_params
 
 
 def test_a_custom_token_scenario_registers_the_rates_it_then_expects() -> None:
@@ -1504,3 +1536,196 @@ def test_a_gateway_config_deployment_row_is_not_held_to_a_deployment_id() -> Non
     row: Final = _row(TURN.request_id, TOTAL, model_id="whatever-the-gateway-assigned")
 
     assert_turns_attributed(_proxy((row,)), _observation(TURN, who=gateway), ((row,),))
+
+
+MAPS_ENTRY: Final = CostMapEntry(
+    input_cost_per_token=2e-7,
+    output_cost_per_token=8e-7,
+    google_maps_grounding_cost_per_query=0.014,
+    web_search_billing_unit="per_query",
+)
+SEARCH_ENTRY: Final = CostMapEntry(
+    input_cost_per_token=2e-7,
+    output_cost_per_token=8e-7,
+    search_context_cost_per_query={"search_context_size_medium": 0.014},
+)
+
+
+def _registration(run: Lifecycle) -> ModelNewBody:
+    (body,) = run.bodies("/model/new")
+    assert isinstance(body, ModelNewBody), body
+    return body
+
+
+def test_custom_maps_grounding_registers_its_own_rate_with_the_backends_billing_unit() -> None:
+    run: Final = _observe(
+        _scenario(replace(GEMINI_FLASH, grounding="maps")),
+        cost_map=MappingProxyType({GEMINI_FLASH.cost_map_key: MAPS_ENTRY}),
+    )
+    body: Final = _registration(run)
+
+    assert run.observation is not None
+    assert body.litellm_params.google_maps_grounding_cost_per_query == CUSTOM_GROUNDING_RATE
+    assert body.model_info.web_search_billing_unit == "per_query"
+    assert run.observation.rates == replace(
+        custom_rates(), grounding_request=CUSTOM_GROUNDING_RATE, grounding_per_prompt=False
+    )
+
+
+def test_custom_search_grounding_registers_its_own_rate_billed_per_prompt_when_the_backend_names_no_unit() -> None:
+    run: Final = _observe(
+        _scenario(replace(GEMINI_FLASH, grounding="search")),
+        cost_map=MappingProxyType({GEMINI_FLASH.cost_map_key: SEARCH_ENTRY}),
+    )
+    body: Final = _registration(run)
+
+    assert run.observation is not None
+    assert body.litellm_params.search_context_cost_per_query == {"search_context_size_medium": CUSTOM_GROUNDING_RATE}
+    assert body.model_info.web_search_billing_unit == "per_prompt"
+    assert run.observation.rates == replace(
+        custom_rates(), grounding_request=CUSTOM_GROUNDING_RATE, grounding_per_prompt=True
+    )
+
+
+def test_default_grounding_registers_nothing_and_expects_the_cost_map_rate_and_unit() -> None:
+    run: Final = _observe(
+        _scenario(replace(GEMINI_FLASH, grounding="maps"), pricing="default"),
+        cost_map=MappingProxyType({GEMINI_FLASH.cost_map_key: MAPS_ENTRY}),
+    )
+    body: Final = _registration(run)
+
+    assert run.observation is not None
+    assert body.litellm_params.google_maps_grounding_cost_per_query is None
+    assert body.model_info.web_search_billing_unit is None
+    assert run.observation.rates == Rates(input=2e-7, output=8e-7, grounding_request=0.014, grounding_per_prompt=False)
+
+
+SETTLEMENT_ROW: Final = TURN_ROW.model_copy(
+    update={
+        "request_id": "resp_queued_background_cost",
+        "spend": 1e-5,
+        "metadata": SpendLogMetadata(litellm_call_id="call-poll", internal_call_origin="background_response_cost_poll"),
+    }
+)
+RETRY_ROW: Final = TURN_ROW.model_copy(
+    update={
+        "request_id": "chatcmpl-retried",
+        "spend": 2e-5,
+        "metadata": SpendLogMetadata(litellm_call_id="call-retry", billed_retry_attempt=True),
+    }
+)
+
+
+def test_the_export_counts_only_caller_rows_while_every_row_counts_toward_spend() -> None:
+    rows_on_key: Final = (TURN_ROW, SETTLEMENT_ROW, RETRY_ROW)
+    proxy: Final = _proxy(rows_on_key, export=(1, TOTAL + 1e-5 + 2e-5))
+
+    assert_rollups_reconcile(SpendClient(proxy), _observation(), ((TURN_ROW,),))
+
+
+@pytest.mark.parametrize(
+    ("export", "failure"),
+    [
+        pytest.param((3, TOTAL + 1e-5 + 2e-5), "counts 3 requests for the 1 caller-issued", id="internal_rows_counted"),
+        pytest.param((1, TOTAL), "aggregated spend", id="internal_spend_left_out"),
+    ],
+)
+def test_the_export_fails_when_it_counts_internal_rows_or_drops_their_spend(
+    export: tuple[int, float], failure: str
+) -> None:
+    proxy: Final = _proxy((TURN_ROW, SETTLEMENT_ROW, RETRY_ROW), export=export, poll_timeout=0.0)
+
+    with pytest.raises(AssertionError, match=failure):
+        assert_rollups_reconcile(SpendClient(proxy), _observation(), ((TURN_ROW,),))
+
+
+def _settled(*, blocked: str | None) -> Observation:
+    scenario: Final = Scenario(
+        endpoint="responses",
+        deployment=GEMINI_FLASH,
+        capability="basic",
+        streaming="nonstream",
+        pricing="custom",
+        sources=(),
+        drive=_never_driven,
+        call_id_in_metadata=False,
+        cost_header=False,
+        calculation_blocked_reason=blocked,
+    )
+    cancelled: Final = Turn(
+        request_id=SETTLEMENT_ROW.request_id or "", call_id="", usage=MissingUsage("usage"), header_cost=None
+    )
+    return _observation(cancelled, scenario=scenario)
+
+
+def test_a_blocked_turn_without_usage_is_still_attributed_by_identity_and_status() -> None:
+    settled: Final = SETTLEMENT_ROW.model_copy(update={"spend": 0.0})
+
+    assert_turns_attributed(_proxy((settled,)), _settled(blocked="blocked: no usage"), ((settled,),))
+
+
+def test_a_turn_without_usage_fails_attribution_unless_its_calculation_is_blocked() -> None:
+    settled: Final = SETTLEMENT_ROW.model_copy(update={"spend": 0.0})
+
+    with pytest.raises(AssertionError, match="cannot be billed"):
+        assert_turns_attributed(_proxy((settled,)), _settled(blocked=None), ((settled,),))
+
+
+@pytest.mark.parametrize(
+    ("metadata", "counted"),
+    [
+        pytest.param(None, True, id="no_metadata"),
+        pytest.param(SpendLogMetadata(), True, id="no_marker"),
+        pytest.param(SpendLogMetadata(internal_call_origin=""), True, id="empty_origin_is_external"),
+        pytest.param(SpendLogMetadata(internal_call_origin="background_response_cost_poll"), False, id="internal"),
+        pytest.param(SpendLogMetadata(billed_retry_attempt=False), True, id="not_a_retry"),
+        pytest.param(SpendLogMetadata(billed_retry_attempt=True), False, id="billed_retry"),
+    ],
+)
+def test_a_row_counts_as_a_caller_request_exactly_when_the_export_counts_it(
+    metadata: SpendLogMetadata | None, counted: bool
+) -> None:
+    assert caller_issued(TURN_ROW.model_copy(update={"metadata": metadata})) is counted
+
+
+def test_a_blocked_turn_with_inconsistent_usage_still_fails_attribution() -> None:
+    settled: Final = SETTLEMENT_ROW.model_copy(update={"spend": 0.0})
+    observation: Final = replace(
+        _settled(blocked="blocked: no usage"),
+        turns=(
+            Turn(
+                request_id=SETTLEMENT_ROW.request_id or "",
+                call_id="",
+                usage=InconsistentUsage("cached tokens above input"),
+                header_cost=None,
+            ),
+        ),
+    )
+
+    with pytest.raises(AssertionError, match="cannot be billed"):
+        assert_turns_attributed(_proxy((settled,)), observation, ((settled,),))
+
+
+def test_the_cut_stream_trace_keeps_only_types_usage_counts_and_counting_digits() -> None:
+    frames: Final = (
+        StreamFrame(type="message_start", message=FrameMessage(usage=FrameUsage(input_tokens=21, output_tokens=1))),
+        StreamFrame(type="content_block_start"),
+        StreamFrame(type="content_block_delta", delta=FrameDelta(text="1\n2\n")),
+        StreamFrame(type="content_block_delta", delta=FrameDelta(text="3 sk-live-secret Authorization: Bearer x\n")),
+        StreamFrame(type="message_delta", usage=FrameUsage(output_tokens=7)),
+    )
+
+    trace: Final = usage_trace(frames, unparsed=1)
+
+    assert trace == (
+        "types=[message_start, content_block_start, content_block_delta*2, message_delta] unparsed=1 "
+        "message_start=[in=21 out=1 cache_read=None cache_write=None] "
+        "message_delta=[in=None out=7 cache_read=None cache_write=None] "
+        "text='1\\n2\\n3    \\n'"
+    )
+
+
+def test_the_cut_stream_trace_caps_the_delivered_text() -> None:
+    frames: Final = (StreamFrame(type="content_block_delta", delta=FrameDelta(text="7" * 1000)),)
+
+    assert "7" * 300 + "'" in usage_trace(frames) and "7" * 301 not in usage_trace(frames)

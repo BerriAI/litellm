@@ -1583,7 +1583,8 @@
   {
    "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[azure_openai-basic-nonstream-default-background_cancelled]",
    "cell": "llm.responses.azure_openai.basic.nonstream.calculation_default_rates_background_cancelled",
-   "execution": "llm_translation/test_cost_parity_responses_e2e.py[azure_openai-basic-nonstream-default-background_cancelled]"
+   "execution": "llm_translation/test_cost_parity_responses_e2e.py[azure_openai-basic-nonstream-default-background_cancelled]",
+   "blocked_reason": "blocked: the cancelled background response reports no usage (the cancel returns usage null), so the proxy settles it at 0 and the partial work the provider may charge for has no observable count to price"
   },
   {
    "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[azure_openai-basic-nonstream-default-background_cancelled]",
@@ -1598,7 +1599,8 @@
   {
    "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_is_billed_at_the_independent_price_of_its_usage[azure_openai-basic-nonstream-custom-background_cancelled]",
    "cell": "llm.responses.azure_openai.basic.nonstream.calculation_custom_rates_background_cancelled",
-   "execution": "llm_translation/test_cost_parity_responses_e2e.py[azure_openai-basic-nonstream-custom-background_cancelled]"
+   "execution": "llm_translation/test_cost_parity_responses_e2e.py[azure_openai-basic-nonstream-custom-background_cancelled]",
+   "blocked_reason": "blocked: the cancelled background response reports no usage (the cancel returns usage null), so the proxy settles it at 0 and the partial work the provider may charge for has no observable count to price"
   },
   {
    "nodeid": "llm_translation/test_cost_parity_responses_e2e.py::TestResponsesCostParity::test_each_turn_has_one_spend_row_attributed_to_its_key_team_user_and_deployment[azure_openai-basic-nonstream-custom-background_cancelled]",

@@ -72,6 +72,10 @@ RETRIEVE: Final = "llm_translation/test_responses_retrieve_e2e.py::TestStoredRes
 CANCEL: Final = "llm_translation/test_responses_retrieve_e2e.py::TestBackgroundResponseCancel"
 LONG_TASK: Final = "Write a numbered list counting from 1 to 400, one number per line, with a short word after each."
 SETTLEMENT_SUFFIX: Final = "_background_cost"
+CANCELLED_USAGE_UNOBSERVED: Final = (
+    "blocked: the cancelled background response reports no usage (the cancel returns usage null), so the proxy "
+    "settles it at 0 and the partial work the provider may charge for has no observable count to price"
+)
 CONTAINERS: Final = "llm_translation/test_containers_e2e.py::TestAzureContainerFiles"
 CODE_INTERPRETER: Final[CodeInterpreter] = {"type": "code_interpreter", "container": {"type": "auto"}}
 CODE_INTERPRETER_PROMPT: Final = "Use python to compute 6*7 and reply with just the number."
@@ -118,9 +122,14 @@ def _billed(usage: ResponseUsage | None) -> Normalized:
 
 
 def _turn(response: Response, call_id: str | None, header_cost: str | None) -> Turn:
+    """Looked up by its call id: /spend/logs matches a request id against the row's
+    request_id or litellm_call_id column (spend_management_endpoints
+    _request_id_or_call_id_clause), and a Responses row can be filed under the
+    provider's id rather than the response id the client holds, which the stored
+    lifecycle keeps for its own retrieve and delete."""
     assert call_id, f"/v1/responses for {response.model} answered without x-litellm-call-id"
     return Turn(
-        request_id=response.id,
+        request_id=call_id,
         call_id=call_id,
         usage=_billed(response.usage),
         header_cost=None if header_cost is None else float(header_cost),
@@ -254,12 +263,13 @@ def stored_then_deleted(calls: StoredResponses) -> Turn:
     followed_up: Final[list[str | None]] = []  # mutable-ok: follow-up call ids, known only once each call answers
     try:
         turn: Final = calls.create(created.append)
-        status, retrieve_call_id = calls.retrieve(turn.request_id)
+        assert created, "the create answered without handing back a response id"
+        status, retrieve_call_id = calls.retrieve(created[-1])
         followed_up.append(retrieve_call_id)
-        assert status == "completed", f"stored response {turn.request_id} not retrievable: {status}"
+        assert status == "completed", f"stored response {created[-1]} not retrievable: {status}"
     finally:
         followed_up.extend(calls.delete(response_id) for response_id in created)
-    gone_status, gone_call_id = calls.retrieve_missing(turn.request_id)
+    gone_status, gone_call_id = calls.retrieve_missing(created[-1])
     assert 400 <= gone_status < 500, f"retrieve after delete expected a 4xx, got {gone_status}"
     followed_up.append(gone_call_id)
     return replace(turn, audit_call_ids=tuple(call_id for call_id in followed_up if call_id))
@@ -468,6 +478,7 @@ def _both(
     legs_on_key: bool = True,
     service_account_key: bool = False,
     calculation_deferred_reason: str | None = None,
+    calculation_blocked_reason: str | None = None,
 ) -> tuple[Scenario, Scenario]:
     def build(pricing: Pricing) -> Scenario:
         return Scenario(
@@ -475,6 +486,7 @@ def _both(
             legs=legs,
             legs_on_key=legs_on_key,
             calculation_deferred_reason=calculation_deferred_reason,
+            calculation_blocked_reason=calculation_blocked_reason,
             service_account_key=service_account_key,
             call_id_in_metadata=not settled,
             cost_header=not settled,
@@ -526,6 +538,7 @@ SCENARIOS: Final = (
         _cancelled_background,
         variant="background_cancelled",
         settled=True,
+        calculation_blocked_reason=CANCELLED_USAGE_UNOBSERVED,
     ),
     *_both(
         GEMINI_FLASH, "basic", "nonstream", (f"{RESPONSES}::test_responses_gemini_returns_completion",), _one_word()

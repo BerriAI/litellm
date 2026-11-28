@@ -193,6 +193,7 @@ def _node(nodeid: str, scenario: Scenario, check: Check) -> CostParityNode:
         cell=scenario.cell_id(check),
         execution=f"{nodeid.split('::', 1)[0]}[{scenario.id}]",
         deferred_reason=scenario.calculation_deferred_reason if check == "calculation" else None,
+        blocked_reason=scenario.calculation_blocked_reason if check == "calculation" else None,
     )
 
 
@@ -225,12 +226,16 @@ def sources(committed: CostParitySources) -> CostParitySources:
     uninventoried: Final = sorted(frozenset(cited) - frozenset(nodeids))
     assert not uninventoried, f"scenario sources missing from the source inventory: {uninventoried}"
     deferred: Final = frozenset(
-        chain.from_iterable(scenario.sources for scenario in SCENARIOS if scenario.calculation_deferred_reason)
+        chain.from_iterable(
+            scenario.sources
+            for scenario in SCENARIOS
+            if scenario.calculation_deferred_reason or scenario.calculation_blocked_reason
+        )
     )
     unflagged: Final = sorted(
         entry.nodeid for entry in committed.sources if entry.nodeid in deferred and not entry.verification_gap
     )
-    assert not unflagged, f"sources with a deferred check but no verification_gap: {unflagged}"
+    assert not unflagged, f"sources with a deferred or blocked check but no verification_gap: {unflagged}"
     return committed.model_copy(
         update={"sources": tuple(_resolved(entry, cited.get(entry.nodeid, ())) for entry in committed.sources)}
     )

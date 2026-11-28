@@ -1105,6 +1105,8 @@ class SpendLogMetadata(BaseModel):
     guardrail_information: list[GuardrailRunRecord] | None = None
     error_information: SpendLogErrorInformation | None = None
     litellm_call_id: str | None = None
+    internal_call_origin: str | None = None
+    billed_retry_attempt: bool | None = None
     cost_breakdown: SpendLogCostBreakdown | None = None
     additional_usage_values: SpendLogAdditionalUsage | None = None
 
@@ -1441,6 +1443,8 @@ class LiteLLMParamsBody(BaseModel):
     output_cost_per_image: float | None = None
     ocr_cost_per_page: float | None = None
     input_cost_per_second: float | None = None
+    search_context_cost_per_query: dict[str, float] | None = None
+    google_maps_grounding_cost_per_query: float | None = None
     input_cost_per_token_priority: float | None = None
     output_cost_per_token_priority: float | None = None
     input_cost_per_token_balanced: float | None = None
@@ -1494,6 +1498,7 @@ class ModelInfoBody(BaseModel):
     allowed_fails: int | None = None
     allowed_fails_policy: dict[str, int] | None = None
     token_count_model: TokenCountModelBody | None = None
+    web_search_billing_unit: Literal["per_prompt", "per_query"] | None = None
 
 
 class ModelNewBody(BaseModel):

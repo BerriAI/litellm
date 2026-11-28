@@ -90,6 +90,7 @@ CUSTOM_OUTPUT_RATE: Final = 7.3e-05
 CUSTOM_CACHE_READ_RATE: Final = 1.1e-05
 CUSTOM_CACHE_CREATION_RATE: Final = 4.3e-05
 CUSTOM_UNIT_RATE: Final = 0.37
+CUSTOM_GROUNDING_RATE: Final = 0.041
 
 ROLLUP_FLOOR: Final = 1 - 1e-6
 
@@ -116,10 +117,11 @@ class Deployment:
     `preconfigured_name` names a deployment the gateway config already serves, which
     the scenario calls as is instead of registering one. `unit_rate_field` names the
     cost-map and litellm_params field of a deployment billed per unit, not per token.
-    `grounding` names the grounding tool whose per-request fee the calls incur; that
-    fee always comes from the backend's cost map entry, because litellm prices built-in
-    tools from the model's cost map and not from a deployment's token override
-    (tool_call_cost_tracking.StandardBuiltInToolCostTracking._resolve_model_info).
+    `grounding` names the grounding tool whose per-request fee the calls incur, priced
+    from the cost entry of the model the call is billed as
+    (tool_call_cost_tracking.StandardBuiltInToolCostTracking._resolve_model_info): the
+    backend's cost map entry by default, the deployment's own entry with custom pricing,
+    which the custom variant gives its own grounding rate and the backend's billing unit.
     `runtime_params` builds the litellm_params at registration time, for a baseline
     that starts a provider edge in front of the backend (its shutdown deferred to the
     scenario's resources) or registers credentials read in the test process.
@@ -145,7 +147,7 @@ class Deployment:
 @dataclass(frozen=True, slots=True)
 class Turn:
     """`request_id` is the id the client looks the turn's spend row up by: the response
-    body id on chat completions, Messages and Responses, the x-litellm-call-id on
+    body id on chat completions and Messages, the x-litellm-call-id on Responses and on
     routes whose body carries no id (embeddings, native passthrough), which /spend/logs
     resolves through the row's call id when the row is filed under another id.
     `audit_call_ids` are the call ids of follow-up calls on the turn's resource
@@ -181,10 +183,13 @@ class Interrupted:
     already relayed (streaming_handler._record_partial_usage_for_failure, which
     prefers the usage the chunks report over a local count), so `usage` is the usage
     the delivered events reported. That is the proxy's partial accounting, which
-    says nothing about what the provider invoices for the cut call."""
+    says nothing about what the provider invoices for the cut call. `trace` is a
+    sanitized account of the delivered events (their order and usage counts) that only
+    the partial checks' failure messages print."""
 
     call_id: str
     usage: Normalized
+    trace: str = ""
 
     @property
     def request_id(self) -> str:
@@ -235,7 +240,10 @@ class Scenario:
     a team service-account key, which belongs to the team and no user, so its rows
     and rollups name no user. `calculation_deferred_reason` skips the calculation check
     alone, with that reason, for a confirmed product gap the user deferred; its full
-    price assertions stay as they are, and attribution and reconciliation still run."""
+    price assertions stay as they are, and attribution and reconciliation still run.
+    `calculation_blocked_reason` skips the calculation check alone where the usage it
+    would price is not observable, naming the missing observable; attribution, without
+    token counts it cannot know, and reconciliation still run."""
 
     endpoint: Endpoint
     deployment: Deployment
@@ -260,6 +268,7 @@ class Scenario:
     service_account_key: bool = False
     legs_on_key: bool = True
     calculation_deferred_reason: str | None = None
+    calculation_blocked_reason: str | None = None
 
     @property
     def id(self) -> str:
@@ -361,6 +370,11 @@ def scenario_params(scenarios: Sequence[Scenario], check: Check) -> tuple[Parame
                     if check == "calculation" and scenario.calculation_deferred_reason
                     else ()
                 ),
+                *(
+                    (pytest.mark.skip(reason=scenario.calculation_blocked_reason),)
+                    if check == "calculation" and scenario.calculation_blocked_reason
+                    else ()
+                ),
             ),
         )
         for scenario in scenarios
@@ -445,6 +459,21 @@ def _declared_rates(proxy: ProxyClient, scenario: Scenario, deployment: Deployme
     return replace(rates, code_interpreter_session=fee)
 
 
+def _with_custom_grounding(rates: Rates, entry: CostMapEntry, kind: Literal["search", "maps"] | None) -> Rates:
+    """A custom-priced deployment's cost entry holds only what it declares
+    (router_rust/surface/registry.deployment_model_cost_payload inherits no grounding
+    field), and with no grounding rate litellm falls back to Google's list price per
+    grounded prompt (llms/gemini/cost_calculator.py). The custom variant declares its
+    own rate and the backend's billing unit, so its grounding bills at a rate it chose."""
+    if kind is None:
+        return rates
+    return replace(
+        rates,
+        grounding_request=CUSTOM_GROUNDING_RATE,
+        grounding_per_prompt=(entry.web_search_billing_unit or "per_prompt") == "per_prompt",
+    )
+
+
 def _token_or_unit_rates(proxy: ProxyClient, scenario: Scenario, deployment: Deployment) -> DeclaredRates:
     unit_field: Final = deployment.unit_rate_field
     grounding: Final = deployment.grounding
@@ -454,7 +483,7 @@ def _token_or_unit_rates(proxy: ProxyClient, scenario: Scenario, deployment: Dep
     entry: Final = proxy.model_cost_map().get(key)
     assert entry is not None, f"{scenario.id}: the proxy's cost map has no entry {key}"
     if scenario.pricing == "custom":
-        return _with_grounding(custom_rates(), entry, grounding, key)
+        return _with_custom_grounding(custom_rates(), entry, grounding)
     if unit_field is None:
         return _with_grounding(cost_map_rates(entry, key), entry, grounding, key)
     rate: Final = _cost_map_unit_rate(entry, unit_field)
@@ -479,6 +508,21 @@ def _priced_params(params: LiteLLMParamsBody, rates: DeclaredRates, pricing: Pri
             )
 
 
+def _priced_grounding(
+    params: LiteLLMParamsBody, info: ModelInfoBody, rates: DeclaredRates, kind: Literal["search", "maps"] | None
+) -> tuple[LiteLLMParamsBody, ModelInfoBody]:
+    if kind is None or not isinstance(rates, Rates) or rates.grounding_request is None:
+        return params, info
+    unit: Final = "per_prompt" if rates.grounding_per_prompt else "per_query"
+    rate: Final = rates.grounding_request
+    grounded: Final = (
+        params.model_copy(update={"search_context_cost_per_query": {"search_context_size_medium": rate}})
+        if kind == "search"
+        else params.model_copy(update={"google_maps_grounding_cost_per_query": rate})
+    )
+    return grounded, info.model_copy(update={"web_search_billing_unit": unit})
+
+
 def _serving_deployment(
     proxy: ProxyClient,
     resources: ResourceManager,
@@ -497,12 +541,14 @@ def _serving_deployment(
     params: Final = (
         deployment.litellm_params if deployment.runtime_params is None else deployment.runtime_params(resources)
     )
+    priced: Final = _priced_params(params, rates, scenario.pricing)
+    registered, info = (
+        _priced_grounding(priced, deployment.model_info, rates, deployment.grounding)
+        if scenario.pricing == "custom"
+        else (priced, deployment.model_info)
+    )
     model_id: Final = proxy.register_model(
-        ModelNewBody(
-            model_name=model,
-            litellm_params=_priced_params(params, rates, scenario.pricing),
-            model_info=deployment.model_info,
-        ),
+        ModelNewBody(model_name=model, litellm_params=registered, model_info=info),
         provider_live=deployment.provider_live,
     )
     resources.defer(lambda: proxy.delete_model(model_id))
@@ -734,7 +780,7 @@ def _assert_partial_billed(
     row: Final = _only_row(label, cut, rows)
     assert same_cost(row.spend, expected.total), (
         f"{label}: the cut stream's failure row bills {row.spend}, not the partial usage it delivered, "
-        f"{usage} at {rates} = {expected.total}"
+        f"{usage} at {rates} = {expected.total}; delivered events: {cut.trace}"
     )
 
 
@@ -794,8 +840,13 @@ def _assert_turn_attributed(observation: Observation, index: int, turn: Turn, ro
     call_id: Final[Mapping[str, tuple[object, object]]] = (
         {"litellm_call_id": (stored_call_id, turn.call_id)} if observation.scenario.call_id_in_metadata else {}
     )
+    unpriceable: Final = observation.scenario.calculation_blocked_reason is not None and isinstance(
+        turn.usage, MissingUsage
+    )
     tokens: Final[Mapping[str, tuple[object, object]]] = (
-        MappingProxyType({}) if isinstance(turn.usage, UnitUsage) else _token_fields(row, _billed(label, turn))
+        MappingProxyType({})
+        if isinstance(turn.usage, UnitUsage) or unpriceable
+        else _token_fields(row, _billed(label, turn))
     )
     leg: Final = observation.leg(turn.leg)
     expected: Final = {
@@ -834,7 +885,10 @@ def _assert_partial_attributed(
         "status": (row.status, "failure"),
     }
     wrong: Final = {name: pair for name, pair in expected.items() if pair[0] != pair[1]}
-    assert not wrong, f"{label}: cut stream's failure row fields as (stored, expected) that disagree: {wrong}"
+    assert not wrong, (
+        f"{label}: cut stream's failure row fields as (stored, expected) that disagree: {wrong}; "
+        f"delivered events: {cut.trace}"
+    )
 
 
 def assert_turns_attributed(
@@ -949,11 +1003,19 @@ def _key_ledger(spend: SpendClient, observation: Observation) -> _KeyLedger:
     )
 
 
+def caller_issued(row: SpendLogRow) -> bool:
+    """A row the usage export counts as a request: not an internal sub-call or settlement
+    (metadata internal_call_origin) and not an earlier billed retry attempt, the two kinds
+    db_spend_update_writer counts toward spend but not toward api_requests."""
+    metadata: Final = row.metadata
+    return metadata is None or (not metadata.internal_call_origin and metadata.billed_retry_attempt is not True)
+
+
 def _export_counts_every_row(ledger: _KeyLedger, turn_ids: frozenset[str]) -> bool:
     return (
         ledger.export is not None
         and frozenset(row.request_id for row in ledger.rows) >= turn_ids
-        and ledger.export.metrics.api_requests == len(ledger.rows)
+        and ledger.export.metrics.api_requests == sum(caller_issued(row) for row in ledger.rows)
     )
 
 
@@ -963,8 +1025,9 @@ def assert_rollups_reconcile(
     """Every downstream surface against the sum of the rows on the scenario's key, not
     against the oracle, so a pricing failure in calculation cannot mask or fake this one.
     The usage export counts one request per caller-issued spend row
-    (db_spend_update_writer api_requests), so it must count the key's turn rows plus
-    whichever zero-spend follow-up rows the proxy wrote, and both are read until they agree."""
+    (db_spend_update_writer api_requests), so it must count the key's caller-issued rows,
+    turns and zero-spend follow-ups alike, while every row's spend, internal ones
+    included, counts toward the spend surfaces; both are read until they agree."""
     scenario: Final = observation.scenario
     billed: Final = tuple(
         _only_row(_label(observation, index), sent, found)
@@ -984,7 +1047,8 @@ def assert_rollups_reconcile(
     assert ledger.export is not None, f"{scenario.id}: /user/daily/activity/aggregated never listed the scenario's key"
     assert isinstance(outcome, Converged), (
         f"{scenario.id}: usage export counts {ledger.export.metrics.api_requests} requests for the "
-        f"{len(ledger.rows)} spend rows on the key {sorted(row.request_id or '' for row in ledger.rows)}"
+        f"{sum(caller_issued(row) for row in ledger.rows)} caller-issued of the {len(ledger.rows)} spend rows on the "
+        f"key {sorted(row.request_id or '' for row in ledger.rows)}"
     )
     total: Final = math.fsum(row.spend or 0.0 for row in ledger.rows)
     observed: Final = {

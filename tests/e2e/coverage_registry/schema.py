@@ -237,7 +237,9 @@ class CostParityNode(BaseModel):
     names the scenario run at one pricing variant whose single module-scoped execution
     its three checks share. `deferred_reason` is set where the user deferred the check
     for a confirmed product gap: the node carries a skip mark with that reason, so its
-    expected outcome is skipped, never passed, until the skip is removed with the fix."""
+    expected outcome is skipped, never passed, until the skip is removed with the fix.
+    `blocked_reason` is set where the check is skipped because what it would price is
+    not observable, naming the missing observable; its expected outcome is skipped too."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -245,12 +247,13 @@ class CostParityNode(BaseModel):
     cell: str
     execution: str
     deferred_reason: str | None = None
+    blocked_reason: str | None = None
 
 
 class CostParityNodeMap(BaseModel):
     """llm_cost_parity_nodes.json: the exact pytest nodeid of every cost parity check, so a
     status join reads a node's outcome without parsing its name. Version 2 added each
-    node's `execution` and `deferred_reason`."""
+    node's `execution`, `deferred_reason` and `blocked_reason`."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
