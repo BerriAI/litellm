@@ -25,20 +25,25 @@ use litellm_domain::cost::bound::{
     BoundInputs, Unboundable, UpperBound, output_cap, price_upper_bound, token_bound_usage,
 };
 use litellm_domain::cost::version::PriceVersion;
+use litellm_domain::decisions::ir::IrResponse;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
 use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by, stream_by};
+use litellm_infra_providers_core::decisions::{Wire, answer, request_body};
 use litellm_infra_providers_core::error::{classify, transport_error};
 use litellm_infra_providers_core::retry_after::retry_after;
 use litellm_infra_providers_core::stream::{Frame as Line, ndjson_frames};
 use litellm_infra_providers_core::transport::{PodRoute, Transport};
 use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::decisions::{DecisionsCall, DecisionsCaps, DecisionsProvider};
+use litellm_ports::media::MediaBody;
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, ChatProvider, CompletionProvider, CostBoundProvider,
     DeploymentView, EmbeddingsProvider, FrozenBody, FrozenRequest, ListedModel,
     ModelListingProvider, Outcome, ParamMatrix, PriceLookup, Protocol, ProtocolSet, Provider,
-    ProviderId, ProviderPorts, ResolvedCredentials, StreamItem, UpstreamError, upstream_model_of,
+    ProviderId, ProviderPorts, ResolvedCredentials, StreamItem, UnaryResult, UpstreamError,
+    upstream_model_of,
 };
 use litellm_protocol::{Extra, Nullable, chat, completions, embeddings};
 use litellm_util::secret::SecretValue;
@@ -60,6 +65,7 @@ pub const TOKENIZER: &str = "cl100k_base";
 pub const PARAM_DEFAULT_MAX_TOKENS: &str = "default_max_tokens";
 /// Deployment parameter: `options.num_ctx` sent with every generative call.
 pub const PARAM_NUM_CTX: &str = "num_ctx";
+const DECISIONS_PATH: &str = "/v1/systemone";
 const JSON: &str = "application/json";
 const NDJSON: &str = "application/x-ndjson";
 const ASSISTANT: &str = "assistant";
@@ -133,7 +139,10 @@ impl OllamaAdapter {
             embeddings: Some(Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
             count_tokens: None,
             models: Some(Arc::clone(&adapter) as Arc<dyn ModelListingProvider>),
-            families: litellm_ports::provider::FamilyPorts::default(),
+            families: litellm_ports::provider::FamilyPorts {
+                decisions: Some(Arc::clone(&adapter) as Arc<dyn DecisionsProvider>),
+                ..litellm_ports::provider::FamilyPorts::default()
+            },
             bound: adapter,
         }
     }
@@ -1435,6 +1444,26 @@ impl OllamaAdapter {
         embed_response(&bytes, &model, count, base64)
     }
 
+    async fn decide_call(
+        &self,
+        call: Call<'_, DecisionsCall>,
+    ) -> Result<(IrResponse, Usage), UpstreamError> {
+        let attempt = Attempt::of(&call);
+        let model = upstream_model_of(call.deployment.row, call.deployment.captured_model);
+        let request = call.request.request;
+        let body = request_body(Wire::SystemOne, &model, &request)?;
+        let out = self.post(&attempt, DECISIONS_PATH, &body, JSON)?;
+        let bytes = self
+            .exchange(
+                out,
+                &attempt.timeouts,
+                attempt.request_budget,
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        answer(Wire::SystemOne, &bytes, &request)
+    }
+
     async fn list(
         &self,
         d: &DeploymentView<'_>,
@@ -1506,7 +1535,8 @@ impl Provider for OllamaAdapter {
         let native = ProtocolSet::EMPTY
             .with(Protocol::Chat)
             .with(Protocol::TextCompletion)
-            .with(Protocol::Embeddings);
+            .with(Protocol::Embeddings)
+            .with(Protocol::Decisions);
         Capabilities {
             native,
             params: matrix(),
@@ -1549,6 +1579,16 @@ impl EmbeddingsProvider for OllamaAdapter {
     }
 }
 
+impl DecisionsProvider for OllamaAdapter {
+    fn caps(&self, _: &DeploymentView<'_>) -> DecisionsCaps {
+        DecisionsCaps::default()
+    }
+
+    fn decide<'a>(&'a self, call: Call<'a, DecisionsCall>) -> UnaryResult<'a, IrResponse> {
+        Box::pin(self.decide_call(call))
+    }
+}
+
 impl ModelListingProvider for OllamaAdapter {
     fn list_models<'a>(
         &'a self,
@@ -1582,6 +1622,9 @@ impl OllamaAdapter {
             FrozenBody::Embeddings(_) => return Ok(0),
             FrozenBody::Chat(body) => smaller(body.max_completion_tokens, body.max_tokens),
             FrozenBody::Completions(body) => body.max_tokens,
+            FrozenBody::Media(MediaBody::Decisions(call)) => {
+                Some(call.request.output_token_bound())
+            }
             FrozenBody::Messages(_)
             | FrozenBody::Responses(_)
             | FrozenBody::GenerateContent(_)

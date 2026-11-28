@@ -15,6 +15,8 @@ base_url_override = "deployment"
 [endpoint.paths]
 chat = "/chat/completions"
 models = "/models"
+audio_transcriptions = "/audio/transcriptions"
+audio_speech = "/audio/speech"
 
 [auth]
 kind = "header"
@@ -63,6 +65,15 @@ tool_schema_overhead = "context_window"
 reasoning_in_cap = false
 server_tools = "unbounded"
 file_input = "unbounded"
+
+# Q4 = https://console.groq.com/docs/api-reference#audio (checked 2026-11-11, doc, not recorded): both
+# endpoints are OpenAI shaped, the transcription response reports no usage (its `duration` is read
+# when the client asks for `verbose_json`), speech returns the audio bytes.
+[services.audio_transcription]
+units = "seconds"
+
+[services.audio_speech]
+units = "characters"
 
 [capabilities]
 tools = true

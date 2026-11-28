@@ -2,6 +2,7 @@ mod anthropic;
 mod openai;
 mod p4_call_families;
 mod p4_stateful_families;
+mod p5_search;
 mod peripheral;
 
 use serde::{Serialize, de::DeserializeOwned};

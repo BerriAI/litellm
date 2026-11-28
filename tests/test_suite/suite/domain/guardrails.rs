@@ -865,6 +865,7 @@ fn request_guardrail_fields_are_taken_out_of_the_body_and_flag_the_modification_
     }));
     let taken = taken.unwrap();
     assert_eq!(rest.keys().collect::<Vec<_>>(), ["model"]);
+    assert_eq!(taken.policies, ["p"]);
     assert_eq!(
         taken
             .requested
@@ -905,6 +906,9 @@ fn request_guardrail_fields_are_taken_out_of_the_body_and_flag_the_modification_
         serde_json::json!({ "guardrails": [{ "x": 5 }] }),
         serde_json::json!({ "guardrails": [{ "x": { "extra_body": [] } }] }),
         serde_json::json!({ "guardrails": [""] }),
+        serde_json::json!({ "policies": [1] }),
+        serde_json::json!({ "policies": ["has space"] }),
+        serde_json::json!({ "policies": vec!["p"; 33] }),
     ] {
         assert_eq!(take(body.clone()).0, Err(MalformedGuardrails), "{body}");
     }

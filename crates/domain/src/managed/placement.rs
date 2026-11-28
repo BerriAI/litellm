@@ -71,6 +71,11 @@ fn contract(family: EndpointFamily) -> Option<(&'static [&'static str], &'static
         F::Moderations => (&["moderation"], &["/v1/moderations"]),
         F::Rerank => (&["rerank"], &["/v1/rerank"]),
         F::Ocr => (&["ocr"], &["/v1/ocr"]),
+        F::Decisions => (
+            &["decisions", "evaluation"],
+            &["/v1/decisions", "/v1/systemone"],
+        ),
+        F::Extraction => (&["extraction"], &["/v1/extraction"]),
         F::Video => (&["video_generation"], &["/v1/videos"]),
         _ => return None,
     })

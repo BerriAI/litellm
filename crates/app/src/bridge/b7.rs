@@ -1075,6 +1075,9 @@ pub struct ReplyCx<'a> {
     pub ids: &'a IdRestore,
     /// Unix seconds stamped on the source envelope; the upstream bodies of some targets carry none.
     pub created: u64,
+    /// Whether the client asked for the model's reasoning back. Only B8 reads it: generateContent
+    /// carries `thought` parts only when `thinkingConfig.includeThoughts` was set.
+    pub reasoning_requested: bool,
 }
 
 /// Why a streamed upstream cannot be continued. Every message is fixed text: the upstream error

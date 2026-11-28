@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT o.name FROM organizations o JOIN skills s ON s.owner_org = o.id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "729d4b645235e22d6a6a7b7b38938675f504f16c0662fa7e6cb9f4b2904f39d1"
+}

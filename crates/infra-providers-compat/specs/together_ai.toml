@@ -17,6 +17,7 @@ base_url_override = "deployment"
 chat = "/chat/completions"
 text_completion = "/completions"
 embeddings = "/embeddings"
+rerank = "/rerank"
 
 [auth]
 kind = "header"
@@ -82,3 +83,9 @@ file_input = "unbounded"
 [capabilities]
 tools = true
 reasoning = true
+
+# T4 = https://docs.together.ai/reference/rerank (checked 2026-11-11, doc, not recorded): the response
+# has `results` and reports `usage.prompt_tokens`, not Cohere `meta.billed_units`, so the call settles
+# at the admission bound until a live recording shows the billed figure.
+[services.rerank]
+units = "tokens"

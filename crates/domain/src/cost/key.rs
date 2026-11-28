@@ -176,6 +176,8 @@ fn fixed_meter(base: &str) -> Option<Meter> {
             mode: CacheReadMode::Explicit,
         },
         "annotation_cost_per_page" => Meter::Feature(Feature::AnnotationPage),
+        "sandbox_cost_per_second" => Meter::Feature(Feature::SandboxSecond),
+        "sandbox_cost_per_session" => Meter::Feature(Feature::SandboxSession),
         "citation_cost_per_token" => Meter::Feature(Feature::CitationToken),
         "code_interpreter_cost_per_session" => Meter::Feature(Feature::CodeInterpreterSession),
         "google_maps_grounding_cost_per_query" => Meter::Feature(Feature::GoogleMapsGroundingQuery),

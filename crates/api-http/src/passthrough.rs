@@ -10,13 +10,13 @@ use axum::Extension;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequestParts, Request, State};
+use axum::extract::{FromRequestParts, MatchedPath, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use http::{HeaderName, HeaderValue, StatusCode};
-use litellm_app::auth::Principal;
+use litellm_app::auth::{AuthError, Principal};
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::passthrough::{
@@ -26,6 +26,7 @@ use litellm_app::passthrough::{
 };
 use litellm_domain::ids::RequestId;
 use litellm_domain::passthrough::route::HttpMethod;
+use litellm_domain::passthrough::usage::Handler;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -37,6 +38,11 @@ use crate::realtime::{ReadEnd, header_bytes, is_capacity};
 const ROUTE_LABEL: &str = "passthrough";
 const MAX_QUERY_BYTES: usize = 4096;
 const CHANNEL_FRAMES: usize = 256;
+
+enum Served {
+    Endpoint(Arc<PassthroughTarget>),
+    Provider(Handler),
+}
 
 /// Makes `service` serve the registered endpoints of `router`.
 pub fn attach(router: Router, service: Arc<PassthroughService>) -> Router {
@@ -113,9 +119,15 @@ pub(crate) async fn intercept<A: ApiAuthentication + 'static>(
         Hit::Endpoint(target) => target.auth == Auth::None,
         Hit::Pass => false,
     };
+    let provider = req
+        .extensions()
+        .get::<MatchedPath>()
+        .is_none()
+        .then(|| service.table().provider(method, req.uri().path()))
+        .flatten();
     let may_need_caller = matches!(global, Hit::Endpoint(_))
         || service.table().org_candidate(method, req.uri().path());
-    if !open && !may_need_caller {
+    if !open && !may_need_caller && provider.is_none() {
         return next.run(req).await;
     }
     let upgrade = is_websocket_upgrade(req.headers());
@@ -124,8 +136,8 @@ pub(crate) async fn intercept<A: ApiAuthentication + 'static>(
     }
     let sockets = req.extensions().get::<Arc<PassthroughSockets>>().cloned();
     let (parts, body) = req.into_parts();
-    let (principal, target) = if let (true, Hit::Endpoint(first)) = (open, global) {
-        (None, first)
+    let (principal, served) = if let (true, Hit::Endpoint(first)) = (open, global) {
+        (None, Served::Endpoint(first))
     } else {
         let principal = match http.authenticate(&parts, ROUTE_LABEL).await {
             Ok(principal) => principal,
@@ -135,13 +147,23 @@ pub(crate) async fn intercept<A: ApiAuthentication + 'static>(
             .table()
             .lookup(method, parts.uri.path(), Audience::Org(principal.org))
         {
-            Hit::Endpoint(target) => (Some(principal), target),
-            Hit::Pass => return next.run(Request::from_parts(parts, body)).await,
+            Hit::Endpoint(target) => (Some(principal), Served::Endpoint(target)),
+            Hit::Pass => match provider {
+                Some(handler) => (Some(principal), Served::Provider(handler)),
+                None => return next.run(Request::from_parts(parts, body)).await,
+            },
         }
     };
-    let principal = principal.filter(|_| target.auth == Auth::Required);
+    let body_limit = match &served {
+        Served::Endpoint(target) => target.body_limit,
+        Served::Provider(_) => service.provider_body_limit(),
+    };
+    let principal = principal.filter(|_| match &served {
+        Served::Endpoint(target) => target.auth == Auth::Required,
+        Served::Provider(_) => true,
+    });
     if upgrade {
-        let Some(sockets) = sockets else {
+        let (Some(sockets), Served::Endpoint(target)) = (sockets, served) else {
             return fail(&AppError::NotFound, ErrorProtocol::OpenAi);
         };
         return socket_upgrade(http, sockets, principal, target, parts).await;
@@ -154,7 +176,7 @@ pub(crate) async fn intercept<A: ApiAuthentication + 'static>(
             Ok(context) => context,
             Err(error) => return fail(&error, ErrorProtocol::OpenAi),
         };
-        let raw = match read_limited_body(&http, &parts.headers, body, target.body_limit).await {
+        let raw = match read_limited_body(&http, &parts.headers, body, body_limit).await {
             Ok(raw) => raw,
             Err(error) => return fail(&error, ErrorProtocol::OpenAi),
         };
@@ -175,7 +197,13 @@ pub(crate) async fn intercept<A: ApiAuthentication + 'static>(
                 Some(principal) => Caller::Keyed(principal),
                 None => Caller::Anonymous(context.client_ip),
             };
-            let result = service.call(caller, &target, request).await;
+            let result = match (&served, &principal) {
+                (Served::Endpoint(target), _) => service.call(caller, target, request).await,
+                (Served::Provider(handler), Some(principal)) => {
+                    service.call_provider(principal, *handler, request).await
+                }
+                (Served::Provider(_), None) => Err(AppError::Auth(AuthError::Unauthenticated)),
+            };
             drain.tally(result.as_ref().err());
             result
         })

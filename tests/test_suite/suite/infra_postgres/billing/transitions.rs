@@ -1402,3 +1402,77 @@ async fn a_settlement_waits_for_a_hot_account_lock_past_the_admission_timeout() 
     })
     .await;
 }
+
+#[tokio::test]
+async fn contract_overage_pauses_hard_budget_admission_and_flags_the_attestation() {
+    use litellm_app::providers::attestation::flag_breached_attestations;
+    use litellm_infra_postgres::spec_attestations::PgSpecAttestationRepo;
+    use litellm_ports::spec_attestation::{NewAttestation, SpecAttestationRepo};
+
+    bounded(async {
+        let l = Ledger::open("billing_overage_flags_attestation", 2).await;
+        let deployment = l.deployment().await;
+        let output = Meter::Output(OutputUnit::Token(TokenKind::Text));
+        let bound_usage = Usage {
+            input_uncached: 1000,
+            output_text: 256,
+            ..Usage::default()
+        };
+        let bound = UpperBound {
+            amount: gpt4o_cost(&l, &bound_usage, Timestamp::now()).total,
+            units: BTreeMap::from([
+                (Meter::TEXT_INPUT, Quantity::from_u64(1000)),
+                (output, Quantity::from_u64(256)),
+            ]),
+            price_version: l.price,
+        };
+        let mut batch = l.batch(team_budget(&l, "10.00"), "0");
+        batch.ops[0].deployment = Some(deployment);
+        batch.ops[0].bound = bound;
+        let op = l.repo.admit(batch).await.unwrap().ops[0].id;
+        let lease = dispatch(&l, op).await;
+        let usage = Usage {
+            input_uncached: 1000,
+            output_text: 400,
+            ..Usage::default()
+        };
+        let mut item = settlement(&l, op, Money::ZERO, SettlementBasis::Authoritative);
+        item.cost = gpt4o_cost(&l, &usage, Timestamp::now());
+        item.usage_detail = llm_detail(&l, deployment, usage);
+        settle_one(&l, Some(lease), item).await;
+
+        let paused = l.repo.contract_pauses().await.unwrap();
+        assert_eq!(paused, BTreeSet::from([deployment]));
+
+        let attestations = PgSpecAttestationRepo::new(&l.pools);
+        let hash = [9u8; 32];
+        attestations
+            .attest(NewAttestation {
+                spec_id: "acme_ai".to_owned(),
+                spec_hash: hash,
+                attested_by: UserId::new(l.tenant.user),
+                contract_evidence: serde_json::json!([{ "url": "https://docs.acme.test" }]),
+            })
+            .await
+            .unwrap();
+        let mut running =
+            crate::infra_providers::wire::Target::new("acme_ai", "https://api.acme.test/v1", "m");
+        running.row.id = deployment;
+        let bystander =
+            crate::infra_providers::wire::Target::new("other_ai", "https://api.acme.test/v1", "m");
+        let attested = |name: &str| (name == "acme_ai").then(|| ("acme_ai".to_owned(), hash));
+        let flagged = flag_breached_attestations(
+            &attestations,
+            &paused,
+            &[running.row, bystander.row],
+            &attested,
+        )
+        .await
+        .unwrap();
+        assert_eq!(flagged, ["acme_ai"]);
+        assert!(!attestations.is_attested("acme_ai", &hash).await.unwrap());
+        assert_eq!(l.repo.contract_pauses().await.unwrap(), paused);
+        l.close().await;
+    })
+    .await;
+}

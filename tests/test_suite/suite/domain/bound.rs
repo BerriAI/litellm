@@ -1074,3 +1074,43 @@ fn estimate_margin_rounds_up_and_rejects_overflow() {
         })
     );
 }
+
+#[test]
+fn the_bound_of_two_phases_adds_amounts_and_units() {
+    let first = upper(&[(Meter::TEXT_INPUT, 1000), (OUT_TEXT, 256)]);
+    let second = UpperBound {
+        amount: money("2.5"),
+        ..upper(&[
+            (Meter::TEXT_INPUT, 500),
+            (Meter::Output(OutputUnit::ReasoningToken), 40),
+        ])
+    };
+    let sum = first.checked_plus(&second).unwrap();
+    assert_eq!(sum.amount, money("3.5"));
+    assert_eq!(sum.units.get(&Meter::TEXT_INPUT), Some(&q(1500)));
+    assert_eq!(sum.units.get(&OUT_TEXT), Some(&q(256)));
+    assert_eq!(
+        sum.units.get(&Meter::Output(OutputUnit::ReasoningToken)),
+        Some(&q(40))
+    );
+    assert_eq!(sum.price_version, first.price_version);
+}
+
+#[test]
+fn bounds_priced_under_different_versions_do_not_add() {
+    let first = upper(&[(Meter::TEXT_INPUT, 1)]);
+    let other = UpperBound {
+        price_version: ctx(AT_PEAK).price_version,
+        ..upper(&[(Meter::TEXT_INPUT, 1)])
+    };
+    assert!(first.checked_plus(&other).is_ok());
+    let mut changed = other;
+    changed.price_version.overrides.0 += 1;
+    assert_eq!(
+        first.checked_plus(&changed),
+        Err(Unboundable {
+            unit: "cost",
+            reason: "price_version_mismatch"
+        })
+    );
+}

@@ -25,12 +25,14 @@ use litellm_ports::provider::{
     SkillsProvider, TrainingReport, UnaryResult, Upload, UpstreamError, VectorStoresProvider,
     VideoProvider, VideoRequest,
 };
+use litellm_ports::search::SearchProvider;
 use litellm_ports::session::{
     ClientFrameBytes, RealtimeProvider, SessionOpen, UpstreamEvent, UpstreamSession,
 };
 use litellm_protocol::{
     assistants, audio, batches, containers, evals, files, fine_tuning, generate_content, images,
-    interactions, moderations, ocr, realtime, rerank, responses, skills, vector_stores, video,
+    interactions, moderations, ocr, realtime, rerank, responses, search, skills, vector_stores,
+    video,
 };
 
 /// The answer of a stub nobody scripted for the call.
@@ -284,6 +286,7 @@ stub_identity!(
     StubRealtime,
     StubFiles,
     StubJobs,
+    StubSearch,
     StubRefusing
 );
 
@@ -713,6 +716,23 @@ impl AssistantsProvider for StubRefusing {
         refuse!()
     }
 
+    fn stream_run<'a>(
+        &'a self,
+        _: &'a ProviderResourceRef,
+        _: Call<'a, assistants::CreateRunRequest>,
+    ) -> litellm_ports::provider::CallResult<'a, assistants::Run, assistants::RunEvent> {
+        refuse!()
+    }
+
+    fn stream_tool_outputs<'a>(
+        &'a self,
+        _: &'a ProviderResourceRef,
+        _: &'a ProviderJobRef,
+        _: Call<'a, assistants::SubmitToolOutputsRequest>,
+    ) -> litellm_ports::provider::CallResult<'a, assistants::Run, assistants::RunEvent> {
+        refuse!()
+    }
+
     fn submit_run<'a>(
         &'a self,
         _: &'a ProviderResourceRef,
@@ -995,5 +1015,24 @@ impl SkillsProvider for StubRefusing {
         _: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, DeleteOutcome> {
         refuse!()
+    }
+}
+
+impl SearchProvider for StubRefusing {
+    fn search<'a>(&'a self, _: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {
+        refuse!()
+    }
+}
+
+/// Answers every search with the given response and usage.
+pub struct StubSearch {
+    pub id: &'static str,
+    pub response: search::Response,
+    pub usage: Usage,
+}
+
+impl SearchProvider for StubSearch {
+    fn search<'a>(&'a self, _: Call<'a, search::Request>) -> UnaryResult<'a, search::Response> {
+        Box::pin(async move { Ok((self.response.clone(), self.usage.clone())) })
     }
 }

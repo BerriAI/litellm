@@ -5,6 +5,7 @@
 
 mod config;
 mod forward;
+mod provider;
 mod routes;
 mod usage;
 mod ws;
@@ -133,6 +134,9 @@ pub struct PassthroughTarget {
     /// The deployment a provider passthrough serves; the managed resources of a request are
     /// translated to its bindings. A configured endpoint has none and accepts no resource id.
     pub deployment: Option<DeploymentId>,
+    /// The model group a provider passthrough resolved from the request, for authorization,
+    /// limits and budgets.
+    pub group: Option<ModelGroupId>,
     /// The response fields that carry a resource id; one that is not of the request is withheld.
     pub response_id_fields: Vec<String>,
 }
@@ -694,7 +698,9 @@ impl PassthroughService {
         CallPlan {
         captured_model: None,
             admit_effects: effects,
-            served_group: ModelGroupId::new(target.id.ulid()),
+            served_group: target
+                .group
+                .unwrap_or_else(|| ModelGroupId::new(target.id.ulid())),
             deployment: None,
             provider: None,
             tags: Vec::new(),

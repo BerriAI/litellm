@@ -1,0 +1,141 @@
+//! Instance channel (design §8.10.5): which streams this instance holds, and the listener that
+//! applies `Revoke` and delivers forwarded client responses.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use futures_util::StreamExt;
+use litellm_domain::ids::InstanceId;
+use litellm_domain::mcp::session::SessionId;
+use litellm_ports::mcp::{InstanceMsg, McpEventBus, McpStoreError};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+struct Hold {
+    epoch: u64,
+    token: CancellationToken,
+}
+
+pub struct InstanceChannel {
+    instance: InstanceId,
+    holds: Mutex<HashMap<SessionId, Hold>>,
+}
+
+impl InstanceChannel {
+    pub fn new(instance: InstanceId) -> Arc<InstanceChannel> {
+        Arc::new(InstanceChannel {
+            instance,
+            holds: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn instance(&self) -> &InstanceId {
+        &self.instance
+    }
+
+    pub fn holds_stream(&self, sid: &SessionId) -> bool {
+        self.holds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(sid)
+            .is_some_and(|hold| !hold.token.is_cancelled())
+    }
+
+    pub(crate) fn hold(&self, sid: &SessionId, epoch: u64) -> CancellationToken {
+        let token = CancellationToken::new();
+        let previous = self
+            .holds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                sid.clone(),
+                Hold {
+                    epoch,
+                    token: token.clone(),
+                },
+            );
+        if let Some(previous) = previous {
+            previous.token.cancel();
+        }
+        token
+    }
+
+    pub(crate) fn release(&self, sid: &SessionId, epoch: u64) {
+        let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
+        if holds.get(sid).is_some_and(|hold| hold.epoch == epoch) {
+            holds.remove(sid);
+        }
+    }
+
+    pub(crate) fn release_session(&self, sid: &SessionId) {
+        let hold = self
+            .holds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(sid);
+        if let Some(hold) = hold {
+            hold.token.cancel();
+        }
+    }
+
+    pub fn revoke(&self, sid: &SessionId, epoch: u64) {
+        let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
+        if holds.get(sid).is_some_and(|hold| hold.epoch < epoch)
+            && let Some(hold) = holds.remove(sid)
+        {
+            hold.token.cancel();
+        }
+    }
+}
+
+pub trait ClientResponseSink: Send + Sync {
+    fn deliver(
+        &self,
+        sid: SessionId,
+        rpc_id: String,
+        body: Value,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+/// Subscribes to this instance's channel and applies messages until the process ends. The first
+/// subscription is opened before returning, so no message sent afterwards is missed. When a later
+/// subscription ends or cannot be reopened, it is retried after `retry_after`.
+pub async fn spawn_listener<B: McpEventBus + 'static>(
+    channel: Arc<InstanceChannel>,
+    bus: Arc<B>,
+    sink: Arc<dyn ClientResponseSink>,
+    retry_after: std::time::Duration,
+) -> Result<tokio::task::JoinHandle<()>, McpStoreError> {
+    let first = bus.subscribe_instance(channel.instance()).await?;
+    Ok(tokio::spawn(async move {
+        let mut messages = Some(first);
+        loop {
+            let current = match messages.take() {
+                Some(current) => Ok(current),
+                None => bus.subscribe_instance(channel.instance()).await,
+            };
+            match current {
+                Ok(mut current) => {
+                    while let Some(message) = current.next().await {
+                        apply(&channel, sink.as_ref(), message).await;
+                    }
+                    tracing::warn!("instance channel subscription ended, reopening");
+                }
+                Err(error) => {
+                    tracing::error!(%error, "instance channel subscription failed, retrying");
+                }
+            }
+            tokio::time::sleep(retry_after).await;
+        }
+    }))
+}
+
+async fn apply(channel: &InstanceChannel, sink: &dyn ClientResponseSink, message: InstanceMsg) {
+    match message {
+        InstanceMsg::Revoke { sid, epoch } => channel.revoke(&sid, epoch),
+        InstanceMsg::ClientResponse { sid, rpc_id, body } => sink.deliver(sid, rpc_id, body).await,
+        InstanceMsg::NewEvents(_) => {}
+    }
+}

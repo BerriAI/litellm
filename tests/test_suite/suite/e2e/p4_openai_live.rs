@@ -41,6 +41,16 @@ live_case!(
 );
 
 live_case!(
+    assistants_run_usage_is_cumulative_across_requires_action,
+    "e2e::p4_openai_live::assistants_run_usage_is_cumulative_across_requires_action",
+    [
+        "LITELLM_TEST_OPENAI_API_KEY",
+        "LITELLM_TEST_OPENAI_ASSISTANT_MODEL"
+    ],
+    "UD-44 usage settlement"
+);
+
+live_case!(
     containers_roundtrip,
     "e2e::p4_openai_live::containers_roundtrip",
     ["LITELLM_TEST_OPENAI_API_KEY"],

@@ -19,7 +19,7 @@ use litellm_domain::ids::ModelGroupId;
 use litellm_domain::money::Quantity;
 use litellm_domain::usage::detail::EndpointFamily;
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
-use litellm_ports::media::{DocumentFetcher, FetchError, MediaBody, OcrCall};
+use litellm_ports::media::{DocumentFetcher, FetchError, FetchScope, MediaBody, OcrCall};
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Outcome, Protocol, ProviderPorts};
 use litellm_protocol::ocr::{Request, Response};
 use serde_json::{Map, Value, json};
@@ -40,7 +40,7 @@ pub const MAX_DOCUMENT_BYTES: u64 = 50 * 1024 * 1024;
 
 /// The document types the gateway takes and what their first bytes must look like.
 const PDF: &str = "application/pdf";
-const IMAGES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+pub(crate) const IMAGES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 fn invalid(reason: &str) -> AppError {
     AppError::InvalidRequest {
@@ -57,7 +57,7 @@ fn data_url(url: &str) -> Option<(String, Bytes)> {
     Some((media, Bytes::from(bytes)))
 }
 
-fn looks_like(media: &str, bytes: &[u8]) -> bool {
+pub(crate) fn looks_like(media: &str, bytes: &[u8]) -> bool {
     match media {
         PDF => bytes.starts_with(b"%PDF-"),
         "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
@@ -343,7 +343,7 @@ impl OcrDocuments {
 
     /// The request body with a document given by URL replaced by the document itself, inline.
     /// A body that repeats a key, or names a stored file, is refused.
-    pub async fn resolve(&self, body: &[u8]) -> Result<Bytes, AppError> {
+    pub async fn resolve(&self, scope: FetchScope, body: &[u8]) -> Result<Bytes, AppError> {
         unique_keys(body).map_err(|reason| AppError::InvalidRequest { reason })?;
         let mut request: Map<String, Value> = serde_json::from_slice(body)
             .map_err(|_| invalid("the request body must be a JSON object"))?;
@@ -358,7 +358,7 @@ impl OcrDocuments {
         let address = Url::parse(url).map_err(|_| invalid("the document address is not a URL"))?;
         let fetched = self
             .fetcher
-            .fetch(&address, self.max_bytes)
+            .fetch(scope, &address, self.max_bytes)
             .await
             .map_err(|error| match error {
                 FetchError::TooLarge => AppError::PayloadTooLarge {

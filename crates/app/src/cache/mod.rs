@@ -4,6 +4,7 @@
 //! process memory, L2 holds ciphertext sealed under the team data key.
 
 pub mod key;
+pub mod retention;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -13,15 +14,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
 use litellm_domain::cache::{RetentionLimits, cache_ttl};
-use litellm_domain::ids::{DeploymentId, ModelGroupId, OperationId, OrgId, TeamId};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, OperationId};
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{BillingError, SettleItem, SettleOutcome};
-use litellm_ports::cache::{
-    CacheEntry, CacheError, CacheKey, CacheStore, RetentionError, RetentionSource,
-};
+use litellm_ports::cache::{CacheEntry, CacheError, CacheKey, CacheStore, RetentionSource};
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::Protocol;
 use litellm_ports::secrets::{Envelope, TeamDekRepo};
@@ -426,21 +424,6 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
 fn retained_ttl(ttl: NonZeroU32, limits: &RetentionLimits) -> Option<NonZeroU32> {
     let kept = cache_ttl(Duration::from_secs(u64::from(ttl.get())), limits)?;
     NonZeroU32::new(u32::try_from(kept.as_secs()).ok()?)
-}
-
-/// The retention source until retention limits are recorded (P9): no organization or team
-/// limit, so the cache TTL stands.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RetentionNotRecorded;
-
-impl RetentionSource for RetentionNotRecorded {
-    fn limits<'a>(
-        &'a self,
-        _org: OrgId,
-        _team: TeamId,
-    ) -> BoxFuture<'a, Result<RetentionLimits, RetentionError>> {
-        Box::pin(async { Ok(RetentionLimits::default()) })
-    }
 }
 
 fn store_miss(error: &CacheError) -> MissReason {

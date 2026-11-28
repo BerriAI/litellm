@@ -73,6 +73,8 @@ pub enum GatedConfig {
     Routes(BTreeSet<String>),
     Mounts(BTreeSet<String>),
     Destinations(BTreeSet<String>),
+    /// Names a configuration lists (the prompts a key or team may reference).
+    Names(BTreeSet<String>),
     Idp(IdpGate),
     Enabled(bool),
     Count(u64),
@@ -124,7 +126,8 @@ fn classify_change(before: &GatedConfig, after: &GatedConfig) -> WriteClass {
         (GatedConfig::Cidrs(b), GatedConfig::Cidrs(a)) => classify_set(b, a),
         (GatedConfig::Routes(b), GatedConfig::Routes(a))
         | (GatedConfig::Mounts(b), GatedConfig::Mounts(a))
-        | (GatedConfig::Destinations(b), GatedConfig::Destinations(a)) => classify_set(b, a),
+        | (GatedConfig::Destinations(b), GatedConfig::Destinations(a))
+        | (GatedConfig::Names(b), GatedConfig::Names(a)) => classify_set(b, a),
         (GatedConfig::Idp(b), GatedConfig::Idp(a)) => classify_idp(b, a),
         (GatedConfig::Enabled(b), GatedConfig::Enabled(a)) => match (b, a) {
             (true, false) => WriteClass::Disable,

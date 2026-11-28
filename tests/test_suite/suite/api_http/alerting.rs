@@ -17,8 +17,8 @@ use litellm_api_http::alerting::{AlertingApi, router};
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_app::UlidGen;
 use litellm_app::alerting::{AlertAdmin, AlertAdminParts, ChannelTester};
-use litellm_app::auth::{AuthError, Credentials, Principal, RequestContext};
-use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::auth::{ApiCredentials, AuthError, Credentials, Principal, RequestContext};
+use litellm_app::identity::api_auth::{ApiAuthentication, McpAuthenticated};
 use litellm_app::integrations::Actor;
 use litellm_app::license::{RuntimeDecision, RuntimeGate};
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
@@ -60,6 +60,14 @@ impl ApiAuthentication for TokenAuth {
             .and_then(|creds| self.0.get(creds.token().expose()))
             .cloned()
             .ok_or(AuthError::Unauthenticated)
+    }
+
+    async fn authenticate_mcp(
+        &self,
+        _: &ApiCredentials,
+        _: &RequestContext,
+    ) -> Result<McpAuthenticated, AuthError> {
+        Err(AuthError::Unauthenticated)
     }
 }
 

@@ -28,12 +28,12 @@ use super::config::check_config;
 use super::startup::startup_steps;
 use super::{Fixture, STARTUP, STARTUP_STEPS, instance_id, is_step, set, str_field};
 
-pub(super) const MASTER: &str = "p6-wiring-master-key-0000000000001";
-const ADMIN_EMAIL: &str = "first-admin@example.test";
+pub(crate) const MASTER: &str = "p6-wiring-master-key-0000000000001";
+pub(crate) const ADMIN_EMAIL: &str = "first-admin@example.test";
 const EPOCH: &str = "1970-01-01T00:00:00Z";
 const DAY: SignedDuration = SignedDuration::from_hours(24);
 
-pub(super) fn with_master_key(fx: &Fixture) -> toml::Table {
+pub(crate) fn with_master_key(fx: &Fixture) -> toml::Table {
     let mut config = fx.config();
     set(
         &mut config,
@@ -45,7 +45,7 @@ pub(super) fn with_master_key(fx: &Fixture) -> toml::Table {
 }
 
 /// One HTTP/1.1 request on a fresh connection: status code and body.
-pub(super) async fn http(
+pub(crate) async fn http(
     server: &ServerProcess,
     method: &str,
     path: &str,

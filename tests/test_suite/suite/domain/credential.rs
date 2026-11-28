@@ -18,6 +18,9 @@ fn user() -> UserId {
     UserId::new(Ulid::from_parts(1_793_491_200_000, 9))
 }
 
+const ANTHROPIC_WORKLOAD: &str = r#"{"provider":"anthropic","audience":"a","token_file":"/t","federation_rule_id":"fdrl_1","organization_id":"org-1","service_account_id":"svac_1"}"#;
+const OPENAI_WORKLOAD: &str = r#"{"provider":"openai","audience":"a","token_file":"/t","identity_provider_id":"idp_1","service_account_id":"sa_1"}"#;
+
 fn parse(kind: CredentialKind, json: &str) -> Result<CredentialPayload, CredentialError> {
     parse_payload(kind, json.as_bytes())
 }
@@ -227,6 +230,7 @@ fn credential_kind_names_round_trip_and_serde() {
         "databricks_oauth",
         "identity_secret",
         "saml_sp_keypair",
+        "oauth_private_key",
     ];
     assert_eq!(CredentialKind::ALL.len(), names.len());
     for (kind, name) in CredentialKind::ALL.iter().zip(names) {
@@ -246,7 +250,7 @@ fn credential_kind_names_round_trip_and_serde() {
     assert!(serde_json::from_str::<CredentialKind>("\"nope\"").is_err());
 }
 
-const MINIMAL: [(CredentialKind, &str); 15] = [
+const MINIMAL: [(CredentialKind, &str); 16] = [
     (CredentialKind::ApiKey, r#"{"api_key":"sk-inline-1"}"#),
     (
         CredentialKind::Aws,
@@ -280,7 +284,7 @@ const MINIMAL: [(CredentialKind, &str); 15] = [
     ),
     (
         CredentialKind::WorkloadIdentity,
-        r#"{"provider":"anthropic","audience":"aud"}"#,
+        r#"{"provider":"anthropic","audience":"aud","token_file":"/t","federation_rule_id":"fdrl_1","organization_id":"org-1","service_account_id":"svac_1"}"#,
     ),
     (
         CredentialKind::IntegrationSecret,
@@ -295,6 +299,10 @@ const MINIMAL: [(CredentialKind, &str); 15] = [
         r#"{"host":"https://dbc.example","client_id":"c","client_secret":"cs-1"}"#,
     ),
     (CredentialKind::IdentitySecret, r#"{"secret":"ids-1"}"#),
+    (
+        CredentialKind::OauthPrivateKey,
+        r#"{"private_key_pem":"opk-1","key_id":"k1"}"#,
+    ),
 ];
 
 #[test]
@@ -352,6 +360,10 @@ fn each_kind_parses_minimal_payload() {
                     CredentialPayload::SamlSpKeypair(_),
                     CredentialKind::SamlSpKeypair
                 )
+                | (
+                    CredentialPayload::OauthPrivateKey(_),
+                    CredentialKind::OauthPrivateKey
+                )
         );
         assert!(
             matches_kind,
@@ -361,13 +373,14 @@ fn each_kind_parses_minimal_payload() {
     }
     match parse(
         CredentialKind::WorkloadIdentity,
-        r#"{"provider":"openai","audience":"a","token_file":"/t"}"#,
+        r#"{"provider":"openai","audience":"a","token_file":"/t","identity_provider_id":"idp_1","service_account_id":"sa_1"}"#,
     )
     .unwrap()
     {
         CredentialPayload::WorkloadIdentity(w) => {
             assert_eq!(w.provider, WorkloadProvider::Openai);
-            assert_eq!(w.token_file.as_deref(), Some("/t"));
+            assert_eq!(w.token_file, "/t");
+            assert_eq!(w.identity_provider_id.as_deref(), Some("idp_1"));
         }
         other => panic!("{other:?}"),
     }
@@ -558,11 +571,7 @@ fn org_scope_rejects_references_host_identity_and_workload_identity() {
             "{json}"
         );
     }
-    let w = parse(
-        CredentialKind::WorkloadIdentity,
-        r#"{"provider":"anthropic","audience":"a"}"#,
-    )
-    .unwrap();
+    let w = parse(CredentialKind::WorkloadIdentity, ANTHROPIC_WORKLOAD).unwrap();
     assert_eq!(
         validate_scope(&w, &org(), None),
         Err(CredentialError::WorkloadIdentityNotAllowed)
@@ -587,10 +596,7 @@ fn global_scope_allows_references_and_host_identity() {
         (CredentialKind::ApiKey, r#"{"api_key":"secret://env/K"}"#),
         (CredentialKind::Aws, "{}"),
         (CredentialKind::GcpServiceAccount, "{}"),
-        (
-            CredentialKind::WorkloadIdentity,
-            r#"{"provider":"openai","audience":"a"}"#,
-        ),
+        (CredentialKind::WorkloadIdentity, OPENAI_WORKLOAD),
     ];
     for (kind, json) in cases {
         let p = parse(kind, json).unwrap();
@@ -698,6 +704,7 @@ fn payload_debug_never_contains_planted_secrets() {
         "key-1",
         "tok-1",
         "ids-1",
+        "opk-1",
     ];
     for (kind, json) in MINIMAL {
         let debug = format!("{:?}", parse(kind, json).unwrap());
@@ -960,4 +967,132 @@ fn sp_keypair_reference_key_still_needs_a_certificate_chain() {
         parse(CredentialKind::SamlSpKeypair, &keypair_json(reference, "")).map(|_| ()),
         invalid("empty_chain")
     );
+}
+
+#[test]
+fn a_gdch_file_naming_a_ca_cert_path_is_refused_and_one_without_is_accepted() {
+    let payload = |file: &str| {
+        serde_json::json!({"service_account_json": file, "audience": "https://gdch.example"})
+            .to_string()
+    };
+    for file in [
+        r#"{"project":"p","ca_cert_path":"/etc/ca.pem"}"#,
+        r#"{"ca_cert_path":""}"#,
+    ] {
+        assert_eq!(
+            parse(CredentialKind::GdchServiceAccount, &payload(file)).unwrap_err(),
+            CredentialError::GdchCustomCa,
+            "{file}"
+        );
+    }
+    for file in [r#"{"project":"p"}"#, r#"{"ca_cert_path":null}"#, "not json"] {
+        assert!(
+            parse(CredentialKind::GdchServiceAccount, &payload(file)).is_ok(),
+            "{file}"
+        );
+    }
+}
+
+fn workload(provider: &str, extra: &str) -> String {
+    format!(r#"{{"provider":"{provider}","audience":"a",{extra}}}"#)
+}
+
+fn invalid_field(json: &str) -> Option<&'static str> {
+    match parse(CredentialKind::WorkloadIdentity, json) {
+        Err(CredentialError::InvalidWorkloadIdentity { field, .. }) => Some(field),
+        _ => None,
+    }
+}
+
+#[test]
+fn workload_identity_requires_each_provider_field_and_an_absolute_token_file() {
+    let anthropic = |fields: &[&str]| {
+        let all = [
+            ("token_file", "/t"),
+            ("federation_rule_id", "f"),
+            ("organization_id", "o"),
+            ("service_account_id", "s"),
+        ];
+        let body = all
+            .iter()
+            .filter(|(name, _)| fields.contains(name))
+            .map(|(name, value)| format!(r#""{name}":"{value}""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        workload("anthropic", &body)
+    };
+    let every = [
+        "token_file",
+        "federation_rule_id",
+        "organization_id",
+        "service_account_id",
+    ];
+    assert!(parse(CredentialKind::WorkloadIdentity, &anthropic(&every)).is_ok());
+    for missing in every {
+        let rest: Vec<&str> = every.iter().copied().filter(|n| *n != missing).collect();
+        let json = anthropic(&rest);
+        if missing == "token_file" {
+            assert!(matches!(
+                parse(CredentialKind::WorkloadIdentity, &json),
+                Err(CredentialError::Json(_))
+            ));
+        } else {
+            assert_eq!(invalid_field(&json), Some(missing), "{json}");
+        }
+    }
+    let openai_missing_idp = workload("openai", r#""token_file":"/t","service_account_id":"s""#);
+    assert_eq!(
+        invalid_field(&openai_missing_idp),
+        Some("identity_provider_id")
+    );
+    let openai_missing_sa = workload("openai", r#""token_file":"/t","identity_provider_id":"i""#);
+    assert_eq!(
+        invalid_field(&openai_missing_sa),
+        Some("service_account_id")
+    );
+    let blank = workload(
+        "openai",
+        r#""token_file":"/t","identity_provider_id":" ","service_account_id":"s""#,
+    );
+    assert_eq!(invalid_field(&blank), Some("identity_provider_id"));
+    let relative = workload(
+        "openai",
+        r#""token_file":"tokens/jwt","identity_provider_id":"i","service_account_id":"s""#,
+    );
+    assert_eq!(invalid_field(&relative), Some("token_file"));
+}
+
+#[test]
+fn workload_identity_refuses_fields_of_the_other_provider() {
+    let openai_with_anthropic_field = workload(
+        "openai",
+        r#""token_file":"/t","identity_provider_id":"i","service_account_id":"s","organization_id":"o""#,
+    );
+    assert_eq!(
+        invalid_field(&openai_with_anthropic_field),
+        Some("organization_id")
+    );
+    let openai_with_rule = workload(
+        "openai",
+        r#""token_file":"/t","identity_provider_id":"i","service_account_id":"s","federation_rule_id":"f""#,
+    );
+    assert_eq!(invalid_field(&openai_with_rule), Some("federation_rule_id"));
+    let openai_with_workspace = workload(
+        "openai",
+        r#""token_file":"/t","identity_provider_id":"i","service_account_id":"s","workspace_id":"w""#,
+    );
+    assert_eq!(invalid_field(&openai_with_workspace), Some("workspace_id"));
+    let anthropic_with_idp = workload(
+        "anthropic",
+        r#""token_file":"/t","federation_rule_id":"f","organization_id":"o","service_account_id":"s","identity_provider_id":"i""#,
+    );
+    assert_eq!(
+        invalid_field(&anthropic_with_idp),
+        Some("identity_provider_id")
+    );
+    let anthropic_with_workspace = workload(
+        "anthropic",
+        r#""token_file":"/t","federation_rule_id":"f","organization_id":"o","service_account_id":"s","workspace_id":"w""#,
+    );
+    assert!(parse(CredentialKind::WorkloadIdentity, &anthropic_with_workspace).is_ok());
 }

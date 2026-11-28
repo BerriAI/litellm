@@ -27,7 +27,9 @@ pub mod models;
 pub mod moderations;
 pub mod ocr;
 mod pipeline;
+pub mod prompt;
 pub mod rerank;
+pub mod search;
 mod responses;
 mod services;
 mod settle;
@@ -44,6 +46,7 @@ use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::billing::PartialEvidence;
 use litellm_domain::controls::MockControls;
+use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::money::Money;
 use litellm_domain::router::UpstreamErrorClass;
@@ -64,6 +67,7 @@ use crate::auth::{Credentials, Principal, RequestContext};
 use crate::bridge::b7::{ReplyCx, ResponseError, StreamFault, Streamed};
 use crate::bridge::{Bridge, BridgeCx, BridgeError, LossyReport};
 use crate::error::AppError;
+use crate::guardrails::resolver::AppliedPolicy;
 use crate::identity::api_auth::ApiAuthentication;
 
 pub use attached::{
@@ -86,8 +90,10 @@ pub use interactions::InteractionsEndpoint;
 pub use media::MediaUploads;
 pub use messages::MessagesEndpoint;
 pub use moderations::ModerationsEndpoint;
+pub use litellm_ports::media::FetchScope;
 pub use ocr::{OcrDocuments, OcrEndpoint};
-pub use pipeline::CallPipeline;
+pub use pipeline::{CallPipeline, InternalCall};
+pub use prompt::{ExpandedPrompt, NoPrompts, PromptExpander};
 pub use rerank::RerankEndpoint;
 pub use responses::{
     ConversationUse, Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget,
@@ -104,7 +110,7 @@ pub use stream::{
 
 pub(crate) use interactions::reject_foreign_pointers as reject_interaction_pointers;
 pub(crate) use media_gate::unique_keys;
-pub(crate) use pipeline::{deployment_url, price_version, zero_bound};
+pub(crate) use pipeline::{check_wildcard, deployment_url, price_version, zero_bound};
 pub(crate) use settle::{OwnedPricing, completed, failed, settle_with_retries};
 
 /// Settings of the call pipeline.
@@ -161,6 +167,17 @@ pub trait CallEndpoint: Send + Sync + 'static {
     /// generated text.
     const UNIT_BILLED: bool = false;
 
+    /// Whether a completed call's usage is settled at the admission upper bound instead of what
+    /// the adapter returned.
+    fn settles_at_bound(_: &Usage) -> bool {
+        false
+    }
+
+    /// `usage` settled at `bound`, the upper bound recomputed for the attempt.
+    fn at_bound(usage: Usage, _: &UpperBound) -> Usage {
+        usage
+    }
+
     fn model(req: &Self::Req) -> &str;
     fn max_tokens(req: &Self::Req) -> Option<u64>;
     fn n(req: &Self::Req) -> u32;
@@ -216,6 +233,11 @@ pub trait CallEndpoint: Send + Sync + 'static {
         _cx: &BridgeCx<'_>,
     ) -> Option<Result<(litellm_protocol::chat::Request, LossyReport), BridgeError>> {
         None
+    }
+    /// Whether the client asked for the model's reasoning back, which only generateContent makes
+    /// optional.
+    fn asks_for_thoughts(_req: &Self::Req) -> bool {
+        true
     }
     /// A chat response as this endpoint's response.
     fn from_chat_response(
@@ -468,6 +490,8 @@ pub struct ResponseHeaders {
     pub deployment: Option<DeploymentId>,
     pub fallback: bool,
     pub dropped_params: Vec<String>,
+    /// The policies that applied to the request, in application order.
+    pub policies: Vec<AppliedPolicy>,
     /// The spend of the call; absent for a stream, whose cost is only known at its end.
     pub response_cost: Option<Money>,
     pub ratelimit: RateLimitHeaders,

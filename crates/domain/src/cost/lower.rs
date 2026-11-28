@@ -135,6 +135,14 @@ fn string_attr<'a>(
         .transpose()
 }
 
+/// Prices the catalog has no field for: only an override can name them.
+fn is_override_only(meter: &Meter) -> bool {
+    matches!(
+        meter,
+        Meter::Feature(Feature::TrainingToken | Feature::SandboxSecond | Feature::SandboxSession)
+    )
+}
+
 fn is_per_thousand(meter: &Meter) -> bool {
     matches!(
         meter,
@@ -191,9 +199,10 @@ fn lower(entry: &Map<String, Value>, overrides: bool) -> Result<LoweredEntry, Pr
     let mut report = LoweringReport::default();
     for (key, value) in non_null(entry) {
         let parsed = PriceKey::parse(key);
-        if let Some(price_key) = parsed.as_ref().filter(|price_key| {
-            overrides || price_key.meter != Meter::Feature(Feature::TrainingToken)
-        }) {
+        if let Some(price_key) = parsed
+            .as_ref()
+            .filter(|price_key| overrides || !is_override_only(&price_key.meter))
+        {
             sourced.push(flat_price(key, price_key, value)?);
         } else if parsed.is_some()
             || (PRICING_MARKERS.iter().any(|marker| key.contains(marker))

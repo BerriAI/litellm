@@ -2,13 +2,16 @@
 #![forbid(unsafe_code)]
 //! HTTP surface: axum routers and inbound protection over `litellm-app` (design §4.1).
 
+pub mod a2a;
 pub mod admin;
 pub mod alerting;
 pub mod apply_guardrail;
+pub mod agents_list;
 pub mod auth;
 pub mod auth_v1;
 pub mod client_ip;
 pub mod content_filter;
+pub mod decisions;
 pub mod error;
 pub mod files;
 pub mod guardrail_lists;
@@ -21,6 +24,7 @@ pub mod ops;
 mod session_summary;
 pub mod jobs;
 pub mod media;
+pub mod memory;
 pub mod onboarding;
 pub mod passthrough;
 pub mod realtime;
@@ -28,3 +32,5 @@ pub mod resources;
 mod responses;
 pub mod scim;
 pub mod session;
+pub mod skills_local;
+pub mod workflows;

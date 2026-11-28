@@ -31,7 +31,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::config::{CredentialRow, DeploymentRow};
+use crate::decisions::{DecisionsProvider, ExtractionProvider};
 use crate::media::MediaBody;
+use crate::search::SearchProvider;
 use crate::session::RealtimeProvider;
 
 /// An API surface a provider can serve natively.
@@ -54,10 +56,13 @@ pub enum Protocol {
     Moderations,
     Rerank,
     Ocr,
+    Decisions,
+    Extraction,
+    AssistantsRuns,
 }
 
 impl Protocol {
-    pub const ALL: [Protocol; 17] = [
+    pub const ALL: [Protocol; 20] = [
         Protocol::Chat,
         Protocol::Messages,
         Protocol::Responses,
@@ -75,6 +80,9 @@ impl Protocol {
         Protocol::Moderations,
         Protocol::Rerank,
         Protocol::Ocr,
+        Protocol::Decisions,
+        Protocol::Extraction,
+        Protocol::AssistantsRuns,
     ];
 
     fn bit(self) -> u32 {
@@ -190,6 +198,11 @@ pub trait AwsCredentials: Send + Sync {
     ) -> BoxFuture<'a, Result<(), SigningError>>;
 }
 
+/// Signs a request with an OCI API key (HTTP Signature, `rsa-sha256`).
+pub trait OciSigner: Send + Sync {
+    fn sign(&self, request: &mut http::Request<Bytes>) -> Result<(), SigningError>;
+}
+
 /// The signer could not obtain credentials or sign; the message never carries key material.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("aws request signing failed: {0}")]
@@ -223,6 +236,7 @@ pub enum ResolvedCredentials {
         value: SecretValue,
     },
     AwsSigV4(Arc<dyn AwsCredentials>),
+    OciSignature(Arc<dyn OciSigner>),
     GcpToken(SecretValue),
     AzureAd(SecretValue),
     None,
@@ -240,6 +254,7 @@ impl fmt::Debug for ResolvedCredentials {
                 .field("name", name)
                 .finish_non_exhaustive(),
             ResolvedCredentials::AwsSigV4(_) => f.write_str("AwsSigV4(..)"),
+            ResolvedCredentials::OciSignature(_) => f.write_str("OciSignature(..)"),
             ResolvedCredentials::GcpToken(_) => f.write_str("GcpToken(..)"),
             ResolvedCredentials::AzureAd(_) => f.write_str("AzureAd(..)"),
             ResolvedCredentials::None => f.write_str("None"),
@@ -501,6 +516,11 @@ pub trait CountTokensProvider: Provider {
 }
 
 pub trait ModelListingProvider: Provider {
+    /// Whether the models this adapter lists are refreshed in the background (`remote_model_info`).
+    fn refreshes_model_info(&self) -> bool {
+        false
+    }
+
     fn list_models<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,
@@ -801,6 +821,29 @@ pub trait BatchesProvider: Provider {
         call: Call<'a, batches::CreateRequest>,
     ) -> ProviderFuture<'a, ProviderJobRef>;
 
+    /// Whether the upstream takes the requests of a batch inline. The gateway then keeps the lines
+    /// of the input file it validated at upload and creation calls `submit_stored` with them
+    /// instead of `submit`.
+    fn takes_stored_lines(&self) -> bool {
+        false
+    }
+
+    /// `submit` for an upstream that takes the requests inline: `lines` are the validated JSONL
+    /// lines of the input file, `call.request.input_file_id` is the binding's own marker.
+    fn submit_stored<'a>(
+        &'a self,
+        _call: Call<'a, batches::CreateRequest>,
+        _lines: &'a [u8],
+    ) -> ProviderFuture<'a, ProviderJobRef> {
+        Box::pin(std::future::ready(Err(UpstreamError {
+            class: UpstreamErrorClass::BadRequest,
+            status: None,
+            provider_code: None,
+            retry_after: None,
+            sent: false,
+        })))
+    }
+
     fn poll<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,
@@ -979,6 +1022,22 @@ pub trait AssistantsProvider: Provider {
         thread: &'a ProviderResourceRef,
         call: Call<'a, assistants::CreateRunRequest>,
     ) -> ProviderFuture<'a, ProviderJobRef>;
+
+    /// Starts a streamed run on `thread`: a Call whose events are the upstream's, named as it
+    /// names them, and which ends with the usage of its terminal run event.
+    fn stream_run<'a>(
+        &'a self,
+        thread: &'a ProviderResourceRef,
+        call: Call<'a, assistants::CreateRunRequest>,
+    ) -> CallResult<'a, assistants::Run, assistants::RunEvent>;
+
+    /// Answers the tool calls of a run that stopped and streams its continuation.
+    fn stream_tool_outputs<'a>(
+        &'a self,
+        thread: &'a ProviderResourceRef,
+        run: &'a ProviderJobRef,
+        call: Call<'a, assistants::SubmitToolOutputsRequest>,
+    ) -> CallResult<'a, assistants::Run, assistants::RunEvent>;
 
     /// Answers the tool calls a run stopped for (`requires_action`) and lets it continue; the
     /// reference returned polls the continued run.
@@ -1217,6 +1276,8 @@ pub struct FamilyPorts {
     pub moderations: Option<Arc<dyn ModerationsProvider>>,
     pub rerank: Option<Arc<dyn RerankProvider>>,
     pub ocr: Option<Arc<dyn OcrProvider>>,
+    pub decisions: Option<Arc<dyn DecisionsProvider>>,
+    pub extraction: Option<Arc<dyn ExtractionProvider>>,
     pub video: Option<Arc<dyn VideoProvider>>,
     pub realtime: Option<Arc<dyn RealtimeProvider>>,
     pub files: Option<Arc<dyn FilesProvider>>,
@@ -1230,6 +1291,7 @@ pub struct FamilyPorts {
     pub interactions: Option<Arc<dyn InteractionsProvider>>,
     pub gemini_generate: Option<Arc<dyn GeminiGenerateProvider>>,
     pub compact: Option<Arc<dyn CompactProvider>>,
+    pub search: Option<Arc<dyn SearchProvider>>,
 }
 
 impl FamilyPorts {
@@ -1240,6 +1302,8 @@ impl FamilyPorts {
             self.moderations.as_ref().map(|p| p.id()),
             self.rerank.as_ref().map(|p| p.id()),
             self.ocr.as_ref().map(|p| p.id()),
+            self.decisions.as_ref().map(|p| p.id()),
+            self.extraction.as_ref().map(|p| p.id()),
             self.video.as_ref().map(|p| p.id()),
             self.realtime.as_ref().map(|p| p.id()),
             self.files.as_ref().map(|p| p.id()),
@@ -1253,6 +1317,7 @@ impl FamilyPorts {
             self.interactions.as_ref().map(|p| p.id()),
             self.gemini_generate.as_ref().map(|p| p.id()),
             self.compact.as_ref().map(|p| p.id()),
+            self.search.as_ref().map(|p| p.id()),
         ]
         .into_iter()
         .flatten()
@@ -1376,6 +1441,8 @@ impl FamilyPorts {
             moderations: self.moderations.or(other.moderations),
             rerank: self.rerank.or(other.rerank),
             ocr: self.ocr.or(other.ocr),
+            decisions: self.decisions.or(other.decisions),
+            extraction: self.extraction.or(other.extraction),
             video: self.video.or(other.video),
             realtime: self.realtime.or(other.realtime),
             files: self.files.or(other.files),
@@ -1389,6 +1456,7 @@ impl FamilyPorts {
             interactions: self.interactions.or(other.interactions),
             gemini_generate: self.gemini_generate.or(other.gemini_generate),
             compact: self.compact.or(other.compact),
+            search: self.search.or(other.search),
         }
     }
 }
@@ -1426,12 +1494,17 @@ pub enum RegistryError {
         expected: ProviderId,
         found: ProviderId,
     },
+    #[error("alias `{0}` is also a provider id")]
+    AliasIsId(String),
+    #[error("alias `{alias}` names `{target}`, which is not registered")]
+    AliasTargetUnknown { alias: String, target: ProviderId },
 }
 
 /// Adapters by `ProviderId`.
 #[derive(Clone, Default)]
 pub struct ProviderRegistry {
     ports: BTreeMap<ProviderId, ProviderPorts>,
+    aliases: BTreeMap<String, ProviderId>,
 }
 
 impl ProviderRegistry {
@@ -1454,7 +1527,37 @@ impl ProviderRegistry {
                     Some(_) => Err(RegistryError::Duplicate(id)),
                 }
             })
-            .map(|ports| ProviderRegistry { ports })
+            .map(|ports| ProviderRegistry {
+                ports,
+                aliases: BTreeMap::new(),
+            })
+    }
+
+    /// Names `aliases` for the registered providers; an alias never gets an entry of its own.
+    pub fn with_aliases(
+        self,
+        aliases: BTreeMap<String, ProviderId>,
+    ) -> Result<ProviderRegistry, RegistryError> {
+        for (alias, target) in &aliases {
+            if self.ports.contains_key(&ProviderId(alias.clone())) {
+                return Err(RegistryError::AliasIsId(alias.clone()));
+            }
+            if !self.ports.contains_key(target) {
+                return Err(RegistryError::AliasTargetUnknown {
+                    alias: alias.clone(),
+                    target: target.clone(),
+                });
+            }
+        }
+        Ok(ProviderRegistry { aliases, ..self })
+    }
+
+    /// The provider `name` is, or is an alias of.
+    pub fn resolve(&self, name: &str) -> Option<&ProviderPorts> {
+        let id = ProviderId(name.to_owned());
+        self.ports
+            .get(&id)
+            .or_else(|| self.ports.get(self.aliases.get(name)?))
     }
 
     pub fn get(&self, id: &ProviderId) -> Option<&ProviderPorts> {

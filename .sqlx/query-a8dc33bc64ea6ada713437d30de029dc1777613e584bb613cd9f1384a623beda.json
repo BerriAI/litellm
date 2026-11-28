@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE policy_attachments SET scope_orgs = '{}'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "a8dc33bc64ea6ada713437d30de029dc1777613e584bb613cd9f1384a623beda"
+}

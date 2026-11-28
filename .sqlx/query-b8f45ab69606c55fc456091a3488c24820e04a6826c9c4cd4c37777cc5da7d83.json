@@ -1,0 +1,94 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, name, limit_policy, version, allowed_models, end_user_auto_create, end_user_cap, end_user_default_policy, blocked_end_users, logging_policy, request_log_retention_days, search_tool_deny_by_default, is_system FROM organizations WHERE deleted_at IS NULL AND id = ANY($1) ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "limit_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 3,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "allowed_models",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 5,
+        "name": "end_user_auto_create",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 6,
+        "name": "end_user_cap",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 7,
+        "name": "end_user_default_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 8,
+        "name": "blocked_end_users",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 9,
+        "name": "logging_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 10,
+        "name": "request_log_retention_days",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 11,
+        "name": "search_tool_deny_by_default",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 12,
+        "name": "is_system",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "b8f45ab69606c55fc456091a3488c24820e04a6826c9c4cd4c37777cc5da7d83"
+}

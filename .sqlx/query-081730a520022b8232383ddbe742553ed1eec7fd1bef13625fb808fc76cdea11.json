@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE agents SET deleted_at = now(), updated_at = now(), enabled = false,\n                version = version + 1\n          WHERE owner_org = $1 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "081730a520022b8232383ddbe742553ed1eec7fd1bef13625fb808fc76cdea11"
+}

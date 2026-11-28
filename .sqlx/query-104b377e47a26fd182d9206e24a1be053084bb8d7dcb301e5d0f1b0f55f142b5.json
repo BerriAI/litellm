@@ -1,0 +1,113 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, owner_org, name, version_no, status, parent_version_id, inherit_policy_name,\n                      description, managed_by, guardrails_add, guardrails_remove, condition, pipeline, version,\n                      (extract(epoch from created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from updated_at) * 1000000)::bigint AS \"updated_us!\"\n                 FROM policies\n                WHERE deleted_at IS NULL\n                  AND ($1::boolean OR owner_org IS NULL OR owner_org = ANY($2))\n                ORDER BY name, owner_org NULLS FIRST, version_no",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "version_no",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "parent_version_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "inherit_policy_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "description",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "managed_by",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "guardrails_add",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 10,
+        "name": "guardrails_remove",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 11,
+        "name": "condition",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 12,
+        "name": "pipeline",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 13,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 14,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 15,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "104b377e47a26fd182d9206e24a1be053084bb8d7dcb301e5d0f1b0f55f142b5"
+}

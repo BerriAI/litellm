@@ -4,7 +4,7 @@
 //! without `strict` and with legacy `definitions` / `components.schemas` references inlined
 //! (Fireworks resolves `$defs` only; bounded against schema bombs), `tool_choice = "required"` is
 //! spelled `any`, and a response format cannot be combined with tools, so its schema becomes one
-//! more tool.
+//! more tool. The Responses endpoint takes the same resource names.
 
 use http::HeaderMap;
 use litellm_domain::router::UpstreamErrorClass;
@@ -45,6 +45,7 @@ impl CompatQuirks for FireworksAi {
             .with(Protocol::Chat)
             .with(Protocol::TextCompletion)
             .with(Protocol::Embeddings)
+            .with(Protocol::Responses)
     }
 
     fn rewrite_request(
@@ -84,9 +85,9 @@ impl CompatQuirks for FireworksAi {
                 &mut body.model
             }
             FrozenBody::Completions(body) => &mut body.model,
+            FrozenBody::Responses(body) => &mut body.model,
             FrozenBody::Embeddings(_)
             | FrozenBody::Messages(_)
-            | FrozenBody::Responses(_)
             | FrozenBody::GenerateContent(_)
             | FrozenBody::Interactions(_)
             | FrozenBody::Media(_) => {

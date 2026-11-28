@@ -226,6 +226,7 @@ pub fn transition(
             step(S::AsyncPending, R::Keep, None)
         }
         (Some(S::AsyncPending), E::AsyncCancelRequested) => step(S::AsyncPending, R::Keep, None),
+        (Some(S::AsyncPending), E::Rebound) => step(S::AsyncPending, R::Increase, None),
         (
             Some(S::AsyncPending),
             E::AsyncJobFinished {

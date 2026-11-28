@@ -1,0 +1,81 @@
+# Inception (plan P5 Task 25, batch C2, FIM added by Task 28). The FIM page https://docs.inceptionlabs.ai/get-started/models (checked 2026-11-14, doc, not recorded) documents POST /v1/fim/completions with model, prompt, suffix and max_tokens, no streaming or other parameters. The Mercury API stays available through 2026-12-28 and then ends (same site). The chat part: reference litellm/llms/openai_like/providers.json and litellm/llms/inception (pre-rewrite gateway), no vendor documentation was checked.
+# Parameter table is the reference one, its four Inception own parameters (diffusing, realtime, reasoning_summary, reasoning_summary_wait) are declared as extra boolean parameters, the types are not from vendor documentation (E-P5E-1). The alias text-completion-inception names the FIM text completion of this spec.
+schema_version = 1
+id = "inception"
+display_name = "Inception"
+aliases = ["text-completion-inception"]
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.inceptionlabs.ai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+text_completion = "/fim/completions"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+# Streamed usage is not documented: estimated until recorded.
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+# Streaming and streamed usage are not documented for FIM: not declared.
+[protocols.text_completion]
+
+[params.text_completion]
+output_cap = "max_tokens"
+supported = ["max_tokens", "suffix"]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "stop", "stream", "stream_options", "tools", "tool_choice", "response_format", "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.chat.extra.reasoning_summary]
+type = "boolean"
+
+[params.chat.extra.reasoning_summary_wait]
+type = "boolean"
+
+[params.chat.extra.diffusing]
+type = "boolean"
+
+[params.chat.extra.realtime]
+type = "boolean"
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# No documented status proves the request did not run: nothing settles at zero on a status alone.
+[settlement]
+proven_zero = []
+
+# The output cap is not documented as enforced: a hard budget refuses the request until it is recorded.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

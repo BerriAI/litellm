@@ -8,7 +8,10 @@ use crate::error::ErrorRule;
 use globset::GlobMatcher;
 use litellm_domain::router::policy::DeploymentParams;
 use litellm_domain::usage::UsageSource;
-use litellm_ports::provider::{Capabilities, DeploymentView, ParamMatrix, Protocol, ProtocolSet};
+use litellm_domain::usage::detail::EndpointFamily;
+use litellm_ports::provider::{
+    Capabilities, DeploymentView, JobTerminal, ParamMatrix, Protocol, ProtocolSet,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -48,6 +51,8 @@ pub struct ProviderSpec {
     pub capabilities: CapabilitiesSpec,
     #[serde(default)]
     pub model_listing: ModelListingSpec,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<SpecService, ServiceSpec>,
 }
 
 impl ProviderSpec {
@@ -88,6 +93,7 @@ pub enum Trust {
 #[serde(rename_all = "snake_case")]
 pub enum BaseUrlOverride {
     Deployment,
+    Required,
     #[default]
     Never,
 }
@@ -95,7 +101,8 @@ pub enum BaseUrlOverride {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointSpec {
-    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
     #[serde(default)]
     pub base_url_override: BaseUrlOverride,
     #[serde(default)]
@@ -127,7 +134,27 @@ pub struct EndpointPaths {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_generations: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_edits: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_variations: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderations: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub videos: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batches: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,12 +184,269 @@ impl EndpointPaths {
             ("audio_transcriptions", &self.audio_transcriptions),
             ("audio_speech", &self.audio_speech),
             ("image_generations", &self.image_generations),
+            ("image_edits", &self.image_edits),
+            ("image_variations", &self.image_variations),
+            ("moderations", &self.moderations),
+            ("ocr", &self.ocr),
             ("rerank", &self.rerank),
+            ("files", &self.files),
+            ("videos", &self.videos),
+            ("batches", &self.batches),
+            ("search", &self.search),
+            ("decisions", &self.decisions),
+            ("extraction", &self.extraction),
             ("models", &self.models),
             ("count_tokens", &self.count_tokens),
         ]
         .into_iter()
         .filter_map(|(name, path)| path.as_deref().map(|path| (name, path)))
+    }
+}
+
+/// A call shape beyond the generative protocols that a spec can declare in `[services.*]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecService {
+    ImagesGenerate,
+    ImagesEdit,
+    ImagesVariation,
+    AudioTranscription,
+    AudioSpeech,
+    Rerank,
+    Moderations,
+    Ocr,
+    Files,
+    VideoCreate,
+    Batches,
+    Search,
+    Decisions,
+    Extraction,
+}
+
+impl SpecService {
+    pub const ALL: [SpecService; 14] = [
+        SpecService::ImagesGenerate,
+        SpecService::ImagesEdit,
+        SpecService::ImagesVariation,
+        SpecService::AudioTranscription,
+        SpecService::AudioSpeech,
+        SpecService::Rerank,
+        SpecService::Moderations,
+        SpecService::Ocr,
+        SpecService::Files,
+        SpecService::VideoCreate,
+        SpecService::Batches,
+        SpecService::Search,
+        SpecService::Decisions,
+        SpecService::Extraction,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SpecService::ImagesGenerate => "images_generate",
+            SpecService::ImagesEdit => "images_edit",
+            SpecService::ImagesVariation => "images_variation",
+            SpecService::AudioTranscription => "audio_transcription",
+            SpecService::AudioSpeech => "audio_speech",
+            SpecService::Rerank => "rerank",
+            SpecService::Moderations => "moderations",
+            SpecService::Ocr => "ocr",
+            SpecService::Files => "files",
+            SpecService::VideoCreate => "video_create",
+            SpecService::Batches => "batches",
+            SpecService::Search => "search",
+            SpecService::Decisions => "decisions",
+            SpecService::Extraction => "extraction",
+        }
+    }
+
+    pub fn family(self) -> EndpointFamily {
+        match self {
+            SpecService::ImagesGenerate
+            | SpecService::ImagesEdit
+            | SpecService::ImagesVariation => EndpointFamily::Images,
+            SpecService::AudioTranscription | SpecService::AudioSpeech => EndpointFamily::Audio,
+            SpecService::Rerank => EndpointFamily::Rerank,
+            SpecService::Moderations => EndpointFamily::Moderations,
+            SpecService::Ocr => EndpointFamily::Ocr,
+            SpecService::Files => EndpointFamily::Files,
+            SpecService::VideoCreate => EndpointFamily::Video,
+            SpecService::Batches => EndpointFamily::Batches,
+            SpecService::Search => EndpointFamily::Search,
+            SpecService::Decisions => EndpointFamily::Decisions,
+            SpecService::Extraction => EndpointFamily::Extraction,
+        }
+    }
+
+    pub fn protocol(self) -> Option<Protocol> {
+        Some(match self {
+            SpecService::ImagesGenerate => Protocol::ImageGeneration,
+            SpecService::ImagesEdit => Protocol::ImageEdit,
+            SpecService::ImagesVariation => Protocol::ImageVariation,
+            SpecService::AudioTranscription => Protocol::Transcription,
+            SpecService::AudioSpeech => Protocol::Speech,
+            SpecService::Rerank => Protocol::Rerank,
+            SpecService::Moderations => Protocol::Moderations,
+            SpecService::Ocr => Protocol::Ocr,
+            SpecService::Decisions => Protocol::Decisions,
+            SpecService::Extraction => Protocol::Extraction,
+            SpecService::Files
+            | SpecService::VideoCreate
+            | SpecService::Batches
+            | SpecService::Search => return None,
+        })
+    }
+
+    pub fn of(protocol: Protocol) -> Option<SpecService> {
+        SpecService::ALL
+            .into_iter()
+            .find(|service| service.protocol() == Some(protocol))
+    }
+
+    /// The metering sources a spec may name for this service; each is a quantity the service's
+    /// response (or request) reports and the usage schema can carry.
+    pub fn units(self) -> &'static [ServiceUnits] {
+        match self {
+            SpecService::ImagesGenerate
+            | SpecService::ImagesEdit
+            | SpecService::ImagesVariation => &[ServiceUnits::Count, ServiceUnits::Pixels],
+            SpecService::AudioTranscription => &[ServiceUnits::Seconds, ServiceUnits::Tokens],
+            SpecService::AudioSpeech => &[
+                ServiceUnits::Characters,
+                ServiceUnits::Seconds,
+                ServiceUnits::Tokens,
+            ],
+            SpecService::Rerank => &[
+                ServiceUnits::SearchUnits,
+                ServiceUnits::Queries,
+                ServiceUnits::Tokens,
+            ],
+            SpecService::Moderations | SpecService::Decisions | SpecService::Extraction => {
+                &[ServiceUnits::Tokens]
+            }
+            SpecService::Ocr => &[ServiceUnits::Pages, ServiceUnits::Credits],
+            SpecService::Files | SpecService::Batches => &[ServiceUnits::Count],
+            SpecService::VideoCreate => &[ServiceUnits::Seconds],
+            SpecService::Search => &[ServiceUnits::Queries],
+        }
+    }
+
+    /// Whether the upstream can answer with a stream.
+    pub fn streamable(self) -> bool {
+        matches!(
+            self,
+            SpecService::ImagesGenerate
+                | SpecService::ImagesEdit
+                | SpecService::AudioTranscription
+                | SpecService::AudioSpeech
+        )
+    }
+
+    /// The path of the service among `paths`, when the spec declares one.
+    pub fn path(self, paths: &EndpointPaths) -> Option<&str> {
+        let declared = match self {
+            SpecService::ImagesGenerate => &paths.image_generations,
+            SpecService::ImagesEdit => &paths.image_edits,
+            SpecService::ImagesVariation => &paths.image_variations,
+            SpecService::AudioTranscription => &paths.audio_transcriptions,
+            SpecService::AudioSpeech => &paths.audio_speech,
+            SpecService::Rerank => &paths.rerank,
+            SpecService::Moderations => &paths.moderations,
+            SpecService::Ocr => &paths.ocr,
+            SpecService::Files => &paths.files,
+            SpecService::VideoCreate => &paths.videos,
+            SpecService::Batches => &paths.batches,
+            SpecService::Search => &paths.search,
+            SpecService::Decisions => &paths.decisions,
+            SpecService::Extraction => &paths.extraction,
+        };
+        declared.as_deref()
+    }
+}
+
+impl fmt::Display for SpecService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The quantity a service is metered in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceUnits {
+    Count,
+    Pixels,
+    Seconds,
+    Characters,
+    Tokens,
+    Queries,
+    SearchUnits,
+    Pages,
+    Credits,
+}
+
+/// One declared service (§7.4.2 `[services.<name>]`). `native` names a compiled-in
+/// implementation for an upstream whose wire format is not OpenAI shaped; without it the shared
+/// OpenAI-shaped implementation serves the call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceSpec {
+    #[serde(default)]
+    pub stream: bool,
+    pub units: ServiceUnits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub status_map: BTreeMap<String, JobEnd>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_path: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub models: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<ImageSpec>,
+}
+
+/// What a decisions service takes of the images of a request; a service without it takes none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_images: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_image_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub media_types: BTreeSet<String>,
+    /// The deployment parameter that must be `"true"` for the service to take images at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_param: Option<String>,
+    /// Whether the images are sent as assets, which the service then takes by reference.
+    #[serde(default)]
+    pub assets: bool,
+}
+
+/// How a status literal of an upstream job ends it; a literal the map does not name keeps the job
+/// running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobEnd {
+    Completed,
+    Failed,
+    Expired,
+    Cancelled,
+}
+
+impl JobEnd {
+    pub fn terminal(self) -> JobTerminal {
+        match self {
+            JobEnd::Completed => JobTerminal::Completed,
+            JobEnd::Failed => JobTerminal::Failed,
+            JobEnd::Expired => JobTerminal::Expired,
+            JobEnd::Cancelled => JobTerminal::Cancelled,
+        }
     }
 }
 
@@ -425,21 +709,60 @@ pub struct Clamp {
     pub when: Option<ClampWhen>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// How a chat request's message content is shaped on the way out. Without a mode the content is
+/// forwarded as sent, less any `cache_control` marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CacheControlMode {
-    #[default]
-    Strip,
-    Preserve,
+pub enum ContentMode {
+    /// A content list of text parts becomes one string, a part of any other type is refused.
+    FlattenText,
+    /// `cache_control` markers are forwarded instead of removed.
+    PreserveCacheControl,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtraKind {
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Object,
+    Array,
+}
+
+/// A parameter the upstream documents that the request types do not name: forwarded as sent when
+/// its value has the declared type and lies within the declared range, refused otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ContentSpec {
-    #[serde(default)]
-    pub list_to_string: bool,
-    #[serde(default)]
-    pub cache_control: CacheControlMode,
+pub struct ExtraParam {
+    #[serde(rename = "type")]
+    pub kind: ExtraKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+}
+
+impl ExtraParam {
+    pub fn admits(&self, value: &serde_json::Value) -> bool {
+        let typed = match self.kind {
+            ExtraKind::String => value.is_string(),
+            ExtraKind::Integer => value.is_i64() || value.is_u64(),
+            ExtraKind::Number => value.is_number(),
+            ExtraKind::Boolean => value.is_boolean(),
+            ExtraKind::Object => value.is_object(),
+            ExtraKind::Array => value.is_array(),
+        };
+        let Some(number) = value.as_f64().filter(|_| typed) else {
+            return typed && self.min.is_none() && self.max.is_none();
+        };
+        self.min.is_none_or(|min| number >= min) && self.max.is_none_or(|max| number <= max)
+    }
+
+    pub fn numeric(&self) -> bool {
+        matches!(self.kind, ExtraKind::Integer | ExtraKind::Number)
+    }
 }
 
 /// Narrows or widens a protocol's support table for matching models.
@@ -472,7 +795,14 @@ pub struct ParamTable {
     #[serde(default)]
     pub fixed: BTreeMap<String, toml::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<ContentSpec>,
+    pub content: Option<ContentMode>,
+    /// Parameters beyond the request type that the upstream documents (not listed in `supported`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, ExtraParam>,
+    /// The values a parameter may take, as the JSON the client sends: `name` for the whole value,
+    /// `name.member` for a member of an object value. Any other value is refused.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allowed_values: BTreeMap<String, Vec<toml::Value>>,
     #[serde(default)]
     pub model_rules: Vec<ParamRule>,
 }
@@ -511,12 +841,30 @@ pub enum UsageSourceSpec {
     Estimated,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadableUsageSpec {
+    #[default]
+    Malformed,
+    Estimated,
+}
+
+impl UnreadableUsageSpec {
+    fn is_default(&self) -> bool {
+        *self == UnreadableUsageSpec::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageSpec {
     pub source: UsageSourceSpec,
     /// A `domain::usage::normalize::UsageMapping` id.
     pub mapping: String,
+    /// What a usage object that cannot be deserialized or normalized settles as: `malformed`
+    /// fails the call, `estimated` bills the admission bound.
+    #[serde(default, skip_serializing_if = "UnreadableUsageSpec::is_default")]
+    pub unreadable: UnreadableUsageSpec,
     #[serde(default)]
     pub extras: Vec<String>,
     #[serde(default)]
@@ -765,6 +1113,8 @@ pub enum ModelListingKind {
 pub struct ModelListingSpec {
     #[serde(default)]
     pub kind: ModelListingKind,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_model_info: bool,
 }
 
 /// Every id and alias of the built-in and already loaded specs; a new spec may not reuse one.
@@ -778,6 +1128,10 @@ impl KnownIds {
 
     pub fn contains(&self, name: &str) -> bool {
         self.0.contains(name)
+    }
+
+    pub fn with(&self, names: impl IntoIterator<Item = String>) -> KnownIds {
+        KnownIds(self.0.iter().cloned().chain(names).collect())
     }
 }
 
@@ -794,12 +1148,17 @@ pub struct RuleOverlap {
 #[error("the spec does not let a deployment override its base_url")]
 pub struct OverrideRefused;
 
+/// The deployment names no base URL and the spec has none of its own (§7.4.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the deployment must supply a base_url")]
+pub struct BaseUrlMissing;
+
 /// A spec that passed every §7.4.3 rule; only `validate` builds one.
 #[derive(Debug, Clone)]
 pub struct ValidatedSpec {
     pub(crate) spec: ProviderSpec,
     pub(crate) hash: [u8; 32],
-    pub(crate) base_url: Url,
+    pub(crate) base_url: Option<Url>,
     pub(crate) overlaps: Vec<RuleOverlap>,
     pub(crate) endpoint_rules: Vec<(GlobMatcher, ProtocolSet)>,
     /// Aligned with each table's `model_rules`.
@@ -811,6 +1170,16 @@ pub struct ValidatedSpec {
 impl ValidatedSpec {
     pub fn spec(&self) -> &ProviderSpec {
         &self.spec
+    }
+
+    /// The spec as served without an attestation of its hash: unverified, so its output cap is
+    /// unproven and it cannot declare a 5xx that proves no usage. The hash stays that of the
+    /// text it was loaded from.
+    pub fn unattested(mut self) -> ValidatedSpec {
+        self.spec.trust = Trust::Unverified;
+        self.spec.cost_bound.output_cap_enforced = false;
+        self.spec.settlement.proven_zero_5xx.clear();
+        self
     }
 
     pub fn hash(&self) -> [u8; 32] {
@@ -838,13 +1207,25 @@ impl ValidatedSpec {
             .collect()
     }
 
-    /// The endpoints of the last model rule matching `model`, else every declared protocol.
+    /// The protocols of the declared services; a model rule does not narrow them.
+    pub fn services(&self) -> ProtocolSet {
+        self.spec
+            .services
+            .keys()
+            .filter_map(|service| service.protocol())
+            .collect()
+    }
+
+    /// The endpoints of the last model rule matching `model`, else every declared protocol, and
+    /// the declared services besides.
     pub fn endpoints_for(&self, model: &str) -> ProtocolSet {
-        self.endpoint_rules
+        let generative = self
+            .endpoint_rules
             .iter()
             .rev()
             .find(|(glob, _)| glob.is_match(model))
-            .map_or_else(|| self.declared(), |(_, endpoints)| *endpoints)
+            .map_or_else(|| self.declared(), |(_, endpoints)| *endpoints);
+        generative.iter().chain(self.services().iter()).collect()
     }
 
     /// The client-facing parameters `model` accepts on `protocol`: the support table plus the
@@ -864,6 +1245,7 @@ impl ValidatedSpec {
             .iter()
             .chain(table.renames.keys())
             .chain(table.fixed.keys())
+            .chain(table.extra.keys())
             .cloned()
             .collect();
         let globs = self
@@ -937,10 +1319,21 @@ impl ValidatedSpec {
     /// The base URL a deployment's calls use (§7.4.7).
     pub fn base_url<'a>(&'a self, deployment: &'a Url) -> Result<&'a Url, OverrideRefused> {
         match self.spec.endpoint.base_url_override {
-            BaseUrlOverride::Deployment => Ok(deployment),
-            BaseUrlOverride::Never if *deployment == self.base_url => Ok(&self.base_url),
-            BaseUrlOverride::Never => Err(OverrideRefused),
+            BaseUrlOverride::Deployment | BaseUrlOverride::Required => Ok(deployment),
+            BaseUrlOverride::Never => match &self.base_url {
+                Some(pinned) if pinned == deployment => Ok(pinned),
+                _ => Err(OverrideRefused),
+            },
         }
+    }
+
+    /// The base URL a new deployment gets: the one it supplies, else the spec's own. A spec that
+    /// requires the deployment to supply one has no own, so a deployment without it is refused.
+    pub fn deployment_base_url(&self, supplied: Option<&Url>) -> Result<Url, BaseUrlMissing> {
+        supplied
+            .or(self.base_url.as_ref())
+            .cloned()
+            .ok_or(BaseUrlMissing)
     }
 
     /// The adapter capabilities of one deployment (§7.2). `params` is the matrix of the
@@ -1014,6 +1407,10 @@ pub enum SpecError {
     InvalidUrl(String),
     #[error("base_url must be https")]
     InsecureBaseUrl,
+    #[error("endpoint.base_url is required unless base_url_override is `required`")]
+    MissingBaseUrl,
+    #[error("a spec whose base_url_override is `required` cannot pin an endpoint.base_url")]
+    RequiredBaseUrlPinned,
     #[error("allow_private_network is only for built-in local providers")]
     PrivateNetworkNotAllowed,
     #[error("`{0}` has a placeholder other than `{{key}}` in auth.format")]
@@ -1042,8 +1439,43 @@ pub enum SpecError {
     },
     #[error("params.{0} is set but the protocol is not declared")]
     ParamsWithoutProtocol(SpecProtocol),
-    #[error("params.{0}.content is not applied by the adapter")]
+    #[error("params.{0}.content is only applied to chat")]
     ContentUnsupported(SpecProtocol),
+    #[error("{protocol} extra parameter `{name}` is not a plain lowercase name")]
+    InvalidExtraParamName {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} extra parameter `{name}` is a field the request type already names")]
+    ExtraParamShadowsField {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} extra parameter `{name}` has a range that does not fit its type")]
+    InvalidExtraParamRange {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} allowed_values key `{name}` is not a parameter or a parameter.member path")]
+    InvalidAllowedValuesKey {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} allowed_values `{name}` restricts a parameter the table does not support")]
+    AllowedValuesNotSupported {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} allowed_values `{name}` lists no value")]
+    AllowedValuesEmpty {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} allowed_values `{name}` lists a value the parameter cannot take")]
+    InvalidAllowedValue {
+        protocol: SpecProtocol,
+        name: String,
+    },
     #[error("{protocol} rename target `{name}` collides with another parameter")]
     RenameConflict {
         protocol: SpecProtocol,
@@ -1133,4 +1565,47 @@ pub enum SpecError {
     // Rule 10: model rules.
     #[error("model rule glob `{0}` does not compile")]
     InvalidGlob(String),
+    // Services.
+    #[error("service {0} declares no path in endpoint.paths and names no native implementation")]
+    ServiceWithoutPath(SpecService),
+    #[error("service {service} cannot be metered in {units:?}")]
+    ServiceUnitsNotMetered {
+        service: SpecService,
+        units: ServiceUnits,
+    },
+    #[error("service {0} declares chunk_tokens, which only a rerank metered in search_units can")]
+    ServiceChunkTokensMisplaced(SpecService),
+    #[error("service {0} declares chunk_tokens of zero")]
+    ServiceChunkTokensZero(SpecService),
+    #[error("service {0} declares a status_map, which only video_create and batches can")]
+    ServiceStatusMapMisplaced(SpecService),
+    #[error("service video_create or batches declares no status literal that completes a job")]
+    ServiceStatusMapWithoutCompleted,
+    #[error("service {0} declares a content_path, which only files and video_create can")]
+    ServiceContentPathMisplaced(SpecService),
+    #[error(
+        "service {0} declares a content_path that is not an absolute path with one `{{id}}` segment"
+    )]
+    ServiceContentPathInvalid(SpecService),
+    #[error("model_listing.remote_model_info needs model_listing.kind = openai_models")]
+    RemoteModelInfoWithoutListing,
+    #[error("service {0} cannot stream")]
+    ServiceNotStreamable(SpecService),
+    #[error("service {0} names a native implementation, which only a built-in spec may")]
+    ServiceNativeUntrusted(SpecService),
+    #[error("service {service} names native implementation `{native}`, which is not registered")]
+    ServiceNativeUnregistered {
+        service: SpecService,
+        native: String,
+    },
+    #[error("native implementation `{native}` does not serve {service}")]
+    ServiceNativeMismatch {
+        service: SpecService,
+        native: String,
+    },
+    // Appended specs (§7.4.6).
+    #[error("an appended spec cannot declare trust builtin")]
+    AppendedTrustBuiltin,
+    #[error("an appended spec cannot reference a quirk hook, its family must be compat_config")]
+    AppendedHook,
 }

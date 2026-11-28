@@ -49,6 +49,26 @@ pub(crate) struct Attempt<'a> {
 }
 
 impl<'a> Attempt<'a> {
+    /// A call that is not an attempt of a request: default limits and no session.
+    pub(crate) fn bare(
+        deployment: &'a DeploymentView<'a>,
+        credentials: &'a ResolvedCredentials,
+    ) -> Attempt<'a> {
+        let timeouts = Timeouts::default();
+        Attempt {
+            deployment,
+            credentials,
+            timeouts,
+            request_budget: Instant::now()
+                .checked_add(timeouts.total_non_stream)
+                .unwrap_or_else(Instant::now),
+            route: PodRoute {
+                session: None,
+                attempt_index: 0,
+            },
+        }
+    }
+
     pub(crate) fn of<R>(call: &Call<'a, R>) -> Attempt<'a> {
         Attempt {
             deployment: call.deployment,
@@ -60,13 +80,20 @@ impl<'a> Attempt<'a> {
     }
 }
 
+/// The method and headers of a request besides its credentials.
+pub(crate) struct Wire {
+    pub(crate) method: Method,
+    pub(crate) content_type: Option<&'static str>,
+    pub(crate) accept: &'static str,
+}
+
 pub(crate) struct Outbound {
     transport: Transport,
     request: http::Request<Bytes>,
 }
 
 /// `[a-z0-9-]` region of a `bedrock-runtime[-fips].<region>.amazonaws.com[.cn]` host.
-fn region_of_host(host: &str) -> Option<&str> {
+pub(crate) fn region_of_host(host: &str) -> Option<&str> {
     let mut labels = host.split('.');
     let service = labels.next()?;
     if service != "bedrock-runtime" && service != "bedrock-runtime-fips" {
@@ -82,7 +109,7 @@ fn region_of_host(host: &str) -> Option<&str> {
 }
 
 /// The region of an `arn:<partition>:bedrock:<region>:<account>:...` model id.
-fn region_of_arn(model: &str) -> Option<&str> {
+pub(crate) fn region_of_arn(model: &str) -> Option<&str> {
     let mut fields = model.split(':');
     (fields.next()? == "arn").then_some(())?;
     fields.next()?;
@@ -94,7 +121,7 @@ fn region_of_arn(model: &str) -> Option<&str> {
 /// endpoint or a replay upstream). An organization's deployment reaches only an official
 /// `bedrock-runtime` host over https, in the region it names, so its credentials and the request
 /// never go to a host the tenant picked.
-fn endpoint_allowed(d: &DeploymentView<'_>) -> bool {
+pub(crate) fn endpoint_allowed(d: &DeploymentView<'_>) -> bool {
     if d.row.owner_org.is_none() {
         return true;
     }
@@ -121,24 +148,26 @@ pub(crate) fn region_of(d: &DeploymentView<'_>, model: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Percent-encodes everything but the unreserved characters, so that `:` and `/` of a model id
-/// or ARN stay inside one path segment (SigV4 then double-encodes it in the canonical request).
-pub(crate) fn encode_segment(segment: &str) -> String {
-    segment
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                char::from(byte).to_string()
-            }
-            other => format!("%{other:02X}"),
-        })
-        .collect()
-}
+pub(crate) use litellm_infra_cloud_auth::aws::encode_segment;
 
 /// `{base}/model/{model}/{action}` with the model encoded as one path segment.
 pub(crate) fn endpoint(base: &Url, model: &str, action: &str) -> String {
     let base = base.as_str().trim_end_matches('/');
     format!("{base}/model/{}/{action}", encode_segment(model))
+}
+
+/// The Agents for Amazon Bedrock runtime endpoint of the deployment's `bedrock-runtime` one, in
+/// the same region and partition. An endpoint the platform overrode is used as is.
+pub fn agent_runtime_url(base: &Url, action: &str) -> Result<String, UpstreamError> {
+    let mut url = base.clone();
+    if let Some(rest) = base
+        .host_str()
+        .and_then(|host| host.strip_prefix("bedrock-runtime"))
+    {
+        url.set_host(Some(&format!("bedrock-agent-runtime{rest}")))
+            .map_err(|_| refused(UpstreamErrorClass::Server))?;
+    }
+    Ok(format!("{}/{action}", url.as_str().trim_end_matches('/')))
 }
 
 fn error_rules() -> Vec<ErrorRule> {
@@ -183,6 +212,41 @@ impl BedrockAdapter {
         body: Bytes,
         accept: &'static str,
     ) -> Result<Outbound, UpstreamError> {
+        let url = endpoint(attempt.deployment.base_url, model, action);
+        self.outbound_to(attempt, &url, SERVICE, model, body, accept)
+            .await
+    }
+
+    /// A signed (or bearer-authorized) POST of `body` to `url`, a URL derived from the
+    /// deployment's endpoint. `model` names the ARN a signing region may come from.
+    pub(crate) async fn outbound_to(
+        &self,
+        attempt: &Attempt<'_>,
+        url: &str,
+        service: &'static str,
+        model: &str,
+        body: Bytes,
+        accept: &'static str,
+    ) -> Result<Outbound, UpstreamError> {
+        let call = Wire {
+            method: Method::POST,
+            content_type: Some(JSON),
+            accept,
+        };
+        self.outbound_wire(attempt, url, service, model, body, call)
+            .await
+    }
+
+    /// A request of any method to `url` under the same endpoint and credential rules.
+    pub(crate) async fn outbound_wire(
+        &self,
+        attempt: &Attempt<'_>,
+        url: &str,
+        service: &'static str,
+        model: &str,
+        body: Bytes,
+        wire: Wire,
+    ) -> Result<Outbound, UpstreamError> {
         if !endpoint_allowed(attempt.deployment) {
             tracing::error!(
                 deployment = %attempt.deployment.row.id,
@@ -190,19 +254,21 @@ impl BedrockAdapter {
             );
             return Err(refused(UpstreamErrorClass::Server));
         }
-        let url = endpoint(attempt.deployment.base_url, model, action);
         let mut request = http::Request::builder()
-            .method(Method::POST)
-            .uri(url.as_str())
+            .method(wire.method)
+            .uri(url)
             .body(body)
             .map_err(|_| refused(UpstreamErrorClass::Server))?;
         request
             .headers_mut()
-            .insert(ACCEPT, HeaderValue::from_static(accept));
-        request
-            .headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
-        self.authorize(&mut request, attempt, model).await?;
+            .insert(ACCEPT, HeaderValue::from_static(wire.accept));
+        if let Some(content_type) = wire.content_type {
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        }
+        self.authorize(&mut request, attempt, service, model)
+            .await?;
         let transport = Transport::new(
             self.deps.http.clone(),
             self.deps.global_policy.clone(),
@@ -216,6 +282,7 @@ impl BedrockAdapter {
         &self,
         request: &mut http::Request<Bytes>,
         attempt: &Attempt<'_>,
+        service: &str,
         model: &str,
     ) -> Result<(), UpstreamError> {
         match attempt.credentials {
@@ -244,7 +311,7 @@ impl BedrockAdapter {
                 })?;
                 let at = SystemTime::from(self.deps.clock.now());
                 signer
-                    .sign(request, SERVICE, &region, at)
+                    .sign(request, service, &region, at)
                     .await
                     .map_err(|error| {
                         tracing::error!(%error, "bedrock_signing_failed");
@@ -284,6 +351,18 @@ impl BedrockAdapter {
         attempt: &Attempt<'_>,
         max_bytes: usize,
     ) -> Result<Bytes, UpstreamError> {
+        self.exchange_with_headers(out, attempt, max_bytes)
+            .await
+            .map(|(_, body)| body)
+    }
+
+    /// Like `exchange`, with the response headers.
+    pub(crate) async fn exchange_with_headers(
+        &self,
+        out: Outbound,
+        attempt: &Attempt<'_>,
+        max_bytes: usize,
+    ) -> Result<(HeaderMap, Bytes), UpstreamError> {
         let timeouts = attempt.timeouts;
         let deadline = attempt_deadline(
             Instant::now(),
@@ -293,10 +372,12 @@ impl BedrockAdapter {
         let exchange = async {
             let sent = out.transport.send(out.request, &timeouts).await?;
             let response = self.success(sent.response).await?;
-            response
+            let headers = response.headers.clone();
+            let body = response
                 .bytes_limited(max_bytes)
                 .await
-                .map_err(|err| after_send(&err))
+                .map_err(|err| after_send(&err))?;
+            Ok((headers, body))
         };
         complete_by(exchange, deadline).await
     }

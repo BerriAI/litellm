@@ -10,7 +10,7 @@ use litellm_domain::router::policy::{Endpoint, K8sEndpoint, PodSelection};
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_infra_http::{
     ClientTimeouts, Egress, HttpClients, HttpError, OutboundClient, OutboundResponse,
-    PolicyViolation, PoolKey, TlsProfile, UrlPolicy,
+    PolicyViolation, PoolKey, TlsProfile, UploadBody, UrlPolicy,
 };
 use litellm_ports::provider::{Call, DeploymentView, UpstreamError};
 
@@ -43,6 +43,39 @@ impl<'a> PodRoute<'a> {
 pub struct PodPick {
     pub pod: IpAddr,
     pub pod_count: usize,
+}
+
+/// A request body the transport sends whole, or one it streams.
+pub enum Outgoing {
+    Buffered(http::Request<Bytes>),
+    Streamed(http::Request<UploadBody>),
+}
+
+impl From<http::Request<Bytes>> for Outgoing {
+    fn from(req: http::Request<Bytes>) -> Outgoing {
+        Outgoing::Buffered(req)
+    }
+}
+
+impl From<http::Request<UploadBody>> for Outgoing {
+    fn from(req: http::Request<UploadBody>) -> Outgoing {
+        Outgoing::Streamed(req)
+    }
+}
+
+/// An upload over its cap is the tenant's request being too large, and the upstream has seen part
+/// of it.
+fn upload_error(err: &HttpError) -> UpstreamError {
+    match err {
+        HttpError::BodyTooLarge { .. } => UpstreamError {
+            class: UpstreamErrorClass::BadRequest,
+            status: None,
+            provider_code: None,
+            retry_after: None,
+            sent: true,
+        },
+        other => transport_error(other),
+    }
 }
 
 /// A response and, for a K8s Service endpoint, the pod that served it.
@@ -138,7 +171,7 @@ impl Transport {
     /// is `Connection, sent = false`.
     pub async fn send(
         &self,
-        req: http::Request<Bytes>,
+        req: impl Into<Outgoing>,
         timeouts: &Timeouts,
     ) -> Result<Sent, UpstreamError> {
         let limits = ClientTimeouts {
@@ -149,10 +182,16 @@ impl Transport {
             .client(limits)
             .await
             .map_err(|err| transport_error(&err))?;
-        let response = client
-            .send(req)
-            .await
-            .map_err(|err| transport_error(&err))?;
+        let response = match req.into() {
+            Outgoing::Buffered(req) => client
+                .send(req)
+                .await
+                .map_err(|err| transport_error(&err))?,
+            Outgoing::Streamed(req) => client
+                .send_stream(req)
+                .await
+                .map_err(|err| upload_error(&err))?,
+        };
         Ok(Sent { response, k8s })
     }
 

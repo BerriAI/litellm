@@ -1,14 +1,14 @@
 //! Credential kinds, payload structure validation, scope rules (design §7.3.5, §8.13).
 
-use std::{collections::BTreeMap, net::IpAddr, str::FromStr};
+use std::{collections::BTreeMap, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use url::{Host, Url};
+use url::Url;
 
 use crate::{
     UnknownVariant,
     ids::{CredentialId, UserId},
-    net::is_internal_ip,
+    net::is_internal_host_literal,
     scope::ConfigScope,
     secret_ref::SecretField,
 };
@@ -31,10 +31,11 @@ pub enum CredentialKind {
     DatabricksOauth,
     IdentitySecret,
     SamlSpKeypair,
+    OauthPrivateKey,
 }
 
 impl CredentialKind {
-    pub const ALL: [CredentialKind; 16] = [
+    pub const ALL: [CredentialKind; 17] = [
         Self::ApiKey,
         Self::Aws,
         Self::GcpServiceAccount,
@@ -51,6 +52,7 @@ impl CredentialKind {
         Self::DatabricksOauth,
         Self::IdentitySecret,
         Self::SamlSpKeypair,
+        Self::OauthPrivateKey,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -71,6 +73,7 @@ impl CredentialKind {
             Self::DatabricksOauth => "databricks_oauth",
             Self::IdentitySecret => "identity_secret",
             Self::SamlSpKeypair => "saml_sp_keypair",
+            Self::OauthPrivateKey => "oauth_private_key",
         }
     }
 }
@@ -182,7 +185,53 @@ pub struct GdchServiceAccountPayload {
 pub struct WorkloadIdentityPayload {
     pub provider: WorkloadProvider,
     pub audience: String,
-    pub token_file: Option<String>,
+    pub token_file: String,
+    pub federation_rule_id: Option<String>,
+    pub organization_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub identity_provider_id: Option<String>,
+    pub service_account_id: Option<String>,
+}
+
+impl WorkloadIdentityPayload {
+    fn validate(&self) -> Result<(), CredentialError> {
+        type Field<'a> = (&'static str, &'a Option<String>);
+        let invalid = |field, reason| CredentialError::InvalidWorkloadIdentity { field, reason };
+        if !std::path::Path::new(&self.token_file).is_absolute() {
+            return Err(invalid("token_file", "must be an absolute path"));
+        }
+        let (required, foreign): (Vec<Field>, Vec<Field>) = match self.provider {
+            WorkloadProvider::Anthropic => (
+                vec![
+                    ("federation_rule_id", &self.federation_rule_id),
+                    ("organization_id", &self.organization_id),
+                    ("service_account_id", &self.service_account_id),
+                ],
+                vec![("identity_provider_id", &self.identity_provider_id)],
+            ),
+            WorkloadProvider::Openai => (
+                vec![
+                    ("identity_provider_id", &self.identity_provider_id),
+                    ("service_account_id", &self.service_account_id),
+                ],
+                vec![
+                    ("federation_rule_id", &self.federation_rule_id),
+                    ("organization_id", &self.organization_id),
+                    ("workspace_id", &self.workspace_id),
+                ],
+            ),
+        };
+        if let Some((field, _)) = required
+            .iter()
+            .find(|(_, v)| v.as_ref().is_none_or(|v| v.trim().is_empty()))
+        {
+            return Err(invalid(field, "is required for this provider"));
+        }
+        if let Some((field, _)) = foreign.iter().find(|(_, v)| v.is_some()) {
+            return Err(invalid(field, "does not apply to this provider"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -219,6 +268,13 @@ pub struct SamlSpKeypairPayload {
     pub certificate_chain_pem: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OauthPrivateKeyPayload {
+    pub private_key_pem: SecretField,
+    pub key_id: Option<String>,
+}
+
 /// Decrypted credential content; one variant per [`CredentialKind`]. Deserialize-only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialPayload {
@@ -238,6 +294,7 @@ pub enum CredentialPayload {
     DatabricksOauth(DatabricksOauthPayload),
     IdentitySecret(IdentitySecretPayload),
     SamlSpKeypair(SamlSpKeypairPayload),
+    OauthPrivateKey(OauthPrivateKeyPayload),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -262,6 +319,15 @@ pub enum CredentialError {
     InternalAddress { field: &'static str },
     #[error("invalid SAML SP keypair: {reason}")]
     InvalidKeypair { reason: &'static str },
+    #[error(
+        "a gdch service account file with `ca_cert_path` is not supported, only public CAs are trusted"
+    )]
+    GdchCustomCa,
+    #[error("invalid workload identity: `{field}` {reason}")]
+    InvalidWorkloadIdentity {
+        field: &'static str,
+        reason: &'static str,
+    },
     #[error("owner_user requires an organization scope")]
     OwnerUserRequiresOrg,
     #[error("an integration credential needs at least one allowed origin")]
@@ -298,12 +364,6 @@ fn require_https(url: &Url, field: &'static str) -> Result<(), CredentialError> 
     Ok(())
 }
 
-/// `localhost` and `*.localhost` always resolve to loopback (RFC 6761).
-fn is_localhost_name(name: &str) -> bool {
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    name == "localhost" || name.ends_with(".localhost")
-}
-
 /// The origins a credential of `kind` may be sent to. An integration secret must name at least
 /// one, each an https origin or a host suffix, because it is the only thing that stops a tenant
 /// from pointing its destination at a host it does not control.
@@ -324,6 +384,11 @@ pub fn validate_allowed_origins(
     } else {
         Err(CredentialError::InvalidOrigin)
     }
+}
+
+fn declares_ca_cert_path(service_account_json: &str) -> bool {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(service_account_json)
+        .is_ok_and(|file| file.get("ca_cert_path").is_some_and(|path| !path.is_null()))
 }
 
 /// Parses `json` as the payload of `kind` and checks its structure (https URLs, AWS key pair,
@@ -363,9 +428,19 @@ pub fn parse_payload(
         }
         CredentialKind::OciApiKey => CredentialPayload::OciApiKey(from_json(json)?),
         CredentialKind::GdchServiceAccount => {
-            CredentialPayload::GdchServiceAccount(from_json(json)?)
+            let p: GdchServiceAccountPayload = from_json(json)?;
+            if let SecretField::Inline(file) = &p.service_account_json
+                && declares_ca_cert_path(file.expose())
+            {
+                return Err(CredentialError::GdchCustomCa);
+            }
+            CredentialPayload::GdchServiceAccount(p)
         }
-        CredentialKind::WorkloadIdentity => CredentialPayload::WorkloadIdentity(from_json(json)?),
+        CredentialKind::WorkloadIdentity => {
+            let p: WorkloadIdentityPayload = from_json(json)?;
+            p.validate()?;
+            CredentialPayload::WorkloadIdentity(p)
+        }
         CredentialKind::IntegrationSecret => {
             let p: IntegrationSecretPayload = from_json(json)?;
             if p.values.is_empty() {
@@ -392,6 +467,7 @@ pub fn parse_payload(
             }
             CredentialPayload::SamlSpKeypair(p)
         }
+        CredentialKind::OauthPrivateKey => CredentialPayload::OauthPrivateKey(from_json(json)?),
     };
     Ok(payload)
 }
@@ -418,6 +494,7 @@ impl CredentialPayload {
             Self::DatabricksOauth(p) => vec![&p.client_secret],
             Self::IdentitySecret(p) => vec![&p.secret],
             Self::SamlSpKeypair(p) => vec![&p.private_key_pem],
+            Self::OauthPrivateKey(p) => vec![&p.private_key_pem],
         }
     }
 
@@ -469,12 +546,7 @@ pub fn validate_scope(
             for (field, url) in p.urls() {
                 // Every payload URL is https, so it has a host. Names other than `localhost` are
                 // not resolved here; connect-time policy enforces them.
-                let internal = url.host().is_some_and(|host| match host {
-                    Host::Ipv4(ip) => is_internal_ip(IpAddr::V4(ip)),
-                    Host::Ipv6(ip) => is_internal_ip(IpAddr::V6(ip)),
-                    Host::Domain(name) => is_localhost_name(name),
-                });
-                if internal {
+                if is_internal_host_literal(url) {
                     return Err(CredentialError::InternalAddress { field });
                 }
             }

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM router_profile_embeddings WHERE profile_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "57c1c1010491b108fef57c2bcadf70067a177a692d8c0f9cd9f26c3d6e3d4cfd"
+}

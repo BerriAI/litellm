@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.id, t.owner_org, t.name, t.provider, t.credential_id, t.params, t.info,\n                      (extract(epoch from t.created_at) * 1000000)::bigint AS \"created_us!\",\n                      (extract(epoch from t.updated_at) * 1000000)::bigint AS \"updated_us!\",\n                      t.version\n                 FROM search_tools t\n                WHERE t.deleted_at IS NULL\n                  AND (t.owner_org = $1\n                       OR (t.owner_org IS NULL\n                           AND EXISTS (SELECT 1 FROM grants g\n                                        WHERE g.search_tool_id = t.id\n                                          AND (g.org_id = $1 OR g.team_id = $2\n                                               OR g.project_id = $3))))\n                ORDER BY t.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "credential_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "params",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 6,
+        "name": "info",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 7,
+        "name": "created_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "updated_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 9,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "39d4dd1bf5e13e33ce5947bbbfe80435978d265ec25f3bd2e05076225b553f41"
+}

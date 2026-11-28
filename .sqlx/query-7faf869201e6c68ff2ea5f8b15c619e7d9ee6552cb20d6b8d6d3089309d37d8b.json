@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM mcp_user_variables WHERE org_id = $1) AS \"variables!\",\n                  (SELECT count(*) FROM mcp_sso_assertions WHERE org_id = $1) AS \"assertions!\",\n                  (SELECT count(*) FROM mcp_user_credentials WHERE org_id = $1) AS \"credentials!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "variables!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "assertions!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "credentials!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "7faf869201e6c68ff2ea5f8b15c619e7d9ee6552cb20d6b8d6d3089309d37d8b"
+}

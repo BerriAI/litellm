@@ -1,3 +1,4 @@
+use litellm_domain::credential::CredentialKind;
 use litellm_domain::identity::login::OrgAuthPolicy;
 use litellm_domain::state::api_key::{ApiKeyState, ApiKeyStatus, BlockReason, BlockReasons};
 use litellm_infra_postgres::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
@@ -521,4 +522,459 @@ async fn p6_identity_constraints() {
     assert_eq!((shape.idp_subject, shape.settings), (0, 1));
     let policy: OrgAuthPolicy = serde_json::from_value(shape.auth_policy).unwrap();
     assert_eq!(policy, OrgAuthPolicy::default());
+}
+
+async fn insert_mcp_server(
+    pool: &PgPool,
+    owner_org: Option<Ulid>,
+    name: &str,
+    short_prefix: Option<&str>,
+    transport: &str,
+    url: Option<&str>,
+    stdio_spec: Option<Ulid>,
+) -> Result<Ulid, sqlx::Error> {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO mcp_servers (id, owner_org, name, short_prefix, transport, url, stdio_spec_id, auth)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, '{}')",
+        to_uuid(id),
+        owner_org.map(to_uuid),
+        name,
+        short_prefix,
+        transport,
+        url,
+        stdio_spec.map(to_uuid)
+    )
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+async fn insert_stdio_spec(pool: &PgPool, user: Ulid, name: &str) -> Ulid {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO mcp_stdio_specs (id, name, version, spec, created_by_user_id)
+         VALUES ($1, $2, 1, '{}', $3)",
+        to_uuid(id),
+        name,
+        to_uuid(user)
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn insert_global_model_group(pool: &PgPool, name: &str) -> Ulid {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO model_groups (id, name) VALUES ($1, $2)",
+        to_uuid(id),
+        name
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn p7_tables_exist_with_constraints() {
+    let db = TestDb::fresh("schema_p7_constraints").unwrap();
+    let pool = db.pool().await.unwrap();
+    let t = TenantFixture::insert_org_team_key(&pool).await.unwrap();
+    let https = Some("https://mcp.example.test/mcp");
+
+    let spec = insert_stdio_spec(&pool, t.user, "fs_tools").await;
+    assert_sqlstate(
+        insert_mcp_server(&pool, Some(t.org), "local", None, "stdio", None, Some(spec)).await,
+        "23514",
+        "stdio server owned by an organization",
+    );
+    assert_sqlstate(
+        insert_mcp_server(&pool, None, "nospec", None, "stdio", None, None).await,
+        "23514",
+        "stdio server without a spec",
+    );
+    assert_sqlstate(
+        insert_mcp_server(&pool, None, "withspec", None, "http", https, Some(spec)).await,
+        "23514",
+        "http server pointing at a stdio spec",
+    );
+    assert_sqlstate(
+        insert_mcp_server(&pool, None, "nourl", None, "http", None, None).await,
+        "23514",
+        "http server without url",
+    );
+    assert_sqlstate(
+        insert_mcp_server(&pool, None, "Bad-Name", None, "http", https, None).await,
+        "23514",
+        "name outside the prefix character set",
+    );
+    insert_mcp_server(&pool, None, "local", Some("fs"), "stdio", None, Some(spec))
+        .await
+        .unwrap();
+
+    let global = insert_mcp_server(&pool, None, "files", Some("files"), "http", https, None)
+        .await
+        .unwrap();
+    assert_sqlstate(
+        insert_mcp_server(&pool, None, "files", None, "http", https, None).await,
+        "23505",
+        "two global servers with one name",
+    );
+    assert_sqlstate(
+        insert_mcp_server(
+            &pool,
+            Some(t.org),
+            "other",
+            Some("files"),
+            "http",
+            https,
+            None,
+        )
+        .await,
+        "23505",
+        "short prefix is global",
+    );
+    insert_mcp_server(&pool, Some(t.org), "files", None, "http", https, None)
+        .await
+        .unwrap();
+    insert_mcp_server(&pool, Some(t.org), "second", None, "http", https, None)
+        .await
+        .unwrap();
+    sqlx::query!(
+        "UPDATE mcp_servers SET deleted_at = now() WHERE id = $1",
+        to_uuid(global)
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    insert_mcp_server(&pool, None, "files", Some("files"), "http", https, None)
+        .await
+        .expect("a soft-deleted server frees its name and prefix");
+
+    let group = insert_global_model_group(&pool, "g").await;
+    let toolset = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO mcp_toolsets (id, name) VALUES ($1, 'ts')",
+        to_uuid(toolset)
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let grant = |model_group: Option<Ulid>, server: Option<Ulid>, set: Option<Ulid>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query!(
+                "INSERT INTO grants (id, model_group_id, mcp_server_id, mcp_toolset_id, org_id, created_by_user_id)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                to_uuid(Ulid::new()),
+                model_group.map(to_uuid),
+                server.map(to_uuid),
+                set.map(to_uuid),
+                to_uuid(t.org),
+                to_uuid(t.user)
+            )
+            .execute(&pool)
+            .await
+        }
+    };
+    assert_sqlstate(
+        grant(None, None, None).await,
+        "23514",
+        "grant without a resource",
+    );
+    assert_sqlstate(
+        grant(Some(group), Some(global), None).await,
+        "23514",
+        "grant with two resources",
+    );
+    grant(Some(group), None, None).await.unwrap();
+    grant(None, Some(global), None).await.unwrap();
+    assert_sqlstate(
+        grant(None, Some(global), None).await,
+        "23505",
+        "duplicate mcp server grant",
+    );
+    grant(None, None, Some(toolset)).await.unwrap();
+
+    let access_group = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO access_groups (id, name) VALUES ($1, 'ag')",
+        to_uuid(access_group)
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let member = |model_group: Option<Ulid>, server: Option<Ulid>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query!(
+                "INSERT INTO access_group_members (id, access_group_id, model_group_id, mcp_server_id)
+                 VALUES ($1, $2, $3, $4)",
+                to_uuid(Ulid::new()),
+                to_uuid(access_group),
+                model_group.map(to_uuid),
+                server.map(to_uuid)
+            )
+            .execute(&pool)
+            .await
+        }
+    };
+    assert_sqlstate(
+        member(Some(group), Some(global)).await,
+        "23514",
+        "member with two kinds",
+    );
+    assert_sqlstate(member(None, None).await, "23514", "member without a kind");
+    member(None, Some(global)).await.unwrap();
+    assert_sqlstate(
+        member(None, Some(global)).await,
+        "23505",
+        "duplicate member",
+    );
+
+    let added = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM information_schema.columns
+           WHERE table_name = 'mcp_servers'
+             AND column_name IN ('variables', 'allow_caller_credential_override', 'retry_read_only',
+                                 'core_tools', 'token_validation', 'identity_binding',
+                                 'discovery_mode', 'dcr_mode')"#
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(added, 8);
+}
+
+#[tokio::test]
+async fn p7_server_children_follow_the_server_hard_delete_not_the_soft_delete() {
+    let db = TestDb::fresh("schema_p7_cascade").unwrap();
+    let pool = db.pool().await.unwrap();
+    let t = TenantFixture::insert_org_team_key(&pool).await.unwrap();
+    let server = insert_mcp_server(
+        &pool,
+        None,
+        "files",
+        None,
+        "http",
+        Some("https://mcp.example.test/mcp"),
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO mcp_user_credentials (id, user_id, org_id, server_id, kind, ciphertext, dek_wrapped)
+         VALUES ($1, $2, $3, $4, 'api_key', decode('01', 'hex'), decode('02', 'hex'))",
+        to_uuid(Ulid::new()),
+        to_uuid(t.user),
+        to_uuid(t.org),
+        to_uuid(server)
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO mcp_tools (id, server_id, tool_name) VALUES ($1, $2, 'echo')",
+        to_uuid(Ulid::new()),
+        to_uuid(server)
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO mcp_tool_prices (server_id, tool_name, unit_price) VALUES ($1, '*', 0.01)",
+        to_uuid(server)
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let children = || async {
+        sqlx::query_scalar!(
+            r#"SELECT (SELECT count(*) FROM mcp_user_credentials) + (SELECT count(*) FROM mcp_tools)
+                      + (SELECT count(*) FROM mcp_tool_prices) AS "n!""#
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    sqlx::query!(
+        "UPDATE mcp_servers SET deleted_at = now() WHERE id = $1",
+        to_uuid(server)
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(children().await, 3);
+    sqlx::query!("DELETE FROM mcp_servers WHERE id = $1", to_uuid(server))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(children().await, 0);
+}
+
+#[tokio::test]
+async fn org_deks_mirror_team_deks() {
+    let db = TestDb::fresh("schema_org_deks").unwrap();
+    let pool = db.pool().await.unwrap();
+    let columns = |table: &'static str, key: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query!(
+                r#"SELECT CASE WHEN column_name = $2 THEN 'owner' ELSE column_name::text END AS "name!",
+                          data_type::text AS "data_type!", is_nullable::text AS "nullable!"
+                   FROM information_schema.columns WHERE table_name = $1 ORDER BY 1"#,
+                table,
+                key
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.name, r.data_type, r.nullable))
+            .collect::<Vec<_>>()
+        }
+    };
+    let team = columns("team_deks", "team_id").await;
+    assert_eq!(team.len(), 5);
+    assert_eq!(columns("org_deks", "org_id").await, team);
+}
+
+#[tokio::test]
+async fn credential_kind_check_matches_domain_all_seventeen() {
+    let db = TestDb::fresh("schema_credential_kinds").unwrap();
+    let pool = db.pool().await.unwrap();
+    assert_eq!(CredentialKind::ALL.len(), 17);
+    for kind in CredentialKind::ALL {
+        sqlx::query!(
+            "INSERT INTO credentials (id, name, credential_kind, ciphertext, wrapped_dek, kek_id)
+             VALUES ($1, $2, $3, decode('01', 'hex'), decode('02', 'hex'), 'k1')",
+            to_uuid(Ulid::new()),
+            kind.name(),
+            kind.name()
+        )
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("{} rejected by the CHECK: {e}", kind.name()));
+    }
+    let err = sqlx::query!(
+        "INSERT INTO credentials (id, name, credential_kind, ciphertext, wrapped_dek, kek_id)
+         VALUES ($1, 'bogus', 'not_a_kind', decode('01', 'hex'), decode('02', 'hex'), 'k1')",
+        to_uuid(Ulid::new())
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some("23514"));
+}
+
+#[tokio::test]
+async fn event_outbox_kind_check_includes_mcp() {
+    let db = TestDb::fresh("schema_outbox_mcp").unwrap();
+    let pool = db.pool().await.unwrap();
+    sqlx::query!(
+        "INSERT INTO event_outbox (event_id, kind, metadata) VALUES (gen_random_uuid(), 'mcp', '{}')"
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let err = sqlx::query!(
+        "INSERT INTO event_outbox (event_id, kind, metadata) VALUES (gen_random_uuid(), 'mcp_x', '{}')"
+    )
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(sqlstate(err).as_deref(), Some("23514"));
+}
+
+#[tokio::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "role names and the grant block are only known at run time"
+)]
+async fn sandbox_privileges_split_between_runner_and_gateway_roles() {
+    const SCHEMA_SQL: &str = include_str!("../../../../scripts/schema.sql");
+    let db = TestDb::fresh("schema_sandbox_roles").unwrap();
+    let pool = db.pool().await.unwrap();
+    let can_create = sqlx::query_scalar!(
+        r#"SELECT rolcreaterole OR rolsuper AS "can!" FROM pg_roles WHERE rolname = current_user"#
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    if !can_create {
+        let mode = litellm_test_suite::live::mode().unwrap();
+        let log = litellm_test_suite::live::skip_log().unwrap();
+        let name =
+            "infra_postgres::schema::sandbox_privileges_split_between_runner_and_gateway_roles";
+        litellm_test_suite::live::evaluate(mode, name, &["test account with CREATEROLE"], log)
+            .unwrap();
+        return;
+    }
+    let tag = Ulid::new().to_string().to_lowercase();
+    let runner = format!("lgw_t_{tag}_runner");
+    let gateway = format!("lgw_t_{tag}_gateway");
+    let start = SCHEMA_SQL.find("DO $$").unwrap();
+    let end = start + SCHEMA_SQL[start..].find("$$;").unwrap() + 3;
+    let grants = SCHEMA_SQL[start..end]
+        .replace("sandbox_runner", &runner)
+        .replace("gateway", &gateway);
+    sqlx::raw_sql(&format!("CREATE ROLE {runner}; CREATE ROLE {gateway};"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(&grants).execute(&pool).await.unwrap();
+
+    let denied = |role: String, statement: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::raw_sql(&format!("SET ROLE {role}"))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            let outcome = sqlx::raw_sql(statement).execute(&mut *conn).await;
+            sqlx::raw_sql("RESET ROLE")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            outcome.err().and_then(sqlstate)
+        }
+    };
+    let insert = "INSERT INTO sandbox.instances (id, server_id, spec_version, isolation_key, env_fingerprint, state, backend, expires_at)
+                  VALUES (gen_random_uuid(), gen_random_uuid(), 1, 'k', decode(repeat('00', 32), 'hex'), 'starting', 'local', now())";
+    assert_eq!(
+        denied(runner.clone(), "SELECT count(*) FROM credentials")
+            .await
+            .as_deref(),
+        Some("42501")
+    );
+    assert_eq!(denied(runner.clone(), insert).await, None);
+    assert_eq!(
+        denied(gateway.clone(), insert).await.as_deref(),
+        Some("42501")
+    );
+    assert_eq!(
+        denied(gateway.clone(), "SELECT count(*) FROM sandbox.instances")
+            .await
+            .as_deref(),
+        Some("42501")
+    );
+    assert_eq!(
+        denied(
+            gateway.clone(),
+            "SELECT count(*) FROM sandbox.instances_view"
+        )
+        .await,
+        None
+    );
+
+    sqlx::raw_sql(&format!(
+        "DROP OWNED BY {runner}, {gateway}; DROP ROLE {runner}; DROP ROLE {gateway};"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
 }

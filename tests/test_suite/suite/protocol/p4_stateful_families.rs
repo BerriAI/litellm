@@ -509,3 +509,38 @@ fn vector_store_search_round_trips_and_keeps_null_next_page() {
     let array_query: vector_stores::SearchRequest = parse(json!({"query": ["a", "b"]}));
     assert!(array_query.query.is_array());
 }
+
+#[test]
+fn a_run_event_carries_a_run_only_for_thread_run_events() {
+    use litellm_protocol::assistants::RunEvent;
+    let run = json!({"id": "run_1", "object": "thread.run", "status": "completed"});
+    let event = |name: &str| RunEvent {
+        event: name.to_owned(),
+        data: run.clone(),
+    };
+    for name in [
+        "thread.run",
+        "thread.run.created",
+        "thread.run.requires_action",
+    ] {
+        assert_eq!(
+            event(name).run().map(|r| r.id),
+            Some("run_1".to_owned()),
+            "{name}"
+        );
+    }
+    for name in [
+        "thread.run.step.completed",
+        "thread.message.delta",
+        "thread.runner",
+        "error",
+        "done",
+    ] {
+        assert!(event(name).run().is_none(), "{name}");
+    }
+    let broken = RunEvent {
+        event: "thread.run.created".to_owned(),
+        data: json!({"object": "thread.run"}),
+    };
+    assert!(broken.run().is_none());
+}

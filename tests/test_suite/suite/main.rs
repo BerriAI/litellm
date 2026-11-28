@@ -30,9 +30,16 @@ mod infra_guardrails;
 mod infra_http;
 mod infra_integrations;
 mod infra_identity;
+mod infra_mcp;
 mod infra_providers;
 
 mod infra_cloud_auth;
+
+mod infra_documents;
+
+mod infra_prompt_sources;
+
+mod infra_a2a;
 
 mod infra_telemetry;
 
@@ -57,6 +64,8 @@ mod protocol;
 mod sdk;
 
 mod sdk_p4;
+
+mod sandbox_runner;
 
 #[path = "../support/mod.rs"]
 mod support;

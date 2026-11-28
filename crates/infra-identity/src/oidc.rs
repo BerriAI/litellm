@@ -17,7 +17,7 @@ use litellm_domain::identity::login::VerifiedAssertion;
 use litellm_domain::identity::provider::{OidcConfig, OidcTemplate};
 use litellm_infra_http::{HttpClients, UrlPolicy};
 use litellm_ports::identity::{
-    IdpError, OidcBegin, OidcClient, OidcExchange, OidcProbe, ProviderRow,
+    IdpError, IdpTokens, OidcBegin, OidcClient, OidcCompleted, OidcExchange, OidcProbe, ProviderRow,
 };
 use litellm_util::secret::SecretValue;
 use rand::RngCore;
@@ -28,8 +28,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::http_bridge::Bridge;
-use crate::jwks::{Jws, KeySet};
 use crate::jwks_cache::{CachePolicy, JwksCache, KeysError};
+use litellm_util::jws::{Jws, KeySet};
 
 const RANDOM_BYTES: usize = 32;
 const MAX_GRAPH_PAGES: usize = 50;
@@ -107,6 +107,7 @@ struct DiscoveryDocument {
 #[derive(Deserialize)]
 struct TokenResponse {
     id_token: Option<String>,
+    refresh_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -577,7 +578,7 @@ impl OidcClient for OpenIdClient {
         cfg: &OidcConfig,
         client_secret: Option<&SecretValue>,
         exchange: OidcExchange<'_>,
-    ) -> Result<VerifiedAssertion, IdpError> {
+    ) -> Result<OidcCompleted, IdpError> {
         let found = self.discover(p, cfg).await?;
         let mut fields = vec![
             ("grant_type", "authorization_code"),
@@ -602,10 +603,9 @@ impl OidcClient for OpenIdClient {
             .post_form(p, &found.token_endpoint, &fields, basic)
             .await
             .map_err(|e| e.into_idp(IdpError::Token))?;
-        let token = serde_json::from_slice::<TokenResponse>(&reply)
-            .ok()
-            .and_then(|r| r.id_token)
-            .ok_or(IdpError::Token)?;
+        let response =
+            serde_json::from_slice::<TokenResponse>(&reply).map_err(|_| IdpError::Token)?;
+        let token = response.id_token.ok_or(IdpError::Token)?;
         let claims = self
             .id_token_claims(p, cfg, &found, &token, exchange.nonce)
             .await?;
@@ -616,7 +616,19 @@ impl OidcClient for OpenIdClient {
             let more = self.graph_groups(p, cfg, &tenant_id, secret, oid).await?;
             assertion.groups.extend(more);
         }
-        Ok(assertion)
+        let expires_at = claims
+            .get("exp")
+            .and_then(Value::as_i64)
+            .and_then(|seconds| Timestamp::from_second(seconds).ok())
+            .ok_or_else(|| rejected("exp"))?;
+        Ok(OidcCompleted {
+            assertion,
+            tokens: IdpTokens {
+                id_token: SecretValue::new(token),
+                refresh_token: response.refresh_token.map(SecretValue::new),
+                expires_at,
+            },
+        })
     }
 }
 

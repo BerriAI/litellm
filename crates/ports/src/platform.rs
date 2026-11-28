@@ -1,0 +1,1542 @@
+//! Platform resource persistence and the outbound seam of the agent registry (design §8.23.7).
+
+use std::future::Future;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use litellm_domain::ids::{
+    AgentId, CredentialId, EventId, GrantId, MemoryId, OrgId, ProjectId, SandboxProfileId,
+    SandboxToolId, SearchToolId, TeamId, UserId, WorkflowRunId,
+};
+use litellm_domain::platform::agent::record::{Agent, AgentSpec};
+use litellm_domain::platform::workflow::RunStatus;
+use litellm_util::secret::SecretValue;
+use url::Url;
+
+use crate::config::Grantee;
+use crate::tenancy::AuditEntry;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AgentRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("an agent of this owner already uses the name")]
+    DuplicateName,
+    #[error("the agent changed since it was read")]
+    VersionConflict,
+    #[error("a referenced row does not exist")]
+    DanglingReference,
+    #[error("the idempotency key was used with a different request")]
+    IdempotencyMismatch,
+    #[error("the agent's secrets could not be sealed or opened")]
+    Secrets,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Seals what an agent holds secret (its static headers and its kill switch) under the data key of
+/// the system team of its owner: the organization's `org-system` team, the platform's for a global
+/// agent. The team is recorded with the row, so opening does not depend on the configuration.
+pub trait AgentSealer: Send + Sync {
+    fn seal<'a>(
+        &'a self,
+        owner: Option<OrgId>,
+        aad: &'a [u8],
+        plain: &'a [u8],
+    ) -> BoxFuture<'a, Result<(TeamId, Vec<u8>), crate::blob::SealFailure>>;
+
+    fn open<'a>(
+        &'a self,
+        team: TeamId,
+        aad: &'a [u8],
+        sealed: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, crate::blob::SealFailure>>;
+}
+
+/// What `create` did: stored a new agent, or answered a retry with the agent the key made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Created {
+    pub agent: Agent,
+    pub replayed: bool,
+}
+
+/// Who a caller is for the purpose of seeing agents: its organization and, when the caller has
+/// them, its team and project (grants to any of the three make a global agent visible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentScope {
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+    pub project: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentGrant {
+    pub id: GrantId,
+    pub grantee: Grantee,
+    /// The organization the grantee belongs to.
+    pub org: OrgId,
+}
+
+/// Agent registry persistence. Each write is one transaction that writes the row, bumps the
+/// configuration revision of its scope and records the audit entry with its outbox event.
+pub trait AgentRepo: Send + Sync {
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: AgentId,
+        spec: &AgentSpec,
+        created_by: Option<UserId>,
+        idempotency: Option<&crate::idempotency::IdempotencyKey>,
+    ) -> impl Future<Output = Result<Created, AgentRepoError>> + Send;
+
+    /// A live agent; a deleted one is `None`.
+    fn get(
+        &self,
+        id: AgentId,
+    ) -> impl Future<Output = Result<Option<Agent>, AgentRepoError>> + Send;
+
+    fn list_all(&self) -> impl Future<Output = Result<Vec<Agent>, AgentRepoError>> + Send;
+
+    /// The live agents owned by `scope.org`, and the global ones granted to its organization,
+    /// team or project, directly or through an access group.
+    fn list_visible(
+        &self,
+        scope: AgentScope,
+    ) -> impl Future<Output = Result<Vec<Agent>, AgentRepoError>> + Send;
+
+    /// Replaces the spec of `id` at `expected_version` and returns the new version. The owner of
+    /// an agent never changes.
+    fn update(
+        &self,
+        audit: &AuditEntry,
+        id: AgentId,
+        expected_version: u64,
+        spec: &AgentSpec,
+    ) -> impl Future<Output = Result<u64, AgentRepoError>> + Send;
+
+    /// Publishes a global agent: its visibility becomes `public`.
+    fn make_public(
+        &self,
+        audit: &AuditEntry,
+        id: AgentId,
+        expected_version: u64,
+    ) -> impl Future<Output = Result<u64, AgentRepoError>> + Send;
+
+    /// Soft-deletes `id`; its grants and access group memberships are removed with it.
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: AgentId,
+    ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
+
+    /// Records a fired kill switch in the audit log and, when `disable` is set, sets
+    /// `enabled = false` in the same transaction.
+    fn record_kill_switch(
+        &self,
+        audit: &AuditEntry,
+        id: AgentId,
+        details: &serde_json::Value,
+        disable: bool,
+    ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
+
+    fn grant(
+        &self,
+        audit: &AuditEntry,
+        id: GrantId,
+        agent: AgentId,
+        grantee: Grantee,
+        created_by: UserId,
+    ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
+
+    fn revoke_grant(
+        &self,
+        audit: &AuditEntry,
+        agent: AgentId,
+        id: GrantId,
+    ) -> impl Future<Output = Result<(), AgentRepoError>> + Send;
+
+    fn grants(
+        &self,
+        agent: AgentId,
+    ) -> impl Future<Output = Result<Vec<AgentGrant>, AgentRepoError>> + Send;
+}
+
+/// Which addresses an outbound call may reach: public ones only, or also the private networks
+/// the deployment lists for platform-administered targets. Link-local and cloud metadata
+/// addresses are never reachable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkScope {
+    PublicOnly,
+    PrivateAllowed,
+}
+
+/// One request to a tenant-supplied address. It has no `Debug`: the url may carry a query
+/// secret and the headers carry credentials.
+pub struct OutboundCall {
+    pub method: http::Method,
+    pub url: Url,
+    pub headers: Vec<(String, SecretValue)>,
+    pub body: Option<Bytes>,
+    pub timeout: Duration,
+    pub max_body_bytes: usize,
+    pub network: NetworkScope,
+}
+
+/// The status and the first `max_body_bytes` of the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundReply {
+    pub status: u16,
+    pub body: Bytes,
+}
+
+/// Why no reply came. No variant carries an address or a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OutboundFailure {
+    #[error("the destination is refused by the outbound policy")]
+    Refused,
+    #[error("the destination could not be reached")]
+    Unreachable,
+    #[error("the destination did not answer in time")]
+    Timeout,
+}
+
+/// The outbound seam of the agent registry (kill switch, health check, discovery): every
+/// connection passes the URL policy, redirects are answers and never followed.
+pub trait AgentOutbound: Send + Sync {
+    fn send<'a>(
+        &'a self,
+        call: &'a OutboundCall,
+    ) -> BoxFuture<'a, Result<OutboundReply, OutboundFailure>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("database error: {0}")]
+pub struct SearchModelError(pub String);
+
+/// The embedding model an organization's skill and agent semantic search uses
+/// (`organizations.skill_search_embedding_model`); `None` while it is not configured.
+pub trait SearchModelSource: Send + Sync {
+    fn embedding_model(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<Option<String>, SearchModelError>> + Send;
+}
+
+/// Where a skill's archive is kept: the blob and what the upload measured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillArchive {
+    pub blob: litellm_domain::ids::BlobId,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// A stored skill (§8.23.4). `owner_org` is `None` for a global skill; `team` and
+/// `owner_principal` are the scope of a skill an organization's member made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skill {
+    pub id: litellm_domain::ids::SkillId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub team: Option<TeamId>,
+    pub owner_principal: Option<String>,
+    pub display_title: Option<String>,
+    pub description: Option<String>,
+    pub instructions: Option<String>,
+    pub public: bool,
+    pub archive: Option<SkillArchive>,
+    pub embedding: Option<Vec<f32>>,
+    /// The model the stored vector was computed with.
+    pub embedding_model: Option<String>,
+    pub created_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewSkill {
+    pub org: OrgId,
+    pub team: TeamId,
+    pub owner_principal: String,
+    pub name: String,
+    pub display_title: Option<String>,
+    pub description: Option<String>,
+    pub instructions: Option<String>,
+    pub archive: SkillArchive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SkillRepoError {
+    #[error("a skill of this organization already uses the name")]
+    DuplicateName,
+    #[error("the organization holds the most skills it may")]
+    OrgFull,
+    #[error("not found")]
+    NotFound,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+pub trait SkillRepo: Send + Sync {
+    /// Stores the skill unless the organization already holds `max_per_org` live skills; the
+    /// count and the insert are one statement.
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::SkillId,
+        new: &NewSkill,
+        max_per_org: usize,
+    ) -> impl Future<Output = Result<Skill, SkillRepoError>> + Send;
+
+    fn get(
+        &self,
+        id: litellm_domain::ids::SkillId,
+    ) -> impl Future<Output = Result<Option<Skill>, SkillRepoError>> + Send;
+
+    /// Every live skill of `org`.
+    fn list_in_org(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<Vec<Skill>, SkillRepoError>> + Send;
+
+    /// Soft-deletes the skill and returns what it held.
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::SkillId,
+    ) -> impl Future<Output = Result<Skill, SkillRepoError>> + Send;
+
+    fn set_embedding(
+        &self,
+        id: litellm_domain::ids::SkillId,
+        version: u64,
+        model: &str,
+        vector: &[f32],
+    ) -> impl Future<Output = Result<(), SkillRepoError>> + Send;
+
+    /// Sets whether the public index may list the skill; a missing skill is `NotFound`.
+    fn set_public(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::SkillId,
+        public: bool,
+    ) -> impl Future<Output = Result<(), SkillRepoError>> + Send;
+
+    /// The skills the public index lists, at most `limit`: public ones that are global or belong to
+    /// the organization named `org` while it publishes an index. Without `org`, the global ones.
+    fn public_index(
+        &self,
+        org: Option<&str>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<Skill>, SkillRepoError>> + Send;
+
+    /// A skill, only when some public index lists it.
+    fn listed(
+        &self,
+        id: litellm_domain::ids::SkillId,
+    ) -> impl Future<Output = Result<Option<Skill>, SkillRepoError>> + Send;
+}
+
+/// A stored memory (§8.23.5). The value is ciphertext under the data key of `dek_team`, bound to
+/// the row's organization and id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMemory {
+    pub id: MemoryId,
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+    pub user: Option<UserId>,
+    pub key: String,
+    pub value_ciphertext: Vec<u8>,
+    pub dek_team: TeamId,
+    pub metadata: serde_json::Value,
+    pub created_by: Option<UserId>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewMemory {
+    pub id: MemoryId,
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+    pub user: Option<UserId>,
+    pub key: String,
+    pub value_ciphertext: Vec<u8>,
+    pub dek_team: TeamId,
+    pub metadata: serde_json::Value,
+    pub created_by: Option<UserId>,
+}
+
+/// Which rows of an organization a caller may see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryReach {
+    Org,
+    Own {
+        user: Option<UserId>,
+        teams: Vec<TeamId>,
+    },
+}
+
+/// How a listing narrows by key. `Search` matches a key prefix or an exact memory id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryKeyFilter {
+    Exact(String),
+    Prefix(String),
+    Search(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryQuery {
+    pub reach: MemoryReach,
+    pub key: Option<MemoryKeyFilter>,
+    pub limit: u64,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryPage {
+    pub rows: Vec<StoredMemory>,
+    pub total: u64,
+}
+
+/// What an update changes: `None` leaves the column as it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemoryChange<'a> {
+    pub value_ciphertext: Option<&'a [u8]>,
+    pub metadata: Option<&'a serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MemoryRepoError {
+    #[error("the organization already has a memory with this key")]
+    DuplicateKey,
+    #[error("the team or user does not exist")]
+    UnknownScope,
+    #[error("not found")]
+    NotFound,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Memory persistence. Each write is one transaction with its audit entry.
+pub trait MemoryRepo: Send + Sync {
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        new: &NewMemory,
+    ) -> impl Future<Output = Result<StoredMemory, MemoryRepoError>> + Send;
+
+    /// The row of `org` with `key`, only when `reach` covers it.
+    fn find(
+        &self,
+        org: OrgId,
+        key: &str,
+        reach: &MemoryReach,
+    ) -> impl Future<Output = Result<Option<StoredMemory>, MemoryRepoError>> + Send;
+
+    fn list(
+        &self,
+        org: OrgId,
+        query: &MemoryQuery,
+    ) -> impl Future<Output = Result<MemoryPage, MemoryRepoError>> + Send;
+
+    fn update(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+        id: MemoryId,
+        change: &MemoryChange<'_>,
+    ) -> impl Future<Output = Result<StoredMemory, MemoryRepoError>> + Send;
+
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+        id: MemoryId,
+    ) -> impl Future<Output = Result<(), MemoryRepoError>> + Send;
+
+    /// Whether the user (a member of the organization or homed in it) and the team (one of the
+    /// organization's) the caller names, when it names them, belong to `org`.
+    fn scope_in_org(
+        &self,
+        org: OrgId,
+        user: Option<UserId>,
+        team: Option<TeamId>,
+    ) -> impl Future<Output = Result<bool, MemoryRepoError>> + Send;
+}
+
+/// Why a prompt template did not compile or render. No variant carries template or variable text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TemplateError {
+    #[error("the template does not compile")]
+    Syntax { line: Option<usize> },
+    #[error("the template uses a variable that was not given")]
+    MissingVariable,
+    #[error("the template needs more instructions than allowed")]
+    TooManyInstructions,
+    #[error("the rendered text is longer than allowed")]
+    OutputTooLong,
+    #[error("the template could not be rendered")]
+    Failed,
+}
+
+/// Compiles prompt templates when they are written and renders them for a request. An engine
+/// reads no file and no process environment and bounds the work of one render.
+pub trait TemplateEngine: Send + Sync {
+    type Compiled: Send + Sync;
+
+    fn compile(&self, src: &str) -> Result<Self::Compiled, TemplateError>;
+
+    fn render(
+        &self,
+        template: &Self::Compiled,
+        vars: &serde_json::Value,
+    ) -> Result<String, TemplateError>;
+}
+
+/// A prompt (§8.23.1). `owner_org` is `None` for a global prompt; `managed_by_seed` marks one the
+/// seed import made, which the API does not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub id: litellm_domain::ids::PromptId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub source_kind: litellm_domain::platform::prompt::template::SourceKind,
+    pub description: Option<String>,
+    pub managed_by_seed: bool,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptVersion {
+    pub id: litellm_domain::ids::PromptVersionId,
+    pub prompt: litellm_domain::ids::PromptId,
+    pub environment: String,
+    pub version_no: u32,
+    pub template: litellm_domain::platform::prompt::template::PromptTemplate,
+    pub content_hash: String,
+    pub origin: litellm_domain::platform::prompt::template::VersionOrigin,
+    pub created_by: Option<UserId>,
+    pub created_at: jiff::Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPrompt {
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub source_kind: litellm_domain::platform::prompt::template::SourceKind,
+    pub description: Option<String>,
+    pub environment: String,
+    pub template: litellm_domain::platform::prompt::template::PromptTemplate,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewVersion<'a> {
+    pub id: litellm_domain::ids::PromptVersionId,
+    pub environment: &'a str,
+    pub template: &'a litellm_domain::platform::prompt::template::PromptTemplate,
+    pub created_by: Option<UserId>,
+}
+
+/// What a create did: stored a new prompt with its first version, or answered a retry with what
+/// the key made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatedPrompt {
+    pub prompt: Prompt,
+    pub version: PromptVersion,
+    pub replayed: bool,
+}
+
+/// A patch of one version: what its content hash was before and after, as the audit records them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatchedVersion {
+    pub version: PromptVersion,
+    pub hash_before: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PromptRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("a prompt of this owner already uses the name")]
+    DuplicateName,
+    #[error("the prompt changed since it was read")]
+    VersionConflict,
+    #[error("the prompt is managed by the seed import")]
+    SeedManaged,
+    #[error("the idempotency key was used with a different request")]
+    IdempotencyMismatch,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Prompt persistence. Each write is one transaction that writes the rows, bumps the
+/// configuration revision of the scope and records the audit entry with its outbox event. An audit
+/// entry never carries template text, only content hashes.
+pub trait PromptRepo: Send + Sync {
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PromptId,
+        version_id: litellm_domain::ids::PromptVersionId,
+        new: &NewPrompt,
+        created_by: Option<UserId>,
+        idempotency: Option<&crate::idempotency::IdempotencyKey>,
+    ) -> impl Future<Output = Result<CreatedPrompt, PromptRepoError>> + Send;
+
+    /// Appends the next version of `environment` and returns it; the prompt must be at
+    /// `expected_version`.
+    fn append_version(
+        &self,
+        audit: &AuditEntry,
+        prompt: litellm_domain::ids::PromptId,
+        expected_version: u64,
+        new: &NewVersion<'_>,
+    ) -> impl Future<Output = Result<PromptVersion, PromptRepoError>> + Send;
+
+    /// Rewrites one version in place: `version_no` of `environment`, the latest one of it when
+    /// `None`.
+    fn patch_version(
+        &self,
+        audit: &AuditEntry,
+        prompt: litellm_domain::ids::PromptId,
+        expected_version: u64,
+        environment: &str,
+        version_no: Option<u32>,
+        template: &litellm_domain::platform::prompt::template::PromptTemplate,
+    ) -> impl Future<Output = Result<PatchedVersion, PromptRepoError>> + Send;
+
+    /// Soft-deletes the prompt, which hides every version; its grants go with it.
+    fn soft_delete(
+        &self,
+        audit: &AuditEntry,
+        prompt: litellm_domain::ids::PromptId,
+    ) -> impl Future<Output = Result<(), PromptRepoError>> + Send;
+
+    /// A live prompt; a deleted one is `None`.
+    fn get(
+        &self,
+        id: litellm_domain::ids::PromptId,
+    ) -> impl Future<Output = Result<Option<Prompt>, PromptRepoError>> + Send;
+
+    fn list_all(&self) -> impl Future<Output = Result<Vec<Prompt>, PromptRepoError>> + Send;
+
+    /// The live prompts owned by `scope.org` and the global ones granted to its organization, team
+    /// or project.
+    fn list_visible(
+        &self,
+        scope: AgentScope,
+    ) -> impl Future<Output = Result<Vec<Prompt>, PromptRepoError>> + Send;
+
+    /// Every version of the prompt, by environment and version number.
+    fn versions(
+        &self,
+        prompt: litellm_domain::ids::PromptId,
+    ) -> impl Future<Output = Result<Vec<PromptVersion>, PromptRepoError>> + Send;
+
+    /// The prompt `name` a caller of `scope` may reference (the organization's own, else a global one
+    /// granted to its organization, team or project), whether or not it has a version yet.
+    fn visible_prompt(
+        &self,
+        scope: AgentScope,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<Prompt>, PromptRepoError>> + Send;
+
+    /// The prompt `name` a caller of `scope` may reference, with the version a request for
+    /// `environment` and `version` is served from (chosen by `domain::platform::prompt::select`):
+    /// the organization's own prompt, else a global one granted to its organization, team or
+    /// project. A prompt of another organization does not exist for the caller.
+    fn resolve_visible(
+        &self,
+        scope: AgentScope,
+        name: &str,
+        environment: Option<&str>,
+        version: Option<u32>,
+    ) -> impl Future<Output = Result<Option<(Prompt, PromptVersion)>, PromptRepoError>> + Send;
+}
+
+/// The prompts a team is bound to and the organization it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamBinding {
+    pub org: OrgId,
+    pub allowed_prompts: Vec<String>,
+}
+
+/// Persistence of the prompt names a team may reference. A write is one transaction that updates
+/// the team, bumps the organization's configuration revision and records the audit entry, whose
+/// details hold content hashes of the lists and never the names.
+pub trait PromptBindingRepo: Send + Sync {
+    /// A live team's binding.
+    fn team_binding(
+        &self,
+        team: litellm_domain::ids::TeamId,
+    ) -> impl Future<Output = Result<Option<TeamBinding>, PromptRepoError>> + Send;
+
+    /// Replaces the binding of `team` when it still equals `before`; another list is
+    /// `VersionConflict`.
+    fn set_team_binding(
+        &self,
+        audit: &AuditEntry,
+        team: litellm_domain::ids::TeamId,
+        before: &[String],
+        after: &[String],
+    ) -> impl Future<Output = Result<(), PromptRepoError>> + Send;
+}
+
+/// The bounds of one fetch from an external prompt source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchLimits {
+    pub timeout: Duration,
+    pub max_bytes: usize,
+}
+
+/// One file to read from an external prompt source. It has no `Debug`: the token is a credential.
+pub struct SourceRequest<'a> {
+    pub config: &'a litellm_domain::platform::prompt::source::SourceConfig,
+    pub reference: &'a str,
+    pub token: Option<&'a SecretValue>,
+    pub network: NetworkScope,
+    pub limits: FetchLimits,
+}
+
+/// Why no text came back. No variant carries an address, a credential or a body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SourceError {
+    #[error("the file does not exist at this ref")]
+    NotFound,
+    #[error("the destination is refused by the outbound policy")]
+    Refused,
+    #[error("the source did not answer")]
+    Unavailable,
+    #[error("the file is larger than allowed")]
+    TooLarge,
+    #[error("the answer is not a usable prompt template")]
+    NotTemplate,
+}
+
+/// Reads one prompt from a repository host or a prompt service. Every connection passes the URL policy and a
+/// redirect is an answer, never followed.
+pub trait PromptSource: Send + Sync {
+    fn fetch<'a>(
+        &'a self,
+        request: &'a SourceRequest<'a>,
+    ) -> BoxFuture<
+        'a,
+        Result<litellm_domain::platform::prompt::template::PromptTemplate, SourceError>,
+    >;
+}
+
+/// A prompt whose versions come from an external source, with where it reads them from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourcedPrompt {
+    pub prompt: Prompt,
+    pub config: serde_json::Value,
+    pub credential: Option<litellm_domain::ids::CredentialId>,
+    pub tracked_refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewSourcedPrompt {
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub source_kind: litellm_domain::platform::prompt::template::SourceKind,
+    pub description: Option<String>,
+    pub config: serde_json::Value,
+    pub credential: Option<litellm_domain::ids::CredentialId>,
+    pub tracked_refs: Vec<String>,
+}
+
+/// What recording a fetched version did: stored a new one, or found the latest version of the ref
+/// already holding the same content.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourcedWrite {
+    Inserted(PromptVersion),
+    Unchanged(PromptVersion),
+}
+
+pub trait PromptSourceRepo: Send + Sync {
+    /// Stores a prompt with no version yet; its versions come from the source.
+    fn create_sourced(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PromptId,
+        new: &NewSourcedPrompt,
+    ) -> impl Future<Output = Result<Prompt, PromptRepoError>> + Send;
+
+    fn sourced(
+        &self,
+        id: litellm_domain::ids::PromptId,
+    ) -> impl Future<Output = Result<Option<SourcedPrompt>, PromptRepoError>> + Send;
+
+    /// Every live prompt that has a source.
+    fn all_sourced(
+        &self,
+    ) -> impl Future<Output = Result<Vec<SourcedPrompt>, PromptRepoError>> + Send;
+
+    /// The newest version of `prompt` that was read at `source_ref` into `environment`.
+    fn version_for_ref(
+        &self,
+        prompt: litellm_domain::ids::PromptId,
+        environment: &str,
+        source_ref: &str,
+    ) -> impl Future<Output = Result<Option<PromptVersion>, PromptRepoError>> + Send;
+
+    /// Stores `template` as the next version of `environment` unless the newest version read at
+    /// `source_ref` already has its content hash.
+    fn record_sourced_version(
+        &self,
+        audit: &AuditEntry,
+        prompt: litellm_domain::ids::PromptId,
+        version_id: litellm_domain::ids::PromptVersionId,
+        placement: SourcedPlacement<'_>,
+        template: &litellm_domain::platform::prompt::template::PromptTemplate,
+    ) -> impl Future<Output = Result<SourcedWrite, PromptRepoError>> + Send;
+}
+
+/// Where a fetched version goes and how it got there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourcedPlacement<'a> {
+    pub environment: &'a str,
+    pub source_ref: &'a str,
+    pub origin: litellm_domain::platform::prompt::template::VersionOrigin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyRepoError {
+    #[error("a stored policy cannot be decoded")]
+    Corrupt,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Policy versions by id. The request path reads production versions from the configuration
+/// snapshot; this reads the draft and published versions a caller that may test policies names.
+pub trait PolicyRepo: Send + Sync {
+    /// One live version of a policy, whatever its status.
+    fn version(
+        &self,
+        id: litellm_domain::ids::PolicyId,
+    ) -> impl Future<Output = Result<Option<crate::config::PolicyRow>, PolicyRepoError>> + Send;
+}
+
+/// A stored policy version as the admin API shows it: the decoded row with the text columns the
+/// request path does not read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolicyRecord {
+    pub row: crate::config::PolicyRow,
+    pub description: Option<String>,
+    /// Imported from the configuration file: the API does not change it.
+    pub managed_by_seed: bool,
+    pub parent_version: Option<litellm_domain::ids::PolicyId>,
+    pub condition: Option<serde_json::Value>,
+    pub pipeline: Option<serde_json::Value>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+}
+
+/// What a new draft version of a policy holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPolicyVersion {
+    pub id: litellm_domain::ids::PolicyId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub inherit: Option<String>,
+    pub description: Option<String>,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub condition: Option<serde_json::Value>,
+    pub pipeline: Option<serde_json::Value>,
+}
+
+/// The fields of a draft that a patch replaces.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DraftChange {
+    pub inherit: Option<Option<String>>,
+    pub description: Option<Option<String>>,
+    pub add: Option<Vec<String>>,
+    pub remove: Option<Vec<String>>,
+    pub condition: Option<Option<serde_json::Value>>,
+    pub pipeline: Option<Option<serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyAdminError {
+    #[error("not found")]
+    NotFound,
+    #[error("the policy changed since it was read")]
+    VersionConflict,
+    #[error("only a draft can be edited")]
+    NotDraft,
+    #[error("{0}")]
+    Transition(litellm_domain::platform::policy::state::IllegalTransition),
+    #[error("a production version cannot be deleted")]
+    ProductionDelete,
+    #[error("a stored policy cannot be decoded")]
+    Corrupt,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// A stored attachment with its id and version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttachmentRecord {
+    pub id: litellm_domain::ids::PolicyAttachmentId,
+    pub row: crate::config::PolicyAttachmentRow,
+    pub version: u64,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewAttachment {
+    pub id: litellm_domain::ids::PolicyAttachmentId,
+    pub row: crate::config::PolicyAttachmentRow,
+}
+
+/// One combination of what the requests of a period carried and how many there were.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestShape {
+    pub org: OrgId,
+    pub team_id: TeamId,
+    pub team_alias: String,
+    pub key_id: Option<litellm_domain::ids::ApiKeyId>,
+    pub key_alias: Option<String>,
+    pub model: Option<String>,
+    pub tags: Vec<String>,
+    pub requests: u64,
+}
+
+/// Policy versions and attachments for the management API. A write is one transaction that writes
+/// the row, bumps the configuration revision of its scope and records the audit entry, whose
+/// details hold hashes and counts only.
+pub trait PolicyAdminRepo: Send + Sync {
+    /// Every live version a caller that reaches `orgs` may see (gateway-wide ones included);
+    /// `None` is every organization.
+    fn list(
+        &self,
+        orgs: Option<&[OrgId]>,
+    ) -> impl Future<Output = Result<Vec<PolicyRecord>, PolicyAdminError>> + Send;
+
+    fn get(
+        &self,
+        id: litellm_domain::ids::PolicyId,
+    ) -> impl Future<Output = Result<Option<PolicyRecord>, PolicyAdminError>> + Send;
+
+    /// A new draft numbered after the newest version of the policy.
+    fn create_version(
+        &self,
+        audit: &AuditEntry,
+        new: &NewPolicyVersion,
+    ) -> impl Future<Output = Result<PolicyRecord, PolicyAdminError>> + Send;
+
+    fn update_draft(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PolicyId,
+        expected: u64,
+        change: &DraftChange,
+    ) -> impl Future<Output = Result<PolicyRecord, PolicyAdminError>> + Send;
+
+    /// Moves a version to `to` by the status machine. Promoting to production demotes the current
+    /// production version of the policy in the same transaction.
+    fn set_status(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PolicyId,
+        expected: u64,
+        to: litellm_domain::platform::policy::state::PolicyStatus,
+    ) -> impl Future<Output = Result<PolicyRecord, PolicyAdminError>> + Send;
+
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PolicyId,
+    ) -> impl Future<Output = Result<(), PolicyAdminError>> + Send;
+
+    fn attachments(
+        &self,
+        orgs: Option<&[OrgId]>,
+    ) -> impl Future<Output = Result<Vec<AttachmentRecord>, PolicyAdminError>> + Send;
+
+    fn attachment(
+        &self,
+        id: litellm_domain::ids::PolicyAttachmentId,
+    ) -> impl Future<Output = Result<Option<AttachmentRecord>, PolicyAdminError>> + Send;
+
+    fn create_attachment(
+        &self,
+        audit: &AuditEntry,
+        new: &NewAttachment,
+    ) -> impl Future<Output = Result<AttachmentRecord, PolicyAdminError>> + Send;
+
+    fn update_attachment(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PolicyAttachmentId,
+        expected: u64,
+        row: &crate::config::PolicyAttachmentRow,
+    ) -> impl Future<Output = Result<AttachmentRecord, PolicyAdminError>> + Send;
+
+    fn delete_attachment(
+        &self,
+        audit: &AuditEntry,
+        id: litellm_domain::ids::PolicyAttachmentId,
+    ) -> impl Future<Output = Result<(), PolicyAdminError>> + Send;
+
+    /// The distinct shapes of the requests of the last `days` days in `orgs`, at most `limit`.
+    fn request_shapes(
+        &self,
+        orgs: Option<&[OrgId]>,
+        days: u32,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<RequestShape>, PolicyAdminError>> + Send;
+
+    /// How many entities of `orgs` have policies attached directly (users count only when `orgs`
+    /// is `None`, since a user belongs to no organization).
+    fn direct_counts(
+        &self,
+        orgs: Option<&[OrgId]>,
+    ) -> impl Future<Output = Result<DirectCounts, PolicyAdminError>> + Send;
+
+    /// Whether the organization and team have a live guardrail named `name` visible to them.
+    fn guardrail_exists(
+        &self,
+        owner: Option<OrgId>,
+        name: &str,
+    ) -> impl Future<Output = Result<bool, PolicyAdminError>> + Send;
+}
+
+/// How many entities have policies attached directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirectCounts {
+    pub keys: u64,
+    pub teams: u64,
+    pub projects: u64,
+    pub users: u64,
+}
+
+/// What an entity a policy can be attached to is, with its organization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyHolder {
+    Team(TeamId),
+    Project(ProjectId),
+    User(UserId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderBinding {
+    pub org: Option<OrgId>,
+    pub team: Option<TeamId>,
+    pub policies: Vec<String>,
+}
+
+/// The policies attached directly to a team, project or user. A write is one transaction that
+/// updates the entity, bumps the configuration revision and records an audit entry with hashes.
+pub trait PolicyBindingRepo: Send + Sync {
+    fn binding(
+        &self,
+        holder: PolicyHolder,
+    ) -> impl Future<Output = Result<Option<HolderBinding>, PolicyAdminError>> + Send;
+
+    fn set_binding(
+        &self,
+        audit: &AuditEntry,
+        holder: PolicyHolder,
+        before: &[String],
+        after: &[String],
+    ) -> impl Future<Output = Result<(), PolicyAdminError>> + Send;
+}
+
+/// Which runs of an organization a caller may see: all of them, or the runs it owns and those of
+/// the teams it administers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowReach {
+    Org,
+    Own { owner: String, teams: Vec<TeamId> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredWorkflowRun {
+    pub id: WorkflowRunId,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub owner_principal: String,
+    pub session_id: String,
+    pub workflow_type: String,
+    pub status: String,
+    pub input: Option<serde_json::Value>,
+    pub output: Option<serde_json::Value>,
+    pub metadata: Option<serde_json::Value>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewWorkflowRun {
+    pub id: WorkflowRunId,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub owner_principal: String,
+    pub session_id: String,
+    pub workflow_type: String,
+    pub input: Option<serde_json::Value>,
+    pub metadata: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowRunQuery {
+    pub reach: WorkflowReach,
+    pub workflow_type: Option<String>,
+    pub statuses: Vec<String>,
+    pub limit: u64,
+}
+
+/// What a patch of a run changes: `None` leaves the column as it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkflowRunChange<'a> {
+    pub status: Option<RunStatus>,
+    pub output: Option<&'a serde_json::Value>,
+    pub metadata: Option<&'a serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredWorkflowEvent {
+    pub id: EventId,
+    pub run: WorkflowRunId,
+    pub event_type: String,
+    pub step_name: String,
+    pub sequence: u64,
+    pub data: Option<serde_json::Value>,
+    pub created_at: jiff::Timestamp,
+}
+
+/// An event to append, with the status it sets on its run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewWorkflowEvent<'a> {
+    pub id: EventId,
+    pub event_type: &'a str,
+    pub step_name: &'a str,
+    pub data: Option<&'a serde_json::Value>,
+    pub status: Option<RunStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredWorkflowMessage {
+    pub id: EventId,
+    pub run: WorkflowRunId,
+    pub role: String,
+    pub content: String,
+    pub sequence: u64,
+    pub session_id: Option<String>,
+    pub created_at: jiff::Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewWorkflowMessage<'a> {
+    pub id: EventId,
+    pub role: &'a str,
+    pub content: &'a str,
+    pub session_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WorkflowRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("the team does not exist")]
+    UnknownScope,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Workflow run persistence. Creating and patching a run is one transaction with its audit entry.
+/// Appending an event or a message takes the run's row lock, so sequence numbers are dense and
+/// increase by one, and an event and the status it sets on its run commit together.
+pub trait WorkflowRepo: Send + Sync {
+    fn create_run(
+        &self,
+        audit: &AuditEntry,
+        new: &NewWorkflowRun,
+    ) -> impl Future<Output = Result<StoredWorkflowRun, WorkflowRepoError>> + Send;
+
+    /// The run of `org`, only when `reach` covers it.
+    fn find_run(
+        &self,
+        org: OrgId,
+        id: WorkflowRunId,
+        reach: &WorkflowReach,
+    ) -> impl Future<Output = Result<Option<StoredWorkflowRun>, WorkflowRepoError>> + Send;
+
+    /// The newest runs first.
+    fn list_runs(
+        &self,
+        org: OrgId,
+        query: &WorkflowRunQuery,
+    ) -> impl Future<Output = Result<Vec<StoredWorkflowRun>, WorkflowRepoError>> + Send;
+
+    fn update_run(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+        id: WorkflowRunId,
+        change: &WorkflowRunChange<'_>,
+    ) -> impl Future<Output = Result<StoredWorkflowRun, WorkflowRepoError>> + Send;
+
+    fn append_event(
+        &self,
+        org: OrgId,
+        run: WorkflowRunId,
+        new: &NewWorkflowEvent<'_>,
+    ) -> impl Future<Output = Result<StoredWorkflowEvent, WorkflowRepoError>> + Send;
+
+    /// The oldest events first.
+    fn list_events(
+        &self,
+        run: WorkflowRunId,
+        limit: u64,
+    ) -> impl Future<Output = Result<Vec<StoredWorkflowEvent>, WorkflowRepoError>> + Send;
+
+    fn latest_event(
+        &self,
+        run: WorkflowRunId,
+    ) -> impl Future<Output = Result<Option<StoredWorkflowEvent>, WorkflowRepoError>> + Send;
+
+    fn append_message(
+        &self,
+        org: OrgId,
+        run: WorkflowRunId,
+        new: &NewWorkflowMessage<'_>,
+    ) -> impl Future<Output = Result<StoredWorkflowMessage, WorkflowRepoError>> + Send;
+
+    /// The oldest messages first.
+    fn list_messages(
+        &self,
+        run: WorkflowRunId,
+        limit: u64,
+    ) -> impl Future<Output = Result<Vec<StoredWorkflowMessage>, WorkflowRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SandboxRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("a sandbox resource of this owner already uses the name")]
+    DuplicateName,
+    #[error("the resource changed since it was read")]
+    VersionConflict,
+    #[error("a referenced row does not exist")]
+    DanglingReference,
+    #[error("the profile is derived from, or used by, another resource")]
+    InUse,
+    #[error("a derived profile would no longer tighten its parent: {0}")]
+    NotTightening(litellm_domain::sandbox::profile::DeriveError),
+    #[error("a tool runs on the backend of its profile")]
+    BackendMismatch,
+    #[error("a stored price override is not readable")]
+    PriceOverride,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSandboxProfile {
+    pub id: SandboxProfileId,
+    pub owner_org: Option<OrgId>,
+    pub parent: Option<SandboxProfileId>,
+    pub name: String,
+    pub profile: litellm_domain::sandbox::profile::SandboxProfile,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSandboxProfile {
+    pub id: SandboxProfileId,
+    pub owner_org: Option<OrgId>,
+    pub parent: Option<SandboxProfileId>,
+    pub name: String,
+    pub profile: litellm_domain::sandbox::profile::SandboxProfile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxProfileGrant {
+    pub id: GrantId,
+    pub grantee: Grantee,
+    pub org: OrgId,
+}
+
+/// The price a session is admitted with: the revision of the price overrides in force at
+/// admission and the profile's price in it. Later price changes publish later revisions and leave
+/// this one readable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmittedSandboxPrice {
+    pub revision: u64,
+    pub price: litellm_domain::sandbox::profile::SandboxPrice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSandboxTool {
+    pub id: SandboxToolId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub backend: litellm_domain::sandbox::profile::Backend,
+    pub profile: SandboxProfileId,
+    pub config: serde_json::Map<String, serde_json::Value>,
+    pub enabled: bool,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSandboxTool {
+    pub id: SandboxToolId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub backend: litellm_domain::sandbox::profile::Backend,
+    pub profile: SandboxProfileId,
+    pub config: serde_json::Map<String, serde_json::Value>,
+    pub enabled: bool,
+}
+
+/// Sandbox profiles, their grants and the `code_interpreter` tools. A write is one transaction
+/// that writes the row, bumps the configuration revision of its scope, records the audit entry
+/// with its outbox event and, when a price changes, publishes the next price override revision.
+pub trait SandboxProfileRepo: Send + Sync {
+    /// Under the parent's row lock, so a derived profile is checked against the parent it is
+    /// written under.
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        new: &NewSandboxProfile,
+    ) -> impl Future<Output = Result<StoredSandboxProfile, SandboxRepoError>> + Send;
+
+    fn get(
+        &self,
+        id: SandboxProfileId,
+    ) -> impl Future<Output = Result<Option<StoredSandboxProfile>, SandboxRepoError>> + Send;
+
+    fn list_all(
+        &self,
+    ) -> impl Future<Output = Result<Vec<StoredSandboxProfile>, SandboxRepoError>> + Send;
+
+    /// The organization's own profiles and the global ones granted to its organization, team or
+    /// project.
+    fn list_visible(
+        &self,
+        scope: AgentScope,
+    ) -> impl Future<Output = Result<Vec<StoredSandboxProfile>, SandboxRepoError>> + Send;
+
+    /// Replaces the settings of `id` at `expected_version`. Every live derived profile is checked
+    /// against the new settings under the same lock, and the update is refused when one would no
+    /// longer tighten them.
+    fn update(
+        &self,
+        audit: &AuditEntry,
+        id: SandboxProfileId,
+        expected_version: u64,
+        profile: &litellm_domain::sandbox::profile::SandboxProfile,
+    ) -> impl Future<Output = Result<u64, SandboxRepoError>> + Send;
+
+    /// Soft-deletes `id` with its grants. A profile with live derived profiles or tools is
+    /// `InUse`.
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: SandboxProfileId,
+    ) -> impl Future<Output = Result<(), SandboxRepoError>> + Send;
+
+    fn grant(
+        &self,
+        audit: &AuditEntry,
+        id: GrantId,
+        profile: SandboxProfileId,
+        grantee: Grantee,
+        created_by: UserId,
+    ) -> impl Future<Output = Result<(), SandboxRepoError>> + Send;
+
+    fn revoke_grant(
+        &self,
+        audit: &AuditEntry,
+        profile: SandboxProfileId,
+        id: GrantId,
+    ) -> impl Future<Output = Result<(), SandboxRepoError>> + Send;
+
+    fn grants(
+        &self,
+        profile: SandboxProfileId,
+    ) -> impl Future<Output = Result<Vec<SandboxProfileGrant>, SandboxRepoError>> + Send;
+
+    /// The profile's price in the newest price override revision.
+    fn admitted_price(
+        &self,
+        profile: SandboxProfileId,
+    ) -> impl Future<Output = Result<AdmittedSandboxPrice, SandboxRepoError>> + Send;
+
+    /// The profile's price in `revision`, as the price a session admitted under it keeps.
+    fn price_at(
+        &self,
+        revision: u64,
+        profile: SandboxProfileId,
+    ) -> impl Future<Output = Result<AdmittedSandboxPrice, SandboxRepoError>> + Send;
+
+    fn create_tool(
+        &self,
+        audit: &AuditEntry,
+        new: &NewSandboxTool,
+    ) -> impl Future<Output = Result<StoredSandboxTool, SandboxRepoError>> + Send;
+
+    fn get_tool(
+        &self,
+        id: SandboxToolId,
+    ) -> impl Future<Output = Result<Option<StoredSandboxTool>, SandboxRepoError>> + Send;
+
+    fn list_tools_all(
+        &self,
+    ) -> impl Future<Output = Result<Vec<StoredSandboxTool>, SandboxRepoError>> + Send;
+
+    /// The organization's own tools and the global ones whose profile is granted to it.
+    fn list_tools_visible(
+        &self,
+        scope: AgentScope,
+    ) -> impl Future<Output = Result<Vec<StoredSandboxTool>, SandboxRepoError>> + Send;
+
+    fn update_tool(
+        &self,
+        audit: &AuditEntry,
+        id: SandboxToolId,
+        expected_version: u64,
+        config: &serde_json::Map<String, serde_json::Value>,
+        enabled: bool,
+    ) -> impl Future<Output = Result<u64, SandboxRepoError>> + Send;
+
+    fn delete_tool(
+        &self,
+        audit: &AuditEntry,
+        id: SandboxToolId,
+    ) -> impl Future<Output = Result<(), SandboxRepoError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SearchRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("a search tool of this owner already uses the name")]
+    DuplicateName,
+    #[error("the search tool changed since it was read")]
+    VersionConflict,
+    #[error("a referenced row does not exist")]
+    DanglingReference,
+    #[error("the credential cannot be used by this tool")]
+    CredentialNotUsable,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSearchTool {
+    pub id: SearchToolId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub provider: String,
+    pub credential: Option<CredentialId>,
+    pub params: serde_json::Map<String, serde_json::Value>,
+    pub info: serde_json::Map<String, serde_json::Value>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSearchTool {
+    pub id: SearchToolId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub provider: String,
+    pub credential: Option<CredentialId>,
+    pub params: serde_json::Map<String, serde_json::Value>,
+    pub info: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The mutable settings of a search tool; its name and owner never change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchToolSettings {
+    pub provider: String,
+    pub credential: Option<CredentialId>,
+    pub params: serde_json::Map<String, serde_json::Value>,
+    pub info: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchToolGrant {
+    pub id: GrantId,
+    pub grantee: Grantee,
+    pub org: OrgId,
+}
+
+/// Search tools and their grants. A write is one transaction that writes the row, bumps the
+/// configuration revision of its scope and records the audit entry with its outbox event. A tool
+/// of an organization may use only a credential of that organization, a global tool only a
+/// platform credential, and the credential must allow the tool's provider.
+pub trait SearchToolRepo: Send + Sync {
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        new: &NewSearchTool,
+    ) -> impl Future<Output = Result<StoredSearchTool, SearchRepoError>> + Send;
+
+    fn get(
+        &self,
+        id: SearchToolId,
+    ) -> impl Future<Output = Result<Option<StoredSearchTool>, SearchRepoError>> + Send;
+
+    fn list_all(
+        &self,
+    ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchRepoError>> + Send;
+
+    /// The organization's own tools and the global ones granted to its organization, team or
+    /// project.
+    fn list_visible(
+        &self,
+        scope: AgentScope,
+    ) -> impl Future<Output = Result<Vec<StoredSearchTool>, SearchRepoError>> + Send;
+
+    fn update(
+        &self,
+        audit: &AuditEntry,
+        id: SearchToolId,
+        expected_version: u64,
+        settings: &SearchToolSettings,
+    ) -> impl Future<Output = Result<u64, SearchRepoError>> + Send;
+
+    /// Soft-deletes `id` with its grants.
+    fn delete(
+        &self,
+        audit: &AuditEntry,
+        id: SearchToolId,
+    ) -> impl Future<Output = Result<(), SearchRepoError>> + Send;
+
+    fn grant(
+        &self,
+        audit: &AuditEntry,
+        id: GrantId,
+        tool: SearchToolId,
+        grantee: Grantee,
+        created_by: UserId,
+    ) -> impl Future<Output = Result<(), SearchRepoError>> + Send;
+
+    fn revoke_grant(
+        &self,
+        audit: &AuditEntry,
+        tool: SearchToolId,
+        id: GrantId,
+    ) -> impl Future<Output = Result<(), SearchRepoError>> + Send;
+
+    fn grants(
+        &self,
+        tool: SearchToolId,
+    ) -> impl Future<Output = Result<Vec<SearchToolGrant>, SearchRepoError>> + Send;
+}

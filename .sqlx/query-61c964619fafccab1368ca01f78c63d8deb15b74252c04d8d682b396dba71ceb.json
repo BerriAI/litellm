@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sandbox_tools SET config = $3, enabled = $4, version = version + 1,\n                    updated_at = now()\n              WHERE id = $1 AND version = $2 AND deleted_at IS NULL\n          RETURNING version, owner_org",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Jsonb",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "61c964619fafccab1368ca01f78c63d8deb15b74252c04d8d682b396dba71ceb"
+}

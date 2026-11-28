@@ -75,11 +75,13 @@ pub struct ResolvedModel {
 pub enum ModelGroupKind {
     Exact,
     Wildcard,
+    SmartRouter,
 }
 
 persisted_names!(ModelGroupKind, name, {
     Exact => "exact",
     Wildcard => "wildcard",
+    SmartRouter => "smart_router",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -107,8 +109,10 @@ pub fn validate_pattern(p: &str) -> Result<(), PatternError> {
 pub fn validate_group_name(kind: ModelGroupKind, name: &str) -> Result<(), PatternError> {
     match kind {
         ModelGroupKind::Wildcard => validate_pattern(name),
-        ModelGroupKind::Exact if names_wildcard_group(name) => Err(PatternError::StarInExactName),
-        ModelGroupKind::Exact => Ok(()),
+        ModelGroupKind::Exact | ModelGroupKind::SmartRouter if names_wildcard_group(name) => {
+            Err(PatternError::StarInExactName)
+        }
+        ModelGroupKind::Exact | ModelGroupKind::SmartRouter => Ok(()),
     }
 }
 

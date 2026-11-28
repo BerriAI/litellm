@@ -1,0 +1,40 @@
+[package]
+name = "litellm-infra-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+litellm-util.workspace = true
+litellm-domain.workspace = true
+litellm-ports.workspace = true
+litellm-infra-http.workspace = true
+litellm-infra-cloud-auth.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+rmcp.workspace = true
+sse-stream.workspace = true
+arc-swap.workspace = true
+hex.workspace = true
+jiff.workspace = true
+zeroize.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+moka = { workspace = true, features = ["future"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+serde.workspace = true

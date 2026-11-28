@@ -231,6 +231,8 @@ async fn exec(
             clock: Arc::clone(&svc.clock),
             ids: Arc::new(UlidGen),
             metrics: Arc::new(Recorder::default()) as Arc<dyn JobMetrics>,
+            audit: super::audit_of(&w.rig),
+            ops: super::ops_of(&w.rig),
         },
         JobsConfig::default(),
     );

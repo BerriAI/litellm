@@ -42,7 +42,7 @@ use litellm_domain::admission::priority::{
 };
 use litellm_domain::admission::scopes::{
     AllowedModels, EffectiveScope, EntityFacts, PrincipalFacts, ScopeRejection, admission_scopes,
-    owned_resource_scopes, resource_budget_scopes,
+    owned_resource_scopes, principal_scopes, resource_budget_scopes,
 };
 use litellm_domain::admission::tags::{TagCheck, check_request_tags};
 use litellm_domain::authz::{Action, Decision, Target, authorize};
@@ -51,10 +51,14 @@ use litellm_domain::billing::{
 };
 use litellm_domain::cost::bound::{Unboundable, UpperBound, output_cap};
 use litellm_domain::error::DomainError;
-use litellm_domain::ids::{DeploymentId, InstanceId, ModelGroupId, OperationId, TagId};
+use litellm_domain::ids::{
+    DeploymentId, EndUserId, InstanceId, McpServerId, McpToolId, ModelGroupId, OperationId, OrgId,
+    TagId,
+};
 use litellm_domain::license::feature::FeatureId;
-use litellm_domain::limits::{LimitScope, RateLimits, ScopeKind, TpmBasis};
+use litellm_domain::limits::{Budget, BudgetPeriod, LimitScope, RateLimits, ScopeKind, TpmBasis};
 use litellm_domain::managed::ManagedId;
+use litellm_domain::mcp::server::ApprovalStatus;
 use litellm_domain::money::Money;
 use litellm_domain::ratelimit::{InputTokens, RetryAfter, reserved_tokens};
 use litellm_domain::resource::ResourceRef;
@@ -66,7 +70,7 @@ use litellm_ports::billing::{
     SettleItem, Settled, SettledItem, SettlementBatch,
 };
 use litellm_ports::clock::{Clock, IdGen};
-use litellm_ports::config::{DeploymentRow, OrgConfig, OrgRow, TeamRow};
+use litellm_ports::config::{DeploymentRow, McpServerRow, OrgConfig, OrgRow, TeamRow};
 use litellm_ports::end_users::{EndUserError, EndUserRepo, EndUserRow};
 use litellm_ports::limits::{
     ConcurrencyLimiter, LimitKind, PriorityCheck, RateLimiter, ScopeGrant, ScopeRequest,
@@ -181,6 +185,21 @@ impl AdmissionShape {
         billable: true,
         checks_model_access: false,
     };
+    /// A tool call that has no price (§8.10.8 step 4): the principal's and the server's rpm and
+    /// concurrency, no tokens and no operation unless a hard budget applies.
+    pub const TOOL_CALL: AdmissionShape = AdmissionShape {
+        counts_rpm: true,
+        counts_tpm: false,
+        counts_concurrency: true,
+        billable: false,
+        checks_model_access: false,
+    };
+    /// A tool call that may reserve (§8.10.8 step 5): [`TOOL_CALL`](Self::TOOL_CALL) with its
+    /// operation admitted when the call is priced or a hard budget applies.
+    pub const TOOL_CALL_BILLED: AdmissionShape = AdmissionShape {
+        billable: true,
+        ..AdmissionShape::TOOL_CALL
+    };
     /// The read, delete and cancel of a stored resource (§8.15, §4.2 Resource shape): rpm only, no
     /// operation, no model permission check.
     pub const OWNED_READ: AdmissionShape = AdmissionShape {
@@ -190,6 +209,31 @@ impl AdmissionShape {
         billable: false,
         checks_model_access: false,
     };
+}
+
+/// The limits of an agent session that apply to one call (design §8.23.7): the session budget the
+/// operations reserve against and the number of iterations the session may make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLimits {
+    pub id: String,
+    pub max_budget: Option<Money>,
+    pub max_iterations: Option<u64>,
+}
+
+/// The budget scope of a session: one account for the life of the session, kept per organization so
+/// that two organizations using the same session id never share it.
+fn session_scope(org: OrgId, session: &SessionLimits) -> Option<EffectiveScope> {
+    let hard_limit = session.max_budget?;
+    Some(EffectiveScope {
+        scope: LimitScope::owner(ScopeKind::AgentSession, format!("{org}:{}", session.id)),
+        budget: Some(Budget {
+            hard_limit: Some(hard_limit),
+            soft_limit: None,
+            period: BudgetPeriod::Total,
+        }),
+        rate: None,
+        policy_version: 0,
+    })
 }
 
 /// One operation of a call plan (§8.18.8: the main call, its attached operations, fan-out parts).
@@ -237,6 +281,19 @@ pub struct CallPlan {
     /// response lock of a continuation, the queued row of a background response); a plan with
     /// effects must be billable.
     pub admit_effects: Vec<AdmitEffect>,
+}
+
+/// What step 2 froze for one tool call (§8.10.8): the server and tool, the request's tags and
+/// end-user candidates, the price of the call (`None` for an unpriced tool) and the operations to
+/// admit, each a price contract on the tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallPlan {
+    pub server: McpServerId,
+    pub tool: McpToolId,
+    pub tags: Vec<String>,
+    pub end_user: RequestIdentities,
+    pub price: Option<Money>,
+    pub ops: Vec<PlannedOp>,
 }
 
 /// A 429: the first rejecting scope, which limit, when to retry (`reset_at` = rejection time +
@@ -400,6 +457,9 @@ impl AdmissionFailure {
         match self {
             AdmissionFailure::RateLimited(r) if r.limit_is_zero => "limit_is_zero",
             AdmissionFailure::RateLimited(_) => "rate_limited",
+            AdmissionFailure::BudgetExceeded { scope } if scope.kind == ScopeKind::AgentSession => {
+                "session_budget_exceeded"
+            }
             AdmissionFailure::BudgetExceeded { .. } => "budget_exceeded",
             AdmissionFailure::ModelNotAllowed => "model_not_allowed",
             AdmissionFailure::Blocked(_) => "blocked",
@@ -581,6 +641,21 @@ fn scopes_of(
     } else {
         owned_resource_scopes(facts, served)
     }
+}
+
+/// The organization and team of `p` in `snap`. The principal was assembled from a snapshot that
+/// had both rows; a newer snapshot without them means they were deleted since (S4).
+fn chain<'a>(
+    snap: &'a Snapshot,
+    p: &Principal,
+) -> Result<(&'a OrgConfig, &'a TeamRow), AdmissionFailure> {
+    let org = snap.orgs.get(&p.org).ok_or(AdmissionFailure::Forbidden)?;
+    let team = org
+        .teams
+        .iter()
+        .find(|t| t.id == p.team)
+        .ok_or(AdmissionFailure::Forbidden)?;
+    Ok((org, team))
 }
 
 fn rejected(r: ScopeRejection) -> AdmissionFailure {
@@ -1071,15 +1146,97 @@ where
         shape: AdmissionShape,
         plan: CallPlan,
     ) -> Result<Ticket, AdmissionFailure> {
-        let pending = self.pending(p, shape, plan).await?;
-        let (admitted, admit_effects) = match pending.batch.clone() {
-            None => (Vec::new(), Vec::new()),
-            Some(batch) => match self.repo.admit(batch).await {
-                Ok(admitted) => (admitted.ops, admitted.effects),
-                Err(e) => return Err(refused(pending, e)),
-            },
+        let pending = self.pending(p, shape, plan, None).await?;
+        self.write(pending).await
+    }
+
+    /// [`admit`](Self::admit) for a call of an agent session: its iteration is counted first (a call
+    /// that is refused later counts too), and its budget is one more scope the operations reserve
+    /// against.
+    pub async fn admit_session(
+        &self,
+        p: &Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        session: &SessionLimits,
+    ) -> Result<Ticket, AdmissionFailure> {
+        let pending = self.pending(p, shape, plan, Some(session)).await?;
+        self.write(pending).await
+    }
+
+    /// Steps 4 and 5 of a tool call (§8.10.8): the principal's rpm and concurrency and the
+    /// server's own `rpm` and `max_concurrent_requests` on the limiter, then, when the call is
+    /// priced or a hard budget applies, its operations in one ledger transaction across the
+    /// principal's budgets. A call with neither skips
+    /// PostgreSQL and the ticket has no operations. No token is counted and no model group or
+    /// PTU share applies.
+    pub async fn admit_tool(
+        &self,
+        p: &Principal,
+        shape: AdmissionShape,
+        plan: ToolCallPlan,
+    ) -> Result<Ticket, AdmissionFailure> {
+        let pending = self.pending_tool(p, shape, plan).await?;
+        self.write(pending).await
+    }
+
+    async fn pending_tool(
+        &self,
+        p: &Principal,
+        shape: AdmissionShape,
+        plan: ToolCallPlan,
+    ) -> Result<Pending, AdmissionFailure> {
+        let snap = self.ready(p, &Action::Mcp)?;
+        let (org, team) = chain(&snap, p)?;
+        let server = tool_server(&snap, org, plan.server)?;
+        check_tool_plan(shape, &plan)?;
+        let team_scope = p.facts.team.scope.clone();
+        let (mut facts, tags) = with_tags(&p.facts, org, team, &p.key_admission, &plan.tags)?;
+        principal_scopes(&facts).map_err(rejected)?;
+        let end_user = self
+            .bind_end_user(p, org, team, &plan.end_user, &mut facts)
+            .await?;
+        let scopes = [
+            principal_scopes(&facts).map_err(rejected)?,
+            server_limits(server).into_iter().collect(),
+            resource_budget_scopes(&facts, ResourceRef::McpServer(plan.server)),
+        ]
+        .concat();
+        let hard_budget = scopes
+            .iter()
+            .any(|s| s.budget.is_some_and(|b| b.hard_limit.is_some()));
+        let ops: Vec<OperationSpec> = if shape.billable && (plan.price.is_some() || hard_budget) {
+            plan.ops
+                .iter()
+                .map(|op| spec_for_tool(op, plan.server))
+                .collect()
+        } else {
+            Vec::new()
         };
-        Ok(self.ticket_from(pending, admitted, admit_effects))
+        if !ops.is_empty() {
+            self.backlog
+                .check(p.org, None, hard_budget)
+                .map_err(AdmissionFailure::BacklogBlocked)?;
+        }
+        let token = self.ids.ulid().to_string();
+        let requests = scope_requests(&scopes, shape, |_| Ok(0))?;
+        let upstream_pressure = self.upstream_pressure(&requests, None).await;
+        let request = litellm_ports::limits::AdmitRequest {
+            request_token: token.clone(),
+            scopes: requests,
+            precheck_only: false,
+            upstream_pressure,
+        };
+        let (limited, armed, headers) = self.grant(&request, &token).await?;
+        Ok(Pending {
+            token,
+            shape,
+            headers,
+            limited,
+            armed,
+            batch: to_port_batch(p, end_user, tags, &scopes, ops, Vec::new()),
+            team_scope,
+        })
     }
 
     /// Steps 3 and the checks before 5, up to the ledger write: every limit of the plan's scopes
@@ -1090,32 +1247,27 @@ where
         p: &Principal,
         shape: AdmissionShape,
         plan: CallPlan,
+        session: Option<&SessionLimits>,
     ) -> Result<Pending, AdmissionFailure> {
-        let snap = self.ready(p)?;
-        // The principal was assembled from a snapshot that had both rows; a newer snapshot
-        // without them means they were deleted since (S4).
-        let org = snap.orgs.get(&p.org).ok_or(AdmissionFailure::Forbidden)?;
-        let team = org
-            .teams
-            .iter()
-            .find(|t| t.id == p.team)
-            .ok_or(AdmissionFailure::Forbidden)?;
+        let snap = self.ready(p, &Action::Inference)?;
+        let (org, team) = chain(&snap, p)?;
+        if let Some(session) = session {
+            self.count_iteration(p, session).await?;
+        }
         let team_scope = p.facts.team.scope.clone();
         let (mut facts, tags) = with_tags(&p.facts, org, team, &p.key_admission, &plan.tags)?;
         scopes_of(shape, &facts, plan.served_group).map_err(rejected)?;
-        let key_sources = Some(p.key_admission.end_user_sources.as_slice());
-        let end_user = match self
-            .end_users
-            .resolve(org, team, key_sources, &plan.end_user)
-            .await?
-        {
-            EndUserResolution::Known(row) => {
-                facts.end_user = Some(end_user_facts(&row, &org.org));
-                Some(row.id)
-            }
-            EndUserResolution::None => None,
-        };
-        let scopes = scopes_of(shape, &facts, plan.served_group).map_err(rejected)?;
+        let end_user = self
+            .bind_end_user(p, org, team, &plan.end_user, &mut facts)
+            .await?;
+        let scopes = [
+            scopes_of(shape, &facts, plan.served_group).map_err(rejected)?,
+            session
+                .and_then(|session| session_scope(p.org, session))
+                .into_iter()
+                .collect(),
+        ]
+        .concat();
         if let Some(reason) = &plan.unboundable
             && scopes
                 .iter()
@@ -1158,24 +1310,103 @@ where
         let request = self
             .limit_request(&scopes, shape, &plan, priority, token.clone())
             .await?;
-        let limited = self.limit(&request).await?;
-        // From here on the limiter holds counts and permits: renew the permits at once (E-T21-8)
-        // and undo everything if this future is dropped before the ticket exists (M3).
-        let armed = Armed {
-            cleanup: Some(self.cleanup(&limited, &token)),
-            renewal: self.renewal(&limited, &token),
-        };
-        let usages: Vec<ScopeUsage> = limited.grants.iter().map(|g| g.usage.clone()).collect();
+        let (limited, armed, headers) = self.grant(&request, &token).await?;
         let budgets = [scopes, attached_budget_scopes(&facts, &plan)].concat();
         Ok(Pending {
             token,
             shape,
-            headers: render(&usages, self.cfg.per_scope_headers),
+            headers,
             limited,
             armed,
             batch: to_port_batch(p, end_user, tags, &budgets, ops, plan.admit_effects),
             team_scope,
         })
+    }
+
+    /// Counts one iteration of the session (a call that fails later counts too); the call after the
+    /// last allowed one is refused. A limiter that cannot answer refuses the call.
+    async fn count_iteration(
+        &self,
+        p: &Principal,
+        session: &SessionLimits,
+    ) -> Result<(), AdmissionFailure> {
+        let Some(max) = session.max_iterations else {
+            return Ok(());
+        };
+        let rejected = || {
+            let scope =
+                LimitScope::owner(ScopeKind::AgentSession, format!("{}:{}", p.org, session.id));
+            AdmissionFailure::RateLimited(Box::new(RateLimitRejection {
+                message: format!("Max iterations limit exceeded for {scope}. Limit: {max}"),
+                headers: RateLimitHeaders::default(),
+                kind: LimitKind::IterationCap,
+                retry_after: None,
+                reset_at: None,
+                limit_is_zero: max == 0,
+                scope,
+            }))
+        };
+        match self.limiter.incr_iterations(p.org, &session.id, max).await {
+            Ok(litellm_domain::ratelimit::LimitCheck::Admit) => Ok(()),
+            Ok(_) => Err(rejected()),
+            Err(error) => {
+                tracing::warn!(event = "iteration_counter_unavailable", %error);
+                Err(AdmissionFailure::RateLimiterUnavailable)
+            }
+        }
+    }
+
+    /// The end user the request's identities resolve to; its scopes join `facts`.
+    async fn bind_end_user(
+        &self,
+        p: &Principal,
+        org: &OrgConfig,
+        team: &TeamRow,
+        identities: &RequestIdentities,
+        facts: &mut PrincipalFacts,
+    ) -> Result<Option<EndUserId>, AdmissionFailure> {
+        let key_sources = Some(p.key_admission.end_user_sources.as_slice());
+        match self
+            .end_users
+            .resolve(org, team, key_sources, identities)
+            .await?
+        {
+            EndUserResolution::Known(row) => {
+                facts.end_user = Some(end_user_facts(&row, &org.org));
+                Ok(Some(row.id))
+            }
+            EndUserResolution::None => Ok(None),
+        }
+    }
+
+    /// Step 3: `request` granted on the limiter. From here on the limiter holds counts and
+    /// permits: the permits are renewed at once (E-T21-8) and everything is undone if the
+    /// returned [`Armed`] is dropped before a ticket exists (M3).
+    async fn grant(
+        &self,
+        request: &litellm_ports::limits::AdmitRequest,
+        token: &str,
+    ) -> Result<(Limited, Armed, RateLimitHeaders), AdmissionFailure> {
+        let limited = self.limit(request).await?;
+        let armed = Armed {
+            cleanup: Some(self.cleanup(&limited, token)),
+            renewal: self.renewal(&limited, token),
+        };
+        let usages: Vec<ScopeUsage> = limited.grants.iter().map(|g| g.usage.clone()).collect();
+        let headers = render(&usages, self.cfg.per_scope_headers);
+        Ok((limited, armed, headers))
+    }
+
+    /// The ledger write of a request whose limits were granted: its ticket.
+    async fn write(&self, pending: Pending) -> Result<Ticket, AdmissionFailure> {
+        let (admitted, admit_effects) = match pending.batch.clone() {
+            None => (Vec::new(), Vec::new()),
+            Some(batch) => match self.repo.admit(batch).await {
+                Ok(admitted) => (admitted.ops, admitted.effects),
+                Err(e) => return Err(refused(pending, e)),
+            },
+        };
+        Ok(self.ticket_from(pending, admitted, admit_effects))
     }
 
     /// The ticket of a request whose ledger write succeeded.
@@ -1212,7 +1443,7 @@ where
         shape: AdmissionShape,
         plan: CallPlan,
     ) -> Result<Ticket, AdmissionFailure> {
-        let pending = self.pending(p, shape, plan).await?;
+        let pending = self.pending(p, shape, plan, None).await?;
         let Some(batch) = pending.batch.clone() else {
             return Err(AdmissionFailure::InvalidPlan(
                 "a turn to arm has billable operations".to_owned(),
@@ -1248,7 +1479,7 @@ where
         next: CallPlan,
         actual_tokens: u64,
     ) -> Result<Ticket, Box<NotArmed>> {
-        let pending = match self.pending(p, shape, next).await {
+        let pending = match self.pending(p, shape, next, None).await {
             Ok(pending) => pending,
             Err(failure) => return Err(Box::new(NotArmed { prev, failure })),
         };
@@ -1353,6 +1584,25 @@ where
         let lease = t.lease.filter(|_| t.dispatched.contains(&op));
         self.repo
             .rebound(op, new_bound, lease)
+            .await
+            .map_err(|error| AdmissionFailure::from_admit(error, &p.facts.team.scope))
+    }
+
+    /// The continuation of an asynchronous job that waits for input (§8.18.6.8): the bound of the
+    /// next phase is added to the job's operation and the job goes back to `running` in one
+    /// ledger transaction. A budget that cannot hold the increase refuses with nothing changed.
+    /// Returns the poll generation the job has now.
+    pub async fn continue_async_job(
+        &self,
+        p: &Principal,
+        op: OperationId,
+        job: &ManagedId,
+        phase: UpperBound,
+        deadline_at: jiff::Timestamp,
+        first_poll_in: std::time::Duration,
+    ) -> Result<u64, AdmissionFailure> {
+        self.repo
+            .continue_async_job(op, job.clone(), phase, deadline_at, first_poll_in)
             .await
             .map_err(|error| AdmissionFailure::from_admit(error, &p.facts.team.scope))
     }
@@ -1611,9 +1861,9 @@ where
         release_limits(&*self.limiter, &self.local, &t.limited, &t.token, counted).await;
     }
 
-    /// The snapshot, once it is admissible and `p` may call models (`authorize(Inference)`, the
-    /// second layer behind authentication's scope check, E-T19-2).
-    fn ready(&self, p: &Principal) -> Result<Arc<Snapshot>, AdmissionFailure> {
+    /// The snapshot, once it is admissible and `p` may take `action` (`authorize`, the second
+    /// layer behind authentication's scope check, E-T19-2).
+    fn ready(&self, p: &Principal, action: &Action) -> Result<Arc<Snapshot>, AdmissionFailure> {
         if !self
             .snapshot
             .is_admissible(self.clock.now(), self.cfg.config_deadline)
@@ -1626,7 +1876,7 @@ where
             project: p.project,
             ..Target::default()
         };
-        if let Decision::Deny(reason) = authorize(&p.subject, &Action::Inference, &target) {
+        if let Decision::Deny(reason) = authorize(&p.subject, action, &target) {
             tracing::info!(event = "admission_forbidden", key = p.key.as_ref().map(tracing::field::display), reason = ?reason);
             return Err(AdmissionFailure::Forbidden);
         }
@@ -1643,30 +1893,16 @@ where
         priority: Option<ScopeRequest>,
         token: String,
     ) -> Result<litellm_ports::limits::AdmitRequest, AdmissionFailure> {
-        let mut requests = Vec::new();
-        for s in scopes {
-            let Some(limits) = s.rate else { continue };
-            let tpm_cost = if shape.counts_tpm {
-                reserved_tokens(
-                    limits.tpm_basis,
-                    limits.count_cache_read,
-                    plan.input,
-                    plan.max_output,
-                    plan.n,
-                )
-                .ok_or(AdmissionFailure::Unboundable(TOKEN_OVERFLOW))?
-            } else {
-                0
-            };
-            requests.push(ScopeRequest {
-                scope: s.scope.clone(),
-                limits,
-                rpm_cost: u64::from(shape.counts_rpm),
-                tpm_cost,
-                take_permit: shape.counts_concurrency && limits.max_concurrency.is_some(),
-                priority: None,
-            });
-        }
+        let mut requests = scope_requests(scopes, shape, |limits| {
+            reserved_tokens(
+                limits.tpm_basis,
+                limits.count_cache_read,
+                plan.input,
+                plan.max_output,
+                plan.n,
+            )
+            .ok_or(AdmissionFailure::Unboundable(TOKEN_OVERFLOW))
+        })?;
         requests.extend(priority);
         let upstream_pressure = self.upstream_pressure(&requests, plan.deployment).await;
         Ok(litellm_ports::limits::AdmitRequest {
@@ -1788,6 +2024,34 @@ where
     }
 }
 
+/// The limiter requests of the scopes that have rates: what `shape` counts, with the tokens a
+/// scope reserves from `tokens` (asked only when the shape counts tokens).
+fn scope_requests(
+    scopes: &[EffectiveScope],
+    shape: AdmissionShape,
+    tokens: impl Fn(&RateLimits) -> Result<u64, AdmissionFailure>,
+) -> Result<Vec<ScopeRequest>, AdmissionFailure> {
+    scopes
+        .iter()
+        .filter_map(|s| s.rate.map(|limits| (s, limits)))
+        .map(|(s, limits)| {
+            let tpm_cost = if shape.counts_tpm {
+                tokens(&limits)?
+            } else {
+                0
+            };
+            Ok(ScopeRequest {
+                scope: s.scope.clone(),
+                limits,
+                rpm_cost: u64::from(shape.counts_rpm),
+                tpm_cost,
+                take_permit: shape.counts_concurrency && limits.max_concurrency.is_some(),
+                priority: None,
+            })
+        })
+        .collect()
+}
+
 /// The ports operation of `op` in `plan`: the plan's deployment and provider apply to the
 /// operations on the served group.
 fn spec(op: &PlannedOp, plan: &CallPlan) -> OperationSpec {
@@ -1801,10 +2065,79 @@ fn spec(op: &PlannedOp, plan: &CallPlan) -> OperationSpec {
         deployment: plan.deployment.filter(|_| served),
         provider: plan.provider.clone().filter(|_| served),
         captured_model: plan.captured_model.clone().filter(|_| served),
+        server: None,
         contract: op.contract,
         charge: op.charge,
         bound: op.bound.clone(),
     }
+}
+
+/// The ports operation of a tool call's `op`: a tool has no deployment, provider or model.
+fn spec_for_tool(op: &PlannedOp, server: McpServerId) -> OperationSpec {
+    OperationSpec {
+        key: op.key,
+        role: op.role,
+        parent: op.parent,
+        origin: op.origin,
+        resource: op.resource,
+        deployment: None,
+        provider: None,
+        captured_model: None,
+        server: Some(server),
+        contract: op.contract,
+        charge: op.charge,
+        bound: op.bound.clone(),
+    }
+}
+
+/// The live, approved server `id` that `org` may run a tool on: its own or a global one. Any other
+/// server, including another organization's private one, is `Forbidden`.
+fn tool_server<'a>(
+    snap: &'a Snapshot,
+    org: &'a OrgConfig,
+    id: McpServerId,
+) -> Result<&'a McpServerRow, AdmissionFailure> {
+    org.mcp
+        .servers
+        .iter()
+        .chain(&snap.global.mcp.servers)
+        .find(|row| row.id == id && row.def.approval_status == ApprovalStatus::Active)
+        .ok_or(AdmissionFailure::Forbidden)
+}
+
+/// The server's own `rpm` and `max_concurrent_requests` as one scope; `None` when it sets neither.
+fn server_limits(server: &McpServerRow) -> Option<EffectiveScope> {
+    (server.rpm.is_some() || server.max_concurrent_requests.is_some()).then(|| EffectiveScope {
+        scope: LimitScope::owner(ScopeKind::McpServer, server.id.to_string()),
+        budget: None,
+        rate: Some(RateLimits {
+            rpm: server.rpm,
+            max_concurrency: server.max_concurrent_requests,
+            ..RateLimits::default()
+        }),
+        policy_version: server.version,
+    })
+}
+
+/// A priced tool call is admitted on a billable shape with its operation, and every operation of
+/// a tool call is a price contract on the tool itself.
+fn check_tool_plan(shape: AdmissionShape, plan: &ToolCallPlan) -> Result<(), AdmissionFailure> {
+    if plan.price.is_some() && !(shape.billable && !plan.ops.is_empty()) {
+        return Err(AdmissionFailure::InvalidPlan(
+            "a priced tool call is admitted on a billable shape with its operation".to_owned(),
+        ));
+    }
+    let tool = ResourceRef::McpTool(plan.tool);
+    if plan
+        .ops
+        .iter()
+        .any(|op| op.contract != SettlementContract::PriceContract || op.resource != tool)
+    {
+        return Err(AdmissionFailure::InvalidPlan(
+            "a tool call operation is a price contract on the tool".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The budgets that apply to the resources of the plan's attached operations (§8.18.8): an

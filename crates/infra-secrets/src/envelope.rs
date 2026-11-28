@@ -15,6 +15,7 @@ use crate::keyring::{KEY_LEN, KeyRing};
 
 const NONCE_LEN: usize = 12;
 const DEK_AAD_PREFIX: &str = "litellm-dek-v1|";
+const ROW_KEY_AAD_PREFIX: &[u8] = b"litellm-row-key-v1|";
 
 /// A plaintext AES-256 data key, zeroized on drop and never rendered.
 pub struct DataKey(Zeroizing<[u8; KEY_LEN]>);
@@ -33,6 +34,10 @@ fn random_dek() -> Zeroizing<[u8; KEY_LEN]> {
 
 fn dek_aad(kek: &KekId) -> Vec<u8> {
     format!("{DEK_AAD_PREFIX}{}", kek.0).into_bytes()
+}
+
+fn row_key_aad(aad: &[u8]) -> Vec<u8> {
+    [ROW_KEY_AAD_PREFIX, aad].concat()
 }
 
 /// `nonce || AES-256-GCM(key, nonce, msg, aad)` with a fresh random nonce.
@@ -155,5 +160,30 @@ impl Envelope for KeyRing {
         sealed: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, EnvelopeError> {
         open_with(&dek.0, aad, sealed)
+    }
+
+    fn new_row_key(
+        &self,
+        parent: &DataKey,
+        aad: &[u8],
+    ) -> Result<(DataKey, Vec<u8>), EnvelopeError> {
+        let row = random_dek();
+        let wrapped = seal_with(&parent.0, &row_key_aad(aad), row.as_slice())?;
+        Ok((DataKey(row), wrapped))
+    }
+
+    fn unwrap_row_key(
+        &self,
+        parent: &DataKey,
+        aad: &[u8],
+        wrapped: &[u8],
+    ) -> Result<DataKey, EnvelopeError> {
+        let opened = open_with(&parent.0, &row_key_aad(aad), wrapped)?;
+        let mut row = Zeroizing::new([0u8; KEY_LEN]);
+        if opened.len() != KEY_LEN {
+            return Err(EnvelopeError::Decrypt);
+        }
+        row.copy_from_slice(&opened);
+        Ok(DataKey(row))
     }
 }

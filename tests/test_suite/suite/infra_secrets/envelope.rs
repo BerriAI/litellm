@@ -244,6 +244,8 @@ fn subkeys_are_deterministic_and_purpose_separated() {
         SubkeyPurpose::BridgeEnvelope,
         SubkeyPurpose::UiPluginToken,
         SubkeyPurpose::Onboarding,
+        SubkeyPurpose::McpContinuation,
+        SubkeyPurpose::McpProxyToolId,
     ];
     let derived: BTreeSet<[u8; 32]> = purposes
         .iter()
@@ -433,5 +435,33 @@ fn rotation_subkeys_list_the_active_kek_first_then_a_held_target() {
         source.subkeys(SubkeyPurpose::Onboarding).unwrap_err(),
         EnvelopeError::KekMissing(kek_id("c")),
         "tokens are never sealed under a KEK the instance lacks"
+    );
+}
+
+#[test]
+fn subkey_purpose_names_feed_the_derivation_and_never_change() {
+    let names: Vec<&str> = [
+        SubkeyPurpose::SourceEncoding,
+        SubkeyPurpose::McpCursor,
+        SubkeyPurpose::BridgeEnvelope,
+        SubkeyPurpose::UiPluginToken,
+        SubkeyPurpose::Onboarding,
+        SubkeyPurpose::McpContinuation,
+        SubkeyPurpose::McpProxyToolId,
+    ]
+    .iter()
+    .map(SubkeyPurpose::name)
+    .collect();
+    assert_eq!(
+        names,
+        [
+            "source_encoding",
+            "mcp_cursor",
+            "bridge_envelope",
+            "ui_plugin_token",
+            "onboarding",
+            "mcp_continuation",
+            "mcp_proxy_tool_id",
+        ]
     );
 }

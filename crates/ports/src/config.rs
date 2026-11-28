@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::time::Duration;
 
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
@@ -12,14 +13,23 @@ use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::OnFail;
 use litellm_domain::guardrails::mounts::InstanceStatus;
 use litellm_domain::ids::{
-    ApiKeyId, CredentialId, DeploymentId, GrantId, GuardrailId, InstanceId, ModelGroupId, OrgId,
-    ProjectId, TagId, TeamId, UserId,
+    ApiKeyId, CredentialId, DeploymentId, GrantId, GuardrailId, InstanceId, McpServerId,
+    McpToolsetId, ModelGroupId, OrgId, PolicyId, ProjectId, RouterProfileId, TagId, TeamId, UserId,
 };
 use litellm_domain::integrations::consent::DataCategory;
 use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::limits::LimitPolicy;
+use litellm_domain::mcp::filter::ServerFilter;
+use litellm_domain::mcp::permission::{McpPermissionSet, ToolsetDef};
+use litellm_domain::mcp::price::ToolPrice;
+use litellm_domain::mcp::server::McpServerDef;
+use litellm_domain::mcp::variable::McpVariable;
+use litellm_domain::platform::policy::condition::Condition;
+use litellm_domain::platform::policy::pipeline::Pipeline;
+use litellm_domain::platform::policy::state::PolicyStatus;
 use litellm_domain::responses::StorePolicy;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
+use litellm_domain::smart_routing::profile::{RouterKind, RouterProfileConfig};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -141,6 +151,12 @@ pub struct OrgRow {
     pub blocked_end_users: BTreeSet<String>,
     /// The organization's logging policy (§8.19.8); `None` leaves the defaults.
     pub logging_policy: Option<LoggingPolicy>,
+    /// How long request logs may be kept, in days; `None` takes the platform default and `0`
+    /// keeps nothing (§8.26.4).
+    pub request_log_retention_days: Option<u32>,
+    /// With this on, a search tool is allowed only when its key, project, team and user each list it
+    /// (§8.23.9).
+    pub search_tool_deny_by_default: bool,
     /// The platform system organization (D30).
     pub is_system: bool,
 }
@@ -155,6 +171,12 @@ pub struct TeamRow {
     pub version: u64,
     /// Model group names the team may use; empty = inherit from the organization (D20).
     pub allowed_models: Vec<String>,
+    /// Prompt names the team may reference; empty = none (fail closed).
+    pub allowed_prompts: Vec<String>,
+    /// Search tool names the team lists; empty = the team lists none (§8.23.9).
+    pub allowed_search_tools: Vec<String>,
+    /// Policy names attached directly to the team (§8.23.2).
+    pub policies: Vec<String>,
     /// Requested model name to model group name (§6.3 resolution step 1).
     pub model_aliases: BTreeMap<String, String>,
     pub blocked: bool,
@@ -168,6 +190,9 @@ pub struct TeamRow {
     pub logging_policy: Option<LoggingPolicy>,
     /// The team's retention control for stored Responses (§8.15); `honor` when none is set.
     pub store_policy: StorePolicy,
+    /// How long request and response bodies may be kept, in days; `None` takes the platform
+    /// default and `0` keeps nothing (§8.26.4).
+    pub body_retention_days: Option<u32>,
     /// The organization's `org-system` team (D30).
     pub is_system: bool,
 }
@@ -182,6 +207,8 @@ pub struct ModelGroupRow {
     /// Further names the group answers to (§6.3 resolution steps 2 and 3).
     pub aliases: Vec<String>,
     pub kind: ModelGroupKind,
+    /// Set exactly for a smart router group (§8.24.1).
+    pub router_profile_id: Option<RouterProfileId>,
     /// `None`: the stored settings do not decode, and the group is an unavailable placeholder
     /// that still owns its name, so resolution answers 503 instead of falling through (E-T9-1).
     pub settings: Option<GroupSettings>,
@@ -195,6 +222,20 @@ pub struct GroupSettings {
     pub cache: CachePolicy,
     /// `Some` exactly for a wildcard group.
     pub wildcard: Option<WildcardPolicy>,
+}
+
+/// A stored, non-deleted router profile (§8.24.1). `config` is `None` when the stored document does
+/// not load, so a group that points at it is unavailable instead of falling back to a default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouterProfileRow {
+    pub id: RouterProfileId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub kind: RouterKind,
+    pub config: Option<RouterProfileConfig>,
+    pub default_target: Option<String>,
+    pub tags: Vec<String>,
+    pub version: u64,
 }
 
 /// A stored, non-deleted deployment of a model group.
@@ -260,6 +301,12 @@ pub struct ProjectRow {
     pub limit_policy: Option<LimitPolicy>,
     /// Model group names the project may use; empty = inherit from the team (D20).
     pub allowed_models: Vec<String>,
+    /// Prompt names the project may reference; empty = none (fail closed).
+    pub allowed_prompts: Vec<String>,
+    /// Search tool names the project lists; empty = the project lists none (§8.23.9).
+    pub allowed_search_tools: Vec<String>,
+    /// Policy names attached directly to the project (§8.23.2).
+    pub policies: Vec<String>,
     pub priority_class: Option<String>,
     pub version: u64,
 }
@@ -287,6 +334,67 @@ pub struct GrantRow {
     pub id: GrantId,
     pub model_group_id: ModelGroupId,
     pub grantee: Grantee,
+}
+
+/// A live MCP server as the snapshot carries it. Secrets never live in this table, so the row
+/// holds no credential material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerRow {
+    pub id: McpServerId,
+    pub def: McpServerDef,
+    pub credential_id: Option<CredentialId>,
+    pub variables: Vec<McpVariable>,
+    pub allow_caller_credential_override: bool,
+    pub filter: ServerFilter,
+    pub prompts_enabled: bool,
+    pub resources_enabled: bool,
+    pub timeout: Duration,
+    pub rpm: Option<u64>,
+    pub max_concurrent_requests: Option<u32>,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpToolsetRow {
+    pub id: McpToolsetId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub tools: ToolsetDef,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpGrantTarget {
+    Server(McpServerId),
+    Toolset(McpToolsetId),
+}
+
+/// Access to an MCP server or toolset granted to an organization, team or project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpGrantRow {
+    pub id: GrantId,
+    pub target: McpGrantTarget,
+    pub grantee: Grantee,
+}
+
+/// A permission layer of an organization, team or project. Layers of keys, users and end users
+/// are not configuration snapshot data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpPermissionRow {
+    pub grantee: Grantee,
+    pub permissions: McpPermissionSet,
+    pub version: u64,
+}
+
+/// The MCP part of one scope: servers and toolsets the scope owns, prices of those servers, and
+/// (organization scopes only) the grants and permission layers of the organization's grantees.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpConfig {
+    pub servers: Vec<McpServerRow>,
+    pub toolsets: Vec<McpToolsetRow>,
+    pub prices: Vec<ToolPrice>,
+    pub grants: Vec<McpGrantRow>,
+    pub permissions: Vec<McpPermissionRow>,
 }
 
 /// A stored guardrail instance (§8.20.1) with the columns the resolver and the binder read.
@@ -351,6 +459,47 @@ pub struct GuardrailConfigs {
     pub consents: Vec<GuardrailConsentRow>,
 }
 
+/// A stored policy version (§8.23.2) with its condition and pipeline decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyRow {
+    pub id: PolicyId,
+    /// `None`: a gateway-wide policy.
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub version_no: u32,
+    pub status: PolicyStatus,
+    pub inherit: Option<String>,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub condition: Option<Condition>,
+    pub pipeline: Option<Pipeline>,
+    pub version: u64,
+}
+
+/// Where a policy applies (`policy_attachments`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyAttachmentRow {
+    /// `None`: a gateway-wide attachment, limited to `scope_orgs` when that is not empty.
+    pub owner_org: Option<OrgId>,
+    pub policy: String,
+    pub global: bool,
+    pub teams: Vec<String>,
+    pub keys: Vec<String>,
+    pub models: Vec<String>,
+    pub tags: Vec<String>,
+    pub priority: Option<i32>,
+    pub is_default: bool,
+    pub scope_orgs: Vec<OrgId>,
+}
+
+/// The policy rows of one configuration scope: the production version of each policy and the
+/// attachments, which the request path reads without a database round trip.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolicyConfigs {
+    pub production: Vec<PolicyRow>,
+    pub attachments: Vec<PolicyAttachmentRow>,
+}
+
 /// Gateway-wide configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlobalConfig {
@@ -364,7 +513,10 @@ pub struct GlobalConfig {
     /// The content of that revision (`None` for revision 0), read in the same snapshot, which the
     /// reloader lays over the catalog so that admission prices under the overrides too (§8.8).
     pub price_overrides: Option<serde_json::Value>,
+    pub mcp: McpConfig,
     pub guardrails: GuardrailConfigs,
+    pub policies: PolicyConfigs,
+    pub router_profiles: Vec<RouterProfileRow>,
 }
 
 /// Configuration of one organization.
@@ -380,7 +532,10 @@ pub struct OrgConfig {
     /// Grants whose grantee belongs to this organization, including grants of gateway-wide
     /// model groups (§6.3 "已授权给调用方").
     pub grants: Vec<GrantRow>,
+    pub mcp: McpConfig,
     pub guardrails: GuardrailConfigs,
+    pub policies: PolicyConfigs,
+    pub router_profiles: Vec<RouterProfileRow>,
 }
 
 /// Every scope, read in one consistent snapshot together with its revision vector.

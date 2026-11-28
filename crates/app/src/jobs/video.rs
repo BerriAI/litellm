@@ -224,6 +224,7 @@ impl JobEndpoint for VideoEndpoint {
                 basis,
                 evidence: None,
                 derived: Vec::new(),
+                charge: None,
             })
         })
     }

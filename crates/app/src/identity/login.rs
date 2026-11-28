@@ -249,8 +249,20 @@ where
         assertion: VerifiedAssertion,
         ctx: &RequestContext,
     ) -> Result<IssuedSession, LoginFailure> {
+        self.complete_with_user(assertion, ctx)
+            .await
+            .map(|(_, session)| session)
+    }
+
+    /// `complete`, also naming the user the session belongs to.
+    pub async fn complete_with_user(
+        &self,
+        assertion: VerifiedAssertion,
+        ctx: &RequestContext,
+    ) -> Result<(UserId, IssuedSession), LoginFailure> {
         let (user, provider) = self.resolve(assertion).await?;
-        self.issue(user, &provider, ctx).await
+        let session = self.issue(user, &provider, ctx).await?;
+        Ok((user, session))
     }
 
     /// The user the assertion belongs to, created or linked as `complete` would, without a

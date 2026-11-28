@@ -1,0 +1,209 @@
+//! P9 server wiring (plan Task 54; design §8.23.8): the `[rag]` section that bounds PDF text
+//! extraction, checked offline by `check-config` and logged at startup.
+
+use serial_test::serial;
+
+use super::config::check_config;
+use super::p6_wiring::{ADMIN_EMAIL, MASTER, http, with_master_key};
+use super::{Fixture, STARTUP, set};
+
+fn rag_config(fx: &Fixture, key: &str, value: toml::Value) -> String {
+    let mut config = fx.config();
+    set(&mut config, key, value);
+    toml::to_string(&config).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn rag_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
+    let fx = Fixture::new("server_p9_rag_check");
+    let cases: [(&str, toml::Value); 9] = [
+        ("rag.pdf_buffer_limit", 1024.into()),
+        ("rag.pdf_buffer_limit", (1_i64 << 40).into()),
+        ("rag.pdf_max_concurrent", 0.into()),
+        ("rag.pdf_max_concurrent", 1000.into()),
+        ("rag.pdf_max_concurrent_per_org", 0.into()),
+        ("rag.pdf_max_concurrent_per_org", 3.into()),
+        ("rag.pdf_worker_memory_mib", 1.into()),
+        ("rag.pdf_worker_cpu_seconds", 0.into()),
+        (
+            "rag.pdf_worker_path",
+            "/nonexistent/litellm-pdf-worker".into(),
+        ),
+    ];
+    for (n, (key, value)) in cases.into_iter().enumerate() {
+        let (code, stderr) = check_config(
+            &format!("server_p9_rag_range_{n}"),
+            &rag_config(&fx, key, value),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+        assert!(!stderr.contains("nonexistent"), "{key}: {stderr}");
+    }
+    let (code, stderr) = check_config(
+        "server_p9_rag_unknown",
+        &rag_config(&fx, "rag.pdf_workers", 2.into()),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("pdf_workers"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn rag_defaults_and_boundary_values_are_accepted() {
+    let fx = Fixture::new("server_p9_rag_ok");
+    let mut config = fx.config();
+    set(&mut config, "rag.pdf_buffer_limit", (1_i64 << 20).into());
+    set(&mut config, "rag.pdf_max_concurrent", 64.into());
+    set(&mut config, "rag.pdf_max_concurrent_per_org", 64.into());
+    set(&mut config, "rag.pdf_worker_memory_mib", 64.into());
+    set(&mut config, "rag.pdf_worker_cpu_seconds", 600.into());
+    let (code, stderr) = check_config("server_p9_rag_edges", &toml::to_string(&config).unwrap());
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr) = check_config(
+        "server_p9_rag_defaults",
+        &toml::to_string(&fx.config()).unwrap(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn startup_logs_the_effective_pdf_extraction_settings() {
+    let fx = Fixture::new("server_p9_rag_log");
+    let worker = litellm_test_suite::workspace_root().join("Cargo.toml");
+    let mut config = fx.config();
+    set(&mut config, "rag.pdf_max_concurrent", 5.into());
+    set(&mut config, "rag.pdf_max_concurrent_per_org", 2.into());
+    set(&mut config, "rag.pdf_buffer_limit", (8_i64 << 20).into());
+    set(
+        &mut config,
+        "rag.pdf_worker_path",
+        worker.to_str().unwrap().into(),
+    );
+    let server = fx.spawn("server_p9_rag_log", &config, &[]);
+    let line = server
+        .wait_for_log(
+            |line| line["message"] == "pdf_extraction_configured",
+            STARTUP,
+        )
+        .await
+        .unwrap();
+    let fields = &line["fields"];
+    assert_eq!(fields["pdf_isolation"], "worker_process", "{line}");
+    assert_eq!(fields["pdf_max_concurrent"], 5, "{line}");
+    assert_eq!(fields["pdf_max_concurrent_per_org"], 2, "{line}");
+    assert_eq!(fields["pdf_buffer_limit_bytes"], 8 << 20, "{line}");
+
+    let defaults = fx.spawn("server_p9_rag_log_defaults", &fx.config(), &[]);
+    let line = defaults
+        .wait_for_log(
+            |line| line["message"] == "pdf_extraction_configured",
+            STARTUP,
+        )
+        .await
+        .unwrap();
+    let fields = &line["fields"];
+    assert_eq!(fields["pdf_isolation"], "in_process", "{line}");
+    assert_eq!(fields["pdf_max_concurrent"], 2, "{line}");
+    assert_eq!(fields["pdf_max_concurrent_per_org"], 1, "{line}");
+    assert_eq!(fields["pdf_buffer_limit_bytes"], 64 << 20, "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn prompts_keys_outside_their_range_or_unknown_exit_2_with_the_key_path_only() {
+    let fx = Fixture::new("server_p9_prompts_check");
+    let cases: [(&str, toml::Value); 4] = [
+        ("prompts.max_instructions", 999.into()),
+        ("prompts.max_instructions", 10_000_001.into()),
+        ("prompts.max_output_bytes", 1023.into()),
+        (
+            "prompts.max_output_bytes",
+            (16_i64 * 1024 * 1024 + 1).into(),
+        ),
+    ];
+    for (n, (key, value)) in cases.into_iter().enumerate() {
+        let (code, stderr) = check_config(
+            &format!("server_p9_prompts_range_{n}"),
+            &rag_config(&fx, key, value),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+    }
+    let (code, stderr) = check_config(
+        "server_p9_prompts_unknown",
+        &rag_config(&fx, "prompts.max_depth", 2.into()),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("max_depth"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn prompts_boundary_values_are_accepted() {
+    let fx = Fixture::new("server_p9_prompts_ok");
+    let mut config = fx.config();
+    set(&mut config, "prompts.max_instructions", 1_000.into());
+    set(&mut config, "prompts.max_output_bytes", 1024.into());
+    let (code, stderr) = check_config("server_p9_prompts_low", &toml::to_string(&config).unwrap());
+    assert_eq!(code, Some(0), "{stderr}");
+    set(&mut config, "prompts.max_instructions", 10_000_000.into());
+    set(
+        &mut config,
+        "prompts.max_output_bytes",
+        (16_i64 * 1024 * 1024).into(),
+    );
+    let (code, stderr) = check_config("server_p9_prompts_high", &toml::to_string(&config).unwrap());
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn p9_admin_routes_answer_the_platform_admin_and_refuse_everyone_else() {
+    let fx = Fixture::new("server_p9_admin_routes");
+    let server = fx.spawn("server_p9_admin_routes", &with_master_key(&fx), &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    let bearer = format!("Bearer {MASTER}");
+    let auth = [("Authorization", bearer.as_str())];
+    let json_auth = [
+        ("Authorization", bearer.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let (status, body) = http(
+        &server,
+        "POST",
+        "/admin/v1/bootstrap",
+        &json_auth,
+        &serde_json::json!({"email": ADMIN_EMAIL, "password": "initial-admin-password"})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+
+    let paths = [
+        "/admin/v1/search-tools",
+        "/admin/v1/search-tools/providers",
+        "/admin/v1/prompts",
+        "/admin/v1/sandbox-profiles",
+        "/admin/v1/policies",
+    ];
+    for path in paths {
+        let (status, body) = http(&server, "GET", path, &auth, "").await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(listed["items"], serde_json::json!([]), "{path}: {body}");
+    }
+
+    let wrong = [(
+        "Authorization",
+        "Bearer p6-wiring-not-the-master-key-000000",
+    )];
+    for path in paths {
+        let (status, body) = http(&server, "GET", path, &[], "").await;
+        assert_eq!(status, 401, "{path}: {body}");
+        let (status, body) = http(&server, "GET", path, &wrong, "").await;
+        assert_eq!(status, 401, "{path}: {body}");
+    }
+    assert!(!server.output_text().contains(MASTER));
+}

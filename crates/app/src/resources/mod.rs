@@ -45,6 +45,9 @@ pub struct ResourcesConfig {
     pub reconcile_interval: Duration,
     /// How long a resource may stay `creating` before the compensation takes it over.
     pub creating_timeout: Duration,
+    /// How long a `deleting` resource of a kind with no deleter on this instance waits before it
+    /// is orphaned with an alert.
+    pub no_deleter_timeout: Duration,
     /// Resources one compensation step reads.
     pub batch: u32,
 }
@@ -55,6 +58,7 @@ impl Default for ResourcesConfig {
             cache_ttl: Duration::from_secs(30),
             reconcile_interval: Duration::from_secs(300),
             creating_timeout: Duration::from_secs(3600),
+            no_deleter_timeout: Duration::from_secs(3600),
             batch: 100,
         }
     }
@@ -289,6 +293,11 @@ pub(crate) fn store_error(error: ResourceStoreError) -> AppError {
 pub(crate) fn seal_error(error: SealError) -> AppError {
     tracing::error!(event = "resource_seal_failed", %error);
     AppError::Internal("a resource reference could not be sealed")
+}
+
+/// The data the kept lines of a batch input file are sealed to: the file alone.
+pub(crate) fn batch_input_aad(id: &ManagedId) -> Vec<u8> {
+    format!("{id}:batch-input").into_bytes()
 }
 
 /// The data a provider id is sealed to: the resource and the deployment it lives on.

@@ -17,8 +17,8 @@ use litellm_domain::cost::free_quota::FreeQuotaClaim;
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{
-    ApiKeyId, DeploymentId, EndUserId, EventId, InstanceId, MembershipId, OperationId, OrgId,
-    ProjectId, RequestId, ResponseId, TagId, TeamId, UserId,
+    ApiKeyId, DeploymentId, EndUserId, EventId, InstanceId, McpServerId, MembershipId, OperationId,
+    OrgId, ProjectId, RequestId, ResponseId, TagId, TeamId, UserId,
 };
 use litellm_domain::limits::account::AccountKey;
 use litellm_domain::limits::{Budget, LimitScope};
@@ -29,7 +29,7 @@ use litellm_domain::responses::Viewer;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{ErrorClass, Timeline, TraceRef};
 
-use crate::async_jobs::{NewAsyncJob, NewDerivedResource};
+use crate::async_jobs::{NewAsyncJob, NewDerivedResource, StreamedRun};
 use crate::jobs::{JobError, LeaderLease};
 use crate::responses::{ConversationRecord, NewResponseRow, ResponseRecord, SealedBytes};
 
@@ -88,6 +88,9 @@ pub struct OperationSpec {
     pub provider: Option<String>,
     /// The model a wildcard deployment captured for the call, kept for recovery and price backfill.
     pub captured_model: Option<String>,
+    /// The MCP server a tool call runs on: a budget on `(mcp_server, id)` counts the operations that
+    /// carry it, next to the ones on that resource itself.
+    pub server: Option<McpServerId>,
     pub contract: SettlementContract,
     pub charge: ChargePolicy,
     pub bound: UpperBound,
@@ -214,6 +217,14 @@ pub enum SettleEffect {
         job: ManagedId,
         poll_generation: u64,
         cause: Suspension,
+    },
+    /// Records the run a streamed call ended as a `finished` job row, with its managed resource,
+    /// in the settlement transaction of `op`. It writes nothing when the operation is missing or
+    /// cancelled, or already has a job row, so a repeated settlement writes one row. The row is
+    /// never due for a poll.
+    RecordStreamedRun {
+        op: OperationId,
+        run: Box<StreamedRun>,
     },
     /// Releases the tokens `op` reserved against the queued-token quotas. Idempotent: an operation
     /// without a reservation, or one already released, changes nothing.
@@ -398,7 +409,7 @@ pub struct BacklogSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventMeta {
     pub mock: bool,
-    pub controls_used: Vec<String>,
+    pub controls_used: Vec<serde_json::Value>,
     pub credential_source: Option<String>,
     pub routing_decision: Option<serde_json::Value>,
     /// The request's W3C trace context and the instants of the attempt: carried by the event
@@ -410,6 +421,9 @@ pub struct EventMeta {
     /// The sealed body of the event, written in the settlement transaction and referenced by
     /// the event's outbox row.
     pub payload: Option<crate::event_payloads::SealedPayload>,
+    /// The agents the call is attributed to (design §8.23.7); `None` for a call that is not an
+    /// agent call.
+    pub agent: Option<litellm_domain::usage::event::AgentAttribution>,
 }
 
 /// One operation's settlement event with the metered usage and its priced cost.
@@ -607,6 +621,34 @@ pub trait BillingRepo: Send + Sync {
         poll_generation: u64,
         cause: Suspension,
     ) -> impl Future<Output = Result<(), BillingError>> + Send;
+
+    /// One transaction: the dispatched operation `op`, whose streamed call ended at a stop for
+    /// input, becomes `async_pending` and the run is inserted as a job in `awaiting_input`, due
+    /// at `abandon_at`, with the operation's bound as its `stop_bound` and `observed_usage` in
+    /// its metadata. Fenced by the dispatch lease; a repeat for an operation that already
+    /// handed off returns the existing job.
+    fn accept_stopped_run(
+        &self,
+        op: OperationId,
+        run: StreamedRun,
+        abandon_at: jiff::Timestamp,
+        observed_usage: Option<serde_json::Value>,
+        lease: Lease,
+    ) -> impl Future<Output = Result<ManagedId, BillingError>> + Send;
+
+    /// One transaction: the job that waits in `awaiting_input` goes on. The `async_pending`
+    /// operation's bound grows by `phase` (`Rebound`, checked against the budget accounts that
+    /// hold it, so an account that cannot hold the increase changes nothing), and the job returns
+    /// to `running` with `poll_generation + 1`, due in `first_poll_in` and abandoned at
+    /// `deadline_at`. Returns the new poll generation.
+    fn continue_async_job(
+        &self,
+        op: OperationId,
+        job: ManagedId,
+        phase: UpperBound,
+        deadline_at: jiff::Timestamp,
+        first_poll_in: std::time::Duration,
+    ) -> impl Future<Output = Result<u64, AdmitError>> + Send;
 
     /// Cancels reserved operations that were never dispatched and releases their reservations.
     fn abort_before_dispatch(

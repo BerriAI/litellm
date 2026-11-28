@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE skills SET deleted_at = now() WHERE owner_org = $1 AND name = 'bulk-1'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9f7225d75f6f8a02adbd0734060e1e82b4b46e0067c17b7964575421bb626542"
+}

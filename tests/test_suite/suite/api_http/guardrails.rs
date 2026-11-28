@@ -16,12 +16,12 @@ use axum::http::{HeaderMap, Request, StatusCode, header};
 use futures_util::future::BoxFuture;
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::guardrails::{GuardrailsApi, router};
-use litellm_app::auth::{AuthError, Credentials, Principal, RequestContext};
+use litellm_app::auth::{ApiCredentials, AuthError, Credentials, Principal, RequestContext};
 use litellm_app::guardrails::admin::{AdminServices, GuardrailAdmin, GuardrailWriteGate};
 use litellm_app::guardrails::binder::RefusingModels;
 use litellm_app::guardrails::resolver::ManifestDrivers;
 use litellm_app::guardrails::runner::{GuardrailRunner, RequestModels};
-use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::identity::api_auth::{ApiAuthentication, McpAuthenticated};
 use litellm_app::integrations::{Actor, IntegrationSecrets, SecretOpenError};
 use litellm_app::license::GatedObject;
 use litellm_app::{SystemClock, UlidGen};
@@ -82,6 +82,14 @@ impl ApiAuthentication for TokenAuth {
             .and_then(|creds| self.0.get(creds.token().expose()))
             .cloned()
             .ok_or(AuthError::Unauthenticated)
+    }
+
+    async fn authenticate_mcp(
+        &self,
+        _: &ApiCredentials,
+        _: &RequestContext,
+    ) -> Result<McpAuthenticated, AuthError> {
+        Err(AuthError::Unauthenticated)
     }
 }
 

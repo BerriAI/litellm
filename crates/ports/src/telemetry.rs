@@ -143,6 +143,28 @@ pub trait Metrics: Send + Sync {
     fn cache(&self, l: &RequestLabels, hit: bool);
 }
 
+/// The per-instance background loops that report their last success (design §8.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopName {
+    ModelInfoRefresh,
+}
+
+impl LoopName {
+    pub const ALL: [LoopName; 1] = [LoopName::ModelInfoRefresh];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LoopName::ModelInfoRefresh => "model_info_refresh",
+        }
+    }
+}
+
+pub trait LoopMetrics: Send + Sync {
+    fn success(&self, name: LoopName, at: jiff::Timestamp);
+
+    fn failure(&self, name: LoopName);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryOutcome {
     Delivered,

@@ -22,9 +22,9 @@ use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::inference::ocr::MAX_DOCUMENT_BYTES;
 use litellm_app::inference::{
-    CallEndpoint, CallPipeline, ImageEditEndpoint, ImageGenerationEndpoint, ImageVariationEndpoint,
-    Inbound, MediaUploads, ModerationsEndpoint, OcrDocuments, OcrEndpoint, RerankEndpoint,
-    SpeechEndpoint, TranscriptionEndpoint, TranslationEndpoint,
+    CallEndpoint, CallPipeline, FetchScope, ImageEditEndpoint, ImageGenerationEndpoint,
+    ImageVariationEndpoint, Inbound, MediaUploads, ModerationsEndpoint, OcrDocuments, OcrEndpoint,
+    RerankEndpoint, SpeechEndpoint, TranscriptionEndpoint, TranslationEndpoint,
 };
 use litellm_app::uploads::{BodyError, BodyStream};
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -158,7 +158,8 @@ fn ocr_route<A: ApiAuthentication + 'static>() -> MethodRouter<Arc<Http<A>>> {
 }
 
 /// What the edge holds for a request that passed authentication before its body was read.
-struct Admitted {
+pub(crate) struct Admitted {
+    scope: FetchScope,
     creds: Credentials,
     ctx: RequestContext,
     in_flight: InFlightGuard,
@@ -166,7 +167,7 @@ struct Admitted {
     client_gone: DropGuard,
 }
 
-async fn admit<A: ApiAuthentication + 'static>(
+pub(crate) async fn admit<A: ApiAuthentication + 'static>(
     http: &Http<A>,
     parts: &Parts,
     pattern: &str,
@@ -174,13 +175,15 @@ async fn admit<A: ApiAuthentication + 'static>(
     let in_flight = http.edge.drain.enter().ok_or(AppError::ShuttingDown)?;
     let creds = credentials(&parts.headers)?.ok_or(AppError::Auth(AuthError::Unauthenticated))?;
     let ctx = http.context(parts, pattern)?;
-    http.svc
+    let principal = http
+        .svc
         .auth
         .authenticate_inference(Some(&creds), &ctx)
         .await?;
     let cancel = http.edge.shutdown.child_token();
     let client_gone = cancel.clone().drop_guard();
     Ok(Admitted {
+        scope: FetchScope::Org(principal.org),
         creds,
         ctx,
         in_flight,
@@ -190,8 +193,13 @@ async fn admit<A: ApiAuthentication + 'static>(
 }
 
 impl Admitted {
+    /// Whose request this is, for what the gateway fetches for it: always the caller's organization.
+    pub(crate) fn fetch_scope(&self) -> FetchScope {
+        self.scope
+    }
+
     /// The inbound request the pipeline takes, with the guards that outlive it.
-    fn into_inbound(
+    pub(crate) fn into_inbound(
         self,
         entry: &Entry,
         parts: &Parts,
@@ -213,7 +221,7 @@ impl Admitted {
 
 /// Runs the pipeline for `E` on the service's task tracker, apart from the request, and turns
 /// its answer into a response.
-async fn run<E: CallEndpoint, A: ApiAuthentication + 'static>(
+pub(crate) async fn run<E: CallEndpoint, A: ApiAuthentication + 'static>(
     http: &Arc<Http<A>>,
     inbound: Inbound,
     staged: Option<E::Req>,
@@ -351,7 +359,7 @@ async fn ocr<A: ApiAuthentication + 'static>(
         Ok(raw) => raw,
         Err(error) => return fail(&error, PROTOCOL),
     };
-    let resolved = match documents.resolve(&raw).await {
+    let resolved = match documents.resolve(admitted.fetch_scope(), &raw).await {
         Ok(resolved) => resolved,
         Err(error) => return fail(&error, PROTOCOL),
     };

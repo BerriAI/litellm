@@ -682,19 +682,13 @@ fn thread_run_routes<A: ApiAuthentication + 'static>(prefix: &str) -> Router<Arc
             post(on_item::<A, AssistantsRunsService>(
                 outputs,
                 Want::Json,
-                |svc, p, request_id, ids, input| {
+                |svc, p, _, ids, input| {
                     Box::pin(async move {
                         let body: assistants::SubmitToolOutputsRequest =
                             decode_body(&json_input(input)?)?;
                         answer(
-                            &svc.submit_tool_outputs(
-                                &p,
-                                request_id,
-                                first(&ids)?,
-                                second(&ids)?,
-                                body,
-                            )
-                            .await?,
+                            &svc.submit_tool_outputs(&p, first(&ids)?, second(&ids)?, body)
+                                .await?,
                         )
                     })
                 },

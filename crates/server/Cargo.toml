@@ -49,6 +49,7 @@ litellm-infra-guardrails-local.workspace = true
 litellm-infra-guardrails-saas.workspace = true
 litellm-infra-guardrails-cloud.workspace = true
 serde_json.workspace = true
+litellm-infra-prompt-sources.workspace = true
 futures-util.workspace = true
 clap.workspace = true
 humantime.workspace = true

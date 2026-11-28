@@ -65,6 +65,8 @@ pub struct BatchCreate {
     input_file: ProviderResourceRef,
     endpoint: &'static str,
     metadata: Option<Value>,
+    /// The lines the gateway kept for an upstream that takes its requests inline.
+    stored: Option<Vec<u8>>,
 }
 
 /// The provider calls of batch jobs.
@@ -94,6 +96,10 @@ impl BatchesEndpoint {
         self.providers
             .get(&ProviderId(row.provider.clone()))
             .and_then(|ports| ports.families.batches.clone())
+    }
+
+    fn takes_stored_lines(&self, row: &DeploymentRow) -> bool {
+        self.port(row).is_some_and(|port| port.takes_stored_lines())
     }
 
     fn refuse<T>() -> Result<T, UpstreamError> {
@@ -152,7 +158,7 @@ impl JobEndpoint for BatchesEndpoint {
                 output_expires_after: None,
                 extra: Extra::new(),
             };
-            port.submit(Call {
+            let call = Call {
                 request,
                 deployment: &view,
                 credentials: target.credentials,
@@ -163,8 +169,11 @@ impl JobEndpoint for BatchesEndpoint {
                 attempt_index: 0,
                 session_id: None,
                 client_headers: litellm_ports::provider::ClientHeaders::default(),
-            })
-            .await
+            };
+            match &req.stored {
+                Some(lines) => port.submit_stored(call, lines).await,
+                None => port.submit(call).await,
+            }
         })
     }
 
@@ -219,6 +228,7 @@ impl JobEndpoint for BatchesEndpoint {
                     basis: SettlementBasis::ProvenZero,
                     evidence: None,
                     derived,
+                    charge: None,
                 });
             }
             let Some(port) = self.port(target.deployment) else {
@@ -237,6 +247,7 @@ impl JobEndpoint for BatchesEndpoint {
                 basis: SettlementBasis::Authoritative,
                 evidence: None,
                 derived,
+                charge: None,
             })
         })
     }
@@ -392,6 +403,19 @@ impl BatchesService {
             .to_provider(&req.input_file_id)
             .map_err(|_| invalid("no deployment holds the input file for batches"))?
             .clone();
+        let stored = if self.endpoint.takes_stored_lines(&deployment) {
+            if bounds
+                .iter()
+                .any(|bound| bound.model_group != deployment.model_group_id)
+            {
+                return Err(invalid(
+                    "the input file has lines for a model group this deployment does not serve",
+                ));
+            }
+            Some(self.resources.batch_input(&row).await?)
+        } else {
+            None
+        };
         let version = price_version(&snapshot)?;
         let plan = self.plan(&snapshot, principal, &deployment, &bounds, &row, version)?;
         let tokens = plan.input.saturating_add(plan.output);
@@ -411,6 +435,7 @@ impl BatchesService {
             input_file: provider_file,
             endpoint: endpoint.url(),
             metadata: req.metadata,
+            stored,
         };
         let admission = JobAdmission {
             bound: plan.bound,
@@ -431,7 +456,6 @@ impl BatchesService {
             completion_window: Duration::from_secs(24 * 3600),
             metadata,
             effects,
-            part_index: 0,
             child_of: None,
         };
         let job = self

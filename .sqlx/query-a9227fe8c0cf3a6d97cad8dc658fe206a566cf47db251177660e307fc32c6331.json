@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO harness_sessions (id, org_id, team_id, owner_principal, harness, profile_id, status, expires_at)\n                 VALUES ($1, $2, $3, 'principal', 'codex', $4, 'running', now() + interval '1 hour')\n                 ON CONFLICT (id) DO UPDATE SET status = $5",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a9227fe8c0cf3a6d97cad8dc658fe206a566cf47db251177660e307fc32c6331"
+}

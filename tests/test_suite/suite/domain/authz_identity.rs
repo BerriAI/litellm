@@ -3,9 +3,12 @@ use std::collections::BTreeSet;
 use litellm_domain::authz::{
     Action, AdminResource, AuthMethod, Caller, Decision, DenyReason, KeyScope, OwnerReach,
     ProviderScope, Role, RoleGrant, RoleScope, Subject, Target, authorize, authorize_merge,
-    owner_reach,
+    gateway_token_key_scopes, owner_reach,
 };
-use litellm_domain::ids::{ApiKeyId, IdentityProviderId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::ids::{
+    ApiKeyId, IdentityProviderId, OAuthGrantId, OrgId, ProjectId, TeamId, UserId,
+};
+use litellm_domain::oauth::scope::OAuthScope;
 use ulid::Ulid;
 
 use AdminResource as R;
@@ -980,4 +983,379 @@ fn external_caller_needs_admin_scope_for_admin_actions() {
         authorize(&claimer, &Action::ClaimKey, &any_key),
         Decision::Deny(DenyReason::ClaimNotSelf)
     );
+}
+
+fn allowed_roles(action: Action, at: At, owner_reach: Option<OwnerReach>, owner: u128) -> Vec<Who> {
+    let t = Target {
+        owner_user: Some(user(owner)),
+        owner_reach,
+        ..target(at, false)
+    };
+    EVERYONE
+        .into_iter()
+        .filter(|who| authorize(&as_role(*who), &action, &t) == ALLOW)
+        .collect()
+}
+
+fn roles_at(action: Action, at: At) -> Vec<Who> {
+    allowed_roles(action, at, Some(OwnerReach::OrgOnly), OTHER)
+}
+
+#[test]
+fn mcp_stdio_manage_is_platform_admin_only() {
+    for at in EVERYWHERE {
+        assert_eq!(
+            roles_at(Action::Write(R::McpStdioSpecs), at),
+            vec![Who::PlatformAdmin],
+            "{at:?}"
+        );
+        assert_eq!(
+            roles_at(Action::Read(R::McpStdioSpecs), at),
+            vec![Who::PlatformAdmin, Who::PlatformViewer],
+            "{at:?}"
+        );
+    }
+    for r in [
+        R::McpSettings,
+        R::McpCatalog,
+        R::Tools,
+        R::OauthClients,
+        R::SandboxInstances,
+    ] {
+        for at in EVERYWHERE {
+            assert_eq!(
+                roles_at(Action::Write(r), at),
+                vec![Who::PlatformAdmin],
+                "{r:?} {at:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn openapi_spec_manage_follows_server_ownership() {
+    let w = Action::Write(R::McpOpenapiSpecs);
+    assert_eq!(roles_at(w, At::Platform), vec![Who::PlatformAdmin]);
+    assert_eq!(
+        roles_at(w, At::OwnOrg),
+        vec![Who::PlatformAdmin, Who::OrgAdmin]
+    );
+    assert_eq!(roles_at(w, At::OtherOrg), vec![Who::PlatformAdmin]);
+    for r in [
+        R::McpToolsets,
+        R::McpAccessGroups,
+        R::McpGrants,
+        R::McpPermissions,
+        R::McpToolPrices,
+        R::McpSubmissions,
+    ] {
+        assert_eq!(
+            roles_at(Action::Write(r), At::OwnOrg),
+            vec![Who::PlatformAdmin, Who::OrgAdmin],
+            "{r:?}"
+        );
+        assert_eq!(
+            roles_at(Action::Write(r), At::Platform),
+            vec![Who::PlatformAdmin],
+            "{r:?}"
+        );
+        assert_eq!(
+            roles_at(Action::Write(r), At::OtherOrg),
+            vec![Who::PlatformAdmin],
+            "{r:?}"
+        );
+    }
+}
+
+#[test]
+fn org_admin_cannot_manage_global_server_or_other_org_private_server() {
+    let w = Action::Write(R::McpServers);
+    assert_eq!(roles_at(w, At::Platform), vec![Who::PlatformAdmin]);
+    assert_eq!(roles_at(w, At::OtherOrg), vec![Who::PlatformAdmin]);
+    assert_eq!(
+        roles_at(w, At::OwnOrg),
+        vec![Who::PlatformAdmin, Who::OrgAdmin]
+    );
+}
+
+#[test]
+fn member_may_submit_but_not_review_and_platform_admin_creates_directly() {
+    let own = |a| allowed_roles(a, At::OwnTeam, Some(OwnerReach::OrgOnly), ME);
+    assert_eq!(
+        own(Action::McpSubmit),
+        vec![Who::PlatformAdmin, Who::TeamAdmin, Who::Member]
+    );
+    assert_eq!(
+        allowed_roles(
+            Action::McpSubmit,
+            At::OwnTeam,
+            Some(OwnerReach::OrgOnly),
+            OTHER
+        ),
+        vec![Who::PlatformAdmin, Who::TeamAdmin],
+        "a member only submits on their own behalf"
+    );
+    assert_eq!(
+        allowed_roles(
+            Action::McpSubmit,
+            At::OtherOrg,
+            Some(OwnerReach::OrgOnly),
+            ME
+        ),
+        vec![Who::PlatformAdmin]
+    );
+    assert_eq!(
+        roles_at(Action::Write(R::McpServers), At::Platform),
+        vec![Who::PlatformAdmin]
+    );
+    for who in [Who::Member, Who::TeamAdmin] {
+        assert_eq!(
+            authorize(
+                &as_role(who),
+                &Action::McpReviewSubmission,
+                &target(At::OwnTeam, false)
+            ),
+            NOT_PERMITTED
+        );
+    }
+}
+
+#[test]
+fn submission_review_follows_global_vs_org_ownership() {
+    let a = Action::McpReviewSubmission;
+    assert_eq!(roles_at(a, At::Platform), vec![Who::PlatformAdmin]);
+    assert_eq!(
+        roles_at(a, At::OwnOrg),
+        vec![Who::PlatformAdmin, Who::OrgAdmin]
+    );
+    assert_eq!(roles_at(a, At::OtherOrg), vec![Who::PlatformAdmin]);
+}
+
+#[test]
+fn make_public_only_for_global_servers() {
+    let make = Action::McpMakePublic;
+    assert_eq!(roles_at(make, At::Platform), vec![Who::PlatformAdmin]);
+    for at in [At::OwnOrg, At::OwnTeam, At::OtherOrg] {
+        assert_eq!(roles_at(make, at), Vec::<Who>::new(), "{at:?}");
+    }
+    let pin = Action::McpPin;
+    assert_eq!(roles_at(pin, At::Platform), vec![Who::PlatformAdmin]);
+    assert_eq!(
+        roles_at(pin, At::OwnOrg),
+        vec![Who::PlatformAdmin, Who::OrgAdmin]
+    );
+    assert_eq!(roles_at(pin, At::OtherOrg), vec![Who::PlatformAdmin]);
+}
+
+#[test]
+fn session_terminate_org_admin_is_confined_to_own_org() {
+    let term = Action::McpTerminateSession;
+    let with = |reach| allowed_roles(term, At::OwnOrg, reach, OTHER);
+    assert_eq!(
+        with(Some(OwnerReach::OrgOnly)),
+        vec![Who::PlatformAdmin, Who::OrgAdmin]
+    );
+    for reach in [
+        Some(OwnerReach::AlsoOtherOrgs),
+        Some(OwnerReach::NotInOrg),
+        Some(OwnerReach::Platform),
+        None,
+    ] {
+        assert_eq!(with(reach), vec![Who::PlatformAdmin], "{reach:?}");
+    }
+    assert_eq!(roles_at(term, At::OtherOrg), vec![Who::PlatformAdmin]);
+
+    let view = Action::Read(R::McpSessions);
+    let seen = |reach| allowed_roles(view, At::OwnOrg, reach, OTHER);
+    assert_eq!(
+        seen(Some(OwnerReach::AlsoOtherOrgs)),
+        vec![Who::PlatformAdmin, Who::PlatformViewer, Who::OrgAdmin]
+    );
+    assert_eq!(
+        seen(Some(OwnerReach::NotInOrg)),
+        vec![Who::PlatformAdmin, Who::PlatformViewer]
+    );
+    assert_eq!(seen(None), vec![Who::PlatformAdmin, Who::PlatformViewer]);
+}
+
+#[test]
+fn user_credential_revoke_any_confined_to_own_org_users_and_servers() {
+    let revoke = Action::McpRevokeUserCredential;
+    let with = |at, reach| allowed_roles(revoke, at, reach, OTHER);
+    assert_eq!(
+        with(At::OwnOrg, Some(OwnerReach::OrgOnly)),
+        vec![Who::PlatformAdmin, Who::OrgAdmin]
+    );
+    for reach in [
+        Some(OwnerReach::AlsoOtherOrgs),
+        Some(OwnerReach::NotInOrg), Some(OwnerReach::Platform), None] {
+        assert_eq!(
+            with(At::OwnOrg, reach),
+            vec![Who::PlatformAdmin],
+            "{reach:?}"
+        );
+    }
+    assert_eq!(
+        with(At::OtherOrg, Some(OwnerReach::OrgOnly)),
+        vec![Who::PlatformAdmin]
+    );
+    assert_eq!(
+        with(At::Platform, Some(OwnerReach::OrgOnly)),
+        vec![Who::PlatformAdmin]
+    );
+    assert_eq!(
+        roles_at(Action::Write(R::McpUserCredentials), At::OwnOrg),
+        vec![Who::PlatformAdmin],
+        "other users' credentials are only ever revoked, never written, by an org admin"
+    );
+    assert_eq!(
+        roles_at(Action::Read(R::McpUserCredentials), At::OwnOrg),
+        vec![Who::PlatformAdmin, Who::OrgAdmin]
+    );
+    assert_eq!(
+        roles_at(Action::Read(R::OauthClients), At::OwnOrg),
+        vec![Who::PlatformAdmin]
+    );
+}
+
+#[test]
+fn every_authenticated_user_manages_their_own_mcp_credentials() {
+    let a = Action::ManageOwnMcpCredential;
+    let mine = Target {
+        owner_user: Some(user(ME)),
+        ..Target::default()
+    };
+    let theirs = Target {
+        owner_user: Some(user(OTHER)),
+        ..Target::default()
+    };
+    assert_eq!(authorize(&session(vec![]), &a, &mine), ALLOW);
+    assert_eq!(authorize(&session(vec![]), &a, &theirs), NOT_PERMITTED);
+    assert_eq!(
+        authorize(&session(vec![grant_of(Who::PlatformAdmin)]), &a, &theirs),
+        ALLOW,
+        "a platform admin passes the role rule"
+    );
+    let key = |scopes: &[KeyScope]| api_key(scopes, Some(user(ME)), vec![]);
+    assert_eq!(authorize(&key(&[KeyScope::AdminWrite]), &a, &mine), ALLOW);
+    assert_eq!(
+        authorize(&key(&[KeyScope::AdminWrite]), &a, &theirs),
+        NOT_PERMITTED
+    );
+    for scope in [KeyScope::Mcp, KeyScope::Inference] {
+        assert_eq!(
+            authorize(&key(&[scope]), &a, &mine),
+            missing(KeyScope::AdminWrite),
+            "{scope:?}"
+        );
+    }
+    let master = Subject {
+        caller: Caller::MasterKey,
+        grants: vec![],
+    };
+    assert_eq!(authorize(&master, &a, &mine), NOT_PERMITTED);
+}
+
+fn gateway_token(scopes: &BTreeSet<OAuthScope>) -> Subject {
+    Subject {
+        caller: Caller::External {
+            user: Some(user(ME)),
+            method: AuthMethod::GatewayOAuth {
+                grant: OAuthGrantId::new(u(77)),
+            },
+            scopes: gateway_token_key_scopes(scopes),
+        },
+        grants: vec![],
+    }
+}
+
+#[test]
+fn oauth_gateway_token_has_mcp_scope_and_never_inference() {
+    let server = litellm_domain::ids::McpServerId::new(u(5));
+    let mcp_only: BTreeSet<OAuthScope> = [
+        OAuthScope::Mcp,
+        OAuthScope::LitellmMcp,
+        OAuthScope::McpByok(server),
+        OAuthScope::UpstreamIncremental(server, "files".to_owned()),
+    ]
+    .into();
+    assert_eq!(
+        gateway_token_key_scopes(&mcp_only),
+        BTreeSet::from([KeyScope::Mcp])
+    );
+    let token = gateway_token(&mcp_only);
+    assert_eq!(authorize(&token, &Action::Mcp, &Target::default()), ALLOW);
+    assert_eq!(
+        authorize(&token, &Action::Inference, &Target::default()),
+        missing(KeyScope::Inference)
+    );
+    assert_eq!(
+        authorize(&token, &Action::Read(R::Users), &Target::default()),
+        missing(KeyScope::AdminRead)
+    );
+
+    let llm: BTreeSet<OAuthScope> = [OAuthScope::LitellmLlm].into();
+    assert_eq!(
+        gateway_token_key_scopes(&llm),
+        BTreeSet::from([KeyScope::Inference])
+    );
+    assert_eq!(
+        authorize(&gateway_token(&llm), &Action::Mcp, &Target::default()),
+        missing(KeyScope::Mcp)
+    );
+    let admin: BTreeSet<OAuthScope> = [OAuthScope::AdminRead, OAuthScope::AdminWrite].into();
+    assert_eq!(
+        gateway_token_key_scopes(&admin),
+        BTreeSet::from([KeyScope::AdminRead, KeyScope::AdminWrite])
+    );
+    assert!(gateway_token_key_scopes(&BTreeSet::new()).is_empty());
+    let upstream_only: BTreeSet<OAuthScope> =
+        [OAuthScope::UpstreamIncremental(server, "files".to_owned())].into();
+    assert!(gateway_token_key_scopes(&upstream_only).is_empty());
+}
+
+#[test]
+fn gateway_oauth_method_is_exhaustively_handled() {
+    fn label(method: AuthMethod) -> &'static str {
+        match method {
+            AuthMethod::VirtualKey => "virtual_key",
+            AuthMethod::Jwt { .. } => "jwt",
+            AuthMethod::Introspection { .. } => "introspection",
+            AuthMethod::Webhook { .. } => "webhook",
+            AuthMethod::TrustedHeader { .. } => "trusted_header",
+            AuthMethod::GatewayOAuth { .. } => "gateway_oauth",
+            AuthMethod::System => "system",
+        }
+    }
+    let a = AuthMethod::GatewayOAuth {
+        grant: OAuthGrantId::new(u(1)),
+    };
+    let b = AuthMethod::GatewayOAuth {
+        grant: OAuthGrantId::new(u(2)),
+    };
+    assert_eq!(label(a), "gateway_oauth");
+    assert_ne!(a, b);
+    assert_eq!(a, a);
+}
+
+#[test]
+fn mcp_only_gateway_token_cannot_manage_own_credentials() {
+    let server = litellm_domain::ids::McpServerId::new(u(5));
+    let mine = Target {
+        owner_user: Some(user(ME)),
+        ..Target::default()
+    };
+    let a = Action::ManageOwnMcpCredential;
+    let mcp_only: BTreeSet<OAuthScope> = [
+        OAuthScope::Mcp,
+        OAuthScope::LitellmMcp,
+        OAuthScope::McpByok(server),
+    ]
+    .into();
+    assert_eq!(
+        authorize(&gateway_token(&mcp_only), &a, &mine),
+        missing(KeyScope::AdminWrite)
+    );
+    let admin: BTreeSet<OAuthScope> = [OAuthScope::AdminWrite].into();
+    assert_eq!(authorize(&gateway_token(&admin), &a, &mine), ALLOW);
 }

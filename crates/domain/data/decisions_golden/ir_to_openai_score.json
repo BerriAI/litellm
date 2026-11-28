@@ -1,0 +1,22 @@
+// ref: litellm/llms/openai/decisions/transformation.py:145-154 (_openai_question score, default instructions)
+{
+  "from": "systemone",
+  "input": {
+    "state": "ticket",
+    "questions": {
+      "quality": {"type": "score", "criteria": ["poor", "fair"]}
+    }
+  },
+  "expected": {
+    "model": "gpt-x",
+    "input": "ticket",
+    "questions": [
+      {
+        "type": "score",
+        "name": "quality",
+        "instructions": "Which level best fits the input?",
+        "levels": [{"label": "poor"}, {"label": "fair"}]
+      }
+    ]
+  }
+}

@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use litellm_domain::controls::rules::Capability;
 use litellm_domain::cost::bound::UpperBound;
-use litellm_domain::ids::ModelGroupId;
+use litellm_domain::ids::{ModelGroupId, OperationId};
 use litellm_domain::managed::ManagedId;
 use litellm_ports::async_jobs::NewAsyncJob;
 use litellm_ports::billing::{BillingRepo, OperationKey, SettleItem, SettleOutcome, Settled};
@@ -29,8 +29,10 @@ use tokio_util::task::TaskTracker;
 
 use super::InferenceConfig;
 use super::attached::AttachedRuntime;
+use super::prompt::PromptExpander;
 use crate::admission::{
-    AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, NotArmed, SettleError, Ticket,
+    AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, NotArmed, SessionLimits,
+    SettleError, Ticket,
 };
 use crate::auth::Principal;
 use crate::cache::{
@@ -96,6 +98,14 @@ pub trait CallAdmission: Send + Sync {
         plan: CallPlan,
     ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>>;
 
+    fn admit_session<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        session: &'a SessionLimits,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>>;
+
     fn dispatch<'a>(
         &'a self,
         t: &'a mut Ticket,
@@ -124,6 +134,16 @@ pub trait CallAdmission: Send + Sync {
         job: NewAsyncJob,
         actual_tokens: u64,
     ) -> BoxFuture<'a, Result<ManagedId, AdmissionFailure>>;
+
+    fn continue_async_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        op: OperationId,
+        job: &'a ManagedId,
+        phase: UpperBound,
+        deadline_at: jiff::Timestamp,
+        first_poll_in: std::time::Duration,
+    ) -> BoxFuture<'a, Result<u64, AdmissionFailure>>;
 
     fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()>;
 
@@ -188,6 +208,18 @@ where
         Box::pin(AdmissionService::admit(self, p, shape, plan))
     }
 
+    fn admit_session<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        session: &'a SessionLimits,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
+        Box::pin(AdmissionService::admit_session(
+            self, p, shape, plan, session,
+        ))
+    }
+
     fn dispatch<'a>(
         &'a self,
         t: &'a mut Ticket,
@@ -228,6 +260,26 @@ where
             key,
             job,
             actual_tokens,
+        ))
+    }
+
+    fn continue_async_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        op: OperationId,
+        job: &'a ManagedId,
+        phase: UpperBound,
+        deadline_at: jiff::Timestamp,
+        first_poll_in: std::time::Duration,
+    ) -> BoxFuture<'a, Result<u64, AdmissionFailure>> {
+        Box::pin(AdmissionService::continue_async_job(
+            self,
+            p,
+            op,
+            job,
+            phase,
+            deadline_at,
+            first_poll_in,
         ))
     }
 
@@ -320,6 +372,9 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub plugins: Arc<[PluginBinding]>,
     /// The guardrails of each request, appended to `plugins` when the request is frozen (D8).
     pub guardrails: Arc<dyn GuardrailBinder>,
+    /// Expands a request that names a prompt before the body is read as the endpoint's request
+    /// (§8.23.1).
+    pub prompts: Arc<dyn PromptExpander>,
     /// The attached operations of a call (§8.18.8): what step 2 freezes and what runs before the
     /// upstream call.
     pub attached: Arc<dyn AttachedRuntime>,

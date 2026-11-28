@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use litellm_domain::ids::{CredentialId, TeamId};
+use litellm_domain::ids::{CredentialId, OrgId, TeamId};
 use litellm_ports::config::ConfigScope;
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::secrets::{
@@ -26,6 +26,7 @@ use crate::revision::bump;
 /// `next_batch` row kinds.
 const KIND_CREDENTIAL: &str = "credential";
 const KIND_TEAM_DEK: &str = "team_dek";
+const KIND_ORG_DEK: &str = "org_dek";
 
 /// The `kek_state` row, on the admin pool.
 #[derive(Debug, Clone)]
@@ -191,7 +192,8 @@ impl KekStore for PgKekStore {
         // A statement after the lock: it sees every credential write committed before it.
         let remaining = sqlx::query_scalar!(
             "SELECT EXISTS (SELECT 1 FROM credentials WHERE kek_id <> $1) \
-             OR EXISTS (SELECT 1 FROM team_deks WHERE kek_id <> $1) AS \"remaining!\"",
+             OR EXISTS (SELECT 1 FROM team_deks WHERE kek_id <> $1) \
+             OR EXISTS (SELECT 1 FROM org_deks WHERE kek_id <> $1) AS \"remaining!\"",
             state.active.0
         )
         .fetch_one(&mut *tx)
@@ -213,7 +215,7 @@ impl KekStore for PgKekStore {
     }
 }
 
-/// Wrapped data keys of `credentials` and `team_deks`, on the jobs pool.
+/// Wrapped data keys of `credentials`, `team_deks` and `org_deks`, on the jobs pool.
 #[derive(Debug, Clone)]
 pub struct PgWrappedDekRepo {
     pool: PgPool,
@@ -244,11 +246,14 @@ impl WrappedDekRepo for PgWrappedDekRepo {
             "SELECT $3::text AS \"kind!\", id AS \"id!\", kek_id AS \"kek_id!\", \
              wrapped_dek AS \"wrapped_dek!\" FROM credentials WHERE kek_id <> $1 \
              UNION ALL SELECT $4::text, team_id, kek_id, wrapped_dek FROM team_deks \
+             WHERE kek_id <> $1 \
+             UNION ALL SELECT $5::text, org_id, kek_id, wrapped_dek FROM org_deks \
              WHERE kek_id <> $1 ORDER BY 1, 2 LIMIT $2",
             not_kek.0,
             i64::from(limit),
             KIND_CREDENTIAL,
-            KIND_TEAM_DEK
+            KIND_TEAM_DEK,
+            KIND_ORG_DEK
         )
         .fetch_all(&mut *tx)
         .await
@@ -259,6 +264,7 @@ impl WrappedDekRepo for PgWrappedDekRepo {
                 let id = match r.kind.as_str() {
                     KIND_CREDENTIAL => DekRowId::Credential(CredentialId::new(from_uuid(r.id))),
                     KIND_TEAM_DEK => DekRowId::TeamDek(TeamId::new(from_uuid(r.id))),
+                    KIND_ORG_DEK => DekRowId::OrgDek(OrgId::new(from_uuid(r.id))),
                     other => return Err(dek_db(format!("unknown data key row kind `{other}`"))),
                 };
                 Ok(WrappedDekRow {
@@ -306,6 +312,19 @@ impl WrappedDekRepo for PgWrappedDekRepo {
                 .execute(&mut *tx)
                 .await
             }
+            DekRowId::OrgDek(id) => {
+                sqlx::query!(
+                    "UPDATE org_deks SET wrapped_dek = $4, kek_id = $5 \
+                 WHERE org_id = $1 AND kek_id = $2 AND wrapped_dek = $3",
+                    to_uuid(id.ulid()),
+                    row.kek_id.0,
+                    row.wrapped_dek,
+                    new_wrapped,
+                    new_kek.0
+                )
+                .execute(&mut *tx)
+                .await
+            }
         }
         .map_err(dek_db)?
         .rows_affected();
@@ -319,7 +338,8 @@ pub(crate) async fn kek_ids_in_use(
     conn: &mut PgConnection,
 ) -> Result<BTreeSet<KekId>, sqlx::Error> {
     let ids = sqlx::query_scalar!(
-        "SELECT kek_id AS \"kek_id!\" FROM credentials UNION SELECT kek_id FROM team_deks"
+        "SELECT kek_id AS \"kek_id!\" FROM credentials UNION SELECT kek_id FROM team_deks \
+         UNION SELECT kek_id FROM org_deks"
     )
     .fetch_all(conn)
     .await?;

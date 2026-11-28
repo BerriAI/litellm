@@ -94,6 +94,31 @@ pub struct ModelDiscovery<R> {
     pub repo: R,
 }
 
+/// The models `lister` lists for `target` with the deployment's own credential, checked.
+pub(super) async fn list_deployment(
+    credentials: &dyn CredentialResolver,
+    lister: &dyn ModelListingProvider,
+    target: &Target<'_>,
+) -> Result<SanitizedModels, String> {
+    let base = target.base_url().ok_or("the deployment has no URL")?;
+    let row = target.deployment;
+    let resolved = credentials
+        .resolve(row, None)
+        .await
+        .map_err(|error| format!("credentials: {error}"))?;
+    let view = DeploymentView {
+        row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let listed = tokio::time::timeout(LIST_TIMEOUT, lister.list_models(&view, &resolved))
+        .await
+        .map_err(|_| "the upstream did not answer in time".to_owned())?
+        .map_err(|error| format!("{} upstream error", error.class.name()))?;
+    Ok(sanitize_listed(listed))
+}
+
 type Sources<'a> = BTreeMap<Source, (Arc<dyn ModelListingProvider>, Vec<&'a Target<'a>>)>;
 
 impl<R> ModelDiscovery<R> {
@@ -137,24 +162,7 @@ impl<R> ModelDiscovery<R> {
         members: &[&Target<'_>],
     ) -> Result<SanitizedModels, String> {
         let first = members.first().ok_or("a source without a deployment")?;
-        let base = first.base_url().ok_or("the deployment has no URL")?;
-        let row = first.deployment;
-        let credentials = self
-            .credentials
-            .resolve(row, None)
-            .await
-            .map_err(|error| format!("credentials: {error}"))?;
-        let view = DeploymentView {
-            row,
-            captured_model: None,
-            base_url: &base,
-            provider_params: &row.params.provider,
-        };
-        let listed = tokio::time::timeout(LIST_TIMEOUT, lister.list_models(&view, &credentials))
-            .await
-            .map_err(|_| "the upstream did not answer in time".to_owned())?
-            .map_err(|error| format!("{} upstream error", error.class.name()))?;
-        Ok(sanitize_listed(listed))
+        list_deployment(self.credentials.as_ref(), lister, first).await
     }
 }
 

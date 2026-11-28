@@ -1,0 +1,22 @@
+// ref: litellm/llms/base_llm/decisions/transformation.py:108-109,114-121 (BoxQuestion -> DecisionsIRBoxQuestion, images)
+{
+  "input": {
+    "state": "ticket",
+    "images": ["data:image/png;base64,iVBORw0KGgo="],
+    "questions": {
+      "mug": {"type": "box", "instructions": "the coffee mug in `photo`"}
+    }
+  },
+  "expected": {
+    "state": "ticket",
+    "images": ["data:image/png;base64,iVBORw0KGgo="],
+    "questions": [
+      {
+        "kind": "box",
+        "name": "mug",
+        "instructions": "the coffee mug in `photo`",
+        "extra": {}
+      }
+    ]
+  }
+}

@@ -103,3 +103,34 @@ impl<E: Envelope, R: TeamDekRepo> TeamSealer<E, R> {
             .await?)
     }
 }
+
+impl<E: Envelope, R: TeamDekRepo> litellm_ports::blob::ChunkSealer for TeamSealer<E, R> {
+    fn seal<'a>(
+        &'a self,
+        team: TeamId,
+        aad: &'a [u8],
+        plain: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>>
+    {
+        Box::pin(async move {
+            TeamSealer::seal(self, team, aad, plain)
+                .await
+                .map_err(|_| litellm_ports::blob::SealFailure)
+        })
+    }
+
+    fn open<'a>(
+        &'a self,
+        team: TeamId,
+        aad: &'a [u8],
+        sealed: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<u8>, litellm_ports::blob::SealFailure>>
+    {
+        Box::pin(async move {
+            TeamSealer::open(self, team, aad, sealed)
+                .await
+                .map(|plain| plain.to_vec())
+                .map_err(|_| litellm_ports::blob::SealFailure)
+        })
+    }
+}

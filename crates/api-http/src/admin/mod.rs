@@ -9,6 +9,7 @@
 //! are paged by `?cursor=&limit=` (default 50, at most 200). Errors are
 //! `{"error": {"code", "message", "details"}}`.
 
+pub mod agents;
 pub mod bootstrap;
 pub mod diagnostics;
 pub mod error;
@@ -17,6 +18,11 @@ pub mod identity;
 pub mod invitations;
 pub mod license;
 pub mod me;
+pub mod policies;
+pub mod policy_templates;
+pub mod prompts;
+pub mod sandbox;
+pub mod search_tools;
 
 use std::str::FromStr;
 use std::sync::Arc;

@@ -113,6 +113,13 @@ pub enum FlowKind {
     SamlRequest,
     LoginCode,
     OidcDebug,
+    McpUpstreamState,
+    OAuthFlow,
+    OAuthCode,
+    DeviceCode,
+    ByokCode,
+    McpDraft,
+    McpCache,
 }
 
 pub trait FlowStore: Send + Sync {
@@ -128,6 +135,14 @@ pub trait FlowStore: Send + Sync {
     /// Atomically reads and removes the value: of any number of concurrent calls exactly one gets
     /// it.
     fn take(
+        &self,
+        kind: FlowKind,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, SessionStoreError>> + Send;
+
+    /// Reads the value without removing it, for records that several requests read before the
+    /// last one consumes them (connect page, device code polling, metadata and token caches).
+    fn peek(
         &self,
         kind: FlowKind,
         id: &str,

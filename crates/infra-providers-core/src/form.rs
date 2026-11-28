@@ -2,8 +2,11 @@
 //! share. A name, file name or content type from a client never reaches a header unescaped.
 
 use bytes::{BufMut, Bytes, BytesMut};
+use futures_util::StreamExt;
+use futures_util::stream;
 use http::HeaderValue;
 use litellm_domain::router::UpstreamErrorClass;
+use litellm_infra_http::UploadSource;
 use litellm_ports::provider::{UploadPart, UpstreamError};
 use serde::Serialize;
 use serde_json::Value;
@@ -11,6 +14,9 @@ use serde_json::Value;
 use crate::exchange::{refused, sent_failure};
 
 const OCTET_STREAM: &str = "application/octet-stream";
+
+/// The largest multipart request body an adapter assembles (OpenAI's file size limit).
+pub const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 
 /// One file part read whole.
 #[derive(Debug, Clone)]
@@ -46,6 +52,22 @@ fn scalar(value: &Value) -> Option<String> {
     }
 }
 
+fn file_head(
+    boundary: &str,
+    field: &str,
+    filename: Option<&str>,
+    content_type: Option<&str>,
+) -> String {
+    let content_type = content_type
+        .filter(|ct| HeaderValue::from_str(ct).is_ok())
+        .unwrap_or(OCTET_STREAM);
+    format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {content_type}\r\n\r\n",
+        quoted(field),
+        quoted(filename.unwrap_or("file"))
+    )
+}
+
 impl Form {
     /// `boundary` must be unique per request; it is made of the characters of an id.
     pub fn new(boundary: &str) -> Form {
@@ -70,17 +92,13 @@ impl Form {
     }
 
     pub fn file(mut self, part: &FilePart) -> Form {
-        let filename = part.filename.as_deref().unwrap_or("file");
-        let content_type = part
-            .content_type
-            .as_deref()
-            .filter(|ct| HeaderValue::from_str(ct).is_ok())
-            .unwrap_or(OCTET_STREAM);
-        self.part_head(&format!(
-            "name=\"{}\"; filename=\"{}\"\r\nContent-Type: {content_type}\r\n\r\n",
-            quoted(&part.field),
-            quoted(filename)
-        ));
+        let head = file_head(
+            &self.boundary,
+            &part.field,
+            part.filename.as_deref(),
+            part.content_type.as_deref(),
+        );
+        self.body.put_slice(head.as_bytes());
         self.body.put_slice(&part.data);
         self.body.put_slice(b"\r\n");
         self
@@ -112,6 +130,39 @@ impl Form {
         Ok(self)
     }
 
+    /// The `Content-Type` header value and the body as a stream: the text fields, then each file
+    /// part as it arrives. A part whose field is not in `allowed` is refused before anything is sent.
+    pub fn finish_streaming(
+        self,
+        files: Vec<UploadPart>,
+        allowed: &[&str],
+    ) -> Result<(HeaderValue, UploadSource), UpstreamError> {
+        if files
+            .iter()
+            .any(|part| !allowed.contains(&part.field.as_str()))
+        {
+            return Err(refused(UpstreamErrorClass::BadRequest));
+        }
+        let content_type =
+            HeaderValue::from_str(&format!("multipart/form-data; boundary={}", self.boundary))
+                .map_err(|_| refused(UpstreamErrorClass::Server))?;
+        let once = |bytes: Bytes| stream::once(std::future::ready(Ok(bytes))).boxed();
+        let mut parts: Vec<UploadSource> = vec![once(self.body.freeze())];
+        for part in files {
+            let head = file_head(
+                &self.boundary,
+                &part.field,
+                part.filename.as_deref(),
+                part.content_type.as_deref(),
+            );
+            parts.push(once(Bytes::from(head)));
+            parts.push(part.body);
+            parts.push(once(Bytes::from_static(b"\r\n")));
+        }
+        parts.push(once(Bytes::from(format!("--{}--\r\n", self.boundary))));
+        Ok((content_type, stream::iter(parts).flatten().boxed()))
+    }
+
     /// The `Content-Type` header value and the body.
     pub fn finish(mut self) -> Result<(HeaderValue, Bytes), UpstreamError> {
         self.body.put_slice(b"--");
@@ -131,7 +182,6 @@ pub async fn read_parts(
     allowed: &[&str],
     max_total: usize,
 ) -> Result<Vec<FilePart>, UpstreamError> {
-    use futures_util::StreamExt;
     let mut total = 0usize;
     let mut read = Vec::with_capacity(parts.len());
     for part in parts {

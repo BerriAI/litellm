@@ -19,6 +19,7 @@ use litellm_domain::admission::priority::{
 };
 use litellm_domain::admission::scopes::{
     AllowedModels, EntityFacts, PrincipalFacts, ScopeRejection, admission_scopes, allowed_models,
+    principal_scopes,
 };
 use litellm_domain::admission::tags::{
     TagCheck, TagNameError, check_key_tags, check_request_tags, validate_tag_name,
@@ -229,6 +230,50 @@ fn scope_order_covers_every_layer() {
             "tag a",
             "tag c"
         ]
+    );
+}
+
+#[test]
+fn principal_scopes_are_the_model_free_part_of_admission_scopes() {
+    let g = mg(1);
+    let mut p = principal();
+    p.end_user = Some(facts(ScopeKind::EndUser, "e1", Some(rpm_policy(1))));
+    p.tags = vec![facts(ScopeKind::Tag, "a", Some(rpm_policy(1)))];
+    p.team.policy = Some(LimitPolicy {
+        resource_budgets: BTreeMap::from([(
+            ResourceRef::ModelGroup(g),
+            Budget {
+                hard_limit: Some(Money::new(Decimal::new(5, 0))),
+                soft_limit: None,
+                period: BudgetPeriod::Day,
+            },
+        )]),
+        ..rpm_policy(100)
+    });
+    let with_model = admission_scopes(&p, g).unwrap();
+    assert!(with_model.iter().any(|s| s.scope.resource.is_some()));
+    let without_model: Vec<_> = with_model
+        .into_iter()
+        .filter(|s| s.scope.resource.is_none())
+        .collect();
+    assert_eq!(principal_scopes(&p).unwrap(), without_model);
+
+    p.tags[0].blocked = true;
+    assert_eq!(
+        principal_scopes(&p),
+        Err(ScopeRejection::Blocked(LimitScope::owner(
+            ScopeKind::Tag,
+            "a"
+        )))
+    );
+    p.tags[0].blocked = false;
+    p.key.as_mut().unwrap().expired = true;
+    assert_eq!(
+        principal_scopes(&p),
+        Err(ScopeRejection::Expired(LimitScope::owner(
+            ScopeKind::Key,
+            "k1"
+        )))
     );
 }
 

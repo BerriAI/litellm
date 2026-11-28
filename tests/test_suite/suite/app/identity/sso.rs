@@ -5,12 +5,13 @@
 
 use std::sync::Arc;
 
+use futures_util::future::BoxFuture;
 use litellm_app::UlidGen;
 use litellm_app::identity::login::LoginFailure;
 use litellm_app::identity::login::{LoginOrchestrator, NoSsoWebhook};
 use litellm_app::identity::sso::{OidcStarted, Sso, SsoError};
 use litellm_domain::authz::Role;
-use litellm_domain::identity::login::{LoginDenied, VerifiedAssertion};
+use litellm_domain::identity::login::LoginDenied;
 use litellm_domain::identity::provider::{OidcConfig, ProviderKind};
 use litellm_domain::ids::{IdentityProviderId, LicenseId};
 use litellm_domain::license::feature::FeatureId;
@@ -22,10 +23,11 @@ use litellm_infra_identity::{OidcSettings, OpenIdClient};
 use litellm_infra_postgres::identity::PgIdentityRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::logins::PgLoginRepo;
+use litellm_ports::mcp::{LoginCapture, LoginCaptureSink};
 use litellm_infra_redis::{KeySpace, RedisClient, RedisFlowStore, RedisSessionStore};
 use litellm_ports::identity::{
-    IdentityRepo, IdpError, OidcBegin, OidcClient, OidcCredentials, OidcExchange, ProviderRow,
-    SamlCredentials, SamlRejection, SpKeypair, SpKeys,
+    IdentityRepo, IdpError, OidcBegin, OidcClient, OidcCompleted, OidcCredentials, OidcExchange,
+    ProviderRow, SamlCredentials, SamlRejection, SpKeypair, SpKeys,
 };
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
@@ -110,7 +112,7 @@ impl OidcClient for Via {
         cfg: &OidcConfig,
         client_secret: Option<&SecretValue>,
         exchange: OidcExchange<'_>,
-    ) -> Result<VerifiedAssertion, IdpError> {
+    ) -> Result<OidcCompleted, IdpError> {
         let (row, cfg) = self.adapt(p, cfg);
         self.inner
             .complete(&row, &cfg, client_secret, exchange)
@@ -1115,7 +1117,8 @@ async fn entra_group_overage_falls_back_to_graph() {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .assertion;
 
     let expected: usize = vars[ENTRA_MIN_GROUPS].parse().unwrap();
     assert!(
@@ -2075,6 +2078,51 @@ async fn the_default_return_path_is_configurable_and_same_origin_only() {
             .await
             .unwrap();
         assert_eq!(location, "/ui/home");
+    })
+    .await;
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<LoginCapture>>>);
+
+impl LoginCaptureSink for Captured {
+    fn capture<'a>(&'a self, login: LoginCapture) -> BoxFuture<'a, ()> {
+        Box::pin(async move { self.0.lock().unwrap().push(login) })
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn completed_oidc_login_hands_the_idp_tokens_to_the_capture_sink() {
+    bounded(async {
+        let s = SsoRig::new("sso_login_capture").await;
+        let captured = Captured::default();
+        let s = SsoRig {
+            sso: s.sso.with_login_capture(Arc::new(captured.clone())),
+            ..s
+        };
+        let bad = s
+            .minted(Mint::default().claim("aud", json!("someone-else")))
+            .await;
+        assert!(bad.is_err());
+        assert!(
+            captured.0.lock().unwrap().is_empty(),
+            "a refused login captures nothing"
+        );
+
+        s.idp.set_mint(Mint::default());
+        s.login(&alice()).await.unwrap();
+        let seen = captured.0.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].provider, s.provider);
+        let parts = seen[0].tokens.id_token.expose().split('.').count();
+        assert_eq!(parts, 3, "the verified id token itself is kept");
+        assert!(seen[0].tokens.expires_at > jiff::Timestamp::now());
+        let again = s.login(&alice()).await.unwrap();
+        let seen = captured.0.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].user, seen[1].user, "the same account both times");
+        drop(again);
     })
     .await;
 }

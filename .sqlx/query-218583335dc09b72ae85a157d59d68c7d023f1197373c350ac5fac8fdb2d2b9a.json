@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE router_profiles SET deleted_at = now() WHERE name = $1 AND owner_org IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "218583335dc09b72ae85a157d59d68c7d023f1197373c350ac5fac8fdb2d2b9a"
+}

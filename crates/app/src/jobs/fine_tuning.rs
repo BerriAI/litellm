@@ -246,6 +246,7 @@ impl JobEndpoint for FineTuningEndpoint {
                 basis,
                 evidence,
                 derived,
+                charge: None,
             })
         })
     }

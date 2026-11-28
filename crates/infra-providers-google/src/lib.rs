@@ -8,9 +8,18 @@
 
 pub mod embeddings;
 pub mod gemini;
+mod batches;
+mod files;
+mod fine_tuning;
+pub mod gcs;
+mod gemini_batches;
+mod gemini_files;
+mod images;
 mod live;
 mod native;
+pub mod rerank;
 pub mod vertex;
+mod video;
 
 pub use native::{GoogleAdapter, GoogleNativeDeps};
 
@@ -24,8 +33,8 @@ use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Method};
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::{
-    BoundInputs, Unboundable, UpperBound, apply_estimate_margin, output_cap, price_upper_bound,
-    token_bound_usage,
+    BoundInputs, BoundUnit, Unboundable, UpperBound, apply_estimate_margin, image_service_unit,
+    output_cap, price_upper_bound, token_bound_usage, unit_upper_bound,
 };
 use litellm_domain::cost::catalog::Capabilities as CatalogCapabilities;
 use litellm_domain::cost::version::PriceVersion;
@@ -38,9 +47,10 @@ use litellm_infra_providers_core::retry_after::retry_after;
 use litellm_infra_providers_core::stream::{Frame, sse_frames};
 use litellm_infra_providers_core::transport::{PodRoute, Transport};
 use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::media::{MediaBody, bound_inputs};
 use litellm_ports::provider::{
-    Call, DeploymentView, FrozenBody, FrozenRequest, PriceLookup, ProviderId, ResolvedCredentials,
-    StreamItem, UpstreamError, upstream_model_of,
+    Call, DeploymentView, FrozenBody, FrozenRequest, ParamMatrix, PriceLookup, ProviderId,
+    ResolvedCredentials, StreamItem, UpstreamError, upstream_model_of,
 };
 use litellm_protocol::{chat, embeddings as embeddings_protocol, messages};
 use litellm_util::framer::sse::SseEvent;
@@ -173,6 +183,26 @@ impl<'a> Attempt<'a> {
             route: PodRoute::of(call),
         }
     }
+
+    /// A call that is not an attempt of a request: default limits and no session.
+    pub(crate) fn bare(
+        deployment: &'a DeploymentView<'a>,
+        credentials: &'a ResolvedCredentials,
+    ) -> Attempt<'a> {
+        let timeouts = Timeouts::default();
+        Attempt {
+            deployment,
+            credentials,
+            timeouts,
+            request_budget: Instant::now()
+                .checked_add(timeouts.total_non_stream)
+                .unwrap_or_else(Instant::now),
+            route: PodRoute {
+                session: None,
+                attempt_index: 0,
+            },
+        }
+    }
 }
 
 pub(crate) struct Outbound {
@@ -244,12 +274,43 @@ impl Sender {
         body: Bytes,
         accept: &'static str,
     ) -> Result<Outbound, UpstreamError> {
+        self.request(attempt, Method::POST, url, body, Some(JSON), accept)
+    }
+
+    pub(crate) fn request(
+        &self,
+        attempt: &Attempt<'_>,
+        method: Method,
+        url: &Url,
+        body: Bytes,
+        content_type: Option<&'static str>,
+        accept: &'static str,
+    ) -> Result<Outbound, UpstreamError> {
+        self.request_with(attempt, method, url, body, content_type, accept, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request_with(
+        &self,
+        attempt: &Attempt<'_>,
+        method: Method,
+        url: &Url,
+        body: Bytes,
+        content_type: Option<&'static str>,
+        accept: &'static str,
+        extra: &[(&'static str, HeaderValue)],
+    ) -> Result<Outbound, UpstreamError> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(accept));
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
+        if let Some(content_type) = content_type {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        }
+        for (name, value) in extra {
+            headers.insert(http::HeaderName::from_static(name), value.clone());
+        }
         authorize(&mut headers, attempt.credentials)?;
         let mut request = http::Request::builder()
-            .method(Method::POST)
+            .method(method)
             .uri(url.as_str())
             .body(body)
             .map_err(|_| refused(UpstreamErrorClass::Server))?;
@@ -296,6 +357,18 @@ impl Sender {
         attempt: &Attempt<'_>,
         max_bytes: usize,
     ) -> Result<Bytes, UpstreamError> {
+        self.exchange_with_headers(out, attempt, max_bytes)
+            .await
+            .map(|(_, body)| body)
+    }
+
+    /// Like `exchange`, with the response headers.
+    pub(crate) async fn exchange_with_headers(
+        &self,
+        out: Outbound,
+        attempt: &Attempt<'_>,
+        max_bytes: usize,
+    ) -> Result<(HeaderMap, Bytes), UpstreamError> {
         let deadline = attempt_deadline(
             Instant::now(),
             attempt.timeouts.total_non_stream,
@@ -304,13 +377,15 @@ impl Sender {
         let exchange = async {
             let sent = out.transport.send(out.request, &attempt.timeouts).await?;
             let response = self.success(sent.response).await?;
-            response
+            let headers = response.headers.clone();
+            let body = response
                 .bytes_limited(max_bytes)
                 .await
                 .map_err(|err| UpstreamError {
                     sent: true,
                     ..transport_error(&err)
-                })
+                })?;
+            Ok((headers, body))
         };
         complete_by(exchange, deadline).await
     }
@@ -554,6 +629,78 @@ pub(crate) fn bound(
     let adjustments = &entry.lowered.adjustments;
     let usage = token_bound_usage(prices, adjustments, &inputs, &Usage::estimated(), &ctx)?;
     price_upper_bound(prices, adjustments, &usage, &ctx)
+}
+
+/// The bound of a rerank or image generation call: its units priced at the model's rates.
+pub(crate) fn media_bound(
+    deps: &GoogleDeps,
+    provider: &ProviderId,
+    d: &DeploymentView<'_>,
+    body: &MediaBody,
+    price: &PriceVersion,
+) -> Result<UpperBound, Unboundable> {
+    let model = upstream_model_of(d.row, d.captured_model);
+    let entry = deps
+        .prices
+        .model(price, provider, &model)
+        .ok_or(fail("cost", "price_missing"))?;
+    let prices = &entry.lowered.prices;
+    let usage = match body {
+        MediaBody::Rerank(request) if rerank::serves(&model) => {
+            rerank::usage(rerank::billed_queries(request))
+        }
+        MediaBody::ImageGeneration(_) if images::serves(&model) => {
+            let inputs = bound_inputs(body);
+            let unit = image_service_unit(prices, &inputs)?;
+            let mut usage = Usage {
+                requests: 1,
+                ..Usage::estimated()
+            };
+            usage
+                .service
+                .insert(unit, unit_upper_bound(BoundUnit::ImageCount, &inputs)?);
+            usage
+        }
+        _ => return Err(fail("media", "protocol_not_served")),
+    };
+    let ctx = PricingContext {
+        at: deps.clock.now(),
+        explicit_cache: false,
+        price_version: *price,
+    };
+    price_upper_bound(prices, &entry.lowered.adjustments, &usage, &ctx)
+}
+
+/// Refuses an unsupported parameter under the `reject` policy and returns, under `drop`, the
+/// names to leave out.
+pub(crate) fn check_params(
+    supported: &[&str],
+    present: &[String],
+    d: &DeploymentView<'_>,
+) -> Result<Vec<String>, UpstreamError> {
+    let matrix = ParamMatrix {
+        supported: supported.iter().map(|name| (*name).to_owned()).collect(),
+    };
+    let names: Vec<&str> = present.iter().map(String::as_str).collect();
+    matrix
+        .check(&names, d.row.params.unsupported_params)
+        .map_err(|unsupported| {
+            tracing::debug!(param = %unsupported.name, "google_parameter_refused");
+            refused(UpstreamErrorClass::BadRequest)
+        })
+}
+
+/// The names of the fields a request sets, with its unknown ones.
+pub(crate) fn set_names<'a>(
+    fields: &[(&str, bool)],
+    extra: impl Iterator<Item = &'a String>,
+) -> Vec<String> {
+    fields
+        .iter()
+        .filter(|(_, set)| *set)
+        .map(|(name, _)| (*name).to_owned())
+        .chain(extra.cloned())
+        .collect()
 }
 
 /// The names of the parameters a Claude `messages` request sets, for the parameter matrix.

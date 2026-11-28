@@ -1,0 +1,64 @@
+# Azure AI Foundry, OpenAI-shaped chat for the models that take `max_completion_tokens` (design section
+# 7.4.2 E-P5T20-7, user ruling 2026-11-14, UD-38): gpt-5 and later gpt families and the o-series. The
+# rest of the OpenAI-shaped models keep the rename of `azure_ai.toml`. Like that spec, the output cap
+# counts as not enforced (the chat reference page of the matrix was a 404 when read, Z4), so the
+# matrix cell stays Unboundable. The adapter composes the base URL and the `api-version` query.
+schema_version = 1
+id = "azure_ai"
+display_name = "Azure AI Foundry (max_completion_tokens models)"
+family = "compat_config"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://resource-name.services.ai.azure.com/models"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+
+[auth]
+kind = "header"
+header = "api-key"
+format = "{key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[params.chat]
+output_cap = "max_completion_tokens"
+supported = [
+  "max_completion_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "parallel_tool_calls", "response_format", "seed", "user", "presence_penalty", "frequency_penalty",
+  "logprobs", "top_logprobs", "logit_bias", "reasoning_effort",
+]
+renames = { max_tokens = "max_completion_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[[errors.rules]]
+status = 400
+body_contains = "content_filter"
+class = "ContentPolicy"
+
+[settlement]
+proven_zero = [400, 422]
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = false
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+vision = true
+tools = true

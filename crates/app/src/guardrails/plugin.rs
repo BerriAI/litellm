@@ -112,7 +112,10 @@ fn attached_reject(outcome: PluginOutcome) -> Option<AttachedReject> {
             cause: detail.cause,
             retry_after: detail.retry_after,
         }),
-        PluginAction::Reject { detail: None, .. } => Some(AttachedReject::Unavailable {
+        PluginAction::Reject {
+            detail: Some(RejectDetail::PipelineBlocked(_)) | None,
+            ..
+        } => Some(AttachedReject::Unavailable {
             cause: GuardrailUnavailable {
                 cause: DriverFailure::ForcedClosed,
             },

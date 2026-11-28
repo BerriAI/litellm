@@ -17,6 +17,9 @@ use litellm_ports::provider::{
 };
 use litellm_util::secret::SecretValue;
 
+pub mod aliases;
+pub mod attestation;
+
 use crate::error::AppError;
 use crate::inference::CredentialResolver;
 

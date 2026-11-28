@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT scope_kind, resource_kind, reserved FROM budget_accounts\n          WHERE reserved > 0 ORDER BY scope_kind, resource_kind NULLS FIRST",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "scope_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "resource_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "reserved",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "7c137bfd332b5d3a4e66076a3e0d1c883173368d81bdcfce93a20d4912186b20"
+}

@@ -226,6 +226,14 @@ pub use discovery::{
 };
 pub use probe::{ActiveProbe, PROBE_TICK, ProbeServices};
 
+mod model_info_refresh;
+
+pub use model_info_refresh::{MODEL_INFO_PERIOD, ModelInfoCache, ModelInfoRefresh, RefreshReport};
+
+mod oauth_refresh;
+
+pub use oauth_refresh::OauthRefreshJob;
+
 /// One enabled deployment of an available model group of the snapshot, as the jobs that call
 /// upstream see it.
 struct Target<'a> {

@@ -1,6 +1,6 @@
 //! R-9 (ruling E-T9p-1): the HTTP and application layers authenticate only through
 //! `app::identity::api_auth`; the P2 virtual-key `Authenticator` is its internal building block.
-//! Its methods carry unique names (`authenticate_key`, `authenticate_key_admin`), so whole
+//! Its methods carry unique names (`authenticate_key`, `authenticate_key_admin`, `authenticate_key_for`), so whole
 //! identifier matches catch a direct use whatever the receiver, type alias or call syntax, while
 //! other `authenticate` methods (the `ApiAuthentication` trait, sessions) stay free.
 
@@ -11,10 +11,11 @@ use litellm_test_suite::workspace_root;
 const SCANNED: [&str; 2] = ["crates/api-http/src", "crates/app/src"];
 const ALLOWED_FILE: &str = "crates/app/src/identity/api_auth.rs";
 const ALLOWED_DIR: &str = "crates/app/src/auth/";
-const P2_NAMES: [&str; 3] = [
+const P2_NAMES: [&str; 4] = [
     "Authenticator",
     "authenticate_key",
     "authenticate_key_admin",
+    "authenticate_key_for",
 ];
 
 fn rust_files(dir: &Path) -> Vec<PathBuf> {
@@ -93,6 +94,32 @@ fn only_api_auth_calls_the_virtual_key_authenticator() {
 
 fn file(path: &str, text: &str) -> (String, String) {
     (path.to_owned(), text.to_owned())
+}
+
+#[test]
+fn flags_authenticate_key_for_outside_allowed_paths() {
+    let outside = "crates/app/src/mcp/authz.rs";
+    let files = [
+        file(
+            outside,
+            "let p = keys.authenticate_key_for(&creds, ip, KeyScope::Mcp).await?;",
+        ),
+        file(
+            "crates/app/src/mcp/other.rs",
+            "let p = api.authenticate_mcp(&creds, &ctx).await?;",
+        ),
+        file(
+            "crates/app/src/auth/mod.rs",
+            "self.authenticate_key_for(creds, ip, KeyScope::Inference)",
+        ),
+        file(
+            ALLOWED_FILE,
+            "self.keys.authenticate_key_for(creds, ip, required)",
+        ),
+    ];
+    let found = violations(&files);
+    let paths: Vec<&str> = found.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, [outside], "{found:#?}");
 }
 
 #[test]

@@ -17,6 +17,8 @@ use ipnet::IpNet;
 use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry, parse_document};
 use litellm_domain::cost::meter::{InputUnit, Meter, OutputUnit, TokenKind};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::decisions::ir::{IrAnswer, IrRequest};
+use litellm_domain::decisions::systemone;
 use litellm_domain::ids::{CatalogVersionId, DeploymentId, ModelGroupId, OrgId};
 use litellm_domain::money::Quantity;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, UnsupportedPolicy};
@@ -30,6 +32,8 @@ use litellm_infra_providers_native::ollama::{
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::DeploymentRow;
+use litellm_ports::decisions::{DecisionsCall, DecisionsProvider};
+use litellm_ports::media::MediaBody;
 use litellm_ports::provider::{
     Call, ChatProvider, CompletionProvider, CostBoundProvider, DeploymentView, EmbeddingsProvider,
     FrozenBody, FrozenRequest, ModelListingProvider, Outcome, PriceLookup, Protocol, ProviderId,
@@ -39,6 +43,7 @@ use litellm_protocol::{chat, completions, embeddings};
 use litellm_test_suite::fake_ollama::{Behavior, FakeOllama, Step};
 use litellm_test_suite::faults::{Fault, FaultProxy};
 use litellm_test_suite::live;
+use litellm_test_suite::recording_server::{RecordingServer, Reply};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -1383,7 +1388,8 @@ fn capabilities_declare_the_native_protocols_and_an_estimating_tokenizer() {
         [
             Protocol::Chat,
             Protocol::TextCompletion,
-            Protocol::Embeddings
+            Protocol::Embeddings,
+            Protocol::Decisions
         ]
     );
     assert_eq!(caps.tokenizer, Some(TOKENIZER));
@@ -1410,6 +1416,7 @@ fn capabilities_declare_the_native_protocols_and_an_estimating_tokenizer() {
     }
     assert!(ports.chat.is_some() && ports.completions.is_some() && ports.embeddings.is_some());
     assert!(ports.models.is_some());
+    assert!(ports.families.decisions.is_some());
     assert!(ports.messages.is_none() && ports.responses.is_none() && ports.count_tokens.is_none());
     assert_eq!(ports.provider().id(), ProviderId(PROVIDER_ID.to_owned()));
 }
@@ -1768,4 +1775,98 @@ async fn generate_tc_live() {
     .await;
     assert!(all.iter().all(Result::is_ok), "{all:?}");
     assert!(matches!(all.last(), Some(Ok(StreamItem::Usage(u))) if u.output_text > 0));
+}
+
+fn decisions_request() -> IrRequest {
+    systemone::to_ir(
+        &systemone::parse(&json!({
+            "state": "the ticket",
+            "questions": {
+                "urgent": { "type": "noul", "instructions": "Is it urgent?" },
+                "kind": { "type": "choice", "criteria": { "bug": "a defect", "feature": null } },
+            },
+        }))
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn decisions_are_sent_in_the_systemone_wire_without_a_credential() {
+    let server = RecordingServer::start().await.unwrap();
+    server.queue(Reply::json(
+        200,
+        &json!({
+            "model": MODEL,
+            "answers": {
+                "urgent": { "type": "noul", "noul": 0.25 },
+                "kind": { "type": "choice", "choice": "bug", "confidence": 0.9,
+                          "probabilities": { "bug": 0.9, "feature": 0.1 } },
+            },
+            "usage": { "input_tokens": 100, "output_tokens": 40, "cached_tokens": 30 },
+        }),
+    ));
+    let target = Target::new(&server.base_url());
+    let view = target.view();
+    let span = tracing::Span::none();
+    let (response, usage) = target
+        .adapter
+        .decide(call(
+            DecisionsCall {
+                request: decisions_request(),
+            },
+            &view,
+            &ResolvedCredentials::None,
+            timeouts(5_000),
+            &span,
+        ))
+        .await
+        .unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.path.as_str()),
+        ("POST", "/v1/systemone")
+    );
+    assert_eq!(sent.header("authorization"), None);
+    assert_eq!(sent.json()["model"], MODEL);
+    assert_eq!(sent.json()["state"], "the ticket");
+    assert!(matches!(response.answers[0], IrAnswer::Choice { .. }));
+    assert_eq!(
+        (usage.input_uncached, usage.cache_read, usage.output_text),
+        (70, 30, 40)
+    );
+    assert_eq!(usage.usage_source, UsageSource::Upstream);
+}
+
+#[test]
+fn a_decisions_bound_is_the_context_window_in_and_the_option_bound_out() {
+    let target = Target::new("http://127.0.0.1:1");
+    let request = decisions_request();
+    let expected = request.output_token_bound();
+    let frozen = FrozenRequest {
+        body: FrozenBody::Media(MediaBody::Decisions(DecisionsCall { request })),
+        raw: bytes::Bytes::new(),
+        input_tokens: None,
+        n: 1,
+        has_images: false,
+        image_count: 0,
+        tool_schema_bytes: 0,
+        streaming: false,
+    };
+    let bound = target
+        .adapter
+        .bound(&target.view(), &frozen, &price())
+        .unwrap();
+    let (input, output) = units_of(&bound);
+    assert_eq!(input, Some(Quantity::from_u64(8192)));
+    assert_eq!(output, Some(Quantity::from_u64(expected)));
+    let with_images = FrozenRequest {
+        has_images: true,
+        image_count: 1,
+        ..frozen
+    };
+    let refused = target
+        .adapter
+        .bound(&target.view(), &with_images, &price())
+        .unwrap_err();
+    assert_eq!((refused.unit, refused.reason), ("image_in", "unbounded"));
 }

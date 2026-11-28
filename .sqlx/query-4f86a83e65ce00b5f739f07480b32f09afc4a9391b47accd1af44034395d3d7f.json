@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO prompt_versions (id, prompt_id, environment, version_no, template, content_hash, origin)\n         VALUES ($1, $2, $3, $4, '{}'::jsonb, repeat('a', 64), 'api')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4f86a83e65ce00b5f739f07480b32f09afc4a9391b47accd1af44034395d3d7f"
+}

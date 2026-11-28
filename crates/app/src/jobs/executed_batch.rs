@@ -385,6 +385,7 @@ impl JobEndpoint for ExecutedBatchEndpoint {
             basis: SettlementBasis::ProvenZero,
             evidence: Some(json!({ "executor": "gateway" })),
             derived,
+            charge: None,
         })))
     }
 
@@ -825,7 +826,6 @@ impl ExecutedBatchRunner {
             effects: reserve_enqueued(&c.principal.facts, tokens)
                 .into_iter()
                 .collect(),
-            part_index: 0,
             child_of: None,
         };
         self.parts

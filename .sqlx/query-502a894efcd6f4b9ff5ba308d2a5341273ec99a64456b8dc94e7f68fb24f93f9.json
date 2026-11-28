@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO price_override_versions (revision, content)\n             SELECT COALESCE(max(revision), 0) + 1, $1 FROM price_override_versions",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "502a894efcd6f4b9ff5ba308d2a5341273ec99a64456b8dc94e7f68fb24f93f9"
+}

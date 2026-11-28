@@ -1,0 +1,29 @@
+// ref: litellm/llms/base_llm/decisions/transformation.py:89-98 (ChoiceQuestion -> DecisionsIRChoiceQuestion)
+{
+  "input": {
+    "state": "ticket",
+    "questions": {
+      "kind": {
+        "type": "choice",
+        "instructions": "Which?",
+        "criteria": {"bug": "a defect", "feature": null}
+      }
+    }
+  },
+  "expected": {
+    "state": "ticket",
+    "images": [],
+    "questions": [
+      {
+        "kind": "choice",
+        "name": "kind",
+        "instructions": "Which?",
+        "choices": [
+          {"value": "bug", "description": "a defect"},
+          {"value": "feature", "description": null}
+        ],
+        "extra": {}
+      }
+    ]
+  }
+}

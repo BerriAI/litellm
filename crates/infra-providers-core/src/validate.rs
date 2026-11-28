@@ -13,10 +13,12 @@ use url::Url;
 
 use crate::params::ParamShape;
 use crate::quirks::QuirkRegistry;
+use crate::services::ServiceRegistry;
 use crate::spec::{
-    AuthKind, Family, InputSource, KnownIds, MESSAGES_CAP, ParamTable, ProviderSpec, RuleOverlap,
-    SCHEMA_VERSION, SpecError, SpecProtocol, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec,
-    spec_hash,
+    AuthKind, BaseUrlOverride, ExtraKind, Family, InputSource, JobEnd, KnownIds, MESSAGES_CAP,
+    ModelListingKind, ParamTable, ProviderSpec, RuleOverlap, SCHEMA_VERSION, ServiceSpec,
+    ServiceUnits, SpecError, SpecProtocol, SpecService, StreamUsage, Trust, UsageSourceSpec,
+    ValidatedSpec, spec_hash,
 };
 
 /// The built-in local-class specs that may reach a private network (§7.4.2, §8.14).
@@ -68,6 +70,8 @@ pub fn validate(
     let tokenizer = cost_bound(&spec, tokenizers, &mut errors);
     hooks(&spec, quirks, &mut errors);
     let rules = model_rules(&spec, &mut errors);
+    services(&spec, &mut errors);
+    model_listing(&spec, &mut errors);
     let canonical = spec.canonical_toml();
     match (base_url, rules, canonical) {
         (Some(base_url), Some(rules), Ok(canonical)) if errors.is_empty() => Ok(ValidatedSpec {
@@ -85,6 +89,148 @@ pub fn validate(
             Err(errors)
         }
     }
+}
+
+/// `validate` for a spec appended at runtime (§7.4.6): its trust is `unverified` or `attested`
+/// and its family `compat_config`, and it may not take a built-in id or alias (`known` holds
+/// them). An `unverified` spec is returned as `unattested` does, since what it declares about its
+/// output cap is a claim nobody has checked.
+pub fn validate_appended(
+    spec: ProviderSpec,
+    known: &KnownIds,
+    tokenizers: &[&'static str],
+    quirks: &QuirkRegistry,
+) -> Result<ValidatedSpec, Vec<SpecError>> {
+    let mut errors = Vec::new();
+    if spec.trust == Trust::Builtin {
+        errors.push(SpecError::AppendedTrustBuiltin);
+    }
+    if spec.family != Family::CompatConfig {
+        errors.push(SpecError::AppendedHook);
+    }
+    match validate(spec, known, tokenizers, quirks) {
+        Ok(valid) if errors.is_empty() && valid.spec().trust == Trust::Unverified => {
+            Ok(valid.unattested())
+        }
+        Ok(valid) if errors.is_empty() => Ok(valid),
+        Ok(_) => Err(errors),
+        Err(found) => {
+            errors.extend(found);
+            Err(errors)
+        }
+    }
+}
+
+fn model_listing(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
+    let listing = &spec.model_listing;
+    if listing.remote_model_info && listing.kind != ModelListingKind::OpenaiModels {
+        errors.push(SpecError::RemoteModelInfoWithoutListing);
+    }
+}
+
+/// The declared services: each resolves a path or is native, is metered in a unit its service can
+/// report, streams only where the upstream can, and names a native implementation only if built in.
+fn services(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
+    for (&service, declared) in &spec.services {
+        if declared.native.is_none() && service.path(&spec.endpoint.paths).is_none() {
+            errors.push(SpecError::ServiceWithoutPath(service));
+        }
+        if !service.units().contains(&declared.units) {
+            errors.push(SpecError::ServiceUnitsNotMetered {
+                service,
+                units: declared.units,
+            });
+        }
+        match declared.chunk_tokens {
+            Some(_)
+                if service != SpecService::Rerank
+                    || declared.units != ServiceUnits::SearchUnits =>
+            {
+                errors.push(SpecError::ServiceChunkTokensMisplaced(service));
+            }
+            Some(0) => errors.push(SpecError::ServiceChunkTokensZero(service)),
+            _ => {}
+        }
+        service_resource_fields(service, declared, errors);
+        if declared.stream && !service.streamable() {
+            errors.push(SpecError::ServiceNotStreamable(service));
+        }
+        if declared.native.is_some() && spec.trust != Trust::Builtin {
+            errors.push(SpecError::ServiceNativeUntrusted(service));
+        }
+    }
+}
+
+const CONTENT_ID: &str = "{id}";
+
+fn content_path_is_valid(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    segments
+        .iter()
+        .filter(|segment| **segment == CONTENT_ID)
+        .count()
+        == 1
+        && segments.iter().all(|segment| {
+            *segment == CONTENT_ID
+                || (!segment.is_empty()
+                    && !matches!(*segment, "." | "..")
+                    && !segment.contains(['{', '}', '?', '#', '%', '\\']))
+        })
+}
+
+fn service_resource_fields(
+    service: SpecService,
+    declared: &ServiceSpec,
+    errors: &mut Vec<SpecError>,
+) {
+    let completes = declared
+        .status_map
+        .values()
+        .any(|end| *end == JobEnd::Completed);
+    match service {
+        SpecService::VideoCreate | SpecService::Batches if !completes => {
+            errors.push(SpecError::ServiceStatusMapWithoutCompleted);
+        }
+        SpecService::VideoCreate | SpecService::Batches => {}
+        _ if !declared.status_map.is_empty() => {
+            errors.push(SpecError::ServiceStatusMapMisplaced(service));
+        }
+        _ => {}
+    }
+    match &declared.content_path {
+        Some(_) if !matches!(service, SpecService::Files | SpecService::VideoCreate) => {
+            errors.push(SpecError::ServiceContentPathMisplaced(service));
+        }
+        Some(path) if !content_path_is_valid(path) => {
+            errors.push(SpecError::ServiceContentPathInvalid(service));
+        }
+        _ => {}
+    }
+}
+
+/// The native implementations `spec` names against `registry`: each must be registered and serve
+/// the service it is declared for.
+pub fn validate_services(spec: &ProviderSpec, registry: &ServiceRegistry) -> Vec<SpecError> {
+    spec.services
+        .iter()
+        .filter_map(|(&service, declared)| declared.native.as_ref().map(|native| (service, native)))
+        .filter_map(|(service, native)| match registry.get(native.as_str()) {
+            None => Some(SpecError::ServiceNativeUnregistered {
+                service,
+                native: native.clone(),
+            }),
+            Some(implementation) if implementation.service() != service => {
+                Some(SpecError::ServiceNativeMismatch {
+                    service,
+                    native: native.clone(),
+                })
+            }
+            Some(_) => None,
+        })
+        .collect()
 }
 
 fn valid_id(id: &str) -> bool {
@@ -126,35 +272,38 @@ fn has_placeholder(text: &str) -> bool {
 }
 
 /// Rule 2.
-fn url(spec: &ProviderSpec, errors: &mut Vec<SpecError>) -> Option<Url> {
+fn url(spec: &ProviderSpec, errors: &mut Vec<SpecError>) -> Option<Option<Url>> {
     let endpoint = &spec.endpoint;
     let builtin = spec.trust == Trust::Builtin;
     if endpoint.allow_private_network && !(builtin && LOCAL_SPECS.contains(&spec.id.as_str())) {
         errors.push(SpecError::PrivateNetworkNotAllowed);
     }
-    let placeholders =
-        std::iter::once(("endpoint.base_url".to_owned(), endpoint.base_url.as_str()))
-            .chain(
-                endpoint
-                    .paths
-                    .declared()
-                    .map(|(name, path)| (format!("endpoint.paths.{name}"), path)),
-            )
-            .chain(endpoint.query.iter().flat_map(|(k, v)| {
-                [
-                    (format!("endpoint.query.{k}"), k.as_str()),
-                    (format!("endpoint.query.{k}"), v.as_str()),
-                ]
-            }))
-            .chain(
-                spec.auth
-                    .header
-                    .iter()
-                    .map(|h| ("auth.header".to_owned(), h.as_str())),
-            )
-            .filter(|(_, text)| has_placeholder(text))
-            .map(|(field, _)| SpecError::Placeholder(field))
-            .collect::<BTreeSet<_>>();
+    let placeholders = endpoint
+        .base_url
+        .as_deref()
+        .map(|base| ("endpoint.base_url".to_owned(), base))
+        .into_iter()
+        .chain(
+            endpoint
+                .paths
+                .declared()
+                .map(|(name, path)| (format!("endpoint.paths.{name}"), path)),
+        )
+        .chain(endpoint.query.iter().flat_map(|(k, v)| {
+            [
+                (format!("endpoint.query.{k}"), k.as_str()),
+                (format!("endpoint.query.{k}"), v.as_str()),
+            ]
+        }))
+        .chain(
+            spec.auth
+                .header
+                .iter()
+                .map(|h| ("auth.header".to_owned(), h.as_str())),
+        )
+        .filter(|(_, text)| has_placeholder(text))
+        .map(|(field, _)| SpecError::Placeholder(field))
+        .collect::<BTreeSet<_>>();
     errors.extend(placeholders);
     if spec
         .auth
@@ -171,7 +320,20 @@ fn url(spec: &ProviderSpec, errors: &mut Vec<SpecError>) -> Option<Url> {
             .filter(|(_, v)| secret_like(v))
             .map(|(k, _)| SpecError::SecretLikeValue(format!("endpoint.query.{k}"))),
     );
-    let Ok(base_url) = Url::parse(&endpoint.base_url) else {
+    let required = endpoint.base_url_override == BaseUrlOverride::Required;
+    let text = match (endpoint.base_url.as_deref(), required) {
+        (Some(text), false) => text,
+        (None, true) => return Some(None),
+        (None, false) => {
+            errors.push(SpecError::MissingBaseUrl);
+            return None;
+        }
+        (Some(_), true) => {
+            errors.push(SpecError::RequiredBaseUrlPinned);
+            return None;
+        }
+    };
+    let Ok(base_url) = Url::parse(text) else {
         errors.push(SpecError::InvalidUrl("endpoint.base_url".to_owned()));
         return None;
     };
@@ -183,7 +345,7 @@ fn url(spec: &ProviderSpec, errors: &mut Vec<SpecError>) -> Option<Url> {
     if !secure {
         errors.push(SpecError::InsecureBaseUrl);
     }
-    Some(base_url)
+    Some(Some(base_url))
 }
 
 fn secret_like(value: &str) -> bool {
@@ -285,7 +447,7 @@ fn params(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
         }
         if let Some(table) = table {
             param_table(protocol, table, errors);
-            if table.content.is_some() {
+            if table.content.is_some() && protocol != SpecProtocol::Chat {
                 errors.push(SpecError::ContentUnsupported(protocol));
             }
         }
@@ -478,6 +640,101 @@ fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<Spec
                 name: name.clone(),
             }),
     );
+    extra_params(protocol, &shape, table, errors);
+    allowed_values(protocol, &shape, table, errors);
+}
+
+fn allowed_values(
+    protocol: SpecProtocol,
+    shape: &ParamShape,
+    table: &ParamTable,
+    errors: &mut Vec<SpecError>,
+) {
+    for (key, values) in &table.allowed_values {
+        let (name, member) = match key.split_once('.') {
+            Some((name, member)) => (name, Some(member)),
+            None => (key.as_str(), None),
+        };
+        let plain_member = member.is_none_or(|member| {
+            member
+                .strip_prefix(|c: char| c.is_ascii_lowercase())
+                .is_some_and(|rest| {
+                    rest.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                })
+        });
+        if !plain_member {
+            errors.push(SpecError::InvalidAllowedValuesKey {
+                protocol,
+                name: key.clone(),
+            });
+            continue;
+        }
+        if !table.supported.contains(name) && !table.extra.contains_key(name) {
+            errors.push(SpecError::AllowedValuesNotSupported {
+                protocol,
+                name: key.clone(),
+            });
+        }
+        if values.is_empty() {
+            errors.push(SpecError::AllowedValuesEmpty {
+                protocol,
+                name: key.clone(),
+            });
+        }
+        if member.is_none()
+            && shape.settable(name)
+            && values.iter().any(|value| !(shape.accepts)(name, value))
+        {
+            errors.push(SpecError::InvalidAllowedValue {
+                protocol,
+                name: key.clone(),
+            });
+        }
+    }
+}
+
+fn extra_params(
+    protocol: SpecProtocol,
+    shape: &ParamShape,
+    table: &ParamTable,
+    errors: &mut Vec<SpecError>,
+) {
+    for (name, declared) in &table.extra {
+        let plain = name
+            .strip_prefix(|c: char| c.is_ascii_lowercase())
+            .is_some_and(|rest| {
+                rest.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            });
+        if !plain {
+            errors.push(SpecError::InvalidExtraParamName {
+                protocol,
+                name: name.clone(),
+            });
+        }
+        if shape.knows(name) {
+            errors.push(SpecError::ExtraParamShadowsField {
+                protocol,
+                name: name.clone(),
+            });
+        }
+        let bounds = [declared.min, declared.max];
+        let bounds_ok =
+            bounds.into_iter().flatten().all(|b| {
+                b.is_finite() && (declared.kind != ExtraKind::Integer || b.fract() == 0.0)
+            }) && declared
+                .min
+                .zip(declared.max)
+                .is_none_or(|(min, max)| min <= max)
+                && (declared.numeric() || bounds.iter().all(Option::is_none));
+        if !bounds_ok {
+            errors.push(SpecError::InvalidExtraParamRange {
+                protocol,
+                name: name.clone(),
+            });
+        }
+    }
 }
 
 /// The meters of `Usage` a hook may set through `usage_extras`.

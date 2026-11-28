@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH RECURSIVE descendants AS (\n               SELECT id FROM sandbox_profiles\n                WHERE parent_profile_id = $1 AND deleted_at IS NULL\n               UNION\n               SELECT p.id FROM sandbox_profiles p JOIN descendants d ON p.parent_profile_id = d.id\n                WHERE p.deleted_at IS NULL)\n           UPDATE sandbox_profiles SET image = $2, version = version + 1, updated_at = now()\n            WHERE id IN (SELECT id FROM descendants)\n        RETURNING owner_org AS \"owner_org?\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_org?",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "eff13546b74c1baa2a3d33fe4b0fdbb5ebe798eb2a0173094e35d1df617c4469"
+}

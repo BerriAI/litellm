@@ -1,0 +1,709 @@
+//! The upstream credential of an MCP server for a caller (design §8.10.8 step 7, §8.10.9): the
+//! server level secret is opened and bound to the server's owner, then each authentication
+//! variant turns it, the caller's own credentials and the downstream headers into the headers of
+//! the upstream request. An organization's server never borrows a platform credential or the host
+//! identity of the gateway process: without a credential of its own it is unavailable.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use litellm_domain::credential::CredentialPayload;
+use litellm_domain::ids::UserId;
+use litellm_domain::mcp::auth::{ClientAuthMethod, UpstreamAuth};
+use litellm_domain::mcp::server::McpServerDef;
+use litellm_domain::mcp::variable::{Resolved, VarScope, merge};
+use litellm_domain::secret_ref::{SecretField, SecretRef};
+use litellm_ports::config::McpServerRow;
+use litellm_ports::credentials::CredentialRepo;
+use litellm_ports::mcp::{
+    AwsIdentity, AwsKeys, ClientKey, CredentialSource, CredentialUser, CredentialUsers,
+    HeaderBuildFailure, HeaderRequest, InboundHeaders, OAuthClientSecret, ResolvedCredential,
+    UpstreamHeaders, UpstreamSecret, UpstreamTokenError, UpstreamTokens,
+};
+use litellm_ports::secrets::{Envelope, SecretError, SecretResolver};
+use litellm_util::secret::SecretValue;
+
+use super::McpPrincipal;
+use super::catalog::{AccessIssue, CatalogCredentials, CredentialScope, ServerAccess};
+use super::credentials::{
+    CredError, ExchangeSubjects, ServerCredentials, SubjectError, SubjectRequest, TokenOutcome,
+    UserUpstream,
+};
+use crate::integrations::CredentialRows;
+use crate::secrets::CredentialService;
+use litellm_domain::authz::AuthMethod;
+
+/// What a server's own credential holds, by kind.
+#[derive(Debug, Clone)]
+pub enum ServerSecret {
+    None,
+    Value(SecretValue),
+    Aws(AwsIdentity),
+    Client {
+        client_id: String,
+        secret: SecretValue,
+    },
+    Key(ClientKey),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SecretFailure {
+    #[error("the server's credential is not available to it")]
+    NotFound,
+    #[error("the server's credential cannot be opened")]
+    Invalid,
+    #[error("the secret backend is unavailable")]
+    Unavailable,
+}
+
+/// Opens the credential a server references, after binding it to the server's owner.
+pub trait ServerSecrets: Send + Sync {
+    fn open(
+        &self,
+        server: &McpServerRow,
+    ) -> impl Future<Output = Result<ServerSecret, SecretFailure>> + Send;
+
+    /// The value a global variable of a platform server references.
+    fn reference(
+        &self,
+        reference: &SecretRef,
+    ) -> impl Future<Output = Result<SecretValue, SecretFailure>> + Send;
+}
+
+pub struct CredentialServerSecrets<
+    R: CredentialRepo,
+    E: Envelope,
+    S: SecretResolver,
+    C: CredentialRows,
+> {
+    service: Arc<CredentialService<R, E>>,
+    resolver: S,
+    rows: C,
+}
+
+impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows>
+    CredentialServerSecrets<R, E, S, C>
+{
+    pub fn new(service: Arc<CredentialService<R, E>>, resolver: S, rows: C) -> Self {
+        Self {
+            service,
+            resolver,
+            rows,
+        }
+    }
+
+    async fn plain(
+        &self,
+        field: SecretField,
+        platform: bool,
+    ) -> Result<SecretValue, SecretFailure> {
+        match field {
+            SecretField::Inline(value) => Ok(value),
+            SecretField::Reference(_) if !platform => Err(SecretFailure::Invalid),
+            SecretField::Reference(reference) => {
+                self.resolver
+                    .resolve(&reference)
+                    .await
+                    .map_err(|error| match error {
+                        SecretError::Transport(_) => SecretFailure::Unavailable,
+                        _ => SecretFailure::Invalid,
+                    })
+            }
+        }
+    }
+
+    async fn aws(
+        &self,
+        payload: litellm_domain::credential::AwsPayload,
+        platform: bool,
+    ) -> Result<ServerSecret, SecretFailure> {
+        let keys = match (payload.access_key_id, payload.secret_access_key) {
+            (Some(access_key_id), Some(secret)) => Some(AwsKeys {
+                access_key_id,
+                secret_access_key: self.plain(secret, platform).await?,
+                session_token: match payload.session_token {
+                    Some(token) => Some(self.plain(token, platform).await?),
+                    None => None,
+                },
+            }),
+            (None, None) if platform => None,
+            _ => return Err(SecretFailure::Invalid),
+        };
+        Ok(ServerSecret::Aws(AwsIdentity {
+            keys,
+            role_arn: payload.role_arn,
+            external_id: payload.external_id,
+        }))
+    }
+}
+
+impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows> ServerSecrets
+    for CredentialServerSecrets<R, E, S, C>
+{
+    async fn reference(&self, reference: &SecretRef) -> Result<SecretValue, SecretFailure> {
+        self.plain(SecretField::Reference(reference.clone()), true)
+            .await
+    }
+
+    async fn open(&self, server: &McpServerRow) -> Result<ServerSecret, SecretFailure> {
+        let Some(id) = server.credential_id else {
+            return Ok(ServerSecret::None);
+        };
+        let row = self.rows.row(id).ok_or(SecretFailure::NotFound)?;
+        if row.owner_org != server.def.owner_org || row.owner_user_id.is_some() {
+            return Err(SecretFailure::NotFound);
+        }
+        let platform = server.def.owner_org.is_none();
+        let payload = self.service.open(&row).await.map_err(|error| {
+            tracing::error!(credential = %row.id, %error, "mcp_server_credential_unreadable");
+            SecretFailure::Invalid
+        })?;
+        match payload {
+            CredentialPayload::ApiKey(key) => Ok(ServerSecret::Value(
+                self.plain(key.api_key, platform).await?,
+            )),
+            CredentialPayload::Aws(aws) => self.aws(aws, platform).await,
+            CredentialPayload::OauthClientCredentials(client) => Ok(ServerSecret::Client {
+                client_id: client.client_id,
+                secret: self.plain(client.client_secret, platform).await?,
+            }),
+            CredentialPayload::OauthPrivateKey(key) => Ok(ServerSecret::Key(ClientKey {
+                pem: self.plain(key.private_key_pem, platform).await?,
+                kid: key.key_id,
+            })),
+            _ => Err(SecretFailure::Invalid),
+        }
+    }
+}
+
+pub struct ServerCredentialResolver<Sec, Hdr, Tok, Usr, Sub, Dir> {
+    secrets: Sec,
+    headers: Hdr,
+    tokens: Tok,
+    users: Usr,
+    subjects: Sub,
+    directory: Dir,
+}
+
+impl<Sec, Hdr, Tok, Usr, Sub, Dir> std::fmt::Debug
+    for ServerCredentialResolver<Sec, Hdr, Tok, Usr, Sub, Dir>
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ServerCredentialResolver(..)")
+    }
+}
+
+fn internal(server: &McpServerRow, reason: &'static str) -> AccessIssue {
+    tracing::error!(server = %server.id, reason, "mcp_upstream_credential_unavailable");
+    AccessIssue::Internal
+}
+
+fn owner_source(def: &McpServerDef) -> CredentialSource {
+    def.owner_org
+        .map_or(CredentialSource::Platform, CredentialSource::Org)
+}
+
+fn idp_of(method: &AuthMethod) -> Option<litellm_domain::ids::IdentityProviderId> {
+    match method {
+        AuthMethod::Jwt { provider }
+        | AuthMethod::Introspection { provider }
+        | AuthMethod::Webhook { provider }
+        | AuthMethod::TrustedHeader { provider } => Some(*provider),
+        AuthMethod::VirtualKey | AuthMethod::GatewayOAuth { .. } | AuthMethod::System => None,
+    }
+}
+
+fn configured_client_id(
+    row: &McpServerRow,
+    configured: Option<&str>,
+) -> Result<String, AccessIssue> {
+    configured
+        .map(str::to_owned)
+        .ok_or_else(|| internal(row, "the server declares no client_id for its auth method"))
+}
+
+fn token_issue(row: &McpServerRow, error: UpstreamTokenError) -> AccessIssue {
+    match error {
+        UpstreamTokenError::SubjectRejected => AccessIssue::AuthRequired,
+        UpstreamTokenError::Misconfigured => internal(row, "the token configuration was refused"),
+        UpstreamTokenError::Unavailable => internal(row, "the token endpoint is unavailable"),
+    }
+}
+
+fn subject_issue(row: &McpServerRow, error: SubjectError) -> AccessIssue {
+    match error {
+        SubjectError::MissingSubject => AccessIssue::AuthRequired,
+        SubjectError::LicenseRequired => internal(row, "token exchange is not licensed"),
+        SubjectError::Unavailable => internal(row, "the subject token is unavailable"),
+        SubjectError::NotExchange => internal(row, "the server does not exchange tokens"),
+        SubjectError::NoLoginProvider => {
+            tracing::warn!(
+                server = %row.id,
+                reason = "the caller has no login identity provider, as a virtual key has none, so no stored assertion can be used",
+                "mcp_auth_required"
+            );
+            AccessIssue::AuthRequired
+        }
+        SubjectError::SamlLogin => {
+            tracing::warn!(
+                server = %row.id,
+                reason = "the caller logged in through SAML, which issues no refresh token to exchange",
+                "mcp_auth_required"
+            );
+            AccessIssue::AuthRequired
+        }
+    }
+}
+
+fn cred_issue(row: &McpServerRow, error: CredError) -> AccessIssue {
+    tracing::error!(server = %row.id, %error, "mcp_user_credential_failed");
+    AccessIssue::Internal
+}
+
+struct Prepared {
+    secret: UpstreamSecret,
+    source: CredentialSource,
+}
+
+impl<Sec, Hdr, Tok, Usr, Sub, Dir> ServerCredentialResolver<Sec, Hdr, Tok, Usr, Sub, Dir>
+where
+    Sec: ServerSecrets,
+    Hdr: UpstreamHeaders,
+    Tok: UpstreamTokens,
+    Usr: UserUpstream,
+    Sub: ExchangeSubjects,
+    Dir: CredentialUsers,
+{
+    pub fn new(
+        secrets: Sec,
+        headers: Hdr,
+        tokens: Tok,
+        users: Usr,
+        subjects: Sub,
+        directory: Dir,
+    ) -> Self {
+        Self {
+            secrets,
+            headers,
+            tokens,
+            users,
+            subjects,
+            directory,
+        }
+    }
+
+    async fn credential_user(
+        &self,
+        principal: &McpPrincipal,
+        row: &McpServerRow,
+    ) -> Result<CredentialUser, AccessIssue> {
+        let id = principal.principal.user.ok_or(AccessIssue::AuthRequired)?;
+        match self.directory.resolve(id).await {
+            Ok(Some(user)) => Ok(user),
+            Ok(None) => Err(internal(row, "the caller is not a gateway user")),
+            Err(_) => Err(internal(row, "the caller's user record is unavailable")),
+        }
+    }
+
+    async fn server_secret(&self, row: &McpServerRow) -> Result<ServerSecret, AccessIssue> {
+        self.secrets.open(row).await.map_err(|error| {
+            tracing::error!(server = %row.id, %error, "mcp_server_secret_unavailable");
+            AccessIssue::Internal
+        })
+    }
+
+    async fn subject(
+        &self,
+        principal: &McpPrincipal,
+        row: &McpServerRow,
+    ) -> Result<litellm_ports::mcp::SubjectToken, AccessIssue> {
+        let user = principal.principal.user.ok_or(AccessIssue::AuthRequired)?;
+        self.subjects
+            .subject(&SubjectRequest {
+                server_id: row.id,
+                server: &row.def,
+                user,
+                idp: idp_of(&principal.principal.via),
+                downstream: principal.upstream_credential.as_ref(),
+            })
+            .await
+            .map_err(|error| subject_issue(row, error))
+    }
+
+    /// The values of the global variables a platform server declares with a `secret://`
+    /// reference. A variable without a reference stays unset, and so does a server that is not
+    /// the platform's: it cannot name a secret at all.
+    async fn global_values(&self, row: &McpServerRow) -> Result<Resolved, AccessIssue> {
+        let mut values = Resolved::new();
+        for variable in &row.variables {
+            let Some(reference) = variable
+                .reference
+                .as_ref()
+                .filter(|_| variable.scope == VarScope::Global)
+            else {
+                continue;
+            };
+            if row.def.owner_org.is_some() {
+                return Err(internal(
+                    row,
+                    "an organization server cannot reference a secret",
+                ));
+            }
+            let value = self.secrets.reference(reference).await.map_err(|error| {
+                tracing::error!(server = %row.id, variable = %variable.name, %error, "mcp_global_variable_unavailable");
+                AccessIssue::Internal
+            })?;
+            values.insert(variable.name.clone(), value);
+        }
+        Ok(values)
+    }
+
+    async fn client_credentials(
+        &self,
+        row: &McpServerRow,
+        method: ClientAuthMethod,
+        configured_id: Option<&str>,
+    ) -> Result<UpstreamSecret, AccessIssue> {
+        let secret = self.server_secret(row).await?;
+        let client = match (method, secret) {
+            (
+                ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost,
+                ServerSecret::Client { client_id, secret },
+            ) => OAuthClientSecret {
+                client_id,
+                secret: Some(secret),
+                key: None,
+            },
+            (ClientAuthMethod::PrivateKeyJwt, ServerSecret::Key(key)) => OAuthClientSecret {
+                client_id: configured_client_id(row, configured_id)?,
+                secret: None,
+                key: Some(key),
+            },
+            (ClientAuthMethod::None, ServerSecret::None) => OAuthClientSecret {
+                client_id: configured_client_id(row, configured_id)?,
+                secret: None,
+                key: None,
+            },
+            _ => {
+                return Err(internal(
+                    row,
+                    "the client credentials server has no credential of the kind its auth method needs",
+                ));
+            }
+        };
+        let token = self
+            .tokens
+            .client_credentials(&row.def, &client)
+            .await
+            .map_err(|error| token_issue(row, error))?;
+        Ok(UpstreamSecret::Value(token))
+    }
+
+    async fn id_jag(
+        &self,
+        principal: &McpPrincipal,
+        row: &McpServerRow,
+        user: &CredentialUser,
+        resource_client_id: &str,
+    ) -> Result<UpstreamSecret, AccessIssue> {
+        let client = match self.server_secret(row).await? {
+            ServerSecret::Client { client_id, secret } => OAuthClientSecret {
+                client_id,
+                secret: Some(secret),
+                key: None,
+            },
+            ServerSecret::Key(key) => OAuthClientSecret {
+                client_id: resource_client_id.to_owned(),
+                secret: None,
+                key: Some(key),
+            },
+            ServerSecret::None => OAuthClientSecret {
+                client_id: resource_client_id.to_owned(),
+                secret: None,
+                key: None,
+            },
+            ServerSecret::Value(_) | ServerSecret::Aws(_) => {
+                return Err(internal(
+                    row,
+                    "the credential does not fit an id-jag server",
+                ));
+            }
+        };
+        let subject = self.subject(principal, row).await?;
+        let token = self
+            .tokens
+            .id_jag(user.id, row.id, &row.def, &subject, &client)
+            .await
+            .map_err(|error| token_issue(row, error))?;
+        Ok(UpstreamSecret::Value(token))
+    }
+
+    async fn exchange(
+        &self,
+        principal: &McpPrincipal,
+        row: &McpServerRow,
+    ) -> Result<UpstreamSecret, AccessIssue> {
+        let client = match self.server_secret(row).await? {
+            ServerSecret::None => None,
+            ServerSecret::Client { client_id, secret } => Some(OAuthClientSecret {
+                client_id,
+                secret: Some(secret),
+                key: None,
+            }),
+            ServerSecret::Value(_) | ServerSecret::Aws(_) | ServerSecret::Key(_) => {
+                return Err(internal(
+                    row,
+                    "the credential does not fit a token exchange server",
+                ));
+            }
+        };
+        let subject = self.subject(principal, row).await?;
+        let token = self
+            .tokens
+            .exchange(&row.def, &subject, client.as_ref())
+            .await
+            .map_err(|error| token_issue(row, error))?;
+        Ok(UpstreamSecret::Value(token))
+    }
+
+    async fn prepare(
+        &self,
+        principal: &McpPrincipal,
+        row: &McpServerRow,
+        user: Option<&CredentialUser>,
+        outcome: Option<TokenOutcome>,
+    ) -> Result<Prepared, AccessIssue> {
+        let def = &row.def;
+        let owned = owner_source(def);
+        let user_source = user.map_or(CredentialSource::Passthrough, |user| {
+            CredentialSource::User(user.id)
+        });
+        match &def.auth {
+            UpstreamAuth::None => Ok(Prepared {
+                secret: UpstreamSecret::None,
+                source: CredentialSource::None,
+            }),
+            UpstreamAuth::Static { .. } => match self.server_secret(row).await? {
+                ServerSecret::Value(value) => Ok(Prepared {
+                    secret: UpstreamSecret::Value(value),
+                    source: owned,
+                }),
+                _ => Err(internal(row, "the static server has no api key credential")),
+            },
+            UpstreamAuth::AwsSigv4 { .. } => match self.server_secret(row).await? {
+                ServerSecret::Aws(identity) => Ok(Prepared {
+                    secret: UpstreamSecret::Aws(identity),
+                    source: owned,
+                }),
+                ServerSecret::None if def.owner_org.is_none() => Ok(Prepared {
+                    secret: UpstreamSecret::Aws(AwsIdentity {
+                        keys: None,
+                        role_arn: None,
+                        external_id: None,
+                    }),
+                    source: CredentialSource::Platform,
+                }),
+                _ => Err(internal(
+                    row,
+                    "the sigv4 server has no credential of its own",
+                )),
+            },
+            UpstreamAuth::Oauth2ClientCredentials {
+                token_endpoint_auth,
+                client_id,
+                ..
+            } => Ok(Prepared {
+                secret: self
+                    .client_credentials(row, *token_endpoint_auth, client_id.as_deref())
+                    .await?,
+                source: owned,
+            }),
+            UpstreamAuth::Oauth2AuthorizationCode { .. } | UpstreamAuth::Byok { .. } => {
+                match outcome {
+                    Some(TokenOutcome::Token(token)) => Ok(Prepared {
+                        secret: UpstreamSecret::Value(token),
+                        source: user_source,
+                    }),
+                    Some(
+                        TokenOutcome::NeedsAuthorization { .. }
+                        | TokenOutcome::NeedsByok { .. }
+                        | TokenOutcome::NeedsVariables { .. },
+                    ) => Err(AccessIssue::AuthRequired),
+                    Some(TokenOutcome::NoUserCredential) | None => {
+                        Err(internal(row, "the user credential store returned no token"))
+                    }
+                }
+            }
+            UpstreamAuth::Oauth2TokenExchange { .. } => Ok(Prepared {
+                secret: self.exchange(principal, row).await?,
+                source: user_source,
+            }),
+            UpstreamAuth::Oauth2IdJag {
+                resource_client, ..
+            } => {
+                let user = user.ok_or(AccessIssue::AuthRequired)?;
+                Ok(Prepared {
+                    secret: self
+                        .id_jag(principal, row, user, &resource_client.client_id)
+                        .await?,
+                    source: user_source,
+                })
+            }
+            UpstreamAuth::TruePassthrough
+            | UpstreamAuth::OauthDelegate { .. }
+            | UpstreamAuth::OauthPassthrough => Ok(Prepared {
+                secret: UpstreamSecret::None,
+                source: CredentialSource::Passthrough,
+            }),
+        }
+    }
+
+    async fn access(
+        &self,
+        principal: &McpPrincipal,
+        row: &McpServerRow,
+    ) -> Result<ServerAccess, AccessIssue> {
+        let def = &row.def;
+        let Some(target) = &def.url else {
+            return self.without_url(principal, row);
+        };
+        let declared_user = row.variables.iter().any(|var| var.scope == VarScope::User);
+        let needs_user = declared_user
+            || matches!(
+                def.auth,
+                UpstreamAuth::Byok { .. }
+                    | UpstreamAuth::Oauth2AuthorizationCode { .. }
+                    | UpstreamAuth::Oauth2IdJag { .. }
+            );
+        let user = if needs_user {
+            Some(self.credential_user(principal, row).await?)
+        } else {
+            None
+        };
+        let global = self.global_values(row).await?;
+        let credentials = ServerCredentials {
+            id: row.id,
+            auth: &def.auth,
+            variables: &row.variables,
+            global_values: &global,
+        };
+        let (outcome, variables) = match &user {
+            Some(user) => {
+                let outcome = self
+                    .users
+                    .token(user, &credentials)
+                    .await
+                    .map_err(|error| cred_issue(row, error))?;
+                if matches!(outcome, TokenOutcome::NeedsVariables { .. }) {
+                    return Err(AccessIssue::AuthRequired);
+                }
+                let values = self
+                    .users
+                    .variables(user, &credentials)
+                    .await
+                    .map_err(|error| cred_issue(row, error))?;
+                (Some(outcome), values)
+            }
+            None => (None, merge(&global, &Resolved::new(), &row.variables)),
+        };
+        let prepared = self.prepare(principal, row, user.as_ref(), outcome).await?;
+        let inbound = InboundHeaders {
+            headers: principal.headers.clone(),
+            consumed: principal.consumed.clone(),
+        };
+        let built = self
+            .headers
+            .build(
+                &HeaderRequest {
+                    server: def,
+                    target,
+                    allow_caller_override: row.allow_caller_credential_override,
+                    variables: &variables,
+                },
+                &prepared.secret,
+                &inbound,
+            )
+            .map_err(|failure| match failure {
+                HeaderBuildFailure::UnresolvedVariables(names)
+                    if names.iter().all(|name| {
+                        row.variables
+                            .iter()
+                            .any(|var| &var.name == name && var.scope == VarScope::User)
+                    }) =>
+                {
+                    AccessIssue::AuthRequired
+                }
+                HeaderBuildFailure::UnresolvedVariables(_) | HeaderBuildFailure::Refused => {
+                    internal(row, "the upstream headers cannot be built")
+                }
+            })?;
+        Ok(ServerAccess {
+            scope: scope_of(principal, row, user.as_ref().map(|user| user.id)),
+            credential: ResolvedCredential {
+                headers: built.headers,
+                kind: prepared.source,
+                signer: built.signer,
+            },
+        })
+    }
+
+    fn without_url(
+        &self,
+        principal: &McpPrincipal,
+        row: &McpServerRow,
+    ) -> Result<ServerAccess, AccessIssue> {
+        if !matches!(row.def.auth, UpstreamAuth::None) || row.credential_id.is_some() {
+            return Err(internal(
+                row,
+                "a server without a url cannot carry an upstream credential",
+            ));
+        }
+        Ok(ServerAccess {
+            scope: scope_of(principal, row, None),
+            credential: ResolvedCredential {
+                headers: litellm_ports::mcp::OutboundHeaders::default(),
+                kind: CredentialSource::None,
+                signer: None,
+            },
+        })
+    }
+}
+
+fn scope_of(principal: &McpPrincipal, row: &McpServerRow, user: Option<UserId>) -> CredentialScope {
+    let def = &row.def;
+    let per_user = matches!(
+        def.auth,
+        UpstreamAuth::Byok { .. }
+            | UpstreamAuth::Oauth2AuthorizationCode { .. }
+            | UpstreamAuth::Oauth2IdJag { .. }
+            | UpstreamAuth::Oauth2TokenExchange { .. }
+    ) || row.variables.iter().any(|var| var.scope == VarScope::User);
+    let caller_dependent = def.auth.forwards_caller_credential()
+        || !def.forward_headers.is_empty()
+        || row.allow_caller_credential_override;
+    match (per_user, user.or(principal.principal.user)) {
+        (true, Some(user)) => CredentialScope::User(user),
+        (true, None) => CredentialScope::Principal(principal.digest()),
+        (false, _) if caller_dependent => CredentialScope::Principal(principal.digest()),
+        (false, _) => CredentialScope::Shared,
+    }
+}
+
+impl<Sec, Hdr, Tok, Usr, Sub, Dir> CatalogCredentials
+    for ServerCredentialResolver<Sec, Hdr, Tok, Usr, Sub, Dir>
+where
+    Sec: ServerSecrets,
+    Hdr: UpstreamHeaders,
+    Tok: UpstreamTokens,
+    Usr: UserUpstream,
+    Sub: ExchangeSubjects,
+    Dir: CredentialUsers,
+{
+    fn resolve(
+        &self,
+        principal: &McpPrincipal,
+        server: &McpServerRow,
+    ) -> impl Future<Output = Result<ServerAccess, AccessIssue>> + Send {
+        self.access(principal, server)
+    }
+}

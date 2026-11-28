@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO grants (id, prompt_id, org_id, created_by_user_id)\n             SELECT $1, id, $2, $3 FROM prompts WHERE name = 'greet'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d6bd32630dc8ccda78ccc1a93faf1ff255b717899771bf1c20f5c31f4a682505"
+}

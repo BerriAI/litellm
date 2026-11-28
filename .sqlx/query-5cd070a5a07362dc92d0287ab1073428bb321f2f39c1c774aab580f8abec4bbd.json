@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "CREATE TRIGGER refuse_failed BEFORE UPDATE ON workflow_runs\n               FOR EACH ROW EXECUTE FUNCTION refuse_failed()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "5cd070a5a07362dc92d0287ab1073428bb321f2f39c1c774aab580f8abec4bbd"
+}

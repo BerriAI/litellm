@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "crates/api-http", "crates/protocol", "crates/infra-providers-core", "crates/infra-providers-openai", "crates/infra-providers-compat", "crates/infra-providers-anthropic", "crates/infra-providers-aws", "crates/infra-providers-google", "crates/infra-providers-azure-ai", "crates/infra-providers-native", "crates/infra-cache-memory", "crates/infra-license", "crates/infra-integrations-core", "crates/infra-integrations-sinks", "crates/infra-integrations-tracing", "crates/infra-integrations-finops", "crates/infra-alerting", "crates/infra-guardrails-core", "crates/infra-guardrails-local", "crates/infra-guardrails-saas", "crates/infra-guardrails-cloud", "crates/server", "xtask", "tests/test_suite", "crates/infra-identity", "crates/license-signer"]
+members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "crates/api-http", "crates/protocol", "crates/infra-providers-core", "crates/infra-providers-openai", "crates/infra-providers-compat", "crates/infra-providers-anthropic", "crates/infra-providers-aws", "crates/infra-providers-google", "crates/infra-providers-azure-ai", "crates/infra-providers-native", "crates/infra-cache-memory", "crates/infra-license", "crates/infra-identity", "crates/infra-mcp", "crates/infra-documents", "crates/infra-prompt-sources", "crates/infra-a2a", "crates/infra-integrations-core", "crates/infra-integrations-sinks", "crates/infra-integrations-tracing", "crates/infra-integrations-finops", "crates/infra-alerting", "crates/infra-guardrails-core", "crates/infra-guardrails-local", "crates/infra-guardrails-saas", "crates/infra-guardrails-cloud", "crates/license-signer", "crates/sandbox-runner", "crates/infra-sandbox-client", "crates/server", "xtask", "tests/test_suite"]
 exclude = ["vendor"]
 
 [workspace.package]
@@ -11,6 +11,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+async-trait = "0.1"
 litellm-util = { path = "crates/util" }
 litellm-domain = { path = "crates/domain" }
 litellm-ports = { path = "crates/ports" }
@@ -45,7 +46,13 @@ litellm-infra-guardrails-local = { path = "crates/infra-guardrails-local" }
 litellm-infra-guardrails-saas = { path = "crates/infra-guardrails-saas" }
 litellm-infra-guardrails-cloud = { path = "crates/infra-guardrails-cloud" }
 litellm-infra-identity = { path = "crates/infra-identity" }
+litellm-infra-mcp = { path = "crates/infra-mcp" }
+litellm-infra-documents = { path = "crates/infra-documents" }
+litellm-infra-prompt-sources = { path = "crates/infra-prompt-sources" }
+litellm-infra-a2a = { path = "crates/infra-a2a" }
 litellm-license-signer = { path = "crates/license-signer" }
+litellm-sandbox-runner = { path = "crates/sandbox-runner" }
+litellm-infra-sandbox-client = { path = "crates/infra-sandbox-client" }
 xtask = { path = "xtask" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip", "arbitrary_precision", "raw_value"] }
@@ -59,6 +66,7 @@ sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "r
 subtle = "2.6"
 veil = "0.3.0"
 fancy-regex = "0.19.2"
+jsonschema = { version = "=0.61.2", default-features = false, features = ["arbitrary-precision"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
@@ -76,6 +84,9 @@ crc32c = "0.6.8"
 flate2 = "1"
 redis = { version = "1.8", features = ["tokio-comp", "cluster-async", "connection-manager", "script"] }
 serial_test = "3"
+zip = { version = "=9.7.3", default-features = false, features = ["deflate"] }
+pdf-extract = "=0.12.1"
+minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "macros", "fuel", "serde", "unstable_machinery"] }
 toml = "0.8"
 phf = { version = "0.13", features = ["macros"] }
 globset = "0.4"
@@ -96,7 +107,7 @@ aws-credential-types = "1.3.0"
 gcp_auth = "0.12.7"
 azure_core = { version = "1.0.0", features = ["tokio"] }
 azure_identity = { version = "1.0.0", features = ["tokio"] }
-axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "ws"] }
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "ws", "matched-path"] }
 tungstenite = { version = "0.29", default-features = false }
 tokio-tungstenite = "0.29"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
@@ -125,7 +136,7 @@ hyper = { version = "1.12", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-auto", "server-graceful", "service", "http1", "http2"] }
 hdrhistogram = { version = "7", default-features = false }
 http-body-util = "0.1"
-ed25519-dalek = "2.2"
+ed25519-dalek = { version = "2.2", features = ["pkcs8", "pem"] }
 regex = "1"
 aho-corasick = "1"
 unicode-normalization = "0.1"
@@ -149,6 +160,8 @@ x509-cert = "=0.2.5"
 der = "0.7"
 cookie = { version = "0.18", default-features = false }
 multer = { version = "3.1", default-features = false }
+rmcp = { version = "=3.8.0", default-features = false, features = ["server", "client", "transport-streamable-http-server", "transport-streamable-http-client", "elicitation"] }
+sse-stream = "=0.2.6"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

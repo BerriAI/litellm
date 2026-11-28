@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id FROM prompts p\n                WHERE p.name = $1 AND p.deleted_at IS NULL\n                  AND (p.owner_org = $2\n                       OR (p.owner_org IS NULL\n                           AND EXISTS (SELECT 1 FROM grants g\n                                        WHERE g.prompt_id = p.id\n                                          AND (g.org_id = $2 OR g.team_id = $3\n                                               OR g.project_id = $4))))\n                ORDER BY (p.owner_org IS NULL)\n                LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "97c68285f9b3e5923f8e3db316606324fa47e9ad43dcc65160aebc0987195905"
+}

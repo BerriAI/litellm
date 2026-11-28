@@ -7,7 +7,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use litellm_domain::cost::catalog::CatalogDocument;
 use litellm_domain::ids::{DeploymentId, OrgId};
-use litellm_ports::config::{DeploymentRow, GlobalConfig, OrgConfig, RevisionVector};
+use litellm_ports::config::{DeploymentRow, GlobalConfig, McpConfig, OrgConfig, RevisionVector};
 use tokio::sync::watch;
 
 /// Immutable view of all configuration; replaced atomically, never mutated.
@@ -97,7 +97,10 @@ impl Shared {
                 kek: None,
                 overrides_revision: 0,
                 price_overrides: None,
+                mcp: McpConfig::default(),
                 guardrails: Default::default(),
+                policies: Default::default(),
+                router_profiles: Vec::new(),
             }),
             orgs: im::HashMap::new(),
             catalog: None,

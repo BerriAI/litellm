@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_app::admission::{
-    AdmissionFailure, AdmissionShape, CallPlan, SettleError, SettleRetry, Ticket,
+    AdmissionFailure, AdmissionShape, CallPlan, SessionLimits, SettleError, SettleRetry, Ticket,
 };
 use litellm_app::auth::{Credentials, Principal, RequestContext};
 use litellm_app::cache::{
@@ -28,7 +28,9 @@ use litellm_app::inference::{
     CallAdmission, CallCache, CallPipeline, CapabilitySource, ChatEndpoint, CredentialResolver,
     Inbound, InferenceConfig, PipelineServices, Tokenizers,
 };
+use litellm_app::license::{RuntimeDecision, RuntimeGate};
 use litellm_app::plugins::PluginBinding;
+use litellm_app::prompts::RepoPromptExpander;
 use litellm_app::responses::{ResponsesConfig, ResponsesService, StoredResponses};
 use litellm_app::router::Router;
 use litellm_app::router::health::HealthView;
@@ -38,15 +40,18 @@ use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::controls::rules::Capability;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
+use litellm_domain::license::feature::FeatureId;
 use litellm_domain::router::affinity::AffinityKey;
 use litellm_domain::router::health::HealthState;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint};
 use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::kek::PgKekStore;
+use litellm_infra_postgres::prompts::PgPromptRepo;
 use litellm_infra_postgres::responses::PgResponseRepo;
 use litellm_infra_postgres::revision::bump;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
+use litellm_infra_prompt_sources::{EngineLimits, MiniJinjaEngine};
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
@@ -119,6 +124,7 @@ fn adapter(id: &str, snapshot: &SnapshotHandle) -> CompatAdapter {
             prices: Arc::new(SnapshotPrices::new(snapshot.clone())),
             clock: Arc::new(SystemClock),
             estimate_margin_permille: 100,
+            ids: Arc::new(litellm_app::UlidGen),
         },
         Arc::clone(spec_set().get(id).unwrap()),
     )
@@ -323,6 +329,16 @@ impl CallAdmission for Admission {
         })
     }
 
+    fn admit_session<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+        session: &'a SessionLimits,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
+        self.inner.admit_session(p, shape, plan, session)
+    }
+
     fn dispatch<'a>(
         &'a self,
         t: &'a mut Ticket,
@@ -403,6 +419,19 @@ impl CallAdmission for Admission {
         actual_tokens: u64,
     ) -> BoxFuture<'a, Result<litellm_domain::managed::ManagedId, AdmissionFailure>> {
         self.inner.accept_async(t, key, job, actual_tokens)
+    }
+
+    fn continue_async_job<'a>(
+        &'a self,
+        p: &'a Principal,
+        op: litellm_domain::ids::OperationId,
+        job: &'a litellm_domain::managed::ManagedId,
+        phase: litellm_domain::cost::bound::UpperBound,
+        deadline_at: jiff::Timestamp,
+        first_poll_in: Duration,
+    ) -> BoxFuture<'a, Result<u64, AdmissionFailure>> {
+        self.inner
+            .continue_async_job(p, op, job, phase, deadline_at, first_poll_in)
     }
 
     fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()> {
@@ -567,7 +596,23 @@ pub(crate) struct Rig {
     pub(in crate::app) sessions_store: Arc<FlakySessions>,
     pub(crate) session_fallback: Arc<ScriptedFallback>,
     pub(crate) guardrails: Arc<GuardrailSlot>,
+    pub(crate) prompt_gate: Arc<PromptGate>,
     pub(in crate::app) _health: TestRedis,
+}
+
+/// The runtime license decision for scoped prompts: allowed until a test sets another.
+pub(crate) struct PromptGate(Mutex<RuntimeDecision>);
+
+impl PromptGate {
+    pub(crate) fn set(&self, decision: RuntimeDecision) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = decision;
+    }
+}
+
+impl RuntimeGate for PromptGate {
+    fn runtime(&self, _: FeatureId, _: &str) -> RuntimeDecision {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The guardrail binder of the rig: none until a test installs one.
@@ -798,6 +843,8 @@ impl Rig {
             litellm_app::integrations::NoEventControls,
         ))));
         let guardrails = Arc::new(GuardrailSlot(Mutex::new(Arc::new(NoGuardrails))));
+        let prompt_gate = Arc::new(PromptGate(Mutex::new(RuntimeDecision::Allowed)));
+        let prompt_creds = Arc::new(crate::app::prompts::peer::Creds::default());
         let plans = Arc::new(Mutex::new(Vec::new()));
         let admit_delay = Arc::new(AtomicU64::new(0));
         let admit_window = Window::default();
@@ -935,6 +982,19 @@ impl Rig {
             }),
             plugins: Arc::from(plugins),
             guardrails: Arc::clone(&guardrails) as Arc<dyn GuardrailBinder>,
+            prompts: Arc::new(RepoPromptExpander::new(
+                PgPromptRepo::new(&stack.pools),
+                MiniJinjaEngine::new(EngineLimits::default()),
+                Arc::clone(&prompt_gate) as Arc<dyn RuntimeGate>,
+                Arc::new(crate::app::prompts::peer::test_sources(
+                    &stack.pools,
+                    Arc::clone(&prompt_creds),
+                    litellm_ports::platform::FetchLimits {
+                        timeout: Duration::from_secs(5),
+                        max_bytes: 256 * 1024,
+                    },
+                )),
+            )),
             attached: Arc::clone(&attached) as Arc<dyn litellm_app::inference::AttachedRuntime>,
             providers,
             snapshot: handle,
@@ -1001,6 +1061,7 @@ impl Rig {
             sessions_store,
             session_fallback,
             guardrails,
+            prompt_gate,
             _health: health_redis,
         }
     }
@@ -1042,6 +1103,37 @@ impl Rig {
         .await
             .unwrap();
         }
+        id
+    }
+
+    /// A gateway-wide smart router group granted to the caller's organization.
+    pub(in crate::app) async fn smart_router_group(&self, name: &str) -> ModelGroupId {
+        let pool = &self.stack.fx.h.pool;
+        let profile = ModelFixture::router_profile(
+            pool,
+            None,
+            name,
+            "quality",
+            serde_json::json!({"available_models": ["unused"]}),
+        )
+        .await
+        .unwrap();
+        let id = ModelFixture::smart_router_group(pool, None, name, profile)
+            .await
+            .unwrap();
+        sqlx::query!(
+            "INSERT INTO grants (id, model_group_id, org_id, team_id, project_id, created_by_user_id) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            to_uuid(Ulid::new()),
+            to_uuid(id.ulid()),
+            Some(to_uuid(self.stack.fx.org.ulid())),
+            None::<uuid::Uuid>,
+            None::<uuid::Uuid>,
+            to_uuid(self.stack.fx.owner.ulid())
+        )
+        .execute(pool)
+        .await
+        .unwrap();
         id
     }
 
@@ -2040,6 +2132,7 @@ fn tokenizing_adapter(snapshot: &SnapshotHandle) -> CompatAdapter {
             prices: Arc::new(SnapshotPrices::new(snapshot.clone())),
             clock: Arc::new(SystemClock),
             estimate_margin_permille: 100,
+            ids: Arc::new(litellm_app::UlidGen),
         },
         Arc::new(spec),
     )

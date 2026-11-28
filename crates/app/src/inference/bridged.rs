@@ -30,6 +30,7 @@ pub(super) struct ChatBridge {
     pub(super) unsupported: UnsupportedPolicy,
     pub(super) catalog_max_output: Option<u64>,
     pub(super) created: u64,
+    pub(super) reasoning_requested: bool,
 }
 
 fn locked<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -102,6 +103,7 @@ impl ChatBridge {
             bridge: &cx,
             ids: &self.ids,
             created: self.created,
+            reasoning_requested: self.reasoning_requested,
         };
         match outcome {
             Outcome::Complete(resp, usage) if !streaming => {

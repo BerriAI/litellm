@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE blobs SET chunk_no = CASE chunk_no WHEN 1000 THEN 1 ELSE 0 END\n              WHERE blob_id = $1 AND chunk_no >= 1000",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3e06f458c1a1661afca98b0299ea1f9f385b13180c4e40a1d1759531f4a50ee5"
+}

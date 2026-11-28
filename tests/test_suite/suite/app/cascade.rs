@@ -10,7 +10,7 @@ use litellm_app::license::LicenseHandle;
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, DeploymentId, EventId, GrantId, MembershipId, ModelGroupId, OrgId,
-    ServiceAccountId, TeamId, UserId,
+    SandboxProfileId, ServiceAccountId, TeamId, UserId,
 };
 use litellm_infra_postgres::ids::{from_uuid, to_uuid};
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
@@ -957,6 +957,47 @@ async fn global_resource_with_grant_is_409() {
 }
 
 #[tokio::test]
+async fn model_group_grant_paths_ignore_mcp_grants() {
+    bounded(async {
+        let h = harness("cascade_mcp_grants").await;
+        let org = h.org("acme").await;
+        let user = h.user("ops@example.test", None).await;
+        let group = h.insert_group(None, "global").await;
+        let server = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO mcp_servers (id, name, transport, url, auth)
+             VALUES ($1, 'files', 'http', 'https://mcp.example.test/mcp', '{}')",
+            to_uuid(server)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let mcp_grant = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO grants (id, mcp_server_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+            to_uuid(mcp_grant),
+            to_uuid(server),
+            to_uuid(org.ulid()),
+            to_uuid(user.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let mcp_grant = GrantId::new(mcp_grant);
+
+        assert_eq!(
+            h.tenancy.revoke_grant(&h.root, mcp_grant).await,
+            Err(TenancyError::NotFound)
+        );
+        assert_eq!(grant_count(&h.pool, mcp_grant).await, 1);
+
+        h.tenancy.delete_model_group(&h.root, group).await.unwrap();
+        assert_eq!(grant_count(&h.pool, mcp_grant).await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn credential_referenced_by_deployment_is_409() {
     bounded(async {
         let h = harness("cascade_credential_in_use").await;
@@ -1509,6 +1550,369 @@ async fn disabling_a_disabled_user_is_a_no_op() {
         assert_eq!(h.revision(org).await, revision);
         assert_eq!(h.audit_rows().await, audit);
         assert_eq!(key_state(&h.pool, key).await, blocked(&["owner_disabled"]));
+    })
+    .await;
+}
+
+async fn mcp_server(pool: &PgPool, name: &str) -> Uuid {
+    let id = to_uuid(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO mcp_servers (id, name, transport, url, auth)
+         VALUES ($1, $2, 'http', 'https://mcp.example.test/rpc', '{\"kind\":\"none\"}'::jsonb)",
+        id,
+        name
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn identity_provider(pool: &PgPool, name: &str) -> Uuid {
+    let id = to_uuid(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO identity_providers (id, name, kind, config, max_role)
+         VALUES ($1, $2, 'oidc', '{}'::jsonb, 'member')",
+        id,
+        name
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn seed_mcp_state(pool: &PgPool, user: UserId, org: OrgId, server: Uuid, idp: Uuid) {
+    let (user, org) = (to_uuid(user.ulid()), to_uuid(org.ulid()));
+    sqlx::query!(
+        "INSERT INTO mcp_user_variables (id, user_id, org_id, server_id, ciphertext, dek_wrapped)
+         VALUES ($1, $2, $3, $4, '\\x00'::bytea, '\\x00'::bytea)",
+        to_uuid(Ulid::new()),
+        user,
+        org,
+        server
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO mcp_sso_assertions (id, user_id, org_id, idp_id, ciphertext, dek_wrapped, expires_at)
+         VALUES ($1, $2, $3, $4, '\\x00'::bytea, '\\x00'::bytea, now() + interval '1 hour')",
+        to_uuid(Ulid::new()),
+        user,
+        org,
+        idp
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "INSERT INTO mcp_user_credentials (id, user_id, org_id, server_id, kind, ciphertext, dek_wrapped)
+         VALUES ($1, $2, $3, $4, 'api_key', '\\x00'::bytea, '\\x00'::bytea)",
+        to_uuid(Ulid::new()),
+        user,
+        org,
+        server
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// How many variables, assertions and credentials the organization holds.
+async fn org_mcp_state(pool: &PgPool, org: OrgId) -> (i64, i64, i64) {
+    let row = sqlx::query!(
+        r#"SELECT (SELECT count(*) FROM mcp_user_variables WHERE org_id = $1) AS "variables!",
+                  (SELECT count(*) FROM mcp_sso_assertions WHERE org_id = $1) AS "assertions!",
+                  (SELECT count(*) FROM mcp_user_credentials WHERE org_id = $1) AS "credentials!""#,
+        to_uuid(org.ulid())
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (row.variables, row.assertions, row.credentials)
+}
+
+/// How many variables, assertions and credentials the user holds, in every organization.
+async fn user_mcp_state(pool: &PgPool, user: UserId) -> (i64, i64, i64) {
+    let row = sqlx::query!(
+        r#"SELECT (SELECT count(*) FROM mcp_user_variables WHERE user_id = $1) AS "variables!",
+                  (SELECT count(*) FROM mcp_sso_assertions WHERE user_id = $1) AS "assertions!",
+                  (SELECT count(*) FROM mcp_user_credentials WHERE user_id = $1) AS "credentials!""#,
+        to_uuid(user.ulid())
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (row.variables, row.assertions, row.credentials)
+}
+
+#[tokio::test]
+async fn deleting_an_organization_purges_its_users_mcp_state_and_only_its_own() {
+    bounded(async {
+        let h = harness("cascade_org_mcp_state").await;
+        let gone = h.org("gone").await;
+        let kept = h.org("kept").await;
+        let server = mcp_server(&h.pool, "tools").await;
+        let idp = identity_provider(&h.pool, "login").await;
+        let in_gone = h.user("u@example.test", None).await;
+        let in_kept = h.user("v@example.test", None).await;
+        seed_mcp_state(&h.pool, in_gone, gone, server, idp).await;
+        seed_mcp_state(&h.pool, in_kept, kept, server, idp).await;
+        assert_eq!(org_mcp_state(&h.pool, gone).await, (1, 1, 1));
+
+        h.tenancy.delete_org(&h.root, gone).await.unwrap();
+        assert_eq!(org_mcp_state(&h.pool, gone).await, (0, 0, 0));
+        assert_eq!(org_mcp_state(&h.pool, kept).await, (1, 1, 1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn disabling_a_user_purges_their_mcp_state_in_every_organization_and_only_theirs() {
+    bounded(async {
+        let h = harness("cascade_user_mcp_state").await;
+        let a = h.org("a").await;
+        let b = h.org("b").await;
+        let (first, second) = (
+            mcp_server(&h.pool, "first").await,
+            mcp_server(&h.pool, "second").await,
+        );
+        let (idp_one, idp_two) = (
+            identity_provider(&h.pool, "one").await,
+            identity_provider(&h.pool, "two").await,
+        );
+        let user = h.user("u@example.test", None).await;
+        let other = h.user("v@example.test", None).await;
+        seed_mcp_state(&h.pool, user, a, first, idp_one).await;
+        seed_mcp_state(&h.pool, user, b, second, idp_two).await;
+        seed_mcp_state(&h.pool, other, a, first, idp_two).await;
+        assert_eq!(user_mcp_state(&h.pool, user).await, (2, 2, 2));
+
+        h.tenancy.disable_user(&h.root, user).await.unwrap();
+        assert_eq!(user_mcp_state(&h.pool, user).await, (0, 0, 0));
+        assert_eq!(user_mcp_state(&h.pool, other).await, (1, 1, 1));
+    })
+    .await;
+}
+
+/// An organization's private agents are retired with it: unreachable, ungranted and out of every
+/// access group, and their identities stop authenticating.
+#[tokio::test]
+async fn delete_org_retires_the_organizations_private_agents() {
+    bounded(async {
+        let h = harness("cascade_org_agents").await;
+        let org = h.org("acme").await;
+        let user = h.user("ops@example.test", None).await;
+        let agent = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO agents (id, owner_org, name, card, card_version, backend_kind, backend_url)
+             VALUES ($1, $2, 'private', '{}', '1.0', 'a2a', 'https://agent.example.com/')",
+            to_uuid(agent),
+            to_uuid(org.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO agent_identities (agent_id, provider, issuer, tenant_id, client_id)
+             VALUES ($1, 'entra', 'issuer', 'tenant', 'client')",
+            to_uuid(agent)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let group = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO access_groups (id, owner_org, name) VALUES ($1, $2, 'group')",
+            to_uuid(group),
+            to_uuid(org.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO access_group_members (id, access_group_id, agent_id) VALUES ($1, $2, $3)",
+            to_uuid(Ulid::new()),
+            to_uuid(group),
+            to_uuid(agent)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO grants (id, agent_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+            to_uuid(Ulid::new()),
+            to_uuid(agent),
+            to_uuid(org.ulid()),
+            to_uuid(user.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+        h.tenancy.delete_org(&h.root, org).await.unwrap();
+
+        let row = sqlx::query!(
+            r#"SELECT deleted_at IS NOT NULL AS "deleted!", enabled FROM agents WHERE id = $1"#,
+            to_uuid(agent)
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert!(row.deleted && !row.enabled);
+        let counts = sqlx::query!(
+            r#"SELECT (SELECT count(*) FROM grants WHERE agent_id = $1) AS "grants!",
+                      (SELECT count(*) FROM access_group_members WHERE agent_id = $1) AS "members!",
+                      (SELECT count(*) FROM retired_agents WHERE original_agent_id = $1) AS "retired!",
+                      (SELECT count(*) FROM agent_identities WHERE agent_id = $1 AND active) AS "active!""#,
+            to_uuid(agent)
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (counts.grants, counts.members, counts.retired, counts.active),
+            (0, 0, 1, 0)
+        );
+    })
+    .await;
+}
+
+/// An organization's private search tools are soft-deleted with it, so the name is free again and
+/// no caller resolves one.
+#[tokio::test]
+async fn delete_org_removes_the_organizations_private_search_tools() {
+    bounded(async {
+        let h = harness("cascade_org_search_tools").await;
+        let org = h.org("acme").await;
+        let other = h.org("other").await;
+        let (mine, theirs) = (Ulid::new(), Ulid::new());
+        for (id, owner) in [(mine, org), (theirs, other)] {
+            sqlx::query!(
+                "INSERT INTO search_tools (id, owner_org, name, provider) VALUES ($1, $2, 'web', 'brave')",
+                to_uuid(id),
+                to_uuid(owner.ulid())
+            )
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        }
+
+        h.tenancy.delete_org(&h.root, org).await.unwrap();
+
+        let live = sqlx::query_scalar!(
+            r#"SELECT id FROM search_tools WHERE deleted_at IS NULL"#
+        )
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(live, vec![to_uuid(theirs)]);
+    })
+    .await;
+}
+
+/// An organization's sandbox profiles go with it: the profile, its tool, the grants of it to other
+/// organizations and its price entry, while another organization's profile stays untouched.
+#[tokio::test]
+async fn delete_org_retires_the_organizations_sandbox_profiles() {
+    bounded(async {
+        let h = harness("cascade_org_sandbox_profiles").await;
+        let org = h.org("acme").await;
+        let other = h.org("other").await;
+        let grantor = h.user("grantor@example.com", None).await;
+        let (mine, theirs, tool) = (Ulid::new(), Ulid::new(), Ulid::new());
+        for (id, owner) in [(mine, org), (theirs, other)] {
+            sqlx::query!(
+                "INSERT INTO sandbox_profiles (id, owner_org, name, backend, max_session_seconds, max_turn_seconds)
+                 VALUES ($1, $2, 'dev', 'docker', 60, 30)",
+                to_uuid(id),
+                to_uuid(owner.ulid())
+            )
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query!(
+            "INSERT INTO sandbox_tools (id, owner_org, name, backend, profile_id)
+             VALUES ($1, $2, 'run', 'docker', $3)",
+            to_uuid(tool),
+            to_uuid(org.ulid()),
+            to_uuid(mine)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO sandbox_tools (id, owner_org, name, backend, profile_id)
+             VALUES ($1, NULL, 'shared', 'docker', $2)",
+            to_uuid(Ulid::new()),
+            to_uuid(mine)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO grants (id, sandbox_profile_id, org_id, created_by_user_id) VALUES ($1, $2, $3, $4)",
+            to_uuid(Ulid::new()),
+            to_uuid(mine),
+            to_uuid(other.ulid()),
+            to_uuid(grantor.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let entries = serde_json::json!({
+            "model_price_overrides": {
+                format!("sandbox_profile/{}", SandboxProfileId::new(mine)): {"input_cost_per_token": 1},
+                format!("sandbox_profile/{}", SandboxProfileId::new(theirs)): {"input_cost_per_token": 1},
+            }
+        });
+        sqlx::query!(
+            "INSERT INTO price_override_versions (revision, content)
+             SELECT COALESCE(max(revision), 0) + 1, $1 FROM price_override_versions",
+            entries
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+        h.tenancy.delete_org(&h.root, org).await.unwrap();
+
+        let live = sqlx::query_scalar!("SELECT id FROM sandbox_profiles WHERE deleted_at IS NULL")
+            .fetch_all(&h.pool)
+            .await
+            .unwrap();
+        let tools = sqlx::query_scalar!("SELECT id FROM sandbox_tools WHERE deleted_at IS NULL")
+            .fetch_all(&h.pool)
+            .await
+            .unwrap();
+        let grants = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM grants WHERE sandbox_profile_id = $1"#,
+            to_uuid(mine)
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        let newest = sqlx::query_scalar!(
+            "SELECT content FROM price_override_versions ORDER BY revision DESC LIMIT 1"
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        let priced: BTreeSet<String> = newest["model_price_overrides"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(live, vec![to_uuid(theirs)]);
+        assert!(tools.is_empty());
+        assert_eq!(grants, 0);
+        assert_eq!(
+            priced,
+            BTreeSet::from([format!("sandbox_profile/{}", SandboxProfileId::new(theirs))])
+        );
     })
     .await;
 }

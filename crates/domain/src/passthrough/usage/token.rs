@@ -9,6 +9,8 @@ use super::{
     Unparsed, UsageParser, add_usage, authoritative, ends, model_in_path, normalized, owned_text,
     parse_json, plausible_ref, text, wire,
 };
+use crate::decisions::ir::{IrUsage, usage_of};
+use crate::decisions::systemone;
 use crate::money::Quantity;
 use crate::passthrough::route::HttpMethod;
 use crate::usage::normalize::{
@@ -139,6 +141,11 @@ impl UsageParser for Anthropic {
     fn stream(&self, _ex: &Exchange<'_>) -> Box<dyn StreamUsage> {
         Box::new(AnthropicStream::default())
     }
+
+    fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
+        request_model(ex).filter(|model| !model.is_empty())
+    }
+
     fn request_limits(&self, ex: &Exchange<'_>) -> Option<RequestLimits> {
         let priced_differently = [
             &b"cache_control"[..],
@@ -385,6 +392,10 @@ impl UsageParser for Openai {
         Handler::Openai
     }
 
+    fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
+        request_model(ex).filter(|model| !model.is_empty())
+    }
+
     fn applies(&self, ex: &Exchange<'_>) -> bool {
         is_post(ex) && openai_route(ex.path).is_some()
     }
@@ -460,6 +471,10 @@ impl UsageParser for Cohere {
         Handler::Cohere
     }
 
+    fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
+        request_model(ex).filter(|model| !model.is_empty())
+    }
+
     fn applies(&self, ex: &Exchange<'_>) -> bool {
         is_post(ex) && (ends(ex.path, "/chat") || ends(ex.path, "/embed"))
     }
@@ -479,6 +494,41 @@ impl UsageParser for Cohere {
         } else {
             Box::new(NoStream)
         }
+    }
+}
+
+pub(super) struct SystemOne(pub(super) Handler);
+
+fn systemone_facts(ex: &Exchange<'_>, body: &[u8]) -> Result<Facts, Unparsed> {
+    let doc = parse_json(body)?;
+    let response = systemone::parse_response(&doc).map_err(|_| Unparsed::UnknownShape)?;
+    let usage = response.usage.as_ref().ok_or(Unparsed::UsageAbsent)?;
+    let model = request_model(ex).or(response.model.clone());
+    Ok(Facts::priced(model, usage_of(Some(&IrUsage::from(usage)))))
+}
+
+impl UsageParser for SystemOne {
+    fn handler(&self) -> Handler {
+        self.0
+    }
+
+    fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
+        request_model(ex).filter(|model| !model.is_empty())
+    }
+
+    fn applies(&self, ex: &Exchange<'_>) -> bool {
+        is_post(ex) && ends(ex.path, "/v1/systemone")
+    }
+
+    fn parse(&self, ex: &Exchange<'_>, body: &[u8]) -> ParseResult {
+        if !ex.succeeded() {
+            return ParseResult::Unparseable(Unparsed::UpstreamFailed);
+        }
+        authoritative(systemone_facts(ex, body))
+    }
+
+    fn stream(&self, _: &Exchange<'_>) -> Box<dyn StreamUsage> {
+        Box::new(NoStream)
     }
 }
 
@@ -784,6 +834,10 @@ impl UsageParser for Gemini {
         Handler::Gemini
     }
 
+    fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
+        model_in_path(ex.path)
+    }
+
     fn applies(&self, ex: &Exchange<'_>) -> bool {
         google_applies(ex, false)
     }
@@ -802,6 +856,10 @@ pub(super) struct Vertex;
 impl UsageParser for Vertex {
     fn handler(&self) -> Handler {
         Handler::Vertex
+    }
+
+    fn request_model(&self, ex: &Exchange<'_>) -> Option<String> {
+        model_in_path(ex.path)
     }
 
     fn applies(&self, ex: &Exchange<'_>) -> bool {

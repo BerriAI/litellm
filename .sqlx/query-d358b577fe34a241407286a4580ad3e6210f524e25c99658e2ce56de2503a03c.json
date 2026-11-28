@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_toolsets (id, owner_org, name) VALUES ($1, $2, 'bundle')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d358b577fe34a241407286a4580ad3e6210f524e25c99658e2ce56de2503a03c"
+}

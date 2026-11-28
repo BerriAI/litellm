@@ -64,7 +64,7 @@ type Ext =
     IdentityAuth<PgIdentityRepo, Redirected<StaticSecrets>, PgIdentityRepo, TestClock, UlidGen>;
 type Api =
     ApiAuthenticator<CountingRepo, litellm_infra_redis::RedisLimiter, TestClock, UlidGen, Ext>;
-type NetKeys = Keys<
+pub(in crate::app) type NetKeys = Keys<
     PgKeyRepo,
     PgIdempotencyRepo,
     PgTenancyRepo,
@@ -209,6 +209,28 @@ impl Rig {
 
     pub(in crate::app) async fn stop(self) {
         self.run.stop().await;
+    }
+
+    pub(in crate::app) fn keys(&self) -> &NetKeys {
+        &self.keys
+    }
+
+    pub(in crate::app) fn gate(&self) -> &Gate<PgLicenseRepo, UlidGen> {
+        &self.gate
+    }
+
+    pub(in crate::app) async fn principal(
+        &self,
+        key: &Issued,
+    ) -> Arc<litellm_app::auth::Principal> {
+        self.api
+            .authenticate_inference(Some(&bearer(key)), &from("10.0.0.1"))
+            .await
+            .unwrap()
+    }
+
+    pub(in crate::app) async fn caught_up(&mut self) {
+        self.run.caught_up(&self.fx).await;
     }
 
     async fn pg_now(&self) -> Timestamp {

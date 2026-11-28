@@ -53,6 +53,7 @@ impl Tenant {
             key: Some(self.key),
             model_group: None,
             tags: Vec::new(),
+            policy: Default::default(),
         }
     }
 }

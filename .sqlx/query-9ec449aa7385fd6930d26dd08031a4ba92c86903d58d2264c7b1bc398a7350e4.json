@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE policy_attachments SET policy_name = $2, is_global = $3, team_patterns = $4,\n                    key_patterns = $5, model_patterns = $6, tags = $7, priority = $8,\n                    is_default = $9, scope_orgs = $10, version = version + 1, updated_at = now()\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int4",
+        "Bool",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9ec449aa7385fd6930d26dd08031a4ba92c86903d58d2264c7b1bc398a7350e4"
+}

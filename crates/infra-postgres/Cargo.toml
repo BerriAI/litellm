@@ -12,10 +12,12 @@ workspace = true
 
 [dependencies]
 hex.workspace = true
+bytes.workspace = true
 futures-util.workspace = true
 sqlx.workspace = true
 uuid.workspace = true
 ulid.workspace = true
+url.workspace = true
 jiff.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -25,7 +27,7 @@ tokio.workspace = true
 tracing.workspace = true
 ipnet.workspace = true
 sha2.workspace = true
-url.workspace = true
+zeroize.workspace = true
 litellm-domain.workspace = true
 litellm-ports.workspace = true
 litellm-util.workspace = true
@@ -33,3 +35,4 @@ litellm-util.workspace = true
 [build-dependencies]
 sha2.workspace = true
 hex.workspace = true
+bytes.workspace = true

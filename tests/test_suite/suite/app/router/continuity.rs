@@ -13,7 +13,7 @@ use litellm_domain::router::health::HealthState;
 use litellm_domain::router::timeouts::RequestBudget;
 use litellm_ports::provider::Protocol;
 
-use super::fixture::{FixedClock, World, ask, credential, routing, within};
+use super::fixture::{FixedClock, World, ask, routing, within};
 use crate::support::bounded;
 
 #[tokio::test]
@@ -21,7 +21,7 @@ async fn encrypted_reasoning_stays_on_credential() {
     bounded(async {
         let mut w = World::new();
         w.draws = vec![0, 1, 5, 999];
-        let (bound, other) = (credential(), credential());
+        let (bound, other) = (w.stored_credential(), w.stored_credential());
         let g = w.group("gpt", Default::default());
         let first = w.deployment_with(g, "openai", |row| row.credential_id = Some(bound));
         let second = w.deployment_with(g, "openai", |row| row.credential_id = Some(bound));
@@ -64,7 +64,7 @@ async fn thinking_signature_stays_in_provider_family() {
 async fn continuity_wait_then_fail_409() {
     bounded(async {
         let mut w = World::new();
-        let bound = credential();
+        let bound = w.stored_credential();
         let g = w.group("gpt", Default::default());
         let domain = w.deployment_with(g, "openai", |row| row.credential_id = Some(bound));
         w.deployment(g, "openai");
@@ -87,7 +87,7 @@ async fn continuity_wait_then_fail_409() {
 async fn continuity_strip_routes_normally() {
     bounded(async {
         let mut w = World::new();
-        let bound = credential();
+        let bound = w.stored_credential();
         let g = w.group(
             "gpt",
             routing(|r| r.continuity_unavailable = ContinuityPolicy::Strip),
@@ -119,7 +119,7 @@ async fn a_wait_that_does_not_fit_the_budget_follows_the_policy() {
             let mut w = World::new();
             let clock = FixedClock::at_ms(1_800_000_000_000);
             w.clock = clock.clone();
-            let bound = credential();
+            let bound = w.stored_credential();
             let g = w.group("gpt", routing(|r| r.continuity_unavailable = policy));
             let domain = w.deployment_with(g, "openai", |row| row.credential_id = Some(bound));
             let outside = w.deployment(g, "openai");
@@ -157,7 +157,7 @@ async fn a_wait_that_does_not_fit_the_budget_follows_the_policy() {
 async fn continuity_waits_for_recovery_within_budget() {
     bounded(async {
         let mut w = World::new();
-        let bound = credential();
+        let bound = w.stored_credential();
         let g = w.group("gpt", Default::default());
         let domain = w.deployment_with(g, "openai", |row| row.credential_id = Some(bound));
         w.deployment(g, "openai");
@@ -181,7 +181,7 @@ async fn continuity_waits_for_recovery_within_budget() {
 async fn continuity_loser_waits_for_the_probe_to_settle() {
     bounded(async {
         let mut w = World::new();
-        let bound = credential();
+        let bound = w.stored_credential();
         let g = w.group("gpt", Default::default());
         let domain = w.deployment_with(g, "openai", |row| row.credential_id = Some(bound));
         w.deployment(g, "openai");

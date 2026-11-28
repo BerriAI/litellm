@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE search_tools SET provider = $2, credential_id = $3, params = $4, info = $5,\n                    version = version + 1, updated_at = now()\n              WHERE id = $1\n          RETURNING version",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "df15853871e8f492bc3559e63d52d2e90993a7b1ba22b1bd1d87e0dbe798e12d"
+}

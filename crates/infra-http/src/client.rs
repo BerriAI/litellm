@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use crate::k8s::{HickoryResolver, K8sDiscovery, K8sObserver, PinnedResolver};
 use crate::policy::UrlPolicy;
 use crate::record::{AttemptRecording, FrameRecorder, record_failure, tee_frames};
 use crate::resolver::{NameResolver, PolicyResolver, SystemResolver};
+use crate::upload::UploadBody;
 
 /// Settings shared by every pooled client.
 #[derive(Clone, PartialEq, Eq)]
@@ -120,6 +122,10 @@ impl ClientIdentity {
     }
 
     /// sha256 over the certificate chain PEM and the key PEM, computed at construction.
+    pub(crate) fn reqwest_identity(&self) -> reqwest::Identity {
+        self.identity.clone()
+    }
+
     pub fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
     }
@@ -509,6 +515,25 @@ impl OutboundClient {
         self.dispatch(req, None).await
     }
 
+    /// Like `send` for a body that streams. The body is never held whole, it fails once it
+    /// carries more than its cap (`BodyTooLarge`) and it is cut when its token is cancelled.
+    pub async fn send_stream(
+        &self,
+        req: http::Request<UploadBody>,
+    ) -> Result<OutboundResponse, HttpError> {
+        let flags = req.body().flags();
+        let max = usize::try_from(req.body().max()).unwrap_or(usize::MAX);
+        let (parts, body) = req.into_parts();
+        let req = http::Request::from_parts(parts, reqwest::Body::wrap(body));
+        match self.dispatch(req, None).await {
+            Err(_) if flags.exceeded.load(Ordering::SeqCst) => Err(HttpError::BodyTooLarge { max }),
+            Err(_) if flags.cancelled.load(Ordering::SeqCst) => {
+                Err(HttpError::Transport("upload cancelled".to_owned()))
+            }
+            other => other,
+        }
+    }
+
     /// Like `send`, and writes the exchange (redacted request, response head, body frames) into
     /// the recording. A recording failure fails the send.
     pub async fn send_recorded(
@@ -519,9 +544,9 @@ impl OutboundClient {
         self.dispatch(req, Some(recording)).await
     }
 
-    async fn dispatch(
+    async fn dispatch<B: Into<reqwest::Body>>(
         &self,
-        req: http::Request<Bytes>,
+        req: http::Request<B>,
         recording: Option<AttemptRecording>,
     ) -> Result<OutboundResponse, HttpError> {
         // The Host header must follow the checked URL; its value is not echoed.

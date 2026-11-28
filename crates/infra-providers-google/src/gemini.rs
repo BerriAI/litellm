@@ -1289,7 +1289,7 @@ pub const MAX_EMBEDDINGS_BATCH: u32 = 100;
 
 #[derive(Clone)]
 pub struct GeminiAdapter {
-    sender: Sender,
+    pub(crate) sender: Sender,
 }
 
 impl GeminiAdapter {
@@ -1310,7 +1310,11 @@ impl GeminiAdapter {
             embeddings: Some(Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
             count_tokens: None,
             models: None,
-            families: litellm_ports::provider::FamilyPorts::default(),
+            families: litellm_ports::provider::FamilyPorts {
+                files: Some(Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::FilesProvider>),
+                batches: Some(Arc::clone(&adapter) as Arc<dyn litellm_ports::provider::BatchesProvider>),
+                ..litellm_ports::provider::FamilyPorts::default()
+            },
             bound: adapter,
         }
     }

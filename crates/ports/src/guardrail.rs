@@ -16,6 +16,8 @@ use litellm_domain::guardrails::verdict::Verdict;
 use litellm_domain::ids::{
     ApiKeyId, ContentFilterListId, GuardrailId, ModelGroupId, OrgId, ProjectId, RequestId, TeamId,
 };
+use litellm_domain::license::feature::FeatureId;
+use litellm_domain::platform::policy::pipeline::Pipeline;
 use litellm_domain::usage::GuardrailUnitName;
 use litellm_util::secret::SecretValue;
 
@@ -348,16 +350,60 @@ pub struct ResolveCtx {
     pub key: Option<ApiKeyId>,
     pub model_group: Option<ModelGroupId>,
     pub tags: Vec<String>,
+    pub policy: PolicyFacts,
 }
 
+/// What the policy engine reads of a request beyond the entities it names (§8.23.2).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolicyFacts {
+    pub key_alias: Option<String>,
+    pub model: Option<String>,
+    pub route: Option<String>,
+    pub metadata: serde_json::Map<String, serde_json::Value>,
+    /// The policies attached directly to the caller's key, project, team and user.
+    pub direct: Vec<String>,
+    /// The `policies` of the request body.
+    pub requested: Vec<String>,
+    /// Whether the caller holds `policy:test`, which a `policy_<uuid>` entry needs.
+    pub may_test: bool,
+}
+
+/// A policy's pipeline with the guardrails its steps name, by name. A name that is not in the
+/// configuration is absent: its step cannot run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelinePlan {
+    pub policy: String,
+    pub pipeline: Pipeline,
+    pub guardrails: BTreeMap<String, GuardrailId>,
+}
+
+/// One policy that applies to a request: why it applies, and the guardrails it mounts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyAttachment {
     pub policy: String,
+    pub via: String,
     pub mounts: Vec<MountCandidate>,
+    pub pipeline: Option<PipelinePlan>,
+}
+
+/// Why the policies of a request cannot be collected. No variant carries request content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyFailure {
+    #[error("a policy that applies cannot be resolved")]
+    Unresolvable,
+    #[error("the request names a policy that does not exist")]
+    UnknownPolicy,
+    #[error("a policy version can only be named by a caller that may test policies")]
+    TestForbidden,
+    #[error("feature `{}` requires a license", feature.id())]
+    LicenseRequired { feature: FeatureId },
 }
 
 pub trait PolicySource: Send + Sync {
-    fn attachments<'a>(&'a self, ctx: &'a ResolveCtx) -> BoxFuture<'a, Vec<PolicyAttachment>>;
+    fn attachments<'a>(
+        &'a self,
+        ctx: &'a ResolveCtx,
+    ) -> BoxFuture<'a, Result<Vec<PolicyAttachment>, PolicyFailure>>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

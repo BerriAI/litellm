@@ -506,7 +506,7 @@ where
             .await
             .map_err(SsoError::Idp)?;
         let nonce = SecretValue::new(record.nonce);
-        let assertion = self
+        let completed = self
             .oidc
             .complete(
                 &loaded.row,
@@ -522,7 +522,7 @@ where
             .await
             .map_err(SsoError::Idp)?;
         tracing::info!(event = "oidc_debug_login_completed", provider = %id);
-        Ok(redact(&assertion))
+        Ok(redact(&completed.assertion))
     }
 }
 

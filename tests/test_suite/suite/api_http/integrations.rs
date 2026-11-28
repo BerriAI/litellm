@@ -18,8 +18,8 @@ use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::integrations::{IntegrationsApi, router};
-use litellm_app::auth::{AuthError, Credentials, Principal, RequestContext};
-use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::auth::{ApiCredentials, AuthError, Credentials, Principal, RequestContext};
+use litellm_app::identity::api_auth::{ApiAuthentication, McpAuthenticated};
 use litellm_app::integrations::{
     Actor, AdminServices, ConfigValidator, DeadLetterReplay, ExportRunError, ExportRunner,
     IntegrationAdmin, IntegrationSecrets, InternalConsumer, ReplayError, ReplayOutcome,
@@ -99,6 +99,14 @@ impl ApiAuthentication for TokenAuth {
             .and_then(|creds| self.0.get(creds.token().expose()))
             .cloned()
             .ok_or(AuthError::Unauthenticated)
+    }
+
+    async fn authenticate_mcp(
+        &self,
+        _creds: &ApiCredentials,
+        _ctx: &RequestContext,
+    ) -> Result<McpAuthenticated, AuthError> {
+        Err(AuthError::Unauthenticated)
     }
 }
 

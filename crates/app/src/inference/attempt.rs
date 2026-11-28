@@ -66,9 +66,11 @@ pub(super) fn attempt_span(attempt: u16) -> tracing::Span {
 /// The `gen_ai.operation.name` of a call on `protocol`.
 fn gen_ai_operation(protocol: Protocol) -> &'static str {
     match protocol {
-        Protocol::Chat | Protocol::Messages | Protocol::Responses | Protocol::Interactions => {
-            "chat"
-        }
+        Protocol::Chat
+        | Protocol::Messages
+        | Protocol::Responses
+        | Protocol::Interactions
+        | Protocol::AssistantsRuns => "chat",
         Protocol::TextCompletion => "text_completion",
         Protocol::GenerateContent => "generate_content",
         Protocol::A2a => "invoke_agent",
@@ -82,6 +84,8 @@ fn gen_ai_operation(protocol: Protocol) -> &'static str {
         Protocol::Moderations => "moderations",
         Protocol::Rerank => "rerank",
         Protocol::Ocr => "ocr",
+        Protocol::Decisions => "decisions",
+        Protocol::Extraction => "extraction",
     }
 }
 
@@ -263,7 +267,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         path: &[ModelGroupId],
         class: UpstreamErrorClass,
     ) -> Option<ResolvedModel> {
-        if f.controls.disable_fallbacks == Some(true) {
+        if f.controls.disable_fallbacks == Some(true) || f.single_attempt() {
             return None;
         }
         let request_list = match class {
@@ -482,6 +486,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         error: &litellm_ports::provider::UpstreamError,
         retries: &mut BTreeMap<UpstreamErrorClass, u32>,
     ) -> Option<Duration> {
+        if f.single_attempt() {
+            return None;
+        }
         let used = retries.entry(error.class).or_default();
         let jitter = u16::try_from(self.svc.rng.draw() % 2001).unwrap_or(1000);
         let delay = next_delay(
@@ -814,6 +821,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             unsupported: row.params.unsupported_params,
             catalog_max_output,
             created: u64::try_from(svc.clock.now().as_second()).unwrap_or(0),
+            reasoning_requested: E::asks_for_thoughts(request),
         }))
     }
 
@@ -1647,6 +1655,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }),
             error: None,
             payload: None,
+            agent: None,
         }
     }
 
@@ -1661,6 +1670,23 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         usage: &Usage,
         fallback: bool,
     ) -> Result<litellm_ports::billing::SettleItem, AppError> {
+        let bounded;
+        let usage = if E::settles_at_bound(usage) {
+            let bound = self.bound_over(
+                &f.snapshot,
+                &f.frozen,
+                f.price,
+                std::slice::from_ref(deployment),
+                f.requested.captured.as_deref(),
+            );
+            bounded = match bound.unboundable {
+                None => E::at_bound(usage.clone(), &bound.bound),
+                Some(_) => usage.clone(),
+            };
+            &bounded
+        } else {
+            usage
+        };
         let pricing = self.pricing(
             f,
             admitted.event_at,

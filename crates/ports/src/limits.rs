@@ -197,6 +197,8 @@ pub enum AuthFailureScope {
     EventLoggingIp(IpAddr),
     /// The requests of the unauthenticated passthrough endpoints (`auth = none`), per source IP.
     PassthroughIp(IpAddr),
+    /// The requests of the unauthenticated skill discovery routes, per source IP.
+    SkillsIp(IpAddr),
 }
 
 pub trait RateLimiter: Send + Sync {

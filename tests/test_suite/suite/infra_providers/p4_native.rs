@@ -17,7 +17,7 @@ use litellm_ports::passthrough::{FaultKind, SocketMessage, UpstreamFault};
 use litellm_ports::provider::{
     AssistantsProvider, CancelAck, ContainersProvider, DeleteOutcome, EvalsProvider,
     GeminiGenerateProvider, JobPoll, JobTerminal, Outcome, ProviderJobRef, ProviderResourceRef,
-    ResolvedCredentials, SkillsProvider, StreamItem, Upload, UploadPart,
+    ResolvedCredentials, SkillsProvider, StreamItem, Upload, UploadPart, UpstreamError,
 };
 use litellm_ports::session::{ClientFrameBytes, RealtimeProvider, SessionOpen, UpstreamEvent};
 use litellm_protocol::generate_content::Invocation;
@@ -681,4 +681,161 @@ async fn skills_refuse_a_foreign_part_and_missing_credentials() {
     assert_eq!(unauthenticated.class, UpstreamErrorClass::Auth);
     assert!(!unauthenticated.sent);
     assert!(server.requests().is_empty());
+}
+
+const RUN_EVENTS: &str = concat!(
+    "event: thread.run.created\ndata: {\"id\":\"run_1\",\"object\":\"thread.run\",\"status\":\"queued\"}\n\n",
+    "event: thread.run.in_progress\ndata: {\"id\":\"run_1\",\"object\":\"thread.run\",\"status\":\"in_progress\"}\n\n",
+    "event: thread.message.delta\ndata: {\"id\":\"msg_1\",\"object\":\"thread.message.delta\",\"delta\":{}}\n\n",
+    "event: thread.run.completed\ndata: {\"id\":\"run_1\",\"object\":\"thread.run\",\"status\":\"completed\",\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
+    "event: done\ndata: [DONE]\n\n",
+);
+
+type RunItems = Vec<Result<StreamItem<assistants::RunEvent>, UpstreamError>>;
+
+async fn streamed_run(rig: &Rig, body: &str) -> RunItems {
+    rig.server
+        .queue(Reply::bytes("text/event-stream", body.as_bytes()));
+    let view = rig.target.view();
+    let span = tracing::Span::none();
+    let run: assistants::CreateRunRequest = serde_json::from_value(json!({
+        "assistant_id": "asst_1", "model": "the-clients-group"
+    }))
+    .unwrap();
+    let outcome = AssistantsProvider::stream_run(
+        &rig.adapter,
+        &ProviderResourceRef::new("thread_1"),
+        call(run, &view, &rig.creds, &span),
+    )
+    .await
+    .unwrap();
+    let Outcome::Stream(stream) = outcome else {
+        panic!("a streamed run answers a stream");
+    };
+    stream.collect().await
+}
+
+fn event_names(items: &RunItems) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Ok(StreamItem::Event(event)) => Some(event.event.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_streamed_run_posts_stream_true_and_keeps_the_event_names_in_order() {
+    let rig = Rig::new().await;
+    let items = streamed_run(&rig, RUN_EVENTS).await;
+    assert_eq!(
+        event_names(&items),
+        [
+            "thread.run.created",
+            "thread.run.in_progress",
+            "thread.message.delta",
+            "thread.run.completed"
+        ]
+    );
+    let Some(Ok(StreamItem::Usage(usage))) = items.last() else {
+        panic!("the stream ends with the usage of the completed run: {items:?}");
+    };
+    assert_eq!((usage.input_uncached, usage.output_text), (10, 5));
+    let sent = &rig.server.requests()[0];
+    assert_eq!(sent.path, "/v1/threads/thread_1/runs");
+    assert_eq!(sent.json()["stream"], json!(true));
+    assert_eq!(sent.json()["model"], json!("gpt-4o-mini"));
+    assert_eq!(sent.header("openai-beta"), Some("assistants=v2"));
+    assert_eq!(sent.header("accept"), Some("text/event-stream"));
+}
+
+#[tokio::test]
+async fn a_stream_that_stops_for_tool_outputs_ends_without_usage_of_its_own() {
+    let rig = Rig::new().await;
+    let body = concat!(
+        "event: thread.run.created\ndata: {\"id\":\"run_1\",\"object\":\"thread.run\",\"status\":\"queued\"}\n\n",
+        "event: thread.run.requires_action\ndata: {\"id\":\"run_1\",\"object\":\"thread.run\",\"status\":\"requires_action\",\"usage\":null,\"required_action\":{\"type\":\"submit_tool_outputs\"}}\n\n",
+        "event: done\ndata: [DONE]\n\n",
+    );
+    let items = streamed_run(&rig, body).await;
+    assert_eq!(
+        event_names(&items),
+        ["thread.run.created", "thread.run.requires_action"]
+    );
+    let last_run = items.iter().rev().find_map(|item| match item {
+        Ok(StreamItem::Event(event)) => event.run(),
+        _ => None,
+    });
+    assert_eq!(
+        last_run.map(|run| run.status),
+        Some("requires_action".to_owned())
+    );
+    let Some(Ok(StreamItem::Usage(usage))) = items.last() else {
+        panic!("{items:?}");
+    };
+    assert_eq!((usage.input_uncached, usage.output_text), (0, 0));
+}
+
+#[tokio::test]
+async fn a_stream_cut_before_a_run_ends_is_an_upstream_failure() {
+    let rig = Rig::new().await;
+    let body = "event: thread.run.created\ndata: {\"id\":\"run_1\",\"object\":\"thread.run\",\"status\":\"queued\"}\n\n";
+    let items = streamed_run(&rig, body).await;
+    assert_eq!(event_names(&items), ["thread.run.created"]);
+    let Some(Err(error)) = items.last() else {
+        panic!("{items:?}");
+    };
+    assert_eq!(error.class, UpstreamErrorClass::Connection);
+    assert!(error.sent);
+}
+
+#[tokio::test]
+async fn an_error_event_is_an_in_band_failure_and_an_unnamed_event_is_malformed() {
+    let rig = Rig::new().await;
+    let body = "event: error\ndata: {\"error\":{\"code\":\"server_error\",\"message\":\"x\"}}\n\n";
+    let items = streamed_run(&rig, body).await;
+    let Some(Err(error)) = items.last() else {
+        panic!("{items:?}");
+    };
+    assert_eq!(error.class, UpstreamErrorClass::Server);
+    assert_eq!(error.provider_code.as_deref(), Some("server_error"));
+    assert!(error.sent);
+
+    let unnamed = streamed_run(&rig, "data: {\"id\":\"run_1\"}\n\n").await;
+    assert!(
+        matches!(unnamed.last(), Some(Err(error)) if error.class != UpstreamErrorClass::Connection),
+        "{unnamed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_continuation_posts_tool_outputs_with_stream_true() {
+    let rig = Rig::new().await;
+    rig.server
+        .queue(Reply::bytes("text/event-stream", RUN_EVENTS.as_bytes()));
+    let view = rig.target.view();
+    let span = tracing::Span::none();
+    let outputs: assistants::SubmitToolOutputsRequest =
+        serde_json::from_value(json!({"tool_outputs": [{"tool_call_id": "c", "output": "o"}]}))
+            .unwrap();
+    let outcome = AssistantsProvider::stream_tool_outputs(
+        &rig.adapter,
+        &ProviderResourceRef::new("thread_1"),
+        &ProviderJobRef::new("thread_1:run_1"),
+        call(outputs, &view, &rig.creds, &span),
+    )
+    .await
+    .unwrap();
+    let Outcome::Stream(stream) = outcome else {
+        panic!("a streamed continuation answers a stream");
+    };
+    let items: RunItems = stream.collect().await;
+    assert!(matches!(items.last(), Some(Ok(StreamItem::Usage(_)))));
+    let sent = &rig.server.requests()[0];
+    assert_eq!(
+        sent.path,
+        "/v1/threads/thread_1/runs/run_1/submit_tool_outputs"
+    );
+    assert_eq!(sent.json()["stream"], json!(true));
 }

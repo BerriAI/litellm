@@ -42,8 +42,9 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::async_jobs::{
-    AsyncJobService, ChildOf, Finalized, JobAdmission, JobCreate, JobEndpoint, JobTarget,
-    authorize_deployment, current_price_version, resolve_group, sanitize_status,
+    AsyncJobService, Awaiting, ChildOf, Continuation, Finalized, JobAdmission, JobCreate,
+    JobEndpoint, JobTarget, authorize_deployment, current_price_version, resolve_group,
+    sanitize_status,
 };
 use crate::auth::Principal;
 use crate::catalog::lookup;
@@ -55,7 +56,6 @@ use crate::resources::files::{base_url, gateway_fault, view_of};
 use crate::resources::misc::{ASSISTANT, EVAL, EVAL_RUN, THREAD, references, rewritten};
 use crate::router::group_deployments;
 
-const REQUIRES_ACTION: &str = "requires_action";
 const FILE: &str = "file";
 const BYTES_PER_TOKEN_FLOOR: u64 = 1;
 
@@ -357,6 +357,7 @@ impl JobEndpoint for EvalRunsEndpoint {
                 basis,
                 evidence: None,
                 derived: Vec::new(),
+                charge: None,
             })
         })
     }
@@ -599,12 +600,18 @@ impl AssistantsRunsEndpoint {
     }
 }
 
+fn stop_bound(metadata: &Value) -> Option<Money> {
+    metadata
+        .get("stop_bound")
+        .and_then(Value::as_str)
+        .and_then(|text| text.parse::<rust_decimal::Decimal>().ok())
+        .map(Money::new)
+}
+
 fn run_poll(run: assistants::Run) -> JobPoll<assistants::Run> {
     match run.stage() {
-        RunStage::Active => JobPoll::Running(run),
-        RunStage::RequiresAction | RunStage::Completed => {
-            JobPoll::Terminal(run, JobTerminal::Completed)
-        }
+        RunStage::Active | RunStage::RequiresAction => JobPoll::Running(run),
+        RunStage::Completed => JobPoll::Terminal(run, JobTerminal::Completed),
         RunStage::Failed => JobPoll::Terminal(run, JobTerminal::Failed),
         RunStage::Cancelled => JobPoll::Terminal(run, JobTerminal::Cancelled),
         RunStage::Expired => JobPoll::Terminal(run, JobTerminal::Expired),
@@ -686,9 +693,8 @@ impl JobEndpoint for AssistantsRunsEndpoint {
     ) -> BoxFuture<'a, Result<Finalized, UpstreamError>> {
         Box::pin(async move {
             let deployment = target.deployment.id;
-            let reported = status.usage.value().is_some();
-            let (usage, basis) = match (terminal, reported) {
-                (_, true) => {
+            let (usage, basis) = match (status.usage.value(), terminal) {
+                (Some(_), _) => {
                     let port = self.up.port(target.deployment, |f| f.assistants.as_ref())?;
                     let base = base_url(target.deployment)?;
                     let view = view_of(target.deployment, &base);
@@ -697,8 +703,22 @@ impl JobEndpoint for AssistantsRunsEndpoint {
                         .await?;
                     (usage, SettlementBasis::Authoritative)
                 }
-                (JobTerminal::Failed, false) => (Usage::default(), SettlementBasis::ProvenZero),
-                (_, false) => {
+                (None, JobTerminal::Failed) => (Usage::default(), SettlementBasis::ProvenZero),
+                (None, JobTerminal::Cancelled | JobTerminal::Expired)
+                    if stop_bound(target.metadata).is_some() =>
+                {
+                    return Ok(Finalized {
+                        usage: Usage::default(),
+                        basis: SettlementBasis::PartialEvidence,
+                        evidence: Some(json!({
+                            "source": "ended_at_requires_action",
+                            "stop_bound": stop_bound(target.metadata).map(|bound| bound.amount().to_string()),
+                        })),
+                        derived: Vec::new(),
+                        charge: stop_bound(target.metadata),
+                    });
+                }
+                (None, _) => {
                     return Err(unprovable("run ended without reported usage", deployment));
                 }
             };
@@ -707,12 +727,48 @@ impl JobEndpoint for AssistantsRunsEndpoint {
                 basis,
                 evidence: None,
                 derived: Vec::new(),
+                charge: None,
             })
         })
     }
 
     fn label(status: &assistants::Run) -> String {
         status.status.clone()
+    }
+
+    fn awaiting_input(status: &assistants::Run) -> Option<Awaiting> {
+        matches!(status.stage(), RunStage::RequiresAction).then(|| Awaiting {
+            expires_at: status
+                .extra
+                .get("expires_at")
+                .and_then(Value::as_i64)
+                .and_then(|seconds| Timestamp::from_second(seconds).ok()),
+            observed_usage: status.usage.value().map(|usage| {
+                json!({
+                    "prompt_tokens": usage.prompt_tokens,
+                    "completion_tokens": usage.completion_tokens,
+                })
+            }),
+        })
+    }
+
+    fn anomaly(status: &assistants::Run, metadata: &Value) -> Option<Value> {
+        let terminal = status.usage.value()?;
+        let observed = |key: &str| {
+            metadata
+                .pointer(&format!("/observed_usage/{key}"))
+                .and_then(Value::as_u64)
+        };
+        let (prompt, completion) = (observed("prompt_tokens")?, observed("completion_tokens")?);
+        (terminal.prompt_tokens < prompt || terminal.completion_tokens < completion).then(|| {
+            json!({
+                "terminal": {
+                    "prompt_tokens": terminal.prompt_tokens,
+                    "completion_tokens": terminal.completion_tokens,
+                },
+                "observed": { "prompt_tokens": prompt, "completion_tokens": completion },
+            })
+        })
     }
 }
 
@@ -905,7 +961,6 @@ impl AssistantsRunsService {
         let metadata = json!({
             "thread": thread_raw,
             "assistant": assistant_raw,
-            "part": 0,
             "max_completion_tokens": body.max_completion_tokens,
         });
         let admission = token_admission(bound, version, metadata, input, output);
@@ -984,12 +1039,11 @@ impl AssistantsRunsService {
     }
 
     /// Answers the tool calls a run stopped for (`POST /v1/threads/{id}/runs/{run}/submit_tool_outputs`).
-    /// The run's operation was settled when it stopped; the answer opens the next one, admitted
-    /// like a new run, and the run goes on under the id this returns.
+    /// The run is one operation from its start to its end: the answer adds the bound of the next
+    /// phase to what the operation reserves, and the run goes on under the id it already has.
     pub async fn submit_tool_outputs(
         &self,
         principal: &Principal,
-        request_id: RequestId,
         thread_raw: &str,
         run_raw: &str,
         body: assistants::SubmitToolOutputsRequest,
@@ -1000,13 +1054,10 @@ impl AssistantsRunsService {
             .opened(JobKind::AssistantsRun, run_raw, principal)
             .await?;
         Self::on_thread(&row, thread_raw)?;
-        if running_states(row.state) {
-            return Err(AppError::ResourceNotReady);
-        }
-        if row.state != AsyncJobState::Finished
-            || row.provider_status.as_deref() != Some(REQUIRES_ACTION)
-        {
-            return Err(invalid("the run is not waiting for tool outputs"));
+        match row.state {
+            AsyncJobState::AwaitingInput => {}
+            state if running_states(state) => return Err(AppError::ResourceNotReady),
+            _ => return Err(invalid("the run is not waiting for tool outputs")),
         }
         let run = self.resources.get(run_raw, principal).await?;
         let group = run.placement.first().copied().ok_or(AppError::NotFound)?;
@@ -1026,46 +1077,26 @@ impl AssistantsRunsService {
             .metadata
             .get("max_completion_tokens")
             .and_then(Value::as_u64);
-        let (bound, input, output) =
-            self.bound(&snapshot, &open.deployment, max_completion, version);
-        let part = open
-            .metadata
-            .get("part")
-            .and_then(Value::as_u64)
-            .and_then(|part| part.checked_add(1))
-            .and_then(|part| u16::try_from(part).ok())
-            .ok_or_else(|| invalid("the run has been continued too many times"))?;
-        let metadata = json!({
-            "thread": thread_raw,
-            "assistant": meta_text(&row, "assistant"),
-            "part": part,
-            "max_completion_tokens": max_completion,
-            "continues": run_raw,
-        });
-        let admission = JobAdmission {
-            part_index: u32::from(part),
-            ..token_admission(bound, version, metadata, input, output)
-        };
+        let (phase, _, _) = self.bound(&snapshot, &open.deployment, max_completion, version);
         let created = RunCreate::Continue {
             thread: provider_thread,
             run: open.reference.clone(),
             body,
         };
-        let next = self
-            .jobs
-            .create(
+        self.jobs
+            .continue_job(
                 &*self.endpoint,
-                JobCreate {
+                Continuation {
                     principal,
-                    request_id,
-                    group,
-                    deployment: &open.deployment,
+                    row: &row,
+                    open: &open,
                     req: &created,
-                    admission,
+                    phase,
                 },
             )
             .await?;
-        Ok(run_view(&next, None))
+        let resumed = self.jobs.get(&*self.endpoint, run_raw, principal).await?;
+        Ok(run_view(&resumed.row, resumed.live.as_ref()))
     }
 }
 
@@ -1209,6 +1240,7 @@ impl JobEndpoint for InteractionsBackground {
                 basis,
                 evidence: None,
                 derived: Vec::new(),
+                charge: None,
             })
         })
     }
