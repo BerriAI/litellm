@@ -1,2 +1,7 @@
 /model_prices_and_context_window.json @mateo-berri @ryan-crabbe-berri @kerry-berri
 /litellm/model_prices_and_context_window_backup.json @mateo-berri @ryan-crabbe-berri @kerry-berri
+/docker/Dockerfile.fips @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
+/docker/Dockerfile.fips.dockerignore @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
+/docker/fips_elf_inventory.txt @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
+/docker/scan_bundled_crypto.sh @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
+/.github/workflows/fips-scan.yml @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
