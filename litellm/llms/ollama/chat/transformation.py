@@ -49,7 +49,12 @@ from litellm.types.llms.openai import (
     ChatCompletionUsageBlock,
     OpenAIChatCompletionFinishReason,
 )
-from litellm.types.utils import ModelResponse, ModelResponseStream
+from litellm.types.utils import (
+    ChatCompletionTokenLogprob,
+    ChoiceLogprobs,
+    ModelResponse,
+    ModelResponseStream,
+)
 
 from ..common_utils import OllamaError, ollama_think
 
@@ -66,6 +71,8 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 
 _TOOL_CALL_ARGUMENTS: Final = TypeAdapter(dict[str, object])
+_PASSTHROUGH_PARAMS: Final = frozenset({"stream", "temperature", "seed", "top_p", "stop", "logprobs", "top_logprobs"})
+_TOKEN_LOGPROBS: Final = TypeAdapter(list[ChatCompletionTokenLogprob])
 
 
 class _KeywordFields(TypedDict, total=False, extra_items=object):
@@ -87,6 +94,12 @@ def _json_finish_reason(value: object) -> OpenAIChatCompletionFinishReason:
     if isinstance(value, str):
         return map_finish_reason(value)
     return _NON_STRING_FINISH_REASONS.get(value) or map_finish_reason(str(value))
+
+
+def _choice_logprobs(raw: object) -> ChoiceLogprobs | None:
+    if not raw:
+        return None
+    return ChoiceLogprobs(content=_TOKEN_LOGPROBS.validate_python(raw))
 
 
 def _split_json_reasoning_content(content: object) -> tuple[str | None, str | None]:
@@ -217,6 +230,8 @@ class OllamaChatConfig(BaseConfig):
             "functions",
             "response_format",
             "reasoning_effort",
+            "logprobs",
+            "top_logprobs",
         ]
 
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
@@ -239,18 +254,10 @@ class OllamaChatConfig(BaseConfig):
         for param, value in request_params.items():
             if param == "max_tokens" or param == "max_completion_tokens":
                 optional_params["num_predict"] = value
-            if param == "stream":
-                optional_params["stream"] = value
-            if param == "temperature":
-                optional_params["temperature"] = value
-            if param == "seed":
-                optional_params["seed"] = value
-            if param == "top_p":
-                optional_params["top_p"] = value
+            if param in _PASSTHROUGH_PARAMS:
+                optional_params[param] = value
             if param == "frequency_penalty":
                 optional_params["repeat_penalty"] = value
-            if param == "stop":
-                optional_params["stop"] = value
             if param == "response_format" and isinstance(value, dict) and value.get("type") == "json_object":
                 optional_params["format"] = "json"
             if param == "response_format" and isinstance(value, dict) and value.get("type") == "json_schema":
@@ -315,6 +322,8 @@ class OllamaChatConfig(BaseConfig):
         format: Final = optional_params.pop("format", None)
         keep_alive: Final = optional_params.pop("keep_alive", None)
         think: Final = optional_params.pop("think", None)
+        logprobs: Final = optional_params.pop("logprobs", None)
+        top_logprobs: Final = optional_params.pop("top_logprobs", None)
         function_name: Final = optional_params.pop("function_name", None)
         litellm_params["function_name"] = function_name
         tools: Final = optional_params.pop("tools", None)
@@ -382,6 +391,10 @@ class OllamaChatConfig(BaseConfig):
             data["keep_alive"] = keep_alive
         if think is not None:
             data["think"] = think
+        if logprobs is not None:
+            data["logprobs"] = logprobs
+        if top_logprobs is not None:
+            data["top_logprobs"] = top_logprobs
 
         return data
 
@@ -468,6 +481,9 @@ class OllamaChatConfig(BaseConfig):
             # Fixes: https://github.com/BerriAI/litellm/issues/18922
             if _message.tool_calls:
                 model_response.choices[0].finish_reason = "tool_calls"
+        choice_logprobs: Final = _choice_logprobs(response_fields.get("logprobs"))
+        if choice_logprobs is not None:
+            model_response.choices[0].logprobs = choice_logprobs  # rebind-ok: fills in the output response
         model_response.created = int(time.time())
         model_response.model = "ollama_chat/" + model
         prompt_tokens: Final = response_fields.get("prompt_eval_count", litellm.token_counter(messages=messages))
@@ -565,6 +581,9 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
             """
             from litellm.types.utils import Delta, StreamingChoices
 
+            chunk_fields: Final = decoded_json_object(_DECODED_JSON.validate_python(chunk))
+            logprobs: Final = _choice_logprobs(chunk_fields.get("logprobs"))
+
             # process tool calls - if complete function arg - add id to tool call
             tool_calls: Final = chunk["message"].get("tool_calls")
             if tool_calls is not None:
@@ -620,12 +639,14 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
                     StreamingChoices(
                         delta=delta,
                         finish_reason=finish_reason,
+                        logprobs=logprobs,
                     )
                 ]
             else:
                 choices = [
                     StreamingChoices(
                         delta=delta,
+                        logprobs=logprobs,
                     )
                 ]
 

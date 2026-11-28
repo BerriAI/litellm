@@ -1503,3 +1503,106 @@ def test_json_format_response_for_a_function_call_becomes_a_tool_call(
 def test_json_format_function_call_response_without_text_content_raises_type_error() -> None:
     with pytest.raises(TypeError):
         _transform_json_format_function_call(None)
+
+
+_OLLAMA_LOGPROBS: Final = [
+    {
+        "token": "Hi",
+        "logprob": -0.5,
+        "bytes": [72, 105],
+        "top_logprobs": [
+            {"token": "Hi", "logprob": -0.5, "bytes": [72, 105]},
+            {"token": "Hello", "logprob": -1.25, "bytes": [72, 101, 108, 108, 111]},
+        ],
+    },
+    {"token": "!", "logprob": -0.125, "bytes": [33]},
+]
+
+
+def _logprobs_summary(logprobs: object) -> list[tuple[str, float, list[int] | None, list[tuple[str, float]]]]:
+    content: Final = cast(litellm.types.utils.ChoiceLogprobs, logprobs).content
+    assert content is not None
+    return [(t.token, t.logprob, t.bytes, [(x.token, x.logprob) for x in t.top_logprobs]) for t in content]
+
+
+_EXPECTED_LOGPROBS: Final = [
+    ("Hi", -0.5, [72, 105], [("Hi", -0.5), ("Hello", -1.25)]),
+    ("!", -0.125, [33], []),
+]
+
+
+def test_ollama_chat_sends_logprobs_and_top_logprobs_as_top_level_request_fields(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = _ollama_chat_route(respx_mock)
+
+    litellm.completion(
+        model="ollama_chat/qwen3:0.6b",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_base="http://ollama.test:11434",
+        logprobs=True,
+        top_logprobs=2,
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert (body["logprobs"], body["top_logprobs"]) == (True, 2)
+    assert "logprobs" not in body["options"]
+    assert "top_logprobs" not in body["options"]
+
+
+def test_ollama_chat_without_logprobs_sends_none_and_returns_none(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = _ollama_chat_route(respx_mock)
+
+    response: Final = litellm.completion(
+        model="ollama_chat/qwen3:0.6b",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_base="http://ollama.test:11434",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert "logprobs" not in body and "top_logprobs" not in body
+    assert getattr(response.choices[0], "logprobs", None) is None
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+def test_ollama_chat_returns_ollama_logprobs_in_openai_format(respx_mock: respx.MockRouter, stream: bool) -> None:
+    final: Final = {"model": "qwen3:0.6b", "done": True, "done_reason": "stop", "prompt_eval_count": 5, "eval_count": 2}
+    if stream:
+        first, second = _OLLAMA_LOGPROBS
+        ndjson = "\n".join(
+            json.dumps(chunk)
+            for chunk in (
+                {"model": "qwen3:0.6b", "message": {"role": "assistant", "content": "Hi"}, "done": False}
+                | {"logprobs": [first]},
+                {"model": "qwen3:0.6b", "message": {"role": "assistant", "content": "!"}, "done": False}
+                | {"logprobs": [second]},
+                final | {"message": {"role": "assistant", "content": ""}},
+            )
+        )
+        respx_mock.post("http://ollama.test:11434/api/chat").respond(content=ndjson)
+    else:
+        respx_mock.post("http://ollama.test:11434/api/chat").respond(
+            json=final | {"message": {"role": "assistant", "content": "Hi!"}, "logprobs": _OLLAMA_LOGPROBS}
+        )
+
+    response: Final = litellm.completion(
+        model="ollama_chat/qwen3:0.6b",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_base="http://ollama.test:11434",
+        logprobs=True,
+        top_logprobs=2,
+        stream=stream,
+    )
+
+    if stream:
+        chunks: Final = list(response)
+        per_chunk: Final = [
+            _logprobs_summary(c.choices[0].logprobs) for c in chunks if getattr(c.choices[0], "logprobs", None)
+        ]
+        assert [entry for summary in per_chunk for entry in summary] == _EXPECTED_LOGPROBS
+    else:
+        assert _logprobs_summary(response.choices[0].logprobs) == _EXPECTED_LOGPROBS
