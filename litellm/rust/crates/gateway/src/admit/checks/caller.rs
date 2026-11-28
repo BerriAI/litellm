@@ -43,12 +43,21 @@ pub(super) fn caller(
                     .or_else(|| {
                         caller.affiliation.org.as_ref().and_then(|org| {
                             org.as_stored().map_or(Some("organization"), |row| {
-                                unserved_org(row).or(row
-                                    .budget
-                                    .max
-                                    .is_none()
-                                    .then_some("organization"))
-                        })
+                                unserved_org(row).or_else(|| {
+                                    (row.budget.max.is_none()
+                                        && row.metadata.as_ref().is_none_or(|metadata| {
+                                            metadata
+                                                .model_rpm_limit
+                                                .as_ref()
+                                                .is_none_or(|limits| limits.is_empty())
+                                                && metadata
+                                                    .model_tpm_limit
+                                                    .as_ref()
+                                                    .is_none_or(|limits| limits.is_empty())
+                                        }))
+                                    .then_some("organization")
+                                })
+                            })
                         })
                     })
                     .or_else(|| project.and_then(unserved_project_column))
@@ -99,6 +108,8 @@ fn unserved_held(holder: &Holder<RustRows>) -> Option<&'static str> {
             (Some(Team::Row(team)), _)
                 if !team.budget_limits.is_empty()
                     || !team.model_max_budget.is_empty()
+                    || !team.model_rpm_limit.is_empty()
+                    || !team.model_tpm_limit.is_empty()
                     || team.litellm_model_table.is_some()
                     || team.router_settings.is_some() =>
             {
@@ -140,9 +151,20 @@ fn unserved_team_column(team: &Team<RustRows>) -> Option<&'static str> {
 /// The column of the caller's project that keeps the caller with Python.
 fn unserved_project_column(project: &Named<ProjectRecord>) -> Option<&'static str> {
     match project {
-        Named::Stored(record) => {
-            unserved_project(record).or(record.budget.max.is_none().then_some("project"))
-        }
+        Named::Stored(record) => unserved_project(record).or_else(|| {
+            (record.budget.max.is_none()
+                && record.metadata.as_ref().is_none_or(|metadata| {
+                    metadata
+                        .model_rpm_limit
+                        .as_ref()
+                        .is_none_or(|limits| limits.is_empty())
+                        && metadata
+                            .model_tpm_limit
+                            .as_ref()
+                            .is_none_or(|limits| limits.is_empty())
+                }))
+            .then_some("project")
+        }),
         Named::Unstored(_) => Some("project"),
     }
 }

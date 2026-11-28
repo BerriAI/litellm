@@ -1009,6 +1009,79 @@ def test_affiliation_lifetime_budgets(proxies: Proxies, actual_cost: float, scop
     assert rust == python
 
 
+def _model_rate_outcome(proxies: Proxies, client: httpx.Client, scope: str, kind: str) -> tuple[int, int, int]:
+    identity: Final = _identity(proxies.database, Case(owner=scope != "team"))
+    identifier: Final = identity.team if scope == "team" else identity.user
+    hashed: Final = hashlib.sha256(identity.token.encode()).hexdigest()
+    maps: Final = Jsonb({f"model_{kind}_limit": {"metered": 1 if kind == "rpm" else 15}})
+    with psycopg.connect(proxies.database) as connection:
+        if scope == "team":
+            connection.execute('UPDATE "LiteLLM_TeamTable" SET metadata = %s WHERE team_id = %s', (maps, identifier))
+        elif scope == "project":
+            connection.execute(
+                """INSERT INTO "LiteLLM_ProjectTable" (project_id, metadata, created_by, updated_by)
+                   VALUES (%s, %s, 'parity', 'parity')""",
+                (identifier, maps),
+            )
+            connection.execute(
+                'UPDATE "LiteLLM_VerificationToken" SET project_id = %s WHERE token = %s', (identifier, hashed)
+            )
+        else:
+            connection.execute(
+                """INSERT INTO "LiteLLM_BudgetTable"
+                   (budget_id, model_rpm_limit, model_tpm_limit, created_by, updated_by, updated_at)
+                   VALUES (%s, %s, %s, 'parity', 'parity', NOW())""",
+                (
+                    identifier,
+                    Jsonb({"metered": 1}) if scope == "end_user" and kind == "rpm" else None,
+                    Jsonb({"metered": 15}) if scope == "end_user" and kind == "tpm" else None,
+                ),
+            )
+            if scope == "organization":
+                connection.execute(
+                    """INSERT INTO "LiteLLM_OrganizationTable"
+                       (organization_id, organization_alias, budget_id, metadata, created_by, updated_by)
+                       VALUES (%s, %s, %s, %s, 'parity', 'parity')""",
+                    (identifier, identifier, identifier, maps),
+                )
+                connection.execute(
+                    'UPDATE "LiteLLM_VerificationToken" SET organization_id = %s WHERE token = %s',
+                    (identifier, hashed),
+                )
+            else:
+                connection.execute(
+                    'INSERT INTO "LiteLLM_EndUserTable" (user_id, budget_id) VALUES (%s, %s)',
+                    (identifier, identifier),
+                )
+    _provider_response(proxies, identity)
+    end_user: Final = identifier if scope == "end_user" else None
+    suffix: Final = "requests" if kind == "rpm" else "tokens"
+    counter: Final = f"{{model_per_{scope}:{identifier}:metered}}:{suffix}"
+
+    def usage() -> int | None:
+        value: Final = proxies.redis.get(counter)
+        return int(value) if isinstance(value, bytes) else None
+
+    first: Final = _send(client, identity, end_user)
+    assert first.status_code == 200, first.text
+    expected_usage: Final = 1 if kind == "rpm" else 6
+    settled: Final = eventually(usage, lambda value: value == expected_usage)
+    assert settled == expected_usage
+    if kind == "tpm":
+        assert proxies.redis.set(counter, 15, keepttl=True)
+    limited: Final = _send(client, identity, end_user)
+    assert limited.status_code == 429, limited.text
+    return first.status_code, limited.status_code, settled
+
+
+@pytest.mark.parametrize("scope", ["team", "organization", "project", "end_user"])
+@pytest.mark.parametrize("kind", ["rpm", "tpm"])
+def test_affiliation_model_rate_limits(proxies: Proxies, scope: str, kind: str) -> None:
+    python: Final = _model_rate_outcome(proxies, proxies.python, scope, kind)
+    rust: Final = _model_rate_outcome(proxies, proxies.rust, scope, kind)
+    assert rust == python
+
+
 def _default_end_user_outcome(
     proxies: Proxies, client: httpx.Client, tier: str, actual_cost: float
 ) -> tuple[int, tuple[float, float | None]]:

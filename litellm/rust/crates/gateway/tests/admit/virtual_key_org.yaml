@@ -42,12 +42,10 @@ keys:
   sk-malformed-grant: {organization_id: malformed-grant}
 
 requests:
-  - name: an organization with a typed metadata limit still goes to Python
+  - name: an organization with a per-model request limit in its metadata
     headers: {authorization: Bearer sk-metadata-limit}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: credential
-    over: metadata
+    expect: rust
 
   - name: an organization reads its permission by id but does not serve its grants
     headers: {authorization: Bearer sk-granted}

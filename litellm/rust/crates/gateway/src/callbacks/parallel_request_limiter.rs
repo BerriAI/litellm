@@ -197,6 +197,21 @@ fn unix_now() -> f64 {
 /// A limit for each model a key names one for, by the name a caller asks for or its model group.
 pub type ModelLimits = Arc<BTreeMap<String, i64>>;
 
+#[derive(Default)]
+struct ModelRateLimits {
+    rpm: BTreeMap<String, i64>,
+    tpm: BTreeMap<String, i64>,
+}
+
+impl ModelRateLimits {
+    fn of(rpm: Option<&BTreeMap<String, i64>>, tpm: Option<&BTreeMap<String, i64>>) -> Self {
+        Self {
+            rpm: rpm.cloned().unwrap_or_default(),
+            tpm: tpm.cloned().unwrap_or_default(),
+        }
+    }
+}
+
 /// The limits a virtual key holds, which the limiter enforces after authentication. The key's
 /// row carries them, read once where the Rust host reads the key.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -234,6 +249,10 @@ pub(crate) struct Caller {
     team_member: MinuteLimits,
     end_user: MinuteLimits,
     org: MinuteLimits,
+    team_models: ModelRateLimits,
+    org_models: ModelRateLimits,
+    project_models: ModelRateLimits,
+    end_user_models: ModelRateLimits,
 }
 
 impl Caller {
@@ -254,6 +273,20 @@ impl Caller {
         } = &**identity;
         let user = holder.user();
         let team = holder.team();
+        let team_models = match team {
+            Some(Team::Row(team)) => {
+                ModelRateLimits::of(Some(&team.model_rpm_limit), Some(&team.model_tpm_limit))
+            }
+            _ => ModelRateLimits::default(),
+        };
+        let org_metadata = org
+            .as_ref()
+            .and_then(Named::stored)
+            .and_then(|row| row.metadata.as_deref());
+        let project_metadata = project
+            .as_ref()
+            .and_then(Named::stored)
+            .and_then(|row| row.metadata.as_deref());
         let (api_key, user_id, limits) = match credential {
             auth_core::Credential::MasterKey => (
                 Some(MASTER_KEY_ALIAS.to_owned()),
@@ -298,6 +331,23 @@ impl Caller {
                 .and_then(Named::as_stored)
                 .map(|org| org.limits)
                 .unwrap_or_default(),
+            team_models,
+            org_models: org_metadata.map_or_else(ModelRateLimits::default, |metadata| {
+                ModelRateLimits::of(
+                    metadata.model_rpm_limit.as_ref(),
+                    metadata.model_tpm_limit.as_ref(),
+                )
+            }),
+            project_models: project_metadata.map_or_else(ModelRateLimits::default, |metadata| {
+                ModelRateLimits::of(
+                    metadata.model_rpm_limit.as_ref(),
+                    metadata.model_tpm_limit.as_ref(),
+                )
+            }),
+            end_user_models: ModelRateLimits::of(
+                Some(&end_user.budget_extras.model_rpm_limit),
+                Some(&end_user.budget_extras.model_tpm_limit),
+            ),
         }
     }
 
@@ -313,6 +363,14 @@ impl Caller {
             ]
             .into_iter()
             .any(MinuteLimits::counts_tokens)
+            || [
+                &self.team_models,
+                &self.org_models,
+                &self.project_models,
+                &self.end_user_models,
+            ]
+            .into_iter()
+            .any(|limits| !limits.tpm.is_empty())
     }
 
     /// The members of Python's auth object the limiter's descriptors read.
@@ -500,6 +558,14 @@ impl KeyLimiter {
         let metadata = AuthMetadata {
             key_model_rpm_limit: json!(*caller.limits.model_rpm),
             key_model_tpm_limit: json!(*caller.limits.model_tpm),
+            team_model_rpm_limit: json!(caller.team_models.rpm),
+            team_model_tpm_limit: json!(caller.team_models.tpm),
+            organization_model_rpm_limit: json!(caller.org_models.rpm),
+            organization_model_tpm_limit: json!(caller.org_models.tpm),
+            project_model_rpm_limit: json!(caller.project_models.rpm),
+            project_model_tpm_limit: json!(caller.project_models.tpm),
+            end_user_model_rpm_limit: json!(caller.end_user_models.rpm),
+            end_user_model_tpm_limit: json!(caller.end_user_models.tpm),
             ..AuthMetadata::default()
         };
         let lookups = Lookups {

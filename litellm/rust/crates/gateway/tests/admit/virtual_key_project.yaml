@@ -22,6 +22,7 @@ projects:
   blocked: {blocked: true}
   tagged: {metadata: {tags: [a]}}
   limited_by_metadata: {metadata: {model_itpm_limit: {claude: 4}}}
+  rates_by_metadata: {metadata: {model_rpm_limit: {claude: 2}, model_tpm_limit: {claude: 100}}}
   rpm_by_model: {model_rpm_limit: {claude: 2}}
   tpm_by_model: {model_tpm_limit: {claude: 100}}
 
@@ -43,10 +44,16 @@ keys:
   sk-blocked: {project_id: blocked}
   sk-tagged: {project_id: tagged}
   sk-limited-by-metadata: {project_id: limited_by_metadata}
+  sk-rates-by-metadata: {project_id: rates_by_metadata}
   sk-rpm-by-model: {project_id: rpm_by_model}
   sk-tpm-by-model: {project_id: tpm_by_model}
 
 requests:
+  - name: a project with per-model request and token limits in its metadata
+    headers: {authorization: Bearer sk-rates-by-metadata}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
   - name: a project with a typed metadata limit still goes to Python
     headers: {authorization: Bearer sk-limited-by-metadata}
     body: {model: claude, max_tokens: 16, messages: []}

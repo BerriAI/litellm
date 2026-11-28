@@ -238,8 +238,8 @@ pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
         default_team_member_models,
         policies,
         allow_team_guardrail_config,
-        model_rpm_limit,
-        model_tpm_limit,
+        model_rpm_limit: _,
+        model_tpm_limit: _,
         priority,
         member_max_budget: _,
         member_budget_extras,
@@ -268,8 +268,6 @@ pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
         default_team_member_models,
         policies,
         allow_team_guardrail_config,
-        model_rpm_limit,
-        model_tpm_limit,
         priority,
     ]
     .or_else(|| unserved_budget_extras(member_budget_extras, true))
@@ -654,19 +652,21 @@ pub(super) fn unserved_budget_extras(
     extras: &BudgetExtras,
     serves_model_budget: bool,
 ) -> Option<&'static str> {
-    unserved_budget_extras_for(extras, serves_model_budget, true)
+    unserved_budget_extras_for(extras, serves_model_budget, false, true)
 }
 
 pub(super) fn unserved_affiliation_budget_extras(
     extras: &BudgetExtras,
     serves_model_budget: bool,
+    serves_model_rates: bool,
 ) -> Option<&'static str> {
-    unserved_budget_extras_for(extras, serves_model_budget, false)
+    unserved_budget_extras_for(extras, serves_model_budget, serves_model_rates, false)
 }
 
 fn unserved_budget_extras_for(
     extras: &BudgetExtras,
     serves_model_budget: bool,
+    serves_model_rates: bool,
     checks_lifetime_extras: bool,
 ) -> Option<&'static str> {
     let BudgetExtras {
@@ -679,6 +679,8 @@ fn unserved_budget_extras_for(
         temp_budget_expiry,
     } = extras;
     let model_max_budget = &(!serves_model_budget && !model_max_budget.is_empty());
+    let model_tpm_limit = &(!serves_model_rates && !model_tpm_limit.is_empty());
+    let model_rpm_limit = &(!serves_model_rates && !model_rpm_limit.is_empty());
     let rollover_max_budget = &rollover_max_budget.filter(|_| checks_lifetime_extras);
     carried![
         rollover_max_budget,
@@ -699,7 +701,7 @@ fn unserved_budget_extras_for(
 pub(crate) fn unserved_org(org: &OrgRecord) -> Option<&'static str> {
     let OrgRecord {
         object_permission,
-        metadata,
+        metadata: _,
         model_spend: _,
         organization_id: _,
         organization_alias: _,
@@ -716,9 +718,8 @@ pub(crate) fn unserved_org(org: &OrgRecord) -> Option<&'static str> {
         budget_extras,
     } = org;
     let object_permission = &object_permission.is_some();
-    let metadata = &metadata.is_some();
-    carried![object_permission, metadata]
-        .or_else(|| unserved_affiliation_budget_extras(budget_extras, false))
+    carried![object_permission]
+        .or_else(|| unserved_affiliation_budget_extras(budget_extras, false, false))
         .or_else(|| {
             carried![
                 models,
@@ -821,9 +822,24 @@ pub(crate) fn unserved_project(project: &ProjectRecord) -> Option<&'static str> 
         budget_extras,
     } = project;
     let object_permission = &object_permission.is_some();
-    let metadata = &metadata.is_some();
+    let metadata = &metadata.as_ref().is_some_and(|metadata| {
+        let litellm_gateway_auth_core::record::ProjectMetadata {
+            guardrails,
+            policies,
+            model_rpm_limit: _,
+            model_tpm_limit: _,
+            model_itpm_limit,
+            model_otpm_limit,
+            model_config,
+        } = metadata.as_ref();
+        guardrails.is_some()
+            || policies.is_some()
+            || model_itpm_limit.is_some()
+            || model_otpm_limit.is_some()
+            || model_config.is_some()
+    });
     carried![object_permission, metadata]
-        .or_else(|| unserved_affiliation_budget_extras(budget_extras, false))
+        .or_else(|| unserved_affiliation_budget_extras(budget_extras, false, false))
         .or_else(|| {
             carried![
                 team_id,
@@ -1158,7 +1174,7 @@ mod tests {
         });
         assert_eq!(read, expected);
         if let Ok(row) = &row {
-            assert_eq!(unserved_org(row), expected.unwrap().map(|_| "metadata"));
+            assert_eq!(unserved_org(row), None);
         }
     }
 

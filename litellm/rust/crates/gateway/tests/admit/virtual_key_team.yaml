@@ -149,16 +149,12 @@ requests:
   - name: a key in a team with a per-model request limit in its metadata
     headers: {authorization: Bearer sk-rpm-by-model}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: credential
-    over: model_rpm_limit
+    expect: rust
 
   - name: a key in a team with a per-model token limit in its metadata
     headers: {authorization: Bearer sk-tpm-by-model}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: credential
-    over: model_tpm_limit
+    expect: rust
 
   - name: a key in a team with a priority in its metadata
     headers: {authorization: Bearer sk-prioritized}
