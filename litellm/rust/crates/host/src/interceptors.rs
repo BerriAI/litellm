@@ -373,3 +373,4 @@ mod tests {
         assert_eq!(sent.url, "prepared");
     }
 }
+Exit code: 0

@@ -1543,4 +1543,26 @@ mod tests {
             None
         );
     }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_disconnect_prices_collected_usage_when_output_can_be_counted() {
+        let case = case("anthropic_stream");
+        let pricing = Arc::new(Counting::default());
+        let meter = StreamMeter::default();
+        let start = Bytes::from_static(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n");
+        let mut chunks = call_pricing(&pricing, &case, RequestedPricing::default())
+            .metered_stream(
+                meter.clone(),
+                futures_util::stream::once(async { Ok(start) }).boxed(),
+            );
+        assert!(chunks.next().await.unwrap().is_ok());
+
+        drop(chunks);
+
+        let [priced]: [PricedCall; 1] = pricing.0.calls().try_into().unwrap();
+        assert_eq!((priced.usage.prompt_tokens, priced.usage.output.text), (4, 0));
+        assert_eq!(meter.settled().unwrap().receipt.total, total(&priced.usage));
+    }
 }
+Exit code: 0

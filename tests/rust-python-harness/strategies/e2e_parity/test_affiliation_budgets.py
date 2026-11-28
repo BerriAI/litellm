@@ -19,7 +19,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 from redis import Redis
 
 from litellm.proxy.common_utils.user_api_key_cache import END_USER_RESTRICTED_REGISTRY_OVERFLOW_SENTINEL
-from tests.integration._support.client import Gateway, eventually
+from tests.integration._support.client import Gateway, eventually, held
 from tests.integration._support.database import read_rows
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.process import owned_proxy_process, private_state
@@ -1243,6 +1243,83 @@ def test_affiliation_per_model_caps(proxies: Proxies, actual_cost: float, scope:
     python: Final = _model_budget_outcome(proxies.python, proxies, python_identity, actual_cost)
     rust: Final = _model_budget_outcome(proxies.rust, proxies, rust_identity, actual_cost)
     assert rust == pytest.approx(python)
+
+
+@pytest.mark.parametrize("proxy", ["python", "rust"])
+def test_disconnected_messages_stream_charges_collected_usage_once(
+    proxies: Proxies, actual_cost: float, proxy: str
+) -> None:
+    identity, _, model_counter = _model_budget_identity(proxies, 1.0, "key", "metered")
+    hashed: Final = hashlib.sha256(identity.token.encode()).hexdigest()
+    message: Final = {
+        "id": f"msg_{identity.user}",
+        "type": "message",
+        "role": "assistant",
+        "model": MODEL,
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 4, "output_tokens": 0},
+    }
+    proxies.upstream.enqueue(
+        ResponseSpec(
+            body=None,
+            headers={"Content-Type": "text/event-stream"},
+            chunk_delay=0.3,
+            events=(
+                ("message_start", {"type": "message_start", "message": message}),
+                (
+                    "content_block_start",
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hello"}},
+                ),
+                (
+                    "content_block_delta",
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "!"}},
+                ),
+                ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                (
+                    "message_delta",
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                        "usage": {"output_tokens": 2},
+                    },
+                ),
+                ("message_stop", {"type": "message_stop"}),
+            ),
+        )
+    )
+    client: Final = proxies.python if proxy == "python" else proxies.rust
+    other_pid: Final = proxies.rust_pid if proxy == "python" else proxies.python_pid
+    counters: Final = (identity.counter, model_counter)
+
+    def charges() -> tuple[float, ...]:
+        spend: Final = tuple(
+            float(value) if isinstance(value, bytes) else 0.0 for value in proxies.redis.mget(counters)
+        )
+        rows: Final = read_rows(
+            'SELECT spend FROM "LiteLLM_SpendLogs" WHERE api_key = %s', (hashed,), database_url=proxies.database
+        )
+        logged: Final = tuple(row["spend"] for row in rows)
+        assert all(isinstance(value, (int, float)) for value in logged)
+        return (*spend, *(float(value) for value in logged if isinstance(value, (int, float))))
+
+    with _paused_between_sweeps(other_pid, proxies.redis):
+        with client.stream(
+            "POST",
+            "/v1/messages",
+            headers={"Authorization": f"Bearer {identity.token}", "anthropic-version": "2023-06-01"},
+            json={
+                "model": "metered",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 8,
+                "stream": True,
+            },
+        ) as response:
+            assert response.status_code == 200, response.read()
+            assert "event: message_delta" in response.iter_lines()
+        expected: Final = pytest.approx((actual_cost, actual_cost, actual_cost))
+        assert held(charges, lambda value: value == expected, holding=1.0, seconds=30) == expected
 
 
 @pytest.mark.parametrize(
