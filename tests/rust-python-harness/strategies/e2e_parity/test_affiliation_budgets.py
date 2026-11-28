@@ -196,7 +196,7 @@ def proxies(tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureReq
         os.environ.get("LITELLM_PARITY_GATEWAY_BINARY", ROOT / "litellm/rust/target/debug/litellm-gateway")
     )
     if not binary.is_file() or "DATABASE_URL" not in os.environ:
-        pytest.skip("Live budget parity requires DATABASE_URL and a built litellm-gateway binary")
+        pytest.fail("Live budget parity requires DATABASE_URL and a built litellm-gateway binary")
     directory: Final = tmp_path_factory.mktemp("affiliation-budget-parity")
     config: Final = directory / "proxy.yaml"
     variant: Final = getattr(request, "param", True)
