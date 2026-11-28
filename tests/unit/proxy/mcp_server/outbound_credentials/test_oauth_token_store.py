@@ -622,3 +622,68 @@ async def test_refresh_now_runs_once_when_idp_returns_the_same_access_token() ->
     outcome: Final = await store.refresh_now("u", "s", "same-tok")
     assert outcome == Ok(pair.token)
     assert pair.refresh_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_refresh_now_waiter_accepts_same_access_token_without_503() -> None:
+    token: Final = OAuthToken(access_token="same-tok", refresh_token="rt-1", expires_at=9999.0)
+
+    class _AlwaysWaitCoordinator:
+        async def run(self, user_id: str, server_id: str, refresh: object, reread: object) -> object:
+            return await reread()  # type: ignore[operator]
+
+    class _Pair:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken:
+            return token
+
+        async def refresh(self, user_id: str, server_id: str, tok: OAuthToken) -> Ok[OAuthToken]:
+            return Ok(token)
+
+    pair: Final = _Pair()
+    store: Final = RefreshingTokenStore(
+        pair,
+        pair,
+        expiry_skew_seconds=30,
+        coordinator=_AlwaysWaitCoordinator(),  # type: ignore[arg-type]
+        clock=_Clock(1000.0),
+    )
+
+    outcome: Final = await store.refresh_now("u", "s", "same-tok")
+    assert outcome == Ok(token)
+
+
+@pytest.mark.asyncio
+async def test_cached_fetch_invalidated_during_backend_set_does_not_leave_stale_token() -> None:
+    set_started: Final = asyncio.Event()
+    release_set: Final = asyncio.Event()
+    stale: Final = OAuthToken(access_token="stale-tok", expires_at=9999.0)
+
+    class _SlowSetBackend:
+        def __init__(self) -> None:
+            self.entries: dict[tuple[str, str], OAuthToken] = {}
+
+        async def get(self, user_id: str, server_id: str) -> OAuthToken | None:
+            return self.entries.get((user_id, server_id))
+
+        async def set(self, user_id: str, server_id: str, token: OAuthToken, ttl_seconds: float) -> None:
+            set_started.set()
+            await release_set.wait()
+            self.entries[(user_id, server_id)] = token
+
+        async def delete(self, user_id: str, server_id: str) -> None:
+            self.entries.pop((user_id, server_id), None)
+
+    class _Inner:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken:
+            return stale
+
+    backend: Final = _SlowSetBackend()
+    cache: Final = CachedOAuthTokenStore(_Inner(), default_ttl_seconds=300.0, backend=backend, clock=_Clock(1000.0))
+
+    fetch_task: Final = asyncio.create_task(cache.fetch_result("u", "s"))
+    await set_started.wait()
+    await cache.invalidate("u", "s")
+    release_set.set()
+    await fetch_task
+
+    assert await backend.get("u", "s") is None

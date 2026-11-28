@@ -220,18 +220,20 @@ class CachedOAuthTokenStore:
         readers.add(invalidated)
         try:
             outcome: Final = await fetch_token_result(self._inner, user_id, server_id)
+            if isinstance(outcome, Error):
+                # Never cache "not authorized" or refresh failures: drop any stale entry and re-read on the
+                # next call, so a token stored after the OAuth flow is seen immediately rather than after a TTL.
+                await self._backend.delete(user_id, server_id)
+                return outcome
+            if not invalidated.is_set():
+                await self._backend.set(user_id, server_id, outcome.ok, self._ttl(outcome.ok))
+                if invalidated.is_set():
+                    await self._backend.delete(user_id, server_id)
+            return outcome
         finally:
             readers.discard(invalidated)
             if not readers:
                 self._active_reads.pop(key, None)
-        if isinstance(outcome, Error):
-            # Never cache "not authorized" or refresh failures: drop any stale entry and re-read on the
-            # next call, so a token stored after the OAuth flow is seen immediately rather than after a TTL.
-            await self._backend.delete(user_id, server_id)
-            return outcome
-        if not invalidated.is_set():
-            await self._backend.set(user_id, server_id, outcome.ok, self._ttl(outcome.ok))
-        return outcome
 
     async def invalidate(self, user_id: str, server_id: str) -> None:
         """Drop a cached entry after the user (re)authorizes or revokes, so a stale token or a
@@ -419,30 +421,17 @@ class RefreshingTokenStore:
                         return reread
                     return Error(err)
 
-        async def reread_replacement(*, allow_same_token: bool) -> Result[OAuthToken, CredError]:
-            latest_token: Final = await self._inner.fetch(user_id, server_id)
-            is_acceptable: Final = latest_token is not None and (
-                allow_same_token or latest_token.access_token != failed_access_token
-            )
-            if latest_token is not None and is_acceptable and not self._is_expired(latest_token):
-                return Ok(latest_token)
-            if latest_token is None or latest_token.refresh_token is None:
-                return Error(
-                    CredError.of_unauthorized("Authorization required: complete the OAuth flow for this server.")
-                )
-            return Error(CredError.of_upstream_unavailable("OAuth token refresh did not complete; retry the request."))
-
         outcome: Final = await self._coordinator.run(
             user_id,
             server_id,
             refresh=refresh_failed_token,
-            reread=lambda: reread_replacement(allow_same_token=True),
+            reread=lambda: self._reread_fresh_token(user_id, server_id),
         )
         if not did_refresh and isinstance(outcome, Ok) and outcome.ok.access_token == failed_access_token:
             return await self._coordinator.run(
                 user_id,
                 server_id,
                 refresh=refresh_failed_token,
-                reread=lambda: reread_replacement(allow_same_token=False),
+                reread=lambda: self._reread_fresh_token(user_id, server_id),
             )
         return outcome
