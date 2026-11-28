@@ -5643,6 +5643,7 @@ discover：`POST /admin/v1/agents/discover`，需要 `platform_admin` 或 `org_a
 - 写入与审计、revision 与 sandbox 资源一致，组织删除时软删除其私有工具。
 - 顺延 D-P9T32-A：见计划 Task 32 的回写。
 - **实现回写（E-P9T32，第 2 部分：计费与调用核心，D-P9T32-A 的 (a)）**：搜索请求不进入模型管道。search tool 不是 model group，管道从快照解析 model group，若为 tool 合成 group 则它可作为 chat 模型被调用并带上 tool 的凭证，所以 `app::inference::search::caller::SearchCaller`（仿 `AgentCaller`）自行解析 tool（allowance 各层，私有先于全局）、为本次调用构造不落库的 `DeploymentRow`、按价格目录条目 `<provider>/search` 以 `price_upper_bound` 给 query 定价。provider 没有价格或价格按 `max_results` 分档（exa）时，在准入前以 `Unboundable{price_missing}` 拒绝，不做任何预留。query 数超过 5 或 `max_results` 超过 20 直接拒绝，不截断。调用方不能覆盖 `search_provider`、`api_key`、`api_base`，其余字段（`query` 与 `search_domain_filter` 视为文字）都过 `refuse_references`。`/v1/search` 的无名路由从 body 的 `search_tool_name` 取名，路径与 body 同时给名为 400。结算走 `settle_item_for_end`，单位 `SearchQueries`，适配器未报告 query 数时按请求所带 query 数计费，`free_quota` 为空（免费额度不适用于 `/search`，OD-14）。`SearchProvider::default_base_url` 供未写 `api_base` 的 tool 使用（兼容适配器取 spec 自带地址）。未增加 `Protocol::Search`（没有管道，13 处 match 都不需要），服务 search 的 provider 即 `FamilyPorts.search` 非空者。
+- **实现回写（E-P9T32，第 3 部分：数据面路由，D-P9T32-A 的 (b1)）**：`POST /v1/search`、`/search`、`/v1/search/{name}`、`/search/{name}` 与 `GET /v1/search/tools`、`/search/tools` 在读取 body 之前先按推理调用者认证；调用者不可用的 tool 与不存在的 tool 同为 404；无名路由取 body 的 `search_tool_name`。服务器的 search provider 集合取自 registry 中 `FamilyPorts.search` 非空的条目（当前只有声明了 `services.search` 的 deepseek spec），管理面创建 tool 只能引用这个集合。路径名由 `api_http::search_routes` 测试钉住（变异：路径名被改写则失败）。
 
 ---
 
