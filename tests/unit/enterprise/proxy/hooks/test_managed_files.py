@@ -5,7 +5,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -48,6 +48,7 @@ class _InMemoryManagedFileTable:
             row.unified_file_id: row for row in rows
         }
         self.find_first_calls: list[Mapping[str, object]] = []
+        self.find_many_calls: list[Mapping[str, object]] = []
         self.upsert_calls: list[
             tuple[Mapping[str, object], Mapping[str, Mapping[str, object]]]
         ] = []
@@ -158,6 +159,7 @@ class _InMemoryManagedFileTable:
         where: Mapping[str, object],
         **_query: object,
     ) -> list[LiteLLM_ManagedFileTable]:
+        self.find_many_calls.append(where)
         unified_file_ids: Final = where.get("unified_file_id")
         if isinstance(unified_file_ids, Mapping) and "in" in unified_file_ids:
             return [row for row in self.rows.values() if row.unified_file_id in unified_file_ids["in"]]
@@ -7230,3 +7232,57 @@ async def test_image_edit_swaps_every_repeat_of_one_file_id() -> None:
     )
 
     assert sent["extra_body"] == {"images": [{"file_id": "file-a"}] * repeats}
+
+
+async def _database_queries_to_check_image_edit_file_ids(file_ids: Sequence[str]) -> int:
+    _, row = _owned_managed_file(_TREE_IMAGE_UUID, {"model-a": "file-a"})
+    managed_files, table = _managed_files_with_fake_prisma(row)
+    other_team: Final = UserAPIKeyAuth(user_id="user_b", team_id="team_b", parent_otel_span=MagicMock())
+
+    await managed_files.async_pre_call_hook(
+        user_api_key_dict=other_team,
+        cache=MagicMock(),
+        data={"model": "gpt-image-1", "prompt": "add a hat", "images": [{"file_id": file_id} for file_id in file_ids]},
+        call_type="aimage_edit",
+    )
+
+    return len(table.find_first_calls) + len(table.find_many_calls)
+
+
+@pytest.mark.asyncio
+async def test_image_edit_checks_openai_file_id_ownership_in_the_same_number_of_queries_however_many_ids() -> None:
+    few: Final = await _database_queries_to_check_image_edit_file_ids(("file-unknown-0", "file-unknown-1"))
+    many: Final = await _database_queries_to_check_image_edit_file_ids(tuple(f"file-unknown-{n}" for n in range(64)))
+
+    assert many == few
+
+
+@pytest.mark.asyncio
+async def test_image_edit_naming_more_than_64_distinct_files_gets_400_before_any_database_lookup() -> None:
+    managed_files, table = _managed_files_with_fake_prisma()
+    owner: Final = UserAPIKeyAuth(user_id="user_a", team_id="team_a", parent_otel_span=MagicMock())
+    extra_body: Final = {"images": [{"file_id": f"file-made-up-{n}"} for n in range(65)]}
+
+    with pytest.raises(HTTPException) as exc_info:
+        await managed_files.async_pre_call_hook(
+            user_api_key_dict=owner,
+            cache=MagicMock(),
+            data={"model": "gpt-image-1", "prompt": "add a hat", "extra_body": extra_body},
+            call_type="aimage_edit",
+        )
+
+    assert exc_info.value.status_code == 400
+    assert table.find_first_calls == [] and table.find_many_calls == []
+
+
+@pytest.mark.asyncio
+async def test_image_edit_naming_64_distinct_files_is_not_rejected_for_size() -> None:
+    managed_files, _ = _managed_files_with_fake_prisma()
+    owner: Final = UserAPIKeyAuth(user_id="user_a", team_id="team_a", parent_otel_span=MagicMock())
+    data: Final = {"model": "gpt-image-1", "prompt": "add a hat", "images": [{"file_id": f"file-{n}"} for n in range(64)]}
+
+    result = await managed_files.async_pre_call_hook(
+        user_api_key_dict=owner, cache=MagicMock(), data=data, call_type="aimage_edit"
+    )
+
+    assert _REQUEST_KWARGS.validate_python(result)["images"] == data["images"]

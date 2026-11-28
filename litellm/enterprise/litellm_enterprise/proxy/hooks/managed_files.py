@@ -298,6 +298,7 @@ def _gemini_file_ids_from_responses_input(input_data: object) -> Iterator[str]:
                     yield file_id
 
 
+_MAX_IMAGE_EDIT_FILE_IDS: Final = 64
 _PROXY_ADDED_REQUEST_FIELDS: Final = frozenset(
     {"metadata", "litellm_metadata", "proxy_server_request", "secret_fields"}
 )
@@ -1988,6 +1989,25 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             await self.enforce_provider_file_access(retrieve_file_id, user_api_key_dict)
         return False
 
+    async def check_image_edit_file_ids_access(
+        self, file_ids: Sequence[str], user_api_key_dict: UserAPIKeyAuth
+    ) -> None:
+        if len(file_ids) > _MAX_IMAGE_EDIT_FILE_IDS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"An image edit can reference at most {_MAX_IMAGE_EDIT_FILE_IDS} distinct files, got {len(file_ids)}",
+            )
+        unified_file_ids: Final = tuple(filter(_is_base64_encoded_unified_file_id, file_ids))
+        for unified_file_id in unified_file_ids:
+            await self.check_managed_file_id_access({"file_id": unified_file_id}, user_api_key_dict)
+        provider_file_ids: Final = tuple(file_id for file_id in file_ids if file_id not in unified_file_ids)
+        denied: Final = await self.provider_file_ids_denied_to(provider_file_ids, user_api_key_dict)
+        if denied:
+            raise HTTPException(
+                status_code=403,
+                detail=f"User {user_api_key_dict.user_id} does not have access to the file {denied[0]}",
+            )
+
     async def check_file_ids_access(
         self,
         file_ids: Sequence[str],
@@ -2110,8 +2130,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         elif call_type == CallTypes.aimage_edit.value or call_type == CallTypes.image_edit.value:
             image_edit_request: Final = _REQUEST_FIELDS.validate_python(data)
             image_edit_file_ids: Final = _nested_file_ids(image_edit_request)
-            for image_edit_file_id in image_edit_file_ids:
-                await self.check_managed_file_id_access({"file_id": image_edit_file_id}, user_api_key_dict)
+            await self.check_image_edit_file_ids_access(image_edit_file_ids, user_api_key_dict)
             if image_edit_file_ids:
                 return {
                     **image_edit_request,
