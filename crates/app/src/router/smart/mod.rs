@@ -10,7 +10,9 @@ use litellm_protocol::embeddings;
 use serde_json::json;
 
 use crate::identity::api_auth::ApiAuthentication;
-use crate::subcall::{EmbedReply, SubCallError, SubCallOpts, SubCallParent, SubCallRunner};
+use crate::subcall::{
+    EmbedReply, SubCallError, SubCallOpts, SubCallParent, SubCallRunner, SubCallShape,
+};
 
 /// How the router embeds text: as a child of `parent`, so the call is admitted, limited and
 /// billed like any other.
@@ -36,7 +38,16 @@ impl<A: ApiAuthentication + 'static> Embedder for SubCallRunner<A> {
             let request: embeddings::Request =
                 serde_json::from_value(json!({ "model": model, "input": texts }))
                     .map_err(|_| SubCallError::Internal("rejected"))?;
-            SubCallRunner::embed(self, parent, request, SubCallOpts { timeout }).await
+            SubCallRunner::embed(
+                self,
+                parent,
+                request,
+                SubCallOpts {
+                    timeout,
+                    shape: SubCallShape::Independent,
+                },
+            )
+            .await
         })
     }
 }
