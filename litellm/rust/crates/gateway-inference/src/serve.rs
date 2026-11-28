@@ -7,11 +7,12 @@ use std::{marker::PhantomData, sync::Arc, time::Duration};
 
 use axum::{
     extract::FromRequestParts,
-    http::{HeaderMap, request::Parts},
+    http::{HeaderMap, header::USER_AGENT, request::Parts},
     response::Response,
 };
 use litellm_gateway_auth::Authenticated;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
+use litellm_python_compat::unicode::decode_latin1;
 use litellm_router_core::Op;
 use serde_json::{Map, Value};
 
@@ -118,21 +119,21 @@ where
         let endpoint = build(body)?;
         let routed = routing::call(gateway, identity, E::OP, E::PATH, &model, &endpoint).await?;
         let routing = Routing::served(&routed);
+        let reported = ReportedModel::of(&model, &routed);
+        let (mut output, recorded) = routed.output.response;
         let deployment = routing::served_deployment(
             gateway,
-            &routed.deployment_id,
+            &recorded.deployment,
             streamed,
-            E::configured_timeout(gateway, &routed.deployment_id),
+            E::configured_timeout(gateway, &recorded.deployment.id),
         );
-        let reported = ReportedModel::of(&model, &routed);
         let served = ServedBy {
-            deployment: gateway.router.registry().deployment(&routed.deployment_id),
+            deployment: recorded.deployment.clone(),
             model_group: routed.model_group,
         };
-        let (mut output, recorded) = routed.output.response;
         let stream = E::held(&mut output).is_some();
         record::write(|entries| {
-            entries.routed(routing, deployment, recorded);
+            entries.routed(routing, Some(deployment), recorded);
             if stream {
                 entries.stream_response = true;
             }
@@ -145,6 +146,10 @@ where
         if let Some(call_id) = &call.call_id {
             entries.call_id = Some(call_id.clone());
         }
+        entries.user_agent = call
+            .headers
+            .get(USER_AGENT)
+            .map(|agent| decode_latin1(agent.as_bytes()));
     });
     let served = match body {
         Ok(body) => hooks::around(gateway, identity, body, serve).await,
@@ -203,15 +208,16 @@ fn error_response<H: Host, E: Endpoint>(
     let streamed = record::read(|entries| entries.stream_timeout).unwrap_or(false);
     let timeout = raised_on
         .filter(|_| error.raised_by_provider())
-        .and_then(|deployment_id| {
+        .and_then(|deployment_id| gateway.router.registry().deployment(deployment_id))
+        .and_then(|deployment| {
             routing::served_deployment(
                 gateway,
-                deployment_id,
+                &deployment,
                 streamed,
-                E::configured_timeout(gateway, deployment_id),
+                E::configured_timeout(gateway, &deployment.id),
             )
-        })
-        .and_then(|deployment| deployment.timeout);
+            .timeout
+        });
     ErrorResponse {
         in_handler: error.in_handler(),
         timeout,

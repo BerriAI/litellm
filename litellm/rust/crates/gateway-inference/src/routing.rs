@@ -139,7 +139,7 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
     route: &A,
     attempt: &Attempt,
 ) -> Result<Served<Attempted<A::Output>>, AttemptFailure<Error>> {
-    let (output, recorded) = record::attempt(route.run(attempt)).await;
+    let (output, recorded) = record::attempt(&attempt.deployment, route.run(attempt)).await;
     let mut output = output.map_err(|error| attempt_failure(attempt, error))?;
     let Some((chunks, read)) = A::held(&mut output) else {
         let total_tokens = A::counts(&output).map_or(0, Counts::total);
@@ -411,7 +411,7 @@ where
         }
         // Python closes the attempt a take-over supersedes before the take-over runs.
         let own = ended_on(failed.closed());
-        let closed = std::mem::take(&mut routed.output.response.1);
+        let closed = routed.output.response.1.clone();
         record::write(|entries| entries.failed_attempts.push(closed));
         let routing = Some(Routing::served(&routed));
         let answered = match take_over {
@@ -532,25 +532,24 @@ pub(crate) fn timeout(
         .or(configured.or(router))
 }
 
-/// The deployment `deployment_id` names in the router's registry, with the timeout its attempt
-/// ran under, `configured` being the process `request_timeout` its route reads.
+/// `deployment` with the timeout its attempt ran under, `configured` being the process
+/// `request_timeout` its route reads.
 pub(crate) fn served_deployment<H: Host>(
     gateway: &Gateway<H>,
-    deployment_id: &str,
+    deployment: &Deployment,
     streamed: bool,
     configured: Option<Duration>,
-) -> Option<ServedDeployment> {
-    let deployment = gateway.router.registry().deployment(deployment_id)?;
-    Some(ServedDeployment {
+) -> ServedDeployment {
+    ServedDeployment {
         model: deployment.params.model.clone(),
         api_base: deployment.params.api_base.clone(),
         timeout: timeout(
-            &deployment,
+            deployment,
             gateway.router.settings().timeout,
             streamed,
             configured,
         ),
-    })
+    }
 }
 
 pub(crate) fn api_key(deployment: &Deployment) -> Option<String> {
@@ -746,7 +745,8 @@ mod tests {
             &self,
             attempt: &Attempt,
         ) -> Result<Served<Attempted<A::Output>>, AttemptFailure<Error>> {
-            let (sent, recorded) = record::attempt(self.route.run(attempt)).await;
+            let (sent, recorded) =
+                record::attempt(&attempt.deployment, self.route.run(attempt)).await;
             let sent = (
                 sent.map_err(|error| attempt_failure(attempt, error))?,
                 recorded,
@@ -781,10 +781,14 @@ mod tests {
 
     /// A router of one deployment of `primary`, under `retry_policy` and `num_retries`.
     fn lone_primary(retry_policy: Value, num_retries: u32) -> Router {
+        lone_primary_tagged(json!(null), retry_policy, num_retries)
+    }
+
+    fn lone_primary_tagged(tags: Value, retry_policy: Value, num_retries: u32) -> Router {
         let config = json!({
             "model_list": [{
                 "model_name": "primary",
-                "litellm_params": {"model": "anthropic/test-model"},
+                "litellm_params": {"model": "anthropic/test-model", "tags": tags},
                 "model_info": {"id": "d1"},
             }],
             "retry_policy": retry_policy,
@@ -942,7 +946,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::retried(lone_primary(json!(null), 1))]
+    #[case::retried(lone_primary_tagged(json!(["paid"]), json!(null), 1))]
     #[tokio::test]
     async fn the_served_attempt_and_each_failed_one_reach_the_record(#[case] router: Router) {
         let route = FailsOnce::default();
@@ -968,6 +972,7 @@ mod tests {
                 (
                     state.attempt.as_ref().and_then(url),
                     state.failed_attempts.iter().map(url).collect::<Vec<_>>(),
+                    state.deployment_tags(),
                 )
             })
         })
@@ -979,6 +984,7 @@ mod tests {
                 Some((
                     Some("https://provider.test/2".to_owned()),
                     vec![Some("https://provider.test/1".to_owned())],
+                    vec!["paid".to_owned()],
                 )),
                 2
             )
