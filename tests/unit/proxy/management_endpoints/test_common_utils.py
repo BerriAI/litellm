@@ -34,9 +34,9 @@ from litellm.proxy.management_endpoints.common_utils import (
     check_require_trace_id_caller_permission,
     set_object_metadata_field,
     update_metadata_fields,
+    upsert_budget_and_membership,
     user_api_key_has_admin_view,
     user_has_admin_privileges,
-    upsert_budget_and_membership,
 )
 from litellm.types.utils import BudgetConfig
 
@@ -52,10 +52,10 @@ from litellm.types.utils import BudgetConfig
 async def test_shared_default_clone_keeps_inheriting_updated_team_model_caps(
     budget_patch: dict[str, object],
 ) -> None:
+    from litellm.proxy._types import LiteLLM_TeamMembership
     from litellm.proxy.auth.user_api_key_auth import _load_team_member_default_model_budget
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.redis.stores.auth_cache import AuthObject
-    from litellm.proxy._types import LiteLLM_TeamMembership
 
     source_caps = {"claude-sonnet-4-6": {"max_budget": 3.0, "budget_duration": "1d"}}
     default_caps = {"claude-sonnet-4-6": {"max_budget": 1.0, "budget_duration": "1d"}}
