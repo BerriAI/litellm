@@ -4422,7 +4422,7 @@ class _Selection:
                     outcome = await core._answer_cache(step)  # pyright: ignore[reportPrivateUsage]  # see above
                 case "select" if step.get("stage") == "callback_filters":
                     outcome, self._filter_error = await core._answer_callback_filters(  # pyright: ignore[reportPrivateUsage]  # see above
-                        step, self._request, self._messages
+                        step, self._request, self._messages, self._input
                     )
                 case "select":
                     outcome = await core._answer_select(  # pyright: ignore[reportPrivateUsage]  # see above
@@ -5917,7 +5917,7 @@ class _Driver:
         request: Final = self._request
         messages, input = self._plan.pick_input(request)
         if step.get("stage") == "callback_filters":
-            answer, error = await self._core._answer_callback_filters(step, request, messages)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+            answer, error = await self._core._answer_callback_filters(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             if isinstance(error, Exception):
                 # The try failed with the filter's error: the level raises it if nothing else serves.
                 _ = self._pick_raised(error, logged=True)

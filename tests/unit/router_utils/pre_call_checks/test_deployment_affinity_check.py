@@ -1505,3 +1505,44 @@ async def test_a_capacity_failover_moves_the_session_pin_only_with_repinning_ena
     latency_clock.advance(timedelta(minutes=1))
 
     assert await _session_turn(router, router_successes, SESSION_GROUP, {}) == (second if repin else first)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pick_input", "expected"),
+    [(None, "A"), ("tokens past the budget", "B"), (["tokens past the budget"], "B")],
+    ids=["no-input", "text", "text-list"],
+)
+async def test_input_passed_beside_the_request_counts_against_the_pinned_deployment_budget(
+    latency_clock: _LatencyClock, pick_input: object, expected: str
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": SESSION_GROUP,
+                "litellm_params": {"model": "gpt-4o", "api_key": "fake-api-key", "tpm": 1000},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("A", "B")
+        ],
+        routing_strategy="latency-based-routing",
+        optional_pre_call_checks=["session_affinity"],
+    )
+    try:
+        minute: Final = latency_clock.now().strftime("%Y-%m-%d-%H-%M")
+        router.lowestlatency_logger.router_cache.set_cache(
+            key=f"{SESSION_GROUP}_map", value={"A": {minute: {"tpm": 1000, "rpm": 0}}}
+        )
+        await router.health().session_pins.set(
+            DeploymentAffinityCheck.get_session_affinity_cache_key(SESSION_GROUP, "budget-session", None),
+            {"model_id": "A"},
+            60,
+        )
+
+        picked: Final = await router.async_get_available_deployment(
+            model=SESSION_GROUP, request_kwargs={"metadata": {"session_id": "budget-session"}}, input=pick_input
+        )
+
+        assert picked["model_info"]["id"] == expected
+    finally:
+        router.discard()

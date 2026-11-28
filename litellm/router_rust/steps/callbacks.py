@@ -19,6 +19,7 @@ router core.
 
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Final
@@ -75,7 +76,14 @@ if TYPE_CHECKING:
     from litellm.types.llms.openai import AllMessageValues
     from litellm.types.router import Deployment
 
-_STRATEGY_STATE_NAME: Final[ContextVar[str | None]] = ContextVar("strategy_state_name", default=None)
+
+@dataclass(frozen=True, slots=True)
+class _PickScope:
+    name: str
+    input: object
+
+
+_PICK_SCOPE: Final[ContextVar[_PickScope | None]] = ContextVar("callback_filter_pick_scope", default=None)
 
 _AFFINITY_CHECKS: Final = (
     "deployment_affinity",
@@ -256,12 +264,14 @@ class OptionalChecks:
     ) -> bool:
         """A session pin holds unless latency-based routing, the request's effective strategy, would
         skip the pinned deployment for its tpm/rpm limits."""
-        name: Final = _STRATEGY_STATE_NAME.get() or model_group
+        scope: Final = _PICK_SCOPE.get()
+        name: Final = model_group if scope is None else scope.name
+        pick_input: Final = request_kwargs.get("input") if scope is None else scope.input
         strategy, selector = self._strategy_of(name, request_kwargs)
         admits: Final = (
             strategy != "latency-based-routing"
             or not isinstance(selector, LowestLatencyLoggingHandler)
-            or await selector.async_deployment_within_limits(name, deployment, messages, request_kwargs.get("input"))
+            or await selector.async_deployment_within_limits(name, deployment, messages, pick_input)
         )
         if self.session_affinity_repin_on_failover:
             _note_declined_session_pin(request_kwargs, None if admits else _deployment_id_of(deployment))
@@ -826,7 +836,7 @@ class RustOptionalChecks:
         self._opt.release(selectors)
 
     async def _answer_callback_filters(
-        self, step: Mapping[str, object], request: Mapping[str, object], messages: object
+        self, step: Mapping[str, object], request: Mapping[str, object], messages: object, input: object
     ) -> tuple[object, BaseException | None]:
         """A ``callback_filters`` step: the remaining ids and the one a filter prefers, or a
         filter's error as an attempt failure with the error itself, which the caller keeps to raise."""
@@ -837,7 +847,7 @@ class RustOptionalChecks:
             return (list(dict.fromkeys(candidates)), None), None
         records: Final = self._records_of(candidates)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # RustCore's deployment dicts
         narrowed: Final = _request_with_failed_ids(request, step)
-        pick_name: Final = _STRATEGY_STATE_NAME.set(str(step.get("model")))
+        pick_scope: Final = _PICK_SCOPE.set(_PickScope(name=str(step.get("model")), input=input))
         try:
             remaining, preferred_id = await self._opt.filter_deployments(
                 str(step.get("model_group")),
@@ -848,7 +858,7 @@ class RustOptionalChecks:
         except Exception as error:  # noqa: BLE001  # handed to the Rust core as the try's failure
             return attempt_failure(error), error
         finally:
-            _STRATEGY_STATE_NAME.reset(pick_name)
+            _PICK_SCOPE.reset(pick_scope)
         # A filter's pin lands on the request kwargs the pick goes on to read.
         if narrowed is not request and narrowed.get(_ENCRYPTED_PIN) and isinstance(request, dict):
             request[_ENCRYPTED_PIN] = True  # rebind-ok: the request dict the pick goes on to read
