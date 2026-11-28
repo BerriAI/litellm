@@ -15,7 +15,7 @@ use litellm_app::config::SnapshotHandle;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::inference::PipelineServices;
 use litellm_app::inference::search::{
-    SearchCallConfig, SearchCallParts, SearchCaller, SearchToolService,
+    SearchAllowances, SearchCallConfig, SearchCallParts, SearchCaller, SearchToolService,
 };
 use litellm_infra_postgres::search_tools::PgSearchToolRepo;
 
@@ -151,6 +151,11 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         )),
         identity.edge(),
     );
+    let allowance_routes = search_tools::allowances_router(
+        identity.admin_auth(),
+        Arc::new(SearchAllowances::new(PgSearchToolRepo::new(pools), UlidGen)),
+        identity.edge(),
+    );
     let prompt_routes = prompts::router(
         identity.admin_auth(),
         Arc::new(PromptService::new(
@@ -179,6 +184,7 @@ pub(crate) fn admin_routes(parts: AdminParts<'_>) -> Router {
         identity.edge(),
     );
     search
+        .merge(allowance_routes)
         .merge(prompt_routes)
         .merge(sandbox_routes)
         .merge(policy_routes)

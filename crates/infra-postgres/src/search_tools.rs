@@ -3,10 +3,11 @@
 //! same transaction. A tool references its credential, it never holds one.
 
 use litellm_domain::ids::{CredentialId, GrantId, OrgId, ProjectId, SearchToolId, TeamId, UserId};
+use litellm_domain::platform::prompt::allowance::names_hash;
 use litellm_ports::config::{ConfigScope, Grantee};
 use litellm_ports::platform::{
-    AgentScope, NewSearchTool, SearchRepoError, SearchToolGrant, SearchToolRepo,
-    SearchToolSettings, StoredSearchTool,
+    AgentScope, HolderAllowance, NewSearchTool, PolicyHolder, SearchAllowanceRepo, SearchRepoError,
+    SearchToolGrant, SearchToolRepo, SearchToolSettings, StoredSearchTool,
 };
 use litellm_ports::tenancy::AuditEntry;
 use serde_json::{Map, Value, json};
@@ -488,5 +489,219 @@ impl SearchToolRepo for PgSearchToolRepo {
                 })
             })
             .collect()
+    }
+}
+
+async fn read_allowance(
+    conn: &mut PgConnection,
+    holder: PolicyHolder,
+) -> Result<Option<HolderAllowance>, SearchRepoError> {
+    match holder {
+        PolicyHolder::Team(id) => Ok(sqlx::query!(
+            "SELECT org_id, allowed_search_tools FROM teams WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?
+        .map(|row| HolderAllowance {
+            org: Some(OrgId::new(from_uuid(row.org_id))),
+            team: Some(id),
+            tools: row.allowed_search_tools,
+        })),
+        PolicyHolder::Project(id) => Ok(sqlx::query!(
+            "SELECT org_id, team_id, allowed_search_tools FROM projects
+              WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?
+        .map(|row| HolderAllowance {
+            org: Some(OrgId::new(from_uuid(row.org_id))),
+            team: Some(TeamId::new(from_uuid(row.team_id))),
+            tools: row.allowed_search_tools,
+        })),
+        PolicyHolder::User(id) => Ok(sqlx::query!(
+            "SELECT allowed_search_tools FROM users WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?
+        .map(|row| HolderAllowance {
+            org: None,
+            team: None,
+            tools: row.allowed_search_tools,
+        })),
+    }
+}
+
+async fn lock_holder(conn: &mut PgConnection, holder: PolicyHolder) -> Result<(), SearchRepoError> {
+    let locked = match holder {
+        PolicyHolder::Team(id) => sqlx::query_scalar!(
+            "SELECT id FROM teams WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?,
+        PolicyHolder::Project(id) => sqlx::query_scalar!(
+            "SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?,
+        PolicyHolder::User(id) => sqlx::query_scalar!(
+            "SELECT id FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?,
+    };
+    locked.map(|_| ()).ok_or(SearchRepoError::NotFound)
+}
+
+impl SearchAllowanceRepo for PgSearchToolRepo {
+    async fn allowance(
+        &self,
+        holder: PolicyHolder,
+    ) -> Result<Option<HolderAllowance>, SearchRepoError> {
+        let mut conn = self.pool.acquire().await.map_err(db)?;
+        read_allowance(&mut conn, holder).await
+    }
+
+    async fn set_allowance(
+        &self,
+        entry: &AuditEntry,
+        holder: PolicyHolder,
+        before: &[String],
+        after: &[String],
+    ) -> Result<(), SearchRepoError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        lock_holder(&mut tx, holder).await?;
+        let current = read_allowance(&mut tx, holder)
+            .await?
+            .ok_or(SearchRepoError::NotFound)?;
+        if names_hash(&current.tools) != names_hash(before) {
+            return Err(SearchRepoError::VersionConflict);
+        }
+        let (kind, id) = match holder {
+            PolicyHolder::Team(id) => {
+                sqlx::query!(
+                    "UPDATE teams SET allowed_search_tools = $2, version = version + 1, updated_at = now()
+                      WHERE id = $1",
+                    to_uuid(id.ulid()),
+                    after
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+                ("team", id.to_string())
+            }
+            PolicyHolder::Project(id) => {
+                sqlx::query!(
+                    "UPDATE projects SET allowed_search_tools = $2, version = version + 1, updated_at = now()
+                      WHERE id = $1",
+                    to_uuid(id.ulid()),
+                    after
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+                ("project", id.to_string())
+            }
+            PolicyHolder::User(id) => {
+                sqlx::query!(
+                    "UPDATE users SET allowed_search_tools = $2, version = version + 1, updated_at = now()
+                      WHERE id = $1",
+                    to_uuid(id.ulid()),
+                    after
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+                ("user", id.to_string())
+            }
+        };
+        bump_scope(&mut tx, current.org).await?;
+        let what = Audited {
+            action: "search_tools.allowance_set",
+            target_kind: kind,
+            target_id: id,
+            org: current.org,
+            team: current.team,
+        };
+        write_audit_details(
+            &mut tx,
+            entry,
+            what,
+            &json!({
+                "hash_before": names_hash(before),
+                "hash_after": names_hash(after),
+                "count": after.len(),
+            }),
+        )
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)
+    }
+
+    async fn deny_by_default(&self, org: OrgId) -> Result<Option<bool>, SearchRepoError> {
+        sqlx::query_scalar!(
+            "SELECT search_tool_deny_by_default FROM organizations
+              WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(org.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)
+    }
+
+    async fn set_deny_by_default(
+        &self,
+        entry: &AuditEntry,
+        org: OrgId,
+        value: bool,
+    ) -> Result<(), SearchRepoError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let before = sqlx::query_scalar!(
+            "SELECT search_tool_deny_by_default FROM organizations
+              WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            to_uuid(org.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or(SearchRepoError::NotFound)?;
+        sqlx::query!(
+            "UPDATE organizations SET search_tool_deny_by_default = $2, version = version + 1,
+                    updated_at = now()
+              WHERE id = $1",
+            to_uuid(org.ulid()),
+            value
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        bump_scope(&mut tx, Some(org)).await?;
+        let what = Audited {
+            action: "search_tools.deny_by_default_set",
+            target_kind: "organization",
+            target_id: org.to_string(),
+            org: Some(org),
+            team: None,
+        };
+        write_audit_details(
+            &mut tx,
+            entry,
+            what,
+            &json!({"before": before, "after": value}),
+        )
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)
     }
 }

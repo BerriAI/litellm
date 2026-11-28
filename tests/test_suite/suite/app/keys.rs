@@ -147,6 +147,7 @@ pub(super) fn request(team: TeamId, owner: OwnerRef) -> KeyRequest {
         scopes: BTreeSet::from([KeyScope::Inference]),
         allowed_models: Vec::new(),
         allowed_prompts: Vec::new(),
+        allowed_search_tools: Vec::new(),
         policies: Vec::new(),
         allowed_tags: Vec::new(),
         default_tags: Vec::new(),

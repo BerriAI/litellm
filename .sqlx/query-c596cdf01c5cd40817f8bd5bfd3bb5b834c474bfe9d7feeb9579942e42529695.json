@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT details FROM audit_log WHERE action = 'search_tools.allowance_set'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "details",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c596cdf01c5cd40817f8bd5bfd3bb5b834c474bfe9d7feeb9579942e42529695"
+}

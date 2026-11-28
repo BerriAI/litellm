@@ -1540,3 +1540,43 @@ pub trait SearchToolRepo: Send + Sync {
         tool: SearchToolId,
     ) -> impl Future<Output = Result<Vec<SearchToolGrant>, SearchRepoError>> + Send;
 }
+
+/// The search tools one team, project or user lists, with the entity's organization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderAllowance {
+    pub org: Option<OrgId>,
+    pub team: Option<TeamId>,
+    pub tools: Vec<String>,
+}
+
+/// The search tool lists of teams, projects and users and the organization switch that makes
+/// every layer list its tools (§8.23.9). A write is one transaction that updates the row, bumps
+/// the configuration revision and records an audit entry with hashes.
+pub trait SearchAllowanceRepo: Send + Sync {
+    fn allowance(
+        &self,
+        holder: PolicyHolder,
+    ) -> impl Future<Output = Result<Option<HolderAllowance>, SearchRepoError>> + Send;
+
+    /// Replaces the list of `holder` when it still equals `before`; another list is
+    /// `VersionConflict`.
+    fn set_allowance(
+        &self,
+        audit: &AuditEntry,
+        holder: PolicyHolder,
+        before: &[String],
+        after: &[String],
+    ) -> impl Future<Output = Result<(), SearchRepoError>> + Send;
+
+    fn deny_by_default(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<Option<bool>, SearchRepoError>> + Send;
+
+    fn set_deny_by_default(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+        value: bool,
+    ) -> impl Future<Output = Result<(), SearchRepoError>> + Send;
+}

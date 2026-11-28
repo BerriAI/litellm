@@ -54,6 +54,8 @@ pub struct NewKey {
     pub allowed_models: Vec<String>,
     /// Prompt names the key may reference; empty = none (fail closed).
     pub allowed_prompts: Vec<String>,
+    /// Search tool names the key may use (§8.23.9).
+    pub allowed_search_tools: Vec<String>,
     /// Policy names attached directly to the key (§8.23.2).
     pub policies: Vec<String>,
     pub allowed_tags: Vec<String>,

@@ -50,3 +50,6 @@ pub const MAX_MEMORY_METADATA_BYTES: usize = 64 * 1024;
 pub const MAX_WORKFLOW_NAME_CHARS: usize = 256;
 pub const MAX_WORKFLOW_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_WORKFLOW_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// Search tool names one team, project, user or key may list (§8.23.9).
+pub const MAX_ALLOWED_SEARCH_TOOLS: usize = 1_000;
